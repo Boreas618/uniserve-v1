@@ -479,6 +479,12 @@ pub struct SplitQKvNormCommitArgs<'a> {
     pub win_plane: &'a mut Tensor,
     pub pool_kv_plane: &'a mut Tensor,
     pub pool_sc_plane: &'a mut Tensor,
+    /// The launch follows the fused q-norm `wq_b` ([`crate::kernels::BlockLinearQNorm`])
+    /// directly on its stream, at a layer without pools (`ratio` at most 1). That kernel
+    /// releases its dependents only after its own wait, so `q_kv`, the positions and the slots
+    /// are complete when this one starts: the fused kernel then reads them and computes both
+    /// rows before its dependency wait, and only stores after it.
+    pub after_query: bool,
 }
 
 /// Fused `split_q_kv_norm` + `commit`: outputs MXFP8 `qr` and writes packed MXFP8 window keys
@@ -507,6 +513,7 @@ impl Op for SplitQKvNormCommit {
             Arg::Write(a.win_plane),
             Arg::Write(a.pool_kv_plane),
             Arg::Write(a.pool_sc_plane),
+            Arg::from(usize::from(a.after_query)),
         ]);
         arguments
     }
@@ -534,6 +541,7 @@ impl Op for SplitQKvNormCommit {
             win_plane,
             pool_kv_plane,
             pool_sc_plane,
+            after_query,
         ] = listed(Self::NAME, arguments)?;
         Ok(SplitQKvNormCommitArgs {
             q_kv: q_kv.read()?,
@@ -550,6 +558,7 @@ impl Op for SplitQKvNormCommit {
             win_plane: win_plane.write()?,
             pool_kv_plane: pool_kv_plane.write()?,
             pool_sc_plane: pool_sc_plane.write()?,
+            after_query: after_query.integer::<usize>()? != 0,
         })
     }
 }
@@ -583,6 +592,7 @@ fn fused_split<'a>(a: SplitQKvNormCommitArgs<'a>) -> Result<(compute::Module, Ve
             ("yarn", Value::Bool(a.rotation.yarn.is_some())),
             ("ratio", Value::from(a.ratio)),
             ("swizzle_scales", Value::Bool(swizzle_scales)),
+            ("after_query", Value::Bool(a.after_query)),
         ],
     )?;
     let args = vec![

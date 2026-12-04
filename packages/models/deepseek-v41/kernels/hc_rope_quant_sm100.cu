@@ -1524,6 +1524,12 @@ extern "C" __global__ void __launch_bounds__(256) quantize_sm100(
 // offset`, -1 for none), the base's slot of the token's own position, which the base computed
 // from the row's table where its block is writable: the kernel derives no row of its own from
 // the tables, so it writes no block the base did not give the token.
+//
+// `HLSE_AFTER_QUERY` builds the variant launched directly after the fused q-norm `wq_b`
+// (`block_linear_sm100.cu`, op 14), which releases its dependents only after its own wait, so
+// `wq_kv`'s `q_kv` and the step's positions and slots are complete when this kernel starts. It
+// reads them and computes both rows before its wait, while `wq_b` multiplies; only its stores
+// follow the wait.
 extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
     const __nv_bfloat16* __restrict__ q_kv_ptr,
     const __nv_bfloat16* __restrict__ q_norm_ptr,
@@ -1556,6 +1562,16 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
     HLSE_PDL_TRIGGER_AFTER_WAIT();
     static constexpr bool YARN = (HLSE_YARN != 0);
     static constexpr int RATIO = HLSE_RATIO;
+    static constexpr bool AFTER_QUERY = (HLSE_AFTER_QUERY != 0);
+#if HLSE_AFTER_QUERY
+    // Complete when this kernel starts: written before `wq_b`, whose wait precedes its release.
+    HLSE_PDL_UPSTREAM(mxfp8_warp_splitk_sm100, q_kv_ptr);
+    HLSE_PDL_UPSTREAM(mxfp8_warp_splitk_sm100, positions_ptr);
+    HLSE_PDL_UPSTREAM(mxfp8_warp_splitk_sm100, slots_ptr);
+#endif
+    // The pools' projections are step data read only after the wait: the variant that reads
+    // before it serves the layers without a compressor.
+    static_assert(!AFTER_QUERY || RATIO <= 1, "HLSE_AFTER_QUERY serves layers without pools");
     const int64_t tok = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1587,9 +1603,13 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
 
     // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     // The release follows at once, so the dependent's launch and its pre-wait work overlap this
-    // kernel's whole body; the dependent's own wait still waits for this grid to complete.
-    DSV41_PDL_WAIT();
-    DSV41_PDL_RELEASE();
+    // kernel's whole body; the dependent's own wait still waits for this grid to complete. After
+    // the fused `wq_b` the inputs are complete already, and each thread waits (and releases)
+    // directly before its first store instead.
+    if constexpr (!AFTER_QUERY) {
+        DSV41_PDL_WAIT();
+        DSV41_PDL_RELEASE();
+    }
 
     if (warp < 5) {
         const int c8 = tid * 8;
@@ -1633,6 +1653,10 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             pk[j] = dsv41_pack_e4m3x2(y[2 * j] * inv, y[2 * j + 1] * inv);
+        }
+        if constexpr (AFTER_QUERY) {
+            DSV41_PDL_WAIT();
+            DSV41_PDL_RELEASE();
         }
         *reinterpret_cast<uint2*>(qr_codes_ptr + tok * 1280 + c8) =
             *reinterpret_cast<const uint2*>(pk);
@@ -1728,6 +1752,10 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
             const int64_t pg_off = slot % page_size;
             const int64_t row_idx = pg * page_stride + pg_off * width;
 
+            if constexpr (AFTER_QUERY) {
+                DSV41_PDL_WAIT();
+                DSV41_PDL_RELEASE();
+            }
             uint8_t* win_base = reinterpret_cast<uint8_t*>(win_plane_ptr + row_idx + window_off);
             *reinterpret_cast<uint2*>(win_base + c8) = *reinterpret_cast<const uint2*>(pk);
             if ((ktid & 3) == 0) {

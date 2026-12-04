@@ -514,9 +514,11 @@ impl Attention {
         // each started by its predecessor's programmatic release: `wq_kv` releases right after its
         // wait (`wq_b` holds no tensor memory), so `wq_b` streams its weights while `wq_kv` runs
         // and only normalizes, multiplies and stores once `q_kv` is complete; `wq_b` releases the
-        // split right after its own wait, and the split the attention after its. Each kernel's
-        // wait still waits for its predecessor's completion, so the attention reads the split's
-        // KV row and, through the split's wait, `wq_b`'s query.
+        // split right after its own wait, and the split (`after_query`) computes its rows from
+        // the complete `q_kv` while `wq_b` multiplies, then stores them after its own wait and
+        // releases the attention. Each kernel's wait still waits for its predecessor's
+        // completion, so the attention reads the split's KV row and, through the split's wait,
+        // `wq_b`'s query.
         let q_norm_in_wq_b = sm100
             && self.indexer.is_none()
             && compressor.is_none()
@@ -590,6 +592,7 @@ impl Attention {
                 win_plane,
                 pool_kv_plane,
                 pool_sc_plane,
+                after_query: q_norm_in_wq_b,
             };
             if q_norm_in_wq_b {
                 let query = self.wq_b.forward_qnorm(&q_kv, &self.q_norm, self.eps)?;
