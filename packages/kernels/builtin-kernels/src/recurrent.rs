@@ -469,22 +469,21 @@ impl Kernel<GatedDeltaRule> for BuiltinGatedDeltaRule {
 
         contiguous_output(NAME, a.out, &[tokens, value_heads, value_dim], dtype)?;
 
-        // A packed step (`span` zero) of the chunked rule's shapes takes it for every row, whatever
-        // its count: the chunked form for a row of several new tokens, the FP32 recurrence for a
-        // row of one, so each row's numbers follow from its own advance (gdn_chunk.cu). Every
-        // other step, a decode or a verification, runs the recurrence below, and so does a
-        // packed step of other shapes.
-        if per_token == 0
-            && field.span == 0
-            && chunk_fits(
+        // A packed step (`span` zero) takes the chunked rule for every row, whatever its count:
+        // the chunked form for a row of several new tokens, the FP32 recurrence for a row of one,
+        // so each row's numbers follow from its own advance (gdn_chunk.cu). Every other step, a
+        // decode or a verification, runs the recurrence below.
+        if per_token == 0 && field.span == 0 {
+            if !chunk_fits(
                 dtype,
                 key_dim,
                 value_dim,
                 row_stride,
                 [a.query, a.key, a.value],
                 a.out,
-            )
-        {
+            ) {
+                return Err(outside_chunked_rule(NAME, dtype, key_dim, value_dim));
+            }
             let rule = Rule {
                 query: a.query,
                 key: a.key,
@@ -660,6 +659,17 @@ fn chunk_fits(
         && (out.offset() * size).is_multiple_of(4)
 }
 
+/// The error of a packed step whose views the chunked rule does not compute ([`chunk_fits`]).
+fn outside_chunked_rule(operator: &str, dtype: DType, key_dim: usize, value_dim: usize) -> Error {
+    Error::new(format!(
+        "{operator}: a packed step runs the chunked rule, which takes 16-bit activations, \
+         128-wide keys, value heads of whole {CHUNK_BLOCK}-column blocks up to {} columns, rows \
+         of whole 16-byte pieces and an output (and fused norm gate) of 4-byte pairs; these are \
+         {dtype:?} activations, {key_dim}-wide keys and {value_dim}-wide values",
+        CHUNK_BLOCK * MAX_CLUSTER
+    ))
+}
+
 /// Launches the chunked rule of a packed step (gdn_chunk.cu) over views [`chunk_fits`] admits,
 /// whose shapes and strides the caller has checked: one CTA a 32-column block of one value head
 /// of one request, carrying the block's state across the request's chunks; with `norm` the
@@ -738,12 +748,12 @@ fn chunked_rule(
 }
 
 /// Causal depthwise 1-D convolution + gated delta rule + gated output RMS norm. A packed step
-/// (`span` zero) of the chunked rule's shapes runs the convolution and then the chunked rule with
-/// the norm fused, two launches for every token count. A decode or verification of `KeyValue`
+/// (`span` zero) runs the convolution and then the chunked rule with the norm fused, two launches
+/// for every token count; a packed step of views the chunked rule does not compute is an error. A decode or verification of `KeyValue`
 /// steps with `K = V = 128` runs one fused convolution, recurrence and norm kernel, or the
 /// convolution followed by the 8-warp `gdn_recurrent_norm_kernel` (one 256-thread CTA covering
-/// all `V = 128` columns per `(head, request)`); any other step delegates to `GatedDeltaRule` +
-/// `GatedRmsNorm`.
+/// all `V = 128` columns per `(head, request)`); any other decode or verification delegates to
+/// `GatedDeltaRule` + `GatedRmsNorm`.
 struct BuiltinGatedDelta;
 
 impl Kernel<GatedDelta> for BuiltinGatedDelta {
@@ -1031,6 +1041,10 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
             };
             return chunked_rule(rule, &mut matrices, value_rows, Some(norm), a.out);
         }
+        // A packed step runs only as the convolution and the chunked rule with its norm fused.
+        if packed {
+            return Err(outside_chunked_rule(NAME, dtype, key_dim, value_dim));
+        }
 
         if !packed && qkv_ok && z_ok && !value_rows && key_dim == 128 && value_dim == 128 {
             addressable(
@@ -1105,7 +1119,7 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
             }
         }
 
-        // Any other step: the gated delta rule, then the gated RMS norm.
+        // Any other decode or verification: the gated delta rule, then the gated RMS norm.
         let mut core = Tensor::temporary(&[tokens, value_heads, value_dim], dtype);
         call::<GatedDeltaRule>(GatedDeltaRuleArgs {
             query: &query,
