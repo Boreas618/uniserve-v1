@@ -298,6 +298,10 @@ impl crate::runner::Forward for SourceCheckRunner {
     fn graphs(&self) -> &crate::runner::graphs::Graphs {
         &self.graphs
     }
+
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
+        crate::runner::graphs::tests::packages()
+    }
 }
 
 impl crate::runner::Runner for SourceCheckRunner {
@@ -309,7 +313,10 @@ impl crate::runner::Runner for SourceCheckRunner {
         &self,
         graphs: crate::runner::graphs::Graphs,
     ) -> crate::worker::Result<Box<dyn crate::runner::Forward>> {
-        Ok(Box::new(crate::runner::HostForward::new(graphs)))
+        Ok(Box::new(crate::runner::HostForward::new(
+            graphs,
+            crate::runner::graphs::tests::packages(),
+        )))
     }
 
     fn prepare_inputs(

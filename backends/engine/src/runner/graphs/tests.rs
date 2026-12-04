@@ -195,7 +195,6 @@ impl Forward for TinyRunner {
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
-        let _packages = ops::packages::enter(packages());
         let rows = bucket.rows as usize;
         let batch = TokenBatch {
             token_ids: None,
@@ -238,6 +237,10 @@ impl Forward for TinyRunner {
 
     fn graphs(&self) -> &Graphs {
         &self.graphs
+    }
+
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
+        packages()
     }
 }
 
@@ -544,7 +547,6 @@ impl Forward for Writes {
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
-        let _packages = ops::packages::enter(packages());
         let rows = bucket.rows as usize;
         let rows_in = self.graphs.input(0, (rows, 64), DType::BF16)?;
         let mut outputs = Vec::new();
@@ -569,6 +571,10 @@ impl Forward for Writes {
 
     fn graphs(&self) -> &Graphs {
         &self.graphs
+    }
+
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
+        packages()
     }
 }
 

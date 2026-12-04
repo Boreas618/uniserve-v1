@@ -839,7 +839,9 @@ impl MediaRunner {
             // the graphs' page-locked staging buffer, which the stream passed once the call
             // returns.
             self.graphs
-                .run_eager(self.staging, || self.model.call_media(&call))?
+                .run_eager(self.model.packages(), self.staging, || {
+                    self.model.call_media(&call)
+                })?
         };
         self.synchronize()?;
         self.encode_finished(row, computing, &finished)?;
@@ -1095,7 +1097,9 @@ impl MediaRunner {
             // any request), so its eager collectives meet.
             let call = self.computed(bucket)?;
             self.graphs
-                .run_eager(self.staging, || self.model.call_media(&call))?;
+                .run_eager(self.model.packages(), self.staging, || {
+                    self.model.call_media(&call)
+                })?;
             self.synchronize()?;
         }
         for kernel in &first {
@@ -1720,6 +1724,10 @@ impl Forward for MediaRunner {
     fn graphs(&self) -> &Graphs {
         &self.graphs
     }
+
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
+        self.model.packages()
+    }
 }
 
 impl Runner for MediaRunner {
@@ -1728,7 +1736,7 @@ impl Runner for MediaRunner {
     }
 
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
-        Ok(Box::new(HostForward::new(graphs)))
+        Ok(Box::new(HostForward::new(graphs, self.model.packages())))
     }
 
     fn warm(&mut self) -> Result<()> {

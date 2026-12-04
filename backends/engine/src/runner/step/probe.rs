@@ -183,7 +183,8 @@ impl StepRunner {
     /// The step of `bucket` (`Forward::forward`), with the logits of its logits rows, `[logits,
     /// vocabulary]`, projected from the step's hidden states: `(chosen, logits)`. `None` for a
     /// rank whose step computes no row of its own (a dedicated expert rank's join), which takes
-    /// part in the step's collectives alone.
+    /// part in the step's collectives alone. It runs through graphs that entered the model's
+    /// packages ([`Forward::packages`]): `Graphs::run_shadow_eager` or `Graphs::profile_with`.
     ///
     /// # Errors
     ///
@@ -194,8 +195,6 @@ impl StepRunner {
             return Ok(None);
         };
 
-        // The projection resolves its calls in the model's modules, as the step's do.
-        let _packages = ops::packages::enter(self.model.packages());
         let logits_rows = self.column(Column::LogitsRows, bucket.logits() as usize)?;
         let selected = hidden.index_select(&logits_rows, 0)?;
         let logits = self.model.compute_logits(&selected)?;
@@ -227,7 +226,9 @@ impl StepRunner {
         };
         let graphs = Forward::graphs(profiled.as_ref());
         for bucket in buckets {
-            graphs.profile_with(bucket, || profiled.shadow_forward(bucket).map(drop))?;
+            graphs.profile_with(bucket, Forward::packages(profiled.as_ref()), || {
+                profiled.shadow_forward(bucket).map(drop)
+            })?;
         }
         Ok(ShadowProfile {
             profiles: graphs.profiles(),

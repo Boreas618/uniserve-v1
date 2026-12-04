@@ -444,14 +444,21 @@ pub trait Runner: Forward {
         let _ = number;
     }
 
-    /// Switches to the shape generation `number` prepared, whole: the runner serves it from its
-    /// next step on, its graphs counting what the serving graphs counted
-    /// ([`Graphs::take_over`]), and keeps the shape that served until the generation commits or
-    /// rolls back. Returns whether it switched: `false` for a runner that prepared no shape.
+    /// Switches to the shape generation `number` prepared, whole: the serving graphs end their
+    /// pairing with the generation, which switched nothing of theirs ([`Graphs::rollback`]), the
+    /// runner serves the shape from its next step on, its graphs counting what the serving graphs
+    /// counted ([`Graphs::take_over`]), and it keeps the shape that served until the generation
+    /// commits or rolls back. Returns whether it switched: `false` for a runner that prepared no
+    /// shape.
+    ///
+    /// A switch that fails before the shape serves leaves the runner as it was: the shape stays
+    /// prepared and the serving graphs paired with the generation, so a rollback of the
+    /// generation ([`Runner::rollback_shape`], then [`Graphs::rollback`]) gives it back.
     ///
     /// # Errors
     ///
-    /// A shape prepared for another generation, or a device that cannot be waited for.
+    /// A shape prepared for another generation, what the serving shape's work before the switch
+    /// fails with, or a device that cannot be waited for.
     fn switch_shape(&mut self, number: u64) -> Result<bool> {
         let _ = number;
         Ok(false)
@@ -648,12 +655,14 @@ pub trait Runner: Forward {
 /// bucket, so its capture thread is passed none.
 pub struct HostForward {
     graphs: Graphs,
+    /// The packages of the runner's model ([`Forward::packages`]).
+    packages: std::sync::Arc<dyn ops::Packages>,
 }
 
 impl HostForward {
-    /// The instance over `graphs`.
-    pub const fn new(graphs: Graphs) -> Self {
-        Self { graphs }
+    /// The instance over `graphs`, of the runner whose model's packages are `packages`.
+    pub fn new(graphs: Graphs, packages: std::sync::Arc<dyn ops::Packages>) -> Self {
+        Self { graphs, packages }
     }
 }
 
@@ -676,6 +685,10 @@ impl Forward for HostForward {
 
     fn graphs(&self) -> &Graphs {
         &self.graphs
+    }
+
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
+        std::sync::Arc::clone(&self.packages)
     }
 }
 

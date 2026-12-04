@@ -213,7 +213,31 @@ pub trait Forward: Send {
     /// The graphs the forward computes under: the runner's, which the worker replays, switches
     /// and releases at a batch boundary, or the graphs of a capture instance.
     fn graphs(&self) -> &Graphs;
+
+    /// The packages the forward's operator calls resolve their kernels in: the modules of the
+    /// model it computes with, which its graphs enter around every computation they run of it
+    /// ([`computing`]), its base's own operators (a step's inputs, its commit, a copy) included.
+    fn packages(&self) -> Arc<dyn ops::Packages>;
 }
+
+/// Runs `compute` with `packages` entered, under `context` installed on this thread: how graphs
+/// run every computation, a runner's forward or an eager closure, so that no path that computes
+/// through them can leave the model's packages out. `None` runs `compute` under the context the
+/// thread has installed (graphs that hold no device).
+fn computing<T>(
+    context: Option<&Context>,
+    packages: Arc<dyn ops::Packages>,
+    compute: impl FnOnce() -> T,
+) -> T {
+    let _packages = ops::packages::enter(packages);
+    let _context = context.map(Context::enter);
+    compute()
+}
+
+/// The least page-locked staging an eager run is lent ([`Graphs::run_eager`]): room for the host
+/// values of a closure that computes over a few index ranges and constants, such as the settle of
+/// the request slots' state rings, so no eager computation runs without an input buffer.
+pub const EAGER_STAGING: usize = 1 << 20;
 
 /// The device bytes a probe of the warm-up's instantiation measures at least before it stops
 /// ([`Graphs::probe`]): many times the 2 MiB chunks the driver's memory grows by, so that the
@@ -276,7 +300,7 @@ pub struct Graphs {
     /// Optional local-group spin barrier aligning TP ranks immediately before `cuGraphLaunch`.
     launch_barrier: RefCell<Option<Arc<LaunchBarrier>>>,
     /// The page-locked buffer eager forwards stage their host values through
-    /// ([`Graphs::run_eager`]): allocated by the first forward that stages and kept for the
+    /// ([`Graphs::run_eager`]): allocated by the first eager run and kept for the
     /// later ones, so serving allocates no page-locked memory a call.
     eager_staging: RefCell<Option<Arc<platform::PinnedBuffer>>>,
     /// The device arena the forwards address by index, whose held extent each launch leases
@@ -769,11 +793,13 @@ impl Graphs {
     /// it writes ([`Graphs::written_layouts`]), whose differences a per-operator comparison
     /// computes.
     fn profile(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<Table> {
-        self.profile_with(bucket, || runner.forward(bucket).map(|_| ()))
+        self.profile_with(bucket, runner.packages(), || {
+            runner.forward(bucket).map(|_| ())
+        })
     }
 
     /// Profiles `bucket` by running `run` under the meta profile context, which the generation
-    /// these graphs serve keys: its launches are `bucket`'s launch table, its input copies its
+    /// these graphs serve keys, with `packages` entered ([`computing`]): its launches are `bucket`'s launch table, its input copies its
     /// copies, and the layouts it writes join [`Graphs::written_layouts`]. The resident shadow
     /// sandbox profiles its probe steps this way, each a whole step and its logits
     /// (`StepRunner::shadow_forward`), so every kernel the step launches is resolved.
@@ -784,6 +810,7 @@ impl Graphs {
     pub(crate) fn profile_with(
         &self,
         bucket: &Bucket,
+        packages: Arc<dyn ops::Packages>,
         run: impl FnOnce() -> Result<()>,
     ) -> Result<Table> {
         // The meta context keys every launch against the generation these graphs serve, so a
@@ -792,10 +819,7 @@ impl Graphs {
         self.profile.set_kernels(kernels);
         self.profile.reset();
         self.profile.record_launches();
-        let forward = {
-            let _guard = self.profile.enter();
-            run()
-        };
+        let forward = computing(Some(&self.profile), packages, run);
         let (table, _, shadow) = shadowed(self.profile.take_launches());
         let copies = self.profile.take_input_copies();
         forward?;
@@ -1084,8 +1108,9 @@ impl Graphs {
         let mut held = self.launch_leases(cuda);
         held.join(copied)?;
         let outputs = bracket(&cuda.stream, step, || {
-            let _guard = cuda.launching.enter();
-            runner.forward(bucket)
+            computing(Some(&cuda.launching), runner.packages(), || {
+                runner.forward(bucket)
+            })
         });
         drop(held);
         let outputs = outputs?;
@@ -1103,62 +1128,60 @@ impl Graphs {
     }
 
     /// Runs an uncaptured closure eagerly under this graph runner's launching context and stream
-    /// (falling back to direct execution when these graphs hold no device). When `staging_bytes`
-    /// is positive, lends the graphs' page-locked staging buffer of at least that many bytes for
-    /// async host-to-device copies and synchronizes the stream before it returns, so the next
-    /// forward may reuse the buffer.
+    /// (falling back to direct execution when these graphs hold no device), with `packages`, the
+    /// modules of the model the runner computes with, entered ([`computing`]). Every eager run is
+    /// lent the graphs' page-locked staging buffer, of at least `staging_bytes` and at least
+    /// [`EAGER_STAGING`] bytes, through which the closure's host values (a constant tensor, an
+    /// index range) reach the device, and the stream is synchronized before this returns, so the
+    /// next run reuses the buffer whole. A closure that stages more than [`EAGER_STAGING`] states
+    /// its peak in `staging_bytes`.
     pub fn run_eager<T>(
         &self,
+        packages: Arc<dyn ops::Packages>,
         staging_bytes: usize,
         f: impl FnOnce() -> nn::Result<T>,
     ) -> Result<T> {
         let Ok(cuda) = self.cuda() else {
-            return f().map_err(Error::from);
+            return computing(None, packages, f).map_err(Error::from);
         };
         // The staging buffer outlives the forward: a page-locked allocation of a call's
         // staging peak costs far more than the call's copies (a second for gigabytes), so it is
-        // made once, at the first forward that stages, and grown only for a larger peak. The
-        // stream is synchronized before this returns, so the next forward reuses it whole.
+        // made once, at the first eager run, and grown only for a larger peak. The stream is
+        // synchronized before this returns, so the next run reuses it whole.
+        let staging_bytes = staging_bytes.max(EAGER_STAGING);
         let mut staging = self.eager_staging.borrow_mut();
-        if staging_bytes > 0
-            && staging
-                .as_ref()
-                .is_none_or(|held| held.len() < staging_bytes)
-        {
-            *staging = None;
-            *staging = Some(Arc::new(platform::PinnedBuffer::new(
-                cuda.stream.device(),
-                staging_bytes,
-            )?));
-        }
-        let pinned = staging.as_ref().filter(|_| staging_bytes > 0);
-        if let Some(buf) = pinned {
-            // SAFETY: `buf` stays alive and exclusively owned by this context until the stream
-            // synchronizes below and the buffer pointer is cleared; the copies from it hold its
-            // lease.
-            unsafe {
-                cuda.launching
-                    .set_input_buffer(buf.as_ptr(), buf.len() as u64, Some(buf.lease()))
-            }?;
-        }
+        let buf = match staging.as_ref() {
+            Some(held) if held.len() >= staging_bytes => Arc::clone(held),
+            _ => {
+                *staging = None;
+                let made = Arc::new(platform::PinnedBuffer::new(
+                    cuda.stream.device(),
+                    staging_bytes,
+                )?);
+                *staging = Some(Arc::clone(&made));
+                made
+            }
+        };
+        // SAFETY: `buf` stays alive and exclusively owned by this context until the stream
+        // synchronizes below and the buffer pointer is cleared; the copies from it hold its
+        // lease.
+        unsafe {
+            cuda.launching
+                .set_input_buffer(buf.as_ptr(), buf.len() as u64, Some(buf.lease()))
+        }?;
         cuda.launching.reset();
         let held = self.launch_leases(cuda);
-        let out = {
-            let _guard = cuda.launching.enter();
-            f().map_err(Error::from)
-        };
+        let out = computing(Some(&cuda.launching), packages, f).map_err(Error::from);
         drop(held);
         // The forward is stated before the synchronize below, which observes it.
         cuda.traced_forward()?;
-        if pinned.is_some() {
-            let synced = cuda.stream.synchronize();
-            // SAFETY: null withdraws the staging buffer once all copies completed.
-            unsafe {
-                cuda.launching
-                    .set_input_buffer(std::ptr::null_mut(), 0, None)
-            }?;
-            synced?;
-        }
+        let synced = cuda.stream.synchronize();
+        // SAFETY: null withdraws the staging buffer once all copies completed.
+        unsafe {
+            cuda.launching
+                .set_input_buffer(std::ptr::null_mut(), 0, None)
+        }?;
+        synced?;
         cuda.done.record(&cuda.stream)?;
         out
     }
@@ -1368,10 +1391,9 @@ impl Graphs {
         rehearsal.set_kernels(Arc::clone(kernels));
         self.lend_values(&rehearsal, slot)?;
 
-        let rehearsed = {
-            let _guard = rehearsal.enter();
+        let rehearsed = computing(Some(&rehearsal), runner.packages(), || {
             runner.forward(bucket)
-        };
+        });
 
         // The forward's copies read the slot, and its kernels the memory: both are free once the
         // stream ran what the forward issued, whether it ran to its end or not. Preserve any
@@ -1458,8 +1480,7 @@ impl Graphs {
         // launching context's, and takes its graph breaks.
         let backend = backend(&cuda.stream)?;
         let began = Instant::now();
-        let captured = {
-            let _guard = cuda.launching.enter();
+        let captured = computing(Some(&cuda.launching), runner.packages(), || {
             // The memory trace names the arena views this capture takes by the graph.
             let _traced = platform::trace::capture(
                 cuda.stream.device().0,
@@ -1479,7 +1500,7 @@ impl Graphs {
                     ));
                 runner.forward(bucket)
             })
-        };
+        });
         let capture = began.elapsed();
         cuda.launching.set_profiler(None);
 
@@ -1559,10 +1580,9 @@ impl Graphs {
         cuda.launching.set_kernels(kernels);
         cuda.launching.reset();
         cuda.launching.set_profiler(Some(watch));
-        let result = {
-            let _guard = cuda.launching.enter();
+        let result = computing(Some(&cuda.launching), runner.packages(), || {
             run(&cuda.stream)
-        };
+        });
         cuda.launching.set_profiler(None);
         cuda.launching.set_kernels(serving);
         cuda.launching.set_expert_load(load);
@@ -1628,10 +1648,9 @@ impl Graphs {
         cuda.launching.set_kernels(candidate);
         cuda.launching.set_comparison(Some(Arc::clone(comparison)));
         cuda.launching.reset();
-        let outputs = {
-            let _guard = cuda.launching.enter();
+        let outputs = computing(Some(&cuda.launching), runner.packages(), || {
             runner.forward(bucket)
-        };
+        });
         cuda.launching.set_comparison(None);
         cuda.launching.set_kernels(held);
         cuda.launching.set_expert_load(load);
@@ -1685,10 +1704,7 @@ impl Graphs {
             context.record_launches();
         }
 
-        let forward = {
-            let _guard = context.enter();
-            runner.forward(bucket)
-        };
+        let forward = computing(Some(context), runner.packages(), || runner.forward(bucket));
 
         let (table, prints, shadow) = match record {
             true => shadowed(context.take_launches()),

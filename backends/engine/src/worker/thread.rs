@@ -1665,14 +1665,13 @@ impl Thread {
             }
         }
 
-        // A runner that prepared a shape switches to it whole: its serving graphs end the
-        // pairing, which switched nothing, and the shape's graphs serve.
+        // A runner that prepared a shape switches to it whole (`Runner::switch_shape`, which ends
+        // its serving graphs' pairing with the generation), and the shape's graphs serve.
         for runner in &mut self.runners {
             if runner
                 .reshaped()
                 .is_some_and(|(shaped, _)| shaped == number)
             {
-                runner.graphs().rollback(number)?;
                 runner.switch_shape(number)?;
             } else {
                 runner.graphs().switch(number)?;

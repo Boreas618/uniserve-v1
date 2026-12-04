@@ -256,7 +256,6 @@ impl Forward for TinyRunner {
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
-        let _packages = ops::packages::enter(device::packages());
         let rows = bucket.rows as usize;
         let ids = self.column(IDS, rows, DType::U32)?;
         let batch = token_batch(
@@ -284,6 +283,10 @@ impl Forward for TinyRunner {
 
     fn graphs(&self) -> &Graphs {
         &self.graphs
+    }
+
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
+        device::packages()
     }
 }
 
@@ -524,7 +527,6 @@ impl Forward for Copies {
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
-        let _packages = ops::packages::enter(device::packages());
         let rows = bucket.rows as usize;
         let ids = self.graphs.input(IDS, rows, DType::U32)?;
         let value = Tensor::from_vec(vec![self.value.get(); rows], rows, &Device::Cpu)?
@@ -540,6 +542,10 @@ impl Forward for Copies {
 
     fn graphs(&self) -> &Graphs {
         &self.graphs
+    }
+
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
+        device::packages()
     }
 }
 

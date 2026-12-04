@@ -129,8 +129,8 @@ impl ContentState {
         let payload = Tensor::from_slice(&[] as &[u8], 0, &Device::Cpu)?;
         let context = ops::Context::meta(None);
         context.set_kernels(Arc::clone(generation));
+        // The encode is a call of the model, which resolves its operators in the model's modules.
         let _guard = context.enter();
-        let _packages = ops::packages::enter(model.packages());
         context.record_launches();
         model.encode_content(&payload, &field_views)?;
         let keys = context
@@ -313,8 +313,7 @@ impl ContentState {
             .saturating_mul(2)
             .saturating_add(4 * 1024 * 1024)
             .next_multiple_of(4096);
-        graphs.run_eager(staging_bytes, || {
-            let _packages = ops::packages::enter(model.packages());
+        graphs.run_eager(model.packages(), staging_bytes, || {
             model.encode_content(&payload, &views)
         })?;
         let mut issued = platform::Issued::new(stream);

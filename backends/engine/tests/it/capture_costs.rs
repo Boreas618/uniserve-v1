@@ -150,7 +150,6 @@ impl Forward for LayeredRunner {
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
-        let _packages = ops::packages::enter(device::packages());
         let ids = self.graphs.input(0, bucket.rows as usize, DType::U32)?;
         Ok(vec![self.model.forward(&ids)?])
     }
@@ -162,6 +161,10 @@ impl Forward for LayeredRunner {
 
     fn graphs(&self) -> &Graphs {
         &self.graphs
+    }
+
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
+        device::packages()
     }
 }
 
