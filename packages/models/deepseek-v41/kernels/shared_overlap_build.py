@@ -1,8 +1,9 @@
 """Build module for DeepSeek-V4.1's overlapped shared expert on SM100.
 
 One native module (`shared_overlap_sm100.cu`):
-- PDL non-TMEM MXFP8 `SharedUpSwigluQuant` (`m16`) and `SharedDown -> FP32`
-  (`m16`, `m32`) for `tokens <= 64` (BS=1..16);
+- PDL non-TMEM MXFP8 `SharedUpSwigluQuant` and `SharedDown -> FP32` streamed by
+  TMA through few whole-SM CTAs for `tokens <= 48` (beside the routed 8-row
+  chain), and the `cp.async` `m16` / `m32` forms for `49 <= tokens <= 64`;
 - PDL few-SM (`<= 20` CTAs) `tcgen05` MXFP8 `SharedUpSwigluQuant` (`18` CTAs) +
   `SharedDown -> FP32 shared_out` (`20` CTAs) for `65 <= tokens <= 128` (BS=32,
   `phase = 0`) and `SharedDown`-only (`phase = 3`) for `129 <= tokens <= 256`
