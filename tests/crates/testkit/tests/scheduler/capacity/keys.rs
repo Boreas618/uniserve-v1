@@ -648,3 +648,81 @@ fn a_clone_given_up_at_its_bound_is_a_miss_the_request_computes() {
     );
     assert_eq!(harness.tokens(id).len(), 20, "it continues its budget");
 }
+
+/// A clone the pool answers `Shortage` (no room for the copy's page) took no page and leaves the
+/// tail cached: the resumed request, which formed no step meanwhile, gives way, is resumed once
+/// its group has room, maps and clones the tail again, and runs on to its budget.
+#[test]
+fn a_clone_short_of_room_is_asked_again_when_the_request_resumes() {
+    let mut harness = Deployment::tokens().build();
+    let id = harness.submit(token(1, 6, 20));
+    let (_, generated, _) = migrate(&mut harness, id, 5);
+    harness.run(5);
+    // The first clone finds no room; the pool has room for the ones after it.
+    let shorted = std::cell::Cell::new(false);
+    harness
+        .pool
+        .short(move |request| matches!(request, Request::Clone { .. }) && !shorted.replace(true));
+
+    let (events, requests) = resume(&mut harness, id, generated);
+    assert!(
+        matches!(events.last(), Some(Event::Finished { .. })),
+        "{events:?}"
+    );
+    let clones = requests
+        .iter()
+        .filter(|request| matches!(request, Request::Clone { .. }))
+        .count();
+    assert_eq!(
+        clones, 2,
+        "the tail is cloned again once the request resumes"
+    );
+    assert_eq!(harness.tokens(id).len(), 20, "it continues its budget");
+    harness.settle(100);
+    assert_eq!(harness.held(), 0);
+}
+
+/// A resumed request whose admission map is a miss (its full blocks were evicted while its pin
+/// waited) while the clone of its tail is still copying gives back what it holds only once the
+/// copy ended: no `Release` of the tail's position overtakes the copy that fills it, so the pool
+/// accepts every release, the executor's tables never take the clone's page after its release,
+/// and the request runs on to its budget.
+#[test]
+fn a_map_missed_during_a_clone_gives_its_tail_back_after_the_copy() {
+    // Seven blocks of four positions: the second request's growth evicts the cached full blocks
+    // the resumed request's pin names.
+    let mut harness = Deployment::tokens().kv_units(7).build();
+    let id = harness.submit(token(1, 6, 20));
+    let (_, generated, _) = migrate(&mut harness, id, 5);
+    harness.run(5);
+    let growing = harness.submit(token(2, 12, 30));
+    let (events, requests) = resume(&mut harness, id, generated);
+
+    assert!(
+        matches!(events.last(), Some(Event::Finished { .. })),
+        "{events:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| matches!(request, Request::Clone { .. })),
+        "the tail is cloned"
+    );
+    let refused: Vec<_> = harness
+        .responses()
+        .into_iter()
+        .filter(|(request, completion)| {
+            matches!(request, Request::Release { .. })
+                && matches!(completion, Completion::Refused { .. })
+        })
+        .collect();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(harness.tokens(id).len(), 20, "it continues its budget");
+    harness.settle(300);
+    assert!(
+        matches!(harness.terminal(growing), Some(Event::Finished { .. })),
+        "{}",
+        harness.summary()
+    );
+    assert_eq!(harness.held(), 0);
+}
