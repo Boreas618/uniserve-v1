@@ -48,6 +48,12 @@ pub struct Blocks {
     /// `u32::MAX` for none, as `prepare_inputs` stated it for the step in progress; `None`
     /// outside a step.
     pub slots: Option<Tensor>,
+    /// `[layers, tokens, entry]` F32 of each field stored in E4M3, in the fields' order, in a step
+    /// of a stride above one: the step's entries, each token's unquantized entry of every layer,
+    /// which the field's writer keeps for the step's drafts and the commit writes the standing
+    /// ones from (`hlse::progress::CommitEntries`); `None` for every other field, and empty
+    /// outside such a step.
+    pub entries: Vec<Option<Tensor>>,
 }
 
 impl Blocks {
@@ -69,6 +75,7 @@ impl Blocks {
             scales,
             workspace,
             slots: None,
+            entries: Vec::new(),
         }
     }
 
@@ -101,6 +108,7 @@ impl Blocks {
             tables: self.tables.index_select(rows, 1)?,
             writable: self.writable.index_select(rows, 0)?,
             slots: None,
+            entries: Vec::new(),
             ..self.clone()
         })
     }
@@ -124,6 +132,16 @@ impl Blocks {
                 .as_ref()
                 .map(|slots| slots.narrow(1, tokens.start, tokens.len()))
                 .transpose()?,
+            entries: self
+                .entries
+                .iter()
+                .map(|entries| {
+                    entries
+                        .as_ref()
+                        .map(|entries| entries.narrow(1, tokens.start, tokens.len()))
+                        .transpose()
+                })
+                .collect::<std::result::Result<_, _>>()?,
             ..self.clone()
         })
     }
@@ -235,6 +253,40 @@ impl Blocks {
             .map(|scales| narrowed(&scales))
             .transpose()?;
         Ok((view, written, scale))
+    }
+
+    /// Layer `layer`'s step entries of field `name` ([`Blocks::entries`]), `[tokens, ..extents]`
+    /// F32; `None` for a field not stored in E4M3 or outside a step of a stride above one.
+    ///
+    /// # Errors
+    ///
+    /// A field the context does not declare, or a layer it does not keep.
+    pub fn step_entries(&self, layer: usize, name: &str) -> Result<Option<Tensor>> {
+        let index = self
+            .layout
+            .parts
+            .iter()
+            .position(|part| part.name == name)
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "the appended context {} keeps no field `{name}`",
+                    self.layout.name
+                ))
+            })?;
+        let Some(Some(entries)) = self.entries.get(index) else {
+            return Ok(None);
+        };
+        if layer >= self.layers() {
+            return Err(Error::Invalid(format!(
+                "the appended context {} keeps {} layers, not layer {layer}",
+                self.layout.name,
+                self.layers()
+            )));
+        }
+        let part = &self.layout.parts[index];
+        let tokens = entries.dims()[1];
+        let shape = [&[tokens][..], part.dims.as_slice()].concat();
+        Ok(Some(entries.get(layer)?.reshape(shape.as_slice())?))
     }
 
     /// Whether field `name` is stored in E4M3.

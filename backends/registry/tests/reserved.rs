@@ -82,7 +82,13 @@ fn refused(loaded: registry::Result<Registry>) -> String {
 /// and the reason names the path.
 #[test]
 fn a_deployment_registers_no_kernel_at_a_path_of_the_base_accounts() {
-    let builtins = ["prepare_inputs", "commit", "compact_entries", "copy_pages"];
+    let builtins = [
+        "prepare_inputs",
+        "commit",
+        "compact_entries",
+        "commit_entries",
+        "copy_pages",
+    ];
     for path in ["commit", "commit/fast", "prepare_inputs", "copy_pages/bf16"] {
         let reason = refused(load(&builtins, &[path]));
         assert!(reason.contains(&format!("`{path}`")), "{reason}");

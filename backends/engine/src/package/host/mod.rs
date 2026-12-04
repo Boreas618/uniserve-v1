@@ -429,9 +429,9 @@ impl<const N: usize> Lending<N> {
 
 /// `hlse::context::Pages`: the field's entries, its block scales and written flags
 /// (writable), the rows' tables, lengths, span offsets and query counts and the tokens' slots
-/// (read-only), the kernel workspace (writable), and the writable bits of the rows' tables
+/// (read-only), the kernel workspace (writable), the writable bits of the rows' tables
 /// (read-only), by which a kernel that places a token itself writes only a block the step
-/// may write.
+/// may write, and the step's entries of a verification's drafts (writable).
 ///
 /// The entries, scales and flags are each one tensor over every block of the pool, shared
 /// blocks included, lent writable whole: a kernel writes a token's entry at the slot
@@ -439,7 +439,7 @@ impl<const N: usize> Lending<N> {
 /// no per-block access. Which blocks a write reaches is bounded by the slots the base computes
 /// (read-only here) and by the kernel; the only device-level protection of shared blocks is
 /// the pool's read-only mapping of the value plane (`memory::pool::planes`).
-pub(crate) const PAGES: Lending<10> = Lending {
+pub(crate) const PAGES: Lending<11> = Lending {
     access: [
         Access::Write,
         Access::Write,
@@ -451,6 +451,7 @@ pub(crate) const PAGES: Lending<10> = Lending {
         Access::Read,
         Access::Write,
         Access::Read,
+        Access::Write,
     ],
 };
 

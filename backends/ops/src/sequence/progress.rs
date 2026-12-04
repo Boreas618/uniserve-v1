@@ -274,6 +274,67 @@ impl Op for CompactEntries {
     type Args<'a> = CompactEntriesArgs;
 }
 
+/// The arguments of `commit_entries`, in the order of `hlse::progress::CommitEntriesArgs`.
+#[derive(Clone, ops::Args)]
+#[listed]
+pub struct CommitEntriesArgs {
+    /// One appended context's E4M3 fields of every layer, layer by layer, each a
+    /// `[units, page, entry]` view addressed by cache slot: written in place.
+    #[written]
+    pub views: Vec<Operand>,
+    /// `[units]` f32 of each view: its blocks' scales.
+    #[written]
+    pub scales: Vec<Operand>,
+    /// `[tokens, entry]` f32 of each view: the step's unquantized entries of its field and layer.
+    pub entries: Vec<Operand>,
+    /// `[units]` u8: the blocks' written flags.
+    #[written]
+    pub written: Operand,
+    /// `[rows, 6]` u32: the step's [`PrepareArgs::rows`] (slot, first token, count).
+    pub rows: Operand,
+    /// `[layers, tokens]` u32: the context's cache slot of each token of the step in each layer.
+    pub slots: Operand,
+    /// `[rows]` u32: the tokens each row commits ([`CommitArgs::committed`]).
+    pub committed: Operand,
+    /// `[tokens]` i32: the step token whose entry each position takes
+    /// ([`CommitArgs::cache_from`]), −1 for its own.
+    pub from: Operand,
+}
+
+/// Write the standing drafts of one appended context's E4M3 fields from the step's entries.
+pub struct CommitEntries;
+
+impl Op for CommitEntries {
+    const NAME: &'static str = "commit_entries";
+
+    type Args<'a> = CommitEntriesArgs;
+}
+
+/// The arguments of `kept_entries`, in the order of `hlse::progress::KeptEntriesArgs`.
+#[derive(Clone, ops::Args)]
+#[listed]
+pub struct KeptEntriesArgs {
+    /// One layer's pages of an appended context's field, `[units, page, ..extents]` in the element
+    /// type the cache stores it in: read for its shape and type only.
+    pub pages: Operand,
+    /// `[1, ..extents]` in the element type the field's rows are written from: read for its type
+    /// only.
+    pub rows: Operand,
+    /// `[1]` u8: 1 when the field's writer keeps a verification's drafts in the step's entries
+    /// (`commit_entries`), 0 when it writes them final.
+    #[written]
+    pub kept: Operand,
+}
+
+/// Whether the writer of an appended context's field keeps a verification's drafts.
+pub struct KeptEntries;
+
+impl Op for KeptEntries {
+    const NAME: &'static str = "kept_entries";
+
+    type Args<'a> = KeptEntriesArgs;
+}
+
 #[cfg(test)]
 mod tests {
     use platform::DevicePtr;
