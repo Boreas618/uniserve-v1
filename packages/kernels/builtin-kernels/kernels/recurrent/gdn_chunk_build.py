@@ -107,9 +107,6 @@ def _outputs(request):
                 "segment_tokens": "i32",
             }
         )
-    # The model parameters the kernel reads before `griddepcontrol.wait`,
-    # which no kernel of a step writes.
-    constant = ["a_log_ptr", "dt_bias_ptr"]
     if norm:
         signature.update(
             {
@@ -120,14 +117,12 @@ def _outputs(request):
                 "sigmoid_gate": "i32",
             }
         )
-        constant.append("norm_weight_ptr")
     kernel = cuda.Kernel(
         name="gdn_chunk_kernel",
         warps=4,
         signature=signature,
         shared=OUTPUT_SHARED,
         pdl=True,
-        constant=constant,
         num_ctas=value_dim // BLOCK_V if norm else 1,
     )
     return definitions, kernel
@@ -165,7 +160,6 @@ def _transfer(request):
         signature=signature,
         shared=STATE_SHARED,
         pdl=True,
-        constant=["a_log_ptr", "dt_bias_ptr"],
     )
     return definitions, kernel
 
