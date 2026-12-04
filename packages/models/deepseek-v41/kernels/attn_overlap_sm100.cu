@@ -1856,6 +1856,348 @@ __global__ void __launch_bounds__(512, 2) select_candidate_blocks_blkmax_aux_sm1
   ATTN_OVL_PDL_RELEASE();
 }
 
+// ---------------------------------------------------------------------------
+// 4. Cluster full top-k `select_topk_full_cluster_sm100` (`op=2` at 1-8 query rows)
+// ---------------------------------------------------------------------------
+//
+// The full top-k's selection, computed by a 16-CTA cluster per query row instead of one CTA:
+// every key above the k-th largest score and, of the keys equal to it, the lowest columns, written
+// as the row's ascending columns; a row with at most k visible keys gets its identity row (-1 past
+// the keys). That is exactly what `select_topk_full_blkmax_aux_sm100` selects through its block
+// maxima (a block holding a selected key always ranks among the k best blocks, since blocks are
+// contiguous columns and block ties go to the lowest block), so the two are equal bit for bit.
+//
+// The select is the radix select of sgl-nvidia-mega's fused candidate consumer
+// (`sm103/attention/src/reindex_select.cu` @c77ff2e, ported as `reindex_select_sm100.cu`), applied
+// to the scores the full indexer wrote: the row's visible keys are cut into 16 equal contiguous
+// slices, CTA r reading slice r (contiguous columns a thread) from L2 once per pass. Each radix
+// round (8 bits, from the top) histograms
+// the keys matching the earlier rounds' pivots, and every CTA sends its histogram into its slot of
+// every CTA's round buffer with st.async; each CTA then sums the 16 sources and finds the bin
+// holding the k-th largest key, so all CTAs agree on the pivot without a leader. The rounds stop
+// at the first pivot bin taken whole (at most four for 32-bit keys). Because each CTA keeps every
+// source CTA's counts, it knows the keys above the pivot and equal to it in every CTA before it,
+// and writes its selected columns at their final ascending positions with no further exchange.
+// Histogram adds are warp-aggregated: round 0 sees nearly every key in one or two bins.
+//
+// PDL: the scores, positions and slots are written by the step, so all of them are read after the
+// grid-dependency wait; the round barriers and the cluster arrival come before it.
+
+constexpr uint32_t kFtCluster = 16;
+constexpr uint32_t kFtThreads = 512;
+constexpr uint32_t kFtWarps = kFtThreads / 32;
+constexpr uint32_t kFtBins = 256;
+constexpr uint32_t kFtRounds = 4;
+constexpr uint32_t kFtGroups = kFtBins / 4;  // 16-byte words of a histogram message
+constexpr uint32_t kFtTopK = 512;
+constexpr uint32_t kFtMaxRows = 8;  // rows * kFtCluster CTAs within one wave
+constexpr uint32_t kFtNoPivot = 0xFFFFFFFFu;
+static_assert(kFtThreads >= kFtCluster * 16, "16 lanes per source CTA");
+static_assert(kFtThreads >= kFtBins, "one bin per thread");
+
+struct FtSmem {
+  alignas(16) uint32_t hist_local[kFtRounds][kFtBins];
+  alignas(16) uint32_t hist[kFtRounds][kFtCluster][kFtBins];  // [round][source CTA], st.async
+  uint32_t above[kFtCluster];  // per source CTA: keys above the pivot
+  uint32_t equal[kFtCluster];  // and equal to it
+  uint32_t scan[kFtWarps];
+  uint32_t pivot[kFtRounds];  // bin | keys of it to take << 8
+  uint32_t whole[kFtRounds];  // the pivot bin is taken whole
+  alignas(8) uint64_t round_full[kFtRounds];
+};
+
+__device__ __forceinline__ uint32_t ft_smem_addr(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ uint32_t ft_cluster_rank() {
+  uint32_t r;
+  asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
+  return r;
+}
+
+__device__ __forceinline__ void ft_cluster_arrive() {
+  asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+}
+
+__device__ __forceinline__ void ft_cluster_wait() {
+  asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+
+// The address of `local`'s counterpart in cluster CTA `rank`'s shared memory
+__device__ __forceinline__ uint32_t ft_remote_addr(const void* local, uint32_t rank) {
+  uint32_t r;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(ft_smem_addr(local)), "r"(rank));
+  return r;
+}
+
+__device__ __forceinline__ void ft_st_async4(uint32_t addr, uint4 v, uint32_t bar) {
+  asm volatile(
+      "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1, %2, %3, %4}, [%5];" ::"r"(addr),
+      "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "r"(bar)
+      : "memory");
+}
+
+__device__ __forceinline__ void ft_mbar_init(uint64_t* bar, uint32_t count) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(ft_smem_addr(bar)), "r"(count) : "memory");
+}
+
+__device__ __forceinline__ void ft_mbar_arrive_expect_tx(uint64_t* bar, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(ft_smem_addr(bar)), "r"(bytes)
+               : "memory");
+}
+
+__device__ __forceinline__ void ft_mbar_wait_cluster(uint64_t* bar, uint32_t phase) {
+  asm volatile(
+      "{\n\t.reg .pred p;\n\t"
+      "WAIT_%=:\n\t"
+      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
+      "@!p bra WAIT_%=;\n\t}" ::"r"(ft_smem_addr(bar)),
+      "r"(phase)
+      : "memory");
+}
+
+// Exclusive prefix over the CTA in thread order; *total gets the sum
+__device__ __forceinline__ uint32_t ft_block_exclusive_scan(uint32_t v, uint32_t* scratch, uint32_t* total) {
+  const uint32_t lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  uint32_t inc = v;
+#pragma unroll
+  for (uint32_t o = 1; o < 32; o <<= 1) {
+    const uint32_t t = __shfl_up_sync(0xFFFFFFFFu, inc, o);
+    if (lane >= o) inc += t;
+  }
+  if (lane == 31) scratch[warp] = inc;
+  __syncthreads();
+  uint32_t before = 0, sum = 0;
+#pragma unroll
+  for (uint32_t w = 0; w < kFtWarps; ++w) {
+    const uint32_t s = scratch[w];
+    before += w < warp ? s : 0;
+    sum += s;
+  }
+  __syncthreads();
+  *total = sum;
+  return before + inc - v;
+}
+
+// One radix round over the cluster: every CTA sends its whole local histogram into its slot of
+// every CTA's `round` histograms (st.async, counted by round_full[round]); thread b then sums bin
+// b over the sources, and the bin holding the k-th largest key is stored as
+// pivot[round] = bin | (keys of it to take) << 8, with whole[round] when they are all of it.
+__device__ __forceinline__ void ft_radix_round(FtSmem& s, uint32_t round, uint32_t me, uint32_t k) {
+  const uint32_t tid = threadIdx.x;
+  if (tid == 0) s.pivot[round] = kFtNoPivot;
+  __syncthreads();  // hist_local[round]
+  for (uint32_t i = tid; i < kFtCluster * kFtGroups; i += kFtThreads) {
+    const uint32_t r = i / kFtGroups, g = i % kFtGroups;
+    ft_st_async4(ft_remote_addr(&s.hist[round][me][4 * g], r),
+                 reinterpret_cast<const uint4*>(s.hist_local[round])[g], ft_remote_addr(&s.round_full[round], r));
+  }
+  ft_mbar_wait_cluster(&s.round_full[round], 0);
+  uint32_t count = 0;
+  if (tid < kFtBins) {
+#pragma unroll
+    for (uint32_t r = 0; r < kFtCluster; ++r) count += s.hist[round][r][tid];
+  }
+  uint32_t total;
+  const uint32_t below = ft_block_exclusive_scan(count, s.scan, &total);
+  // keys in bins >= b, and in bins > b
+  const uint32_t at_or_above = total - below;
+  const uint32_t above = at_or_above - count;
+  if (tid < kFtBins && at_or_above >= k && above < k) {
+    s.pivot[round] = tid | ((k - above) << 8);
+    s.whole[round] = count == k - above;
+  }
+  __syncthreads();
+}
+
+// Calls fn(key, column, live) for this thread's `per` contiguous columns from `first`, in column
+// order, one 16-byte load per four; `live` is false past the visible keys. Every lane of a warp
+// makes the same number of calls (`per` is uniform), so fn may use warp collectives.
+template <typename Fn>
+__device__ __forceinline__ void ft_for_columns(const uint32_t* __restrict__ row, uint32_t first, uint32_t per,
+                                               uint32_t live, Fn&& fn) {
+  for (uint32_t j = 0; j < per; j += 4) {
+    const uint32_t c = first + j;
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (c + 4 <= live) {
+      v = ovl_ld_u4(row + c);
+    } else if (c < live) {
+      v.x = ovl_ld_u32(row + c);
+      if (c + 1 < live) v.y = ovl_ld_u32(row + c + 1);
+      if (c + 2 < live) v.z = ovl_ld_u32(row + c + 2);
+    }
+    fn(v.x, c + 0, c + 0 < live);
+    fn(v.y, c + 1, c + 1 < live);
+    fn(v.z, c + 2, c + 2 < live);
+    fn(v.w, c + 3, c + 3 < live);
+  }
+}
+
+__global__ void __launch_bounds__(kFtThreads, 1) select_topk_full_cluster_sm100(
+    const uint32_t* __restrict__ scores,
+    const int32_t* __restrict__ slots,
+    const int32_t* __restrict__ positions,
+    int32_t* __restrict__ out,
+    int64_t q_offset,
+    int64_t out_offset,
+    int64_t capacity,
+    int32_t ratio) {
+  constexpr uint32_t k = kFtTopK;
+  extern __shared__ __align__(16) uint8_t ft_smem_raw[];
+  FtSmem& s = *reinterpret_cast<FtSmem*>(ft_smem_raw);
+  const uint32_t tid = threadIdx.x;
+  const uint32_t me = ft_cluster_rank();
+  const int64_t local_q = blockIdx.y;
+  const int64_t token = q_offset + local_q;
+
+  if (tid == 0) {
+    // each round: every CTA's message
+#pragma unroll
+    for (uint32_t r = 0; r < kFtRounds; ++r) {
+      ft_mbar_init(&s.round_full[r], 1);
+      ft_mbar_arrive_expect_tx(&s.round_full[r], kFtCluster * kFtGroups * 16);
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  for (uint32_t i = tid; i < kFtRounds * kFtBins; i += kFtThreads) (&s.hist_local[0][0])[i] = 0;
+  // no CTA sends into another before that one's round barriers are initialized
+  ft_cluster_arrive();
+  __syncthreads();
+
+  // Dependency wait: read only constants above; touch step-written buffers only below.
+  ATTN_OVL_PDL_WAIT();
+
+  int32_t pos = ovl_ld_i32(positions + token);
+  if (pos < 0) pos = 0;
+  const bool writes = ovl_ld_i32(slots + token) >= 0;
+  const int32_t visible = writes ? min((pos + 1) / ratio, static_cast<int32_t>(capacity)) : 0;
+  int32_t* __restrict__ row_out = out + (out_offset + local_q) * k;
+  if (visible <= static_cast<int32_t>(k)) {
+    if (me == 0) {
+      for (uint32_t i = tid; i < k; i += kFtThreads) {
+        row_out[i] = (static_cast<int32_t>(i) < visible) ? static_cast<int32_t>(i) : -1;
+      }
+    }
+    ft_cluster_wait();
+    __threadfence();
+    ATTN_OVL_PDL_RELEASE();
+    return;
+  }
+
+  // The row's visible keys split into equal contiguous slices: `per` columns a thread (a multiple
+  // of 4), the CTA's threads in order, the cluster's CTAs in order. The slice is read from L2 once
+  // per pass; the scores were written by the step's previous kernel.
+  const uint32_t live = static_cast<uint32_t>(visible);
+  const uint32_t per = ((live + kFtCluster * kFtThreads - 1) / (kFtCluster * kFtThreads) + 3) & ~3u;
+  const uint32_t first = (me * kFtThreads + tid) * per;
+  const uint32_t* __restrict__ row = scores + local_q * capacity;
+
+  ft_for_columns(row, first, per, live, [&](uint32_t key, uint32_t, bool valid) {
+    hist_add_warp(s.hist_local[0], key >> 24, valid);
+  });
+
+  // ---- radix rounds over the cluster ----
+  ft_cluster_wait();  // every CTA's round barriers are initialized
+  ft_radix_round(s, 0, me, k);
+  // visible > k keys, so round 0 always finds a pivot. The pivot prefix: the top 8 (last + 1)
+  // bits of the k-th largest key.
+  uint32_t last = 0, prefix = s.pivot[0] & 0xFF;
+  while (!s.whole[last] && last + 1 < kFtRounds) {
+    const uint32_t shift = 24 - 8 * last;
+    ft_for_columns(row, first, per, live, [&](uint32_t key, uint32_t, bool valid) {
+      hist_add_warp(s.hist_local[last + 1], (key >> (shift - 8)) & 0xFF, valid && (key >> shift) == prefix);
+    });
+    ft_radix_round(s, last + 1, me, s.pivot[last] >> 8);
+    ++last;
+    prefix = (prefix << 8) | (s.pivot[last] & 0xFF);
+  }
+  const uint32_t shift = 24 - 8 * last;
+  const uint32_t eq_take = s.pivot[last] >> 8;
+
+  // Per source CTA: keys above the pivot prefix and equal to it; thread (r, j) sums bins j,
+  // j + 16, ... of source r over the rounds (a round's histogram holds the keys matching the
+  // earlier rounds' pivots).
+  if (tid < kFtCluster * 16) {
+    const uint32_t r = tid / 16, j = tid % 16;
+    uint32_t above = 0;
+    for (uint32_t round = 0; round <= last; ++round) {
+      const uint32_t* hist = s.hist[round][r];
+      const uint32_t pivot = s.pivot[round] & 0xFF;
+#pragma unroll
+      for (uint32_t b = j; b < kFtBins; b += 16) above += b > pivot ? hist[b] : 0u;
+    }
+#pragma unroll
+    for (uint32_t o = 8; o > 0; o >>= 1) above += __shfl_xor_sync(0xFFFFFFFFu, above, o);
+    if (j == 0) {
+      s.above[r] = above;
+      s.equal[r] = s.hist[last][r][s.pivot[last] & 0xFF];
+    }
+  }
+  // the census of this thread's columns: keys above the pivot prefix and equal to it
+  uint32_t gt = 0, eq = 0;
+  ft_for_columns(row, first, per, live, [&](uint32_t key, uint32_t, bool valid) {
+    gt += (valid && (key >> shift) > prefix) ? 1u : 0u;
+    eq += (valid && (key >> shift) == prefix) ? 1u : 0u;
+  });
+  // their exclusive prefixes over the CTA (each up to the CTA's columns, so two scans)
+  uint32_t gt_total, eq_total;
+  const uint32_t gt_before_cta = ft_block_exclusive_scan(gt, s.scan, &gt_total);
+  const uint32_t eq_before_cta = ft_block_exclusive_scan(eq, s.scan, &eq_total);
+  uint32_t above_before = 0, eq_before = 0;
+#pragma unroll
+  for (uint32_t r = 0; r < kFtCluster; ++r) {
+    above_before += r < me ? s.above[r] : 0;
+    eq_before += r < me ? s.equal[r] : 0;
+  }
+  // the equal keys taken are the eq_take lowest columns of the row; written in column order
+  uint32_t eq_rank = eq_before + eq_before_cta;
+  uint32_t out_pos = above_before + gt_before_cta + min(eq_rank, eq_take);
+  if (gt != 0u || (eq != 0u && eq_rank < eq_take)) {
+    ft_for_columns(row, first, per, live, [&](uint32_t key, uint32_t col, bool valid) {
+      if (!valid) return;
+      const uint32_t top = key >> shift;
+      if (top > prefix) {
+        row_out[out_pos++] = static_cast<int32_t>(col);
+      } else if (top == prefix) {
+        if (eq_rank < eq_take) row_out[out_pos++] = static_cast<int32_t>(col);
+        ++eq_rank;
+      }
+    });
+  }
+  // a dependent that reads the selection before its own wait sees it
+  __threadfence();
+  ATTN_OVL_PDL_RELEASE();
+}
+
+/// Launches `select_topk_full_cluster_sm100`: grid (16, rows) of 16-CTA clusters with
+/// programmatic dependent launch.
+cudaError_t launch_select_topk_full_cluster(cudaStream_t stream, const uint32_t* scores, const int32_t* slots,
+                                            const int32_t* positions, int32_t* out, int64_t rows,
+                                            int64_t q_offset, int64_t out_offset, int64_t capacity,
+                                            int32_t ratio) {
+  auto kernel = select_topk_full_cluster_sm100;
+  cudaError_t status =
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(FtSmem)));
+  if (status == cudaSuccess) status = cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+  if (status != cudaSuccess) return status;
+  cudaLaunchConfig_t config = {};
+  config.gridDim = dim3(kFtCluster, static_cast<unsigned>(rows), 1);
+  config.blockDim = dim3(kFtThreads, 1, 1);
+  config.dynamicSmemBytes = sizeof(FtSmem);
+  config.stream = stream;
+  cudaLaunchAttribute attributes[2] = {};
+  attributes[0].id = cudaLaunchAttributeClusterDimension;
+  attributes[0].val.clusterDim.x = kFtCluster;
+  attributes[0].val.clusterDim.y = 1;
+  attributes[0].val.clusterDim.z = 1;
+  attributes[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attributes[1].val.programmaticStreamSerializationAllowed = 1;
+  config.attrs = attributes;
+  config.numAttrs = 2;
+  return cudaLaunchKernelEx(&config, kernel, scores, slots, positions, out, q_offset, out_offset, capacity, ratio);
+}
+
 }  // namespace
 
 extern "C" int32_t hlse_launch(hlse_attn_overlap_call* call, void* raw_stream) {
@@ -1960,6 +2302,18 @@ extern "C" int32_t hlse_launch(hlse_attn_overlap_call* call, void* raw_stream) {
           call->p3 == nullptr || call->out0 == nullptr) {
         return hlse_overlap::fail(call->error, sizeof(call->error),
                                       "attn_overlap_sm100: null pointer for op=2");
+      }
+      // At 1-8 rows a 16-CTA cluster selects each row (equal bit for bit); wider batches keep the
+      // one-CTA block-maximum select.
+      if (q_count <= static_cast<int64_t>(kFtMaxRows)) {
+        status = launch_select_topk_full_cluster(
+            target_stream, static_cast<const uint32_t*>(call->p0), static_cast<const int32_t*>(call->p2),
+            static_cast<const int32_t*>(call->p3), static_cast<int32_t*>(call->out0), q_count, q_offset,
+            out_offset, capacity, static_cast<int32_t>(ratio));
+        if (status != cudaSuccess) {
+          return hlse_overlap::fail(call->error, sizeof(call->error), cudaGetErrorString(status));
+        }
+        return 0;
       }
       auto kernel = (ratio == 2) ? select_topk_full_blkmax_aux_sm100<2, 512>
                                  : select_topk_full_blkmax_aux_sm100<1, 512>;
