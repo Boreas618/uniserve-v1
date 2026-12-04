@@ -39,6 +39,11 @@
 //! exec closes them, and the open file description and its locks last until the last duplicate
 //! closes; an unlock acts on the open file description itself.
 //!
+//! Daemons of `evoserve` builds register their GPUs in a file of their own ([`FOREIGN`]), whose
+//! locks this file's claims do not see. A claim therefore also reads that file, when the node
+//! has one, and refuses a GPU locked there, naming the file and the holder: the GPU belongs to a
+//! deployment this registry cannot otherwise know about.
+//!
 //! A GPU is named by its ordinal among the node's GPUs: the CUDA ordinal a launch states, read
 //! through `CUDA_VISIBLE_DEVICES` when the daemon's environment narrows the devices it sees, so
 //! every deployment names one physical GPU alike.
@@ -53,6 +58,11 @@ use std::path::{Path, PathBuf};
 /// The node's registration file: one for the deployments of every user of the node, in the
 /// system's temporary directory, which every user writes.
 pub(crate) const NODE: &str = "hlse-gpus";
+
+/// The registration files of other builds' daemons on the node, beside [`NODE`] and laid out as
+/// it is (one [`SLOT`] per GPU, locked while held): `evoserve` daemons register in
+/// `evoserve-gpus`. A GPU locked in one of them is refused ([`Foreign`]).
+pub(crate) const FOREIGN: &[&str] = &["evoserve-gpus"];
 
 /// The bytes of one GPU's slot: the holder's description, padded with NULs.
 const SLOT: u64 = 256;
@@ -76,6 +86,9 @@ pub(crate) struct Gpus {
     held: BTreeSet<u32>,
     /// The GPUs the deployment's epochs keep storage on.
     retention: Retention,
+    /// The registration files of other builds' daemons ([`FOREIGN`]) beside this one, read for
+    /// a GPU's holder before each new claim.
+    foreign: Vec<PathBuf>,
 }
 
 /// A GPU another deployment holds.
@@ -85,6 +98,22 @@ pub(crate) struct Held {
     /// The GPU, by node ordinal.
     pub(crate) gpu: u32,
     /// The holder as its slot names it.
+    pub(crate) holder: String,
+}
+
+/// A GPU that a daemon of another build holds in its own registration file ([`FOREIGN`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "GPU {gpu} is registered in {} by another build's daemon ({holder}): a GPU serves one \
+     deployment",
+    registry.display()
+)]
+pub(crate) struct Foreign {
+    /// The GPU, by node ordinal.
+    pub(crate) gpu: u32,
+    /// The registration file that holds it.
+    pub(crate) registry: PathBuf,
+    /// The holder as that file's slot names it.
     pub(crate) holder: String,
 }
 
@@ -236,6 +265,7 @@ impl Gpus {
             ),
             held: BTreeSet::new(),
             retention: Retention::default(),
+            foreign: foreign(path),
         })
     }
 
@@ -244,13 +274,25 @@ impl Gpus {
     ///
     /// # Errors
     ///
-    /// [`Held`] for the first GPU another deployment holds; the GPUs claimed before it stay
-    /// claimed until the next [`Gpus::release`]. Another failure of the file as [`io::Error`] in
+    /// [`Held`] for the first GPU another deployment holds in this file, [`Foreign`] for the
+    /// first one a daemon of another build holds in its own; the GPUs claimed before it stay
+    /// claimed until the next [`Gpus::release`]. Another failure of a file as [`io::Error`] in
     /// [`Refusal::Io`].
     pub(crate) fn claim(&mut self, gpus: &[u32]) -> Result<(), Refusal> {
         for &gpu in gpus {
             if self.held.contains(&gpu) {
                 continue;
+            }
+            // The other builds' files are read before this file's slot is locked, so a refused
+            // GPU is never held here, not even for a moment.
+            for registry in &self.foreign {
+                if let Some(holder) = holder_in(registry, gpu)? {
+                    return Err(Refusal::Foreign(Foreign {
+                        gpu,
+                        registry: registry.clone(),
+                        holder,
+                    }));
+                }
             }
             if !lock(&self.file, gpu)? {
                 return Err(Refusal::Held(Held {
@@ -412,6 +454,7 @@ impl Gpus {
             holder: handoff.holder,
             held: handoff.held,
             retention,
+            foreign: foreign(&node()),
         }
     }
 }
@@ -439,6 +482,8 @@ impl Drop for Gpus {
 pub(crate) enum Refusal {
     #[error(transparent)]
     Held(#[from] Held),
+    #[error(transparent)]
+    Foreign(#[from] Foreign),
     #[error("the GPU registration file failed: {0}")]
     Io(#[from] io::Error),
 }
@@ -446,6 +491,51 @@ pub(crate) enum Refusal {
 /// Where `gpu`'s slot begins.
 fn offset(gpu: u32) -> u64 {
     u64::from(gpu) * SLOT
+}
+
+/// The other builds' registration files ([`FOREIGN`]) in the directory of the registration file
+/// `path`.
+fn foreign(path: &Path) -> Vec<PathBuf> {
+    let directory = path.parent().unwrap_or(Path::new("/"));
+    FOREIGN.iter().map(|name| directory.join(name)).collect()
+}
+
+/// The holder that the registration file `registry` names for `gpu`, when an open file
+/// description holds the lock of its slot there; `None` when it does not, or when the node has
+/// no such file. The file is only read: the lock is tested (`F_OFD_GETLK`), never taken.
+fn holder_in(registry: &Path, gpu: u32) -> io::Result<Option<String>> {
+    let file = match File::open(registry) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "reading the registration file {}: {error}",
+                    registry.display()
+                ),
+            ));
+        }
+    };
+    // SAFETY: `flock` is a plain C struct of integers, for which all zero bytes are a value.
+    let mut range: libc::flock = unsafe { std::mem::zeroed() };
+    range.l_type = libc::F_WRLCK as libc::c_short;
+    range.l_whence = libc::SEEK_SET as libc::c_short;
+    range.l_start = libc::off_t::try_from(offset(gpu)).map_err(io::Error::other)?;
+    range.l_len = SLOT as libc::off_t;
+    // SAFETY: fcntl reads and rewrites the lock description it is given, on a descriptor `file`
+    // owns. A test needs no write access: the file stays read-only to this daemon.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &mut range) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if range.l_type == libc::F_UNLCK as libc::c_short {
+        return Ok(None);
+    }
+    let mut slot = vec![0; SLOT as usize];
+    let read = file.read_at(&mut slot, offset(gpu))?;
+    slot.truncate(read);
+    let named = slot.split(|&byte| byte == 0).next().unwrap_or_default();
+    Ok(Some(String::from_utf8_lossy(named).into_owned()))
 }
 
 /// Takes the open file description lock of `gpu`'s slot in `file` without waiting; whether it
@@ -571,6 +661,45 @@ mod tests {
         // The GPU before the held one was claimed.
         assert_eq!(second.held(), &BTreeSet::from([2]));
         assert!(matches!(first.claim(&[2]), Err(Refusal::Held(_))));
+    }
+
+    /// A GPU that a daemon of another build locks in its own registration file beside this one
+    /// is refused, naming that file and its holder, and is not claimed here; the GPUs it does
+    /// not lock are claimed, and the GPU is claimed once that lock ends.
+    #[test]
+    fn a_gpu_registered_by_another_build_is_refused_naming_its_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = directory.path().join(FOREIGN[0]);
+        // That build's daemon holds GPU 1 as its own registration does: its slot names it and
+        // an open file description of the file locks the slot.
+        let other = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&registry)
+            .unwrap();
+        other.write_all_at(b"deployment old", offset(1)).unwrap();
+        assert!(lock(&other, 1).unwrap());
+        let mut claims = Gpus::open(&directory.path().join(NODE), "new").unwrap();
+
+        let Err(Refusal::Foreign(foreign)) = claims.claim(&[0, 1]) else {
+            panic!("a GPU another build holds was claimed");
+        };
+        assert_eq!(foreign.gpu, 1);
+        assert_eq!(foreign.registry, registry);
+        assert_eq!(foreign.holder, "deployment old");
+        assert!(
+            foreign
+                .to_string()
+                .contains(&registry.display().to_string()),
+            "{foreign}"
+        );
+        assert_eq!(claims.held(), &BTreeSet::from([0]));
+
+        unlock(&other, 1).unwrap();
+        claims.claim(&[1]).unwrap();
+        assert_eq!(claims.held(), &BTreeSet::from([0, 1]));
     }
 
     /// A claim held by another process is refused, and ends when that process exits.
