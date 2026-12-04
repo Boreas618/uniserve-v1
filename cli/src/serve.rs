@@ -116,7 +116,7 @@ fn update(stream: UnixStream, name: &str, address: &str, digest: Option<&str>) -
     // The command's end before the change converged is its rollback, so an interrupt ends it
     // however it was started: a shell starts a command in the background with SIGINT ignored.
     service::default_stop_signals();
-    let image = std::env::current_exe().context("finding this command's executable")?;
+    let image = service::image::installed_path().context("finding this command's executable")?;
     let submit = Submit::Package {
         address: address.to_owned(),
         image,

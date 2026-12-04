@@ -211,7 +211,7 @@ impl Connector {
 /// Starts the `hlse-download` helper beside the daemon's executable (or on `PATH`), which
 /// inherits the daemon's environment.
 fn spawn_helper() -> std::io::Result<download::Client> {
-    let executable = std::env::current_exe()
+    let executable = service::image::installed_path()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("hlse-download")))
         .filter(|path| path.is_file())

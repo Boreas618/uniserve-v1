@@ -5,8 +5,8 @@
 //!
 //! 1. the path its environment variable names ([`Program::variable`]): a path named there that is
 //!    not an executable file is an error, never a reason to look elsewhere;
-//! 2. the directory of the running executable (its own file, `/proc/self/exe`), where an
-//!    installation into the same environment places it;
+//! 2. the directory the running executable was installed in ([`crate::image::installed_path`]),
+//!    where an installation into the same environment places it;
 //! 3. the directories of `PATH`, in order.
 //!
 //! A program found nowhere is a [`Missing`] error, which names where it was looked for and how the
@@ -98,7 +98,7 @@ impl Program {
     /// [`Missing::Named`] when the program's variable names a path that is not an executable
     /// file, and [`Missing::Absent`] when it is unset and the program is found nowhere else.
     pub fn locate(&self) -> Result<PathBuf, Missing> {
-        let beside = std::env::current_exe()
+        let beside = crate::image::installed_path()
             .ok()
             .and_then(|executable| executable.parent().map(Path::to_path_buf));
         self.locate_in(

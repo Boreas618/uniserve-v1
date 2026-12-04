@@ -234,9 +234,10 @@ fn own() -> anyhow::Result<Sysroot> {
         return Sysroot::at(Path::new(checkout), Origin::LiveSource);
     }
 
-    // The executable as the kernel names it, with every symbolic link resolved: an installation
-    // that links its executable onto `PATH` from elsewhere is found by the file itself.
-    let executable = std::env::current_exe()
+    // The executable as it was installed (also when it runs from a resident copy of that file),
+    // with every symbolic link resolved: an installation that links its executable onto `PATH`
+    // from elsewhere is found by the file itself.
+    let executable = service::image::installed_path()
         .and_then(std::fs::canonicalize)
         .context("finding this process's executable")?;
     let prefix = executable
