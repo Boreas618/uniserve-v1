@@ -1034,7 +1034,6 @@ impl Graphs {
         }
     }
 
-
     /// Prepares the inputs of one step of `bucket`: takes the next slot of the input buffer,
     /// lets `fill` write the bytes of the runner's input tensors into it, and, when the graph
     /// the step replays has input copies, runs the bucket's forward under the meta context, with
@@ -1145,7 +1144,6 @@ impl Graphs {
             Some(Prepared::Inputs(bucket.clone(), slot, Some(generation), 0));
         Ok(true)
     }
-
 
     /// Runs the step [`Graphs::prepare_inputs`] prepared for `bucket` eagerly, for a forward
     /// the runner captures no graph of: the copy of the slot's bytes to the input tensors, then
@@ -1259,7 +1257,6 @@ impl Graphs {
         cuda.done.record(&cuda.stream)?;
         out
     }
-
 
     /// Constructs the CUDA launching side over `region` with fresh completion and load cells.
     fn build_cuda(launching: Context, stream: Stream, replays_on: Stream, region: Lease) -> Cuda {
@@ -1609,7 +1606,6 @@ impl Graphs {
             at_first_replay: false,
         })
     }
-
 
     /// Runs `bucket` eagerly once under `kernels`, over the inputs `fill` writes, in the
     /// resident shadow sandbox (`process::shadow`): `run` issues the step's forward under the
