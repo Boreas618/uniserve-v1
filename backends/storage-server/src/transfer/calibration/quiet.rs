@@ -24,6 +24,13 @@
 //! A host whose other GPUs or CPUs saturate its memory while a server records can still bias the
 //! record's host paths.
 //!
+//! NVML samples a GPU's kernel utilization over periods of 1/6 s to 1 s, each ending at its
+//! sample, and the first sample taken in a window covers a period that began before the window
+//! opened. Before the measurement that period holds no work of the step, which has not opened a
+//! context yet, so the window before counts it. After the measurement it holds the step's own
+//! last copies and the release of its contexts, which are no other process's work: the window
+//! after counts only the samples whose period began in it, every sample after its first.
+//!
 //! The before window decides whether the step measures at all: when it shows activity, the step
 //! measures nothing ([`Verdict::Busy`]). The after window catches work that started while the
 //! step measured, such as a request a serving engine took up: the record is not written, and the
@@ -33,7 +40,7 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
-use platform::{DeviceUuid, Traffic};
+use platform::{DeviceUuid, Traffic, UtilizationSample};
 use serde::{Deserialize, Serialize};
 
 use super::Calibration;
@@ -43,8 +50,8 @@ use crate::Error;
 pub const WINDOW: Duration = Duration::from_millis(200);
 
 /// The longest NVML takes between two utilization samples of a GPU (between 1/6 s and 1 s by
-/// product, `nvmlDeviceGetSamples`): a window lasts until each GPU timed has a sample taken in it,
-/// at most this long from its start.
+/// product, `nvmlDeviceGetSamples`): a window lasts until each GPU timed has a sample it counts,
+/// at most this long for each sample it waits for (one before the measurement, two after it).
 pub const SAMPLE_PERIOD_LIMIT: Duration = Duration::from_secs(1);
 
 /// The share of the bytes the step moves on one path that other traffic over a counter may reach
@@ -66,13 +73,17 @@ pub trait Monitor {
     /// Fails when NVML cannot read them.
     fn traffic(&self, gpu: DeviceUuid) -> Result<Traffic, Error>;
 
-    /// The highest kernel utilization NVML sampled on the GPU after `since`; `None` while it
-    /// holds no sample taken after it.
+    /// The kernel utilization samples NVML took of the GPU after `since`, oldest first; the first
+    /// one's period began at the GPU's previous sample, at or before `since`.
     ///
     /// # Errors
     ///
     /// Fails when NVML cannot read the samples.
-    fn utilization_since(&self, gpu: DeviceUuid, since: SystemTime) -> Result<Option<u32>, Error>;
+    fn utilization_samples(
+        &self,
+        gpu: DeviceUuid,
+        since: SystemTime,
+    ) -> Result<Vec<UtilizationSample>, Error>;
 
     /// The device storage free on the GPU, in bytes.
     ///
@@ -87,8 +98,12 @@ impl Monitor for platform::Nvml {
         Ok(platform::Nvml::traffic(self, gpu)?)
     }
 
-    fn utilization_since(&self, gpu: DeviceUuid, since: SystemTime) -> Result<Option<u32>, Error> {
-        Ok(platform::Nvml::utilization_since(self, gpu, since)?)
+    fn utilization_samples(
+        &self,
+        gpu: DeviceUuid,
+        since: SystemTime,
+    ) -> Result<Vec<UtilizationSample>, Error> {
+        Ok(platform::Nvml::utilization_samples(self, gpu, since)?)
     }
 
     fn free(&self, gpu: DeviceUuid) -> Result<u64, Error> {
@@ -288,16 +303,25 @@ pub fn bound(gpus: usize, samples: u32, chunk: Duration, extra: usize) -> Durati
 }
 
 /// The activity the window read on each GPU timed: each counter's bytes in it, and the highest
-/// utilization sampled in it (`None`: no sample within the limit).
+/// utilization of the samples it counts (`None`: no such sample within the limit).
 struct Window {
+    side: Side,
     traffic: Vec<(DeviceUuid, Traffic)>,
     utilization: Vec<(DeviceUuid, Option<u32>)>,
 }
 
 impl Window {
-    /// Reads a window of [`WINDOW`] over `timed`, lasting until each has a utilization sample in
-    /// it, at most [`SAMPLE_PERIOD_LIMIT`].
-    fn read(monitor: &dyn Monitor, timed: &[DeviceUuid]) -> Result<Self, Error> {
+    /// Reads a window of [`WINDOW`] over `timed` on `side` of the measurement, lasting until each
+    /// GPU has a utilization sample the window counts, at most [`SAMPLE_PERIOD_LIMIT`] for each
+    /// sample it waits for. The window before counts every sample taken in it; the window after
+    /// skips the first, whose period began before the window opened, while the step's own copies
+    /// and contexts may still have run on the GPU.
+    fn read(monitor: &dyn Monitor, timed: &[DeviceUuid], side: Side) -> Result<Self, Error> {
+        let skipped = match side {
+            Side::Before => 0,
+            Side::After => 1,
+        };
+        let limit = SAMPLE_PERIOD_LIMIT * (skipped + 1);
         let started = SystemTime::now();
         let opened = Instant::now();
         let before = timed
@@ -313,10 +337,15 @@ impl Window {
                 .iter_mut()
                 .filter(|(_, sampled)| sampled.is_none())
             {
-                *sampled = monitor.utilization_since(*gpu, started)?;
+                *sampled = monitor
+                    .utilization_samples(*gpu, started)?
+                    .iter()
+                    .skip(skipped as usize)
+                    .map(|sample| sample.percent)
+                    .max();
             }
             let sampled = utilization.iter().all(|(_, sampled)| sampled.is_some());
-            if sampled || opened.elapsed() >= SAMPLE_PERIOD_LIMIT {
+            if sampled || opened.elapsed() >= limit {
                 break;
             }
             std::thread::sleep(SAMPLE_POLL);
@@ -344,14 +373,16 @@ impl Window {
             })
             .collect::<Result<Vec<_>, Error>>()?;
         Ok(Self {
+            side,
             traffic,
             utilization,
         })
     }
 
-    /// The first counter over its limit on `side`: utilization above zero or unsampled, or PCIe or
-    /// NVLink traffic at or above `limit` bytes.
-    fn blocker(&self, side: Side, limit: u64) -> Option<Blocker> {
+    /// The first counter over its limit: utilization above zero or unsampled, or PCIe or NVLink
+    /// traffic at or above `limit` bytes.
+    fn blocker(&self, limit: u64) -> Option<Blocker> {
+        let side = self.side;
         let blocker = |gpu: DeviceUuid, counter, reading: Option<u64>, limit| Blocker {
             gpu: gpu.to_string(),
             counter,
@@ -405,7 +436,7 @@ pub fn record(
     measure: impl FnOnce(&Room<'_>) -> Result<Measured, Stop>,
 ) -> Result<Verdict, Error> {
     let limit = per_path / QUIET_SHARE;
-    if let Some(blocker) = Window::read(monitor, timed)?.blocker(Side::Before, limit) {
+    if let Some(blocker) = Window::read(monitor, timed, Side::Before)?.blocker(limit) {
         return Ok(Verdict::Busy { blocker });
     }
     let measured = match measure(&Room::new(monitor)) {
@@ -420,7 +451,7 @@ pub fn record(
         Err(Stop::Failed(error)) => return Err(error),
     };
     let copy_ms = millis(measured.copies);
-    if let Some(blocker) = Window::read(monitor, timed)?.blocker(Side::After, limit) {
+    if let Some(blocker) = Window::read(monitor, timed, Side::After)?.blocker(limit) {
         return Ok(Verdict::Disturbed {
             blocker,
             copy_ms,
@@ -461,9 +492,15 @@ mod tests {
 
     /// NVML as the step reads it, the external dependency the tests state: each GPU's activity
     /// before the measurement and from its start on, and its free device storage.
+    ///
+    /// NVML samples each GPU's utilization once a period. A window before the measurement finds
+    /// one sample of the GPU's activity before it; a window after finds first the sample whose
+    /// period spans the measurement's end (`tail`, by default the activity after the
+    /// measurement), then one of the activity after it.
     struct Host {
         before: HashMap<DeviceUuid, Activity>,
         after: HashMap<DeviceUuid, Activity>,
+        tail: HashMap<DeviceUuid, u32>,
         free: u64,
         /// Whether the measurement started: from then on the GPUs do what `after` states.
         measuring: Cell<bool>,
@@ -477,6 +514,7 @@ mod tests {
             Self {
                 before: HashMap::new(),
                 after: HashMap::new(),
+                tail: HashMap::new(),
                 free: 80 << 30,
                 measuring: Cell::new(false),
                 counters: RefCell::new(HashMap::new()),
@@ -517,12 +555,22 @@ mod tests {
             Ok(*counter)
         }
 
-        fn utilization_since(
+        fn utilization_samples(
             &self,
             gpu: DeviceUuid,
-            _since: SystemTime,
-        ) -> Result<Option<u32>, Error> {
-            Ok(Some(self.activity(gpu).utilization))
+            since: SystemTime,
+        ) -> Result<Vec<UtilizationSample>, Error> {
+            let percent = self.activity(gpu).utilization;
+            let sample = |after_ms: u64, percent: u32| UtilizationSample {
+                taken: since + Duration::from_millis(after_ms),
+                percent,
+            };
+            Ok(if self.measuring.get() {
+                let tail = self.tail.get(&gpu).copied().unwrap_or(percent);
+                vec![sample(100, tail), sample(267, percent)]
+            } else {
+                vec![sample(100, percent)]
+            })
         }
 
         fn free(&self, gpu: DeviceUuid) -> Result<u64, Error> {
@@ -657,6 +705,37 @@ mod tests {
         assert_eq!(copy_ms, 900);
         assert_eq!(calibration, super::super::tests::calibration());
         assert_eq!(written, None);
+    }
+
+    /// Kernels that a GPU went on running after the measurement show in the window after it: the
+    /// record is not written. The step's own copies, which ran on every GPU it times until its
+    /// contexts were released, show only in the first sample the window takes, whose period began
+    /// before it opened: they are not another process's work, and the record is written.
+    #[test]
+    fn only_kernels_after_the_measurement_discard_the_record() {
+        let mut host = Host::quiet();
+        host.after = HashMap::from([(
+            TIMED,
+            Activity {
+                utilization: 27,
+                ..Activity::default()
+            },
+        )]);
+        let (verdict, written) = record_on(&host, 8 << 30);
+        let Verdict::Disturbed { blocker, .. } = verdict else {
+            panic!("kernels after the measurement did not discard the record: {verdict:?}");
+        };
+        assert_eq!(
+            (blocker.counter, blocker.side, blocker.reading),
+            (Counter::Utilization, Side::After, Some(27))
+        );
+        assert_eq!(written, None);
+
+        let mut host = Host::quiet();
+        host.tail = HashMap::from([(TIMED, 27)]);
+        let (verdict, written) = record_on(&host, 8 << 30);
+        assert_eq!(verdict, Verdict::Recorded { copy_ms: 900 });
+        assert_eq!(written, Some(super::super::tests::calibration()));
     }
 
     /// The measurement's storage does not fit in what is free on the GPU: nothing is recorded,

@@ -189,6 +189,17 @@ pub struct Traffic {
     pub nvlink_rx: Option<u64>,
 }
 
+/// One kernel utilization sample NVML took of a device (`nvmlDeviceGetSamples`,
+/// `NVML_GPU_UTILIZATION_SAMPLES`). The sample covers its period: the time since the device's
+/// previous sample, from 1/6 s to 1 s by product.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UtilizationSample {
+    /// When NVML took the sample, on the host's clock: the end of its period.
+    pub taken: std::time::SystemTime,
+    /// The percent of the period during which a kernel ran on the device.
+    pub percent: u32,
+}
+
 /// Where the driver lists the host's GPUs: a directory for each, named by its
 /// PCI location, whose `information` states its UUID (`GPU UUID:`). Reading it
 /// opens no device file.
@@ -402,14 +413,15 @@ impl Nvml {
         Ok(Some(reading))
     }
 
-    /// The highest kernel utilization, in percent of the sample's period, that NVML sampled on the
-    /// physical device `uuid` names after `since` (`nvmlDeviceGetSamples`,
-    /// `NVML_GPU_UTILIZATION_SAMPLES`); `None` while NVML holds no sample taken after it.
-    pub fn utilization_since(
+    /// The kernel utilization samples NVML took of the physical device `uuid` names after `since`,
+    /// oldest first (`nvmlDeviceGetSamples`, `NVML_GPU_UTILIZATION_SAMPLES`); none while NVML
+    /// holds no sample taken after it. The first sample's period began at the device's previous
+    /// sample, at or before `since`.
+    pub fn utilization_samples(
         &self,
         uuid: DeviceUuid,
         since: std::time::SystemTime,
-    ) -> Result<Option<u32>> {
+    ) -> Result<Vec<UtilizationSample>> {
         let handle = self.device_by_uuid(uuid)?;
         // NVML's timestamps are the host's clock in microseconds since the epoch.
         let since = since
@@ -432,7 +444,7 @@ impl Nvml {
             )
         };
         if status == sys::NVML_ERROR_NOT_FOUND {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         self.api.check(status, call)?;
         let mut samples = vec![sys::nvmlSample_t::default(); count as usize];
@@ -449,16 +461,23 @@ impl Nvml {
             )
         };
         if status == sys::NVML_ERROR_NOT_FOUND {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         self.api.check(status, call)?;
         samples.truncate(count as usize);
+        // nvml.h states no order of the samples the driver's buffer returns: they are put in the
+        // order they were taken.
+        samples.sort_by_key(|sample| sample.timeStamp);
         Ok(samples
             .iter()
             .filter(|sample| sample.timeStamp > since)
-            // SAFETY: NVML returns utilization samples as unsigned ints (`nvmlDeviceGetSamples`).
-            .map(|sample| unsafe { sample.sampleValue.uiVal })
-            .max())
+            .map(|sample| UtilizationSample {
+                taken: std::time::UNIX_EPOCH + std::time::Duration::from_micros(sample.timeStamp),
+                // SAFETY: NVML returns utilization samples as unsigned ints
+                // (`nvmlDeviceGetSamples`).
+                percent: unsafe { sample.sampleValue.uiVal },
+            })
+            .collect())
     }
 
     /// Total, reserved, free and used storage of the device NVML names by `handle`.
