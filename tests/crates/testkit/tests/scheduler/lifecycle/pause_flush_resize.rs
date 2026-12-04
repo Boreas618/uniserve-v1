@@ -880,3 +880,73 @@ fn a_bound_past_a_prefix_every_arrival_shares_is_reached_while_they_keep_arrivin
         assert_eq!(harness.tokens(id).len(), 16);
     }
 }
+
+/// A rollback's promotion asks the pool for the serving epoch's own units, and the pool takes it
+/// short while the target's cached blocks lie in the units the target grew the shared region by.
+/// The serving epoch, drained before the target ran and resumed after the rollback, serves on:
+/// the requests it admits keep generating to their ends, none cut short. Once those blocks are
+/// gone (`Flush`), the pool is asked the shrink again and the region reaches the epoch's units.
+#[test]
+fn a_rollback_shrink_the_target_s_blocks_hold_up_serves_on_and_ends_once_they_are_gone() {
+    // The region may grow past the serving epoch's 16 units into a segment of the target's.
+    let mut serving = Deployment::tokens().kv_units(16).kv_limit(64).build();
+    let replied = serving.drain(Instant::now() + Duration::from_secs(60));
+    serving.run_until(50, |_| replied.try_recv().is_ok());
+
+    // The target's ranks create units 16 to 63, and its promotion grows the region into them;
+    // its request of a 100-token prompt (25 blocks) leaves cached blocks past unit 16.
+    let mut target = serving.beside(Deployment::tokens().kv_units(64));
+    target.grant("kv-0", 1, 16, 48);
+    assert_eq!(target.resize("kv-0", 64), 64);
+    let wide = target.submit(token(1, 100, 2));
+    target.run_until(400, |harness| harness.terminal(wide).is_some());
+    target.settle(50);
+    let before = target.responses().len();
+
+    let mut serving = target.roll_back();
+    serving.apply(Message::Resume);
+    let kv = u32::from(serving.region("kv-0"));
+    let own = 16 * KV_UNIT;
+    let resized = |harness: &Harness| -> Vec<u64> {
+        let responses = harness.responses().into_iter().skip(before);
+        responses
+            .filter_map(|response| match response {
+                (Request::Resize { arena, bytes }, Completion::Resized { bytes: took })
+                    if arena == kv && bytes == own =>
+                {
+                    Some(took)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let promoted = resized(&serving);
+    assert!(
+        !promoted.is_empty() && promoted.iter().all(|took| *took > own),
+        "the pool takes the promotion's shrink short: {promoted:?}"
+    );
+
+    // Requests the serving epoch admits meanwhile, together needing more than its 16 units, run
+    // to their ends.
+    let requests = [
+        serving.submit(token(2, 13, 40)),
+        serving.submit(token(3, 20, 16)),
+        serving.submit(token(4, 24, 16)),
+    ];
+    serving.settle(800);
+    for (id, generated) in requests.into_iter().zip([40, 16, 16]) {
+        assert!(
+            serving.finished_with(id, FinishReason::MaxTokens),
+            "{id:?}: {:?}",
+            serving.terminal(id)
+        );
+        assert_eq!(serving.tokens(id).len(), generated);
+    }
+
+    // Once the target's blocks are evicted, the shrink is asked again and the region reaches
+    // the epoch's own units.
+    flush(&mut serving);
+    serving.run_until(50, |harness| {
+        resized(harness).last().is_some_and(|took| *took <= own)
+    });
+}
