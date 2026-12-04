@@ -108,10 +108,13 @@ pub(crate) fn wake(
 /// device's quota must hold beside everything it reserves: `bytes`, or for a GPU `devices` names
 /// by its identity, the bytes stated for it (`ResizeCache { MakeRoom }`). The requests that hold
 /// the tail run on, and the release takes it once they let it go (`Message::Bound`), within
-/// `wait`, the update's preparation bound; [`epoch::grow`] takes it back. With `demote`, as a generation update's room asks, each
-/// region's scheduler first stores to the host tier the cached blocks its shrink evicts that have
-/// no host copy (`Message::Demote`), so the prefixes the yield takes from the device stay
-/// reusable from host memory.
+/// `wait`, the update's preparation bound; [`epoch::grow`] takes it back. With `demote`, as a
+/// generation update's room asks, each region's scheduler first stores to the host tier the
+/// cached blocks its shrink evicts that have no host copy (`Message::Demote`), so the prefixes
+/// the yield takes from the device stay reusable from host memory, and the requests that hold
+/// the tail do not run on: they give way at once, their KV kept in the host tier, and resume
+/// from it once the region has room for them (a yielding `Message::Bound`), since a generation
+/// update cannot wait for them to end.
 ///
 /// For each region of the KV planes, the segments released are the fewest from the tail whose
 /// release leaves every device of the region's ranks the room; segment 0 is kept. Every region
@@ -121,9 +124,10 @@ pub(crate) fn wake(
 ///
 /// When even a release of every segment past the first leaves a device too little room, with
 /// nothing changed; a region whose pages still reach past what its release keeps once `wait`
-/// passed, naming the units past it and the running requests that hold them, or one whose bound
-/// a drain ended, with the regions decided before it released; a scheduler that stopped, the
-/// Storage Server's refusal, or a rank's failure.
+/// passed, naming the units past it and the running requests that hold them, one whose bound
+/// a drain ended, or, with `demote`, one whose requests past the bound the host tier cannot
+/// keep, with the regions decided before it released; a scheduler that stopped, the Storage
+/// Server's refusal, or a rank's failure.
 pub(crate) fn make_room(
     schedulers: &[Sender<Message>],
     head: &Mutex<StorageClient>,
@@ -232,7 +236,7 @@ pub(crate) fn make_room(
         }
         let deadline = Instant::now() + wait;
         let bounded = ask(std::slice::from_ref(inbox), |reply| {
-            Message::Bound(number, kept, deadline, reply)
+            Message::Bound(number, kept, deadline, demote, reply)
         })?;
         match bounded.first() {
             Some(Bounded::Reached(_)) | None => {}
@@ -251,6 +255,12 @@ pub(crate) fn make_room(
                 "region {number} holds {units} units, past the {kept} a release of its tail \
                  keeps: a drain or a new quota of the region ended its bound before its requests \
                  let the units past it go"
+            ),
+            Some(Bounded::Unkept { requests }) => bail!(
+                "{requests} running requests hold region {number}'s pages past the {kept} units \
+                 a release of its tail keeps, and the host tier cannot keep their KV while they \
+                 give way: no host tier serves the region's classes, or a store of their blocks \
+                 failed"
             ),
         }
 

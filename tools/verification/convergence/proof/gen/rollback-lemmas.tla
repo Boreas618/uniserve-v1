@@ -1030,7 +1030,10 @@ LEMMA GenerationReportR ==
              v == [u.nodes EXCEPT ![i].gen = r.g]
   <1>0. Hazards = {}
     BY Assumptions DEF Design
-  <1>a. CASE u.program.on \/ (r.k \in UpdateReports /\ r.n # u.n)
+  \* An engine's ask for room is asked of the leader, no generation command, or refused.
+  <1>r. CASE r.k = "room_wanted"
+    BY <1>r, AskR, RefuseRoomR DEF GenerationReport, GenCmd
+  <1>a. CASE r.k # "room_wanted" /\ (u.program.on \/ (r.k \in UpdateReports /\ r.n # u.n))
     BY <1>0, <1>a DEF GenerationReport
   \* Past that case, a report of the update's own commands names the update.
   <1>c. r.k = "rolled_back" /\ ~(r.k \in UpdateReports /\ r.n # u.n) => r.n = u.n
@@ -1087,15 +1090,15 @@ LEMMA GenerationReportR ==
   <1>7. u.phase = "preparing" => WorldR(Abandon(w), b)
     BY AbandonR
   \* Past that case, a report of a preparation or rollback names the update.
-  <1>8. CASE ~(u.program.on \/ (r.k \in UpdateReports /\ r.n # u.n))
+  <1>8. CASE r.k # "room_wanted" /\ ~(u.program.on \/ (r.k \in UpdateReports /\ r.n # u.n))
     <2>1. r.k \in {"prepared", "rolled_back"} => r.n = u.n
       BY <1>8 DEF UpdateReports
-    <2>2. ~u.program.on
+    <2>2. ~u.program.on /\ r.k # "room_wanted"
       BY <1>8
     <2> QED
       BY <1>0, <2>1, <2>2, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF GenerationReport
   <1> QED
-    BY <1>a, <1>8
+    BY <1>r, <1>a, <1>8
 
 LEMMA TargetReportR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW j, NEW r, U(w).form = "epoch"

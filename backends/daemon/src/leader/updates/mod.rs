@@ -1491,14 +1491,14 @@ impl Leader {
                             update = wanted.update(),
                             host = %wanted.host(),
                             launch = wanted.launch(),
-                            "the serving engines made the room the target asked for"
+                            "the serving engines made the room an update's load asked for"
                         ),
                         Err(reason) => warn!(
                             update = wanted.update(),
                             host = %wanted.host(),
                             launch = wanted.launch(),
                             %reason,
-                            "the serving engines could not make the room the target asked for"
+                            "the serving engines could not make the room an update's load asked for"
                         ),
                     }
                     let devices = wanted
@@ -1520,9 +1520,10 @@ impl Leader {
 
     /// Makes the room `wanted` asks for. A recovery's start, which no serving epoch stands
     /// beside, takes it from the storage of the closed epochs the recovery retained
-    /// ([`RecoveryRoom::make`]); an epoch update's target has every serving engine give back the
-    /// tail of its KV cache until each GPU `wanted` names holds the stated bytes beside
-    /// everything its quota reserves.
+    /// ([`RecoveryRoom::make`]); an epoch update's target, or an engine of a generation update's
+    /// worlds that holds no session head of its own, has every serving engine give back the tail
+    /// of its KV cache until each GPU `wanted` names holds the stated bytes beside everything its
+    /// quota reserves (an engine preparing the generation holds that room until the update ends).
     async fn make_room(&self, wanted: &core::Room) -> Result<(), String> {
         if let Some(recovery) = self.recovery_room.of(wanted.update()) {
             let control = self

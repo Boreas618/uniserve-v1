@@ -20,7 +20,7 @@ use crossbeam_channel::Sender;
 use proto::config::Tuning;
 use service::Connection;
 
-use super::lifecycle::{self, Lifecycle};
+use super::lifecycle::{self, Lifecycle, Update};
 use super::{Completed, Job, MainProcess, daemon, epoch, generation, operations, shapes};
 use crate::executor::messages::{RankOperation, RankReports};
 use crate::memory::client::StorageClient;
@@ -949,8 +949,21 @@ impl MainProcess {
                 if room == 0 && !binding.touches_devices(&devices) {
                     return self.operated(front, id, Ok(None));
                 }
-                // The serving requests that hold the tail are waited for within the update's
-                // preparation bound.
+                // Room asked while this engine prepares a generation is that update's own (an
+                // engine of its world on a peer host lacks it for the generation's load): the
+                // cache holds it until the update ends and grows back then, and the requests that
+                // hold the tail give way at once, their KV kept in the host tier, as for the room
+                // this engine's own load asks ([`Self::want_room`]). Room for another epoch's
+                // target waits for those requests within the update's preparation bound.
+                let preparing = match self.update {
+                    Update::Preparing(generation) => Some(generation),
+                    _ => None,
+                };
+                if let Some(generation) = preparing
+                    && let Err(error) = self.hold_room(generation)
+                {
+                    return self.operated(front, id, Err(error));
+                }
                 let wait = self.launch.engine_config.worker.compare_timeout;
                 Box::new(move || {
                     let made = operations::make_room(
@@ -958,7 +971,7 @@ impl MainProcess {
                         &head,
                         &binding,
                         (room, &devices),
-                        false,
+                        preparing.is_some(),
                         wait,
                     );
                     Completed::Operated {

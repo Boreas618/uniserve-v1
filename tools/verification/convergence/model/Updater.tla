@@ -751,11 +751,21 @@ RecoveryRoom(w, e) ==
     ELSE RefuseRoom(w, e.launch, e.r)
 
 \* Hazard `UntaggedReports`: a report of another update is taken as this update's.
+\* An engine that loads the generation it prepares asks for the room its quota lacks where it
+\* cannot make it itself (one with no session with its host's Storage Server): the leader has the
+\* serving engines give back their KV caches' tails for it, as for an epoch update's target
+\* (`RoomMade`). A program update prepares nothing, and an update past its preparation no longer
+\* loads: either refuses.
 GenerationReport(w, i, r) ==
     LET u == U(w)
     \* A program update commands its engines nothing: no report answers what it awaits. A report
     \* that another update's command caused answers nothing this update awaits.
-    IN IF u.program.on THEN w
+    IN IF r.k = "room_wanted"
+       THEN IF ~u.program.on /\ u.phase = "preparing"
+            THEN Ask(w, [k |-> "ask_room", ticket |-> Ticket(w), update |-> u.n, host |-> u.nodes[i].host,
+                         launch |-> u.nodes[i].launch, id |-> r.id])
+            ELSE RefuseRoom(w, u.nodes[i].launch, r)
+       ELSE IF u.program.on THEN w
        ELSE IF r.k \in UpdateReports /\ r.n # u.n /\ "UntaggedReports" \notin Hazards THEN w
        ELSE IF u.phase = "preparing" THEN
           IF r.k = "prepared"
@@ -805,7 +815,8 @@ ReportArrived(w, host, launch, r) ==
     LET u == U(w)
         at == NodeOf(u, host, launch)
     IN IF at.i = 0 THEN RefuseRoom(w, launch, r)
-       ELSE IF ~at.target /\ r.k = "room_wanted" THEN RefuseRoom(w, launch, r)
+       \* An epoch update's serving engines make room for its targets; none asks room of its own.
+       ELSE IF u.form = "epoch" /\ ~at.target /\ r.k = "room_wanted" THEN RefuseRoom(w, launch, r)
        ELSE IF u.form # "epoch" THEN GenerationReport(w, at.i, r)
        ELSE IF at.target THEN TargetReport(w, at.i, r)
        ELSE PreviousReport(w, at.i, r)
@@ -1215,12 +1226,15 @@ RevocationDone(w, launch, outcome) ==
        THEN w
        ELSE ResolveStops(SetU(w, "texited", u.texited \cup {launch}), 0)
 
-\* `handle_room_made`: the target that asked is answered; a room not made abandons the update.
+\* `handle_room_made`: the engine that asked is answered while the update prepares; a room not
+\* made abandons the update, as the load that asked for it cannot go on.
 RoomMade(w, e, outcome) ==
     LET u == U(w)
         at == NodeOf(u, e.host, e.launch)
         made == outcome.k = "done"
-    IN IF ~w.d.active \/ u.n # e.update \/ u.phase # "preparing" \/ at.i = 0 \/ ~at.target THEN w
+        \* An epoch update's target, or an engine of a generation update (not a program's).
+        asker == at.target \/ (u.form = "generation" /\ ~u.program.on)
+    IN IF ~w.d.active \/ u.n # e.update \/ u.phase # "preparing" \/ at.i = 0 \/ ~asker THEN w
        ELSE LET w1 == Send(w, [k |-> "room", to |-> e.launch, id |-> e.id, refused |-> ~made])
             IN Settle(IF made THEN w1 ELSE Abandon(w1))
 

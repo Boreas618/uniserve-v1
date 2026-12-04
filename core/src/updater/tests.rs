@@ -1355,6 +1355,134 @@ fn a_recovery_asks_the_leader_for_the_room_its_starts_want() {
     assert!(u.check().is_ok());
 }
 
+/// The asks for room among `outputs`, as `(update, host, launch, id)` each, and the asks.
+fn asks_of(outputs: Vec<Output>) -> (Vec<(u64, String, u64, u64)>, Vec<Room>) {
+    let asks: Vec<Room> = outputs
+        .into_iter()
+        .filter_map(|output| match output {
+            Output::AskRoom(room) => Some(room),
+            _ => None,
+        })
+        .collect();
+    let named = asks
+        .iter()
+        .map(|room| {
+            (
+                room.update(),
+                room.host().to_owned(),
+                room.launch(),
+                room.id(),
+            )
+        })
+        .collect();
+    (named, asks)
+}
+
+/// An engine a generation update prepares whose load lacks room it cannot make itself (the main
+/// process of a peer host, which holds no session with its host's Storage Server) has its ask
+/// asked of the leader while the update prepares, and is answered as the leader made the room:
+/// made, the preparation goes on; not made, the update is abandoned with the leader's reason,
+/// as its load cannot go on. Once the update no longer prepares, and in a program update, which
+/// loads nothing, an ask is refused at once.
+#[test]
+fn a_generation_updates_engine_is_answered_the_room_the_leader_makes_for_its_load() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    u.take(Input::Apply {
+        spec: gen_spec(),
+        now_ns: 10,
+    });
+    let _ = drain(&mut u);
+
+    u.take(room_wanted("host-1", 5, 1));
+    let (named, asks) = asks_of(drain(&mut u));
+    assert_eq!(named, vec![(1, "host-1".to_owned(), 5, 1)]);
+    assert_eq!(asks[0].devices(), &[([7; 16], 1 << 30)]);
+    u.take(asks.into_iter().next().unwrap().made(30));
+    let outputs = drain(&mut u);
+    assert_eq!(rooms_answered(&outputs), vec![(5, 1, String::new())]);
+    assert_eq!(u.stage_of(1), Some(Stage::Preparing));
+
+    u.take(room_wanted("host-1", 5, 2));
+    let (_, asks) = asks_of(drain(&mut u));
+    let refusal = "the serving engines hold the memory";
+    u.take(
+        asks.into_iter()
+            .next()
+            .unwrap()
+            .refused(refusal.to_owned(), 40),
+    );
+    let outputs = drain(&mut u);
+    assert_eq!(rooms_answered(&outputs), vec![(5, 2, refusal.to_owned())]);
+    let (stage, reason, _) = ended_of(&outputs).expect("the update ended");
+    assert_eq!(stage, Stage::Abandoned);
+    let reason = reason.expect("the abandonment states a reason");
+    assert!(
+        reason.contains("host-1") && reason.ends_with(refusal),
+        "{reason}"
+    );
+    assert!(u.check().is_ok());
+
+    // Both engines prepared: the update switches, and no load asks for room any more.
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    u.take(Input::Apply {
+        spec: gen_spec(),
+        now_ns: 10,
+    });
+    let _ = drain(&mut u);
+    let prepared = |host: &str, launch| EngineEvent::Report {
+        host: host.to_owned(),
+        launch,
+        report: EngineReport::Prepared {
+            generation: 2,
+            uncompared: Vec::new(),
+            update: 1,
+        },
+    };
+    u.take(Input::Events {
+        events: vec![prepared("host-0", 4), prepared("host-1", 5)],
+        now_ns: 20,
+    });
+    let _ = drain(&mut u);
+    assert_ne!(u.stage_of(1), Some(Stage::Preparing));
+    u.take(room_wanted("host-1", 5, 3));
+    let outputs = drain(&mut u);
+    assert!(
+        !outputs
+            .iter()
+            .any(|output| matches!(output, Output::AskRoom(_)))
+    );
+    let answered = rooms_answered(&outputs);
+    assert_eq!(answered.len(), 1);
+    assert!(!answered[0].2.is_empty(), "the ask is refused");
+
+    // A program update loads no generation: its engines' asks are refused.
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    u.take(Input::Apply {
+        spec: UpdateSpec {
+            form: UpdateForm::Program {
+                standbys: Vec::new(),
+            },
+            ..gen_spec()
+        },
+        now_ns: 10,
+    });
+    let _ = drain(&mut u);
+    u.take(room_wanted("host-1", 5, 4));
+    let outputs = drain(&mut u);
+    assert!(
+        !outputs
+            .iter()
+            .any(|output| matches!(output, Output::AskRoom(_)))
+    );
+    let answered = rooms_answered(&outputs);
+    assert_eq!(answered.len(), 1);
+    assert!(!answered[0].2.is_empty(), "the ask is refused");
+    assert!(u.check().is_ok());
+}
+
 /// Once a program update committed, every parked standby installs the target's program, and a
 /// promoted standby executes the replica's serving program: each is an effect whose end the
 /// updater takes.
