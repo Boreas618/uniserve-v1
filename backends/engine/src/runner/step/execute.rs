@@ -282,8 +282,8 @@ impl StepRunner {
     /// (`slots`, the context table) and, where the slots keep draft distributions, installs the
     /// distributions each row's proposal was drawn from with it, then, for a step of
     /// a stride above one, the moves it states: the standing tokens' entries of every appended
-    /// context (`compact_entries`, each context's views with the cache slots `prepare_inputs`
-    /// stated of its layers) and the state after each row's last standing token into its live
+    /// context (one `compact_entries` over every context's views, each with the cache slots
+    /// `prepare_inputs` stated of its layer) and the state after each row's last standing token into its live
     /// pages (`copy_pages`, from the step's token pages). Returns `[rows]` U32, the positions each
     /// row committed (`u32::MAX` for a row error), which the step reads back.
     ///
@@ -368,25 +368,37 @@ impl StepRunner {
         // A row of one token stands as its prefix or not at all, and a staged row stands whole:
         // only a step of a stride above one moves anything.
         if step.stride > 1 {
+            // One move over every field of every layer of every appended context: each view
+            // with its layer's row of its context's slots, so a step launches the moves once
+            // however many contexts the model appends.
+            let fields: usize = pages
+                .iter()
+                .map(|context| context.layers() * context.layout.parts.len())
+                .sum();
+            let mut views = Vec::with_capacity(fields);
+            let mut slots = Vec::with_capacity(fields);
             for context in pages {
-                let slots = context.slots.as_ref().ok_or_else(|| {
+                let context_slots = context.slots.as_ref().ok_or_else(|| {
                     Error::Invariant(format!(
                         "the appended context {} of a step states no cache slots",
                         context.layout.name
                     ))
                 })?;
-                // Each layer's fields, layer by layer, each `[pages, entries, entry]`.
-                let mut views = Vec::with_capacity(context.layers() * context.layout.parts.len());
                 for layer in 0..context.layers() {
+                    // `[tokens]`: the slots this layer's tokens write, a row of `[layers, tokens]`.
+                    let layer_slots = context_slots.get(layer)?;
                     for part in &context.layout.parts {
                         let (view, ..) = context.entries(layer, &part.name)?;
                         views.push(ops::operand(&view)?);
+                        slots.push(ops::operand(&layer_slots)?);
                     }
                 }
+            }
+            if !views.is_empty() {
                 ops::call::<ops::progress::CompactEntries>(ops::progress::CompactEntriesArgs {
                     views,
+                    slots,
                     rows: ops::operand(&progress)?,
-                    slots: ops::operand(slots)?,
                     into: ops::operand(&cache_into)?,
                     from: ops::operand(&cache_from)?,
                 })?;
