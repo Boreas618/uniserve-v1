@@ -860,7 +860,10 @@ mod tests {
         let mut launch = proto::config::EngineArgs::new(
             crate::config::engine_config(&options).expect("the configuration resolves"),
         );
-        launch.predecessor = Some(proto::request::wire::Predecessor { epoch: 1 });
+        launch.predecessor = Some(proto::request::wire::Predecessor {
+            epoch: 1,
+            lent: 0.0,
+        });
         launch
     }
 

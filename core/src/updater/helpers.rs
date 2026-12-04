@@ -215,7 +215,7 @@ pub(super) fn fmt_shared_host(host: &str, serving: u64) -> String {
 
 pub(super) fn fmt_room_refused(host: &str, refused: &str) -> String {
     let mut out = String::new();
-    out.push_str("the serving engines could not make the room the update's load asked for on ");
+    out.push_str("the room the update's load asked for was not made on ");
     out.push_str(host);
     out.push_str(": ");
     out.push_str(refused);

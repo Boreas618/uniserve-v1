@@ -808,6 +808,7 @@ mod tests {
             counters: Arc::new(Mutex::new(None)),
             streams: Arc::new(Vec::new()),
             shares_regions: None,
+            settle: None,
         });
         (main, mailbox, output)
     }

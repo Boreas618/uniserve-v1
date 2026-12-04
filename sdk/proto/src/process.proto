@@ -431,6 +431,10 @@ message Claimed {
 message UsageQuery {
   string host = 1;
   string deployment = 2;
+  // Whether the report states the memory of each GPU the quotas name, as
+  // NVML reads it at the query (`UsageReport.devices`): what an epoch update
+  // lends the deployment's quota beside it is bounded by it.
+  bool devices = 3;
 }
 
 // Retain weights and the exact completed rollback cache copies of `epochs`
@@ -536,6 +540,18 @@ message UsageReport {
   // unchanged: the message has one definition, the storage protocol's, which
   // the reading daemon decodes.
   bytes usage = 1;
+  // Each GPU the quotas name, when the query asked (`UsageQuery.devices`) and
+  // NVML reads it; none otherwise.
+  repeated GpuMemory devices = 2;
+}
+
+// One GPU's memory as NVML reads it: its total and the bytes no process
+// and no driver reservation holds.
+message GpuMemory {
+  // The GPU's UUID, 16 bytes.
+  bytes gpu = 1;
+  uint64 total = 2;
+  uint64 free = 3;
 }
 
 // What a daemon tells an engine, unasked.

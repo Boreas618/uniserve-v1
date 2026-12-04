@@ -1073,6 +1073,29 @@ pub(crate) fn standby(launch: &EngineArgs) -> bool {
         .is_some_and(|predecessor| predecessor.epoch == launch.epoch)
 }
 
+/// The epoch of the engine `launch` starts beside when it starts an epoch update's target: one
+/// that succeeds an engine of another epoch, which serves until the switch and exits once it
+/// drained. Such a target loads and warms beside its predecessor and settles its memory once the
+/// predecessor exited (`crate::process::epoch::settle`). `None` for a start of no predecessor and
+/// for a standby ([`standby`]).
+pub(crate) fn beside(launch: &EngineArgs) -> Option<u64> {
+    launch
+        .predecessor
+        .as_ref()
+        .filter(|predecessor| predecessor.epoch != launch.epoch)
+        .map(|predecessor| predecessor.epoch)
+}
+
+/// The fraction of each GPU the leader lends the deployment's quota while `launch`'s target
+/// starts beside its predecessor (`Predecessor::lent`): what the device held outside the quota
+/// as the update began. Zero for every other start, and for a target whose leader lent none.
+pub(crate) fn lent(launch: &EngineArgs) -> f64 {
+    match (beside(launch), launch.predecessor.as_ref()) {
+        (Some(_), Some(predecessor)) if predecessor.lent.is_finite() => predecessor.lent.max(0.0),
+        _ => 0.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;

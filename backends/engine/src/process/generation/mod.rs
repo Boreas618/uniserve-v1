@@ -1303,10 +1303,10 @@ fn serving_kernels(workers: &[Arc<Worker>]) -> Result<Vec<Arc<ops::Generation>>>
 /// asks of every rank's device until its commit, this process's ranks then every peer's, in rank
 /// order: the device bytes its graphs and rehearsals take beside the serving graphs, and the room
 /// the device has for them (`binding::UpdateRoom`), which [`refuse_lacking`] holds the
-/// generation to. A generation of
-/// other graph options (`stated`, which every peer measures its own runners under) counts, for
-/// each runner its options shape, what `shapes` measured of it in place of its graphs' own
-/// figure: every graph of the shape, its rehearsal, its storage and its region. A peer counts
+/// generation to. A generation of other graph options (`stated`, which every peer measures its
+/// own runners under) counts, for each runner its options shape, what `shapes` measured of it in
+/// place of its graphs' own figure: every graph of the shape, its rehearsal, its storage and its
+/// region. A peer counts
 /// every graph of the runners the options keep the shape of: its own preparation, from its own
 /// daemon's command, is what states which of them its ranks capture again. What a validation of
 /// the update states before it begins.

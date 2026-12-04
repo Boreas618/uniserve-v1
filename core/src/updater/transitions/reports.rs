@@ -237,9 +237,8 @@ impl Phases {
             },
             None => false,
         };
-        // An epoch update's serving engines make room for its targets; none asks room of its
-        // own. A generation update's engines are the ones it prepares, whose asks it answers
-        // ([`Self::generation_report`]).
+        // An epoch update's serving engines ask no room of their own. A generation update's
+        // engines are the ones it prepares, whose asks it answers ([`Self::generation_report`]).
         if !is_target && !is_gen {
             if let EngineReport::RoomWanted { id, .. } = report {
                 self.emit(Output::Command(Command {
@@ -281,11 +280,11 @@ impl Phases {
             }
         };
         // An engine that loads the generation it prepares asks for the room its quota lacks
-        // where it cannot make it itself (an engine that holds no session with its host's Storage
-        // Server, as a peer host's main process): the leader has the serving engines give back
-        // their KV caches' tails for it, as for an epoch update's target, and the engine that
-        // gave them back grows into them once the update ends. A program update prepares
-        // nothing, and an update past its preparation no longer loads: either refuses.
+        // where it cannot decide it itself (an engine that holds no session with its host's
+        // Storage Server, as a peer host's main process): the leader decides it, as for an epoch
+        // update's target, and refuses it, since no serving engine gives back its KV cache for an
+        // update. A program update prepares nothing, and an update past its preparation no longer
+        // loads: either refuses.
         if let EngineReport::RoomWanted { id, devices } = report {
             let (host, launch) = match &self.active {
                 Some(u) => (clone_string(&u.nodes[node].host), u.nodes[node].launch),

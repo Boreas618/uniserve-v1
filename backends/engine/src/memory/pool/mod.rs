@@ -651,11 +651,6 @@ impl KvCacheMemory {
         Some((table, self.arena.unit_bytes()))
     }
 
-    /// The bytes one unit of the region takes on this rank, which a segment gives back per unit.
-    pub(crate) fn unit_bytes(&self) -> u64 {
-        self.arena.unit_bytes()
-    }
-
     /// The device regions of the arena whose memory is split into segments, by number. Empty
     /// before [`Self::set_regions`].
     pub(crate) fn split_regions(&self) -> Vec<u8> {

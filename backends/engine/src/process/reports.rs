@@ -1023,7 +1023,18 @@ pub(super) fn lowered_shares(
             group.mem_fraction_static = Some(fraction);
         }
     }
-    let groups = &lowered.parallel.worker_groups;
+    let fractions = device_fractions(&lowered)?;
+    Ok((lowered, fractions))
+}
+
+/// The fraction of its GPU each rank of `config` states as its quota limit, by rank: its group's
+/// `mem_fraction_static`, or the deployment's where the group states none.
+///
+/// # Errors
+///
+/// A rank the configuration's groups do not place.
+pub(super) fn device_fractions(config: &proto::config::EngineConfig) -> Result<BTreeMap<u32, f64>> {
+    let groups = &config.parallel.worker_groups;
     let ranks: usize = groups.iter().map(|group| group.ranks.len()).sum();
     let mut fractions = BTreeMap::new();
     for rank in 0..ranks {
@@ -1033,11 +1044,11 @@ pub(super) fn lowered_shares(
         let fraction = proto::config::WorkerGroupConfig::device_fraction(
             groups,
             placed,
-            lowered.mem_fraction_static,
+            config.mem_fraction_static,
         );
         fractions.insert(u32::try_from(rank)?, fraction);
     }
-    Ok((lowered, fractions))
+    Ok(fractions)
 }
 
 /// What a program's modules take, as `MainProcess::apply_program` classifies them: a swap at the

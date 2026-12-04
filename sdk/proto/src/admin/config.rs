@@ -81,13 +81,25 @@ impl<'de> Deserialize<'de> for GpuUuid {
 
 /// What one node's Storage Server keeps for the deployment (`quotas`): the node's host
 /// identity, its quota of every GPU the deployment uses, what the host admits of new host
-/// storage, and what the deployment's tasks copied there by priority.
+/// storage, and what the deployment's tasks copied there by priority; and, when the reader asked
+/// for it, each GPU's memory as NVML read it (`devices`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeUsage {
     pub host: String,
     pub quotas: Vec<storage::protocol::Quota>,
     pub host_storage: storage::protocol::HostStorage,
     pub tasks: Vec<storage::protocol::TaskTotal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<GpuMemory>,
+}
+
+/// One GPU's memory as NVML read it when its node reported its usage: the GPU's UUID, its total
+/// bytes and the bytes no process and no driver reservation holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuMemory {
+    pub gpu: [u8; 16],
+    pub total: u64,
+    pub free: u64,
 }
 
 /// One epoch's record (`hlse_epoch_state` names its state): its number, the build

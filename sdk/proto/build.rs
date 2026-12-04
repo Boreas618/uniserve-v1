@@ -195,6 +195,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[derive(serde::Serialize, serde::Deserialize)]",
         );
     }
+    // A launch file written before a field was added still reads, the field at its default.
+    config.field_attribute(".hlse.request.Predecessor.lent", "#[serde(default)]");
     config.compile_fds(descriptors)?;
 
     emit_source_digest()?;

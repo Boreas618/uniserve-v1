@@ -57,6 +57,9 @@ pub enum LaunchNumbers<'a> {
 pub enum NodeOp<'a> {
     /// Reads Storage Server quotas from every joined node.
     StorageReports,
+    /// Reads Storage Server quotas from every joined node, each with the memory of every GPU
+    /// they name as the node's NVML reads it now (`NodeUsage::devices`).
+    MemoryReports,
     /// Publishes committed `epochs` on every host in `hosts`.
     PublishEpochs {
         epochs: &'a [u64],
@@ -699,7 +702,8 @@ impl EngineControl {
     /// operation.
     pub fn node_op(&self, op: NodeOp<'_>) -> anyhow::Result<NodeReply> {
         match op {
-            NodeOp::StorageReports => self.storage_reports().map(NodeReply::StorageReports),
+            NodeOp::StorageReports => self.storage_reports(false).map(NodeReply::StorageReports),
+            NodeOp::MemoryReports => self.storage_reports(true).map(NodeReply::StorageReports),
             NodeOp::PublishEpochs { epochs, hosts } => {
                 self.publish_epochs(epochs, hosts)?;
                 Ok(NodeReply::Empty)
@@ -742,9 +746,10 @@ impl EngineControl {
             .collect())
     }
 
-    /// The quotas every node's Storage Server keeps for the deployment, one report per node.
-    /// Each node's daemon reads them over its claim, so no engine is asked.
-    fn storage_reports(&self) -> anyhow::Result<Vec<NodeUsage>> {
+    /// The quotas every node's Storage Server keeps for the deployment, one report per node, with
+    /// the memory of every GPU they name when `devices` asks for it. Each node's daemon reads them
+    /// over its claim, so no engine is asked.
+    fn storage_reports(&self, devices: bool) -> anyhow::Result<Vec<NodeUsage>> {
         let (mut connection, nodes) = self.processes.connect()?;
         let mut reports = Vec::with_capacity(nodes.len());
         for (index, node) in nodes.iter().enumerate() {
@@ -755,6 +760,7 @@ impl EngineControl {
                     kind: Some(request::Kind::Usage(process::UsageQuery {
                         host: host.clone(),
                         deployment: self.processes.deployment.clone(),
+                        devices,
                     })),
                 })),
             })?;
@@ -779,6 +785,17 @@ impl EngineControl {
                 quotas: usage.quotas,
                 host_storage: usage.host,
                 tasks: usage.tasks,
+                devices: report
+                    .devices
+                    .iter()
+                    .filter_map(|device| {
+                        Some(proto::admin::GpuMemory {
+                            gpu: device.gpu.as_slice().try_into().ok()?,
+                            total: device.total,
+                            free: device.free,
+                        })
+                    })
+                    .collect(),
             });
         }
         Ok(reports)

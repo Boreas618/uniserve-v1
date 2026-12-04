@@ -106,6 +106,9 @@ enum Completed {
     Shadowed(Result<()>),
     Suspended(std::result::Result<(), crate::worker::Error>),
     Opened(Result<()>),
+    /// An epoch update's target, which serves from its promotion with its schedulers held,
+    /// settled its memory once its predecessor exited and admits (`epoch::settle`).
+    Settled(Result<()>),
     LoadModules {
         generation: u64,
         job: Box<dyn FnOnce() -> Result<()> + Send>,
@@ -1322,9 +1325,9 @@ impl MainProcess {
         })
     }
 
-    /// What the start's peer links call once one closes: it tells the control thread.
     /// The start's asks for room in its GPUs' quotas, relayed through this control thread to the
-    /// daemon ([`Self::want_room`]) and responded to by its `Room`.
+    /// daemon ([`Self::want_room`]) and responded to by its `Room`: made for a recovery's start
+    /// from the closed epochs it retained, refused for every other (`crate::memory::room`).
     fn room(&self) -> Arc<dyn crate::memory::room::RoomAsk> {
         Arc::new(room::Relay::new(self.inbox.0.clone()))
     }
@@ -2427,6 +2430,7 @@ impl MainProcess {
                 );
             }
             Completed::Opened(opened) => self.opened(opened),
+            Completed::Settled(settled) => self.settled(settled),
             Completed::LoadModules {
                 generation,
                 job,
@@ -2794,6 +2798,7 @@ impl MainProcess {
     /// its orderly close after a failure, handing the engine to the caller as it is, since a
     /// device or a collective may hold every rank ([`Failed`]).
     fn end(mut self, ending: Result<()>) -> std::result::Result<(), Failed> {
+        self.abandon_settle();
         // The shadow sandbox ends with the engine, whatever way it ends, and before the engine
         // reports `Stopped`, after which its daemon ends the engine's session by signal: closed
         // explicitly, as a starting sandbox's thread still holds the handle, the sandbox is
@@ -2988,10 +2993,63 @@ impl MainProcess {
         let schedulers = engine.inboxes();
         let head = engine.head.clone();
         let binding = Arc::clone(&engine.binding);
+        let Some(settle) = engine.settle.clone() else {
+            self.serial(Box::new(move || {
+                let opened = epoch::promote(&schedulers, head.as_deref(), &binding, None);
+                Completed::Opened(opened)
+            }));
+            return;
+        };
+
+        // An epoch update's target serves from its promotion with its schedulers held: the update
+        // drains and stops its predecessor only once every target serves. The operations thread
+        // waits for that exit and settles the target's memory (`epoch::settle`); every job queued
+        // after it, a grow among them, runs once the target settled. The requests routed to the
+        // target meanwhile wait in its schedulers, and those a draining predecessor lent import
+        // into the segments the target created at its start.
+        epoch::hold(&schedulers);
         self.serial(Box::new(move || {
-            let opened = epoch::promote(&schedulers, head.as_deref(), &binding);
-            Completed::Opened(opened)
+            let settled = epoch::promote(
+                &schedulers,
+                head.as_deref(),
+                &binding,
+                Some(settle.as_ref()),
+            );
+            Completed::Settled(settled)
         }));
+        self.opened(Ok(()));
+    }
+
+    /// The settle of an epoch update's target ended ([`Self::open_admission`]): the target admits,
+    /// or fails with the reason it could not settle.
+    fn settled(&mut self, settled: Result<()>) {
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        engine.settle = None;
+        if let Err(error) = settled {
+            let reason = format!("settling the target's memory: {error:#}");
+            return self.fail(
+                reason.clone(),
+                lifecycle::fault(proto::process::FaultKind::Promote, reason, None),
+            );
+        }
+        if matches!(self.lifecycle, Lifecycle::Serving) {
+            // A standby's sandbox is no target's: the target's shadow starts once it settled.
+            self.spawn_shadow();
+        }
+    }
+
+    /// Ends the wait of a target that has not settled for its predecessor's exit: it drains or
+    /// ends first, and settles nothing.
+    fn abandon_settle(&self) {
+        if let Some(settle) = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.settle.as_ref())
+        {
+            settle.abandon();
+        }
     }
 
     fn opened(&mut self, opened: Result<()>) {
@@ -3024,8 +3082,14 @@ impl MainProcess {
 
         // A standby that parked without its device memory starts its sandbox now, beside the
         // requests it serves: its baseline suite waits until no request runs or waits, or
-        // until an update needs it.
-        self.spawn_shadow();
+        // until an update needs it. A target that has not settled starts it once it settled.
+        if self
+            .engine
+            .as_ref()
+            .is_none_or(|engine| engine.settle.is_none())
+        {
+            self.spawn_shadow();
+        }
     }
 
     /// Starts the resident shadow sandbox, where every later generation update is verified
@@ -4145,6 +4209,9 @@ impl MainProcess {
             Ok(false) => return,
             Err(report) => return self.report(report),
         }
+        // A target drained before its predecessor exited (a rollback) settles nothing: its
+        // drain runs on the operations thread once the wait ended.
+        self.abandon_settle();
         if let Some(generation) = lifecycle::discarded_by_drain(&mut self.update) {
             self.discard(generation);
             let reason =

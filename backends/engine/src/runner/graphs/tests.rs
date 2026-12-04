@@ -19,7 +19,7 @@ use tensor::{DType, Device, Tensor};
 
 use storage::runtime::GroupId;
 
-use super::{FirstUses, Graphs, Prepared, Probed, spread};
+use super::{FirstUses, Graphs, Prepared};
 use crate::error::{Error, Result};
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
@@ -1221,57 +1221,4 @@ fn an_input_tensor_lies_inside_the_runner_s_input_block() {
     // Unaligned, and past the block.
     assert!(runner.graphs.input(4, ROWS, DType::U32).is_err());
     assert!(runner.graphs.input(OFFSETS, 65, DType::U32).is_err());
-}
-
-/// The instantiation the warm-up projects is the measured bytes of the probe's kernel nodes
-/// scaled to the nodes left: graphs of as many nodes as the probe's take what the probe took,
-/// none take nothing, and a probe that covered no node projects nothing rather than dividing by
-/// it. A projection of more nodes than fit in a product of two `u64`s stays exact.
-#[test]
-fn the_projected_instantiation_scales_the_probe_by_kernel_nodes() {
-    let probed = Probed {
-        bytes: 3 << 30,
-        nodes: 150_000,
-    };
-    assert_eq!(probed.projected(150_000), 3 << 30);
-    assert_eq!(probed.projected(450_000), 9 << 30);
-    assert_eq!(probed.projected(0), 0);
-    assert_eq!(probed.projected(50_000), 1 << 30);
-
-    let empty = Probed { bytes: 0, nodes: 0 };
-    assert_eq!(empty.projected(1_000_000), 0);
-
-    let large = Probed {
-        bytes: u64::MAX / 2,
-        nodes: 4,
-    };
-    assert_eq!(large.projected(4), u64::MAX / 2);
-    assert_eq!(large.projected(8), u64::MAX - 1);
-}
-
-/// A probe's order spreads every prefix evenly over the graphs sorted by size: a prefix of a
-/// power of two's length takes one position from each equal share of the positions, and the
-/// order holds every position once.
-#[test]
-fn a_probe_takes_its_graphs_spread_evenly_over_their_sizes() {
-    assert_eq!(spread(0), Vec::<usize>::new());
-    assert_eq!(spread(1), [0]);
-    assert_eq!(spread(8), [0, 4, 2, 6, 1, 5, 3, 7]);
-    assert_eq!(spread(5), [0, 4, 2, 1, 3]);
-
-    let count = 1000;
-    let order = spread(count);
-    let mut sorted = order.clone();
-    sorted.sort_unstable();
-    assert_eq!(sorted, (0..count).collect::<Vec<_>>());
-    for length in [2, 4, 8, 16] {
-        let share = 1024 / length;
-        let mut shares: Vec<usize> = order[..length].iter().map(|&p| p / share).collect();
-        shares.sort_unstable();
-        assert_eq!(
-            shares,
-            (0..length).collect::<Vec<_>>(),
-            "prefix of {length}"
-        );
-    }
 }

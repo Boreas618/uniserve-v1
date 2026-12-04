@@ -526,141 +526,58 @@ impl WeightBinding {
         Ok(fitting)
     }
 
-    /// What the rest of the warm-up's instantiation is projected to add to this process on each
-    /// of its ranks' devices (`Graphs::instantiation_ahead`), from the cost of a kernel node the
-    /// warm-up's probe measured there: what the warm process counts beside what it holds now, so
-    /// that the start gives back the cache segments the graphs need before it instantiates them.
-    /// Zero once every graph is instantiated.
+    /// The GPUs of this process's ranks and every peer's on which processes of epoch `epoch` still
+    /// hold their own reservations (`Item::Process`, `Item::GraphPool`): an epoch update's
+    /// predecessor that has not exited there. The Storage Server ends a process's reservations
+    /// once the process exited and no GPU lists it any more, so an empty answer means every
+    /// predecessor process left the target's GPUs and its graphs' executables with it
+    /// (`crate::process::epoch::settle`).
     ///
     /// # Errors
     ///
-    /// A rank whose worker closed.
-    pub(super) fn instantiations_ahead(&self) -> Result<BTreeMap<DeviceId, u64>> {
-        let ahead = self.each("reading the warm-up's instantiation ahead", |_, rank| {
-            let device = rank.device;
-            Box::new(move |runners: &mut [Box<dyn Runner>]| {
-                let bytes = runners
-                    .iter()
-                    .map(|runner| runner.graphs().instantiation_ahead())
-                    .sum::<u64>();
-                Ok((device, bytes))
-            })
-        })?;
-        let mut devices: BTreeMap<DeviceId, u64> = BTreeMap::new();
-        for (device, bytes) in ahead {
-            let total = devices.entry(device).or_default();
-            *total = total.saturating_add(bytes);
-        }
-        Ok(devices)
-    }
-
-    /// How many of the segments of device region `region` the ranks of the worker groups `groups`
-    /// hold, counted from the first, every such rank, the peers' included, holds beside its warm
-    /// process in its GPU's quota: what a start keeps, once its ranks are warm, of the segments
-    /// it created before its warm-up (`crate::process::epoch::keep_warm_segments`). None when no
-    /// rank of the groups splits its memory of the region.
-    ///
-    /// # Errors
-    ///
-    /// When a rank's process, quota or segments cannot be read, here or on a peer's host.
-    pub(crate) fn warm_segments(&self, groups: &[GroupId], region: u8) -> Result<Option<u32>> {
-        let responses = self.ask_peers(Some(groups), || DataOperation::WarmSegments {
-            groups: groups.to_vec(),
-            region,
-        })?;
-        let here = self.warm_here(groups, region);
+    /// When a rank's quota cannot be read, here or on a peer's host.
+    pub(crate) fn predecessor_gpus(&self, epoch: u64) -> Result<Vec<[u8; 16]>> {
+        let responses = self.ask_peers(None, || DataOperation::PredecessorGpus { epoch })?;
+        let here = self.predecessor_gpus_here(epoch);
         let peers = collect_replies(responses, |reply| match reply {
-            OperatedReply::Count(count) => Ok(count),
+            OperatedReply::Gpus(gpus) => Ok(gpus),
             other => Err(other),
         });
-        let (here, peers) = both(here, peers)?;
-        Ok(peers.into_iter().chain([here]).flatten().min())
+        let (mut gpus, peers) = both(here, peers)?;
+        gpus.extend(peers.into_iter().flatten());
+        Ok(gpus)
     }
 
-    /// [`Self::warm_segments`] over this process's ranks of `groups`. Each rank measures its
-    /// process as [`Self::reserve_serving`] does, once its worker has passed every job before it,
-    /// and keeps the segments it holds as far as its quota holds them beside that process
-    /// ([`kept_beside`]). None when none of them splits its planes.
+    /// [`Self::predecessor_gpus`] of this process's ranks, each GPU once.
     ///
     /// # Errors
     ///
-    /// When NVML cannot state a rank's process, or its quota cannot be read.
-    pub(super) fn warm_here(&self, groups: &[GroupId], region: u8) -> Result<Option<u32>> {
-        // A process that holds no rank of the groups measures nothing.
-        if !self.ranks.iter().any(|rank| lock(rank).of(groups)) {
-            return Ok(None);
+    /// When a rank's quota or device cannot be read.
+    pub(super) fn predecessor_gpus_here(&self, epoch: u64) -> Result<Vec<[u8; 16]>> {
+        let mut devices: BTreeMap<DeviceId, Arc<StorageClient>> = BTreeMap::new();
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            devices
+                .entry(rank.device)
+                .or_insert_with(|| Arc::clone(&rank.client));
         }
-        let nvml = Arc::new(Nvml::init()?);
-        let devices = self.device_pools();
-        let ahead = self.instantiations_ahead()?;
-        let kept = self.each_of(
-            Some(groups),
-            "measuring the warm process beside the KV planes",
-            |_, rank| {
-                let nvml = Arc::clone(&nvml);
-                let cache = rank.cache.as_ref().map(Arc::clone);
-                let client = Arc::clone(&rank.client);
-                let device = rank.device;
-                let (pools, unattributed) = devices.get(&device).cloned().unwrap_or_default();
-                let ahead = ahead.get(&device).copied().unwrap_or(0);
 
-                Box::new(move |_: &mut [Box<dyn Runner>]| {
-                    let Some(cache) = cache else {
-                        return Ok(None);
-                    };
-                    let Some((table, unit_bytes)) = lock(&cache).segment_table(region) else {
-                        return Ok(None);
-                    };
-
-                    // The process as its reservation will state it once the warm-up's graphs are
-                    // all instantiated, and by how much the quota's reservations would pass its
-                    // limit with it.
-                    let measured = measure(&nvml, device, &pools, unattributed)?;
-                    let process = measured.saturating_add(ahead);
-                    let (quota, _) = client.usage(device)?;
-                    let epoch = client.epoch();
-                    let excess = division::excess(&quota, epoch, process)?;
-
-                    let kept = kept_beside(&table, unit_bytes, epoch, excess);
-                    // Before the graphs are instantiated, what the warm process is made of: what
-                    // the instantiation then takes is stated beside the projection
-                    // (`WeightBinding::instantiate_graphs`), and the warm process after it here
-                    // again, so a projection that misses is found and attributed.
-                    if ahead > 0 {
-                        tracing::info!(
-                            device = device.0,
-                            measured,
-                            projected_graphs = ahead,
-                            process,
-                            excess,
-                            held = table.held,
-                            kept,
-                            "the warm process counts the graphs the warm-up has yet to instantiate"
-                        );
-                    } else if kept < table.held {
-                        tracing::info!(
-                            device = device.0,
-                            process,
-                            excess,
-                            held = table.held,
-                            kept,
-                            "the warm process leaves the GPU's quota fewer of the cache's segments"
-                        );
-                    }
-                    Ok(Some(kept))
-                })
-            },
-        )?;
-        Ok(kept.into_iter().flatten().min())
+        let mut gpus = Vec::new();
+        for (device, client) in devices {
+            let (quota, _) = client.usage(device)?;
+            if division::held_by_processes_of(&quota, epoch) > 0 {
+                gpus.push(device.uuid()?.0);
+            }
+        }
+        Ok(gpus)
     }
 
     /// The room each GPU of the ranks that hold `regions` (each region's worker groups and
     /// number), this process's then every peer's, must hold beside everything it reserves for the
-    /// process's warm process to fit once the rank's own segments past each region's first are
-    /// given back: one [`DeviceRoom`] per GPU whose own segments do not cover what the warm
-    /// process passes the quota by (`division::excess`), and none for a GPU whose do. What a
-    /// start beside a serving epoch asks the serving epoch for before it keeps its warm segments
-    /// (`crate::process::epoch::ask_warm_room`).
+    /// process's warm process to fit beside the start's segments: one [`DeviceRoom`] per GPU whose
+    /// warm process passes the quota (`division::excess`), and none for a GPU whose quota holds
+    /// it. A start gives back none of its own segments once its graphs are instantiated; what it
+    /// lacks it asks for (`crate::process::epoch::settle_warm`).
     ///
     /// # Errors
     ///
@@ -680,9 +597,8 @@ impl WeightBinding {
         Ok(rooms)
     }
 
-    /// [`Self::warm_rooms`] of this process's ranks. The process is measured once per device, as
-    /// [`Self::warm_here`] measures it, and the own segments of every rank and region on the
-    /// device count together.
+    /// [`Self::warm_rooms`] of this process's ranks: the devices of the ranks that hold any of
+    /// `regions`. The process is measured once per device, as [`Self::warm_here`] measures it.
     ///
     /// # Errors
     ///
@@ -691,45 +607,26 @@ impl WeightBinding {
         &self,
         regions: &[(Vec<GroupId>, u8)],
     ) -> Result<Vec<DeviceRoom>> {
-        // Per device: a rank there, to read the quota and the device by, and the bytes of the own
-        // segments its ranks give back before the room is asked of anyone else.
-        let mut devices: BTreeMap<DeviceId, (Arc<StorageClient>, u64)> = BTreeMap::new();
+        let mut devices: BTreeMap<DeviceId, Arc<StorageClient>> = BTreeMap::new();
         for rank in &self.ranks {
             let rank = lock(rank);
-            let entry = devices
-                .entry(rank.device)
-                .or_insert_with(|| (Arc::clone(&rank.client), 0));
-            let Some(cache) = &rank.cache else {
+            if rank.cache.is_none() || !regions.iter().any(|(groups, _)| rank.of(groups)) {
                 continue;
-            };
-            let epoch = rank.client.epoch();
-            for (groups, region) in regions {
-                if !rank.of(groups) {
-                    continue;
-                }
-                if let Some((table, unit_bytes)) = lock(cache).segment_table(*region) {
-                    entry.1 = entry.1.saturating_add(own_tail_bytes(
-                        &table,
-                        unit_bytes,
-                        epoch,
-                        rank.min_cache_units,
-                    ));
-                }
             }
+            devices
+                .entry(rank.device)
+                .or_insert_with(|| Arc::clone(&rank.client));
         }
 
         let nvml = Nvml::init()?;
         let pools = self.device_pools();
-        let ahead = self.instantiations_ahead()?;
         let mut rooms = Vec::new();
-        for (device, (client, own)) in devices {
+        for (device, client) in devices {
             let (graphs, unattributed) = pools.get(&device).cloned().unwrap_or_default();
-            // The warm process once the warm-up's graphs are all instantiated.
-            let process = measure(&nvml, device, &graphs, unattributed)?
-                .saturating_add(ahead.get(&device).copied().unwrap_or(0));
+            // The warm process, its graphs instantiated.
+            let process = measure(&nvml, device, &graphs, unattributed)?;
             let (quota, _) = client.usage(device)?;
-            let excess = division::excess(&quota, client.epoch(), process)?;
-            let lacking = room::warm_lacking(excess, own);
+            let lacking = division::excess(&quota, client.epoch(), process)?;
             if lacking == 0 {
                 continue;
             }
@@ -739,11 +636,8 @@ impl WeightBinding {
             tracing::info!(
                 device = device.0,
                 process,
-                excess,
-                own,
                 lacking,
-                "the warm process passes the GPU's quota by more than the rank's own segments \
-                 give back: it asks for room"
+                "the warm process passes the GPU's quota beside the start's segments"
             );
             rooms.push((
                 device.uuid()?.0,
@@ -838,28 +732,6 @@ impl WeightBinding {
         Ok(facts)
     }
 
-    /// Returns how many leading segments of a shared region's segment `table` are still retained by
-    /// at least one other epoch across all local ranks of `groups` that hold a device cache,
-    /// keeping at least segment 0. Returns `None` when no local rank of `groups` holds a device
-    /// cache.
-    pub(crate) fn shared_tail_kept(
-        &self,
-        groups: &[GroupId],
-        table: &[(storage::Segment, u32, u32)],
-    ) -> Result<Option<usize>> {
-        let mut kept: Option<usize> = None;
-        for rank in &self.ranks {
-            let rank = lock(rank);
-            if !rank.of(groups) || rank.cache.is_none() {
-                continue;
-            }
-            let (quota, _) = rank.client.usage(rank.device)?;
-            let rank_kept = shared_tail_kept_in_quota(table, &quota, rank.client.epoch());
-            kept = Some(kept.map_or(rank_kept, |current| current.min(rank_kept)));
-        }
-        Ok(kept)
-    }
-
     /// The ranks' side of a sleep (module documentation): the graph pools are suspended and every
     /// segment of every rank's KV planes is released. Returns each rank's segment
     /// table of its KV region.
@@ -921,37 +793,4 @@ fn place_units(client: &StorageClient, cache: &Mutex<KvCacheMemory>) -> Result<(
                 placement.region
             ))
         })
-}
-
-/// Returns how many leading segments of a shared region's segment `table` are still retained by
-/// at least one other epoch in `quota` (or were created by `epoch` itself), keeping at least
-/// segment 0.
-///
-/// After `epoch::ask_warm_room` asks a serving predecessor epoch to release tail segments from a
-/// shared buffer-pool region, those tail segments have already been withdrawn from the buffer pool
-/// and dropped by the predecessor, leaving only `epoch` retaining them in `quota`. Truncating to
-/// the returned count lets `epoch` drop its retention of those withdrawn tail segments before
-/// reserving its warm process.
-pub(super) fn shared_tail_kept_in_quota(
-    table: &[(storage::Segment, u32, u32)],
-    quota: &storage::Quota,
-    epoch: u64,
-) -> usize {
-    let mut kept = table.len();
-    while kept > 1 {
-        let segment = table[kept - 1].0;
-        if segment.epoch == epoch {
-            break;
-        }
-        let held_by_other = quota.reservations.iter().any(|reservation| {
-            reservation.item == storage::Item::CacheSegment
-                && reservation.segment == Some(segment)
-                && reservation.epochs.iter().any(|&holder| holder != epoch)
-        });
-        if held_by_other {
-            break;
-        }
-        kept -= 1;
-    }
-    kept
 }

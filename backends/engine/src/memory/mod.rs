@@ -19,7 +19,7 @@
 //! | [`derive`] | A starting rank's weights derived on its GPU from the copies another epoch retains, by the copy manifest, instead of read from the checkpoint |
 //! | [`offload`] | [`HostLayers`](offload::HostLayers): the layer stack a rank's blocks keep in host storage (`weights = "host"`), its weights' host copies and the device slots its layers stream through |
 //! | [`reload`] | A second load of a serving model: its order compared with the one that serves, and the load that publishes what changed for an update in place |
-//! | [`room`] | [`RoomAsk`](room::RoomAsk): a starting rank's ask for room in its GPU's quota, which the epoch serving beside it gives back, and the figures it asks with |
+//! | [`room`] | [`Room`](room::Room): a GPU's room for a load and what a generation update takes; [`RoomAsk`](room::RoomAsk): a starting rank's ask for room, which the leader gives a recovery alone |
 //! | [`tables`] | [`BlockTables`](tables::BlockTables): the device block table of one rank of a worker group as its worker keeps it on the host, fed by the buffer pool's completions |
 //!
 //! ## Two kinds of device storage

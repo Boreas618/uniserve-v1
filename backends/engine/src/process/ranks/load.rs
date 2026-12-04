@@ -416,21 +416,8 @@ impl LoadedRank {
             return Ok(None);
         };
         let device = self.device()?;
-        let (cache, min_cache_units, expert_layers) = match &self.loaded {
-            Loaded::Text(text) => {
-                let min_units = {
-                    let cache = service::lock(&text.cache);
-                    let (layout, unit) = (cache.layout(), cache.unit_bytes());
-                    let state = layout.state_bytes().div_ceil(unit.max(1));
-                    super::memory::fewest_units(layout, unit)
-                        .saturating_add(u32::try_from(state).unwrap_or(u32::MAX))
-                };
-                (
-                    Some(Arc::clone(&text.cache)),
-                    min_units,
-                    text.model.expert_layers(),
-                )
-            }
+        let (cache, expert_layers) = match &self.loaded {
+            Loaded::Text(text) => (Some(Arc::clone(&text.cache)), text.model.expert_layers()),
         };
 
         let (_, fraction) = self.model_runner.fractions()?;
@@ -442,7 +429,6 @@ impl LoadedRank {
             client: Arc::clone(client),
             weights: Arc::clone(store),
             cache,
-            min_cache_units,
             graphs: Arc::clone(pool),
             stream: Stream::new(device)
                 .with_context(|| format!("creating device {}'s stream", device.0))?,
