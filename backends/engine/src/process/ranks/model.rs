@@ -86,7 +86,8 @@ fn runner_modules(
 
 /// The buckets every rank of a deployment of `config` captures under `cuda_graph`, `drafts`, and
 /// the runner registered in `(builtins, package)`: queried from `Runner::buckets` within the
-/// deployment's request and context bounds.
+/// deployment's request bound and its token bound, the step's token budget
+/// (`max_num_batched_tokens`) where it states one and the context length otherwise.
 ///
 /// # Errors
 ///
@@ -127,16 +128,23 @@ pub(crate) fn graph_buckets_with_modules(
     if config.model.max_model_len == 0 {
         bail!("the engine configuration states no resolved `max_model_len`");
     }
-    let tokens_bound = config.model.max_model_len;
+    let longest = config.model.max_model_len;
     // A stated token tier above the bound that admits it is refused here, before the
     // buckets are built and long before any weight is mapped; a stated decode tier above the
     // request bound only sizes a batch. `tier_refusal` is where that asymmetry is stated and
     // argued.
     if let Some(sizes) = &tokens
-        && let Some(refusal) = tier_refusal(rows.as_deref(), rows_bound, sizes, tokens_bound)
+        && let Some(refusal) = tier_refusal(rows.as_deref(), rows_bound, sizes, longest)
     {
         bail!("{refusal}");
     }
+    // No step admits more tokens than the deployment's budget, so no prefill tier above it is
+    // ever filled: the planner drops those tiers (stated or default), and the graphs the ranks
+    // capture are the shapes the scheduler can reach. A wider budget is a new epoch
+    // (`proto::config::budget_effect`), whose ranks plan for it.
+    let tokens_bound = config.max_num_batched_tokens.map_or(longest, |budget| {
+        u32::try_from(budget.get()).unwrap_or(u32::MAX).min(longest)
+    });
 
     let owned;
     let (builtins_mod, package_mod) = match loaded {

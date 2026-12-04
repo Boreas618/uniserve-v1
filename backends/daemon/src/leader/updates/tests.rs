@@ -186,6 +186,21 @@ fn the_daemons_own_step_options_send_no_step_values() {
         );
         assert!(tunes(&engine_step), "{engine_step:?}");
     }
+    // A token budget wider than the serving one reaches prefill tiers the serving epoch did not
+    // capture: a new epoch, whose ranks capture them. A narrower one is a step value.
+    let mut budgeted = served.clone();
+    budgeted.max_num_batched_tokens = std::num::NonZeroUsize::new(4096);
+    for (width, effect) in [(8192, Effect::Epoch), (2048, Effect::Step)] {
+        let mut target = budgeted.clone();
+        target.max_num_batched_tokens = std::num::NonZeroUsize::new(width);
+        let changes = proto::reload::changes(Some(&budgeted), &target);
+        assert_eq!(Effects::of(&changes).heaviest(), Some(effect), "{width}");
+    }
+    let mut unset = budgeted.clone();
+    unset.max_num_batched_tokens = None;
+    let changes = proto::reload::changes(Some(&budgeted), &unset);
+    assert_eq!(Effects::of(&changes).heaviest(), Some(Effect::Epoch));
+
     let order = changed(&|target| {
         target
             .moe_config

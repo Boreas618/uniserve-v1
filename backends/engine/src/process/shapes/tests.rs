@@ -2,7 +2,7 @@
 //! deployment of `testkit::serving::launch`: one group of eight slots, decodes of one and two
 //! rows, prefills of 16 and 32 tokens, a longest sequence of 64.
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 
 use proto::config::{CudaGraphConfig, EngineConfig, GraphOptions, SchedulerConfig};
 use proto::request::GenerationLimits;
@@ -128,6 +128,25 @@ fn buckets_above_the_longest_sequence_are_refused() {
     let long = graph_buckets(&config, &[1, 2], &[128]);
     let refused = format!("{:#}", runner_options(&config, &long).unwrap_err());
     assert!(refused.contains("max_model_len"), "{refused}");
+}
+
+/// A stated token budget bounds the prefill tiers the ranks capture, stated or default: no step
+/// admits more tokens than the budget, so a wider tier would never be filled.
+#[test]
+fn the_token_budget_bounds_the_captured_prefill_tiers() {
+    let mut config = config();
+    let bounds = serving(&config);
+    let options = graph_buckets(&config, &[1, 2], &[16, 32, 64]);
+    let widest = |config: &EngineConfig| {
+        let runners = runner_options(config, &options).unwrap();
+        let under = bounds.under(config, &runners, options.max_logprobs);
+        let shapes = token_shapes(&under.capacities[0].1);
+        shapes.iter().map(|(_, tokens)| *tokens).max().unwrap()
+    };
+
+    assert_eq!(widest(&config), 64);
+    config.max_num_batched_tokens = NonZeroUsize::new(32);
+    assert_eq!(widest(&config), 32);
 }
 
 /// Drafts where none were make a group's decodes verifications, and none again make them decodes:
