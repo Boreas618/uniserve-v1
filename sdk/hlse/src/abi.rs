@@ -354,6 +354,7 @@ pub fn dtype_of(code: u32) -> Option<DType> {
 pub const OP_PREPARE_INPUTS: &str = "prepare_inputs";
 pub const OP_COMMIT: &str = "commit";
 pub const OP_COMPACT_ENTRIES: &str = "compact_entries";
+pub const OP_COMMIT_ENTRIES: &str = "commit_entries";
 pub const OP_COPY_PAGES: &str = "copy_pages";
 
 /// The exports of a package's module, and the functions the rest of this crate uses to move

@@ -4,14 +4,17 @@
 //! flags and proposal into the progress (`Commit`), one warp per row, with the copy of the
 //! proposal's distributions into the slots that keep them (`hlse_commit_distributions`), and
 //! the moves of the cache entries of a tree path it compacted in every appended context
-//! (`CompactEntries`), one warp per row, field view and chunk of an entry.
+//! (`CompactEntries`), one warp per row, field view and chunk of an entry, and the writes of a
+//! verification's standing drafts into the E4M3 fields (`CommitEntries`), one CTA per row and
+//! field view.
 
 use std::collections::BTreeMap;
 
 use hlse::compute::{self, Arg, Grid, Source, Value};
 use hlse::kernel::{Kernel, Op};
 use hlse::progress::{
-    Commit, CommitArgs, CompactEntries, CompactEntriesArgs, PrepareArgs, PrepareInputs,
+    Commit, CommitArgs, CommitEntries, CommitEntriesArgs, CompactEntries, CompactEntriesArgs,
+    PrepareArgs, PrepareInputs,
 };
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, kernel_file, register};
@@ -769,9 +772,161 @@ impl Kernel<CompactEntries> for CompactEntriesCuda {
     }
 }
 
+/// The layout of an E4M3 field view `commit_entries` writes: its units, the positions of a unit,
+/// the bytes of an entry and between two units.
+type ScaledLayout = (usize, usize, usize, usize);
+
+/// `commit_entries` on the quantizing write's CUDA cubin (`hlse_kv_commit_scaled` of
+/// `kernels/attention/kv_write_scaled_cuda.cu`): the views of one layout in one launch of up to
+/// [`VIEWS`] views, one CTA per row and view.
+struct CommitEntriesCuda;
+
+impl Kernel<CommitEntries> for CommitEntriesCuda {
+    fn launch(&self, args: CommitEntriesArgs<'_>) -> Result<()> {
+        let name = CommitEntries::NAME;
+        let rows = args.rows.len();
+        let tokens = args.from.len();
+        let layers = args.slots.shape().first().copied().unwrap_or(0);
+        operand(
+            name,
+            "the rows",
+            args.rows,
+            DType::U32,
+            &[Some(rows), Some(FIELDS)],
+        )?;
+        operand(
+            name,
+            "the cache slots",
+            args.slots,
+            DType::U32,
+            &[Some(layers), Some(tokens)],
+        )?;
+        operand(
+            name,
+            "the committed counts",
+            args.committed,
+            DType::U32,
+            &[Some(rows)],
+        )?;
+        operand(
+            name,
+            "the entry sources",
+            args.from,
+            DType::I32,
+            &[Some(tokens)],
+        )?;
+        let views = args.views.len();
+        if args.scales.len() != views || args.entries.len() != views {
+            return Err(refused(
+                name,
+                format!(
+                    "{views} field views with {} scales and {} step entries: one each expected",
+                    args.scales.len(),
+                    args.entries.len()
+                ),
+            ));
+        }
+        // The views list each layer's fields in turn, so view `v` lies in layer `v / fields`.
+        if views > 0 && (layers == 0 || !views.is_multiple_of(layers)) {
+            return Err(refused(
+                name,
+                format!("{views} field views do not list the fields of {layers} layers in turn"),
+            ));
+        }
+        let fields = views / layers.max(1);
+
+        // Each view is `[units, page, entry]` E4M3 with its entries contiguous in a unit, its
+        // scales `[units]` F32 and its step entries `[tokens, entry]` F32.
+        let mut layouts: BTreeMap<ScaledLayout, Vec<_>> = BTreeMap::new();
+        let viewed = args.views.into_iter().zip(args.scales).zip(args.entries);
+        for (index, ((view, scales), entries)) in viewed.enumerate() {
+            let (shape, strides) = (view.shape(), view.strides());
+            let [units, page, entry] = shape[..] else {
+                return Err(refused(
+                    name,
+                    format!("a field view is [units, page, entry], not {shape:?}"),
+                ));
+            };
+            if view.dtype() != DType::Fp8 || strides[1] != entry || (entry > 1 && strides[2] != 1) {
+                return Err(refused(
+                    name,
+                    format!(
+                        "a field view is {} {shape:?} at strides {strides:?}, E4M3 entries \
+                         contiguous in a unit expected",
+                        view.dtype().name()
+                    ),
+                ));
+            }
+            operand(name, "the block scales", scales, DType::F32, &[Some(units)])?;
+            operand(
+                name,
+                "the step entries",
+                entries,
+                DType::F32,
+                &[Some(tokens), Some(entry)],
+            )?;
+            layouts
+                .entry((units, page, entry, strides[0]))
+                .or_default()
+                .push((index / fields.max(1), view, scales, entries));
+        }
+        operand(name, "the written flags", args.written, DType::U8, &[None])?;
+        if rows == 0 || tokens == 0 {
+            return Ok(());
+        }
+
+        let module = compute::module(
+            crate::attention::KV_WRITE_SCALED_CUDA,
+            &[("KERNEL", Value::Text("hlse_kv_commit_scaled"))],
+        )?;
+        for ((units, page, entry, unit_stride), mut views) in layouts {
+            if args.written.shape()[0] < units {
+                return Err(refused(
+                    name,
+                    format!(
+                        "written flags of {:?} blocks for field views of {units}",
+                        args.written.shape()
+                    ),
+                ));
+            }
+            for chunk in views.chunks_mut(VIEWS) {
+                let held = chunk.len();
+                let mut arguments: Vec<Arg<'_>> = Vec::with_capacity(4 * VIEWS + 10);
+                for (layer, view, scales, entries) in chunk.iter_mut() {
+                    arguments.extend([
+                        Arg::Write(view),
+                        Arg::Write(scales),
+                        Arg::Read(entries),
+                        Arg::from(*layer),
+                    ]);
+                }
+                // A view the launch binds none of is a null pointer, which no CTA selects.
+                for _ in held..VIEWS {
+                    arguments.extend([0_u64, 0, 0, 0].map(Arg::from));
+                }
+                arguments.extend([
+                    Arg::Write(args.written),
+                    Arg::Read(args.rows),
+                    Arg::Read(args.slots),
+                    Arg::Read(args.committed),
+                    Arg::Read(args.from),
+                    Arg::from(tokens),
+                    Arg::from(page),
+                    Arg::from(units),
+                    Arg::from(unit_stride),
+                    Arg::from(entry),
+                ]);
+                compute::launch(&module, Grid::new([rows, held, 1]), &mut arguments)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Registers the kernels at their operators' names.
 pub(crate) fn register() {
     register::kernel::<PrepareInputs>("", PrepareInputsCuda);
     register::kernel::<Commit>("", CommitCuda);
     register::kernel::<CompactEntries>("", CompactEntriesCuda);
+    register::kernel::<CommitEntries>("", CommitEntriesCuda);
 }

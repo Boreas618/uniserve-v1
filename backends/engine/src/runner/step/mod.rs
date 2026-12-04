@@ -21,7 +21,7 @@
 //! hidden, targets (a scoring bucket)    → compute_logits, logprobs, in chunks
 //! tokens, flags, proposal, ids          → commit          → the slots' progress and contexts,
 //!                                                            committed [rows]
-//! a stride above one: the commit's moves → compact_entries → cache
+//! a stride above one: the commit's moves → compact_entries, commit_entries → cache
 //! ```
 //!
 //! A bucket's rows are packed (a prompt's chunks, staged by the host) or strided (each row
@@ -338,6 +338,11 @@ pub struct StepRunner {
     /// The model's appended contexts, as the arena lends them, in class order: each one's page
     /// tables `[layers, slots + 1, width]` with their writable bits.
     cache: Vec<Blocks>,
+    /// Whether the writer of each appended context of [`StepRunner::cache`] keeps a
+    /// verification's drafts in the step's entries under the model's kernels
+    /// ([`StepRunner::keeps_drafts`]): the entries a strided step allocates and the commit
+    /// writes the standing drafts from (`hlse::progress::CommitEntries`).
+    drafts: Vec<bool>,
     /// What the arena lends a model that keeps a recurrent state: what the serving shape's
     /// forwards address the rows' pages in.
     state: Option<State>,
@@ -417,6 +422,9 @@ struct Form {
     buckets: Buckets,
     policy: Arc<Mutex<Policy>>,
     content: Option<ContentState>,
+    /// Whether the writer of each appended context keeps a verification's drafts under the
+    /// shape's model's kernels, as [`StepRunner::drafts`].
+    drafts: Vec<bool>,
     /// What the shape's forwards address a recurrent state through, with the step pages the
     /// shape holds of its own when it steps through more than the arena laid out
     /// (`StepRunner::shape_state`). Declared after `graphs`, so a shape's graphs are released
@@ -730,6 +738,7 @@ impl StepRunner {
             .as_ref()
             .map(|stream| Arc::new(Mutex::new(Readback::new(stream.device()))));
         let policy = Policy::new((model.builtins(), model.module().as_ref()), buckets.iter())?;
+        let drafts = Self::keeps_drafts(&model, &graphs, stream.as_ref(), &cache)?;
         let runner = Self {
             buckets,
             policy: Arc::new(Mutex::new(policy)),
@@ -741,6 +750,7 @@ impl StepRunner {
             layout,
             slots,
             cache,
+            drafts,
             state,
             extent,
             arena: None,
@@ -972,6 +982,7 @@ impl StepRunner {
         let state = self.shape_state(&config, device)?;
 
         let policy = Policy::new((model.builtins(), model.module().as_ref()), buckets.iter())?;
+        let drafts = Self::keeps_drafts(model, &self.graphs, stream, &self.cache)?;
         Ok(Form {
             model: Arc::clone(model),
             config,
@@ -981,6 +992,7 @@ impl StepRunner {
             buckets,
             policy: Arc::new(Mutex::new(policy)),
             content,
+            drafts,
             state,
         })
     }
@@ -1017,6 +1029,63 @@ impl StepRunner {
         Ok(bans + future + content + state)
     }
 
+    /// Whether the writer of each of `cache`'s appended contexts keeps a verification's drafts in
+    /// the step's entries under `model`'s kernels, asked once of the kernels
+    /// ([`ops::progress::KeptEntries`]) with the field's element type, page and extents and the
+    /// model's activation type: the same selection the write makes. A context with no field
+    /// stored in E4M3 keeps none. A writer that keeps none (the unit-scale E4M3 write) writes
+    /// every draft as final, so a strided step over its context allocates no entries and the
+    /// commit moves its fields' standing entries as stored.
+    ///
+    /// The question runs eagerly on `stream`, behind the work issued on it, and is read back
+    /// before this returns; graphs that hold no device (a measurement) take every context with
+    /// a field stored in E4M3 as keeping its drafts, whose entries bound the step's memory.
+    ///
+    /// # Errors
+    ///
+    /// What the kernels refuse of the question, or the readback.
+    fn keeps_drafts(
+        model: &crate::package::PackageModel,
+        graphs: &Graphs,
+        stream: Option<&Stream>,
+        cache: &[Blocks],
+    ) -> Result<Vec<bool>> {
+        cache
+            .iter()
+            .map(|context| {
+                // Every field the context stores in E4M3 is written by the same quantizing
+                // write: its first such field answers for the context.
+                let Some(part) = context.layout.parts.iter().find(|part| part.scaled()) else {
+                    return Ok(false);
+                };
+                let Some(stream) = stream else {
+                    return Ok(true);
+                };
+
+                // One page of the field and one row of the activations: the kernels select the
+                // write from their element types and extents, not their contents.
+                let pages_shape = [&[1, part.entries(context.positions)][..], &part.dims].concat();
+                let rows_shape = [&[1][..], &part.dims].concat();
+                let kept = graphs.run_eager(0, || {
+                    let _packages = ops::packages::enter(model.packages());
+                    let pages = ops::empty(pages_shape, part.dtype)?;
+                    let rows = ops::empty(rows_shape, model.dtype())?;
+                    let kept = ops::empty(1, DType::U8)?;
+                    ops::call::<ops::progress::KeptEntries>(ops::progress::KeptEntriesArgs {
+                        pages: ops::operand(&pages)?,
+                        rows: ops::operand(&rows)?,
+                        kept: ops::operand(&kept)?,
+                    })?;
+                    Ok(kept)
+                })?;
+
+                let mut answer = [0_u8];
+                platform::copy_to_host(&mut answer, &crate::runner::span(&kept, 1)?, stream)?;
+                Ok(answer[0] != 0)
+            })
+            .collect()
+    }
+
     /// A forward instance of the runner computing with `shape` (`Runner::capturer`).
     fn instance(&self, shape: Form) -> Self {
         let Form {
@@ -1028,6 +1097,7 @@ impl StepRunner {
             buckets,
             policy,
             content,
+            drafts,
             state,
         } = shape;
         // The instance's launches lease the arena as the runner's do.
@@ -1042,6 +1112,7 @@ impl StepRunner {
             layout,
             slots,
             cache: self.cache.clone(),
+            drafts,
             state,
             extent: self.extent.clone(),
             arena: None,
@@ -1076,6 +1147,7 @@ impl StepRunner {
         std::mem::swap(&mut self.buckets, &mut shape.buckets);
         std::mem::swap(&mut self.policy, &mut shape.policy);
         std::mem::swap(&mut self.content, &mut shape.content);
+        std::mem::swap(&mut self.drafts, &mut shape.drafts);
         std::mem::swap(&mut self.state, &mut shape.state);
     }
 
@@ -1374,6 +1446,7 @@ impl StepRunner {
             (model.builtins(), model.module().as_ref()),
             self.buckets.iter(),
         )?;
+        let drafts = Self::keeps_drafts(model, &self.graphs, self.stream.as_ref(), &self.cache)?;
         let shape = Form {
             model: Arc::clone(model),
             config: self.config.clone(),
@@ -1383,6 +1456,7 @@ impl StepRunner {
             buckets: self.buckets.clone(),
             policy: Arc::new(Mutex::new(policy)),
             content: self.content.clone(),
+            drafts,
             state: self.state.clone(),
         };
 
@@ -1394,6 +1468,7 @@ impl StepRunner {
     fn exchange_model(&mut self, other: &mut StepRunner) {
         std::mem::swap(&mut self.model, &mut other.model);
         std::mem::swap(&mut self.policy, &mut other.policy);
+        std::mem::swap(&mut self.drafts, &mut other.drafts);
     }
 
     /// One step of a member with no batch of its own: the join of the step `batch` asks it to
@@ -1589,6 +1664,28 @@ impl StepRunner {
             let (prepared, slots) =
                 self.prepare_over((rows, tokens), (self.slots.lengths(), context, page), state)?;
             context.slots = Some(slots);
+            // A verification keeps each token's unquantized entry of every field stored in E4M3
+            // with per-page scales, which the commit writes the standing drafts from
+            // (`hlse::progress::CommitEntries`): the step's own memory, from its forward to
+            // its commit. A context whose writer keeps no drafts (the unit-scale E4M3 write)
+            // has none, and the commit moves its standing entries as stored.
+            context.entries = match stride > 1 && self.drafts[index] {
+                true => {
+                    let layers = context.layers();
+                    context
+                        .layout
+                        .parts
+                        .iter()
+                        .map(|part| {
+                            let width = part.dims.iter().product::<usize>();
+                            part.scaled()
+                                .then(|| ops::empty((layers, tokens, width), DType::F32))
+                                .transpose()
+                        })
+                        .collect::<std::result::Result<_, _>>()?
+                }
+                false => Vec::new(),
+            };
             first.get_or_insert(prepared);
         }
         first.ok_or_else(|| Error::Invariant("a causal forward over no appended context".into()))

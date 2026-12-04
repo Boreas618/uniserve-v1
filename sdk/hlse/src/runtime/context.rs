@@ -698,6 +698,13 @@ pub struct Pages {
     /// entry's block, zero where it only reads it (a shared block) and on the padding. A kernel
     /// that computes a token's slot from the tables itself writes no slot whose entry is zero.
     pub writable: Tensor,
+    /// `[tokens, ..extents]` F32, bound for a field stored in E4M3 in a step of a stride above
+    /// one (a verification of drafts): the step's entries, each token's unquantized entry, which
+    /// the writer of the field keeps for every draft (a token past the first of its row's span)
+    /// and the commit writes the drafts that stand from (`progress::CommitEntries`). A draft is
+    /// quantized at its block's scale without growing it, so the entries a block commits depend
+    /// on no draft the step rejects.
+    pub entries: Tensor,
     /// The positions one block holds.
     pub page: usize,
     /// The tokens of every row's span in a step of one stride; zero for a packed step.
@@ -726,9 +733,10 @@ pub fn pages(present: &Tensor, layer: usize, name: &str) -> Result<Pages> {
         slots,
         workspace,
         writable,
+        entries,
     ] = handles.try_into().map_err(|handles: Vec<u32>| {
         crate::Error::new(format!(
-            "an appended context's field is ten tensors, and the base lent {}",
+            "an appended context's field is eleven tensors, and the base lent {}",
             handles.len()
         ))
     })?;
@@ -739,7 +747,8 @@ pub fn pages(present: &Tensor, layer: usize, name: &str) -> Result<Pages> {
         ))
     })?;
 
-    // Handle zero is the unbound tensor: a field the base keeps no scales or flags of.
+    // Handle zero is the unbound tensor: a field the base keeps no scales, flags or step
+    // entries of.
     let lent = |handle: u32| match handle {
         0 => Tensor::unbound(),
         handle => Tensor::from_handle(handle),
@@ -755,6 +764,7 @@ pub fn pages(present: &Tensor, layer: usize, name: &str) -> Result<Pages> {
         slots: Tensor::from_handle(slots),
         workspace: Tensor::from_handle(workspace),
         writable: Tensor::from_handle(writable),
+        entries: lent(entries),
         page: page as usize,
         span: span as usize,
     })

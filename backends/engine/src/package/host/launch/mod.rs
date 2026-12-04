@@ -855,9 +855,10 @@ impl TensorHost {
     /// the arena's view the layer addresses (written in place), its pages at the stride of the
     /// context's alignment, each page's scale when the arena keeps the field in E4M3 (handle zero
     /// otherwise), the pages' written flags, the layer's page table of the rows, their lengths,
-    /// span offsets and query counts, the layer's slot of each token, the kernel workspace and
-    /// the writable bits of the rows' blocks; with the positions one block holds and the step's
-    /// span.
+    /// span offsets and query counts, the layer's slot of each token, the kernel workspace, the
+    /// writable bits of the rows' blocks and, for a field stored in E4M3 in a verification, the
+    /// layer's step entries of the field (handle zero otherwise); with the positions one block
+    /// holds and the step's span.
     ///
     /// The field is the one the model declared under `name`, whichever its place among the
     /// context's fields. While a diagnostic forward compares a generation's kernels, the rows of a
@@ -900,6 +901,9 @@ impl TensorHost {
             Some(slots.clone()),
             Some(pages.workspace.clone()),
             Some(pages.writable.clone()),
+            pages
+                .step_entries(layer, name)
+                .map_err(|error| error.to_string())?,
         ];
         let lent = PAGES.lend(tensors, |tensor, access| {
             lend_slot(handles, Slot::Bound(tensor), access)

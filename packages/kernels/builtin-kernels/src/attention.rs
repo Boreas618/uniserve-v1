@@ -38,6 +38,7 @@
 use hlse::compute::{self, Arg, Constant, File, Grid, Source, Value};
 use hlse::context::{self, Pages};
 use hlse::kernel::Kernel;
+use hlse::progress::{KeptEntries, KeptEntriesArgs};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, kernel_file, register};
 use layers::ops::{
@@ -49,7 +50,7 @@ use layers::ops::{
 
 use crate::triton::{
     F32_ARG, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED, I64_ARG, abi_dtype_name,
-    contiguous_strides, copy, native_dtype_code, ptr, ptr_unaligned,
+    contiguous_strides, copy, fill, native_dtype_code, ptr, ptr_unaligned,
 };
 
 /// The paged programs' source: a decode program and a prefill program of one module.
@@ -127,7 +128,7 @@ const OWN_SLOTS_BLOCK: usize = 256;
 
 /// Fused Blackwell PDL CUDA quantizing write of both key and value E4M3 planes in one launch
 /// (`kernels/attention/kv_write_scaled_cuda.cu`).
-const KV_WRITE_SCALED_CUDA: Source = Source::Cuda {
+pub(crate) const KV_WRITE_SCALED_CUDA: Source = Source::Cuda {
     files: &[
         kernel_file!(
             "kv_write_scaled_build.py",
@@ -498,16 +499,24 @@ fn flags(operator: &str, name: &str, pages: &Pages) -> Result<()> {
 ///
 /// The planes' element type decides the write. Dense planes, BF16, F16 or F32 in both, receive
 /// the rows rounded once into their type, to nearest even, both planes in one launch. E4M3
-/// planes receive the rows quantized, one launch per plane, each page by its own scale:
+/// planes receive the rows quantized, both planes in one launch, each page by its own scale:
 ///
 /// ```text
-/// proposed = max(|rows written to the page|) / 448
-/// scale    = max(scale, proposed) for a written page, and proposed otherwise
-/// page     = e4m3(page · old scale / scale)             when a written page's scale grew
-/// row      = e4m3(clamp(row / scale, ±448))
+/// proposed = max(|certain rows written to the page|) / 448
+/// scale    = max(scale, proposed) for a page that holds entries, and proposed otherwise
+/// page     = e4m3(page · old scale / scale)             when the page's scale grew
+/// row      = e4m3(clamp(row / scale, ±448))             for every row, a draft's included
 /// ```
 ///
-/// so the rows a page already holds keep their decoded values.
+/// so the rows a page already holds keep their decoded values. A page holds entries when the
+/// first row written into it is past its first position. A draft neither grows the scale nor
+/// re-encodes the page, so what a page commits depends on no draft a verification rejects; a page
+/// that receives only drafts and holds nothing takes its scale from its first draft. The drafts
+/// are the tokens past the first of each row's span in a step of a stride above one
+/// ([`Pages::span`]), whose unquantized rows the write keeps in [`Pages::entries`] for the commit
+/// to write the standing ones from (`hlse::progress::CommitEntries`), and every token of a
+/// write `ahead` of the step's own: the tokens a caller places by coordinates it states itself,
+/// a drafter's chained pass past the step's tokens ([`owned`]), which the next step writes again.
 fn write(
     operator: &str,
     tactic: AttentionTactic,
@@ -515,6 +524,7 @@ fn write(
     keys: &mut Pages,
     values: &mut Pages,
     slots: &Tensor,
+    ahead: bool,
 ) -> Result<()> {
     let (tokens, heads, head_dim) = heads_of(operator, "keys", key)?;
     if value.shape() != key.shape() || value.dtype() != key.dtype() {
@@ -561,7 +571,7 @@ fn write(
                     true,
                 );
             }
-            write_scaled_pair(operator, (key, value), keys, values, slots)
+            write_scaled_pair(operator, (key, value), keys, values, slots, ahead)
         }
         (cache, other) if cache == other && dense(cache) && dense(dtype) => write_direct(
             operator,
@@ -772,13 +782,15 @@ fn stated<'t>(given: &'t Tensor, lent: &'t Tensor) -> &'t Tensor {
 }
 
 /// Fused quantizing write of `(key, value)`, `[tokens, heads, head_dim]` of BF16 or F32, into
-/// both E4M3 planes and their page scales in one Blackwell PDL CUDA launch ([`write`]).
+/// both E4M3 planes and their page scales in one Blackwell PDL CUDA launch ([`write`]), a
+/// verification's drafts kept in the planes' step entries.
 fn write_scaled_pair(
     operator: &str,
     (key, value): (&Tensor, &Tensor),
     keys: &mut Pages,
     values: &mut Pages,
     slots: &Tensor,
+    ahead: bool,
 ) -> Result<()> {
     let dtype = key.dtype();
     let kernel = match dtype {
@@ -806,31 +818,56 @@ fn write_scaled_pair(
     let value_pages = values.blocks.shape()[0];
     let row_width = heads * head_dim;
 
+    // A verification keeps its drafts' rows for the commit, `row_width` F32 a token of each
+    // plane's step entries, which the base lends for a step of a stride above one.
+    let span = keys.span;
+    let kept = span > 1 && !ahead;
+    if kept {
+        for (name, entries) in [("keys", &keys.entries), ("values", &values.entries)] {
+            let held = entries.shape().first().copied().unwrap_or(0);
+            let width: usize = entries.shape().iter().skip(1).product();
+            if !entries.is_bound() || held < tokens || width != row_width {
+                return Err(Error::new(format!(
+                    "{operator}: a verification of {tokens} tokens of {row_width} keeps its \
+                     drafts' {name} in step entries {:?}",
+                    entries.shape()
+                )));
+            }
+            contiguous(operator, "step entries", entries, DType::F32)?;
+        }
+    }
+
     let module = compute::module(KV_WRITE_SCALED_CUDA, &[("KERNEL", Value::Text(kernel))])?;
-    compute::launch(
-        &module,
-        Grid::new([tokens, 2, 1]),
-        &mut [
-            Arg::Read(key),
-            Arg::Read(value),
-            Arg::Read(slots),
-            Arg::Write(&mut keys.scales),
-            Arg::Write(&mut values.scales),
-            Arg::Write(&mut keys.blocks),
-            Arg::Write(&mut values.blocks),
-            Arg::Write(&mut keys.written),
-            Arg::Write(&mut values.written),
-            Arg::from(tokens),
-            Arg::from(key.strides()[0]),
-            Arg::from(value.strides()[0]),
-            Arg::from(word(operator, "a page", page)?),
-            Arg::from(key_pages),
-            Arg::from(value_pages),
-            Arg::from(key_stride),
-            Arg::from(value_stride),
-            Arg::from(word(operator, "a row width", row_width)?),
-        ],
-    )
+    let mut arguments = vec![Arg::Read(key), Arg::Read(value)];
+    match kept {
+        true => {
+            arguments.push(Arg::Write(&mut keys.entries));
+            arguments.push(Arg::Write(&mut values.entries));
+        }
+        // A null pointer: the kernel keeps no draft.
+        false => arguments.extend([Arg::from(0_u64), Arg::from(0_u64)]),
+    }
+    arguments.extend([
+        Arg::Read(slots),
+        Arg::Write(&mut keys.scales),
+        Arg::Write(&mut values.scales),
+        Arg::Write(&mut keys.blocks),
+        Arg::Write(&mut values.blocks),
+        Arg::Write(&mut keys.written),
+        Arg::Write(&mut values.written),
+        Arg::from(tokens),
+        Arg::from(key.strides()[0]),
+        Arg::from(value.strides()[0]),
+        Arg::from(word(operator, "a page", page)?),
+        Arg::from(key_pages),
+        Arg::from(value_pages),
+        Arg::from(key_stride),
+        Arg::from(value_stride),
+        Arg::from(word(operator, "a row width", row_width)?),
+        Arg::from(word(operator, "a span", span)?),
+        Arg::from(usize::from(ahead)),
+    ]);
+    compute::launch(&module, Grid::new([tokens, 2, 1]), &mut arguments)
 }
 
 /// Checks a paged attention's queries, output and planes against each other and against the
@@ -1507,6 +1544,7 @@ impl Kernel<KvWrite> for BuiltinKvWrite {
             stated(a.queries, &values.queries),
         );
         let slots = owned(NAME, a.slots, &keys, placed, tokens)?;
+        let ahead = a.offsets.is_bound();
         write(
             NAME,
             self.tactic,
@@ -1514,7 +1552,53 @@ impl Kernel<KvWrite> for BuiltinKvWrite {
             &mut keys,
             &mut values,
             &slots,
+            ahead,
         )
+    }
+}
+
+/// Whether [`write`] under `tactic` keeps a verification's drafts in the step's entries
+/// ([`KeptEntries`]): it does for every E4M3 cache it writes with per-page scales, and keeps none
+/// for one it writes at unit scale (trtllm-gen's cache, whose drafts are final as written) or
+/// for a 16- or 32-bit cache. The same selector as the write's, from the field's pages (their
+/// element type, page and head extent) and the element type of the rows written into them.
+struct BuiltinKeptEntries {
+    tactic: AttentionTactic,
+}
+
+impl Kernel<KeptEntries> for BuiltinKeptEntries {
+    fn launch(&self, a: KeptEntriesArgs<'_>) -> Result<()> {
+        const NAME: &str = "kept_entries";
+
+        let shape = a.pages.shape();
+        let (page, head_dim) = match shape.as_slice() {
+            [_, page, .., head_dim] => (*page, *head_dim),
+            _ => {
+                return Err(Error::new(format!(
+                    "{NAME}: pages {shape:?}, [units, page, ..extents] expected"
+                )));
+            }
+        };
+        if a.kept.shape() != [1] || a.kept.dtype() != DType::U8 {
+            return Err(Error::new(format!(
+                "{NAME}: kept {:?} {:?}, [1] u8 expected",
+                a.kept.shape(),
+                a.kept.dtype()
+            )));
+        }
+
+        let cache = a.pages.dtype();
+        let (capability, _) = compute::properties()?.capability;
+        let unit = trtllm_unit_fp8(
+            self.tactic,
+            capability,
+            a.rows.dtype(),
+            cache,
+            head_dim,
+            page,
+        );
+        let kept = cache == DType::Fp8 && !unit;
+        fill(a.kept, f32::from(u8::from(kept)))
     }
 }
 
@@ -1538,6 +1622,7 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
             stated(a.queries, &values.queries),
         );
         let slots = owned(NAME, a.slots, &keys, placed, tokens)?;
+        let ahead = a.offsets.is_bound();
         write(
             NAME,
             self.tactic,
@@ -1545,6 +1630,7 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
             &mut keys,
             &mut values,
             &slots,
+            ahead,
         )?;
         let coords = Coords {
             lengths: stated(a.lengths, &values.lengths),
@@ -2237,6 +2323,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             centred: a.centred,
             interleaved: a.interleaved,
         })?;
+        let ahead = a.offsets.is_bound();
         write(
             NAME,
             self.tactic,
@@ -2244,6 +2331,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             &mut keys,
             &mut values,
             &slots,
+            ahead,
         )?;
         if let Some(q_tmp) = q_tmp {
             let out_slot = out_opt.ok_or_else(|| {
@@ -2940,6 +3028,7 @@ pub(crate) fn register() {
 /// `main` calls it to choose the tactic: its module's registration covers the built-in one.
 pub fn register_paged_attention(tactic: AttentionTactic) {
     register::kernel::<KvWrite>("", BuiltinKvWrite { tactic });
+    register::kernel::<KeptEntries>("", BuiltinKeptEntries { tactic });
     register::kernel::<PagedAttention>("", BuiltinPagedAttention { tactic });
     register::kernel::<StagedAttention>("", BuiltinStagedAttention { tactic });
     register::kernel::<RopeKvStage>("", BuiltinRopeKvStage { tactic });

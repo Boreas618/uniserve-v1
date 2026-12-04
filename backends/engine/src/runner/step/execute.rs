@@ -277,8 +277,10 @@ impl StepRunner {
     /// recurrent-state ring to the page after its row's last standing token, then, for a step of
     /// a stride above one, the moves it states: the standing tokens' entries of every appended
     /// context (one `compact_entries` over every context's views, each with the cache slots
-    /// `prepare_inputs` stated of its layer). Returns `[rows]` U32, the positions each row
-    /// committed (`u32::MAX` for a row error), which the step reads back.
+    /// `prepare_inputs` stated of its layer, and `commit_entries` for each context's fields whose
+    /// writer kept the step's drafts in its entries, which writes the standing drafts from them).
+    /// Returns `[rows]` U32, the positions each row committed (`u32::MAX` for a row error), which
+    /// the step reads back.
     ///
     /// # Errors
     ///
@@ -361,9 +363,9 @@ impl StepRunner {
         // A row of one token stands as its prefix or not at all, and a staged row stands whole:
         // only a step of a stride above one moves anything.
         if step.stride > 1 {
-            // One move over every field of every layer of every appended context: each view
-            // with its layer's row of its context's slots, so a step launches the moves once
-            // however many contexts the model appends.
+            // One move over every moved field of every layer of every appended context: each
+            // view with its layer's row of its context's slots, so a step launches the moves
+            // once however many contexts the model appends.
             let fields: usize = pages
                 .iter()
                 .map(|context| context.layers() * context.layout.parts.len())
@@ -377,14 +379,48 @@ impl StepRunner {
                         context.layout.name
                     ))
                 })?;
+                // Each layer's fields, layer by layer, each `[pages, entries, entry]`: the fields
+                // whose writer kept the step's drafts (stored in E4M3 with per-page scales) are
+                // written from the step's entries by this context's `CommitEntries`, the others
+                // moved as stored by the step's one `CompactEntries`. A context whose writer keeps
+                // no drafts (`StepRunner::drafts`) holds no step entries: its E4M3 fields are at
+                // unit scale, whose raw moves are exact.
+                let parts = &context.layout.parts;
+                let (mut kept_views, mut scales, mut entries) =
+                    (Vec::new(), Vec::new(), Vec::new());
+                let mut written = None;
                 for layer in 0..context.layers() {
                     // `[tokens]`: the slots this layer's tokens write, a row of `[layers, tokens]`.
                     let layer_slots = context_slots.get(layer)?;
-                    for part in &context.layout.parts {
-                        let (view, ..) = context.entries(layer, &part.name)?;
-                        views.push(ops::operand(&view)?);
-                        slots.push(ops::operand(&layer_slots)?);
+                    for part in parts {
+                        let (view, flags, scale) = context.entries(layer, &part.name)?;
+                        let (Some(scale), Some(kept)) =
+                            (scale, context.step_entries(layer, &part.name)?)
+                        else {
+                            views.push(ops::operand(&view)?);
+                            slots.push(ops::operand(&layer_slots)?);
+                            continue;
+                        };
+                        let width = part.dims.iter().product::<usize>();
+                        kept_views.push(ops::operand(&view)?);
+                        scales.push(ops::operand(&scale)?);
+                        entries.push(ops::operand(&kept.reshape((tokens, width))?)?);
+                        written.get_or_insert(flags);
                     }
+                }
+                // The kept fields' writes read the context's `[layers, tokens]` slots whole; they
+                // touch no view the moves touch, so their order against the moves is free.
+                if let Some(written) = written {
+                    ops::call::<ops::progress::CommitEntries>(ops::progress::CommitEntriesArgs {
+                        views: kept_views,
+                        scales,
+                        entries,
+                        written: ops::operand(&written)?,
+                        rows: ops::operand(&progress)?,
+                        slots: ops::operand(context_slots)?,
+                        committed: ops::operand(&committed)?,
+                        from: ops::operand(&cache_from)?,
+                    })?;
                 }
             }
             if !views.is_empty() {
@@ -885,6 +921,7 @@ impl Runner for StepRunner {
             buckets: self.buckets.clone(),
             policy: Arc::clone(&self.policy),
             content: self.content.clone(),
+            drafts: self.drafts.clone(),
             state: self.state.clone(),
         };
 
@@ -904,6 +941,7 @@ impl Runner for StepRunner {
                 buckets: self.buckets.clone(),
                 policy: Arc::clone(&self.policy),
                 content: self.content.clone(),
+                drafts: self.drafts.clone(),
                 state: self.state.clone(),
             };
             out.push(Box::new(self.instance(shape)) as Box<dyn Forward>);
@@ -1001,6 +1039,7 @@ impl Runner for StepRunner {
             buckets: prepared.buckets.clone(),
             policy: Arc::clone(&prepared.policy),
             content: prepared.content.clone(),
+            drafts: prepared.drafts.clone(),
             state: prepared.state.clone(),
         };
 

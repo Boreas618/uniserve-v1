@@ -408,10 +408,11 @@ impl Op for PrepareInputs {
 ///
 /// A path that is a prefix of its row's tokens is already in place. A compacted path moves after
 /// the commit: the base calls [`CompactEntries`] over every appended context with `cache_into`
-/// and `cache_from`, so the slot's `a` positions after its former length hold the path's entries.
-/// The state after the path's last token needs no move: [`PrepareInputs`] kept it in a page of
-/// the slot's state ring (`R` pages, [`PrepareArgs::spares`]), and the rotation names that page
-/// from now on.
+/// and `cache_from`, and [`CommitEntries`] writes the standing drafts of the fields whose writer
+/// keeps them ([`KeptEntries`], a path in place included) from the step's entries, so the slot's
+/// `a` positions after its former length hold the path's entries. The state after the path's
+/// last token needs no move: [`PrepareInputs`] kept it in a page of the slot's state ring (`R`
+/// pages, [`PrepareArgs::spares`]), and the rotation names that page from now on.
 ///
 /// [`Outputs::commit`]: crate::model::Outputs::commit
 /// [`Outputs::propose`]: crate::model::Outputs::propose
@@ -595,7 +596,9 @@ impl Op for Commit {
 
 /// Moves the entries of the compacted paths of every appended context ([`Commit`]): for every
 /// view `v` and every step token `j` whose `into[j]` and `from[j]` are both non-negative, the
-/// entry at cache slot `slots[v][from[j]]` of view `v` goes to cache slot `slots[v][into[j]]`. A
+/// entry at cache slot `slots[v][from[j]]` of view `v` goes to cache slot `slots[v][into[j]]`. The
+/// views are the contexts' fields other than those whose writer keeps a verification's drafts
+/// ([`KeptEntries`]), whose standing drafts [`CommitEntries`] writes from the step's entries. A
 /// view is one field of one layer of one context addressed by cache slot, `[units, page, entry]`,
 /// slot `u · page + o` being `view[u, o]`, `u` a page's index in the device arena at the page's
 /// alignment; it is written in place.
@@ -604,9 +607,9 @@ impl Op for Commit {
 /// moves from row index `path[k] ≥ k` to `k`, so no move reads a position an earlier move of its
 /// row wrote. Rows and views move in parallel; an inert row (slot `u32::MAX`) moves nothing.
 ///
-/// The base calls it once after [`Commit`], over every field of every layer of every appended
-/// context, each view with the slots its layer's tokens write under its context's own page
-/// table: one call serves the commit's moves in every context, and a step whose paths all
+/// The base calls it once after [`Commit`], over every such field of every layer of every
+/// appended context, each view with the slots its layer's tokens write under its context's own
+/// page table: one call serves the commit's moves in every context, and a step whose paths all
 /// stand as prefixes (every `into[j]` −1, as in a chain) moves nothing.
 pub struct CompactEntries;
 
@@ -679,6 +682,176 @@ impl Op for CompactEntries {
             rows,
             into,
             from,
+        })
+    }
+}
+
+/// Writes the drafts that stand of one appended context's fields stored in E4M3 ([`Commit`]):
+/// the commit of a verification's quantized entries. A field's writer quantizes a draft (a token
+/// past the first of its row's span) at its block's scale without growing it, and keeps its
+/// unquantized entry in the step's entries (`context::Pages::entries`); this operator writes
+/// each draft that stands from them, with the scale growth of a certain entry, so the entries a
+/// block commits depend on no draft the step rejects.
+///
+/// Row `r` (`rows[r]`: slot, first token, count) stands `a = committed[r]` tokens, its first the
+/// anchor the forward already wrote; each draft `k` of `1 .. a` is written at the cache slot
+/// `slots[l, first + k]` of its view's layer `l` from the step entry of token
+/// `from[first + k]` where that is non-negative (a compacted path) and of token `first + k`
+/// otherwise. A row error (`u32::MAX`) and an inert row (slot `u32::MAX`) write nothing. The
+/// drafts of a block are written together, in position order:
+///
+/// ```text
+/// proposed = max(|standing drafts of the block|) / 448
+/// scale    = max(scale, proposed)   when the block's first draft is past its first position
+///            proposed               otherwise (the block holds nothing it commits before it)
+/// block    = e4m3(block · old scale / scale)                       when the scale grew
+/// draft    = e4m3(clamp(entry / scale, ±448))
+/// ```
+///
+/// and the block's written flag raised. A block none of whose drafts stand is not touched.
+///
+/// The base calls it after [`Commit`] for a step of a stride above one, once for each appended
+/// context that stores a field in E4M3 and whose writer keeps the drafts ([`KeptEntries`]), over
+/// the views of those fields; [`CompactEntries`] moves the entries of the context's other fields.
+pub struct CommitEntries;
+
+/// The arguments of [`CommitEntries`].
+pub struct CommitEntriesArgs<'a> {
+    /// The context's E4M3 fields of every layer, each a `[units, page, entry]` view addressed by
+    /// cache slot, written in place: layer 0's fields, then layer 1's, the same count each, so
+    /// view `v` lies in layer `v / (views / layers)`.
+    pub views: Vec<&'a mut Tensor>,
+    /// `[units]` F32 of each view: its blocks' scales.
+    pub scales: Vec<&'a mut Tensor>,
+    /// `[tokens, entry]` F32 of each view: the step's entries of its field and layer.
+    pub entries: Vec<&'a Tensor>,
+    /// `[units]` U8: the blocks' written flags, which the context's fields share.
+    pub written: &'a mut Tensor,
+    /// `[rows, 6]` U32: the step's [`PrepareArgs::rows`], read for each row's slot (field 0),
+    /// first token (1) and count (2).
+    pub rows: &'a Tensor,
+    /// `[layers, tokens]` U32: the cache slot each of the step's tokens writes of this context in
+    /// each layer of the views ([`PrepareArgs::slots`]).
+    pub slots: &'a Tensor,
+    /// `[rows]` U32: the tokens each row commits ([`CommitArgs::committed`]).
+    pub committed: &'a Tensor,
+    /// `[tokens]` I32: the step token whose entry each token's position takes
+    /// ([`CommitArgs::cache_from`]), −1 for its own.
+    pub from: &'a Tensor,
+}
+
+impl Op for CommitEntries {
+    const NAME: &'static str = crate::abi::OP_COMMIT_ENTRIES;
+    type Args<'a> = CommitEntriesArgs<'a>;
+
+    /// The base lists each list of tensors as its length and then each tensor: the views, their
+    /// scales and their entries; then the written flags, the rows, the slots, the committed
+    /// counts and the token sources.
+    fn arguments<'a>(arguments: &'a mut CommitEntriesArgs<'_>) -> Vec<Arg<'a>> {
+        let mut listed = vec![Arg::from(arguments.views.len())];
+        listed.extend(arguments.views.iter_mut().map(|view| Arg::Write(view)));
+        listed.push(Arg::from(arguments.scales.len()));
+        listed.extend(arguments.scales.iter_mut().map(|scales| Arg::Write(scales)));
+        listed.push(Arg::from(arguments.entries.len()));
+        listed.extend(arguments.entries.iter().map(|entries| Arg::Read(entries)));
+        listed.push(Arg::Write(arguments.written));
+        listed.push(Arg::Read(arguments.rows));
+        listed.push(Arg::Read(arguments.slots));
+        listed.push(Arg::Read(arguments.committed));
+        listed.push(Arg::Read(arguments.from));
+        listed
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<CommitEntriesArgs<'a>> {
+        let malformed = || {
+            crate::Error::new(
+                "`commit_entries` takes [n, views…, n, scales…, n, entries…, written, rows, \
+                 slots, committed, from], the same n each",
+            )
+        };
+
+        let mut listed = arguments.into_iter();
+        let count = listed.next().ok_or_else(malformed)?.integer::<usize>()?;
+        let views = (0..count)
+            .map(|_| listed.next().ok_or_else(malformed)?.write())
+            .collect::<Result<Vec<_>>>()?;
+        if listed.next().ok_or_else(malformed)?.integer::<usize>()? != count {
+            return Err(malformed());
+        }
+        let scales = (0..count)
+            .map(|_| listed.next().ok_or_else(malformed)?.write())
+            .collect::<Result<Vec<_>>>()?;
+        if listed.next().ok_or_else(malformed)?.integer::<usize>()? != count {
+            return Err(malformed());
+        }
+        let entries = (0..count)
+            .map(|_| listed.next().ok_or_else(malformed)?.read())
+            .collect::<Result<Vec<_>>>()?;
+        let written = listed.next().ok_or_else(malformed)?.write()?;
+        let rows = listed.next().ok_or_else(malformed)?.read()?;
+        let slots = listed.next().ok_or_else(malformed)?.read()?;
+        let committed = listed.next().ok_or_else(malformed)?.read()?;
+        let from = listed.next().ok_or_else(malformed)?.read()?;
+        if listed.next().is_some() {
+            return Err(malformed());
+        }
+
+        Ok(CommitEntriesArgs {
+            views,
+            scales,
+            entries,
+            written,
+            rows,
+            slots,
+            committed,
+            from,
+        })
+    }
+}
+
+/// Writes whether the writer of an appended context's field keeps a verification's drafts in the
+/// step's entries for [`CommitEntries`] (`kept[0] = 1`), or writes them final where they lie
+/// (`0`). The writer decides this from the field's pages, the element type of the rows it writes
+/// and the rank's kernels alone, the same for every step, so the base asks once for each
+/// appended context that stores a field in E4M3, before its first step: for a context whose
+/// writer keeps none, it allocates no step entries and calls no [`CommitEntries`], and
+/// [`CompactEntries`] moves the field's entries as it moves the others'.
+///
+/// The package that registers the field's writer (the paged-attention kernels' `KvWrite`)
+/// answers it.
+pub struct KeptEntries;
+
+/// The arguments of [`KeptEntries`].
+pub struct KeptEntriesArgs<'a> {
+    /// One layer's pages of the field, `[units, page, ..extents]` in the element type the cache
+    /// stores it in: read for its shape and type only.
+    pub pages: &'a Tensor,
+    /// `[1, ..extents]` in the element type the field's rows are written from: read for its type
+    /// only.
+    pub rows: &'a Tensor,
+    /// `[1]` U8, written: 1 when the writer keeps a verification's drafts, 0 when it writes them
+    /// final.
+    pub kept: &'a mut Tensor,
+}
+
+impl Op for KeptEntries {
+    const NAME: &'static str = "kept_entries";
+    type Args<'a> = KeptEntriesArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut KeptEntriesArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.pages),
+            Arg::Read(arguments.rows),
+            Arg::Write(arguments.kept),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<KeptEntriesArgs<'a>> {
+        let [pages, rows, kept] = listed(Self::NAME, arguments)?;
+        Ok(KeptEntriesArgs {
+            pages: pages.read()?,
+            rows: rows.read()?,
+            kept: kept.write()?,
         })
     }
 }
@@ -1224,5 +1397,52 @@ mod tests {
             Arg::Read(from),
         ];
         assert!(CompactEntries::from_arguments(list).is_err());
+    }
+
+    #[test]
+    fn commit_entries_lists_each_view_with_its_scales_and_entries() {
+        let mut held = tensors::<11>();
+        let [k, v, ks, vs, ke, ve, written, rows, slots, committed, from] = &mut held;
+        let mut arguments = CommitEntriesArgs {
+            views: vec![k, v],
+            scales: vec![ks, vs],
+            entries: vec![ke, ve],
+            written,
+            rows,
+            slots,
+            committed,
+            from,
+        };
+
+        // Each list's count and tensors: the views and their scales written, their entries read;
+        // then the written flags, the rows, slots, committed counts and token sources.
+        let list = CommitEntries::arguments(&mut arguments);
+        let runs = [
+            Run::Integer(2),
+            Run::Write(2),
+            Run::Integer(2),
+            Run::Write(2),
+            Run::Integer(2),
+            Run::Read(2),
+            Run::Write(1),
+            Run::Read(4),
+        ];
+        assert_eq!(described(&list), expected(&runs));
+
+        let read = CommitEntries::from_arguments(list).unwrap();
+        let handles =
+            |tensors: &[&mut Tensor]| -> Vec<u32> { tensors.iter().map(|t| t.handle()).collect() };
+        assert_eq!(handles(&read.views), vec![1, 2]);
+        assert_eq!(handles(&read.scales), vec![3, 4]);
+        let entries: Vec<u32> = read.entries.iter().map(|t| t.handle()).collect();
+        assert_eq!(entries, [5, 6]);
+        let columns = [
+            read.written.handle(),
+            read.rows.handle(),
+            read.slots.handle(),
+            read.committed.handle(),
+            read.from.handle(),
+        ];
+        assert_eq!(columns, [7, 8, 9, 10, 11]);
     }
 }

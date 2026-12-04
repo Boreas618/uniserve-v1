@@ -612,8 +612,8 @@ fn the_present_half_of_a_context_lends_the_bases_control_data_read_only() {
         call(&mut objects, (present, TENSOR), 20, &(0u64, "keys"))
             .unwrap()
             .unwrap();
-    let [entries, _, _, tables, lengths, _, _, slots, _, writable] = lent[..] else {
-        panic!("a field of an appended context is ten tensors, not {lent:?}");
+    let [entries, _, _, tables, lengths, _, _, slots, _, writable, _] = lent[..] else {
+        panic!("a field of an appended context is eleven tensors, not {lent:?}");
     };
     for control in [tables, lengths, slots, writable] {
         let written: Result<Result<(), String>, _> =

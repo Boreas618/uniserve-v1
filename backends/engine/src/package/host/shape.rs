@@ -695,6 +695,8 @@ impl ShapeHost {
             meta(vec![1], DType::U32),
             meta(vec![1], DType::U8),
             meta(vec![1, 1], DType::U32),
+            // A step of one stride keeps no drafts.
+            None,
         ];
         let lent = PAGES.lend(tensors, |tensor, access| lend_meta(handles, tensor, access));
         // A block of one position, and a step of one stride: one token a row.

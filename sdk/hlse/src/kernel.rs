@@ -347,16 +347,18 @@ pub trait Op: 'static {
 /// The operators whose kernels compute the base's own accounts on the device: a step's inputs
 /// and cache slots from the requests' progress ([`crate::progress::PrepareInputs`]), the commit
 /// of a step's results into that progress ([`crate::progress::Commit`]), the moves of the
-/// entries a commit compacts ([`crate::progress::CompactEntries`]) and the copies that settle
-/// a request slot's recurrent-state ring into its live block ([`crate::context::CopyPages`]).
+/// entries a commit compacts ([`crate::progress::CompactEntries`]), the writes of the quantized
+/// drafts a commit keeps ([`crate::progress::CommitEntries`]) and the copies that settle a
+/// request slot's recurrent-state ring into its live block ([`crate::context::CopyPages`]).
 ///
 /// The base lends these kernels every request slot's progress and the whole arena writable, so
 /// what they compute is trusted as the base's own: only the built-in packages' module registers
 /// a kernel at one of these paths, once, and no registration covers it, at the path or below it.
-pub const RESERVED: [&str; 4] = [
+pub const RESERVED: [&str; 5] = [
     abi::OP_PREPARE_INPUTS,
     abi::OP_COMMIT,
     abi::OP_COMPACT_ENTRIES,
+    abi::OP_COMMIT_ENTRIES,
     abi::OP_COPY_PAGES,
 ];
 
