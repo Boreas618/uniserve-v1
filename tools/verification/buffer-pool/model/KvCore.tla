@@ -56,6 +56,11 @@ CONSTANTS
                  \* of two layouts may occupy the same
     \* @type: Str -> Str;
     GroupRegion, \* [Groups -> regions]: the KV region of a group's scheduler
+    \* @type: Str -> Str;
+    RegionMemory, \* [regions -> memories], on the regions whose units exist once: the one
+                  \* memory such a region's units lie in (`Region::memory`), one of the groups'
+                  \* memories; a unit of any other region lies in the memory of the group that
+                  \* reads it (`LiesIn`)
     \* @type: Set(Str);
     InitialUnits, \* the device units, slot rows and host units in their regions at the start
     \* @type: Set(Str);
@@ -176,6 +181,16 @@ AllUnits == Units \cup Slots \cup HostUnits
 Rows == Positions \cup {SLOT}
 On(rule) == rule \in Rules
 Mem(g) == GroupMemory[g]
+(* The memory in which group g reads device unit u, and in which a copy or  *)
+(* crossing for g makes u valid (`BufferPool::lies_in`): the one memory of  *)
+(* u's region when its units exist once, the group's memory otherwise. A   *)
+(* block of such a region is valid and read there whichever group holds it. *)
+LiesIn(u, g) ==
+    IF u \in Units /\ UnitRegion[u] \in DOMAIN RegionMemory
+    THEN RegionMemory[UnitRegion[u]]
+    ELSE Mem(g)
+(* No region whose units exist once: every unit lies in its reader's memory. *)
+NoRegionMemory == [r \in {} |-> NONE]
 (* R1: a request acts only on owners of its own session. Hazard H7: the    *)
 (* Storage Server does not check whose a slot is.                          *)
 OwnSession(o, e) == "H7" \in Hazards \/ OwnerEpoch[o] = e
@@ -367,15 +382,18 @@ Allocate(o, p) ==
          /\ table' = [table EXCEPT ![o][p] = Private(u)]
          /\ alloc' = [alloc EXCEPT ![u] = o]
          /\ sharedKey' = [sharedKey EXCEPT ![u] = NONE]
-         /\ valid' = [valid EXCEPT ![u] = {Mem(ogroup[o])}]
+         /\ valid' = [valid EXCEPT ![u] = {LiesIn(u, ogroup[o])}]
          /\ Give([g |-> ogroup[o], o |-> o, p |-> p, u |-> u, w |-> TRUE])
     /\ UNCHANGED <<ostate, ogroup, oslot, hcache, deferred, copies, ncopy, tasks, trial, member, vis,
                    launched, inflight, requests>>
 
+(* An owner pins a cached block valid in the memory it lies in for the    *)
+(* owner's group: its region's one memory, whichever group cached it, or   *)
+(* the group's own (`LiesIn`).                                              *)
 Pin(o, p, k) ==
     /\ ostate[o] = "live"
     /\ cache[k] # NONE
-    /\ Mem(ogroup[o]) \in valid[cache[k]]
+    /\ LiesIn(cache[k], ogroup[o]) \in valid[cache[k]]
     /\ VisibleDevice(k, o)
     /\ On("R1") => table[o][p] = Empty /\ ~CopyFor(o, p) /\ ~Moving(o)
     /\ table' = [table EXCEPT ![o][p] = Shared(cache[k])]
@@ -433,7 +451,7 @@ Clone(o, p, k) ==
     /\ ncopy < MaxCopies
     /\ ostate[o] = "live"
     /\ cache[k] # NONE
-    /\ Mem(ogroup[o]) \in valid[cache[k]]
+    /\ LiesIn(cache[k], ogroup[o]) \in valid[cache[k]]
     /\ VisibleDevice(k, o)
     /\ On("R1") => table[o][p] = Empty /\ ~CopyFor(o, p) /\ ~Moving(o)
     /\ IF On("R5")
@@ -452,8 +470,8 @@ Clone(o, p, k) ==
                    requests>>
 
 (* A load brings a key from the host to the owner's group: into a new      *)
-(* block when the key has no device block, into the group's memory of its  *)
-(* block when that block is valid in other groups only.                    *)
+(* block when the key has no device block, into the memory its block lies *)
+(* in for the group (`LiesIn`) when that block is not valid there.         *)
 Load(o, p, k) ==
     /\ ncopy < MaxCopies
     /\ ostate[o] = "live"
@@ -461,9 +479,9 @@ Load(o, p, k) ==
     /\ VisibleHost(k, o)
     /\ On("R11") => GroupParts[ogroup[o]] \subseteq valid[hcache[k]]
     /\ On("R1") => table[o][p] = Empty /\ ~CopyFor(o, p) /\ ~Moving(o)
-    /\ LET here == Mem(ogroup[o])
+    /\ LET here == LiesIn(cache[k], ogroup[o])
            \* The key's device block can be filled for this owner: it is not
-           \* valid in the owner's memory, and its visibility is the one a
+           \* valid where it lies for the owner, and its visibility is the one a
            \* copy this owner's epoch makes would have.
            fills == /\ cache[k] # NONE
                     /\ here \notin valid[cache[k]]
@@ -472,9 +490,9 @@ Load(o, p, k) ==
            pins == cache[k] # NONE /\ here \in valid[cache[k]] /\ VisibleDevice(k, o)
        IN IF fills
           THEN \* Nothing else fills that memory: no other load, no crossing.
-               /\ ~\E c \in copies : c.write = cache[k] /\ Mem(c.g) = here
+               /\ ~\E c \in copies : c.write = cache[k] /\ LiesIn(c.write, c.g) = here
                /\ ~\E t \in tasks :
-                    t.kind = "replicate" /\ Mem(t.to) = here /\ cache[k] \in t.writes
+                    t.kind = "replicate" /\ LiesIn(cache[k], t.to) = here /\ cache[k] \in t.writes
                /\ copies' = copies \cup
                     {[Copy("load", o, p, k, ogroup[o], hcache[k], cache[k]) EXCEPT !.fill = TRUE]}
                /\ UNCHANGED <<free, cache, alloc, sharedKey>>
@@ -496,7 +514,7 @@ Store(g, k) ==
     \* R1: the group is of a session that is open.
     /\ On("R1") => GroupEpoch[g] \notin lost
     /\ cache[k] # NONE
-    /\ Mem(g) \in valid[cache[k]]
+    /\ LiesIn(cache[k], g) \in valid[cache[k]]
     /\ On("R8") => vis[k].d \in {NONE, GroupEpoch[g]}
     /\ IF hcache[k] = NONE
        THEN /\ \E h \in free \cap HostUnits :
@@ -888,7 +906,7 @@ FinishDue(d) ==
                       \* The owner holds a private block with the cached content.
                       IF target
                       THEN /\ table' = [table EXCEPT ![c.o][c.p] = Private(c.write)]
-                           /\ valid' = [valid EXCEPT ![c.write] = {Mem(c.g)}]
+                           /\ valid' = [valid EXCEPT ![c.write] = {LiesIn(c.write, c.g)}]
                            /\ Give([g |-> c.g, o |-> c.o, p |-> c.p, u |-> c.write, w |-> TRUE])
                            /\ Drop({c.read}, table', oslot, cache, hcache, deferred', copies')
                            /\ UNCHANGED <<cache, hcache>>
@@ -896,7 +914,7 @@ FinishDue(d) ==
                            /\ UNCHANGED <<table, cache, hcache, valid, dbt, handoff>>
                  [] d.ok /\ c.kind = "load" /\ c.fill ->
                       \* The group's memory of the shared block holds its content.
-                      /\ valid' = [valid EXCEPT ![c.write] = @ \cup {Mem(c.g)}]
+                      /\ valid' = [valid EXCEPT ![c.write] = @ \cup {LiesIn(c.write, c.g)}]
                       /\ IF target
                          THEN /\ table' = [table EXCEPT ![c.o][c.p] = Shared(c.write)]
                               /\ Give([g |-> c.g, o |-> c.o, p |-> c.p, u |-> c.write, w |-> FALSE])
@@ -915,11 +933,11 @@ FinishDue(d) ==
                               ELSE /\ Drop({c.read, c.write}, table, oslot, cache, hcache,
                                            deferred', copies')
                                    /\ UNCHANGED <<table, dbt, handoff>>
-                           /\ valid' = [valid EXCEPT ![c.write] = {Mem(c.g)}]
+                           /\ valid' = [valid EXCEPT ![c.write] = {LiesIn(c.write, c.g)}]
                            /\ UNCHANGED <<cache, hcache>>
                       \* The block is shared on the device and pinned for the owner.
                       ELSE /\ cache' = [cache EXCEPT ![c.k] = c.write]
-                           /\ valid' = [valid EXCEPT ![c.write] = {Mem(c.g)}]
+                           /\ valid' = [valid EXCEPT ![c.write] = {LiesIn(c.write, c.g)}]
                            /\ IF target
                               THEN /\ table' = [table EXCEPT ![c.o][c.p] = Shared(c.write)]
                                    /\ Give([g |-> c.g, o |-> c.o, p |-> c.p, u |-> c.write,
@@ -1075,9 +1093,9 @@ Import(o, ps, l) ==
 
 (* A5: the import's task ends after it stopped touching its blocks. When   *)
 (* it copied every page and the owner is still there, the new blocks enter *)
-(* the owner's table, private and valid in its group's memory, and the     *)
-(* group's executor is handed them (`Imported`); otherwise they retire.    *)
-(* Either way the task lets go of what it read.                            *)
+(* the owner's table, private and valid where they lie for its group, and *)
+(* the group's executor is handed them (`Imported`); otherwise they        *)
+(* retire. Either way the task lets go of what it read.                    *)
 \* @type: ($task, Bool) => Bool;
 ImportEnd(t, ok) ==
     /\ t \in tasks /\ t.kind = "import"
@@ -1090,7 +1108,7 @@ ImportEnd(t, ok) ==
                              ELSE table[t.o][p]]]
             IN /\ table' = tbl
                /\ valid' = [u \in DOMAIN valid |->
-                              IF u \in t.writes THEN {Mem(ogroup[t.o])} ELSE valid[u]]
+                              IF u \in t.writes THEN {LiesIn(u, ogroup[t.o])} ELSE valid[u]]
                /\ DropWith(t.units, tbl, oslot, cache, hcache, deferred, copies, tasks')
                \* A1: an entry a stamped request under way names is not handed on.
                /\ GiveAll({[g |-> ogroup[t.o], o |-> t.o, p |-> x[1], u |-> x[2], w |-> TRUE] :
@@ -1160,7 +1178,7 @@ TakeReplicate(r) ==
                     vis[sharedKey[u]].d = MadeBy(OwnerEpoch[r.o]))
           THEN /\ handoff' = Kept(r)
                /\ UNCHANGED <<deferred, dbt>>
-          ELSE IF On("R5") /\ Mem(r.to) \in valid[u]
+          ELSE IF On("R5") /\ LiesIn(u, r.to) \in valid[u]
           THEN \* Answered at once: the entry is handed on as by Give, among
                \* the requests that remain under way.
                /\ UNCHANGED deferred
@@ -1192,10 +1210,10 @@ ReplicateDue(d) ==
     /\ On("R3") => Reached(d.after)
     /\ LET u == CHOOSE x \in d.units : TRUE
            held == ostate[d.o] = "live" /\ table[d.o][d.p].u = u
-           there == On("R5") /\ Mem(d.to) \in valid[u]
-       IN /\ ~\E c \in copies : c.fill /\ c.write = u /\ Mem(c.g) = Mem(d.to)
+           there == On("R5") /\ LiesIn(u, d.to) \in valid[u]
+       IN /\ ~\E c \in copies : c.fill /\ c.write = u /\ LiesIn(c.write, c.g) = LiesIn(u, d.to)
           /\ ~\E t \in tasks :
-               t.kind = "replicate" /\ Mem(t.to) = Mem(d.to) /\ u \in t.writes
+               t.kind = "replicate" /\ LiesIn(u, t.to) = LiesIn(u, d.to) /\ u \in t.writes
           /\ deferred' = deferred \ {d}
           /\ IF held /\ ~there
              THEN /\ tasks' = tasks \cup
@@ -1221,7 +1239,7 @@ ReplicateEnd(t, ok) ==
     /\ tasks' = tasks \ {t}
     /\ LET u == CHOOSE x \in t.units : TRUE
        IN IF ok
-          THEN /\ valid' = [valid EXCEPT ![u] = @ \cup {Mem(t.to)}]
+          THEN /\ valid' = [valid EXCEPT ![u] = @ \cup {LiesIn(u, t.to)}]
                /\ IF ostate[t.o] = "live" /\ table[t.o][t.p].u = u
                   THEN Give([g |-> t.to, o |-> t.o, p |-> t.p, u |-> u, w |-> FALSE])
                   ELSE UNCHANGED <<dbt, handoff>>

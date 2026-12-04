@@ -235,7 +235,7 @@ LEMMA Launch_Rows ==
          dbt[g][o][p].u # NONE
   PROVE  /\ dbt[g][o][p].u \notin free
          /\ alloc[dbt[g][o][p].u] \in {o, "shared"}
-         /\ dbt[g][o][p].u \in Units => Mem(g) \in valid[dbt[g][o][p].u]
+         /\ dbt[g][o][p].u \in Units => LiesIn(dbt[g][o][p].u, g) \in valid[dbt[g][o][p].u]
          /\ Covered(NewBatch(g), o, dbt[g][o][p].u)
          /\ dbt[g][o][p].w =>
               /\ alloc[dbt[g][o][p].u] = o
@@ -266,7 +266,7 @@ LEMMA Launch_Rows ==
   (* A reader's row is of a position, read only, of a block valid in its   *)
   (* group's memory.                                                       *)
   <1>5. ogroup[o] # g =>
-          /\ g \in ReadersOf(o) /\ p \in Positions /\ ~dbt[g][o][p].w /\ Mem(g) \in valid[u]
+          /\ g \in ReadersOf(o) /\ p \in Positions /\ ~dbt[g][o][p].w /\ LiesIn(u, g) \in valid[u]
     BY <1>2 DEF ReaderRow
   <1>6. Covered(nb, o, u)
     <2>1. ogroup[o] = g \/ g \in ReadersOf(o)
@@ -306,9 +306,9 @@ LEMMA Launch_Rows ==
     <2>1. /\ table[o][p].u = u /\ u \in Units
           /\ table[o][p].k = "private" => alloc[u] = o
           /\ table[o][p].k # "private" => alloc[u] = "shared"
-          /\ Mem(ogroup[o]) \in valid[u]
+          /\ LiesIn(u, ogroup[o]) \in valid[u]
       BY <1>2, <1>9, OwnerTypes DEF HoldsAt, IndInv, Tables, OwnerTyped, Empty, Private, Shared
-    <2>2. Mem(g) \in valid[u]
+    <2>2. LiesIn(u, g) \in valid[u]
       BY <1>5, <2>1
     <2>3. ASSUME dbt[g][o][p].w, NEW r \in requests, NEW q \in Positions,
                  FreezesRow(r, o, q), table[o][q].u = u
@@ -356,7 +356,7 @@ LEMMA Launch_BatchesOk ==
   <1>3. ASSUME NEW o \in Owners, NEW p \in Rows, dbt[g][o][p].u # NONE
         PROVE  /\ dbt[g][o][p].u \notin free
                /\ alloc[dbt[g][o][p].u] \in {o, "shared"}
-               /\ dbt[g][o][p].u \in Units => Mem(g) \in valid[dbt[g][o][p].u]
+               /\ dbt[g][o][p].u \in Units => LiesIn(dbt[g][o][p].u, g) \in valid[dbt[g][o][p].u]
                /\ Covered(nb, o, dbt[g][o][p].u)
                /\ dbt[g][o][p].w =>
                     /\ alloc[dbt[g][o][p].u] = o
@@ -369,7 +369,7 @@ LEMMA Launch_BatchesOk ==
     BY <1>0, <1>3, Launch_Rows
   <1>4. /\ \A x \in nb.reads :
              /\ x[1] \in Owners /\ x[2] \notin free' /\ alloc'[x[2]] \in {x[1], "shared"}
-             /\ (x[2] \in Units => Mem(nb.g) \in valid'[x[2]])
+             /\ (x[2] \in Units => LiesIn(x[2], nb.g) \in valid'[x[2]])
              /\ Covered(nb, x[1], x[2])'
         /\ \A x \in nb.writes :
              /\ alloc'[x[2]] = x[1]
@@ -435,7 +435,7 @@ LEMMA Launch_Cross ==
       <3>1. CrossTaskOk(t)
         BY CrossingsOkEach DEF IndInv
       <3>2. \A x \in copies' :
-              (x.fill /\ x.kind = "load" /\ Mem(x.g) = Mem(t.to)) => x.write \notin t.writes
+              (x.fill /\ x.kind = "load" /\ LiesIn(x.write, x.g) = LiesIn(x.write, t.to)) => x.write \notin t.writes
         BY <1>2, <3>1 DEF CrossTaskOk
       <3> QED
         BY <1>1, <1>3, <3>1, <3>2 DEF CrossTaskOk, ReadersOf, Mem
@@ -454,10 +454,10 @@ LEMMA Launch_Cross ==
       BY <1>1, <2>1, <2>2 DEF CopyPlaced, Mem
   <1>6. CrossingsPlaced'
     <2> SUFFICES ASSUME NEW t \in tasks, t.kind = "replicate", NEW u \in t.units
-                 PROVE  /\ Mem(ogroup[t.o]) \in valid[u]
+                 PROVE  /\ LiesIn(u, ogroup[t.o]) \in valid[u]
                         /\ \A b \in inflight' : \A w \in b.writes : w[2] # u
       BY <1>1 DEF CrossingsPlaced, Mem
-    <2>1. /\ Mem(ogroup[t.o]) \in valid[u]
+    <2>1. /\ LiesIn(u, ogroup[t.o]) \in valid[u]
           /\ \A b \in inflight : \A w \in b.writes : w[2] # u
       BY DEF IndInv, CrossingsPlaced
     <2>2. \A w \in NewBatch(g).writes : w[2] # u
@@ -694,7 +694,7 @@ LEMMA ExecFinish_CopiesOk ==
       <3>1. CrossTaskOk(t)
         BY CrossingsOkEach DEF IndInv
       <3>2. \A x \in copies' :
-              (x.fill /\ x.kind = "load" /\ Mem(x.g) = Mem(t.to)) => x.write \notin t.writes
+              (x.fill /\ x.kind = "load" /\ LiesIn(x.write, x.g) = LiesIn(x.write, t.to)) => x.write \notin t.writes
         BY <1>1, <1>2, <3>1 DEF CrossTaskOk
       <3> QED
         BY <1>3, <1>7, <3>1, <3>2, ExecFinish_Effect DEF CrossTaskOk, ReadersOf, Mem

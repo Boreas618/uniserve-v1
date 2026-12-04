@@ -478,7 +478,7 @@ BatchOk(b) ==
          /\ x[1] \in Owners
          /\ x[2] \notin free
          /\ alloc[x[2]] \in {x[1], "shared"}
-         /\ x[2] \in Units => Mem(b.g) \in valid[x[2]]
+         /\ x[2] \in Units => LiesIn(x[2], b.g) \in valid[x[2]]
          /\ Covered(b, x[1], x[2])
     /\ \A x \in b.writes :
          /\ alloc[x[2]] = x[1]
@@ -513,13 +513,13 @@ CrossTaskOk(t) ==
         /\ ostate[t.o] # "new" /\ t.to \in ReadersOf(t.o)
         /\ \E u \in Units : t.units = {u} /\ t.writes = {u}
         /\ \A u \in t.writes :
-             Mem(t.to) \notin valid[u] /\ (alloc[u] = t.o \/ alloc[u] = "shared")
+             LiesIn(u, t.to) \notin valid[u] /\ (alloc[u] = t.o \/ alloc[u] = "shared")
         /\ ~Lending(t.o)
-        /\ \A x \in tasks :
-             (x.kind = "replicate" /\ x # t /\ Mem(x.to) = Mem(t.to)) =>
-                 x.writes \cap t.writes = {}
+        /\ \A x \in tasks : \A u \in t.writes :
+             (x.kind = "replicate" /\ x # t /\ LiesIn(u, x.to) = LiesIn(u, t.to)) =>
+                 u \notin x.writes
         /\ \A c \in copies :
-             (c.fill /\ c.kind = "load" /\ Mem(c.g) = Mem(t.to)) => c.write \notin t.writes
+             (c.fill /\ c.kind = "load" /\ LiesIn(c.write, c.g) = LiesIn(c.write, t.to)) => c.write \notin t.writes
 
 LEMMA CrossingsOkEach ==
   /\ CrossingsOk = ((\A d \in deferred : CrossWaitOk(d)) /\ (\A t \in tasks : CrossTaskOk(t)))
@@ -527,13 +527,13 @@ LEMMA CrossingsOkEach ==
   BY DEF CrossingsOk, CrossWaitOk, CrossTaskOk
 
 CopyPlaced(c) ==
-    /\ c.read \in Units => Mem(c.g) \in valid[c.read]
+    /\ c.read \in Units => LiesIn(c.read, c.g) \in valid[c.read]
     /\ c.read \in HostUnits => GroupParts[c.g] \subseteq valid[c.read]
     /\ (c.fill /\ c.write \in HostUnits) => c.parts \cap valid[c.write] = {}
 CrossingPlaced(t) ==
     t.kind = "replicate" =>
         \A u \in t.units :
-            /\ Mem(ogroup[t.o]) \in valid[u]
+            /\ LiesIn(u, ogroup[t.o]) \in valid[u]
             /\ \A b \in inflight : \A w \in b.writes : w[2] # u
 
 ImportPlaced(t) ==
@@ -572,8 +572,8 @@ CopyOk(c) ==
     /\ c.fill =>
          \/ /\ c.kind = "load"
             /\ cache[c.k] = c.write
-            /\ Mem(c.g) \notin valid[c.write]
-            /\ \A x \in copies : (x.write = c.write /\ Mem(x.g) = Mem(c.g)) => x = c
+            /\ LiesIn(c.write, c.g) \notin valid[c.write]
+            /\ \A x \in copies : (x.write = c.write /\ LiesIn(x.write, x.g) = LiesIn(c.write, c.g)) => x = c
          \/ c.kind = "restore" /\ c.write \in Slots /\ alloc[c.write] = c.o
          \/ /\ c.kind = "store"
             /\ c.write \in HostUnits /\ hcache[c.k] = c.write
@@ -1227,8 +1227,8 @@ LEMMA Retire ==
     <2>6. c.fill =>
             \/ /\ c.kind = "load"
                /\ cache'[c.k] = c.write
-               /\ Mem(c.g) \notin valid'[c.write]
-               /\ \A x \in copies' : (x.write = c.write /\ Mem(x.g) = Mem(c.g)) => x = c
+               /\ LiesIn(c.write, c.g) \notin valid'[c.write]
+               /\ \A x \in copies' : (x.write = c.write /\ LiesIn(x.write, x.g) = LiesIn(c.write, c.g)) => x = c
             \/ c.kind = "restore" /\ c.write \in Slots /\ alloc'[c.write] = c.o
             \/ /\ c.kind = "store"
                /\ c.write \in HostUnits /\ hcache'[c.k] = c.write
@@ -1373,7 +1373,7 @@ LEMMA Retire ==
                                  /\ ostate[y.o] = "live"
                                  /\ \/ ogroup[y.o] = y.g
                                     \/ /\ y.g \in ReadersOf(y.o) /\ y.p \in Positions /\ ~y.w
-                                       /\ Mem(y.g) \in valid'[y.u]
+                                       /\ LiesIn(y.u, y.g) \in valid'[y.u]
                                  /\ IF y.p = SLOT THEN oslot[y.o] = y.u ELSE table[y.o][y.p].u = y.u
                                  /\ (y.p \in Positions /\ y.w) =>
                                       /\ table[y.o][y.p].k = "private"
@@ -1386,7 +1386,7 @@ LEMMA Retire ==
                    /\ ostate[y.o] = "live"
                    /\ \/ ogroup[y.o] = y.g
                       \/ /\ y.g \in ReadersOf(y.o) /\ y.p \in Positions /\ ~y.w
-                         /\ Mem(y.g) \in valid[y.u]
+                         /\ LiesIn(y.u, y.g) \in valid[y.u]
                    /\ IF y.p = SLOT THEN oslot[y.o] = y.u ELSE table[y.o][y.p].u = y.u
                    /\ (y.p \in Positions /\ y.w) =>
                         /\ table[y.o][y.p].k = "private"
