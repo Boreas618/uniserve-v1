@@ -1,14 +1,17 @@
 ----------------------------- MODULE KvFinality -----------------------------
 (***************************************************************************)
 (* P4 Finality of the buffer pool, as a property of the design             *)
-(* model that TLC checks: a request that waits on a copy, on a task of the *)
-(* tiers, on a crossing or on an import goes on, and a lend ends. It is    *)
-(* checked, not proved.                                                    *)
+(* model: a request that waits on a copy, on a task of the tiers, on a     *)
+(* crossing or on an import goes on, and a lend ends. TLC checks it; TLAPS *)
+(* proves all of it but the first conjunct of CrossingFinality (KvProofP4, *)
+(* KvCopyP4).                                                              *)
 (*                                                                         *)
 (* It holds under what the design relies on: the scheduler gives a copy up *)
-(* at its own bound, the requests it issues are stamped and taken, a batch *)
-(* ends, deferred work that is due is done, a task of the tiers passes its *)
-(* deadline, a lend's lease passes, and a task of the Transfer Server ends *)
+(* at its own bound, the requests it issues are stamped and taken (a       *)
+(* copy's finish request of its own session whatever other requests come   *)
+(* and go), a batch ends, deferred work that is due is done (a copy's end  *)
+(* per copy), a task of the tiers passes its deadline, a lend's lease      *)
+(* passes, and a task of the Transfer Server ends                          *)
 (* (an import's or a crossing's; the Transfer Server stops one at its      *)
 (* deadline). It does not rely on a copy's executor returning its `Finish`, *)
 (* on a task of the tiers ever completing, or on the issue of requests.    *)
@@ -62,6 +65,33 @@ Fairness ==
                   TakeRelease(r) \/ TakeDetach(r) \/ TakeCommit(r) \/ TakeFinish(r)
                     \/ TakeLend(r) \/ TakeReplicate(r)) /\ UNCHANGED rare)
     /\ WF_vars((\E d \in deferred : FinishDue(d) \/ LendDue(d)) /\ UNCHANGED rare)
+    \* A copy's finish request of its own session is stamped and taken
+    \* whatever other requests come and go: the scheduler hands its group's
+    \* executor every request it queued for a stamp at each flush, the
+    \* executor's ranks apply their jobs in order, the stamped requests are
+    \* written to the pool in the order they return, none overtaking a held
+    \* one (`Pair::hand`, `Pair::flush`, `Pair::stamped`, `Pair::post` of
+    \* backends/engine/src/scheduler/queue.rs:660, 1333, 692, 837), and the
+    \* pool takes each request it is sent (`BufferPool::take`,
+    \* core/src/buffer_pool/mod.rs:13067). Fairness
+    \* of all stamps and of all takes alone lets other requests, issued again
+    \* and again, go first for ever; so does fairness of the copy's finish
+    \* requests of every session, as a finish of another session, which R1
+    \* refuses, is issued again and again.
+    /\ \A c \in 1 .. MaxCopies :
+         WF_vars((\E g \in Groups, r \in requests : r.kind = "finish" /\ r.c = c /\ ExecStamp(g, r))
+                   /\ UNCHANGED rare)
+    /\ \A c \in 1 .. MaxCopies :
+         WF_vars((\E r \in requests, x \in copies :
+                    /\ r.kind = "finish" /\ r.c = c /\ x.id = c /\ r.e = GroupEpoch[x.g]
+                    /\ TakeFinish(r))
+                   /\ UNCHANGED rare)
+    \* The end of a copy whose stamp is reached takes effect: the pool does
+    \* every due work at the end of each input it handles (`BufferPool::settle`,
+    \* core/src/buffer_pool/mod.rs:16945, called as `take` ends, mod.rs:13198,
+    \* and as a group's `completed` word is read, mod.rs:16933).
+    /\ \A c \in 1 .. MaxCopies :
+         WF_vars((\E d \in deferred : d.kind = "finish" /\ d.c = c /\ FinishDue(d)) /\ UNCHANGED rare)
     /\ WF_vars((\E b \in inflight : EndBatch(b)) /\ UNCHANGED rare)
     \* Each task of the tiers passes its own deadline: a put after a put
     \* cannot keep a prefetch from passing its own.
