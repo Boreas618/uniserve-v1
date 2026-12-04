@@ -85,10 +85,15 @@ pub(crate) fn derive(
     let client = store.client();
     let gpu = store.gpu();
 
-    let listing = client.call(
+    // What the host retains and this rank's epoch maps: a tensor an epoch private to the server
+    // published is granted to that epoch's processes alone, so it is neither a weight the load
+    // maps in place nor a source a copy may read (`storage::protocol::TensorListing::maps_in`).
+    let epoch = client.epoch();
+    let mut listing = client.call(
         "listing the host's weights for their derivation",
         |client| client.list(),
     )?;
+    listing.tensors.retain(|tensor| tensor.maps_in(epoch));
     // What the deployment's epochs retain on this GPU under its own record the load maps as it
     // is: such a weight is mapped without a manifest, so the copy manifest is computed over the
     // remaining weights alone, and an epoch whose weights did not change reads no manifest.
@@ -148,10 +153,15 @@ pub(crate) fn derive(
         (client.deployment(), None),
         &fingerprints,
         |endpoint| {
-            client.call(
-                &format!("reading retained weights from peer {endpoint}"),
-                |client| client.peer_weights(endpoint.to_owned()),
-            )
+            client
+                .call(
+                    &format!("reading retained weights from peer {endpoint}"),
+                    |client| client.peer_weights(endpoint.to_owned()),
+                )
+                .map(|mut weights| {
+                    weights.tensors.retain(|tensor| tensor.maps_in(epoch));
+                    weights
+                })
         },
     )?
     else {

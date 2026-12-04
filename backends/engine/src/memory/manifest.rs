@@ -532,6 +532,8 @@ mod tests {
             shape: vec![0],
             access: Sharing::Shared,
             writer: None,
+            publisher: 1,
+            private: false,
         }
     }
 

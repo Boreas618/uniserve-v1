@@ -624,12 +624,20 @@ impl Replica {
                 .map(|(_, generation)| *generation)
                 .collect()
         });
+        // A host whose Storage Server started again with the relaunch (its daemon lost its
+        // processes) knows the epoch only from the relaunch's claim, under which it is private
+        // until it is published again ([`publish_committed`]).
+        let epochs = Arc::clone(&self.epochs);
         let client = Arc::new(
             tokio::task::spawn_blocking(move || {
                 let numbers = numbers
                     .as_deref()
                     .map_or(LaunchNumbers::Auto, LaunchNumbers::Exact);
-                control.start(args, numbers, sink)
+                let published = args.clone();
+                let client = control.start(args, numbers, sink)?;
+                publish_committed(&control, &epochs, &published)
+                    .context("publishing the relaunched world's epoch")?;
+                Ok::<_, anyhow::Error>(client)
             })
             .await??,
         );
@@ -1579,6 +1587,52 @@ impl Replica {
             }
         }
     }
+}
+
+/// Publishes the epoch `served` names at the Storage Server of every host of its world, when the
+/// deployment's records state it committed (`EpochState::Serving`). Returns whether it did.
+///
+/// A committed epoch is published on every host its world claimed it on: a first start publishes
+/// it (`Leader::start`) and an update's commit does. A host can still hold it private, claimed
+/// and not published: its Storage Server started again with a relaunch of the world, or an
+/// earlier image relaunched the world without publishing it. A get grants the tensors of a
+/// private epoch to that epoch's processes alone, so a next epoch on that host would map none of
+/// the weights the serving one retains and would publish every one of them again beside them.
+/// An epoch that is not committed (preparing, or on trial) is left as it is: it is published by
+/// its own commit, and a rollback discards what it published. Publication is idempotent.
+///
+/// Blocks on the daemon's process socket: call it off the runtime's worker threads.
+///
+/// # Errors
+///
+/// The world's hosts cannot be read from its configuration, or a host's daemon cannot be
+/// reached or refuses the publication ([`NodeOp::PublishEpochs`]).
+pub(crate) fn publish_committed(
+    control: &EngineControl,
+    epochs: &Epochs,
+    served: &proto::config::EngineArgs,
+) -> anyhow::Result<bool> {
+    let committed = epochs
+        .get(served.epoch)
+        .is_some_and(|record| matches!(record.status, proto::admin::EpochState::Serving));
+    if !committed {
+        return Ok(false);
+    }
+
+    let hosts: Vec<String> = crate::engine::control::world_hosts(&served.engine_config)?
+        .into_iter()
+        .map(|placed| placed.host)
+        .collect();
+    control.node_op(NodeOp::PublishEpochs {
+        epochs: &[served.epoch],
+        hosts: &hosts,
+    })?;
+    info!(
+        epoch = served.epoch,
+        ?hosts,
+        "the serving epoch is published on its world's hosts"
+    );
+    Ok(true)
 }
 
 /// How a replica's failure domain replaces the serving engine the replica lost

@@ -290,6 +290,8 @@ impl Server {
                 shape: meta.shape,
                 access: sharing_of(tensor.access),
                 writer: None,
+                publisher: tensor.publisher.1,
+                private: self.private_epoch(tensor.publisher.0, tensor.publisher.1),
             });
         }
         tensors.sort_by(|left, right| {

@@ -1480,6 +1480,8 @@ fn listed(key: Key, name: &str, location: Location, epoch: u64) -> TensorListing
         shape: vec![0],
         access: Sharing::Shared,
         writer: None,
+        publisher: epoch,
+        private: false,
     }
 }
 

@@ -1236,6 +1236,44 @@ fn independent_replicas_publish_successors_as_a_group() {
     assert_eq!(readable(&mut first, &[key(3), key(4)]), [key(3), key(4)]);
 }
 
+/// A listing states which epochs map each tensor as a get grants it: a tensor an epoch claimed
+/// and not published put is mapped by that epoch alone until its publication, after which every
+/// epoch of the deployment maps it. A worker that counts what the listing names as retained
+/// counts only what its own epoch maps.
+#[test]
+fn a_listing_states_which_epochs_map_a_tensor_as_a_get_grants_it() {
+    let server = Running::start();
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 4, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon
+        .claim(Claimant::Head, 5, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut serving = epoch_worker(&server.socket, scope("text", 0), 4, claim);
+    let mut target = epoch_worker(&server.socket, scope("text", 0), 5, claim);
+    put_read_only(&mut serving, &[key(1)]);
+
+    // Epoch 4 is claimed and not published: its tensor is its own.
+    let listed = |daemon: &mut Client| {
+        let listing = daemon.list().unwrap();
+        let tensor = listing
+            .tensors
+            .into_iter()
+            .find(|tensor| tensor.key == key(1))
+            .expect("the listing names the tensor");
+        (tensor.publisher, tensor.maps_in(4), tensor.maps_in(5))
+    };
+    assert_eq!(listed(&mut daemon), (4, true, false));
+    assert_eq!(readable(&mut serving, &[key(1)]), [key(1)]);
+    assert!(readable(&mut target, &[key(1)]).is_empty());
+
+    // Once epoch 4 is published every epoch maps it, by the listing and by a get alike.
+    daemon.publish(vec![4]).unwrap();
+    assert_eq!(listed(&mut daemon), (4, true, true));
+    assert_eq!(readable(&mut target, &[key(1)]), [key(1)]);
+}
+
 /// A rollback discards what the epoch on trial published: the read-only tensors it alone put
 /// leave the server. Until then the serving epoch reads none of them, and a tensor of the same
 /// key that the serving epoch puts carries the serving epoch's bytes.

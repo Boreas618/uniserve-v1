@@ -699,6 +699,17 @@ impl Server {
             .is_some_and(|entry| entry.claim > 0 && entry.secret == token(claim))
     }
 
+    /// Whether epoch `epoch` of the deployment `deployment` is private to this server: claimed
+    /// and not published, or discarded (`Private(d)` of `DeviceStorage.tla`). A get grants the
+    /// tensors such an epoch published to its own processes alone; a deployment the ledger does
+    /// not know has no private epoch.
+    pub(super) fn private_epoch(&self, deployment: DeploymentId, epoch: u64) -> bool {
+        self.ledger.deployment(deployment).is_some_and(|entry| {
+            (entry.epochs.contains(&epoch) && !entry.published.contains(&epoch))
+                || entry.discarded.contains(&epoch)
+        })
+    }
+
     /// Whether the head connection `head` holds `deployment`'s current claim on this host.
     pub(super) fn claim_held_by(&self, deployment: &str, head: crate::ClientId) -> bool {
         self.names
