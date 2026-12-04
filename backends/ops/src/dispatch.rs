@@ -125,7 +125,8 @@ pub fn stage(directory: &std::path::Path) -> Result<StagedModule> {
 }
 
 /// Loads a [`StagedModule`] onto `device`: a cubin via `cuLibraryLoadData` / `cuKernelGetFunction`,
-/// or a native library via `dlopen` and its optional [`LOAD_ENTRY`].
+/// or a native library via `dlopen`, its optional [`LOAD_ENTRY`] and, for a module that selects
+/// among equivalent kernels, the table of its choices ([`crate::selection::bind`]).
 ///
 /// # Errors
 ///
@@ -147,6 +148,7 @@ pub fn load_staged(device: &platform::Device, staged: &StagedModule) -> Result<I
             if unsafe { image.native_symbol::<crate::kernel::Entry>(LOAD_ENTRY) }.is_ok() {
                 image.load_directory(LOAD_ENTRY, directory)?;
             }
+            crate::selection::bind(&image, directory)?;
             Ok(image)
         }
         StagedModule::Cubin { bytes, metadata } => {

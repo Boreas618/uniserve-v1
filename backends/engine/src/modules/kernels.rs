@@ -599,6 +599,10 @@ pub(crate) fn start(
         .clone()
         .unwrap_or_else(|| directory.join("modules"));
     let cache = Cache::new(options.read_only_roots.clone(), writable)?;
+    // The modules' kernel selections are read from and recorded beside them, so every process and
+    // every later epoch on the host, and a host that mounts a release's roots, makes the same
+    // choice for a problem (`ops::selection`).
+    ops::selection::set_roots(cache.selection_roots())?;
     // The host's job slots, which every process of the user that compiles on this host shares.
     let slots = service::RuntimeDirectory::of_user()?
         .path()

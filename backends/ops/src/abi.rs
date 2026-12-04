@@ -123,7 +123,15 @@ macro_rules! entry_fields {
     };
 }
 
-entry_fields!((), (A), (A, B), (A, B, C), (A, B, C, D), (A, B, C, D, E));
+entry_fields!(
+    (),
+    (A),
+    (A, B),
+    (A, B, C),
+    (A, B, C, D),
+    (A, B, C, D, E),
+    (A, B, C, D, E, F)
+);
 
 /// A call structure's layout as Rust gives it: what its generated C declaration asserts.
 ///

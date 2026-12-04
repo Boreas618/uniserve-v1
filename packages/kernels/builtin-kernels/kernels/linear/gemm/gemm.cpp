@@ -24,11 +24,17 @@
 //   B = the input buffer:   [k, m] with ld = input_row_stride;
 //   C = D = the out buffer: [n, m] with ld = out_row_stride.
 //
-// Algorithm choice is the module's own: each shape queries cuBLASLt's top
-// heuristic candidates once, and when first seen outside CUDA graph capture
-// (rehearsal/warmup) times the valid candidates on the launch stream to pick
-// the fastest algorithm (breaking near-ties within 3% by lowest heuristic
-// rank for cross-rank determinism across TP groups). The chosen matmul (the
+// Algorithm choice is agreed, not drawn: the module's selection table
+// (`hlse_selections.h`, `ops::selection`), which the loader hands the module
+// before any launch, keeps one algorithm per problem for every rank, thread,
+// process and epoch of this module. A shape's first launch on a device asks
+// the table; only when nothing is recorded does it measure cuBLASLt's valid
+// top heuristic candidates on the launch stream (outside a capture: a
+// rehearsal or an eager forward; a capture proposes the top candidate) and
+// propose the fastest. The table answers with the first proposal recorded for
+// the problem, which every other rank of the group then reads instead of its
+// own measurement, so the ranks of one group run the same algorithm and a
+// later capture or epoch the same one as the first. The chosen matmul (the
 // layouts and the algorithm) is then reused, read-only, by every subsequent
 // launch and captured graph of that shape. The operation descriptor, which
 // carries a launch's bias and scale pointers, is each launch's own
@@ -44,7 +50,8 @@
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 
-#include <cmath>
+#include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -55,6 +62,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "hlse_selections.h"
 #include "gemm.h"
 
 // The module's compile-time choices, which the kernel's constants define: the
@@ -173,10 +181,10 @@ cublasStatus_t describe(cublasLtMatmulDesc_t operation, const void* bias, const 
   return CUBLAS_STATUS_SUCCESS;
 }
 
-/// The matmul of one shape: the layouts, the algorithm cuBLASLt chose for
-/// them and the bytes of the call's workspace it uses. Built once under the
-/// cache's lock and read-only afterwards, so concurrent launches share it
-/// without synchronization; the operation is each launch's own (`describe`).
+/// The matmul of one shape: the layouts, the algorithm selected for
+/// them and the bytes of the call's workspace it uses. Built once outside the
+/// cache's lock, inserted under it and read-only afterwards, so concurrent
+/// launches share it without synchronization; the operation is each launch's own (`describe`).
 struct Matmul {
   cublasLtMatrixLayout_t a = nullptr;
   cublasLtMatrixLayout_t b = nullptr;
@@ -236,6 +244,27 @@ Handles& handles() {
   return instance;
 }
 
+/// The table of this module's kernel selections, handed over by the loader
+/// through `hlse_selections` before any launch; it lives as long as the
+/// process.
+std::atomic<const hlse_selection_table*> selection_table{nullptr};
+
+/// A problem as the selection table keys it, beside this module's key (which
+/// states the element types, the weight order and the bias): the cuBLASLt
+/// version, whose algorithms a recorded choice names, and the shape, strides
+/// and workspace of the product. Eight 64-bit words, so it holds no padding.
+struct Problem {
+  int64_t library;
+  int64_t m;
+  int64_t n;
+  int64_t k;
+  int64_t input_row_stride;
+  int64_t weight_row_stride;
+  int64_t out_row_stride;
+  int64_t workspace_bytes;
+};
+static_assert(sizeof(Problem) == 8 * sizeof(int64_t), "a problem's bytes hold no padding");
+
 /// The key of a matmul: everything about a launch that changes cuBLASLt's
 /// choice. The rows `m` is part of it because the heuristic's result depends
 /// on it, and so is the workspace the call offers, the most the chosen
@@ -279,9 +308,11 @@ struct MatmulKeyHash {
 /// reused; the bias and the operands' scales are the parts that change per
 /// launch, so they are in each launch's own operation (`describe`).
 ///
-/// Building and (outside CUDA graph capture) timing cuBLASLt's top heuristic
-/// candidates runs without holding `mutex_` so concurrent multi-GPU warmups
-/// proceed in parallel.
+/// Building a matmul, which may measure cuBLASLt's candidates, runs without
+/// holding `mutex_`: a launch of another device never waits on the host for
+/// this device's measurement, which its stream orders behind its own work.
+/// Two devices that build one shape at once both ask the selection table and
+/// leave with its one choice; the first matmul inserted is kept.
 class MatmulCache {
  public:
   /// The matmul for one shape, built when it is first asked for.
@@ -306,11 +337,10 @@ class MatmulCache {
 
  private:
   static constexpr int kMaxHeuristics = 8;
-  /// Near-tie margin when selecting among timed heuristic candidates: preferring
-  /// the lowest heuristic index within 3% of the measured minimum keeps algorithm
-  /// selection deterministic across identical TP ranks while capturing real 5-35%
-  /// SM100 tile/split-K speedups.
-  static constexpr float kTieMargin = 1.03f;
+  /// Timed samples of each candidate; its time is their minimum, which work
+  /// beside the measurement (another epoch's replays on the same GPU) can only
+  /// raise.
+  static constexpr int kSamples = 5;
 
   static size_t dtype_bytes(cudaDataType_t type) {
     switch (type) {
@@ -376,13 +406,15 @@ class MatmulCache {
            !ranges_overlap(call->out, out_bytes, call->input_scale, sizeof(float));
   }
 
-  /// Times each valid heuristic candidate on `stream` (outside capture) and picks
-  /// the lowest heuristic index within `kTieMargin` of the measured minimum.
-  static int select_fastest(cublasLtHandle_t handle, const Matmul* matmul,
-                            const HlseGemmCall* call,
-                            cublasLtMatmulDesc_t live_operation,
-                            const cublasLtMatmulHeuristicResult_t* candidates, int count,
-                            cudaStream_t stream) {
+  /// Measures each valid heuristic candidate on `stream` (outside a capture) and
+  /// returns the index of the fastest: the smallest of each candidate's
+  /// `kSamples` timed samples, the lower index on an exact tie. A candidate
+  /// cuBLASLt refuses to run is never the fastest. The candidates write
+  /// `call->out` with `beta = 0`, which the launch then computes again.
+  static int fastest(cublasLtHandle_t handle, const Matmul* matmul, const HlseGemmCall* call,
+                     cublasLtMatmulDesc_t live_operation,
+                     const cublasLtMatmulHeuristicResult_t* candidates, int count,
+                     cudaStream_t stream) {
     cudaEvent_t start = nullptr;
     cudaEvent_t stop = nullptr;
     if (cudaEventCreate(&start) != cudaSuccess || cudaEventCreate(&stop) != cudaSuccess) {
@@ -392,142 +424,114 @@ class MatmulCache {
     }
 
     const float beta = 0.0f;
-    auto time_direct = [&](const cublasLtMatmulHeuristicResult_t& cand, int reps) -> float {
-      void* ws = cand.workspaceSize > 0 ? call->workspace : nullptr;
-      cublasStatus_t st =
-          cublasLtMatmul(handle, live_operation, &call->alpha, call->weight, matmul->a,
-                         call->input, matmul->b, &beta, call->out, matmul->c, call->out,
-                         matmul->d, &cand.algo, ws, cand.workspaceSize, stream);
-      if (st != CUBLAS_STATUS_SUCCESS) {
-        return std::numeric_limits<float>::infinity();
-      }
-      if (cudaEventRecord(start, stream) != cudaSuccess) {
-        return std::numeric_limits<float>::infinity();
-      }
-      for (int r = 0; r < reps; ++r) {
-        st = cublasLtMatmul(handle, live_operation, &call->alpha, call->weight, matmul->a,
+    constexpr float kRefused = std::numeric_limits<float>::infinity();
+    auto enqueue = [&](const cublasLtMatmulHeuristicResult_t& candidate) {
+      void* workspace = candidate.workspaceSize > 0 ? call->workspace : nullptr;
+      return cublasLtMatmul(handle, live_operation, &call->alpha, call->weight, matmul->a,
                             call->input, matmul->b, &beta, call->out, matmul->c, call->out,
-                            matmul->d, &cand.algo, ws, cand.workspaceSize, stream);
-        if (st != CUBLAS_STATUS_SUCCESS) {
-          return std::numeric_limits<float>::infinity();
-        }
+                            matmul->d, &candidate.algo, workspace, candidate.workspaceSize,
+                            stream) == CUBLAS_STATUS_SUCCESS;
+    };
+    // The milliseconds between the events around `issue`'s work, or `kRefused`.
+    auto elapsed = [&](auto&& issue) -> float {
+      float milliseconds = 0.0f;
+      if (cudaEventRecord(start, stream) != cudaSuccess || !issue() ||
+          cudaEventRecord(stop, stream) != cudaSuccess ||
+          cudaEventSynchronize(stop) != cudaSuccess ||
+          cudaEventElapsedTime(&milliseconds, start, stop) != cudaSuccess ||
+          milliseconds <= 0.0f) {
+        return kRefused;
       }
-      if (cudaEventRecord(stop, stream) != cudaSuccess ||
-          cudaEventSynchronize(stop) != cudaSuccess) {
-        return std::numeric_limits<float>::infinity();
-      }
-      float elapsed_ms = 0.0f;
-      if (cudaEventElapsedTime(&elapsed_ms, start, stop) != cudaSuccess || elapsed_ms <= 0.0f) {
-        return std::numeric_limits<float>::infinity();
-      }
-      return elapsed_ms / static_cast<float>(reps);
+      return milliseconds;
     };
 
-    // Sub-50us decode GEMMs are shorter than CPU enqueue latency, so direct launches measure host
-    // dispatch rather than GPU execution. Capturing a short local graph replays back-to-back on
-    // the device (matching production graph replay) and exposes true kernel time.
-    auto time_graphed = [&](const cublasLtMatmulHeuristicResult_t& cand) -> float {
-      constexpr int kGraphReps = 12;
-      constexpr int kGraphIters = 5;
-      void* ws = cand.workspaceSize > 0 ? call->workspace : nullptr;
-      // Warm candidate once outside capture so cuBLASLt finishes lazy module loading.
-      if (cublasLtMatmul(handle, live_operation, &call->alpha, call->weight, matmul->a,
-                         call->input, matmul->b, &beta, call->out, matmul->c, call->out,
-                         matmul->d, &cand.algo, ws, cand.workspaceSize, stream) !=
-          CUBLAS_STATUS_SUCCESS) {
-        return std::numeric_limits<float>::infinity();
+    // One product per launch, `reps` back to back per sample.
+    auto time_direct = [&](const cublasLtMatmulHeuristicResult_t& candidate, int reps) -> float {
+      if (!enqueue(candidate)) {
+        return kRefused;
       }
-      if (cudaStreamSynchronize(stream) != cudaSuccess) {
-        return std::numeric_limits<float>::infinity();
+      float best = kRefused;
+      for (int sample = 0; sample < kSamples; ++sample) {
+        const float milliseconds = elapsed([&] {
+          for (int rep = 0; rep < reps; ++rep) {
+            if (!enqueue(candidate)) {
+              return false;
+            }
+          }
+          return true;
+        });
+        best = std::min(best, milliseconds / static_cast<float>(reps));
+      }
+      return best;
+    };
+
+    // A product shorter than the host's launch latency (a decode product, under
+    // 50 us) is timed as a replay of a local graph of `kGraphReps` launches, so
+    // the samples measure the device's time back to back, as a captured
+    // graph runs it, rather than the host's dispatch.
+    auto time_graphed = [&](const cublasLtMatmulHeuristicResult_t& candidate) -> float {
+      constexpr int kGraphReps = 12;
+      // The first run outside the capture finishes cuBLASLt's lazy loading of
+      // the candidate's kernel.
+      if (!enqueue(candidate) || cudaStreamSynchronize(stream) != cudaSuccess) {
+        return kRefused;
       }
       cudaGraph_t graph = nullptr;
       cudaGraphExec_t exec = nullptr;
       if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        return time_direct(cand, 8);
+        return kRefused;
       }
-      bool ok = true;
-      for (int r = 0; r < kGraphReps; ++r) {
-        if (cublasLtMatmul(handle, live_operation, &call->alpha, call->weight, matmul->a,
-                           call->input, matmul->b, &beta, call->out, matmul->c, call->out,
-                           matmul->d, &cand.algo, ws, cand.workspaceSize, stream) !=
-            CUBLAS_STATUS_SUCCESS) {
-          ok = false;
-          break;
-        }
+      bool recorded = true;
+      for (int rep = 0; rep < kGraphReps && recorded; ++rep) {
+        recorded = enqueue(candidate);
       }
-      if (cudaStreamEndCapture(stream, &graph) != cudaSuccess || !ok || graph == nullptr) {
+      if (cudaStreamEndCapture(stream, &graph) != cudaSuccess || !recorded || graph == nullptr) {
         if (graph != nullptr) cudaGraphDestroy(graph);
-        return std::numeric_limits<float>::infinity();
+        return kRefused;
       }
       if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != cudaSuccess ||
           exec == nullptr) {
         cudaGraphDestroy(graph);
-        return time_direct(cand, 8);
+        return kRefused;
       }
-      // One warmup replay + median of `kGraphIters` timed replays.
-      float best_or_med = std::numeric_limits<float>::infinity();
+      float best = kRefused;
+      // One replay before the samples brings the graph's first launch costs
+      // out of them.
       if (cudaGraphLaunch(exec, stream) == cudaSuccess &&
           cudaStreamSynchronize(stream) == cudaSuccess) {
-        float samples[kGraphIters];
-        int valid_samples = 0;
-        for (int it = 0; it < kGraphIters; ++it) {
-          float ms = 0.0f;
-          if (cudaEventRecord(start, stream) == cudaSuccess &&
-              cudaGraphLaunch(exec, stream) == cudaSuccess &&
-              cudaEventRecord(stop, stream) == cudaSuccess &&
-              cudaEventSynchronize(stop) == cudaSuccess &&
-              cudaEventElapsedTime(&ms, start, stop) == cudaSuccess && ms > 0.0f) {
-            samples[valid_samples++] = ms / static_cast<float>(kGraphReps);
-          }
-        }
-        if (valid_samples > 0) {
-          // Insertion sort small array and take median.
-          for (int i = 1; i < valid_samples; ++i) {
-            float v = samples[i];
-            int j = i - 1;
-            while (j >= 0 && samples[j] > v) {
-              samples[j + 1] = samples[j];
-              --j;
-            }
-            samples[j + 1] = v;
-          }
-          best_or_med = samples[valid_samples / 2];
+        for (int sample = 0; sample < kSamples; ++sample) {
+          const float milliseconds =
+              elapsed([&] { return cudaGraphLaunch(exec, stream) == cudaSuccess; });
+          best = std::min(best, milliseconds / static_cast<float>(kGraphReps));
         }
       }
       cudaGraphExecDestroy(exec);
       cudaGraphDestroy(graph);
-      return best_or_med;
+      return best;
     };
 
-    const float probe_ms = time_direct(candidates[0], 1);
-    // Stream 0 (legacy default stream) does not support CUDA graph capture; only capture on
-    // explicit non-default streams so no CUDA error state is ever raised.
-    const bool can_graph = (stream != nullptr && stream != cudaStreamLegacy);
-    const bool use_graph = can_graph && (probe_ms < 0.05f);
-    const int direct_reps = (probe_ms >= 0.5f) ? 1 : (probe_ms >= 0.05f ? 3 : 8);
+    // The top candidate's single run decides how the candidates are timed, so
+    // every candidate of a problem is timed alike. The legacy default stream
+    // cannot be captured, so only an explicit stream times through a graph.
+    const float probe = time_direct(candidates[0], 1);
+    const bool capturable = stream != nullptr && stream != cudaStreamLegacy;
+    const bool graphed = capturable && probe < 0.05f;
+    const int reps = probe >= 0.5f ? 1 : (probe >= 0.05f ? 3 : 8);
 
-    float times[kMaxHeuristics];
-    float best_ms = std::numeric_limits<float>::infinity();
-    for (int i = 0; i < count; ++i) {
-      times[i] = use_graph ? time_graphed(candidates[i]) : time_direct(candidates[i], direct_reps);
-      if (times[i] < best_ms) {
-        best_ms = times[i];
+    int best_index = 0;
+    float best = kRefused;
+    for (int index = 0; index < count; ++index) {
+      const float milliseconds =
+          graphed ? time_graphed(candidates[index]) : time_direct(candidates[index], reps);
+      if (milliseconds < best) {
+        best = milliseconds;
+        best_index = index;
       }
     }
 
     cudaEventDestroy(start);
     cudaEventDestroy(stop);
-
-    if (!std::isfinite(best_ms)) {
-      return 0;
-    }
-    const float threshold = best_ms * kTieMargin;
-    for (int i = 0; i < count; ++i) {
-      if (times[i] <= threshold) {
-        return i;
-      }
-    }
-    return 0;
+    return best_index;
   }
 
   /// Builds one matmul: the four layouts and the chosen heuristic algorithm with
@@ -608,12 +612,62 @@ class MatmulCache {
       return false;
     }
 
-    int chosen = 0;
-    if (!capturing && valid_count > 1 && live_operation != nullptr && output_disjoint(call)) {
-      chosen = select_fastest(handle, matmul, call, live_operation, valid, valid_count, stream);
+    // The algorithm is the one the selection table records for the problem.
+    // Only a problem it records nothing for is measured here, and only outside
+    // a capture with an output the candidates may write; otherwise the
+    // proposal is cuBLASLt's top candidate. Either way the table answers with
+    // the first proposal recorded, which may be another rank's.
+    const hlse_selection_table* table = selection_table.load(std::memory_order_acquire);
+    if (table == nullptr) {
+      *error = "no selection table is bound to the module (`hlse_selections`), which its "
+               "loader hands it before any launch";
+      return false;
     }
-    matmul->algorithm = valid[chosen].algo;
-    matmul->workspace_bytes = valid[chosen].workspaceSize;
+    const Problem problem{static_cast<int64_t>(cublasLtGetVersion()),
+                          key.m,
+                          key.n,
+                          key.k,
+                          key.input_row_stride,
+                          key.weight_row_stride,
+                          key.out_row_stride,
+                          key.workspace_bytes};
+    const auto* problem_bytes = reinterpret_cast<const uint8_t*>(&problem);
+    char message[HLSE_MESSAGE] = {};
+    cublasLtMatmulAlgo_t algorithm{};
+    const int found = table->find(table->handle, problem_bytes, sizeof(problem),
+                                  reinterpret_cast<uint8_t*>(&algorithm), sizeof(algorithm),
+                                  message);
+    if (found < 0) {
+      *error = std::string("reading the selection of the product: ") + message;
+      return false;
+    }
+    if (found == 0) {
+      int proposed = 0;
+      if (!capturing && valid_count > 1 && live_operation != nullptr && output_disjoint(call)) {
+        proposed = fastest(handle, matmul, call, live_operation, valid, valid_count, stream);
+      }
+      algorithm = valid[proposed].algo;
+      if (table->agree(table->handle, problem_bytes, sizeof(problem),
+                       reinterpret_cast<uint8_t*>(&algorithm), sizeof(algorithm), message) != 0) {
+        *error = std::string("agreeing on the selection of the product: ") + message;
+        return false;
+      }
+    }
+
+    // A recorded algorithm is cuBLASLt's serialized description, which this
+    // cuBLASLt version (part of the problem) restores; cuBLASLt checks that it
+    // runs this product and states the workspace it takes.
+    cublasLtMatmulHeuristicResult_t checked{};
+    status = cublasLtMatmulAlgoCheck(handle, &operation, matmul->a, matmul->b, matmul->c,
+                                     matmul->d, &algorithm, &checked);
+    if (status != CUBLAS_STATUS_SUCCESS || checked.state != CUBLAS_STATUS_SUCCESS ||
+        checked.workspaceSize > static_cast<size_t>(key.workspace_bytes)) {
+      *error = std::string("the selected algorithm does not run this product: ") +
+               cublas_status(status != CUBLAS_STATUS_SUCCESS ? status : checked.state);
+      return false;
+    }
+    matmul->algorithm = algorithm;
+    matmul->workspace_bytes = checked.workspaceSize;
     return true;
   }
 
@@ -681,9 +735,9 @@ int run(HlseGemmCall* call, void* stream) {
     return fail(call, "%s", error.c_str());
   }
 
-  // Building a new matmul descriptor and querying cuBLASLt's heuristic are pure host operations
-  // inside capture; outside capture (rehearsal/warmup), the first launch of a shape times the
-  // valid top heuristic candidates on `stream` and caches the fastest algorithm.
+  // Building a new matmul descriptor, querying cuBLASLt's heuristic and asking the selection
+  // table are host work a capture allows; outside a capture the first launch of a shape whose
+  // problem the table records nothing for measures the candidates on `stream` (`MatmulCache`).
   cudaStream_t cuda_stream = reinterpret_cast<cudaStream_t>(stream);
   Matmul* matmul = matmuls().of(key, handle, call, &operation, cuda_stream, capturing, &error);
   if (matmul == nullptr) {
@@ -712,6 +766,18 @@ int run(HlseGemmCall* call, void* stream) {
 }
 
 }  // namespace hlse_gemm
+
+// The loader hands the module its selection table once per load, before any
+// launch (`ops::selection`). A module that embeds this product (`act_linear`)
+// exports the entry too, for the products it runs through `hlse_gemm::run`.
+extern "C" int32_t hlse_selections(const hlse_selection_table* table, void* stream) {
+  (void)stream;
+  if (table == nullptr) {
+    return 1;
+  }
+  selection_table.store(table, std::memory_order_release);
+  return 0;
+}
 
 #ifndef HLSE_GEMM_EMBEDDED
 extern "C" int hlse_launch(HlseGemmCall* call, void* stream) {
