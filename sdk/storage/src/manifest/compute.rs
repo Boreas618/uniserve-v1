@@ -301,6 +301,24 @@ impl<'r> Context<'r> {
             .fields[at.field as usize]
     }
 
+    /// The element type (its DLPack name and bytes per element) of `side`'s field `at` read in
+    /// `form`: the field's own as stored, its canonical form's in canonical form. A copy moves a
+    /// value between two views of one element type only.
+    fn values(&self, side: Side, at: FieldRef, form: Form) -> Option<(&'r str, u64)> {
+        let field = self.field(side, at);
+        match (form, &field.encoding) {
+            (Form::Stored, _) => Some((&field.dtype, field.element)),
+            (
+                Form::Canonical,
+                Encoding::Encoded {
+                    canonical: Some(canonical),
+                    ..
+                },
+            ) => Some((&canonical.dtype, canonical.element)),
+            (Form::Canonical, _) => None,
+        }
+    }
+
     fn view(&self, side: Side, at: FieldRef, form: Form) -> Result<View<'r>> {
         let field = self.field(side, at);
         match (form, &field.encoding) {
@@ -319,7 +337,7 @@ impl<'r> Context<'r> {
             ) => Ok(View {
                 offset: canonical.offset,
                 strides: &canonical.strides,
-                element: field.element,
+                element: canonical.element,
                 logical: &canonical.logical,
             }),
             (Form::Canonical, _) => Err(Error::Manifest(format!(
@@ -829,7 +847,7 @@ impl<'c, 'r> Draft<'c, 'r> {
                     .map(|(extent, stride)| extent.saturating_sub(1) * stride)
                     .sum::<u64>()
                     + 1;
-                bytes = bytes.max(canonical.offset + extent * field.element);
+                bytes = bytes.max(canonical.offset + extent * canonical.element);
                 fields.push(ConversionField {
                     storage: at.storage,
                     field: at.field,
@@ -892,10 +910,15 @@ impl<'c, 'r> Draft<'c, 'r> {
     fn need(&mut self, at: FieldRef, form: Form, logical: Vec<Span>) {
         let context = self.context;
         let field = context.field(Side::Target, at);
-        // Sources of the same tensor, element type and logical shape whose
-        // region intersects `logical` on every axis (excluding disjoint slices
-        // of stacked tensors so they neither slow planning nor fragment atoms),
-        // read as stored when affine and in canonical form otherwise.
+        let Some((dtype, element)) = context.values(Side::Target, at, form) else {
+            return;
+        };
+        // Sources of the same tensor and logical shape whose region
+        // intersects `logical` on every axis (excluding disjoint slices of
+        // stacked tensors so they neither slow planning nor fragment atoms),
+        // read as stored when affine and in canonical form otherwise, and
+        // holding the values there in the element type the target reads
+        // them in.
         let overlaps = |held: &Logical| {
             logical.iter().enumerate().all(|(dim, span)| {
                 held.segments[dim]
@@ -908,7 +931,7 @@ impl<'c, 'r> Draft<'c, 'r> {
             .iter()
             .filter_map(|&source| {
                 let other = context.field(Side::Source, source);
-                if other.dtype != field.dtype || other.logical.shape != field.logical.shape {
+                if other.logical.shape != field.logical.shape {
                     return None;
                 }
                 // An encoded source without a canonical form gives its
@@ -919,7 +942,9 @@ impl<'c, 'r> Draft<'c, 'r> {
                         (Form::Canonical, &canonical.as_ref()?.logical)
                     }
                 };
-                overlaps(held).then_some((source, source_form, held))
+                let same_type =
+                    context.values(Side::Source, source, source_form) == Some((dtype, element));
+                (same_type && overlaps(held)).then_some((source, source_form, held))
             })
             .collect();
         // Each dimension's atoms against every source segment.
@@ -967,7 +992,7 @@ impl<'c, 'r> Draft<'c, 'r> {
                 self.cells.push(Cell {
                     target: at,
                     form,
-                    bytes: volume(&cell) * field.element,
+                    bytes: volume(&cell) * element,
                     what: Block::Region(cell),
                     candidates,
                     chosen: None,

@@ -692,6 +692,7 @@ mod tests {
         let key = WeightKey {
             files: vec![identity(&directory, "model.safetensors")],
             dtype: DType::BF16,
+            stored: DType::BF16,
             layout: nn::Layout::default(),
             tensors: vec![tensor.to_owned()],
             shape: Shape::from(dims.to_vec()),

@@ -90,13 +90,26 @@ pub enum Encoding {
 }
 
 /// A field's affine form in its group's canonical encoding: where it lies
-/// in the staging bytes the canonical group occupies.
+/// in the staging bytes the canonical group occupies, and the element type
+/// it holds there.
+///
+/// The canonical element type is the type of the values the field holds,
+/// which may be narrower than its stored one: a field that holds BF16
+/// values widened to F32 holds them as BF16 in canonical form, so a copy
+/// of the same values stored as BF16 is its source and a target holding
+/// them as BF16 reads them from it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Canonical {
+    /// Byte offset of local element zero in the staging bytes.
     pub offset: u64,
     pub shape: Vec<u64>,
+    /// The local tensor's strides, in canonical elements.
     pub strides: Vec<u64>,
     pub logical: Logical,
+    /// DLPack element type name of the canonical form.
+    pub dtype: String,
+    /// Bytes per canonical element.
+    pub element: u64,
     /// Numerical arguments used to reconstruct the encoded group. These
     /// describe tensor values and formats, never runtime resources.
     #[serde(default)]
@@ -202,10 +215,10 @@ impl Field {
             // canonical form holds it affinely.
             Encoding::Encoded { canonical, .. } => match canonical {
                 Some(canonical) => {
-                    if canonical.strides.len() != canonical.shape.len() {
+                    if canonical.strides.len() != canonical.shape.len() || canonical.element == 0 {
                         return Err(Error::Manifest(format!(
-                            "the canonical form of field {} declares its shape and strides \
-                             inconsistently",
+                            "the canonical form of field {} declares its shape, strides and \
+                             element inconsistently",
                             self.tensor
                         )));
                     }

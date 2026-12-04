@@ -412,6 +412,7 @@ mod tests {
         let key = WeightKey {
             files: tensors.iter().map(|_| identity(directory, file)).collect(),
             dtype: DType::BF16,
+            stored: DType::BF16,
             layout,
             tensors: tensors.iter().map(|tensor| (*tensor).to_owned()).collect(),
             shape: Shape::from((slots, 8)),

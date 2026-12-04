@@ -8,10 +8,16 @@
 //! [`StorageLayout`] per weight, a [`Field`] per region.
 //!
 //! - A field names its logical tensor as `<tensor>#<fingerprint>/data`: the checkpoint tensor's
-//!   name and the digest of what determines its values in the weight's element type
+//!   name and the digest of what determines its values in the element type of those values
 //!   ([`nn::WeightKey::fingerprint`]). Two fields of one name hold the same values at the same
 //!   logical indices, in whatever region and layout each holds them.
 //! - A row-major weight's fields are affine: each region's local tensor at its byte offset.
+//! - A row-major weight that holds a checkpoint's BF16 values widened to F32
+//!   ([`nn::WeightKey::widened`]) names its tensors by their BF16 values, as a BF16 copy of them
+//!   does, and states its fields encoded in [`WIDENED`]: the weight is one group whose canonical
+//!   form holds each value as BF16, the upper half of its F32 element. A BF16 copy of the tensors
+//!   is then its source and a BF16 target reads its values from it, each converting through the
+//!   canonical form; the F32 element's lower half is zero, so either way is exact.
 //! - A weight of another layout ([`nn::Layout`]) is encoded: its bytes are a function of the
 //!   whole weight, and each field states its region's affine place in the weight's canonical
 //!   form, the row-major bytes [`nn::canonical`] converts the weight to and [`nn::arrange`]
@@ -40,6 +46,11 @@ use storage::manifest::{
 };
 
 use crate::error::{Error, Result};
+
+/// The encoding of the fields of a weight that holds BF16 values widened to F32: each F32 element
+/// is its BF16 value in its upper (little-endian: second) two bytes and zeros in its lower two,
+/// and its canonical form is the BF16 values, row-major.
+pub(crate) const WIDENED: &str = "widened-bfloat16";
 
 /// The name a field of `region` of the weight `key` gives its logical tensor: the tensor's name
 /// and the hexadecimal digest of what determines its values ([`nn::WeightKey::fingerprint`]).
@@ -147,7 +158,9 @@ pub(crate) fn layout(key: &WeightKey) -> Result<StorageLayout> {
         offset += region.numel() * element;
         placed.push(field);
     }
-    let fields = if key.layout == Layout::ROW_MAJOR {
+    let fields = if key.layout == Layout::ROW_MAJOR && key.widened() {
+        widened(bytes, placed)
+    } else if key.layout == Layout::ROW_MAJOR {
         placed
     } else {
         encoded(key, &held, element, placed)
@@ -157,6 +170,51 @@ pub(crate) fn layout(key: &WeightKey) -> Result<StorageLayout> {
         .validate()
         .map_err(|error| Error::Invariant(format!("the layout of {key}: {error}")))?;
     Ok(layout)
+}
+
+/// The affine fields `placed` of a row-major weight of `bytes` bytes that holds BF16 values widened
+/// to F32, as the fields of one group in [`WIDENED`]: each field's stored bytes are the whole
+/// weight's, and its canonical place is its region's row-major place among the BF16 values.
+fn widened(bytes: u64, placed: Vec<Field>) -> Vec<Field> {
+    const F32: u64 = 4;
+    const BF16: u64 = 2;
+
+    // The group is named by what it holds, as an encoded matrix is: two weights holding the same
+    // regions of the same values are one group, which a copy moves as stored.
+    let mut digest = storage::key::Digest::new(b"hlse/widened-weight");
+    for field in &placed {
+        digest.text(&format!(
+            "{}@{}:{:?}",
+            field.tensor, field.offset, field.logical.segments
+        ));
+    }
+    let group = hex(&digest.finish());
+
+    placed
+        .into_iter()
+        .map(|field| {
+            let canonical = Canonical {
+                offset: field.offset / F32 * BF16,
+                shape: field.shape.clone(),
+                strides: field.strides.clone(),
+                logical: field.logical.clone(),
+                dtype: ops::abi::name(nn::DType::BF16).to_owned(),
+                element: BF16,
+                parameters: serde_json::Value::Null,
+            };
+            Field {
+                offset: 0,
+                shape: vec![bytes / F32],
+                strides: vec![1],
+                encoding: Encoding::Encoded {
+                    name: WIDENED.to_owned(),
+                    group: group.clone(),
+                    canonical: Some(Box::new(canonical)),
+                },
+                ..field
+            }
+        })
+        .collect()
 }
 
 /// The fields `placed` (each region's affine place in the canonical form of the weight `key`, of
@@ -225,6 +283,8 @@ fn encoded(key: &WeightKey, held: &[u64], element: u64, placed: Vec<Field>) -> V
                 shape: field.shape,
                 strides: field.strides,
                 logical: field.logical.clone(),
+                dtype: field.dtype.clone(),
+                element,
                 parameters: serde_json::json!({ "shape": logical }),
             };
             Field {

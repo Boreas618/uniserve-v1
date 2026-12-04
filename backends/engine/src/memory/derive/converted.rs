@@ -1,7 +1,8 @@
 //! The weights of a rank's copy manifest that a conversion between layouts gives: an encoded
 //! weight whose partition cuts through its matrices (an expert stack of another tensor degree),
-//! which no byte copy writes, derived on the rank's GPU from the encoded copies of its sources
-//! (`docs/architecture.md`, Copy manifests).
+//! or a weight whose element type differs from its sources' (BF16 values widened to F32, or read
+//! as BF16 from such a weight), which no byte copy writes, derived on the rank's GPU from the
+//! encoded copies of its sources (`docs/architecture.md`, Copy manifests).
 //!
 //! The manifest states such a weight in canonical form: each source group it reads converts to
 //! its canonical form (`encodes`), copies move canonical regions into the target group's
@@ -27,6 +28,8 @@ use storage::manifest::{
     Staging, Storage as ManifestStorage,
 };
 use storage::protocol::Region;
+
+use crate::memory::manifest::WIDENED;
 
 /// How the planned weights read the bytes of one staging: a run of the staging's bytes.
 type Position = u64;
@@ -70,7 +73,7 @@ struct Form {
 type FormCache = HashMap<(nn::Layout, usize, usize, usize), Option<Arc<Form>>>;
 
 impl Form {
-    /// The form of the encoded field `field`; `None` for an affine field or a layout this
+    /// The form of the encoded field `field`; `None` for an affine field or an encoding this
     /// process does not name.
     fn of(field: &Field, cache: &mut FormCache) -> Option<Arc<Self>> {
         let Encoding::Encoded {
@@ -81,6 +84,9 @@ impl Form {
         else {
             return None;
         };
+        if name == WIDENED {
+            return Some(Arc::new(Self::widened()));
+        }
         let layout: nn::Layout = name.parse().ok()?;
         let dims: Vec<usize> = canonical
             .parameters
@@ -107,6 +113,19 @@ impl Form {
                 }))
             })
             .clone()
+    }
+
+    /// The form of BF16 values widened to F32 ([`WIDENED`]), one element a matrix of one run of
+    /// two bytes: the canonical BF16 value is the held F32 element's upper (second) run, and its
+    /// lower run is zeros.
+    fn widened() -> Self {
+        Self {
+            held_of: vec![1],
+            canonical_of: vec![nn::Runs::ZERO, 0],
+            run: 2,
+            canonical: 2,
+            held: 4,
+        }
     }
 
     /// The held byte of canonical byte `byte` of the group.
@@ -738,14 +757,34 @@ mod tests {
         layout: Layout,
         shape: &Shape,
     ) -> (WeightKey, Vec<u8>) {
+        load_held(checkpoint, name, source, layout, shape, None)
+    }
+
+    /// As [`load_arranged`], holding the weight in `dtype` when it is stated (BF16, F32 or U8).
+    fn load_held(
+        checkpoint: &Checkpoint,
+        name: &str,
+        source: &WeightSource,
+        layout: Layout,
+        shape: &Shape,
+        dtype: Option<DType>,
+    ) -> (WeightKey, Vec<u8>) {
         let store = CpuWeights::new();
         let loader = WeightLoader::new(checkpoint, &store, None);
         let tensor = loader
-            .load(name, source, layout, shape, None, false)
+            .load(name, source, layout, shape, dtype, false)
             .unwrap();
         let key = store.keys().pop().unwrap();
         let bytes = match tensor.dtype() {
             DType::U8 => tensor.flatten_all().unwrap().to_vec1::<u8>().unwrap(),
+            DType::F32 => tensor
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
             DType::BF16 => tensor
                 .flatten_all()
                 .unwrap()
@@ -815,8 +854,8 @@ mod tests {
             manifest.missing
         );
         assert!(
-            !manifest.decodes.is_empty(),
-            "{label}: expected layout conversion"
+            !manifest.encodes.is_empty() || !manifest.decodes.is_empty(),
+            "{label}: expected a conversion"
         );
         let converted = plan(&request, &manifest, &[0]);
         let [weight] = converted.as_slice() else {
@@ -1049,6 +1088,133 @@ mod tests {
             &full_k,
             &full_b,
             "expanded32_swizzled_128x4 TP2->TP1",
+        );
+    }
+
+    /// A `[8, 4]` checkpoint tensor stored as `stored`, of distinct values every element type
+    /// here holds exactly.
+    fn vector_checkpoint(directory: &std::path::Path, stored_as: DType) -> Checkpoint {
+        let values: Vec<f32> = (0..8 * 4)
+            .map(|index| ((index * 37) % 251) as f32 - 125.0)
+            .collect();
+        write_checkpoint(
+            directory,
+            &[&stored(stored_as, &[("conv", vec![8, 4], values)])],
+        );
+        Checkpoint::open(directory).unwrap()
+    }
+
+    /// Rows `first..first + count` of the checkpoint's `conv`, row-major, held in `dtype`.
+    fn conv_rows(
+        checkpoint: &Checkpoint,
+        first: u64,
+        count: usize,
+        dtype: DType,
+    ) -> (WeightKey, Vec<u8>) {
+        let shape = Shape::from((count, 4usize));
+        load_held(
+            checkpoint,
+            "conv",
+            &WeightSource::Region {
+                tensor: "conv".to_owned(),
+                start: first * 4,
+                shape: shape.clone(),
+            },
+            Layout::ROW_MAJOR,
+            &shape,
+            Some(dtype),
+        )
+    }
+
+    /// A checkpoint's BF16 tensor held as F32 by one tensor-parallel configuration (as a fused
+    /// decoder layer holds its small parameters) and as BF16 by another: each holder's rows are
+    /// derived from the other's, exactly, in both directions, whatever the split.
+    #[test]
+    fn widened_and_bf16_holders_of_one_tensor_derive_each_other_exactly() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint = vector_checkpoint(directory.path(), DType::BF16);
+
+        let whole_bf16 = conv_rows(&checkpoint, 0, 8, DType::BF16);
+        let whole_f32 = conv_rows(&checkpoint, 0, 8, DType::F32);
+        for first in [0, 4] {
+            let half_bf16 = conv_rows(&checkpoint, first, 4, DType::BF16);
+            let half_f32 = conv_rows(&checkpoint, first, 4, DType::F32);
+            assert_converted_bytes(
+                std::slice::from_ref(&(0, whole_bf16.0.clone(), whole_bf16.1.clone())),
+                1,
+                &half_f32.0,
+                &half_f32.1,
+                &format!("BF16 TP1 -> F32 TP2 rows {first}.."),
+            );
+            assert_converted_bytes(
+                std::slice::from_ref(&(0, whole_f32.0.clone(), whole_f32.1.clone())),
+                1,
+                &half_bf16.0,
+                &half_bf16.1,
+                &format!("F32 TP1 -> BF16 TP2 rows {first}.."),
+            );
+        }
+
+        let halves_bf16 = [0, 4].map(|first| conv_rows(&checkpoint, first, 4, DType::BF16));
+        let halves_f32 = [0, 4].map(|first| conv_rows(&checkpoint, first, 4, DType::F32));
+        let sources = |halves: &[(WeightKey, Vec<u8>); 2]| {
+            [0, 1].map(|rank| (rank as u8, halves[rank].0.clone(), halves[rank].1.clone()))
+        };
+        assert_converted_bytes(
+            &sources(&halves_bf16),
+            2,
+            &whole_f32.0,
+            &whole_f32.1,
+            "BF16 TP2 -> F32 TP1",
+        );
+        assert_converted_bytes(
+            &sources(&halves_f32),
+            2,
+            &whole_bf16.0,
+            &whole_bf16.1,
+            "F32 TP2 -> BF16 TP1",
+        );
+    }
+
+    /// A checkpoint's F32 tensor held as BF16 holds that tensor's rounding, values no F32 holder
+    /// holds: the manifest gives no source for it, so the load reads the checkpoint.
+    #[test]
+    fn a_narrowed_f32_tensor_has_no_f32_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint = vector_checkpoint(directory.path(), DType::F32);
+        let (whole, _) = conv_rows(&checkpoint, 0, 8, DType::F32);
+        let (half, _) = conv_rows(&checkpoint, 4, 4, DType::BF16);
+
+        let held = storage::key::device_weight(&storage_key(&whole), &gpu(0));
+        let record = storage::key::device_weight(&storage_key(&half), &gpu(1));
+        let request = Request {
+            source: Epoch {
+                ranks: vec![Rank {
+                    gpu: Some(gpu(0)),
+                    storages: vec![storage(&whole, held).unwrap()],
+                }],
+            },
+            target: Epoch {
+                ranks: vec![Rank {
+                    gpu: Some(gpu(1)),
+                    storages: vec![storage(&half, record).unwrap()],
+                }],
+            },
+            gpus: vec![gpu(1)],
+            links: all_links(2),
+            ends: Vec::new(),
+            task_ns: 0,
+        };
+        let manifest = Manifest::compute(&request).unwrap();
+        assert!(manifest.copies.is_empty(), "{:?}", manifest.copies);
+        assert!(
+            !manifest.missing.is_empty()
+                && manifest
+                    .missing
+                    .iter()
+                    .all(|missing| missing.reason == storage::manifest::Reason::Absent),
+            "{:?}",
+            manifest.missing
         );
     }
 }
