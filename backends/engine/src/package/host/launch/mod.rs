@@ -1410,16 +1410,23 @@ impl TensorHost {
         let position = self.position(axis)?;
         // Materialize declared outputs before `ops::collective::issue` so a rehearsal (which
         // skips collective launches) still binds every written tensor before subsequent kernels
-        // read it.
+        // read it. The outputs this launch first gives storage to are the forward's temporaries
+        // declared for it, which a skipped launch leaves zero-filled; a written tensor that
+        // already has storage (lent memory, or one updated in place) keeps what it holds.
+        let mut declared = Vec::new();
         for argument in arguments {
             if let Argument::Write(handle) | Argument::Clobber(handle) = argument {
-                self.storage(handles, *handle)?;
+                let fresh = matches!(slot_ref(handles, *handle), Some(Slot::Declared { .. }));
+                let tensor = self.storage(handles, *handle)?;
+                if fresh {
+                    declared.push(ops::operand(&tensor).map_err(|error| error.to_string())?);
+                }
             }
         }
         let mut issued_value = 0;
         let mut failed = None;
         let mut collective = || {
-            ops::collective::issue(|| {
+            ops::collective::issue(&declared, || {
                 match self.issue_module(handles, module, grid, arguments, (issue, Reach::Axis)) {
                     Ok(value) => issued_value = value,
                     Err(error) => failed = Some(error),

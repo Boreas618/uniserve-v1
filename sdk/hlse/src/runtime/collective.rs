@@ -1,5 +1,18 @@
 //! Communication between the ranks of a group: each collective runs along one axis of the mesh
 //! ([`crate::mesh::Axis`]), among the ranks that share this rank's place on every other axis.
+//!
+//! A rehearsal (the base's forward of a new generation on a stream of its own, which first meets
+//! each kernel's shapes) meets no other rank, so it skips every collective of this module: the
+//! NCCL ones, an expert [`dispatch`] and [`combine`], and every [`launch`] and [`start`] through
+//! symmetric buffers. A skipped collective leaves its outputs **zero-filled** where they are the
+//! forward's own memory: a tensor the forward declared ([`Tensor::temporary`]) and that the
+//! skipped collective would have been the first to write, a gather's or exchange's `receive`, a
+//! broadcast's tensor on every rank but the root, and the rows a combine returns. The kernels
+//! after it therefore read defined values, and a value used as an index (a token id, a row of an
+//! index table) stays inside its table. Memory the forward was lent (symmetric buffers, context
+//! pages, the exchange transport's views) is untouched, and so is a tensor updated in place
+//! ([`all_reduce`]'s keeps the rank's own values). The zeros are no rank's result: a rehearsal
+//! computes one rank's share alone, so a forward may rely on their range, never their meaning.
 
 pub use crate::boundary::Fill;
 use crate::compute::{Arg, Grid, Module, Started};
@@ -244,7 +257,8 @@ pub fn symmetric_ranks(axis: Axis) -> Result<Option<u64>> {
 /// their launch of it. Every rank launches it in the same order as the axis's other
 /// collectives, and the base issues it as it issues them: where it lets each collective of the
 /// axis meet the other ranks, and not at all where it issues none (a profile run records it, a
-/// rehearsal skips it).
+/// rehearsal skips it and zero-fills the outputs it would have been the first to write, as the
+/// module's documentation states).
 ///
 /// # Errors
 ///
@@ -264,7 +278,9 @@ pub fn launch(axis: Axis, module: &Module, grid: Grid, arguments: &mut [Arg<'_>]
 /// their devices) without waiting itself, overlapped with the forward. The base issues it where
 /// it issues the axis's collectives and not at all where it issues none: a profile run records
 /// it, a rehearsal skips it, so a forward that meets no other rank writes nothing into another
-/// rank's memory. Every rank starts it in the same order as the axis's other collectives.
+/// rank's memory, and zero-fills the outputs it would have been the first to write, as the
+/// module's documentation states. Every rank starts it in the same order as the axis's other
+/// collectives.
 ///
 /// The returned launch holds `arguments` until it is waited for, as [`crate::compute::start`]'s
 /// does; waiting for a skipped launch returns at once.

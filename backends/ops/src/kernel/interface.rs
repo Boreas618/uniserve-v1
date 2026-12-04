@@ -129,7 +129,7 @@ impl Operand {
 
     /// The bytes from the first element to the end of the last the view reaches: zero for a view
     /// of no element, and the packed bytes of an element type narrower than a byte.
-    fn span_bytes(&self) -> u64 {
+    pub(crate) fn span_bytes(&self) -> u64 {
         if self.numel() == 0 {
             return 0;
         }

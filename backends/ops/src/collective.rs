@@ -24,6 +24,16 @@
 //! rehearsal ([`Context::rehearsal`]) it does the same: a rehearsal launches its kernels on a
 //! stream of its own and meets no other rank, so no device waits on another for it.
 //!
+//! A collective a rehearsal skips leaves its outputs **zero-filled** wherever they lie in the
+//! forward's own memory (the rehearsal's region): the bytes the launch would have written there
+//! hold zeros, not whatever earlier use of the region left, so the kernels after it read defined
+//! values and a received value used as an index (a token id, a row of an index table) stays
+//! inside its table. Memory a forward was lent (symmetric buffers, context pages, an expert
+//! transport's regions) lies outside the region and stays untouched, since its content outlives
+//! the forward. An in-place operand ([`all_reduce`]'s buffer) keeps the rank's own values. The
+//! zeros are no rank's result: a rehearsal computes one rank's share alone, so only their range
+//! is defined, not their meaning.
+//!
 //! A collective may also be **started** beside the stream and **finished** later
 //! ([`start_all_to_all`], [`start_gather_rows`], [`finish`]): it runs on the group's side stream
 //! while the forward's stream goes on computing, and what it received is readable once the
@@ -210,19 +220,25 @@ pub fn symmetric_ranks() -> Option<u64> {
 /// the host meet (outside a capture), the stream then waited for unless it is being captured,
 /// so no device waits on a peer whose thread has not reached the launch; under a meta context
 /// `launch` records the call and issues nothing; a rehearsal issues none of the axis's
-/// collectives and skips it.
+/// collectives and skips it, and zero-fills `outputs` where they lie in its region (see the
+/// module's documentation).
+///
+/// `outputs` are the tensors the launch writes that the forward declared for it: the caller's
+/// fresh storage, whose every byte the launch is the first to define. An operand the launch
+/// updates in place is not one of them.
 ///
 /// # Errors
 ///
 /// [`Error::NoContext`], [`Error::Collective`] for a launching context with no group, and what
-/// `launch` returns.
-pub fn issue(launch: impl FnOnce() -> Result<()>) -> Result<()> {
+/// `launch` returns; [`Error::Platform`] when a rehearsal cannot issue the zero fill.
+pub fn issue(outputs: &[Operand], launch: impl FnOnce() -> Result<()>) -> Result<()> {
     let context = context::current("a collective kernel")?;
     if context.is_meta() {
         return launch();
     }
     let Some(stream) = context.collective_stream() else {
-        return Ok(());
+        let extents: Vec<DeviceRange> = outputs.iter().map(extent).collect();
+        return stand_in(&context, &extents);
     };
     let group = group(&context, "a collective kernel")?;
     meet(&group, stream)?;
@@ -275,16 +291,16 @@ pub fn all_gather(send: &Tensor, recv: &Tensor) -> Result<()> {
     let (context, ranks) = member("all_gather")?;
     let (send, recv) = (buffer(send, "all_gather")?, buffer(recv, "all_gather")?);
     let (count, gathered, dtype) = gather(&send, &recv, ranks)?;
-
-    let Some(stream) = context.collective_stream() else {
-        return Ok(());
-    };
-    let group = group(&context, "all_gather")?;
-    meet(&group, stream)?;
     let (sent, received) = (
         range(&send, byte_count(&send, count, "all_gather")?),
         range(&recv, byte_count(&recv, gathered, "all_gather")?),
     );
+
+    let Some(stream) = context.collective_stream() else {
+        return stand_in(&context, &[received]);
+    };
+    let group = group(&context, "all_gather")?;
+    meet(&group, stream)?;
     microbatch::ordered(Collective::Single, || {
         Ok(group
             .communicator()
@@ -306,7 +322,7 @@ pub fn all_to_all(send: &Tensor, recv: &Tensor) -> Result<()> {
     let exchange = exchange(&send, &recv, ranks)?;
 
     let Some(stream) = context.collective_stream() else {
-        return Ok(());
+        return stand_in(&context, &[range(&recv, exchange.1)]);
     };
     let group = group(&context, "all_to_all")?;
     meet(&group, stream)?;
@@ -330,7 +346,9 @@ pub fn start_all_to_all(send: &Tensor, recv: &Tensor) -> Result<usize> {
     let (send, recv) = (buffer(send, "all_to_all")?, buffer(recv, "all_to_all")?);
     let exchange = exchange(&send, &recv, ranks)?;
 
+    // A skipped start names no launch, which `finish` passes at once.
     let Some(stream) = context.collective_stream() else {
+        stand_in(&context, &[range(&recv, exchange.1)])?;
         return Ok(0);
     };
     let group = group(&context, "all_to_all")?;
@@ -378,12 +396,6 @@ pub fn start_gather_rows(
         ));
     }
 
-    let Some(stream) = context.collective_stream() else {
-        return Ok(0);
-    };
-    let group = group(&context, "gather_rows")?;
-    meet(&group, stream)?;
-
     // One rank's rows of the interval; every rank's lie at the same offset of its own block.
     let elements = usize::try_from(count * width)
         .map_err(|_| misuse("gather_rows", "an element count above usize::MAX"))?;
@@ -392,6 +404,17 @@ pub fn start_gather_rows(
         let at = gathered.offset_elements((rank * owner_rows + first) * width);
         DeviceRange::new(at, bytes)
     };
+
+    // A skipped start receives no other rank's rows of the interval; this rank's own stay.
+    let Some(stream) = context.collective_stream() else {
+        let rank = context.state().split.map_or(0, |(rank, _)| rank);
+        let received: Vec<DeviceRange> =
+            (0..ranks).filter(|peer| *peer != rank).map(block).collect();
+        stand_in(&context, &received)?;
+        return Ok(0);
+    };
+    let group = group(&context, "gather_rows")?;
+    meet(&group, stream)?;
 
     group.start(stream, |side| {
         group.exchange_rows(block, (elements, dtype), ranks, side)
@@ -424,13 +447,17 @@ pub fn broadcast(x: &Tensor, root: u64) -> Result<Tensor> {
     };
     let operand = buffer(&result, "broadcast")?;
     let (count, dtype) = elements(&operand, &operand, "broadcast")?;
+    let bytes = byte_count(&operand, count, "broadcast")?;
 
+    // A skipped broadcast leaves the root its own tensor and every other rank a zero-filled one.
     let Some(stream) = context.collective_stream() else {
+        if rank != root {
+            stand_in(&context, &[range(&operand, bytes)])?;
+        }
         return Ok(result);
     };
     let group = group(&context, "broadcast")?;
     meet(&group, stream)?;
-    let bytes = byte_count(&operand, count, "broadcast")?;
 
     microbatch::ordered(Collective::Single, || {
         Ok(group.communicator().broadcast(
@@ -506,9 +533,13 @@ pub fn settle() -> Result<()> {
 pub fn expert_exchange(args: ExchangeArgs) -> Result<()> {
     let context = context::current("an expert exchange")?;
 
-    // A rehearsal meets no other rank: its exchange issues nothing.
+    // A rehearsal meets no other rank: its exchange issues nothing. A dispatch writes only the
+    // transport's lent regions, which stay untouched; a combine's rows of `out` are zero-filled.
     if context.is_rehearsal() {
-        return Ok(());
+        return match args.mode {
+            Mode::Dispatch => Ok(()),
+            Mode::Combine => stand_in(&context, &[extent(&args.out)]),
+        };
     }
     let (transport, meet) = {
         let state = context.state();
@@ -541,6 +572,38 @@ pub fn expert_exchange(args: ExchangeArgs) -> Result<()> {
 /// Meets the other members of `group` on the host before a collective launch on `stream`.
 fn meet(group: &Group, stream: &Stream) -> Result<()> {
     group.meet_host(stream)
+}
+
+/// What a collective `context` skips leaves in `outputs`, the bytes it would have written: under
+/// a rehearsal, zeros in every range that lies in the rehearsal's region, issued on its stream
+/// behind the kernels before it; a range elsewhere (memory the forward was lent) is untouched.
+/// Under any other context that skips a collective (a meta one) nothing is written.
+///
+/// # Errors
+///
+/// [`Error::Platform`] when the fill cannot be issued.
+fn stand_in(context: &Context, outputs: &[DeviceRange]) -> Result<()> {
+    let (true, Some(stream), Some(region)) = (
+        context.is_rehearsal(),
+        context.stream(),
+        context.allocator().region(),
+    ) else {
+        return Ok(());
+    };
+
+    for output in outputs {
+        let (address, bytes) = (output.ptr().address(), output.bytes() as u64);
+        if bytes == 0 || !region.covers(address, bytes) {
+            continue;
+        }
+        // The fill holds its narrowed lease until the stream passes it; nothing waits here.
+        drop(platform::fill_u8(
+            &region.narrow(address, bytes)?,
+            0,
+            stream,
+        )?);
+    }
+    Ok(())
 }
 
 /// The thread's context and its group's member count, for the collective `name`.
@@ -608,6 +671,11 @@ fn byte_count(operand: &Operand, count: usize, collective: &'static str) -> Resu
         .dtype
         .storage_bytes(count)
         .ok_or_else(|| misuse(collective, "a byte count above usize::MAX"))
+}
+
+/// The bytes `operand`'s elements reach, from its first: what a launch writing it may touch.
+fn extent(operand: &Operand) -> DeviceRange {
+    DeviceRange::new(operand.ptr(), operand.span_bytes() as usize)
 }
 
 /// The `bytes` bytes `operand` starts at, as the communicator takes a buffer.
