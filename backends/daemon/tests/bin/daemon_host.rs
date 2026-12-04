@@ -13,6 +13,11 @@
 //! its members; a member joins its leader at `ENDPOINT`. The leader writes `address ADDRESS`,
 //! where engines reach it, after `serving`. The process's runtime directory (`XDG_RUNTIME_DIR`) is
 //! its host's, where the node's daemon serves and claims storage.
+//!
+//! `daemon-host storage-server ...` runs the `storage-server` command, as the `hlse` executable
+//! serves it: the node's Storage Server runs its transfer calibration's step and its children
+//! (the Transfer Server) from its own image by that command
+//! (`storage_server::command::program`).
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -46,6 +51,14 @@ fn report(line: &str) -> anyhow::Result<()> {
 
 fn main() -> anyhow::Result<()> {
     let arguments: Vec<String> = std::env::args().collect();
+    // The Storage Server's step or child this image runs for it. This process installs no log
+    // configuration, so the server names no log level before the command.
+    if arguments.get(1).map(String::as_str) == Some(storage::SERVICE) {
+        return storage_server::command::run(
+            <storage_server::command::Args as clap::Parser>::parse_from(&arguments[1..]),
+            &service::logging::Levels::new(Some(tracing::level_filters::LevelFilter::WARN)),
+        );
+    }
     let host = option(&arguments, "--host")?.unwrap_or_else(|| "node".to_owned());
     let nnodes: u32 = option(&arguments, "--nnodes")?.map_or(Ok(1), |nnodes| nnodes.parse())?;
     let node_rank: u32 =
