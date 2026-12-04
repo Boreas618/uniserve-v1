@@ -111,7 +111,7 @@ NoUpdate ==
      launches |-> << >>, targets |-> << >>, build |-> "", parked |-> {}, tserving |-> {},
      draining |-> FALSE, drained |-> {}, tdraining |-> FALSE, tleft |-> {}, texited |-> {},
      prevStopped |-> FALSE, prevExited |-> {}, weightsKept |-> {}, relaunchDue |-> {},
-     claimed |-> FALSE, keeps |-> "parked", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
+     claimed |-> FALSE, keeps |-> "weights", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
      share |-> Whole, relaunch |-> FALSE, tlost |-> {}, trelaunchDue |-> {},
      retire |-> {}, bystanders |-> << >>, program |-> NoProgram, replicas |-> << >>, rhosts |-> << >>,
      started |-> {}, rfailed |-> FALSE]
@@ -663,14 +663,14 @@ RollBack(w, failed) ==
 Part(u) == u.form = "epoch" /\ u.share # Whole
 
 \* `trial_progress`: on an epoch update's trial, the previous epoch drains once the share is
-\* whole, is stopped once drained unless it stays parked, and a commit asked meanwhile is made
-\* once it drained and no target is being started again.
+\* whole and is stopped once drained, and a commit asked meanwhile is made once it drained and no
+\* target is being started again.
 ProgressTrial(w) ==
     LET u == U(w)
         w1 == IF ~u.draining /\ ~Part(u) THEN DrainNodes(SetU(w, "draining", TRUE)) ELSE w
         u1 == U(w1)
         drained == u1.draining /\ u1.drained = DOMAIN u1.nodes
-        stops == drained /\ ~u1.prevStopped /\ u1.keeps # "parked"
+        stops == drained /\ ~u1.prevStopped
         w2 == IF stops THEN StopAll(SetU(w1, "prevStopped", TRUE), u1.nodes) ELSE w1
     IN IF drained /\ u1.commitAsked /\ u1.trelaunchDue = {}
        THEN Committed(SetU(w2, "commitAsked", FALSE))
@@ -702,8 +702,8 @@ ProgressSwitch(w) ==
     IN IF ~done THEN w1
        ELSE LET asked == u1.rollbackAsked
                 commit == ~asked /\ u1.commitAsked
-                \* The previous epoch is stopped for the trial unless it stays parked or serves.
-                stops == u.form = "epoch" /\ ~asked /\ u.keeps # "parked" /\ ~Part(u)
+                \* The previous epoch is stopped for the trial unless it serves.
+                stops == u.form = "epoch" /\ ~asked /\ ~Part(u)
                 w2 == IF u.form # "epoch" THEN OnRecords(w1, PreviousRecords(w1), "switched")
                       ELSE SetRec(w1, u.te, "status", "trial")
                 w3 == Enter([w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.prevStopped = @ \/ stops,

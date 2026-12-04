@@ -904,7 +904,7 @@ impl EpochEnv {
                 epoch: 2,
                 modules: "m2".to_owned(),
                 launches,
-                keeps: KeepPrevious::Parked,
+                keeps: KeepPrevious::Weights,
                 recompute: false,
                 drain_ms: 1000,
                 complete: false,
@@ -1219,19 +1219,12 @@ fn check_epoch_and_replicas_scenarios() {
         assert!(env.give_back_page(1, 1));
         assert!(env.give_back_page(1, 2));
         env.receive_all(9);
-        // Node 1 reports Drained -> enters Trial.
-        env.wake(vec![EngineEvent::Report {
-            host: "h0001".to_owned(),
-            launch: 1,
-            report: EngineReport::Drained { epoch: 1 },
-        }]);
         env.follow(1);
         // Start running request 1 on target 9 (epoch 2, host 1, page 1).
         env.arrive(1, 1, 9, 1);
         env.check_c2_c3();
-        // Operator triggers Rollback while req 1 is STILL running on target 9!
-        // - If RetireEarly mutated Updater::roll_back, epoch 2 is retired immediately -> breaks Holding!
-        // - If EarlyRolledBack mutated Updater::progress_rollback, rollback ends while target 9 still serves -> Decode breaks NoNewAfterRollback!
+        // Operator asks for a rollback while node 1 still drains and req 1 is STILL running on
+        // target 9: the switch ends into it, so the previous epoch, never stopped, is promoted.
         env.now_ns += 1_000;
         let outs = drive(
             &mut env.updater,
@@ -1241,6 +1234,15 @@ fn check_epoch_and_replicas_scenarios() {
             },
         );
         env.deliver(outs);
+        env.check_c2_c3();
+        // Node 1 reports Drained -> the switch ends and the rollback begins.
+        // - If RetireEarly mutated Updater::roll_back, epoch 2 is retired immediately -> breaks Holding!
+        // - If EarlyRolledBack mutated Updater::progress_rollback, rollback ends while target 9 still serves -> Decode breaks NoNewAfterRollback!
+        env.wake(vec![EngineEvent::Report {
+            host: "h0001".to_owned(),
+            launch: 1,
+            report: EngineReport::Drained { epoch: 1 },
+        }]);
         env.check_c2_c3();
         env.decode(1);
         env.check_c2_c3();
@@ -1714,7 +1716,7 @@ fn check_unproven_scenarios() {
                     layout: "B".to_owned(),
                     epoch: 2,
                 }],
-                keeps: KeepPrevious::Parked,
+                keeps: KeepPrevious::Weights,
                 recompute: false,
                 drain_ms: 1000,
                 complete: false,

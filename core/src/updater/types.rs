@@ -82,11 +82,15 @@ pub const WHOLE: u32 = 1000;
 /// `Init`); a prepare names the generation one past its update's number, above it.
 pub const FIRST_GENERATION: u64 = 1;
 
-/// What an epoch update keeps of the previous epoch during its trial.
+/// What an epoch update keeps of the previous epoch during its trial, once its processes were
+/// stopped: the previous epoch's processes always exit, since the targets settle only once they
+/// did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeepPrevious {
-    Parked,
+    /// Its weights on the GPUs, which a rollback's new processes bind.
     Weights,
+    /// Its weights moved to host storage, which a rollback copies back before its new processes
+    /// bind them.
     Host,
 }
 
@@ -94,7 +98,6 @@ impl KeepPrevious {
     /// Canonical lowercase name matching `Updater.tla`.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Parked => "parked",
             Self::Weights => "weights",
             Self::Host => "host",
         }

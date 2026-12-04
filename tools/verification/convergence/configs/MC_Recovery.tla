@@ -10,7 +10,7 @@ EXTENDS ConvergenceWitness
 
 MC_Plan == << [k |-> "apply", n |-> 1, form |-> "recovery", digest |-> "target", se |-> 1,
                nodes |-> << >>, tmods |-> "m3", te |-> 3, launches |-> << >>,
-               keeps |-> "parked", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
+               keeps |-> "weights", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
                bystanders |-> << >>, source |-> FALSE, standbys |-> << >>,
                replicas |-> << [replica |-> 1, host |-> 1], [replica |-> 2, host |-> 2] >>,
                rhosts |-> << 1, 2 >>] >>

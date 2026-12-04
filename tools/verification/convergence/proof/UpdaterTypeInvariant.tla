@@ -700,7 +700,7 @@ LEMMA ProgressTrialW ==
              w1 == IF ~u.draining /\ ~Part(u) THEN DrainNodes(SetU(w, "draining", TRUE)) ELSE w
              u1 == U(w1)
              drained == u1.draining /\ u1.drained = DOMAIN u1.nodes
-             stops == drained /\ ~u1.prevStopped /\ u1.keeps # "parked"
+             stops == drained /\ ~u1.prevStopped
              w2 == IF stops THEN StopAll(SetU(w1, "prevStopped", TRUE), u1.nodes) ELSE w1
   <1>1. WorldOK(w1)
     BY SetUW, DrainNodesW DEF UFields, SeqUFields

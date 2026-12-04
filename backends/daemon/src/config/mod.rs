@@ -533,9 +533,9 @@ pub struct UpdateConfig {
     /// How the requests an epoch's switch migrates continue on the target: `keep`, finding
     /// their committed blocks by their keys, or `recompute`, computing their state again.
     pub in_flight: InFlight,
-    /// What the previous epoch keeps while the new one is on trial. An epoch update's targets
-    /// settle only once the previous epoch's processes exited, so an epoch update refuses
-    /// `parked` (`crate::leader::updates::beside_refusal`): the default keeps the weights alone.
+    /// What the previous epoch keeps while the new one is on trial, once its processes exited
+    /// (an epoch update's targets settle only then): its weights on the GPUs (`weights`, the
+    /// default) or in host storage (`host`).
     pub previous_epoch: PreviousEpoch,
     /// How much longer than before the change a serving scheduler's step
     /// may take while the next image prepares, as a fraction (`0.1` for

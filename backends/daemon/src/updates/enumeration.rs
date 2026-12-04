@@ -176,7 +176,7 @@ fn configurations() -> Vec<Configuration> {
             bystanders: Vec::new(),
             targets: Vec::new(),
             across: false,
-            keeps: PreviousEpoch::Parked,
+            keeps: PreviousEpoch::Weights,
             recompute: false,
             share: WHOLE,
             refusals: Refusals::default(),
@@ -185,7 +185,6 @@ fn configurations() -> Vec<Configuration> {
             toggles_claims: false,
             toggles_stops: false,
         },
-        epoch("epoch", PreviousEpoch::Parked),
         Configuration {
             relaunch: Some((4, 20)),
             ..epoch("epoch-weights", PreviousEpoch::Weights)
@@ -199,8 +198,9 @@ fn configurations() -> Vec<Configuration> {
                 },
             ],
             across: true,
+            relaunch: Some((4, 20)),
             depth: 8,
-            ..epoch("epoch-hosts", PreviousEpoch::Parked)
+            ..epoch("epoch-hosts", PreviousEpoch::Weights)
         },
         Configuration {
             bystanders: vec![engine(HOST, 5, 1, SERVING)],
@@ -211,14 +211,16 @@ fn configurations() -> Vec<Configuration> {
         // them, lends nothing.
         Configuration {
             across: true,
+            relaunch: Some((4, 20)),
             depth: 8,
-            ..epoch("epoch-across", PreviousEpoch::Parked)
+            ..epoch("epoch-across", PreviousEpoch::Weights)
         },
         Configuration {
             across: true,
             recompute: true,
+            relaunch: Some((4, 20)),
             depth: 8,
-            ..epoch("epoch-across-recompute", PreviousEpoch::Parked)
+            ..epoch("epoch-across-recompute", PreviousEpoch::Weights)
         },
         // The target takes half of the new requests until the operator sets the share whole or
         // a commit does; lost on trial, the leader starts it again at launch 22.
@@ -239,21 +241,21 @@ fn configurations() -> Vec<Configuration> {
                 ..Refusals::default()
             },
             depth: 4,
-            ..epoch("epoch-refused-spawn", PreviousEpoch::Parked)
+            ..epoch("epoch-refused-spawn", PreviousEpoch::Weights)
         },
         Configuration {
             form: Form::Program,
             serving: replicas.clone(),
             targets: Vec::new(),
             depth: 8,
-            ..epoch("program", PreviousEpoch::Parked)
+            ..epoch("program", PreviousEpoch::Weights)
         },
         Configuration {
             form: Form::Recovery,
             serving: Vec::new(),
             targets: Vec::new(),
             depth: 6,
-            ..epoch("recovery", PreviousEpoch::Parked)
+            ..epoch("recovery", PreviousEpoch::Weights)
         },
         Configuration {
             form: Form::Retention,
@@ -261,7 +263,7 @@ fn configurations() -> Vec<Configuration> {
             targets: Vec::new(),
             depth: 6,
             toggles_stops: true,
-            ..epoch("retention", PreviousEpoch::Parked)
+            ..epoch("retention", PreviousEpoch::Weights)
         },
     ]
 }
@@ -1052,11 +1054,6 @@ fn enumerate_named(name: &str) {
 #[test]
 fn generation() {
     enumerate_named("generation");
-}
-
-#[test]
-fn epoch() {
-    enumerate_named("epoch");
 }
 
 #[test]

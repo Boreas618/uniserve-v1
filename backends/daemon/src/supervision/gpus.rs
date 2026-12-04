@@ -22,8 +22,8 @@
 //! as some claimant of the epoch names the scope at the node's Storage Server. An epoch's
 //! retirement, a claimant's later claim without the scope and the release of a scope end that
 //! (the claims of `super::claims`, which this daemon makes itself), so the epochs a deployment
-//! keeps (the serving one, a target on trial, a previous epoch parked or kept as its weights on
-//! the GPUs or in host storage, a standby, the storage a lost rank left for its relaunch) keep
+//! keeps (the serving one, a target on trial, a previous epoch kept as its weights on the GPUs
+//! or in host storage, a standby, the storage a lost rank left for its relaunch) keep
 //! their GPUs, and a rollback that starts a previous epoch again finds them still held. A GPU
 //! that was released and is needed again (a later epoch placed on it) is claimed again by the
 //! spawn that needs it, which another deployment's claim meanwhile refuses: the spawn fails, and

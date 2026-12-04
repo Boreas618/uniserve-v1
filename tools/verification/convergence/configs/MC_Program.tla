@@ -15,7 +15,7 @@ N(l, h) == [launch |-> l, host |-> h, head |-> l, layout |-> "A", epoch |-> 1,
 
 MC_Plan == << [k |-> "apply", n |-> 1, form |-> "program", digest |-> "target", se |-> 1,
                nodes |-> << N(1, 1), N(2, 2) >>, tmods |-> "m2", te |-> 0, launches |-> << >>,
-               keeps |-> "parked", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
+               keeps |-> "weights", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
                bystanders |-> << >>, source |-> TRUE, standbys |-> << [host |-> 1, launch |-> 7] >>,
                replicas |-> << >>, rhosts |-> << >>] >>
 MC_Info == (1 :> [host |-> 1, head |-> 1, epoch |-> 1, replica |-> 1, layout |-> "A", kind |-> "node"])

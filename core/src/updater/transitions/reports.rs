@@ -1007,7 +1007,10 @@ impl Phases {
                         if all && !asked {
                             let _ = idx_set_insert(&mut t.weights_kept, node_idx, Ghost(nlen));
                             if shared {
-                                t.kept = KeepPrevious::Parked;
+                                // Replicas this update does not move serve the epoch on the
+                                // host and hold its storage whole, so its weights stay on the
+                                // GPUs there whatever the plan asked; the host names why.
+                                t.kept = KeepPrevious::Weights;
                                 t.host_refused.push(fmt_shared_host(host.as_str(), serving));
                             } else {
                                 let to_host = keep_previous_eq(t.plan.keeps, KeepPrevious::Host);

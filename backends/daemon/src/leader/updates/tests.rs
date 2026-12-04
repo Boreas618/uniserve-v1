@@ -837,8 +837,8 @@ fn an_update_lends_only_the_memory_free_outside_every_quota() {
 }
 
 /// An epoch update's targets settle once their predecessors exited, so the update refuses, by
-/// the option's name, a previous epoch that keeps its processes (`parked`) or serves on beside
-/// the targets (a share below one).
+/// the option's name, a previous epoch that serves on beside the targets (a share below one),
+/// and takes either thing a previous epoch keeps once its processes exited.
 #[test]
 fn an_epoch_update_refuses_a_previous_epoch_that_never_exits() {
     let mut options = crate::config::UpdateConfig {
@@ -848,14 +848,9 @@ fn an_epoch_update_refuses_a_previous_epoch_that_never_exits() {
     };
     assert_eq!(beside_refusal(&options), None);
 
-    options.previous_epoch = proto::admin::PreviousEpoch::Parked;
-    let parked = beside_refusal(&options).unwrap();
-    assert!(
-        parked.contains("update_config.previous_epoch = \"parked\""),
-        "{parked}"
-    );
-
     options.previous_epoch = proto::admin::PreviousEpoch::Host;
+    assert_eq!(beside_refusal(&options), None);
+
     options.share = 0.5;
     let part = beside_refusal(&options).unwrap();
     assert!(part.contains("update_config.share = 0.5"), "{part}");

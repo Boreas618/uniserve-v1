@@ -43,8 +43,7 @@ pub(super) fn keep_previous_eq(a: KeepPrevious, b: KeepPrevious) -> (res: bool)
         res <==> (a == b),
 {
     match (a, b) {
-        (KeepPrevious::Parked, KeepPrevious::Parked)
-        | (KeepPrevious::Weights, KeepPrevious::Weights)
+        (KeepPrevious::Weights, KeepPrevious::Weights)
         | (KeepPrevious::Host, KeepPrevious::Host) => true,
         _ => false,
     }

@@ -394,18 +394,9 @@ pub(crate) fn lendable(reports: &[proto::admin::NodeUsage], deployment: &str, ta
 /// Why an epoch update cannot take `options`, by the option's name: its targets instantiate
 /// their graphs and create their KV cache only once their predecessors exited
 /// (`docs/admin.md`, "The KV cache's storage and the weights"), so a previous epoch that never
-/// exits would hold them unsettled. A parked previous epoch keeps its processes until the commit,
-/// and a share below one has the previous epoch serve on beside the targets into the trial.
-/// `None` when the update takes them.
+/// exits would hold them unsettled. A share below one has the previous epoch serve on beside the
+/// targets into the trial. `None` when the update takes them.
 pub(crate) fn beside_refusal(options: &crate::config::UpdateConfig) -> Option<String> {
-    if options.previous_epoch == proto::admin::PreviousEpoch::Parked {
-        return Some(
-            "update_config.previous_epoch = \"parked\" keeps the previous epoch's processes \
-             until the commit, and an epoch update's targets settle only once those processes \
-             exited: state \"weights\" or \"host\""
-                .to_owned(),
-        );
-    }
     if options.share < 1.0 {
         return Some(format!(
             "update_config.share = {} has the previous epoch serve on beside the targets, and an \
