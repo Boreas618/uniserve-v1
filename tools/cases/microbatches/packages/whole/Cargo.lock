@@ -151,6 +151,7 @@ version = "2.0.0"
 dependencies = [
  "actson",
  "base64",
+ "evoserve",
  "indexmap 2.14.0",
  "jsonschema",
  "minijinja",
@@ -161,7 +162,6 @@ dependencies = [
  "serde_with",
  "thiserror",
  "thiserror-ext",
- "evoserve",
 ]
 
 [[package]]
@@ -320,6 +320,49 @@ name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
+
+[[package]]
+name = "evoserve"
+version = "2.0.0"
+dependencies = [
+ "evoserve-core",
+ "evoserve-identity",
+ "evoserve-macros",
+ "float8",
+ "getrandom",
+ "half",
+ "postcard",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "evoserve-core"
+version = "2.0.0"
+dependencies = [
+ "verus_builtin",
+ "verus_builtin_macros",
+ "vstd",
+]
+
+[[package]]
+name = "evoserve-identity"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "sha2",
+ "syn",
+]
+
+[[package]]
+name = "evoserve-macros"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
 
 [[package]]
 name = "fancy-regex"
@@ -598,9 +641,9 @@ dependencies = [
 name = "layers"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "serde",
  "serde_json",
- "evoserve",
 ]
 
 [[package]]
@@ -640,9 +683,9 @@ checksum = "38d1115007560874e373613744c6fba374c17688327a71c1476d1a5954cc857b"
 name = "microbatches-whole"
 version = "0.1.0"
 dependencies = [
+ "evoserve",
  "graph-runner",
  "qwen36",
- "evoserve",
 ]
 
 [[package]]
@@ -844,21 +887,22 @@ dependencies = [
 name = "qwen3-vl"
 version = "2.0.0"
 dependencies = [
+ "chat",
+ "evoserve",
  "layers",
  "serde",
  "serde_json",
  "thiserror",
- "evoserve",
 ]
 
 [[package]]
 name = "qwen36"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "layers",
  "qwen3-vl",
  "serde",
- "evoserve",
 ]
 
 [[package]]
@@ -1265,39 +1309,6 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
-
-[[package]]
-name = "evoserve"
-version = "2.0.0"
-dependencies = [
- "float8",
- "getrandom",
- "half",
- "postcard",
- "serde",
- "serde_json",
- "sha2",
- "evoserve-core",
- "evoserve-macros",
-]
-
-[[package]]
-name = "evoserve-core"
-version = "2.0.0"
-dependencies = [
- "verus_builtin",
- "verus_builtin_macros",
- "vstd",
-]
-
-[[package]]
-name = "evoserve-macros"
-version = "2.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
-]
 
 [[package]]
 name = "uuid-simd"
