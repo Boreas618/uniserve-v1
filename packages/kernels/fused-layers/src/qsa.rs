@@ -126,9 +126,6 @@ const HISTOGRAM_COLUMNS: usize = 20480;
 const RADIX_WIDE_COLUMNS: usize = 65_536;
 const RADIX_COLUMNS: usize = 262_144;
 
-/// The selection width above which the radix selector ranks its boundary bin exactly.
-const TIE_COLUMNS: usize = 100_000;
-
 /// Cluster block count for the radix selector (`radix::plan_parts_for` in `select.cuh`).
 fn radix_parts(columns: usize, chunk: usize) -> usize {
     if columns <= 16_384 {
@@ -910,17 +907,12 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
         ),
         false => (Tensor::unbound(), Tensor::unbound()),
     };
-    // The radix selector's exchange: `parts` blocks of a token's row, 4096 bins and two counters
-    // each, and over more than 100 000 groups the tie pass's words: a row's member count, a word
-    // of padding and 2048 members of two words, then an arrival count a row.
+    // The radix selector's exchange (`radix::row_words` in `select.cuh`): for each of a token's
+    // `parts` blocks, two 4096-bin histograms (its passes alternate between them) and two counts.
     let mut select_scratch = match radix {
         true => {
             let parts = radix_parts(columns, select_chunk);
-            let ties = match columns > TIE_COLUMNS {
-                true => select_chunk * (2 + 2 * 2048 + 1),
-                false => 0,
-            };
-            Tensor::temporary(&[select_chunk * parts * (4096 + 2) + ties], DType::U32)
+            Tensor::temporary(&[select_chunk * parts * (2 * 4096 + 2)], DType::U32)
         }
         false => Tensor::unbound(),
     };
