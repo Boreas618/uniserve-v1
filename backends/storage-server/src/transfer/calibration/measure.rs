@@ -118,8 +118,9 @@ pub struct Arguments {
     pub mooncake_reads: bool,
     /// Measure only while the paths the step times are quiet, and write the record only when they
     /// are still quiet after the measurement, as NVML reads the GPUs' activity ([`quiet`]); write
-    /// what the measurement came to at `--verdict`. On a host whose driver shows no GPU, time host
-    /// storage alone. The Storage Server records the host's own record so
+    /// what the measurement came to at `--verdict`. A step shown no GPU (`CUDA_VISIBLE_DEVICES`
+    /// names none, or the driver shows none) has nothing to judge the paths by and records
+    /// nothing. The Storage Server records the host's own record so
     /// (`Calibration::host`), so that the record states uncontended paths.
     #[arg(long, conflicts_with = "host_only", requires = "verdict")]
     pub when_quiet: bool,
@@ -134,18 +135,21 @@ pub struct Arguments {
 ///
 /// Fails when a path cannot be timed or the record cannot be written.
 pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
-    let mut arguments = arguments.clone();
     let shown = if arguments.host_only {
         None
     } else {
         Gpus::shown().ok().filter(|gpus| !gpus.is_empty())
     };
-    // A recording on a host whose driver shows no GPU (or cannot be loaded) times host storage
-    // alone; any other measurement asked for GPUs fails without them ([`calibrate`]).
-    if shown.is_none() && arguments.when_quiet {
-        arguments.host_only = true;
+    // A recording judges the paths by the GPUs it times through NVML: shown none (or no driver),
+    // it records nothing and starts no NVML session, which would open the host's device files.
+    // Any other measurement asked for GPUs fails without them ([`calibrate`]).
+    if shown.is_none()
+        && let (true, Some(verdict)) = (arguments.when_quiet, &arguments.verdict)
+    {
+        write_verdict(verdict, &Verdict::NoGpu)?;
+        tracing::warn!("the step is shown no GPU: the host's own record is not written");
+        return Ok(());
     }
-    let arguments = &arguments;
     let nvml = shown.as_ref().map(|_| Nvml::init()).transpose()?;
     let room = nvml.as_ref().map(|nvml| Room::new(nvml));
     let calibration = match (&arguments.verdict, &nvml, &shown) {

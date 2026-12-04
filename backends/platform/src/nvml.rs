@@ -7,6 +7,14 @@
 //! with the driver and is opened by its soname; a session refuses an NVML whose
 //! CUDA driver version is older than the `cuda.h` the crate's bindings are
 //! generated from.
+//!
+//! A session touches only the GPUs it is asked about. It starts without attaching
+//! any GPU (`NVML_INIT_FLAG_NO_ATTACH`), and finds each GPU it is asked about by
+//! the PCI location the driver states for its UUID in `/proc/driver/nvidia/gpus`
+//! (`nvmlDeviceGetHandleByPciBusId_v2`, which attaches that GPU alone), not by
+//! NVML's UUID lookup, which may attach every GPU it searches past. So a process
+//! that asks about the GPUs it was given opens no other GPU's device file, and
+//! one given none starts no session.
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::{Arc, OnceLock};
@@ -42,17 +50,14 @@ type ProcessQuery = unsafe extern "C" fn(NvmlDevice, *mut u32, *mut ProcessInfo)
 const ALL_LINKS: u32 = u32::MAX;
 
 struct Api {
-    init: unsafe extern "C" fn() -> NvmlReturn,
+    init_with_flags: unsafe extern "C" fn(u32) -> NvmlReturn,
     shutdown: unsafe extern "C" fn() -> NvmlReturn,
     error_string: unsafe extern "C" fn(NvmlReturn) -> *const c_char,
     cuda_driver_version: unsafe extern "C" fn(*mut i32) -> NvmlReturn,
-    device_by_uuid: unsafe extern "C" fn(*const c_char, *mut NvmlDevice) -> NvmlReturn,
+    device_by_pci_bus_id: unsafe extern "C" fn(*const c_char, *mut NvmlDevice) -> NvmlReturn,
     compute_processes: ProcessQuery,
     graphics_processes: ProcessQuery,
     memory_info: unsafe extern "C" fn(NvmlDevice, *mut sys::nvmlMemory_v2_t) -> NvmlReturn,
-    device_count: unsafe extern "C" fn(*mut u32) -> NvmlReturn,
-    device_by_index: unsafe extern "C" fn(u32, *mut NvmlDevice) -> NvmlReturn,
-    device_uuid: unsafe extern "C" fn(NvmlDevice, *mut c_char, u32) -> NvmlReturn,
     field_values: unsafe extern "C" fn(NvmlDevice, i32, *mut sys::nvmlFieldValue_t) -> NvmlReturn,
     samples: unsafe extern "C" fn(
         NvmlDevice,
@@ -78,17 +83,14 @@ fn api() -> Result<&'static Api> {
         // SAFETY: each signature matches the `nvml.h` prototype of the symbol.
         unsafe {
             Ok(Api {
-                init: symbol(&library, "nvmlInit_v2")?,
+                init_with_flags: symbol(&library, "nvmlInitWithFlags")?,
                 shutdown: symbol(&library, "nvmlShutdown")?,
                 error_string: symbol(&library, "nvmlErrorString")?,
                 cuda_driver_version: symbol(&library, "nvmlSystemGetCudaDriverVersion_v2")?,
-                device_by_uuid: symbol(&library, "nvmlDeviceGetHandleByUUID")?,
+                device_by_pci_bus_id: symbol(&library, "nvmlDeviceGetHandleByPciBusId_v2")?,
                 compute_processes: symbol(&library, "nvmlDeviceGetComputeRunningProcesses_v3")?,
                 graphics_processes: symbol(&library, "nvmlDeviceGetGraphicsRunningProcesses_v3")?,
                 memory_info: symbol(&library, "nvmlDeviceGetMemoryInfo_v2")?,
-                device_count: symbol(&library, "nvmlDeviceGetCount_v2")?,
-                device_by_index: symbol(&library, "nvmlDeviceGetHandleByIndex_v2")?,
-                device_uuid: symbol(&library, "nvmlDeviceGetUUID")?,
                 field_values: symbol(&library, "nvmlDeviceGetFieldValues")?,
                 samples: symbol(&library, "nvmlDeviceGetSamples")?,
                 _library: library,
@@ -182,15 +184,24 @@ pub struct Traffic {
     pub nvlink_rx: Option<u64>,
 }
 
-/// An initialized NVML session (`nvmlInit` / `nvmlShutdown` on drop).
+/// Where the driver lists the host's GPUs: a directory for each, named by its
+/// PCI location, whose `information` states its UUID (`GPU UUID:`). Reading it
+/// opens no device file.
+const DRIVER_GPUS: &str = "/proc/driver/nvidia/gpus";
+
+/// An initialized NVML session (`nvmlInitWithFlags` / `nvmlShutdown` on drop)
+/// that attaches each GPU only when asked about it (module documentation).
 ///
 /// NVML is thread-safe, so the session is `Send + Sync`.
 ///
-/// Devices are addressed by CUDA ordinal and matched to NVML through their
-/// UUID, because NVML enumerates physical devices regardless of
+/// Devices are addressed by CUDA ordinal or by UUID and matched to NVML through
+/// their PCI location, because NVML enumerates physical devices regardless of
 /// `CUDA_VISIBLE_DEVICES`.
 pub struct Nvml {
     api: &'static Api,
+    /// Each GPU of the host by UUID, with its PCI location, read from
+    /// [`DRIVER_GPUS`] once the session is first asked about a GPU.
+    locations: OnceLock<Result<Vec<(DeviceUuid, CString)>>>,
 }
 
 impl Nvml {
@@ -203,10 +214,18 @@ impl Nvml {
     /// crate's bindings are generated from.
     pub fn init() -> Result<Self> {
         let api = api()?;
-        // SAFETY: nvmlInit takes no arguments and is reference counted.
-        api.check(unsafe { (api.init)() }, "nvmlInit_v2")?;
+        // Attaching no GPU at the start: each is attached as the session is first asked about
+        // it ([`Self::device_by_uuid`]).
+        api.check(
+            // SAFETY: nvmlInitWithFlags takes its flags by value and is reference counted.
+            unsafe { (api.init_with_flags)(sys::NVML_INIT_FLAG_NO_ATTACH) },
+            "nvmlInitWithFlags",
+        )?;
         // The session exists from here on, so a refusal below shuts it down on the way out.
-        let session = Self { api };
+        let session = Self {
+            api,
+            locations: OnceLock::new(),
+        };
 
         let mut version = 0;
         api.check(
@@ -222,16 +241,26 @@ impl Nvml {
         self.device_by_uuid(device.uuid()?)
     }
 
-    /// The NVML handle of the physical device `uuid` names.
+    /// The NVML handle of the physical device `uuid` names, found by the PCI
+    /// location the driver states for it, which attaches that device alone.
     fn device_by_uuid(&self, uuid: DeviceUuid) -> Result<NvmlDevice> {
-        let uuid = CString::new(uuid.to_string())
-            .map_err(|_| Error::invalid("device UUIDs contain no NUL byte"))?;
+        let locations = self
+            .locations
+            .get_or_init(driver_locations)
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let (_, location) = locations
+            .iter()
+            .find(|(known, _)| *known == uuid)
+            .ok_or_else(|| {
+                Error::invalid(format!("the driver lists no GPU {uuid} in {DRIVER_GPUS}"))
+            })?;
         let mut handle = std::ptr::null_mut();
         self.api.check(
-            // SAFETY: the UUID is a NUL-terminated string that outlives the call;
+            // SAFETY: the location is a NUL-terminated string that outlives the call;
             // NVML writes one handle to the local `handle`.
-            unsafe { (self.api.device_by_uuid)(uuid.as_ptr(), &mut handle) },
-            "nvmlDeviceGetHandleByUUID",
+            unsafe { (self.api.device_by_pci_bus_id)(location.as_ptr(), &mut handle) },
+            "nvmlDeviceGetHandleByPciBusId_v2",
         )?;
         Ok(handle)
     }
@@ -312,39 +341,6 @@ impl Nvml {
     /// process need not see.
     pub fn storage_of(&self, uuid: DeviceUuid) -> Result<NvmlMemory> {
         self.memory_info_of(self.device_by_uuid(uuid)?)
-    }
-
-    /// Every GPU of the host, by UUID, in NVML's order: the physical devices, whatever
-    /// `CUDA_VISIBLE_DEVICES` shows this process.
-    pub fn devices(&self) -> Result<Vec<DeviceUuid>> {
-        let mut count = 0;
-        self.api.check(
-            // SAFETY: NVML writes one unsigned int to the local `count`.
-            unsafe { (self.api.device_count)(&mut count) },
-            "nvmlDeviceGetCount_v2",
-        )?;
-        (0..count)
-            .map(|index| {
-                let mut handle = std::ptr::null_mut();
-                self.api.check(
-                    // SAFETY: NVML validates the index and writes one handle to `handle`.
-                    unsafe { (self.api.device_by_index)(index, &mut handle) },
-                    "nvmlDeviceGetHandleByIndex_v2",
-                )?;
-                let mut text = [0 as c_char; sys::NVML_DEVICE_UUID_V2_BUFFER_SIZE as usize];
-                self.api.check(
-                    // SAFETY: the buffer holds the length passed; NVML writes a NUL-terminated
-                    // identifier no longer than `NVML_DEVICE_UUID_V2_BUFFER_SIZE`.
-                    unsafe { (self.api.device_uuid)(handle, text.as_mut_ptr(), text.len() as u32) },
-                    "nvmlDeviceGetUUID",
-                )?;
-                // SAFETY: NVML NUL-terminated the identifier within the buffer.
-                let text = unsafe { CStr::from_ptr(text.as_ptr()) };
-                text.to_str()
-                    .map_err(|_| Error::invalid("NVML stated a non-UTF-8 device UUID"))?
-                    .parse()
-            })
-            .collect()
     }
 
     /// The PCIe and NVLink traffic counters of the physical device `uuid` names, read together
@@ -484,6 +480,38 @@ impl Nvml {
     }
 }
 
+/// Each GPU the driver lists in [`DRIVER_GPUS`], by the UUID its `information`
+/// states, with the PCI location its directory is named by.
+fn driver_locations() -> Result<Vec<(DeviceUuid, CString)>> {
+    let unreadable =
+        |error: std::io::Error| Error::invalid(format!("reading {DRIVER_GPUS}: {error}"));
+    let mut locations = Vec::new();
+    for entry in std::fs::read_dir(DRIVER_GPUS).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let information =
+            std::fs::read_to_string(entry.path().join("information")).map_err(unreadable)?;
+        let uuid = stated_uuid(&information).ok_or_else(|| {
+            Error::invalid(format!(
+                "{} states no GPU UUID",
+                entry.path().join("information").display()
+            ))
+        })??;
+        let location = CString::new(entry.file_name().as_encoded_bytes())
+            .map_err(|_| Error::invalid("a PCI location contains no NUL byte"))?;
+        locations.push((uuid, location));
+    }
+    Ok(locations)
+}
+
+/// The UUID a GPU's `information` in [`DRIVER_GPUS`] states on its `GPU UUID:`
+/// line; `None` without one.
+fn stated_uuid(information: &str) -> Option<Result<DeviceUuid>> {
+    information
+        .lines()
+        .find_map(|line| line.strip_prefix("GPU UUID:"))
+        .map(|uuid| uuid.trim().parse())
+}
+
 impl Drop for Nvml {
     fn drop(&mut self) {
         // SAFETY: balances the nvmlInit of this session.
@@ -494,6 +522,18 @@ impl Drop for Nvml {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GPU's UUID is read from the driver's `information` of it as the driver
+    /// writes the file; a file without the line states none.
+    #[test]
+    fn the_driver_information_states_the_gpus_uuid() {
+        let information = "Model: \t\t NVIDIA GB200\nIRQ:   \t\t 1100\n\
+            GPU UUID: \t GPU-4cebf65e-0ce2-15af-e26a-a8ff4c9d205d\n\
+            Bus Location: \t 0008:01:00.0\nDevice Minor: \t 0\n";
+        let uuid = stated_uuid(information).unwrap().unwrap();
+        assert_eq!(uuid.to_string(), "GPU-4cebf65e-0ce2-15af-e26a-a8ff4c9d205d");
+        assert!(stated_uuid("Model: \t\t NVIDIA GB200\n").is_none());
+    }
 
     /// An NVML of a driver older than the bindings is refused by name with the
     /// package to install; the bindings' release and later ones are accepted.

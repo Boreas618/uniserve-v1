@@ -209,7 +209,7 @@ const NVML: Library = Library {
     ],
     constants: &[
         "NVML_VALUE_NOT_AVAILABLE",
-        "NVML_DEVICE_UUID_V2_BUFFER_SIZE",
+        "NVML_INIT_FLAG_NO_ATTACH",
         "NVML_FI_DEV_PCIE_COUNT_TX_BYTES",
         "NVML_FI_DEV_PCIE_COUNT_RX_BYTES",
         "NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX",

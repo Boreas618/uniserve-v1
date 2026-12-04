@@ -16,6 +16,20 @@ impl fmt::Display for DeviceId {
     }
 }
 
+/// Whether `visible`, the value of `CUDA_VISIBLE_DEVICES`, names no device: CUDA reads the list
+/// up to its first entry that is neither an ordinal (a decimal number, not negative) nor a device's
+/// UUID (`GPU-…`) or MIG instance (`MIG-…`), so a list that is empty or starts with such an entry
+/// shows the process no device. Unset, the variable shows every device.
+fn names_no_device(visible: Option<&std::ffi::OsStr>) -> bool {
+    let Some(visible) = visible else {
+        return false;
+    };
+    let visible = visible.to_string_lossy();
+    let first = visible.split(',').next().unwrap_or("").trim();
+    let ordinal = !first.is_empty() && first.bytes().all(|byte| byte.is_ascii_digit());
+    !(ordinal || first.starts_with("GPU-") || first.starts_with("MIG-"))
+}
+
 /// The `CUdevice_attribute` values the worker queries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -99,7 +113,7 @@ impl std::str::FromStr for DeviceUuid {
 impl DeviceId {
     /// The number of devices visible to this process: zero when the driver shows it none (it
     /// initializes with `CUDA_ERROR_NO_DEVICE` then, as when `CUDA_VISIBLE_DEVICES` names no
-    /// device), which is a count, not a failure.
+    /// device, which the driver is then not loaded for), which is a count, not a failure.
     ///
     /// # Errors
     ///
@@ -119,6 +133,13 @@ impl DeviceId {
         }
         driver.check(status, "cuDeviceGetCount")?;
         Ok(count)
+    }
+
+    /// Whether `CUDA_VISIBLE_DEVICES` gives this process no device, read from the variable
+    /// alone, without loading the driver: set and empty, or its first entry no device the
+    /// driver could name (CUDA reads the list up to its first invalid entry).
+    pub fn none_visible() -> bool {
+        names_no_device(std::env::var_os("CUDA_VISIBLE_DEVICES").as_deref())
     }
 
     /// The driver's `CUdevice` handle for this ordinal.
@@ -324,6 +345,21 @@ impl DeviceId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `CUDA_VISIBLE_DEVICES` names no device when it is set and empty or starts with an entry
+    /// that names none; unset, or starting with an ordinal, a UUID or a MIG instance, it names
+    /// some.
+    #[test]
+    fn a_visible_devices_list_without_a_device_hides_every_device() {
+        let names_none = |value: &str| names_no_device(Some(std::ffi::OsStr::new(value)));
+        assert!(!names_no_device(None));
+        for none in ["", " ", "-1", "none", "NoDevFiles", ",0"] {
+            assert!(names_none(none), "{none:?} names no device");
+        }
+        for some in ["0", "3,1", " 2", "GPU-4cebf65e-0ce2", "MIG-1", "0,-1"] {
+            assert!(!names_none(some), "{some:?} names a device");
+        }
+    }
 
     #[test]
     fn uuids_format_and_parse_as_nvml_identifiers() {

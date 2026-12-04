@@ -256,9 +256,22 @@ static DRIVER: OnceLock<Result<Driver>> = OnceLock::new();
 
 /// Returns the process driver table, loading it, running `cuInit` and checking the driver's CUDA
 /// version on first use. A failed load is cached and returned to every caller.
+///
+/// A process whose `CUDA_VISIBLE_DEVICES` names no device ([`crate::DeviceId::none_visible`])
+/// fails as `cuInit` would (`CUDA_ERROR_NO_DEVICE`) without loading the driver: `cuInit` opens
+/// every GPU's device file of the host whatever the variable shows, so a process given no GPU
+/// would touch the GPUs other processes own.
 pub(crate) fn driver() -> Result<&'static Driver> {
     DRIVER
         .get_or_init(|| {
+            if crate::DeviceId::none_visible() {
+                return Err(Error::Driver {
+                    call: "cuInit",
+                    code: sys::CUDA_ERROR_NO_DEVICE as i32,
+                    name: "CUDA_ERROR_NO_DEVICE",
+                    message: "CUDA_VISIBLE_DEVICES names no device; the driver is not loaded",
+                });
+            }
             // SAFETY: loading libcuda runs only the driver's own initializers.
             let library = unsafe { Library::new(LIBCUDA) }.map_err(|source| Error::Load {
                 library: LIBCUDA,

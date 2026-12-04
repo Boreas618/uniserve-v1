@@ -10,16 +10,18 @@
 //! - every GPU it times must run no kernel (its utilization samples in the window are all zero),
 //!   since a kernel shares the GPU's memory and copy engines with every path of the GPU;
 //! - every GPU it times must move little over PCIe and NVLink, the links of its paths to host
-//!   storage and to its peers;
-//! - every other GPU of the host must move little over PCIe: its copies share host memory and the
-//!   PCIe root complex with the paths between host storage and the GPUs timed. Its NVLink traffic
-//!   crosses none of the timed GPUs' links (the NVLink switch is non-blocking), so it is not read.
+//!   storage and to its peers.
 //!
 //! "Little" is below [`QUIET_SHARE`] of the bytes the step moves on one path in its first timing,
 //! `(samples + 1) × sample`, the least any path moves: other traffic of that size biases a path's
-//! rate by at most about that share. Traffic that crosses no GPU, such as the CPU's copies within
-//! host memory and network adapters' transfers into host memory, is invisible to NVML and is not
-//! judged; a host whose CPUs saturate its memory while a server starts can still disturb the
+//! rate by at most about that share.
+//!
+//! The step reads only the GPUs it times, the ones the server was given: asking NVML about any
+//! other GPU would open that GPU's device file, which another deployment or measurement may own.
+//! So traffic the step cannot see is not judged: the copies of the host's other GPUs, which share
+//! host memory and the PCIe root complex with the timed GPUs' host paths, and traffic that crosses
+//! no GPU, such as the CPU's copies within host memory and network adapters' transfers into it.
+//! A host whose other GPUs or CPUs saturate its memory while a server records can still bias the
 //! record's host paths.
 //!
 //! The before window decides whether the step measures at all: when it shows activity, the step
@@ -54,14 +56,9 @@ const SAMPLE_POLL: Duration = Duration::from_millis(20);
 
 /// What the step reads of the host's GPUs through NVML, an external dependency the step's
 /// callers state: production reads [`platform::Nvml`].
+///
+/// The step asks it only about the GPUs it times.
 pub trait Monitor {
-    /// Every GPU of the host, whatever `CUDA_VISIBLE_DEVICES` shows the step.
-    ///
-    /// # Errors
-    ///
-    /// Fails when NVML cannot list them.
-    fn gpus(&self) -> Result<Vec<DeviceUuid>, Error>;
-
     /// The GPU's cumulative PCIe and NVLink traffic counters.
     ///
     /// # Errors
@@ -86,10 +83,6 @@ pub trait Monitor {
 }
 
 impl Monitor for platform::Nvml {
-    fn gpus(&self) -> Result<Vec<DeviceUuid>, Error> {
-        Ok(self.devices()?)
-    }
-
     fn traffic(&self, gpu: DeviceUuid) -> Result<Traffic, Error> {
         Ok(platform::Nvml::traffic(self, gpu)?)
     }
@@ -211,6 +204,9 @@ pub enum Verdict {
     Refused { refusal: Refusal },
     /// The measurement's copies passed their bound ([`bound`]) and were stopped: nothing is kept.
     Overran { copy_ms: u64, bound_ms: u64 },
+    /// The step was given no GPU, so nothing judges its paths quiet: nothing was measured, and
+    /// the host's paths are host storage's alone.
+    NoGpu,
 }
 
 /// Why a measurement stopped short of a calibration.
@@ -291,21 +287,20 @@ pub fn bound(gpus: usize, samples: u32, chunk: Duration, extra: usize) -> Durati
     chunk.saturating_mul(u32::try_from(2 * copies).unwrap_or(u32::MAX))
 }
 
-/// The activity the window read: each counter's bytes in it, per GPU of the host, and the highest
-/// utilization sampled in it on each GPU timed (`None`: no sample within the limit).
+/// The activity the window read on each GPU timed: each counter's bytes in it, and the highest
+/// utilization sampled in it (`None`: no sample within the limit).
 struct Window {
     traffic: Vec<(DeviceUuid, Traffic)>,
     utilization: Vec<(DeviceUuid, Option<u32>)>,
 }
 
 impl Window {
-    /// Reads a window of [`WINDOW`] over every GPU of the host, lasting until each of `timed` has
-    /// a utilization sample in it, at most [`SAMPLE_PERIOD_LIMIT`].
+    /// Reads a window of [`WINDOW`] over `timed`, lasting until each has a utilization sample in
+    /// it, at most [`SAMPLE_PERIOD_LIMIT`].
     fn read(monitor: &dyn Monitor, timed: &[DeviceUuid]) -> Result<Self, Error> {
-        let gpus = monitor.gpus()?;
         let started = SystemTime::now();
         let opened = Instant::now();
-        let before = gpus
+        let before = timed
             .iter()
             .map(|&gpu| monitor.traffic(gpu))
             .collect::<Result<Vec<_>, _>>()?;
@@ -327,7 +322,7 @@ impl Window {
             std::thread::sleep(SAMPLE_POLL);
         }
 
-        let traffic = gpus
+        let traffic = timed
             .iter()
             .zip(before)
             .map(|(&gpu, before)| {
@@ -354,10 +349,9 @@ impl Window {
         })
     }
 
-    /// The first counter over its limit on `side`: utilization above zero or unsampled on a GPU of
-    /// `timed`, PCIe or NVLink traffic of a GPU of `timed`, or PCIe traffic of another GPU, at or
-    /// above `limit` bytes.
-    fn blocker(&self, side: Side, timed: &[DeviceUuid], limit: u64) -> Option<Blocker> {
+    /// The first counter over its limit on `side`: utilization above zero or unsampled, or PCIe or
+    /// NVLink traffic at or above `limit` bytes.
+    fn blocker(&self, side: Side, limit: u64) -> Option<Blocker> {
         let blocker = |gpu: DeviceUuid, counter, reading: Option<u64>, limit| Blocker {
             gpu: gpu.to_string(),
             counter,
@@ -376,16 +370,12 @@ impl Window {
             }
         }
         for (gpu, moved) in &self.traffic {
-            let mut counters = vec![
+            let counters = [
                 (Counter::PcieTx, moved.pcie_tx),
                 (Counter::PcieRx, moved.pcie_rx),
+                (Counter::NvlinkTx, moved.nvlink_tx),
+                (Counter::NvlinkRx, moved.nvlink_rx),
             ];
-            if timed.contains(gpu) {
-                counters.extend([
-                    (Counter::NvlinkTx, moved.nvlink_tx),
-                    (Counter::NvlinkRx, moved.nvlink_rx),
-                ]);
-            }
             // A counter the GPU does not have reads nothing.
             for (counter, bytes) in counters {
                 if let Some(bytes) = bytes.filter(|&bytes| bytes >= limit) {
@@ -415,7 +405,7 @@ pub fn record(
     measure: impl FnOnce(&Room<'_>) -> Result<Measured, Stop>,
 ) -> Result<Verdict, Error> {
     let limit = per_path / QUIET_SHARE;
-    if let Some(blocker) = Window::read(monitor, timed)?.blocker(Side::Before, timed, limit) {
+    if let Some(blocker) = Window::read(monitor, timed)?.blocker(Side::Before, limit) {
         return Ok(Verdict::Busy { blocker });
     }
     let measured = match measure(&Room::new(monitor)) {
@@ -430,7 +420,7 @@ pub fn record(
         Err(Stop::Failed(error)) => return Err(error),
     };
     let copy_ms = millis(measured.copies);
-    if let Some(blocker) = Window::read(monitor, timed)?.blocker(Side::After, timed, limit) {
+    if let Some(blocker) = Window::read(monitor, timed)?.blocker(Side::After, limit) {
         return Ok(Verdict::Disturbed {
             blocker,
             copy_ms,
@@ -457,7 +447,7 @@ mod tests {
     const PER_PATH: u64 = 9 * (64 << 20);
     const LIMIT: u64 = PER_PATH / QUIET_SHARE;
 
-    /// The GPU the step times, and another GPU of the host it does not.
+    /// The GPU the step times, and another GPU of the host, which the server was not given.
     const TIMED: DeviceUuid = DeviceUuid([7; 16]);
     const OTHER: DeviceUuid = DeviceUuid([9; 16]);
 
@@ -478,6 +468,8 @@ mod tests {
         /// Whether the measurement started: from then on the GPUs do what `after` states.
         measuring: Cell<bool>,
         counters: RefCell<HashMap<DeviceUuid, Traffic>>,
+        /// Every GPU NVML was asked about.
+        asked: RefCell<Vec<DeviceUuid>>,
     }
 
     impl Host {
@@ -488,10 +480,12 @@ mod tests {
                 free: 80 << 30,
                 measuring: Cell::new(false),
                 counters: RefCell::new(HashMap::new()),
+                asked: RefCell::new(Vec::new()),
             }
         }
 
         fn activity(&self, gpu: DeviceUuid) -> Activity {
+            self.asked.borrow_mut().push(gpu);
             let phase = if self.measuring.get() {
                 &self.after
             } else {
@@ -502,10 +496,6 @@ mod tests {
     }
 
     impl Monitor for Host {
-        fn gpus(&self) -> Result<Vec<DeviceUuid>, Error> {
-            Ok(vec![TIMED, OTHER])
-        }
-
         /// Each reading advances every counter the GPU has by its activity, so a window's two
         /// readings differ by one step of it.
         fn traffic(&self, gpu: DeviceUuid) -> Result<Traffic, Error> {
@@ -535,7 +525,8 @@ mod tests {
             Ok(Some(self.activity(gpu).utilization))
         }
 
-        fn free(&self, _gpu: DeviceUuid) -> Result<u64, Error> {
+        fn free(&self, gpu: DeviceUuid) -> Result<u64, Error> {
+            self.asked.borrow_mut().push(gpu);
             Ok(self.free)
         }
     }
@@ -579,8 +570,8 @@ mod tests {
     }
 
     /// Paths quiet before and after the measurement: the record is written with what the step
-    /// measured. An idle GPU's traffic below the limit, and another GPU's NVLink traffic, which
-    /// crosses none of the timed GPU's links, keep nothing from being written.
+    /// measured. An idle GPU's traffic below the limit keeps nothing from being written, and a
+    /// GPU the server was not given is never asked about, whatever it runs.
     #[test]
     fn a_measurement_on_quiet_paths_is_written() {
         let mut host = Host::quiet();
@@ -597,11 +588,11 @@ mod tests {
         let (verdict, written) = record_on(&host, 8 << 30);
         assert_eq!(verdict, Verdict::Recorded { copy_ms: 900 });
         assert_eq!(written, Some(super::super::tests::calibration()));
+        assert!(!host.asked.borrow().contains(&OTHER));
     }
 
-    /// Kernels on a timed GPU before the measurement, or another GPU's PCIe traffic at the limit
-    /// (which shares host memory with the timed GPU's host paths): the step measures nothing,
-    /// writes nothing, and names the counter.
+    /// Kernels on a timed GPU before the measurement, or its PCIe traffic at the limit: the step
+    /// measures nothing, writes nothing, and names the counter.
     #[test]
     fn activity_before_the_measurement_measures_nothing() {
         let busy = [
@@ -614,7 +605,7 @@ mod tests {
                 Counter::Utilization,
             ),
             (
-                OTHER,
+                TIMED,
                 Activity {
                     traffic: pcie(LIMIT),
                     utilization: 0,
