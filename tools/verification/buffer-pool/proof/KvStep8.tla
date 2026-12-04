@@ -2340,7 +2340,7 @@ ImportTable(t) ==
        [p \in Positions |->
           IF \E x \in t.places : x[1] = p THEN Private(PlaceOf(t, p)[2]) ELSE table[t.o][p]]]
 ImportValid(t) ==
-    [u \in DOMAIN valid |-> IF u \in t.writes THEN {Mem(ogroup[t.o])} ELSE valid[u]]
+    [u \in DOMAIN valid |-> IF u \in t.writes THEN {LiesIn(u, ogroup[t.o])} ELSE valid[u]]
 ImportEntry(t, p) == [g |-> ogroup[t.o], o |-> t.o, p |-> p, u |-> PlaceOf(t, p)[2], w |-> TRUE]
 ImportEntries(t) == {[g |-> ogroup[t.o], o |-> t.o, p |-> x[1], u |-> x[2], w |-> TRUE] : x \in t.places}
 
@@ -2584,10 +2584,10 @@ LEMMA ImportEnd_Done ==
       BY <1>1 DEF ImportTable
     <2> QED
       BY <1>2, <2>1, <2>2, <2>3
-  <1>5. /\ \A u \in W : valid'[u] = {Mem(ogroup[o])}
+  <1>5. /\ \A u \in W : valid'[u] = {LiesIn(u, ogroup[o])}
         /\ \A u \in Units \cup HostUnits : u \notin W => valid'[u] = valid[u]
         /\ DOMAIN valid' = DOMAIN valid
-    <2>1. valid' = [u \in DOMAIN valid |-> IF u \in W THEN {Mem(ogroup[o])} ELSE valid[u]]
+    <2>1. valid' = [u \in DOMAIN valid |-> IF u \in W THEN {LiesIn(u, ogroup[o])} ELSE valid[u]]
       BY <1>1 DEF ImportValid
     <2>2. DOMAIN valid = Units \cup HostUnits /\ W \subseteq Units
       BY <1>0, <1>2 DEF UnitTyped
@@ -2675,9 +2675,9 @@ LEMMA ImportEnd_Done ==
   <1>11. TypeInv'
     <2>1. UnitTyped'
       <3>1. ValidTyped'
-        <4>1. Mem(ogroup[o]) \in Memories
-          BY <1>2 DEF Mem, Memories
-        <4>2. valid' = [u \in Units \cup HostUnits |-> IF u \in W THEN {Mem(ogroup[o])} ELSE valid[u]]
+        <4>1. \A u \in W : LiesIn(u, ogroup[o]) \in Memories
+          BY <1>2, LiesInMemory
+        <4>2. valid' = [u \in Units \cup HostUnits |-> IF u \in W THEN {LiesIn(u, ogroup[o])} ELSE valid[u]]
           BY <1>0, <1>1 DEF ImportValid, UnitTyped
         <4>3. W \subseteq Units
           BY <1>2
@@ -2731,7 +2731,7 @@ LEMMA ImportEnd_Done ==
                           /\ table'[q][p].k # "none" => ostate'[q] = "live"
                           /\ \A r \in Positions :
                                (table'[q][p].k = "private" /\ table'[q][r].u = table'[q][p].u) => p = r
-                          /\ table'[q][p].u # NONE => Mem(ogroup'[q]) \in valid'[table'[q][p].u]
+                          /\ table'[q][p].u # NONE => LiesIn(table'[q][p].u, ogroup'[q]) \in valid'[table'[q][p].u]
         BY DEF Tables, Live
       <3>1. CASE q = o /\ p \in P
         <4>1. table'[q][p] = Private(PlaceOf(t, p)[2]) /\ PlaceOf(t, p)[2] \in W
@@ -2748,7 +2748,7 @@ LEMMA ImportEnd_Done ==
             BY <5>2, <3>1, <1>2, <1>4, <4>1
           <5> QED
             BY <5>1, <5>2
-        <4>4. valid'[PlaceOf(t, p)[2]] = {Mem(ogroup[o])}
+        <4>4. valid'[PlaceOf(t, p)[2]] = {LiesIn(PlaceOf(t, p)[2], ogroup[o])}
           BY <4>1, <1>5
         <4> QED
           BY <3>1, <4>1, <4>2, <4>3, <4>4, <1>1, <1>2 DEF Private, Live
@@ -2817,8 +2817,8 @@ LEMMA ImportEnd_Done ==
     <2>8. c.fill =>
             \/ /\ c.kind = "load"
                /\ cache'[c.k] = c.write
-               /\ Mem(c.g) \notin valid'[c.write]
-               /\ \A x \in copies' : (x.write = c.write /\ Mem(x.g) = Mem(c.g)) => x = c
+               /\ LiesIn(c.write, c.g) \notin valid'[c.write]
+               /\ \A x \in copies' : (x.write = c.write /\ LiesIn(x.write, x.g) = LiesIn(c.write, c.g)) => x = c
             \/ c.kind = "restore" /\ c.write \in Slots /\ alloc'[c.write] = c.o
             \/ /\ c.kind = "store"
                /\ c.write \in HostUnits /\ hcache'[c.k] = c.write
@@ -2975,7 +2975,7 @@ LEMMA ImportEnd_Done ==
                      PROVE  ReaderRow(g, q, r, dbt[g][q][r].u, dbt[g][q][r].w)'
           OBVIOUS
         <4>1. r \in Positions /\ g \in ReadersOf(q) /\ ~dbt[g][q][r].w
-              /\ Mem(g) \in valid[dbt[g][q][r].u]
+              /\ LiesIn(dbt[g][q][r].u, g) \in valid[dbt[g][q][r].u]
           BY DEF ReaderRow
         <4>2. valid'[dbt[g][q][r].u] = valid[dbt[g][q][r].u]
           BY <4>1, <3>5, <1>5

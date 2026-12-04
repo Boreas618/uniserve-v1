@@ -185,7 +185,7 @@ LEMMA AttachOwners ==
                         /\ table'[q][p].k # "none" => ostate'[q] = "live"
                         /\ \A r \in Positions :
                              (table'[q][p].k = "private" /\ table'[q][r].u = table'[q][p].u) => p = r
-                        /\ table'[q][p].u # NONE => Mem(ogroup'[q]) \in valid'[table'[q][p].u]
+                        /\ table'[q][p].u # NONE => LiesIn(table'[q][p].u, ogroup'[q]) \in valid'[table'[q][p].u]
       BY DEF Tables, Live
     <2>1. CASE q = o
       BY <2>1, <1>4 DEF AttachAt, Empty
@@ -428,7 +428,7 @@ LEMMA AttachPlane ==
                  PROVE  /\ ostate'[q] = "live"
                         /\ \/ ogroup'[q] = x
                            \/ /\ x \in ReadersOf(q)' /\ p \in Positions /\ ~dbt'[x][q][p].w
-                              /\ Mem(x) \in valid'[dbt'[x][q][p].u]
+                              /\ LiesIn(dbt'[x][q][p].u, x) \in valid'[dbt'[x][q][p].u]
                         /\ IF p = SLOT THEN oslot'[q] = dbt'[x][q][p].u
                                        ELSE table'[q][p].u = dbt'[x][q][p].u
                         /\ (p \in Positions /\ dbt'[x][q][p].w) =>
@@ -447,7 +447,7 @@ LEMMA AttachPlane ==
       <3>3. /\ ostate[q] = "live"
             /\ \/ ogroup[q] = x
                \/ /\ x \in ReadersOf(q) /\ p \in Positions /\ ~dbt[x][q][p].w
-                  /\ Mem(x) \in valid[dbt[x][q][p].u]
+                  /\ LiesIn(dbt[x][q][p].u, x) \in valid[dbt[x][q][p].u]
             /\ HoldsAt(q, p, dbt[x][q][p].u)
             /\ (p \in Positions /\ dbt[x][q][p].w) =>
                  /\ table[q][p].k = "private"
@@ -472,7 +472,7 @@ LEMMA AttachPlane ==
                              /\ ostate'[y.o] = "live"
                              /\ \/ ogroup'[y.o] = y.g
                                 \/ /\ y.g \in ReadersOf(y.o)' /\ y.p \in Positions /\ ~y.w
-                                   /\ Mem(y.g) \in valid'[y.u]
+                                   /\ LiesIn(y.u, y.g) \in valid'[y.u]
                              /\ IF y.p = SLOT THEN oslot'[y.o] = y.u ELSE table'[y.o][y.p].u = y.u
                              /\ (y.p \in Positions /\ y.w) =>
                                   /\ table'[y.o][y.p].k = "private"
@@ -492,7 +492,7 @@ LEMMA AttachPlane ==
                  /\ ostate[y.o] = "live"
                  /\ \/ ogroup[y.o] = y.g
                     \/ /\ y.g \in ReadersOf(y.o) /\ y.p \in Positions /\ ~y.w
-                       /\ Mem(y.g) \in valid[y.u]
+                       /\ LiesIn(y.u, y.g) \in valid[y.u]
                  /\ HoldsAt(y.o, y.p, y.u)
                  /\ (y.p \in Positions /\ y.w) =>
                       /\ table[y.o][y.p].k = "private"
@@ -652,7 +652,7 @@ AllocateAt(o, p, u) ==
   /\ free' = free \ {u}
   /\ alloc' = [alloc EXCEPT ![u] = o]
   /\ sharedKey' = [sharedKey EXCEPT ![u] = NONE]
-  /\ valid' = [valid EXCEPT ![u] = {Mem(ogroup[o])}]
+  /\ valid' = [valid EXCEPT ![u] = {LiesIn(u, ogroup[o])}]
   /\ cache' = [k \in Keys |-> IF cache[k] = u THEN NONE ELSE cache[k]]
   /\ DOMAIN table' = Owners
   /\ \A q \in Owners : DOMAIN table'[q] = Positions
@@ -675,7 +675,7 @@ LEMMA AllocatePick ==
           /\ table' = [table EXCEPT ![o][p] = Private(u)]
           /\ alloc' = [alloc EXCEPT ![u] = o]
           /\ sharedKey' = [sharedKey EXCEPT ![u] = NONE]
-          /\ valid' = [valid EXCEPT ![u] = {Mem(ogroup[o])}]
+          /\ valid' = [valid EXCEPT ![u] = {LiesIn(u, ogroup[o])}]
           /\ Give([g |-> ogroup[o], o |-> o, p |-> p, u |-> u, w |-> TRUE])
     BY DEF Allocate
   <1>4. UNCHANGED <<ostate, ogroup, oslot, hcache, deferred, copies, ncopy, tasks, trial, member, vis,
@@ -726,8 +726,8 @@ LEMMA AllocatePool ==
         /\ \A j \in Keys : cache'[j] = IF cache[j] = u THEN NONE ELSE cache[j]
     BY <1>1, <1>3 DEF AllocateAt, TypeOK
   <1>6. TypeOK'
-    <2>1. Mem(ogroup[o]) \in Memories
-      BY DEF AllocateAt, Mem, Memories
+    <2>1. LiesIn(u, ogroup[o]) \in Memories /\ LiesIn(u, ogroup[o]) \notin HostParts
+      BY LiesInMemory DEF AllocateAt
     <2>2. \A q \in Owners, r \in Positions :
             table'[q][r].k \in {"none", "private", "shared"} /\ table'[q][r].u \in Units \cup {NONE}
       BY <1>1 DEF AllocateAt, TypeOK, Private
@@ -841,7 +841,7 @@ LEMMA AllocateOwners ==
     BY <1>1 DEF AllocateAt, TypeOK
   <1>3. \A v \in Units \cup HostUnits : v # u => valid'[v] = valid[v]
     BY <1>1 DEF AllocateAt, TypeOK
-  <1>4. alloc'[u] = o /\ valid'[u] = {Mem(ogroup[o])}
+  <1>4. alloc'[u] = o /\ valid'[u] = {LiesIn(u, ogroup[o])}
     BY <1>1 DEF AllocateAt, TypeOK, AllUnits
   <1>5. \A j \in Keys : cache'[j] = IF cache[j] = u THEN NONE ELSE cache[j]
     BY DEF AllocateAt
@@ -857,7 +857,7 @@ LEMMA AllocateOwners ==
                         /\ table'[q][r].k # "none" => ostate'[q] = "live"
                         /\ \A r2 \in Positions :
                              (table'[q][r].k = "private" /\ table'[q][r2].u = table'[q][r].u) => r = r2
-                        /\ table'[q][r].u # NONE => Mem(ogroup'[q]) \in valid'[table'[q][r].u]
+                        /\ table'[q][r].u # NONE => LiesIn(table'[q][r].u, ogroup'[q]) \in valid'[table'[q][r].u]
       BY DEF Tables, Live
     <2>1. CASE q = o /\ r = p
       <3>1. table'[q][r] = Private(u)
@@ -875,7 +875,7 @@ LEMMA AllocateOwners ==
             /\ table[q][r].k # "none" => ostate[q] = "live"
             /\ \A r2 \in Positions :
                  (table[q][r].k = "private" /\ table[q][r2].u = table[q][r].u) => r = r2
-            /\ table[q][r].u # NONE => Mem(ogroup[q]) \in valid[table[q][r].u]
+            /\ table[q][r].u # NONE => LiesIn(table[q][r].u, ogroup[q]) \in valid[table[q][r].u]
         BY DEF IndInv, Tables, Live
       <3>3. table[q][r].u \in Units \cup {NONE}
         BY <1>1 DEF TypeOK
@@ -1194,7 +1194,7 @@ PinAt(o, p, k) ==
   /\ cache[k] \in Units /\ cache[k] \notin free
   /\ alloc[cache[k]] = "shared" /\ sharedKey[cache[k]] = k
   /\ \A j \in Keys : cache[j] = cache[k] => j = k
-  /\ Mem(ogroup[o]) \in valid[cache[k]]
+  /\ LiesIn(cache[k], ogroup[o]) \in valid[cache[k]]
   /\ vis[k].d \in {NONE, OwnerEpoch[o]}
   /\ DOMAIN table' = Owners
   /\ \A q \in Owners : DOMAIN table'[q] = Positions
@@ -1207,7 +1207,7 @@ PinAt(o, p, k) ==
 LEMMA PinPick ==
   ASSUME IndInv, NEW o \in Owners, NEW p \in Positions, NEW k \in Keys, Pin(o, p, k)
   PROVE  PinAt(o, p, k)
-  <1>1. /\ ostate[o] = "live" /\ cache[k] # NONE /\ Mem(ogroup[o]) \in valid[cache[k]]
+  <1>1. /\ ostate[o] = "live" /\ cache[k] # NONE /\ LiesIn(cache[k], ogroup[o]) \in valid[cache[k]]
         /\ VisibleDevice(k, o)
         /\ table[o][p] = Empty /\ ~CopyFor(o, p) /\ ~Moving(o)
         /\ table' = [table EXCEPT ![o][p] = Shared(cache[k])]
@@ -1328,7 +1328,7 @@ LEMMA PinOwners ==
                         /\ table'[q][r].k # "none" => ostate'[q] = "live"
                         /\ \A r2 \in Positions :
                              (table'[q][r].k = "private" /\ table'[q][r2].u = table'[q][r].u) => r = r2
-                        /\ table'[q][r].u # NONE => Mem(ogroup'[q]) \in valid'[table'[q][r].u]
+                        /\ table'[q][r].u # NONE => LiesIn(table'[q][r].u, ogroup'[q]) \in valid'[table'[q][r].u]
       BY DEF Tables, Live
     <2>1. CASE q = o /\ r = p
       BY <2>1 DEF PinAt, Shared
@@ -1341,7 +1341,7 @@ LEMMA PinOwners ==
             /\ table[q][r].k # "none" => ostate[q] = "live"
             /\ \A r2 \in Positions :
                  (table[q][r].k = "private" /\ table[q][r2].u = table[q][r].u) => r = r2
-            /\ table[q][r].u # NONE => Mem(ogroup[q]) \in valid[table[q][r].u]
+            /\ table[q][r].u # NONE => LiesIn(table[q][r].u, ogroup[q]) \in valid[table[q][r].u]
         BY DEF IndInv, Tables, Live
       <3>3. \A r2 \in Positions : table'[q][r2].u = table[q][r2].u \/ (q = o /\ r2 = p /\ table'[q][r2].u = v)
         BY DEF PinAt, Shared

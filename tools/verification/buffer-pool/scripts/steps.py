@@ -1628,6 +1628,7 @@ def check(job):
         "Stamping": "<- TraceGroups", "SlotGroup": "<- TraceSlotGroup",
         "GroupEpoch": "<- TraceGroupEpoch", "OwnerEpoch": "<- TraceOwnerEpoch",
         "GroupMemory": "<- TraceGroupMemory", "UnitRegion": "<- TraceUnitRegion",
+        "RegionMemory": "<- NoRegionMemory",
         "UnitChunk": "<- TraceUnitChunk", "GroupRegion": "<- TraceGroupRegion",
         "InitialUnits": "<- TraceRegionUnits", "Movable": "<- TraceRegionUnits", "TrialEpochs": "= {}",
         "Losable": "<- TraceEpochs",

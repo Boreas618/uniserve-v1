@@ -12,7 +12,7 @@ def show(v):
         if "#bigint" in v: return v["#bigint"]
         return "[" + ", ".join(f"{k}|->{show(x)}" for k, x in v.items()) + "]"
     return json.dumps(v) if isinstance(v, str) else str(v)
-skip = set("Units Slots HostUnits Keys Owners Groups Positions Epochs SlotGroup GroupEpoch OwnerEpoch GroupMemory UnitRegion UnitChunk GroupRegion Rules InitialUnits Movable Losable Hazards TrialEpochs MaxBatch MaxRequests MaxCopies MaxTasks #meta".split())
+skip = set("Units Slots HostUnits Keys Owners Groups Positions Epochs SlotGroup GroupEpoch OwnerEpoch GroupMemory UnitRegion RegionMemory UnitChunk GroupRegion Rules InitialUnits Movable Losable Hazards TrialEpochs MaxBatch MaxRequests MaxCopies MaxTasks #meta".split())
 s0, s1 = j["states"][-2], j["states"][-1]
 print("Eager", show(s0.get("Eager")))
 for k in sorted(s0):

@@ -132,8 +132,8 @@ id = "P8"
 file = "KvP8.tla"
 name = "Placement"
 kind = "safety"
-statement = """A copy reads a block only in a memory that holds it: a device block in its group's \
-memory, a host block on host parts that hold it; a crossing reads its block where it is valid \
+statement = """A copy reads a block only in a memory that holds it: a device block in the memory it lies in \
+for its group (its region's one memory, or the group's own), a host block on host parts that hold it; a crossing reads its block where it is valid \
 once no batch in flight writes it; an import, and another host's import through a borrow, reads \
 the blocks of a lend, which no batch in flight writes, and so does an import whose executor was \
 lost until its end is reported; a copy fills only host parts that do not hold its block."""
