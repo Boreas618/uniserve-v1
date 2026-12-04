@@ -1053,3 +1053,118 @@ fn a_reservation_raise_into_the_unheld_context_s_room_is_refused() {
     let quota = quota_of(&mut head);
     assert_eq!((quota.limit, quota.usage()), (Some(600), 380));
 }
+
+/// One quota as [`every_quota`] states it: its deployment, GPU, limit and entries.
+type Stated = (Option<String>, [u8; 16], Option<u64>, String);
+
+/// Every quota the server states, of every deployment and GPU, as an operator reads them, in a
+/// fixed order.
+fn every_quota(operator: &mut Client) -> Vec<Stated> {
+    let mut quotas: Vec<_> = operator
+        .usage(Vec::new())
+        .unwrap()
+        .quotas
+        .into_iter()
+        .map(|quota| {
+            (
+                quota.deployment.clone(),
+                quota.gpu,
+                quota.limit,
+                format!("{:?}", quota.reservations),
+            )
+        })
+        .collect();
+    quotas.sort();
+    quotas
+}
+
+/// The quotas the server states as storages are created, mapped by a successor epoch, put,
+/// released and retired equal the quotas an exec's next image counts afresh from the ledger it
+/// restores: what the server keeps as the ledger changes is what a count of every storage
+/// states.
+#[test]
+fn quotas_kept_through_changes_equal_a_count_afresh() {
+    use crate::server::stand_in_program;
+
+    let mut server = with_stand_in();
+    let mut operator = Client::connect(&server.socket, Role::Operator).unwrap();
+    // The quotas the server kept, checked against those its next image counts afresh.
+    fn checked(server: &mut Running, operator: &mut Client, stage: &str) -> Vec<Stated> {
+        let kept = every_quota(operator);
+        server.exec(Some(stand_in_program()));
+        assert_eq!(kept, every_quota(operator), "{stage}");
+        kept
+    }
+
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    head.publish(vec![1]).unwrap();
+
+    // Epoch 1 publishes weights, a KV cache segment and a buffer, and holds an allocation it has
+    // not put, which counts under its scope and epoch at the size the stand-in made it.
+    let mut first = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    first
+        .reserve(GPU, 1000, Some(900), vec![(Item::Process, 100)])
+        .unwrap();
+    let storages = [memfd(&[1; 4]), memfd(&[2; 4]), memfd(&[3; 4])];
+    publish(
+        &mut first,
+        vec![
+            tensor(key(1), "weights", 0, 0, Sharing::Shared),
+            tensor(key(2), "values#0/0", 1, 0, Sharing::Private),
+            tensor(key(3), "buffer", 2, 0, Sharing::Private),
+        ],
+        &[
+            (device(200, None), storages[0].as_fd()),
+            (device(50, segment(1, 0)), storages[1].as_fd()),
+            (device(20, None), storages[2].as_fd()),
+        ],
+    )
+    .unwrap();
+    let (unput, _, _) = first.allocate(device(3, None).location, 3, None).unwrap();
+    let created = checked(&mut server, &mut operator, "created");
+    assert!(!created.is_empty());
+
+    // Epoch 2 maps the weights and the segment, which its epoch then holds with epoch 1's, and
+    // publishes a segment of its own; epoch 1 puts its allocation.
+    head.claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut second = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+    second.get(vec![key(1)], Mode::Read, Vec::new()).unwrap();
+    second.get(vec![key(2)], Mode::Standby, Vec::new()).unwrap();
+    let own = memfd(&[4; 4]);
+    publish(
+        &mut second,
+        vec![tensor(key(4), "values#0/1", 0, 0, Sharing::Private)],
+        &[(device(30, segment(2, 0)), own.as_fd())],
+    )
+    .unwrap();
+    first
+        .put(
+            vec![unput],
+            vec![tensor(key(5), "scratch", 0, 0, Sharing::Private)],
+        )
+        .unwrap();
+    let mapped = checked(&mut server, &mut operator, "mapped by the successor");
+    assert_ne!(mapped, created);
+
+    // Epoch 2 holds an allocation of its own when the commit ends epoch 1: its processes end
+    // and the claim retires it, which releases what only it retained and leaves epoch 2 the
+    // segment and the weights.
+    second.allocate(device(4, None).location, 4, None).unwrap();
+    first
+        .reserve(GPU, 1000, Some(900), vec![(Item::Process, 0)])
+        .unwrap();
+    first.close().unwrap();
+    head.claim(Claimant::Head, 2, vec![scope("text", 0)], vec![1])
+        .unwrap();
+    let committed = checked(&mut server, &mut operator, "committed");
+    assert_ne!(committed, mapped);
+
+    // Epoch 2's process ends with its allocation not put.
+    second.close().unwrap();
+    let ended = checked(&mut server, &mut operator, "the successor's process ended");
+    assert_ne!(ended, committed);
+}

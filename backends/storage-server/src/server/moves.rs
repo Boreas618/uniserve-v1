@@ -282,7 +282,7 @@ impl Server {
     ) {
         let (source, target) = (copy.source(), copy.target());
         let observed = record.bytes;
-        self.storages.insert(target, Backing { record, descriptor });
+        self.back(target, Backing { record, descriptor });
         let Some(deployment) = self
             .moves
             .active

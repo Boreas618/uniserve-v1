@@ -22,25 +22,209 @@
 //! - The Transfer Server's staging, and its CUDA context while it holds the context on the GPU,
 //!   against every quota of the GPU.
 //!
+//! The storage part is kept as the storages change ([`Tally`]), not counted per answer: a host
+//! holds hundreds of thousands of tensors, and every worker, the Transfer Server and the daemon's
+//! status sampler ask for quotas while the engines serve. The ledger notes each storage its
+//! changes touch ([`DeviceStorage::take_changed`]), and the server recounts those alone after
+//! each input, so an answer costs its entries and the processes' reservations.
+//!
 //! The limit of a deployment's quota is `⌊total × fraction⌋` of the whole GPU, which its workers
 //! state with their reservations; while two epochs that state different fractions hold storage
 //! on the GPU, the smaller limit holds.
 //!
 //! [`Request::Quota`]: ::storage::protocol::Request::Quota
 //! [`Request::Usage`]: ::storage::protocol::Request::Usage
+//! [`DeviceStorage::take_changed`]: hlse_core::device_storage::DeviceStorage::take_changed
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ::storage::protocol::{ErrorKind, Item, Quota, Reservation, STAGING_BYTES, Scope, Segment};
 use hlse_core::device_storage::{
-    DeploymentId, ItemId, LocationId, Refusal, ScopeId, StorageHolder, StorageState, TensorAccess,
+    DeploymentId, ItemId, LocationId, ProcId, Refusal, ScopeId, StorageHolder, StorageId,
+    StorageState, TensorAccess,
 };
 
 use super::Server;
 use super::ledger::{item_id, item_of, refused};
 use crate::ClientId;
 
+/// One entry of a quota's storages: its item, the scope that alone holds it (`None` when several
+/// do), the epochs that hold it, and the segment of a cache segment. Ordered as a quota states
+/// its entries.
+type Entry = (Item, Option<Scope>, Vec<u64>, Option<Segment>);
+
+/// The storages of every quota, by entry, as the ledger's storages stand: what
+/// [`Server::quotas`] states of them without visiting a storage or a tensor.
+///
+/// Each storage of the ledger is counted once, under the quota of its owner at its location and
+/// the entry its tensors and its allocation's process give it ([`Server::place`]). The entries
+/// sum the bytes of the storages counted under them; an entry no storage is counted under is
+/// gone, as it is from a count of the ledger.
+#[derive(Default)]
+pub(super) struct Tally {
+    /// Where each storage of the ledger is counted.
+    counted: HashMap<StorageId, Place>,
+    /// The entries of each quota by `(owner, location)`: their bytes and how many storages they
+    /// count.
+    quotas: BTreeMap<(DeploymentId, LocationId), BTreeMap<Entry, (u64, usize)>>,
+    /// The storages counted under the scope and epoch of the process whose allocation (not put
+    /// yet) they are, by process: they move to another entry when the ledger forgets the process
+    /// ([`Server::count_changes`]), which changes no storage.
+    held: BTreeMap<ProcId, BTreeSet<StorageId>>,
+}
+
+/// Where one storage is counted.
+pub(super) struct Place {
+    quota: (DeploymentId, LocationId),
+    entry: Entry,
+    /// The size its creator observed.
+    bytes: u64,
+    /// The process whose allocation it is, while the ledger knows the process and the storage
+    /// holds no tensor yet.
+    holder: Option<ProcId>,
+}
+
+impl Tally {
+    /// Counts `storage` at `place`, where it was not counted.
+    fn add(&mut self, storage: StorageId, place: Place) {
+        let sum = self
+            .quotas
+            .entry(place.quota)
+            .or_default()
+            .entry(place.entry.clone())
+            .or_default();
+        // The ledger keeps the bytes of a quota's storages within u64 (`bytes[(d, g)]`), and an
+        // entry's are part of them.
+        sum.0 += place.bytes;
+        sum.1 += 1;
+        if let Some(holder) = place.holder {
+            self.held.entry(holder).or_default().insert(storage);
+        }
+        self.counted.insert(storage, place);
+    }
+
+    /// Stops counting `storage`, wherever it was counted.
+    fn remove(&mut self, storage: StorageId) {
+        let Some(place) = self.counted.remove(&storage) else {
+            return;
+        };
+        if let Some(entries) = self.quotas.get_mut(&place.quota) {
+            if let Some(sum) = entries.get_mut(&place.entry) {
+                sum.0 -= place.bytes;
+                sum.1 -= 1;
+                if sum.1 == 0 {
+                    entries.remove(&place.entry);
+                }
+            }
+            if entries.is_empty() {
+                self.quotas.remove(&place.quota);
+            }
+        }
+        if let Some(holder) = place.holder
+            && let Some(storages) = self.held.get_mut(&holder)
+        {
+            storages.remove(&storage);
+            if storages.is_empty() {
+                self.held.remove(&holder);
+            }
+        }
+    }
+}
+
 impl Server {
+    /// Where storage `id` of the ledger is counted, as it stands: under the quota of its owner
+    /// at its location, as read-only weights, a cache segment, or other exclusive storage, held
+    /// by the scopes and epochs that retain its tensors, or by the process an allocation not put
+    /// yet is for. `None` for a storage the ledger does not hold.
+    fn place(&self, id: StorageId) -> Option<Place> {
+        let storage = self.ledger.storage(id)?;
+        let segment = self
+            .storages
+            .get(&id)
+            .and_then(|backing| backing.record.segment);
+        let mut shared = false;
+        let mut retainers: BTreeSet<(ScopeId, u64)> = BTreeSet::new();
+        for (key, location) in self.ledger.storage_tensors(id) {
+            if let Some(tensor) = self.ledger.tensor(*key, *location) {
+                shared |= tensor.access == TensorAccess::Shared;
+                retainers.extend(
+                    tensor
+                        .retainers
+                        .iter()
+                        .map(|(_, scope, epoch)| (*scope, *epoch)),
+                );
+            }
+        }
+        let mut holder = None;
+        if let StorageState::Allocating(StorageHolder::Proc(proc_id))
+        | StorageState::Allocated(StorageHolder::Proc(proc_id)) = storage.state
+            && let Some(process) = self.ledger.proc(proc_id)
+        {
+            retainers.insert((process.identity.scope, process.epoch));
+            holder = Some(proc_id);
+        }
+        let item = match (shared, segment) {
+            (true, _) => Item::Weights,
+            (false, Some(_)) => Item::CacheSegment,
+            (false, None) => Item::Exclusive,
+        };
+        let scopes: BTreeSet<ScopeId> = retainers.iter().map(|(scope, _)| *scope).collect();
+        let scope = match scopes.iter().collect::<Vec<_>>().as_slice() {
+            [only] => self.names.scope(**only).cloned(),
+            _ => None,
+        };
+        let epochs: BTreeSet<u64> = retainers.iter().map(|(_, epoch)| *epoch).collect();
+        Some(Place {
+            quota: (storage.owner, storage.location),
+            entry: (
+                item,
+                scope,
+                epochs.into_iter().collect(),
+                segment.filter(|_| item == Item::CacheSegment),
+            ),
+            bytes: storage.size,
+            holder,
+        })
+    }
+
+    /// Counts storage `id` where it stands now ([`Self::place`]), or no more once the ledger
+    /// released it.
+    pub(super) fn count(&mut self, id: StorageId) {
+        self.tally.remove(id);
+        if let Some(place) = self.place(id) {
+            self.tally.add(id, place);
+        }
+    }
+
+    /// Recounts what the ledger's last inputs changed: each storage it noted
+    /// ([`DeviceStorage::take_changed`]), once however many of its tensors changed, and the
+    /// allocations of each process it forgot, which no longer count under that process's scope
+    /// and epoch.
+    ///
+    /// [`DeviceStorage::take_changed`]: hlse_core::device_storage::DeviceStorage::take_changed
+    pub(super) fn count_changes(&mut self) {
+        let mut changed: BTreeSet<StorageId> = self.ledger.take_changed().into_iter().collect();
+        for (proc_id, storages) in &self.tally.held {
+            if self.ledger.proc(*proc_id).is_none() {
+                changed.extend(storages.iter().copied());
+            }
+        }
+        for id in changed {
+            self.count(id);
+        }
+    }
+
+    /// Counts every storage of the ledger afresh and has the ledger note its changes from now
+    /// on: at the server's start, and once an exec restored the ledger from its image.
+    pub(super) fn count_all(&mut self) {
+        self.tally = Tally::default();
+        let storages: Vec<StorageId> = self.ledger.list_storages().map(|(id, _)| *id).collect();
+        for id in storages {
+            self.count(id);
+        }
+        self.ledger.track_changes();
+    }
+
     /// The quotas of `gpus` (every GPU when empty) of `deployment` (every deployment when
     /// `None`), as the ledger counts them: each storage once, at the size its creator observed,
     /// under its deployment, each process's reservation (the largest of its scope, epoch and
@@ -78,62 +262,22 @@ impl Server {
         };
         let selected_deployment =
             |id: DeploymentId| deployment.is_none_or(|name| name == self.names.deployment(id));
-        type Entry = (Item, Option<Scope>, Vec<u64>, Option<Segment>);
         let mut usage: BTreeMap<(Option<DeploymentId>, LocationId), BTreeMap<Entry, u64>> =
             BTreeMap::new();
 
-        // Each storage once, under its owner: read-only weights, a cache segment, or other
-        // exclusive storage, held by the scopes and epochs that retain its tensors, or by the
-        // process an allocation not put yet is for.
-        for (id, storage) in self.ledger.list_storages() {
-            if !selected_deployment(storage.owner) || selected_gpu(storage.location).is_none() {
+        // Each storage once, under its owner, as the tally keeps them.
+        let owner = deployment.map(|name| self.names.find_deployment(name));
+        for (&(of, location), entries) in &self.tally.quotas {
+            if owner.is_some_and(|owner| owner != Some(of)) || selected_gpu(location).is_none() {
                 continue;
             }
-            let segment = self
-                .storages
-                .get(id)
-                .and_then(|backing| backing.record.segment);
-            let mut shared = false;
-            let mut retainers: BTreeSet<(ScopeId, u64)> = BTreeSet::new();
-            for (key, location) in self.ledger.storage_tensors(*id) {
-                if let Some(tensor) = self.ledger.tensor(*key, *location) {
-                    shared |= tensor.access == TensorAccess::Shared;
-                    retainers.extend(
-                        tensor
-                            .retainers
-                            .iter()
-                            .map(|(_, scope, epoch)| (*scope, *epoch)),
-                    );
-                }
-            }
-            if let StorageState::Allocating(StorageHolder::Proc(holder))
-            | StorageState::Allocated(StorageHolder::Proc(holder)) = storage.state
-                && let Some(process) = self.ledger.proc(holder)
-            {
-                retainers.insert((process.identity.scope, process.epoch));
-            }
-            let item = match (shared, segment) {
-                (true, _) => Item::Weights,
-                (false, Some(_)) => Item::CacheSegment,
-                (false, None) => Item::Exclusive,
-            };
-            let scopes: BTreeSet<ScopeId> = retainers.iter().map(|(scope, _)| *scope).collect();
-            let scope = match scopes.iter().collect::<Vec<_>>().as_slice() {
-                [only] => self.names.scope(**only).cloned(),
-                _ => None,
-            };
-            let epochs: BTreeSet<u64> = retainers.iter().map(|(_, epoch)| *epoch).collect();
-            let entry = (
-                item,
-                scope,
-                epochs.into_iter().collect(),
-                segment.filter(|_| item == Item::CacheSegment),
+            usage.insert(
+                (Some(of), location),
+                entries
+                    .iter()
+                    .map(|(entry, &(bytes, _))| (entry.clone(), bytes))
+                    .collect(),
             );
-            *usage
-                .entry((Some(storage.owner), storage.location))
-                .or_default()
-                .entry(entry)
-                .or_default() += storage.size;
         }
 
         // Each scope and epoch's reservation of an item, the largest of its processes' and of

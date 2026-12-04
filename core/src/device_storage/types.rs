@@ -814,6 +814,15 @@ pub struct DeviceStorage {
     pub(crate) sessions: Vec<(SessionId, (HeadId, bool))>,
     pub(crate) next_storage: u64,
     pub(crate) outputs: FifoQueue<Output>,
+    /// Whether the ledger notes the storages its changes touch in `changed`: a backend that keeps
+    /// figures derived from the storages and their tensors turns it on
+    /// ([`DeviceStorage::track_changes`]); off, `changed` stays empty.
+    pub(crate) tracking: bool,
+    /// The storages whose record, or the record of a tensor in them, changed since the backend
+    /// last took them ([`DeviceStorage::take_changed`]), a storage once per change. Every change
+    /// of a tensor or a storage goes through the ledger's helpers (`ledger`), which note it here;
+    /// nothing the machine decides reads it.
+    pub(crate) changed: Vec<StorageId>,
 }
 
 } // verus!

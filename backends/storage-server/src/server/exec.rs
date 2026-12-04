@@ -578,6 +578,7 @@ impl Server {
             next_part: handoff.next_part,
             ledger,
             names: handoff.names,
+            tally: super::quota::Tally::default(),
             peers,
             allocating: BTreeMap::new(),
             totals: handoff.totals.into_iter().collect(),
@@ -603,6 +604,9 @@ impl Server {
             settings: handoff.settings.clone(),
             node,
         };
+        // The quotas' storages are counted from the restored ledger, whose changes are noted
+        // from here on.
+        server.count_all();
         server.watch_pools(handoff.settings.server.buffer_pool_trace.clone());
         // The trace goes on in a new file, whose first record is the state the server resumed
         // with.

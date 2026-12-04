@@ -403,4 +403,19 @@ impl DeviceStorage {
     pub fn transfer_reservations(&self) -> &[((LocationId, ItemId), u64)] {
         &self.ts_reservations
     }
+
+    /// Starts noting the storages each later change touches, for [`Self::take_changed`]: a
+    /// backend that keeps figures derived from the storages and their tensors calls it once, with
+    /// those figures counted from the ledger as it stands.
+    pub fn track_changes(&mut self) {
+        self.tracking = true;
+    }
+
+    /// The storages changed since the last call (or since [`Self::track_changes`]): each storage
+    /// added, resized, given another state or taken out, and the storage of each tensor put,
+    /// changed or taken out, in the order of the changes, a storage once per change. A storage
+    /// named here may no longer be in the ledger. Empty while changes are not tracked.
+    pub fn take_changed(&mut self) -> Vec<StorageId> {
+        std::mem::take(&mut self.changed)
+    }
 }

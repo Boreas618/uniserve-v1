@@ -477,6 +477,9 @@ impl Server {
     pub(super) fn take(&mut self, input: Input) -> Answer {
         self.trace_input(&input);
         self.ledger.take(input);
+        // The quotas' storages are recounted before any output is carried out: carrying one out
+        // may feed the ledger an input of its own, and answer from the quotas.
+        self.count_changes();
         // Every output of this input is drained before any is carried out: carrying one out
         // may feed the ledger an input of its own, whose outputs follow these.
         let outputs = machine::drain(&mut self.ledger);
@@ -503,6 +506,13 @@ impl Server {
         } else {
             Answer::Moves(moves)
         }
+    }
+
+    /// Keeps `backing` for the ledger's storage `storage` and counts the storage again: its
+    /// record states the KV cache segment it is for, which its quota entry names.
+    pub(super) fn back(&mut self, storage: StorageId, backing: Backing) {
+        self.storages.insert(storage, backing);
+        self.count(storage);
     }
 
     /// Takes an input that reports how an output ended, whose own answer is the ledger's alone:
