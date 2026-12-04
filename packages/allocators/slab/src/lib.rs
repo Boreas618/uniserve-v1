@@ -37,15 +37,34 @@
 //! - for each size, a tree of maxima over the slabs whose root is the fullest run with a vacant
 //!   slot, ties to the highest first slab (the run the scan keeps last), and the vacant slots of
 //!   all its runs;
-//! - a bitset of the free slabs and their count, searched a word at a time for the lowest free
-//!   window, and the fewest slabs side by side a search found no window of, so pages of a size
-//!   that finds no room walk the bitset once until a slab is freed, not once each;
+//! - a tree over the slabs of the free slabs side by side at each node's ends and within it
+//!   ([`Gaps`]), down one path of which the lowest window of free slabs for a new run is found,
+//!   below or past a window a migration empties, whether or not one exists, and which a run made
+//!   or given up changes by one rewrite of the levels above its slabs;
 //! - while a migration ranks the windows it may empty, a heap of them by their live bytes, from
-//!   which it takes only the windows ranked before the one it empties. A window whose runs are
-//!   each one slab is judged before any page moves, by counting the vacant slots of each size and
-//!   the free slabs outside it, which tells exactly whether its trial would fail; when no such
-//!   window can fit, the migration knows it without judging any. Any other window's trial whose
-//!   pages do not all find a slot is undone from a record of what it changed.
+//!   which it takes only the windows ranked before the one it empties, each at most once: one
+//!   that could not be emptied leaves the ranking, as the room outside it only shrinks while the
+//!   migration empties others ([`Windows`]);
+//! - per size, the vacant slots of all its runs and the free slabs of the arena, from which a
+//!   window is judged by its contents before any page moves: its pages of each size need
+//!   `⌈(pages − vacant outside) / slots⌉` new runs outside it, which either take free slabs
+//!   outside it or show that it cannot be emptied ([`Mirror::prepare`]);
+//! - while a migration judges windows, the runs of each span the arena's gaps hold, read once a
+//!   window it empties: a window whose runs of some span exceed what the gaps outside it hold
+//!   cannot be emptied, which the gaps it meets tell without making a run ([`Mirror::holds`]).
+//!
+//! A migration's work is then bounded by its input. For each size it makes room for, it ranks
+//! the arena's windows once (a sliding sum over the slabs) and judges each window at most once,
+//! by one read of its slabs and the gaps it meets. Only a window whose runs of each span the
+//! gaps outside it hold has those runs made, each found by two descents of the free slabs' tree
+//! and recorded by one rewrite above its slabs; runs of several spans share the gaps, so such a
+//! window may still find one short, and its runs are then given up. A window has its pages
+//! placed only once its runs are made, which empties it unless slots of a size lie vacant past a
+//! bounded arena's end, each page by the trees above at `O(log slabs)` and one adjustment of the
+//! span of windows that hold its slot; each window emptied reads the arena's gaps once. So the
+//! work grows with the arena's slabs times a window's span and with the pages it moves, never
+//! with the product of the windows it judges and the windows it empties, nor with the pages of a
+//! window that cannot be emptied, nor with a walk of the arena for each page it places.
 //!
 //! The indexes cover the arena's slabs, so they are built when a call first names an arena,
 //! extended when its bytes change, and rebuilt whole when the arena grows past a power of two of
@@ -198,17 +217,205 @@ fn bits_in(word: usize, range: &Range<usize>) -> u64 {
     ones << (from - first)
 }
 
-/// Bit `i` set where bits `i..i + span` of `word` are all set, within the word (`span <= 64`).
-fn starts_of(word: u64, span: usize) -> u64 {
-    let mut starts = word;
-    let mut covered = 1;
-    while covered < span {
-        let step = covered.min(span - covered);
-        starts &= starts >> step;
-        covered += step;
+/// The free slabs side by side at the start and end of a range of slabs, and the most anywhere
+/// in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Gap {
+    prefix: usize,
+    suffix: usize,
+    longest: usize,
+}
+
+impl Gap {
+    /// A range of `width` slabs, all free or none.
+    fn of(free: bool, width: usize) -> Self {
+        let free = if free { width } else { 0 };
+
+        Self {
+            prefix: free,
+            suffix: free,
+            longest: free,
+        }
     }
 
-    starts
+    /// The range of two side by side of `width` slabs each, `low` first.
+    fn joined(low: Self, high: Self, width: usize) -> Self {
+        Self {
+            prefix: if low.prefix == width {
+                width + high.prefix
+            } else {
+                low.prefix
+            },
+            suffix: if high.suffix == width {
+                width + low.suffix
+            } else {
+                high.suffix
+            },
+            longest: low.longest.max(high.longest).max(low.suffix + high.prefix),
+        }
+    }
+}
+
+/// The free slabs of an arena as a tree over its slabs, each node the [`Gap`] of the slabs below
+/// it: the lowest window of `span` free slabs within a range is found down one path of the tree
+/// from the nodes that cover the range, `O(log slabs)` whatever the free slabs' pattern; a
+/// slab's change rewrites one path, and a run's slabs the levels above them once. A search that
+/// walked the free slabs would cost the arena's slabs each time it finds no window, which a
+/// migration's trial of every window it ranks asks.
+#[derive(Debug)]
+struct Gaps {
+    /// The leaves: the arena's slabs rounded up to a power of two; a leaf past them is no free
+    /// slab.
+    leaves: usize,
+    /// Node 1 is the root, node `i`'s children are `2i` and `2i + 1`, leaf `index` is node
+    /// `leaves + index`.
+    nodes: Vec<Gap>,
+}
+
+impl Gaps {
+    /// The tree over the slabs whose freedom `free` states, of which there are `slabs`.
+    fn new(slabs: usize, free: impl Fn(usize) -> bool) -> Self {
+        let leaves = slabs.next_power_of_two();
+        let mut nodes = vec![Gap::default(); 2 * leaves];
+        for index in 0..slabs {
+            nodes[leaves + index] = Gap::of(free(index), 1);
+        }
+        let mut gaps = Self { leaves, nodes };
+        for node in (1..leaves).rev() {
+            gaps.nodes[node] = gaps.join(node);
+        }
+
+        gaps
+    }
+
+    /// The slabs below node `node`.
+    fn width(&self, node: usize) -> usize {
+        self.leaves >> node.ilog2()
+    }
+
+    /// The first slab below node `node`.
+    fn first(&self, node: usize) -> usize {
+        (node << (self.leaves.ilog2() - node.ilog2())) - self.leaves
+    }
+
+    /// Node `node`'s gap from its children's.
+    fn join(&self, node: usize) -> Gap {
+        let width = self.width(2 * node);
+        Gap::joined(self.nodes[2 * node], self.nodes[2 * node + 1], width)
+    }
+
+    /// Slab `index` is free, or not.
+    fn set(&mut self, index: usize, free: bool) {
+        let mut node = self.leaves + index;
+        self.nodes[node] = Gap::of(free, 1);
+
+        // A node whose gap stays leaves every node above it as it was.
+        while node > 1 {
+            node /= 2;
+            let gap = self.join(node);
+            if self.nodes[node] == gap {
+                break;
+            }
+            self.nodes[node] = gap;
+        }
+    }
+
+    /// Slabs `range` are free or not as `free` states each, rewriting the nodes above them
+    /// level by level: `O(range + log slabs)` for the slabs of a run, where one change at a
+    /// time would rewrite a path for each of them.
+    fn set_range(&mut self, range: Range<usize>, free: impl Fn(usize) -> bool) {
+        let end = range.end.min(self.leaves);
+        if range.start >= end {
+            return;
+        }
+        for index in range.start..end {
+            self.nodes[self.leaves + index] = Gap::of(free(index), 1);
+        }
+
+        // The nodes above the leaves, a level at a time, cover the range's ancestors.
+        let (mut low, mut high) = (self.leaves + range.start, self.leaves + end - 1);
+        while low > 1 {
+            (low, high) = (low / 2, high / 2);
+            for node in low..=high {
+                self.nodes[node] = self.join(node);
+            }
+        }
+    }
+
+    /// The most free slabs side by side anywhere.
+    fn longest(&self) -> usize {
+        self.nodes[1].longest
+    }
+
+    /// The first slab of the lowest window of `span` free slabs side by side within `range`.
+    ///
+    /// The nodes that cover `range`, lowest first, are read with the free slabs carried from the
+    /// end of the ones before: a window that starts in the carried slabs ends in the node's
+    /// prefix, and one that lies inside a node is found by descending it, to the left child
+    /// whenever that holds one and else to the two children's meeting gap or the right child.
+    fn lowest(&self, span: usize, range: Range<usize>) -> Option<usize> {
+        let end = range.end.min(self.leaves);
+        if span == 0 || range.start >= end || self.longest() < span {
+            return None;
+        }
+
+        // The nodes covering `range`, at most one a level on each side: those of its low side
+        // come in order as the climb finds them, those of its high side in reverse.
+        let mut covering = [0usize; 2 * usize::BITS as usize];
+        let (mut lows, mut highs) = (0, covering.len());
+        let (mut low, mut high) = (self.leaves + range.start, self.leaves + end);
+        while low < high {
+            if low % 2 == 1 {
+                covering[lows] = low;
+                lows += 1;
+                low += 1;
+            }
+            if high % 2 == 1 {
+                high -= 1;
+                highs -= 1;
+                covering[highs] = high;
+            }
+            low /= 2;
+            high /= 2;
+        }
+
+        let mut carried = 0;
+        let nodes = covering[..lows].iter().chain(&covering[highs..]).copied();
+        for node in nodes {
+            let width = self.width(node);
+            let gap = self.nodes[node];
+            if carried + gap.prefix >= span {
+                return Some(self.first(node) - carried);
+            }
+            if gap.longest >= span {
+                return Some(self.descend(node, span));
+            }
+            carried = if gap.prefix == width {
+                carried + width
+            } else {
+                gap.suffix
+            };
+        }
+
+        None
+    }
+
+    /// The first slab of the lowest window of `span` free slabs that lies below node `node`,
+    /// whose gap holds one.
+    fn descend(&self, mut node: usize, span: usize) -> usize {
+        while node < self.leaves {
+            let (low, high) = (self.nodes[2 * node], self.nodes[2 * node + 1]);
+            if low.longest >= span {
+                node *= 2;
+            } else if low.suffix + high.prefix >= span {
+                return self.first(2 * node + 1) - low.suffix;
+            } else {
+                node = 2 * node + 1;
+            }
+        }
+
+        node - self.leaves
+    }
 }
 
 /// What a migration's trial of a window changed in a mirror, in order.
@@ -231,10 +438,16 @@ enum Change {
 /// lower is filed again under its live bytes, and every window judged is then the one of the
 /// fewest live bytes among those not yet judged.
 ///
-/// A migration frees nothing, so a window it judged unable to be emptied without a trial
-/// (a run crosses its edge, a held page keeps a slab, or its pages cannot all find a slot of a
-/// one-slab size) stays so until the migration ends, and leaves the ranking for good; a window
-/// whose trial failed is filed again for the next window the migration empties.
+/// A window judged once leaves the ranking for good, whether it was judged unable to be emptied
+/// from its contents (a run crosses its edge, a held page keeps a slab, or the runs its pages
+/// need find no free slabs outside it) or its trial failed. A migration frees nothing: a page it
+/// moves keeps its slot until the base releases it, and each window it empties takes vacant slots
+/// and free slabs outside it, a run it makes giving its size no more slots than the free slabs it
+/// takes would have held. The room outside a window judged before therefore only shrinks, and
+/// judging it again would spend the migration's work for every window it empties on the windows
+/// that could not be emptied before it. Each window is judged at most once in a migration, which
+/// bounds the migration's work by the arena's windows rather than by their product with the
+/// windows it empties.
 #[derive(Debug)]
 struct Windows {
     span: usize,
@@ -263,21 +476,20 @@ impl Windows {
         // sum.
         let live: Vec<u64> = (0..count).map(|index| mirror.live(index)).collect();
         let mut sum: u64 = live[..span].iter().sum();
-        let mut ranked = Vec::with_capacity(last + 1);
+        windows.sums.reserve(last + 1);
         for first in 0..=last {
             if first > 0 {
                 sum = sum - live[first - 1] + live[first + span - 1];
             }
-            let apart = taken
-                .iter()
-                .all(|window| first + span <= window.start || first >= window.end);
-            windows.sums.push(apart.then_some(sum));
-            if apart {
-                ranked.push(Reverse((sum, first)));
-            }
+            windows.sums.push(Some(sum));
         }
-        // A heap made of them at once, without sorting them.
-        windows.ranked = BinaryHeap::from(ranked);
+        // The windows that overlap one taken leave, each taken window clearing the windows over
+        // its own slabs; the rest make a heap at once, without sorting them.
+        for window in taken {
+            windows.take(window);
+        }
+        let ranked = (0..=last).filter_map(|first| Some(Reverse((windows.sums[first]?, first))));
+        windows.ranked = ranked.collect();
 
         windows
     }
@@ -315,11 +527,22 @@ impl Windows {
     }
 }
 
-/// A migration's trial of a window: the changes it made, and the ranking its taken slots keep
-/// current.
+/// A migration's trial of a window: the changes it made, the runs it made that no page took
+/// yet, and the ranking its taken slots keep current.
 struct Trial<'a> {
     changes: Vec<Change>,
+    /// The heads of the runs made for the window's pages before any moved ([`Mirror::prepare`]),
+    /// in the order they were made, each until its first page takes a slot.
+    made: Vec<usize>,
     windows: &'a mut Windows,
+}
+
+/// The pages of one class the runs inside a window hold, and the slots vacant in those runs.
+#[derive(Clone, Copy, Debug)]
+struct Inside {
+    class: usize,
+    pages: u64,
+    vacant: u64,
 }
 
 /// The runs of one size that have a vacant slot, as a tree of maxima over the arena's slabs:
@@ -449,12 +672,8 @@ struct Mirror {
     free: Vec<u64>,
     /// The free slabs before `end`.
     unused: usize,
-    /// The fewest slabs side by side that no window of free slabs before `end` is known to hold,
-    /// or `usize::MAX` while none is known: a search that walked the whole bitset and found no
-    /// window of `span` free slabs records `span` here, and every later search for `span` or
-    /// more answers at once. Taking slabs only narrows the windows, so the fact stands until a
-    /// slab becomes free ([`Self::set_free`]), which forgets it.
-    short: usize,
+    /// The free slabs before `end` as runs side by side, which a new run's slabs are found in.
+    gaps: Gaps,
     /// The runs of each slot size the arena has held, in the order the sizes came: an arena
     /// holds pages of a few sizes, which a search of this list finds sooner than a map would.
     classes: Vec<Class>,
@@ -479,7 +698,7 @@ impl Mirror {
             end: count,
             free,
             unused: count,
-            short: usize::MAX,
+            gaps: Gaps::new(count, |_| true),
             classes: Vec::new(),
             pinned: BTreeMap::new(),
         };
@@ -517,9 +736,11 @@ impl Mirror {
         let before = self.slabs.len();
         self.slabs.resize(count, Slab::Free);
         self.free.resize(count.div_ceil(64), 0);
-        for index in before..count {
-            self.set_free(index, true);
+        if self.gaps.leaves < count {
+            let free = &self.free;
+            self.gaps = Gaps::new(count, |index| free[index / 64] >> (index % 64) & 1 == 1);
         }
+        self.set_free_run(before..count, true);
 
         // Each size's tree of open runs covers the new slabs, where its runs may start.
         for class in &mut self.classes {
@@ -548,12 +769,34 @@ impl Mirror {
         if free {
             *word |= bit;
             self.unused += 1;
-            // A slab freed may join others into a window the last failed search did not find.
-            self.short = usize::MAX;
         } else {
             *word &= !bit;
             self.unused -= 1;
         }
+        self.gaps.set(index, free);
+    }
+
+    /// Marks slabs `range` free or not, as [`Self::set_free`] does each, with one rewrite of the
+    /// free slabs' tree for all of them ([`Gaps::set_range`]).
+    fn set_free_run(&mut self, range: Range<usize>, free: bool) {
+        for index in range.clone() {
+            let free = free && index < self.end;
+            let bit = 1u64 << (index % 64);
+            let word = &mut self.free[index / 64];
+            if (*word & bit != 0) == free {
+                continue;
+            }
+            if free {
+                *word |= bit;
+                self.unused += 1;
+            } else {
+                *word &= !bit;
+                self.unused -= 1;
+            }
+        }
+        let words = &self.free;
+        self.gaps
+            .set_range(range, |index| words[index / 64] >> (index % 64) & 1 == 1);
     }
 
     fn run_at(&self, head: usize) -> &Run {
@@ -598,7 +841,7 @@ impl Mirror {
     fn room(&self, size: u64, bytes: u64, enough: u64) -> u64 {
         let mut room = self.class_of(size, bytes).map_or(0, |class| class.vacant);
         let span = span_of(size);
-        if room >= enough || span == 0 || span >= self.short {
+        if room >= enough || span == 0 || span > self.gaps.longest() {
             return room.min(enough);
         }
         let slots = span as u64 * SLAB / size;
@@ -657,11 +900,10 @@ impl Mirror {
         let run = Run::new(size, bytes, span, class);
         self.classes[class].vacant += u64::from(run.slots);
         self.slabs[head] = Slab::Head(run);
-        self.set_free(head, false);
         for index in head + 1..head + span {
             self.slabs[index] = Slab::Tail { head };
-            self.set_free(index, false);
         }
+        self.set_free_run(head..head + span, false);
     }
 
     /// Frees the slabs of the run at `head`, whose slots hold no page.
@@ -671,8 +913,8 @@ impl Mirror {
         self.classes[class].vacant -= u64::from(vacant);
         for index in head..head + span {
             self.slabs[index] = Slab::Free;
-            self.set_free(index, true);
         }
+        self.set_free_run(head..head + span, true);
     }
 
     /// Marks slot `slot` of the run at `head` as holding a page, or as vacant, and keeps its
@@ -692,59 +934,77 @@ impl Mirror {
         }
     }
 
-    /// The lowest first slab of `span` free slabs side by side outside `skip`.
-    ///
-    /// A search that finds no window walks the whole bitset, `slabs / 64` words, which is the
-    /// arena's work and not a page's: when the free slabs lie apart (single slabs left between
-    /// runs as pages of many sizes come and go), every page of a size whose runs span more slabs
-    /// than any window would walk it again, and a call of thousands of such pages would spend
-    /// the arena's walk on each of them. The search records the span it failed for
-    /// ([`Mirror::short`]), so a call walks the bitset once for each span it finds no room for,
-    /// until a slab is freed.
-    fn first_free(&mut self, span: usize, skip: &Range<usize>) -> Option<usize> {
-        // No window of `span` free slabs anywhere: none outside `skip` either.
-        if span == 0 || span >= self.short {
-            return None;
+    /// The free slabs side by side from slab `index` up, `index` itself first: 0 when it is not
+    /// free.
+    fn free_from(&self, index: usize) -> usize {
+        let (mut at, mut count) = (index, 0);
+        while at < self.slabs.len() {
+            let offset = at % 64;
+            let ones = ((self.free[at / 64] >> offset).trailing_ones() as usize).min(64 - offset);
+            count += ones;
+            at += ones;
+            if ones < 64 - offset {
+                break;
+            }
         }
 
-        // The free slabs outside `skip` bound every run of them, which settles a full arena at
-        // once.
-        let skipped: usize = (skip.start / 64..skip.end.div_ceil(64).min(self.free.len()))
-            .map(|word| (self.free[word] & bits_in(word, skip)).count_ones() as usize)
-            .sum();
-        if self.unused - skipped < span {
-            return None;
+        count
+    }
+
+    /// The free slabs side by side that end just below slab `index`: 0 when the slab below it is
+    /// not free.
+    fn free_below(&self, index: usize) -> usize {
+        let (mut at, mut count) = (index, 0);
+        while at > 0 {
+            let offset = (at - 1) % 64;
+            let ones = ((self.free[(at - 1) / 64] << (63 - offset)).leading_ones() as usize)
+                .min(offset + 1);
+            count += ones;
+            at -= ones;
+            if ones < offset + 1 {
+                break;
+            }
         }
 
-        // `carried`: the free slabs side by side that end where the word starts.
-        let mut carried = 0;
-        for (index, &word) in self.free.iter().enumerate() {
-            let word = word & !bits_in(index, skip);
-            if word == u64::MAX {
-                carried += 64;
-                if carried >= span {
-                    return Some(index * 64 + 64 - carried);
-                }
-                continue;
-            }
-            if carried + word.trailing_ones() as usize >= span {
-                return Some(index * 64 - carried);
-            }
-            if span <= 64 {
-                let starts = starts_of(word, span);
-                if starts != 0 {
-                    return Some(index * 64 + starts.trailing_zeros() as usize);
-                }
-            }
-            carried = word.leading_ones() as usize;
+        count
+    }
+
+    /// The first free slab at or past slab `index`.
+    fn next_free(&self, index: usize) -> Option<usize> {
+        let mut word = index / 64;
+        let mut bits = self.free.get(word)? & (u64::MAX << (index % 64));
+        while bits == 0 {
+            word += 1;
+            bits = *self.free.get(word)?;
         }
 
-        // The walk saw every free slab: with nothing skipped, no window of `span` or more
-        // exists until a slab is freed.
-        if skip.is_empty() {
-            self.short = span;
+        Some(word * 64 + bits.trailing_zeros() as usize)
+    }
+
+    /// The runs of each span of `spans` the arena's free slabs hold, a gap of `length` free
+    /// slabs side by side holding `⌊length / span⌋`: the runs of that span new runs could take,
+    /// lowest gap first, were no window skipped. One walk of the free slabs.
+    fn capacities(&self, spans: &[usize]) -> Vec<(usize, u64)> {
+        let mut capacities: Vec<(usize, u64)> = spans.iter().map(|&span| (span, 0)).collect();
+        let mut at = 0;
+        while let Some(start) = self.next_free(at) {
+            let length = self.free_from(start);
+            for (span, runs) in &mut capacities {
+                *runs += (length / *span) as u64;
+            }
+            at = start + length;
         }
-        None
+
+        capacities
+    }
+
+    /// The lowest first slab of `span` free slabs side by side outside `skip`: below it, or
+    /// past it, since a window that overlaps it is not outside it. Two descents of the free
+    /// slabs' tree ([`Gaps::lowest`]), whatever the arena's slabs and however they lie apart.
+    fn first_free(&self, span: usize, skip: &Range<usize>) -> Option<usize> {
+        let below = self.gaps.lowest(span, 0..skip.start);
+
+        below.or_else(|| self.gaps.lowest(span, skip.end..self.end))
     }
 
     /// A `size`-byte slot for a page of `bytes` in a run that lies outside `skip`: the fullest run
@@ -761,7 +1021,17 @@ impl Mirror {
         let fullest = self
             .class_of(size, bytes)
             .and_then(|class| class.open.fullest(span, skip, self.end));
-        let head = match fullest {
+        // Once no open run has room, a run the trial made for this size takes the page, as it
+        // would had the trial made it at this page.
+        let mut made = || {
+            let trial = trial.as_deref_mut()?;
+            let made = trial.made.iter().position(|&head| {
+                let run = self.run_at(head);
+                run.size == size && run.bytes == bytes
+            })?;
+            Some(trial.made.remove(made))
+        };
+        let head = match fullest.or_else(&mut made) {
             Some(head) => head,
             None => {
                 let head = self.first_free(span, skip)?;
@@ -827,24 +1097,13 @@ impl Mirror {
         Some(pages)
     }
 
-    /// Whether the pages of `window` all find a slot of their size outside it, when that can be
-    /// told without a trial: `None` when a run crosses the window's edge or a held page keeps a
-    /// slab of it (the window cannot be emptied, as [`Self::pages_in`] states); `Some(None)` when
-    /// a run inside it spans more than one slab, which only a trial tells.
-    ///
-    /// A page of a one-slab size takes a vacant slot of an open run of its size outside the
-    /// window, else makes a run of its size in any free slab outside it, which then serves the
-    /// pages of its size after it. So the pages of each size beyond its vacant slots outside the
-    /// window need one free slab per run's slots, whatever their order, and the trial fails
-    /// exactly when those exceed the free slabs outside the window.
-    fn fits(&self, window: &Range<usize>) -> Option<Option<bool>> {
-        // Each class inside the window, up to `SIZES` of them: its pages, its vacant slots there
-        // and a run's slots. A window of more classes is left to its trial.
-        const SIZES: usize = 8;
-        let mut inside = [(0usize, 0u64, 0u64, 0u32); SIZES];
-        let mut sizes = 0;
+    /// The pages of each class the runs inside `window` hold with their vacant slots, into
+    /// `inside`, and the free slabs inside it; `None` when a run crosses the window's edge or a
+    /// held page keeps a slab of it, so the window cannot be emptied by moving whole pages out.
+    /// One read of the window's slabs.
+    fn contents(&self, window: &Range<usize>, inside: &mut Vec<Inside>) -> Option<usize> {
+        inside.clear();
         let mut unused = 0;
-        let mut single = true;
         for index in window.clone() {
             match &self.slabs[index] {
                 Slab::Free => unused += 1,
@@ -858,43 +1117,153 @@ impl Mirror {
                     if index + run.span > window.end {
                         return None;
                     }
-                    single &= run.span == 1;
                     let vacant = u64::from(run.slots - run.live);
-                    match inside[..sizes]
-                        .iter_mut()
-                        .find(|(class, ..)| *class == run.class)
-                    {
-                        Some((_, pages, slots, _)) => {
-                            *pages += u64::from(run.live);
-                            *slots += vacant;
+                    match inside.iter_mut().find(|held| held.class == run.class) {
+                        Some(held) => {
+                            held.pages += u64::from(run.live);
+                            held.vacant += vacant;
                         }
-                        None if sizes < SIZES => {
-                            inside[sizes] = (run.class, u64::from(run.live), vacant, run.slots);
-                            sizes += 1;
-                        }
-                        None => single = false,
+                        None => inside.push(Inside {
+                            class: run.class,
+                            pages: u64::from(run.live),
+                            vacant,
+                        }),
                     }
                 }
             }
         }
-        if !single {
-            return Some(None);
+
+        Some(unused)
+    }
+
+    /// Whether the gaps outside `window` hold the runs of each span `needs` names, each span on
+    /// its own: a gap of `length` free slabs side by side holds `⌊length / span⌋` of them, lowest
+    /// gap first, and a gap the window meets holds only those of its parts below and past the
+    /// window, which is all a new run outside the window may take ([`Self::first_free`]). The
+    /// gaps the window meets are read from `capacities`, the arena's runs of each span, so the
+    /// answer costs the window's slabs, not the arena's. Runs of several spans share the gaps,
+    /// so a window this holds for may still find its runs short when they are made.
+    fn holds(
+        &self,
+        window: &Range<usize>,
+        needs: &[(usize, u64)],
+        capacities: &[(usize, u64)],
+    ) -> bool {
+        // The gaps that meet the window, as their first slab and length.
+        let mut met: Vec<(usize, usize)> = Vec::new();
+        let mut at = window.start;
+        while let Some(first) = self.next_free(at).filter(|&first| first < window.end) {
+            let start = if first == window.start {
+                first - self.free_below(first)
+            } else {
+                first
+            };
+            let length = first - start + self.free_from(first);
+            met.push((start, length));
+            at = start + length;
         }
 
-        let runs: u64 = inside[..sizes]
-            .iter()
-            .map(|&(class, pages, vacant, slots)| {
-                let outside = self.classes[class].vacant - vacant;
-                pages.saturating_sub(outside).div_ceil(u64::from(slots))
-            })
-            .sum();
-        Some(Some(runs <= (self.unused - unused) as u64))
+        needs.iter().all(|&(span, needed)| {
+            let Some(&(_, total)) = capacities.iter().find(|(of, _)| *of == span) else {
+                return true;
+            };
+            let outside = met.iter().fold(total, |runs, &(start, length)| {
+                let below = window.start.saturating_sub(start).min(length);
+                let past = (start + length).saturating_sub(window.end).min(length);
+                runs - (length / span) as u64 + (below / span + past / span) as u64
+            });
+            needed <= outside
+        })
+    }
+
+    /// Makes, outside `window`, the runs its pages need beyond the vacant slots of their sizes
+    /// there, in the order a move of its pages one after another would make them, recording each
+    /// in `trial`; `false`, with the runs made so far left in `trial` to undo, when a run finds no
+    /// free slabs, or when the runs need more free slabs than lie outside the window.
+    ///
+    /// A page takes a vacant slot of an open run of its size outside the window, and makes a
+    /// run at the lowest free slabs outside it only when none has room, which then serves the
+    /// pages of its size after it. The runs the window's pages need are therefore known from
+    /// the counts alone, `runs = ⌈(pages − vacant outside) / slots⌉` a size, and a window that
+    /// cannot be emptied is judged by making at most those runs, without moving a page: never
+    /// by moving its pages and undoing them, a cost of every page the window holds for each
+    /// window judged. The window's runs are read in slab order and a size's next run is made
+    /// where its pages read so far pass the room it has, so the runs lie where the moves would
+    /// have made them. For a window whose runs are each one slab, any free slab holds a run, and
+    /// the count of free slabs outside it decides exactly.
+    fn prepare(
+        &mut self,
+        window: &Range<usize>,
+        (inside, unused): (&mut [Inside], usize),
+        capacities: &[(usize, u64)],
+        trial: &mut Trial<'_>,
+    ) -> bool {
+        // Each size's room outside the window, which `pages` then counts down as its runs are
+        // read; the free slabs the runs it needs take, and the runs of each span.
+        let mut slabs = 0;
+        let mut needs: Vec<(usize, u64)> = Vec::new();
+        for held in inside.iter_mut() {
+            let class = &self.classes[held.class];
+            let outside = class.vacant - held.vacant;
+            let runs = held
+                .pages
+                .saturating_sub(outside)
+                .div_ceil(u64::from(class.slots));
+            slabs += runs as usize * class.span;
+            held.vacant = outside;
+            match needs.iter_mut().find(|(span, _)| *span == class.span) {
+                Some((_, needed)) => *needed += runs,
+                None => needs.push((class.span, runs)),
+            }
+        }
+        if slabs > self.unused - unused {
+            return false;
+        }
+        if slabs == 0 {
+            return true;
+        }
+        if !self.holds(window, &needs, capacities) {
+            return false;
+        }
+
+        let mut index = window.start;
+        while index < window.end {
+            let Slab::Head(run) = &self.slabs[index] else {
+                index += 1;
+                continue;
+            };
+            let (class, live, span) = (run.class, u64::from(run.live), run.span);
+            index += span;
+
+            // `contents` counted every run of the window by its class.
+            let Some(held) = inside.iter_mut().find(|held| held.class == class) else {
+                return false;
+            };
+            let mut live = live;
+            while live > held.vacant {
+                live -= held.vacant;
+                let (size, bytes, span, slots) = {
+                    let class = &self.classes[class];
+                    (class.size, class.bytes, class.span, class.slots)
+                };
+                let Some(head) = self.first_free(span, window) else {
+                    return false;
+                };
+                self.make(head, size, bytes, span);
+                trial.changes.push(Change::Made(head));
+                trial.made.push(head);
+                held.vacant = u64::from(slots);
+            }
+            held.vacant -= live;
+        }
+
+        true
     }
 
     /// Whether no window of one slab can be emptied, which a walk of the windows would judge
     /// every window to learn. Such a window that is no run's is skipped, and one that holds a
     /// one-slab run fits exactly when a free slab, or a run's worth of slots of its size, is
-    /// vacant outside it ([`Self::fits`]): with no free slab and no one-slab size whose vacant
+    /// vacant outside it ([`Self::prepare`]): with no free slab and no one-slab size whose vacant
     /// slots fill a run, none fits.
     fn stuck(&self) -> bool {
         self.unused == 0
@@ -905,33 +1274,48 @@ impl Mirror {
     }
 
     /// Empties the window of `windows` that holds the fewest live bytes, by moving its pages to
-    /// free slots of their sizes outside it; `None` when no window can be emptied.
+    /// free slots of their sizes outside it; `None` when no window can be emptied. Every window
+    /// judged before the one emptied, which could not be emptied, leaves the ranking
+    /// ([`Windows`]).
     fn empty_window(&mut self, windows: &mut Windows) -> Option<(Range<usize>, Vec<Move>)> {
         let span = windows.span;
         if span == 1 && self.stuck() {
             return None;
         }
 
-        // The windows whose trial failed, which stay candidates of the next window emptied.
-        let mut failed = Vec::new();
-        let emptied = loop {
-            let Some(ranked) = windows.next() else {
-                break None;
-            };
-            let window = ranked.1..ranked.1 + span;
-            let fits = match self.fits(&window) {
-                None | Some(Some(false)) => continue,
-                Some(fits) => fits,
-            };
-            let Some(pages) = self.pages_in(&window) else {
+        // The runs of each multi-slab span the arena's gaps hold, which the windows judged here
+        // read: a trial that fails leaves the gaps as they were.
+        let mut spans: Vec<usize> = self
+            .classes
+            .iter()
+            .map(|class| class.span)
+            .filter(|&span| span > 1)
+            .collect();
+        spans.sort_unstable();
+        spans.dedup();
+        let capacities = self.capacities(&spans);
+
+        let mut inside = Vec::new();
+        loop {
+            let (_, first) = windows.next()?;
+            let window = first..first + span;
+            let Some(unused) = self.contents(&window, &mut inside) else {
                 continue;
             };
 
-            // Every page to a slot outside the window; a window whose pages do not all find
-            // one leaves the mirror as it was.
+            // The runs the window's pages need outside it first, then every page to a slot
+            // outside it; a window that cannot be emptied leaves the mirror as it was.
             let mut trial = Trial {
                 changes: Vec::new(),
+                made: Vec::new(),
                 windows: &mut *windows,
+            };
+            if !self.prepare(&window, (&mut inside, unused), &capacities, &mut trial) {
+                self.undo(trial);
+                continue;
+            }
+            let Some(pages) = self.pages_in(&window) else {
+                unreachable!("a window whose contents were read holds whole runs");
             };
             let mut moves: Vec<Move> = Vec::with_capacity(pages.len());
             for (page, size) in &pages {
@@ -944,18 +1328,12 @@ impl Mirror {
                 });
             }
             if moves.len() == pages.len() {
-                break Some((window, moves));
+                return Some((window, moves));
             }
-            debug_assert!(
-                fits.is_none(),
-                "a window judged to fit has its trial succeed"
-            );
+            // Only a size whose vacant slots lie partly in runs past a bounded arena's end,
+            // which no page takes, has less room than its count: its page found none.
             self.undo(trial);
-            failed.push(Reverse(ranked));
-        };
-        windows.ranked.extend(failed);
-
-        emptied
+        }
     }
 
     /// Records a page the base held before the allocator named the arena: in the run of pages of

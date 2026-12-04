@@ -20,7 +20,10 @@
 //! pool states every place its arenas hold with the first question to a new instance, which
 //! replaces what the host learned. A fault of the deployment's allocator (a trap, exhausted fuel,
 //! an answer the interface does not allow) makes the built-in one answer from then on, and the
-//! pool is told a new instance answers (`Request::Instance`).
+//! pool is told a new instance answers (`Request::Instance`). A fault of the built-in one, when
+//! the deployment registers no allocator or after it fell back, has nothing below it: a fresh
+//! instance of the same module would be asked the same question within the same fuel, so the
+//! fault is the call's answer.
 //!
 //! An instance learns the pages an arena holds once, the first time it names the arena. The pool
 //! also states them when the queue pair takes the lease of an arena two epochs share (a
@@ -204,8 +207,6 @@ pub(super) struct Allocator {
     contexts: Vec<Option<usize>>,
     /// The tiers the deployment registered, by their number on the wire.
     tiers: Vec<String>,
-    /// Whether the deployment's allocator faulted and the built-in one answers.
-    pub(super) fell_back: bool,
     /// Whether the serving instance was called since it was made: it may have learned the pages
     /// of the arenas it named, which a later statement of the pool's may change.
     called: bool,
@@ -260,7 +261,6 @@ impl Allocator {
             fuel,
             contexts,
             tiers: Vec::new(),
-            fell_back: false,
             called: false,
             indexed: BTreeMap::new(),
             unstarted: BTreeMap::new(),
@@ -434,9 +434,13 @@ impl Allocator {
 
         let method = if migrate { "migrate" } else { "allocate" };
         let items = asked.len();
+        // Whether the built-in allocator serves the call, read before it: a fault ends the
+        // deployment's registration, and the built-in one has nothing below it to answer in its
+        // place.
+        let builtin = self.uses_builtin();
         let answer = match self.ask(&asked, migrate) {
             Ok(answer) => answer,
-            Err(fault) if !self.fell_back => {
+            Err(fault) if !builtin => {
                 tracing::warn!(%fault, method, items, "the deployment's allocator faulted: the built-in one answers");
                 self.fall_back()?;
                 answers.push(runtime::Request::Instance);
@@ -551,6 +555,7 @@ impl Allocator {
     fn deallocate(&mut self, pages: Vec<Page>) -> Result<Vec<runtime::Request>, Fault> {
         let items = pages.len();
         let named: BTreeSet<u32> = pages.iter().map(|page| page.arena).collect();
+        let builtin = self.uses_builtin();
         let deallocated = self.call::<_, ()>(
             hlse::abi::allocator::DEALLOCATE,
             &(pages,),
@@ -559,7 +564,7 @@ impl Allocator {
         );
         match deallocated {
             Ok(()) => Ok(Vec::new()),
-            Err(fault) if !self.fell_back => {
+            Err(fault) if !builtin => {
                 tracing::warn!(%fault, method = "deallocate", items, "the deployment's allocator faulted: the built-in one answers");
                 self.fall_back()?;
                 Ok(vec![runtime::Request::Instance])
@@ -586,6 +591,7 @@ impl Allocator {
     ) -> Result<(Option<Vec<u64>>, Vec<runtime::Request>), Fault> {
         let items = sizes.len();
         let named: BTreeSet<u32> = sizes.iter().map(|size| size.arena).collect();
+        let builtin = self.uses_builtin();
         let counted = self.call::<_, Vec<u64>>(
             hlse::abi::allocator::ROOM,
             &(sizes.to_vec(),),
@@ -594,7 +600,7 @@ impl Allocator {
         );
         let (counted, answers) = match counted {
             Ok(counted) => (counted, Vec::new()),
-            Err(fault) if !self.fell_back => {
+            Err(fault) if !builtin => {
                 tracing::warn!(%fault, method = "room", items, "the deployment's allocator faulted: the built-in one answers");
                 self.fall_back()?;
                 (Vec::new(), vec![runtime::Request::Instance])
@@ -785,7 +791,6 @@ impl Allocator {
     fn fall_back(&mut self) -> Result<(), Fault> {
         self.registry = instance((&self.builtins, None), &self.host, &self.records, self.fuel)?;
         self.module = None;
-        self.fell_back = true;
         self.called = false;
         self.indexed.clear();
         self.unstarted.clear();
@@ -953,7 +958,6 @@ mod tests {
             matches!(placed[..], [Some(offset)] if offset >= ARENA - SLAB && offset + PAGE <= ARENA),
             "the page lies in the free slab: {placed:?}"
         );
-        assert!(!allocator.fell_back);
     }
 
     /// An instance that answered learns no page another queue pair's allocator placed or freed
@@ -977,7 +981,6 @@ mod tests {
             .expect("the built-in allocator answers");
 
         assert_eq!(offsets(taken_back), [Some(3 * PAGE)]);
-        assert!(!allocator.fell_back);
     }
 
     /// The pages of one request of Qwen3.6-35B-A3B on one GPU over `blocks` blocks of 64
@@ -1050,7 +1053,6 @@ mod tests {
             .expect("the built-in allocator is told");
 
         assert!(answers.is_empty(), "no new instance answers: {answers:?}");
-        assert!(!allocator.fell_back);
     }
 
     /// A target's arena on one GPU of a TP4 deployment of Qwen3.6-35B-A3B grows after the epoch
@@ -1112,7 +1114,6 @@ mod tests {
             );
             assert!(offsets(answers).iter().all(Option::is_some));
         }
-        assert!(!allocator.fell_back);
 
         // A relaunched engine's allocator names the grown arena for the first time.
         let mut relaunched = built_in(FULL * SLAB);
@@ -1228,7 +1229,6 @@ mod tests {
                 );
             }
         }
-        assert!(!allocator.fell_back);
     }
 
     /// A shortage over one GPU's arena of four slabs, each holding one page of 1 MiB beside a
@@ -1281,7 +1281,6 @@ mod tests {
             placed.iter().all(Option::is_some),
             "every vacant slot takes a page: {placed:?}"
         );
-        assert!(!allocator.fell_back);
     }
 
     /// The pool starts the move a shortage's migration names: its destination holds the page from
@@ -1310,7 +1309,6 @@ mod tests {
             !placed.contains(&Some(to.offset)),
             "no page lands on the destination: {placed:?}"
         );
-        assert!(!allocator.fell_back);
     }
 
     /// An empty periodic `migrate(&[])` on the built-in `slab` allocator returns no moves without
@@ -1336,7 +1334,6 @@ mod tests {
             }]
         );
         assert!(!allocator.called);
-        assert!(!allocator.fell_back);
 
         // Place a page via Wasmtime (`called` becomes true), then receive a new `held` snapshot
         // on an empty migrate (e.g. shared arena lease handover): the instance resets and the
@@ -1365,6 +1362,5 @@ mod tests {
             .answer((4, false), &[demand(64 * 1024)], None, |_| None)
             .expect("allocation after lease handover");
         assert_eq!(offsets(next), vec![Some(128 * 1024)]);
-        assert!(!allocator.fell_back);
     }
 }
