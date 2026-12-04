@@ -289,11 +289,9 @@ impl Phases {
                 }
                 ActiveForm::Epoch(mut t) => {
                     target_trial_record = Some((t.plan.epoch, t.generation, clone_opt_string(&t.build)));
-                    // The previous epoch is stopped for the trial unless it stays parked or
-                    // serves a part of the new requests.
-                    if u.rollback_asked.is_none() && !keep_previous_eq(t.plan.keeps, KeepPrevious::Parked)
-                        && t.plan.share == WHOLE
-                    {
+                    // The previous epoch is stopped for the trial unless it serves a part of the
+                    // new requests.
+                    if u.rollback_asked.is_none() && t.plan.share == WHOLE {
                         t.previous_stopped = true;
                         let mut ni: usize = 0;
                         while ni < u.nodes.len()
@@ -478,8 +476,8 @@ impl Phases {
     }
 
     /// The trial of an epoch update moves on (`Updater.tla` `ProgressTrial`): the previous epoch
-    /// drains once the share is whole, is stopped once drained unless it stays parked, and a
-    /// commit asked meanwhile is made once it drained and no lost target is being started again.
+    /// drains once the share is whole and is stopped once drained, and a commit asked meanwhile
+    /// is made once it drained and no lost target is being started again.
     pub(super) fn progress_trial(&mut self, now_ns: u64)
         requires
             old(self).wf(),
@@ -525,7 +523,7 @@ impl Phases {
                     }
                 }
                 let drained = t.draining && t.drained.len() == u.nodes.len();
-                if drained && !t.previous_stopped && !keep_previous_eq(t.plan.keeps, KeepPrevious::Parked) {
+                if drained && !t.previous_stopped {
                     t.previous_stopped = true;
                     let mut ni: usize = 0;
                     while ni < u.nodes.len()

@@ -73,13 +73,11 @@ pub struct EngineCounts {
 }
 
 /// What the previous epoch keeps during its successor's trial
-/// (`update_config.previous_epoch`).
+/// (`update_config.previous_epoch`). Its processes always exit: its successor's
+/// targets settle only once they did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreviousEpoch {
-    /// Its processes, communicators, graph storage, weights and the KV cache
-    /// its successor maps: a rollback resumes it at once.
-    Parked,
     /// Its weights (and the KV cache its successor maps): a rollback starts
     /// its processes again, which bind them.
     Weights,

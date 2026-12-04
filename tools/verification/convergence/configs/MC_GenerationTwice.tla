@@ -13,7 +13,7 @@ Node(l, h) == [launch |-> l, host |-> h, head |-> l, layout |-> "A", epoch |-> 1
 Update(n, nodes) ==
     [k |-> "apply", n |-> n, form |-> "generation", digest |-> "target" \o ToString(n), se |-> 1,
      nodes |-> nodes, tmods |-> "m" \o ToString(n + 1), te |-> 0, launches |-> << >>,
-     keeps |-> "parked", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
+     keeps |-> "weights", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
      bystanders |-> << >>, source |-> FALSE, standbys |-> << >>, replicas |-> << >>, rhosts |-> << >>]
 
 MC_Plan == << Update(1, << Node(1, 1) >>), Update(2, << Node(1, 1), Node(2, 2) >>) >>

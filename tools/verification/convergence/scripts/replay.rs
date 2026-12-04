@@ -300,7 +300,7 @@ fn active(m: &ActiveModel) -> J {
             ("weightsKept", J::Arr(Vec::new())),
             ("relaunchDue", J::Arr(Vec::new())),
             ("claimed", J::Bool(false)),
-            ("keeps", s("parked")),
+            ("keeps", s("weights")),
             ("recompute", J::Bool(false)),
             ("complete", J::Bool(false)),
             ("share", J::Int(u64::from(WHOLE))),
@@ -759,7 +759,6 @@ fn parse_launch(v: &JVal) -> TargetLaunch {
 
 fn parse_keeps(v: &str) -> KeepPrevious {
     match v {
-        "parked" => KeepPrevious::Parked,
         "weights" => KeepPrevious::Weights,
         "host" => KeepPrevious::Host,
         other => panic!("unknown keeps {other:?}"),

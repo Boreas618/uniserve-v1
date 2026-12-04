@@ -197,8 +197,8 @@ impl Deployment {
     }
 
     /// The epoch form's target: epoch [`TARGET`], started from `launches`,
-    /// with the previous epoch parked, the default drain and the layout
-    /// unchanged.
+    /// with the previous epoch keeping its weights, the default drain and the
+    /// layout unchanged.
     fn switch(&self, launches: Vec<(proto::config::EngineArgs, Vec<u64>)>) -> EpochSwitch {
         let mut record = self.epochs.get(SERVING).expect("the serving record");
         record.generation = None;
@@ -213,7 +213,7 @@ impl Deployment {
             epoch: TARGET,
             record,
             launches,
-            keeps: PreviousEpoch::Parked,
+            keeps: PreviousEpoch::Weights,
             recompute: false,
             drain: Duration::from_secs_f64(UpdateConfig::default().drain_s),
             complete: false,
@@ -365,6 +365,33 @@ impl Deployment {
                     .done(|now_ns| relaunch.failed(reason.to_owned(), now_ns)),
             }
         }
+    }
+
+    /// Plays the owner of every previous-epoch engine the update asks to start again: each starts
+    /// on [`HOST`] at the launch generation `started` names for the launch it replaces. Returns
+    /// the launches started, in the order asked.
+    fn relaunch_all(&mut self, started: impl Fn(u64) -> u64) -> Vec<u64> {
+        let mut launches = Vec::new();
+        for relaunch in self.updater.relaunches() {
+            let launch = started(relaunch.launch());
+            self.engines.start_controlled(HOST, launch, BUILD);
+            self.updater.done(|now_ns| relaunch.started(launch, now_ns));
+            launches.push(launch);
+        }
+        launches
+    }
+
+    /// The engines the update asked their nodes to stop, each once, in the order first asked:
+    /// the trial stops the previous epoch once it drained and the commit stops it again, so which
+    /// engines were stopped, not how often, is what an update states.
+    fn stopped(&self) -> Vec<Option<u64>> {
+        let mut stopped = Vec::new();
+        for launch in self.engines.stops() {
+            if !stopped.contains(&launch) {
+                stopped.push(launch);
+            }
+        }
+        stopped
     }
 
     /// The phases updates entered since the last call, in order.
@@ -632,7 +659,7 @@ fn a_failed_preparation_abandons_the_update_and_nothing_changed() {
 #[test]
 fn a_target_that_does_not_start_abandons_the_update_as_a_failed_preparation() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
     deployment
         .updater
         .apply(update)
@@ -944,12 +971,12 @@ fn a_switch_to_files_that_process_requests_otherwise_drains_completely() {
 /// epoch's module set and the engine it succeeds, and switches once it
 /// parked: the target is promoted first, and new requests go to it from its
 /// `Serving`; then the serving engine drains beside it, with the deadline
-/// `update_config.drain_s` states. The trial keeps the previous epoch parked,
-/// and a commit stops it and retires its storage.
+/// `update_config.drain_s` states. The trial stops the previous epoch once it
+/// drained and keeps its weights, and a commit retires its storage.
 #[test]
 fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
     deployment
         .updater
         .apply(update)
@@ -1002,22 +1029,22 @@ fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
         })]
     );
 
-    // Trial: the previous epoch is kept parked.
+    // Trial: the drained previous epoch is stopped, and keeps its weights.
     assert_eq!(deployment.entered(), ["preparing", "switching", "trial"]);
     assert_eq!(deployment.record(TARGET).status, EpochState::Trial);
     assert_eq!(deployment.record(TARGET).generation, Some(1));
     assert_eq!(deployment.record(TARGET).config.executable, BUILD);
-    assert!(deployment.engines.stops().is_empty());
+    assert_eq!(deployment.engines.stops(), vec![Some(PREVIOUS)]);
     let status = deployment.status();
     assert_eq!(status["phase"], "trial");
-    assert_eq!(status["previous_epoch_kept"], "parked");
+    assert_eq!(status["previous_epoch_kept"], "weights");
     assert!(status["switch_ms"].is_number());
 
     assert!(deployment.updater.commit().is_some());
     deployment.run();
     assert_eq!(deployment.entered(), ["committed"]);
     assert_eq!(deployment.record(TARGET).status, EpochState::Serving);
-    assert_eq!(deployment.engines.stops(), vec![Some(PREVIOUS)]);
+    assert_eq!(deployment.stopped(), vec![Some(PREVIOUS)]);
     let retiring = deployment
         .engines
         .claims()
@@ -1223,7 +1250,7 @@ fn stopping(launch: u64) -> impl Fn(&Seen) -> bool {
 /// way. Nothing grows the target before the commit but what the drain gives back.
 #[test]
 fn a_commit_grows_the_target_into_what_the_previous_epochs_release_freed() {
-    for keeps in [PreviousEpoch::Parked, PreviousEpoch::Host] {
+    for keeps in [PreviousEpoch::Weights, PreviousEpoch::Host] {
         for across in [true, false] {
             let mut deployment = Deployment::new(Refusals::default());
             let mut switch = deployment.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
@@ -1317,20 +1344,25 @@ fn a_commit_grows_each_target_world_once_through_its_scheduler_node() {
 }
 
 /// A rollback ends by stopping the target and retiring its storage, and the previous epoch,
-/// which serves again, is then sent `Grow` to grow into what that freed: a parked one at its own
-/// launch generation, and one its owner started again at the launch generation it serves at.
+/// which serves again, is then sent `Grow` to grow into what that freed: one the rollback reached
+/// before the trial stopped it at its own launch generation, and one its owner started again at
+/// the launch generation it serves at.
 #[test]
 fn a_rollback_grows_the_previous_epoch_into_what_the_targets_release_freed() {
     const RELAUNCHED: u64 = 12;
 
+    // The rollback is asked while the previous epoch drains, so the switch ends into it and the
+    // previous epoch, never stopped, is promoted again.
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    deployment.engines.engine(PREVIOUS).withhold();
+    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
     deployment.apply(update);
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
     deployment
         .updater
         .rollback(decision("the target responds worse"))
-        .expect("an update is on trial");
-    deployment.run();
+        .expect("an update is in flight");
+    deployment.release(PREVIOUS);
     assert_eq!(deployment.status()["phase"], "rolled_back");
     assert_eq!(
         names(&deployment.engines.received(PREVIOUS)),
@@ -1393,7 +1425,7 @@ fn the_next_update_grows_the_serving_epoch_into_what_a_dropped_epochs_release_fr
     const NEXT_SPAWNED: u64 = 11;
 
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
     deployment
         .updater
         .apply(update)

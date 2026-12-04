@@ -1404,22 +1404,17 @@ def test_a_trial_rolls_back_once_its_failed_requests_pass_the_registered_rate(
         )
 
 
-@pytest.mark.parametrize(
-    ("option", "value"),
-    [("previous_epoch", "parked"), ("share", 0.5)],
-)
 def test_an_epoch_update_refuses_a_previous_epoch_that_does_not_exit(
-    deployments: Deployments, option: str, value: Any
+    deployments: Deployments,
 ):
     """An epoch update's targets settle their memory only once the previous
-    epoch's processes exited, so an epoch update that would keep them, parked
-    for the trial (``update_config.previous_epoch = "parked"``) or serving a
-    part of the new requests beside the targets (``update_config.share``
-    below 1), is refused by name before anything starts, and the deployment
-    serves on as before.
+    epoch's processes exited, so an epoch update that would keep them
+    serving a part of the new requests beside the targets
+    (``update_config.share`` below 1) is refused by name before anything
+    starts, and the deployment serves on as before.
     """  # noqa: D205
     name = "qwen3-live-refusal"
-    options = merged(OPTIONS, {"update_config": {option: value}})
+    options = merged(OPTIONS, {"update_config": {"share": 0.5}})
     with _serve(deployments, name, options=options) as server:
         before = updates.running_engine_pids(server)
         epoch = admin.replica(server).epoch
@@ -1428,7 +1423,7 @@ def test_an_epoch_update_refuses_a_previous_epoch_that_does_not_exit(
         refused = admin.change(server, updates.epoch_change(1))
         reason = refused.refused or refused.output
         assert refused.code != 0, refused.output
-        assert f"update_config.{option}" in reason, reason
+        assert "update_config.share" in reason, reason
 
         assert updates.running_engine_pids(server) == before
         assert admin.replica(server).epoch == epoch

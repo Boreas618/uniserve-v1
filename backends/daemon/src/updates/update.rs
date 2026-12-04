@@ -382,7 +382,6 @@ pub(crate) fn epoch_state_to_status(state: EpochState) -> core::EpochStatus {
 
 pub(crate) fn keep_to_previous(keep: core::KeepPrevious) -> PreviousEpoch {
     match keep {
-        core::KeepPrevious::Parked => PreviousEpoch::Parked,
         core::KeepPrevious::Weights => PreviousEpoch::Weights,
         core::KeepPrevious::Host => PreviousEpoch::Host,
     }
@@ -390,7 +389,6 @@ pub(crate) fn keep_to_previous(keep: core::KeepPrevious) -> PreviousEpoch {
 
 pub(crate) fn previous_to_keep(prev: PreviousEpoch) -> core::KeepPrevious {
     match prev {
-        PreviousEpoch::Parked => core::KeepPrevious::Parked,
         PreviousEpoch::Weights => core::KeepPrevious::Weights,
         PreviousEpoch::Host => core::KeepPrevious::Host,
     }
@@ -585,7 +583,8 @@ pub(crate) fn snapshot_to_report(
             }
         })
         .collect();
-    let epoch_form = snap.is_epoch.then(|| EpochSwitchReport {
+    // An epoch update's snapshot, and only one, states what its previous epoch keeps.
+    let epoch_form = snap.kept.map(|kept| EpochSwitchReport {
         build: snap.build.clone().or(build_fallback).unwrap_or_default(),
         engines: EngineCounts {
             serving: snap.serving_count,
@@ -593,7 +592,7 @@ pub(crate) fn snapshot_to_report(
         },
         drain_s: snap.drain_ms as f64 / 1000.0,
         shrink: snap.shrink,
-        previous_epoch_kept: snap.kept.map_or(PreviousEpoch::Parked, keep_to_previous),
+        previous_epoch_kept: keep_to_previous(kept),
         host_refused: snap.host_refused.clone(),
         moved_to_host_bytes: snap.moved_bytes,
     });
@@ -739,7 +738,7 @@ pub(crate) fn spec_model_json(spec: &core::UpdateSpec, queued_retire: &[u64]) ->
         "nodes": spec.nodes.iter().map(core_node_json).collect::<Vec<_>>(),
         "tmods": spec.target_modules,
         "source": spec.has_package_source,
-        "te": 0, "launches": [], "keeps": "parked", "recompute": false, "complete": false,
+        "te": 0, "launches": [], "keeps": "weights", "recompute": false, "complete": false,
         "share": core::WHOLE, "relaunch": false,
         "tlayouts": [], "retire": sorted(queued_retire), "bystanders": [], "standbys": [],
         "replicas": [], "rhosts": [],
@@ -832,7 +831,7 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
         "te": 0, "launches": [], "targets": [], "build": "", "parked": [], "tserving": [],
         "draining": false, "drained": [], "tdraining": false, "tleft": [], "texited": [],
         "prevStopped": false, "prevExited": [], "weightsKept": [], "relaunchDue": [],
-        "claimed": false, "keeps": "parked", "recompute": false, "complete": false,
+        "claimed": false, "keeps": "weights", "recompute": false, "complete": false,
         "share": core::WHOLE, "relaunch": false, "tlost": [], "trelaunchDue": [],
         "tlayouts": [], "retire": [], "bystanders": [],
         "replicas": [], "rhosts": [], "started": [], "rfailed": false,

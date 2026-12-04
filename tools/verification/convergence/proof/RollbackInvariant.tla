@@ -2413,7 +2413,7 @@ LEMMA ProgressTrialR ==
              w1 == IF ~u.draining /\ ~Part(u) THEN DrainNodes(SetU(w, "draining", TRUE)) ELSE w
              u1 == U(w1)
              drained == u1.draining /\ u1.drained = DOMAIN u1.nodes
-             stops == drained /\ ~u1.prevStopped /\ u1.keeps # "parked"
+             stops == drained /\ ~u1.prevStopped
              w2 == IF stops THEN StopAll(SetU(w1, "prevStopped", TRUE), u1.nodes) ELSE w1
              w3 == SetU(w2, "commitAsked", FALSE)
   <1>a. {"draining", "prevStopped", "commitAsked"} \subseteq UFields \ (SeqUFields \cup TrackedU)
@@ -3273,7 +3273,7 @@ LEMMA ProgressSwitchR ==
   <1> DEFINE u1 == U(w1)
              asked == u1.rollbackAsked
              commit == ~asked /\ u1.commitAsked
-             stops == u.form = "epoch" /\ ~asked /\ u.keeps # "parked" /\ ~Part(u)
+             stops == u.form = "epoch" /\ ~asked /\ ~Part(u)
              w2 == IF u.form # "epoch" THEN OnRecords(w1, PreviousRecords(w1), "switched")
                    ELSE SetRec(w1, u.te, "status", "trial")
              w3 == Enter([w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.prevStopped = @ \/ stops,
