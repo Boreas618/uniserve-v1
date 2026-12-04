@@ -23,7 +23,7 @@ use crate::kernels::{
     ENGRAM_SHARDED_MAX_ROWS, EngramGate, EngramGateArgs, EngramHash, EngramHashArgs, EngramLookup,
     EngramLookupArgs, EngramLookupSource, EngramWkvPublishArgs, engram_mailbox,
     launch_engram_collect_gate, launch_engram_publish_bf16, launch_engram_wkv_publish,
-    start_engram_lookup_all, start_engram_wkv_publish,
+    start_engram_hash_lookup, start_engram_wkv_publish,
 };
 use crate::linear::BlockScaled;
 
@@ -76,22 +76,56 @@ impl Hashing {
     /// The table rows of the step's tokens `ids`: `[tokens, layers, (ngram - 1) · heads]` I32,
     /// the ids before each request's first position of the step read from [`token_history`].
     pub fn hash(&self, ids: &Tensor, positions: &Tensor, offsets: &Tensor) -> Result<Tensor> {
-        let history = token_history(self.ngram - 1, self.pad)?;
+        let history = self.history()?;
+        let mut out = self.hashes(ids.len());
+        call::<EngramHash>(self.args(ids, positions, offsets, &history, &mut out))?;
+        Ok(out)
+    }
 
+    /// The step's token history the hashes read: each row's `ngram - 1` preceding ids.
+    fn history(&self) -> Result<Tensor> {
+        token_history(self.ngram - 1, self.pad)
+    }
+
+    /// The `[tokens, layers, (ngram - 1) · heads]` I32 hashes of `tokens` rows, unwritten.
+    fn hashes(&self, tokens: usize) -> Tensor {
         let shape = self.starts.shape();
-        let mut out = Tensor::temporary(&[ids.len(), shape[0], shape[1]], DType::I32);
-        call::<EngramHash>(EngramHashArgs {
+        Tensor::temporary(&[tokens, shape[0], shape[1]], DType::I32)
+    }
+
+    /// The hash operator's operands for the step's `ids` and their `history`, writing `out`.
+    fn args<'a>(
+        &'a self,
+        ids: &'a Tensor,
+        positions: &'a Tensor,
+        offsets: &'a Tensor,
+        history: &'a Tensor,
+        out: &'a mut Tensor,
+    ) -> EngramHashArgs<'a> {
+        EngramHashArgs {
             ids,
             positions,
             offsets,
-            history: &history,
+            history,
             map: &self.map,
             multipliers: &self.multipliers,
             primes: &self.primes,
             starts: &self.starts,
-            out: &mut out,
-        })?;
-        Ok(out)
+            out,
+        }
+    }
+
+    /// Whether [`start_engram_hash_lookup`]'s CUDA hash serves these operands: `2..=8`-grams of
+    /// the operand types [`EngramHash`]'s CUDA kernel takes.
+    fn forks(&self, ids: &Tensor, positions: &Tensor, offsets: &Tensor) -> bool {
+        (2..=8).contains(&self.ngram)
+            && ids.dtype() == DType::U32
+            && positions.dtype() == DType::I32
+            && offsets.dtype() == DType::U32
+            && self.map.dtype() == DType::I32
+            && self.multipliers.dtype() == DType::U32
+            && self.primes.dtype() == DType::I32
+            && self.starts.dtype() == DType::I32
     }
 }
 
@@ -237,7 +271,8 @@ impl Engram {
 }
 
 /// Step-scoped Engram side-stream prefetch and TP-sharded NVSwitch mailbox plan:
-/// - Before Layer 0: runs multi-layer lookup on a branch stream while Layer 0 Attention runs.
+/// - At the step start, before the embedding: starts the step's hashes and every layer's lookup
+///   as one launch on a branch stream, which runs beside the forward up to `reduce_at`.
 /// - At `reduce_at` (`first_engram_layer - 1`, between Attention and FFN): joins the lookup on
 ///   the main stream, executes one combined `lamport_all_reduce` over all Engram layers, and (for
 ///   `tokens <= ENGRAM_PREFETCH_MAX_ROWS`) starts Layer 0's zero-TMEM WKV quarter + NVSwitch
@@ -253,6 +288,9 @@ pub struct EngramPlan {
     tokens: usize,
     wkv_out: usize,
     mailbox: collective::Symmetric,
+    /// The step's hashes, written by the started hash + lookup, and the token history it reads.
+    hashes: Tensor,
+    history: Tensor,
     lookup_all: Tensor,
     q_codes: Tensor,
     q_scales: Tensor,
@@ -265,9 +303,12 @@ impl EngramPlan {
     /// returns `Ok(None)` to fall back cleanly to inline [`Engram::forward`].
     pub fn try_new(
         layers: &[(usize, &Engram)],
-        hashes: &Tensor,
-        tokens: usize,
+        hashing: &Hashing,
+        ids: &Tensor,
+        positions: &Tensor,
+        offsets: &Tensor,
     ) -> Result<Option<Self>> {
+        let tokens = ids.len();
         if tokens == 0
             || tokens > ENGRAM_SHARDED_MAX_ROWS
             || layers.is_empty()
@@ -291,8 +332,8 @@ impl EngramPlan {
             || head_dim == 0
             || !head_dim.is_multiple_of(32)
             || !wkv_in.is_multiple_of(512)
-            || hashes.dtype() != DType::I32
-            || hashes.shape()[1] != layers.len()
+            || hashing.starts.shape()[0] != layers.len()
+            || !hashing.forks(ids, positions, offsets)
         {
             return Ok(None);
         }
@@ -314,6 +355,8 @@ impl EngramPlan {
         let Some(mailbox) = engram_mailbox(Axis::Tensor, layers.len(), wkv_out)? else {
             return Ok(None);
         };
+        let hashes = hashing.hashes(tokens);
+        let history = hashing.history()?;
         let lookup_all = Tensor::temporary(&[layers.len() * tokens, wkv_in], DType::Bf16);
         let q_codes = Tensor::temporary(&[tokens, wkv_in], DType::Fp8);
         let q_scales = Tensor::temporary(&[tokens, wkv_in / 32], DType::U8);
@@ -323,6 +366,8 @@ impl EngramPlan {
             tokens,
             wkv_out,
             mailbox,
+            hashes,
+            history,
             lookup_all,
             q_codes,
             q_scales,
@@ -340,15 +385,21 @@ impl EngramPlan {
         self.tokens <= ENGRAM_PREFETCH_MAX_ROWS
     }
 
-    /// Starts the combined multi-layer lookup on a branch stream before Layer 0.
-    pub fn start_lookup<'a>(
+    /// Starts the step's hashes and the combined multi-layer lookup reading them as one launch on
+    /// a branch stream (`ids`, `positions`, `offsets`: the step's), before anything else of the
+    /// step is issued; [`Self::reduce_lookups`] follows its wait.
+    pub fn start_hash_lookup<'a>(
         &'a mut self,
         layers: &[(usize, &'a Engram)],
-        hashes: &'a Tensor,
+        hashing: &'a Hashing,
+        ids: &'a Tensor,
+        positions: &'a Tensor,
+        offsets: &'a Tensor,
     ) -> Result<Started<'a>> {
         let sources: Vec<EngramLookupSource<'a>> =
             layers.iter().map(|&(_, e)| e.lookup_source()).collect();
-        start_engram_lookup_all(hashes, &sources, &mut self.lookup_all)
+        let hash = hashing.args(ids, positions, offsets, &self.history, &mut self.hashes);
+        start_engram_hash_lookup(hash, &sources, &mut self.lookup_all)
     }
 
     /// Runs the single deterministic combined `lamport_all_reduce` over all Engram layers on the

@@ -273,6 +273,31 @@ impl BlockScaled {
         self.local_quantized(codes, a_scale, scale, groups, dtype)
     }
 
+    /// This rank's BF16 `wq_b` rows `[rows, features]` over the q-LoRA part of `q_kv`
+    /// (`[rows, >= 1280]` BF16, its first 1280 columns), normalized by `q_norm` (`eps`) and
+    /// MXFP8-quantized inside the low-latency WarpSplitK GEMM (BlockLinear op 14) with
+    /// `SplitQKvNormCommit`'s reduction tree and rounding, so the result is bitwise that of
+    /// the split's `qr` through [`Self::forward_quantized`]. Serves 1-8 rows; errors on a
+    /// non-FP8 weight (the kernel refuses other shapes).
+    pub fn forward_qnorm(&self, q_kv: &Tensor, q_norm: &Tensor, eps: f32) -> Result<Tensor> {
+        let Some(scale) = &self.scale else {
+            return Err(Error::new(
+                "forward_qnorm called on a non-FP8 BlockScaled linear",
+            ));
+        };
+        let rows = q_kv.len();
+        let mut out = Tensor::temporary(&[rows, self.features()], DType::Bf16);
+        call::<crate::kernels::BlockLinearQNorm>(crate::kernels::BlockLinearQNormArgs {
+            q_kv,
+            q_norm,
+            weight: &self.weight,
+            scale,
+            out: &mut out,
+            eps,
+        })?;
+        Ok(out)
+    }
+
     /// Local E4M3 `codes · weightᵀ` over `groups` groups using pre-quantized activations.
     pub fn forward_quantized(
         &self,

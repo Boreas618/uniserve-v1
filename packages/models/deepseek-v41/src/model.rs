@@ -1,6 +1,6 @@
 //! The model: open, declare, next, forward (target backbone + optional DSpark speculative drafter).
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 use evoserve::compute::Started;
 use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig, sample};
@@ -10,7 +10,7 @@ use layers::step::{VERIFY, greedy, next_step};
 
 use crate::attention::{Attention, Layout, Lent, MARK, PLANE_FIELDS, PLANES, Rope};
 use crate::config::Config;
-use crate::dspark::{Dspark, TARGET_LAYERS};
+use crate::dspark::{Captures, Dspark, TARGET_LAYERS};
 use crate::engram::{Engram, EngramPlan, Hashing};
 use crate::hyper::{Connection, NormQuant, Partial, Spread, Streams};
 use crate::kernels::ENGRAM_LATE_LEAD;
@@ -391,55 +391,50 @@ impl Model for DeepseekV41 {
     fn forward(&self, batch: &mut Batch<DeepseekV41State>) -> Result<Outputs> {
         let (ids, logits_rows, sampling) = (batch.ids, batch.logits, batch.sampling);
         let (positions, offsets) = (batch.positions, batch.offsets);
-        let embedded = self.embed.forward(ids)?;
-        let (tables, slots, planes) = self.place(&embedded, &mut batch.contexts.rows)?;
-        let mut h = Some(self.streams.expand(&embedded)?);
-        drop(embedded);
-
-        let mut step = Step {
-            lent: Lent {
-                positions,
-                offsets,
-                tables,
-                slots,
-                planes: RefCell::new(planes),
-            },
-            rope: &self.rope,
-            selection: None,
-            candidates: None,
-            dedup: None,
-        };
-        let hashes = match &self.hashing {
-            Some(hashing) => Some(hashing.hash(ids, positions, offsets)?),
-            None => None,
-        };
-
-        // The inputs of the drafter's target layers, each in its capture slot.
-        let mut captured: [Option<Tensor>; TARGET_LAYERS] = Default::default();
-        let mut pre = None;
-        let mut pre_input = None;
-        let mut final_normalized = None;
-
         let engram_layers: Vec<(usize, &Engram)> = self
             .blocks
             .iter()
             .enumerate()
             .filter_map(|(id, b)| b.engram.as_ref().map(|e| (id, e)))
             .collect();
-        let engram_plan = match &hashes {
-            Some(hashes) => EngramPlan::try_new(&engram_layers, hashes, ids.len())?,
+        let engram_plan = match &self.hashing {
+            Some(hashing) => EngramPlan::try_new(&engram_layers, hashing, ids, positions, offsets)?,
             None => None,
         };
 
-        if let (Some(mut plan), Some(hashes_ref)) = (engram_plan, hashes.as_ref()) {
+        // The inputs of the drafter's target layers, each in its capture slot, and `main_proj`'s
+        // MXFP8 input, whose third of each capture is quantized as soon as it is captured.
+        let held: [OnceCell<Tensor>; TARGET_LAYERS] = Default::default();
+        let mut main_input = match &self.dspark {
+            Some(dspark) => dspark.main_input(ids.len())?,
+            None => None,
+        };
+        let mut captured = Captures::new(&held, main_input.as_mut());
+        let mut pre = None;
+        let mut pre_input = None;
+        let mut final_normalized = None;
+        let mut h;
+        let mut step;
+        let hashes;
+
+        if let (Some(mut plan), Some(hashing)) = (engram_plan, &self.hashing) {
+            // The step's hashes and every Engram layer's lookup read only the step's inputs, so
+            // they start beside the forward before anything else is issued (`prologue_fork`):
+            // the embedding and layer 0 do not wait behind the hash on the main stream.
             let reduce_at = plan.reduce_at();
             let first_engram_id = engram_layers[0].0;
             let uses_side = plan.uses_side_stream();
 
-            // Phase 0: Start combined multi-layer lookup on a branch stream while layers
-            // `0..reduce_at` and `reduce_at`'s Attention execute on the main stream.
+            let lookup_started =
+                plan.start_hash_lookup(&engram_layers, hashing, ids, positions, offsets)?;
+            let (streams, begun) = self.begin(ids, positions, offsets, &mut batch.contexts.rows)?;
+            h = Some(streams);
+            step = begun;
+            hashes = None;
+
+            // Phase 0: the started hash + lookup runs beside layers `0..reduce_at` and
+            // `reduce_at`'s Attention on the main stream.
             let reduce_attn = {
-                let lookup_started = plan.start_lookup(&engram_layers, hashes_ref)?;
                 for layer_id in 0..reduce_at {
                     self.run_block(
                         layer_id,
@@ -463,7 +458,7 @@ impl Model for DeepseekV41 {
                     &self.streams,
                     &mut step,
                 )?;
-                self.maybe_capture(reduce_at, cur_h, &mut captured);
+                self.maybe_capture(reduce_at, cur_h, &mut captured)?;
                 lookup_started.wait()?;
                 attn
             };
@@ -571,6 +566,13 @@ impl Model for DeepseekV41 {
                 )?;
             }
         } else {
+            let (streams, begun) = self.begin(ids, positions, offsets, &mut batch.contexts.rows)?;
+            h = Some(streams);
+            step = begun;
+            hashes = match &self.hashing {
+                Some(hashing) => Some(hashing.hash(ids, positions, offsets)?),
+                None => None,
+            };
             for layer_id in 0..self.blocks.len() {
                 let engram_in = hashes
                     .as_ref()
@@ -619,8 +621,9 @@ impl Model for DeepseekV41 {
             batch.contexts.drafter.as_mut().ok_or_else(|| {
                 Error::new("DSpark drafter enabled without lent `drafter` context")
             })?;
-        let main_x = dspark.combine_hidden(&captured)?;
-        drop(captured);
+        captured.finish()?;
+        let main_x = dspark.combine_hidden(&held, main_input.as_ref())?;
+        drop((held, main_input));
 
         if is_verify {
             let tokens = ids.len();
@@ -685,6 +688,35 @@ impl Model for DeepseekV41 {
 }
 
 impl DeepseekV41 {
+    /// The step's first work on the main stream: the hyper-connection streams of `ids`, each a
+    /// copy of the token's embedding, and the embedding's keys placed in the target context
+    /// (`rows`) from the first stream, with the step's lent placement.
+    fn begin<'s>(
+        &'s self,
+        ids: &Tensor,
+        positions: &'s Tensor,
+        offsets: &'s Tensor,
+        rows: &mut Context,
+    ) -> Result<(Tensor, Step<'s>)> {
+        let streams = self.streams.embed(&self.embed, ids)?;
+        let (tables, slots, planes) = self.place(&streams, rows)?;
+
+        let step = Step {
+            lent: Lent {
+                positions,
+                offsets,
+                tables,
+                slots,
+                planes: RefCell::new(planes),
+            },
+            rope: &self.rope,
+            selection: None,
+            candidates: None,
+            dedup: None,
+        };
+        Ok((streams, step))
+    }
+
     fn block_tail(&self, layer_id: usize) -> BlockTail<'_> {
         let last_layer = self.blocks.len().saturating_sub(1);
         if layer_id == last_layer {
@@ -705,13 +737,14 @@ impl DeepseekV41 {
         &self,
         layer_id: usize,
         cur_h: Tensor,
-        captured: &mut [Option<Tensor>; TARGET_LAYERS],
-    ) {
+        captured: &mut Captures<'_>,
+    ) -> Result<()> {
         if let Some(dspark) = &self.dspark
             && let Some(slot) = dspark.target_layers.slot(layer_id)
         {
-            captured[slot] = Some(cur_h);
+            captured.capture(slot, cur_h)?;
         }
+        Ok(())
     }
 
     fn apply_block_out(
@@ -745,7 +778,7 @@ impl DeepseekV41 {
         pre: &mut Option<Spread>,
         pre_input: &mut Option<NormQuant>,
         final_normalized: &mut Option<Tensor>,
-        captured: &mut [Option<Tensor>; TARGET_LAYERS],
+        captured: &mut Captures<'_>,
         step: &mut Step<'_>,
     ) -> Result<()> {
         let tail = self.block_tail(layer_id);
@@ -761,20 +794,22 @@ impl DeepseekV41 {
             &self.streams,
             step,
         )?;
-        self.maybe_capture(layer_id, cur_h, captured);
+        self.maybe_capture(layer_id, cur_h, captured)?;
         Self::apply_block_out(out, h, pre, pre_input, final_normalized);
         Ok(())
     }
 
     /// Binds all 16 planes of the target context (`rows`), the fields of its one layer, returning
-    /// `(tables, slots, planes)`: the layer's table and slots serve every plane.
-    fn place(
-        &self,
-        embedded: &Tensor,
-        rows: &mut Context,
-    ) -> Result<(Tensor, Tensor, Vec<Tensor>)> {
-        let tokens = embedded.len();
-        let key = embedded
+    /// `(tables, slots, planes)`: the layer's table and slots serve every plane. The written mark
+    /// is the first `MARK` features of each token's embedding, read from the first of the streams
+    /// `h` `[tokens, hc, hidden]`, every stream being a copy of the embedding.
+    fn place(&self, h: &Tensor, rows: &mut Context) -> Result<(Tensor, Tensor, Vec<Tensor>)> {
+        let shape = h.shape();
+        let tokens = shape[0];
+        // Rows of `[tokens, hc · hidden]` begin with stream 0, so their first `MARK` columns are
+        // the embedding's.
+        let key = h
+            .reshape(&[tokens, shape[1] * shape[2]])?
             .narrow(1, 0, MARK)?
             .contiguous()?
             .reshape(&[tokens, 1, MARK])?;
