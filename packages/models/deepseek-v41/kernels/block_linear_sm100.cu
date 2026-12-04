@@ -1750,7 +1750,14 @@ __device__ __forceinline__ void block_linear_cluster_dsmem_body(
   static_assert(BM >= CLUSTER_Z, "BM must be >= CLUSTER_Z");
   static constexpr int STAGES = 3;
   static constexpr int ACC_COLS = (BM < 32) ? 32 : BM;
-  static constexpr int TMEM_COLS = (BM >= 128) ? 256 : ((BM < 32) ? 64 : 128);
+  // Tensor memory: the FP32 accumulator's ACC_COLS columns, then 8 columns of scale factors per
+  // pipeline stage (`t_sfa` and `t_sfb`, 4 columns each, at `ACC_COLS + stage * 8`). The
+  // allocation is the next power of two that holds both, so a deeper ring never addresses
+  // columns past it, which another CTA on the SM may own.
+  static constexpr int TMEM_USED = ACC_COLS + STAGES * 8;
+  static constexpr int TMEM_COLS =
+      (TMEM_USED <= 32) ? 32 : ((TMEM_USED <= 64) ? 64 : ((TMEM_USED <= 128) ? 128 : 256));
+  static_assert(TMEM_USED <= TMEM_COLS, "accumulator and scale-factor columns exceed 256");
   static constexpr uint32_t N_BITS = static_cast<uint32_t>(BM / 8) << 17;
   static constexpr uint32_t IDESC[4] = {
       0x08800000u | N_BITS | 0x00u,
