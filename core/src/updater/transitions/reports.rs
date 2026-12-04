@@ -230,7 +230,17 @@ impl Phases {
                 return;
             }
         };
-        if !is_target {
+        let is_gen = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Generation | ActiveForm::Recovery(_) => true,
+                ActiveForm::Epoch(_) => false,
+            },
+            None => false,
+        };
+        // An epoch update's serving engines make room for its targets; none asks room of its
+        // own. A generation update's engines are the ones it prepares, whose asks it answers
+        // ([`Self::generation_report`]).
+        if !is_target && !is_gen {
             if let EngineReport::RoomWanted { id, .. } = report {
                 self.emit(Output::Command(Command {
                     host: host.to_owned(),
@@ -244,13 +254,6 @@ impl Phases {
                 return;
             }
         }
-        let is_gen = match &self.active {
-            Some(u) => match &u.form {
-                ActiveForm::Generation | ActiveForm::Recovery(_) => true,
-                ActiveForm::Epoch(_) => false,
-            },
-            None => false,
-        };
         if is_gen {
             self.generation_report(index, report, now_ns);
         } else if is_target {
@@ -277,6 +280,43 @@ impl Phases {
                 return;
             }
         };
+        // An engine that loads the generation it prepares asks for the room its quota lacks
+        // where it cannot make it itself (an engine that holds no session with its host's Storage
+        // Server, as a peer host's main process): the leader has the serving engines give back
+        // their KV caches' tails for it, as for an epoch update's target, and the engine that
+        // gave them back grows into them once the update ends. A program update prepares
+        // nothing, and an update past its preparation no longer loads: either refuses.
+        if let EngineReport::RoomWanted { id, devices } = report {
+            let (host, launch) = match &self.active {
+                Some(u) => (clone_string(&u.nodes[node].host), u.nodes[node].launch),
+                None => {
+                    proof { self.lemma_wf_implies_spec_inv(); }
+                    return;
+                }
+            };
+            if swaps || !stage_eq(stage, Stage::Preparing) {
+                self.emit(Output::Command(Command {
+                    host,
+                    launch,
+                    command: EngineCommand::Room {
+                        id,
+                        refused: "the update no longer prepares its generation".to_owned(),
+                    },
+                }));
+            } else {
+                let ticket = self.issue();
+                self.emit(Output::AskRoom(Room {
+                    ticket,
+                    update: number,
+                    host,
+                    launch,
+                    id,
+                    devices,
+                }));
+            }
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
         if swaps {
             // A program update commands its engines nothing: a generation's report answers
             // nothing it awaits.
@@ -993,6 +1033,11 @@ impl Phases {
         proof { self.lemma_wf_implies_spec_inv(); }
     }
 
+    /// The leader made, or could not make, the room `Output::AskRoom` asked for on behalf of
+    /// engine `launch` on `host`: an epoch update's target, or an engine a generation update
+    /// prepares. While the update still prepares, the engine is answered, and a room not made
+    /// abandons the update, as the load that asked for it cannot go on (`Updater.tla`
+    /// `RoomMade`).
     pub(super) fn handle_room_made(
         &mut self,
         update_num: u64,
@@ -1014,7 +1059,11 @@ impl Phases {
                     && stage_eq(u.stage, Stage::Preparing)
                     && match Self::node_of(u, host.as_str(), launch) {
                         Some((_, true)) => true,
-                        _ => false,
+                        Some((_, false)) => match &u.form {
+                            ActiveForm::Generation => u.program.is_none(),
+                            ActiveForm::Epoch(_) | ActiveForm::Recovery(_) => false,
+                        },
+                        None => false,
                     }
             }
             None => false,

@@ -1344,8 +1344,10 @@ impl MainProcess {
     /// (a retained weight of a new layout, say) itself, as it makes its new graphs' room: its own
     /// KV cache gives back the tail segments each named GPU's quota lacks, under the rules every
     /// `MakeRoom` follows ([`operations::make_room`]), and grows back into them once the update
-    /// ends ([`Self::grow_after_update`]). The daemon gives a serving engine no room of another
-    /// engine's for its own update.
+    /// ends ([`Self::grow_after_update`]). An engine without the session's head (the main
+    /// process of a peer host) cannot release segments: it asks the daemon, whose leader has the
+    /// serving engines make the room (`ResizeCache { MakeRoom }`), the head's process among them
+    /// releasing its cache's tail under this same rule ([`Self::resize_cache`]).
     fn want_room(
         &mut self,
         devices: Vec<crate::memory::room::DeviceRoom>,
@@ -3460,22 +3462,33 @@ impl MainProcess {
         job: Box<dyn FnOnce() -> Result<()> + Send>,
         reply: Sender<Result<()>>,
     ) {
-        if let Some(reason) = self.lifecycle.boundary_refusal() {
-            let _ = reply.send(Err(anyhow::anyhow!("{reason}")));
+        if let Err(error) = self.hold_room(generation) {
+            let _ = reply.send(Err(error));
             return;
         }
-        if self.update != Update::Preparing(generation) {
-            let _ = reply.send(Err(anyhow::anyhow!(
-                "generation {generation} is no longer being prepared"
-            )));
-            return;
-        }
-        self.update_yielded
-            .store(true, std::sync::atomic::Ordering::Release);
         self.serial(Box::new(move || {
             let _ = reply.send(job());
             Completed::Noop
         }));
+    }
+
+    /// Holds the room the KV cache is about to give generation `generation`'s update until the
+    /// update ends: a grow stops before its next round ([`epoch::grow`]), and the update's end
+    /// grows the cache back ([`Self::grow_after_update`]).
+    ///
+    /// # Errors
+    ///
+    /// The engine drains or stops at its boundary, or no longer prepares `generation`.
+    pub(super) fn hold_room(&mut self, generation: u64) -> Result<()> {
+        if let Some(reason) = self.lifecycle.boundary_refusal() {
+            anyhow::bail!("{reason}");
+        }
+        if self.update != Update::Preparing(generation) {
+            anyhow::bail!("generation {generation} is no longer being prepared");
+        }
+        self.update_yielded
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     /// The graph options `stated`, a `Prepare`'s, where they differ from the serving ones: as

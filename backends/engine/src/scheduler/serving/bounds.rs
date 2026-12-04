@@ -39,12 +39,26 @@
 //! pages past the bound counted; or when a drain or a later `Resize` or `Bound` of the region ends
 //! the bound first. Moving the pages past the bound below it (compaction) would reach the bound
 //! without waiting for their requests; the bound waits for them instead.
+//!
+//! A bound that yields (a generation update's room, which the update cannot wait out) does not
+//! wait for the requests that hold pages past it to end: it has them give way at once, their KV
+//! kept in the host tier. Every published block the host tier holds no copy of is stored there
+//! first, and once those stores ended the requests are preempted ([`Scheduler::preempt_yielding`]):
+//! their pages are released, their published blocks evicted from the device behind the stores,
+//! and each resumes later from the host tier's copies ([`Scheduler::readmit`]), recomputing only
+//! what no published block held (the positions past its last whole block, and what it published
+//! after the stores began). The requests that hold pages past the bound are the running requests
+//! that own places there, and, while a cached block lies there, every request that held a place
+//! as the bound began (the only ones that may map it). A region whose classes have no host tier,
+//! or a store that failed, keeps the requests running and answers the bound at once
+//! ([`Bounded::Unkept`]): a yield never discards a request's KV.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use proto::request::RequestId;
+use storage::Key;
 use storage::runtime::{self, OwnerId};
 
 use super::super::types::Bounded;
@@ -74,18 +88,24 @@ pub(in crate::scheduler) struct Bound {
     /// blocks past the bound, which no request admitted since maps. Once the last left, the
     /// cached blocks are evicted again.
     mapping: BTreeSet<RequestId>,
+    /// While the requests holding pages past the bound are to give way (a yielding bound), the
+    /// host-tier stores they wait for, and whether one of them failed; `None` for a bound that
+    /// waits for its requests, and once they gave way.
+    keeping: Option<(HashSet<Key>, bool)>,
 }
 
 impl Scheduler {
     /// `Message::Bound`: bounds region `region` (by number) to `units` from now on and answers
     /// `reply` once it holds no more than them, or at `deadline` ([`Bounded`]). An earlier
     /// bound of the region ends; a region that already holds no more than `units` is answered at
-    /// once, and grows to nothing.
+    /// once, and grows to nothing. With `yields`, the running requests that hold pages past the
+    /// bound give way at once, their KV kept in the host tier (the module's documentation).
     pub(in crate::scheduler) fn bound(
         &mut self,
         region: u8,
         units: u32,
         deadline: Instant,
+        yields: bool,
         reply: Sender<Bounded>,
     ) {
         let arena = u32::from(region);
@@ -104,6 +124,9 @@ impl Scheduler {
             self.pair.submit(runtime::Request::Lease { arena });
         }
         self.begin_bound(arena, bytes, deadline, reply);
+        if yields {
+            self.begin_yield(arena);
+        }
     }
 
     /// The `Resize` of arena `arena` was answered with more bytes than `bytes`, the most this
@@ -127,6 +150,7 @@ impl Scheduler {
             freed: false,
             evicted: true,
             mapping: BTreeSet::new(),
+            keeping: None,
         });
     }
 
@@ -155,8 +179,113 @@ impl Scheduler {
             freed: true,
             evicted: true,
             mapping,
+            keeping: None,
         });
         self.approach_bounds(false);
+    }
+
+    /// Has the running requests that hold pages past the bound of `arena` give way: the
+    /// published blocks the host tier holds no copy of are stored there, and once those stores
+    /// ended the requests are preempted ([`Self::yield_kept`]). A region whose classes have no
+    /// host tier answers the bound as unkept, its requests left running.
+    fn begin_yield(&mut self, arena: u32) {
+        let running = self.running_owners();
+        let Some(bound) = self.bounds.iter().find(|bound| bound.arena == arena) else {
+            return;
+        };
+        let holders = self.holders(bound, &running);
+        if holders.is_empty() {
+            // Only cached blocks no request maps lie past the bound: the flush evicts them.
+            return;
+        }
+        if self.hosted.is_empty() {
+            self.unkept(arena, holders.len());
+            return;
+        }
+        let keys = self.store_published();
+        if let Some(bound) = self.bounds.iter_mut().find(|bound| bound.arena == arena) {
+            bound.keeping = Some((keys, false));
+        }
+        self.yield_kept();
+    }
+
+    /// The running requests that hold pages past `bound`: those that own places past it and,
+    /// while places no running request owns lie there (cached blocks), every request that held a
+    /// place as the bound began, which alone may map them.
+    fn holders(&self, bound: &Bound, running: &HashMap<OwnerId, RequestId>) -> BTreeSet<RequestId> {
+        let (_, owners) = self.allocator.past(bound.arena, bound.bytes);
+        let mut holders: BTreeSet<RequestId> = owners
+            .iter()
+            .filter_map(|owner| running.get(owner).copied())
+            .collect();
+        let cached = self
+            .allocator
+            .past_unowned(bound.arena, bound.bytes, |owner| {
+                running.contains_key(owner)
+            });
+        if cached > 0 {
+            let requests: BTreeSet<RequestId> = running.values().copied().collect();
+            holders.extend(bound.mapping.intersection(&requests).copied());
+        }
+        holders
+    }
+
+    /// The host-tier store of `key` ended, `failed` or with the host holding its copy: the yields
+    /// that wait for it no longer do ([`Self::yield_kept`] then acts on those that wait for none).
+    pub(in crate::scheduler) fn bounds_stored(&mut self, key: &Key, failed: bool) {
+        for bound in &mut self.bounds {
+            if let Some((keys, failure)) = bound.keeping.as_mut()
+                && keys.remove(key)
+            {
+                *failure |= failed;
+            }
+        }
+    }
+
+    /// Makes the requests of every yield whose stores all ended give way
+    /// ([`Self::preempt_yielding`] preempts each once its steps in flight ended), or answers the
+    /// bound as unkept when one of the stores failed.
+    pub(in crate::scheduler) fn yield_kept(&mut self) {
+        let running = self.running_owners();
+        let mut unkept = Vec::new();
+        for index in 0..self.bounds.len() {
+            let Some((keys, failed)) = &self.bounds[index].keeping else {
+                continue;
+            };
+            if !keys.is_empty() {
+                continue;
+            }
+            let failed = *failed;
+            let holders = self.holders(&self.bounds[index], &running);
+            self.bounds[index].keeping = None;
+            if failed {
+                unkept.push((self.bounds[index].arena, holders.len()));
+                continue;
+            }
+            tracing::info!(
+                arena = self.bounds[index].arena,
+                requests = holders.len(),
+                "the requests past a bound give way, their KV kept in the host tier"
+            );
+            self.yielding.extend(holders);
+        }
+        for (arena, requests) in unkept {
+            self.unkept(arena, requests);
+        }
+    }
+
+    /// Ends the bound of `arena` as unkept ([`Bounded::Unkept`]): `requests` running requests hold
+    /// pages past it and the host tier cannot keep their KV.
+    fn unkept(&mut self, arena: u32, requests: usize) {
+        let Some(position) = self.bounds.iter().position(|bound| bound.arena == arena) else {
+            return;
+        };
+        let bound = self.bounds.remove(position);
+        self.allocator.bound(arena, None);
+        // A yielding bound is a `Message::Bound`'s, which always has a reply.
+        if let Some(reply) = bound.reply {
+            let _ = reply.send(Bounded::Unkept { requests });
+        }
     }
 
     /// Moves every bound toward its region: a `Resize` to the bound once no place the host knows
@@ -296,11 +425,12 @@ impl Scheduler {
         self.bounds.iter().filter_map(|bound| bound.deadline).min()
     }
 
-    /// The owner of every running request the scheduler holds, with its request.
+    /// The owner of every running request the scheduler holds, with its request. A preempted
+    /// request holds no place until it resumes, and is none.
     fn running_owners(&self) -> HashMap<OwnerId, RequestId> {
         self.cache
             .iter()
-            .filter(|(_, entry)| !entry.ended)
+            .filter(|(id, entry)| !entry.ended && !self.preempted.contains(*id))
             .filter_map(|(id, entry)| entry.owner.map(|(owner, _)| (owner, *id)))
             .collect()
     }

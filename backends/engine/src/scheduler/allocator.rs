@@ -337,6 +337,23 @@ impl Allocator {
         (count, owners)
     }
 
+    /// How many places held in `arena` that reach past byte `end` were placed for no owner
+    /// `owned` names: cached blocks whose publishers ended, or pages placed for no owner.
+    pub(super) fn past_unowned(
+        &self,
+        arena: u32,
+        end: u64,
+        owned: impl Fn(&OwnerId) -> bool,
+    ) -> usize {
+        let places = lock(&self.host.0);
+        places
+            .held
+            .range((arena, 0)..=(arena, u64::MAX))
+            .filter(|&(&(_, offset), &bytes)| offset.saturating_add(bytes) > end)
+            .filter(|&(&place, _)| !places.owners.get(&place).is_some_and(&owned))
+            .count()
+    }
+
     /// Whether the built-in `slab` allocator currently serves `"Allocator"` (no deployment
     /// allocator registered, or the deployment allocator faulted and fell back).
     ///

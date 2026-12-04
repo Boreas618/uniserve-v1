@@ -609,7 +609,7 @@ impl Deployment {
                 ));
             }
             Input::RoomMade(launch, ok) => {
-                // The leader answers the ask the target's launch made, when it made one; the
+                // The leader answers the ask engine `launch` made, when it made one; the
                 // others wait for their own input.
                 while let Ok(wanted) = self.asks.try_recv() {
                     self.unanswered.push(wanted);
@@ -795,6 +795,7 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
         Form::Program => {
             inputs.push(Input::Program(STANDBY.1, ProgramEnd::Swapped));
             inputs.push(Input::Program(STANDBY.1, ProgramEnd::Failed));
+            room_asked(&mut inputs, configuration.serving[0].launch);
         }
         Form::Recovery => {
             for (replica, _, launch) in RECOVERED {
@@ -804,27 +805,35 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
             // The first replica's engine asks for room as it loads, before or after its start
             // ended, and the leader makes it or not.
             let (_, _, launch) = RECOVERED[0];
-            inputs.push(Input::Report(
-                launch,
-                report::Kind::RoomWanted(process::RoomWanted {
-                    id: 1,
-                    devices: Vec::new(),
-                }),
-            ));
-            inputs.push(Input::RoomMade(launch, true));
-            inputs.push(Input::RoomMade(launch, false));
+            room_asked(&mut inputs, launch);
         }
         Form::Retention => {
             inputs.push(Input::Retain(false));
             inputs.push(Input::Retain(true));
         }
-        Form::Generation | Form::Epoch => {}
+        Form::Generation => room_asked(&mut inputs, configuration.serving[0].launch),
+        Form::Epoch => {}
     }
     if configuration.toggles_stops {
         inputs.push(Input::RefuseStops(true));
         inputs.push(Input::RefuseStops(false));
     }
     inputs
+}
+
+/// Engine `launch` asks for room as it loads, and the leader makes it or not. A generation
+/// update's engine is granted it only while the update prepares its generation; a program
+/// update's engine is refused it.
+fn room_asked(inputs: &mut Vec<Input>, launch: u64) {
+    inputs.push(Input::Report(
+        launch,
+        report::Kind::RoomWanted(process::RoomWanted {
+            id: 1,
+            devices: Vec::new(),
+        }),
+    ));
+    inputs.push(Input::RoomMade(launch, true));
+    inputs.push(Input::RoomMade(launch, false));
 }
 
 /// The daemon state a record states, or the one before it when it states none.

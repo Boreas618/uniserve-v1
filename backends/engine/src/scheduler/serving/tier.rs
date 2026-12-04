@@ -605,6 +605,7 @@ impl Scheduler {
             {
                 *demoted += 1;
             }
+            self.bounds_stored(&key, end == StoreEnd::Failed);
         }
         // The reclaimed blocks whose stores ended give their device pages back now.
         if !self.behind_stores.is_empty() {
@@ -620,6 +621,7 @@ impl Scheduler {
         }
         self.perform();
         self.reply_to_demote();
+        self.yield_kept();
         self.respond_to_drain();
     }
 
@@ -648,8 +650,8 @@ impl Scheduler {
             return;
         };
         let class = self.blocks.class_of(store.block()).unwrap_or(0);
-        if let Some((_, pending, _)) = self.demoting.as_mut() {
-            pending.insert(key);
+        if let Some(issued) = self.issuing.as_mut() {
+            issued.insert(key);
         }
         self.storing.insert(key, store);
         self.pending_stores

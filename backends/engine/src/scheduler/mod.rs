@@ -163,8 +163,11 @@ pub enum Message {
     /// evicted as the bound begins, and again once only pages no running request placed lie past
     /// it. The reply states how the bound ended
     /// ([`Bounded`]): reached, held past the deadline, or ended first by a drain or a later
-    /// `Resize` or `Bound` of the region.
-    Bound(u8, u32, Instant, Sender<Bounded>),
+    /// `Resize` or `Bound` of the region. With `true` (a yield), the running requests that hold
+    /// pages past the bound give way at once, their KV kept in the host tier, and resume from it
+    /// later; a region whose host tier cannot keep it answers `Bounded::Unkept`
+    /// (`serving::bounds`).
+    Bound(u8, u32, Instant, bool, Sender<Bounded>),
     /// Before a region (by number) gives back its units past `units`, as a generation update's
     /// room does, store to the host tier the cached blocks the shrink to `units` evicts that have
     /// no host copy, so a later prompt finds them there; the reply is sent, with the blocks
@@ -445,6 +448,8 @@ pub struct Scheduler {
     /// A `Demote`'s reply and the keys it waits for: sent, with the blocks demoted, once every
     /// store it issued ended.
     demoting: Option<(Sender<u32>, HashSet<storage::Key>, u32)>,
+    /// While [`Scheduler::store_unoffered`] issues stores, the keys of those the machine gave.
+    issuing: Option<HashSet<storage::Key>>,
     /// The sliding window of each context, in positions (0 for a context that keeps every
     /// position), by the context's index in the machine's declarations.
     windows: Vec<usize>,
@@ -794,6 +799,7 @@ impl Scheduler {
             listed_once: false,
             relist: false,
             demoting: None,
+            issuing: None,
             windows,
             preempted: HashSet::new(),
             shortages: std::collections::HashSet::new(),
@@ -1025,8 +1031,8 @@ impl Scheduler {
                 self.end_bounds(Some(u32::from(region)));
                 self.resize(region, units, reply);
             }
-            Message::Bound(region, units, deadline, reply) => {
-                self.bound(region, units, deadline, reply);
+            Message::Bound(region, units, deadline, yields, reply) => {
+                self.bound(region, units, deadline, yields, reply);
             }
             Message::Growing(region, units) => {
                 // The region by the pool's number, as `Resize` names it.
@@ -1678,20 +1684,43 @@ impl Scheduler {
         if let Some((earlier, _, demoted)) = self.demoting.take() {
             let _ = earlier.send(demoted);
         }
-        self.demoting = Some((reply, HashSet::new(), 0));
+        let issued = self.store_unoffered();
+        self.demoting = Some((reply, issued, 0));
+        self.reply_to_demote();
+    }
+
+    /// Stores to the host tier every published block the write policy has not offered it; the
+    /// keys of the stores this issued (a block of a class without a host tier issues none).
+    fn store_unoffered(&mut self) -> HashSet<storage::Key> {
         let unoffered: Vec<(usize, storage::Key)> = self
             .blocks
             .published_keys()
             .into_iter()
             .filter(|(_, key)| !self.offered.contains(key))
             .collect();
+        self.issuing = Some(HashSet::new());
         for (block, key) in unoffered {
             self.offered.insert(key);
             self.take(Input::Store { block });
         }
         self.perform();
+        let issued = self.issuing.take().unwrap_or_default();
         self.flush_stores();
-        self.reply_to_demote();
+        issued
+    }
+
+    /// The host-tier stores that keep every published block's KV: those [`Self::store_unoffered`]
+    /// issues now, and those of published blocks already under way.
+    fn store_published(&mut self) -> HashSet<storage::Key> {
+        let mut keys = self.store_unoffered();
+        keys.extend(
+            self.blocks
+                .published_keys()
+                .into_iter()
+                .map(|(_, key)| key)
+                .filter(|key| self.storing.contains_key(key)),
+        );
+        keys
     }
 
     /// `Flush`: every block the scheduler published that no request holds is reclaimed (the

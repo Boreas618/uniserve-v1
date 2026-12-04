@@ -199,6 +199,10 @@ pub enum Bounded {
     /// A drain, or a later `Resize` or `Bound` of the region, ended the bound first: the units
     /// the region holds.
     Ended(u32),
+    /// A yielding bound's requests could not give way, the region left at the quota it holds:
+    /// this many running requests hold pages past the bound, and the host tier cannot keep their
+    /// KV (none serves the region's classes, or a store of their blocks failed).
+    Unkept { requests: usize },
 }
 
 /// What leaves the scheduler's thread, on its one channel (vLLM's `EngineCoreOutputs`).

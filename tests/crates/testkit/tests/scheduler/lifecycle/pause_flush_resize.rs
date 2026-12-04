@@ -533,10 +533,36 @@ fn a_change_of_numerics_enters_no_block_a_preempted_request_s_pin_answers_late()
 /// Sends `Bound` of the region `kv-0` to `units`, answered by `deadline` at the latest, and
 /// returns the receiver of its reply.
 fn bound(harness: &mut Harness, units: u32, deadline: Instant) -> Receiver<Bounded> {
+    bound_yielding(harness, units, deadline, false)
+}
+
+/// [`bound`], whose running requests past the bound give way at once when `yields`.
+fn bound_yielding(
+    harness: &mut Harness,
+    units: u32,
+    deadline: Instant,
+    yields: bool,
+) -> Receiver<Bounded> {
     let kv = harness.region("kv-0");
     let (reply, replied) = bounded(1);
-    harness.apply(Message::Bound(kv, units, deadline, reply));
+    harness.apply(Message::Bound(kv, units, deadline, yields, reply));
     replied
+}
+
+/// A deployment of `deployment` that computed eight prompts of 64 tokens, whose blocks it
+/// caches, and runs a request of a 40-token prompt and 24 tokens past its second token, with
+/// the unit of the last page it was placed: a bound to that unit leaves the request's last page
+/// past it, and the cached blocks' room within it.
+fn running_past(deployment: Deployment) -> (Harness, proto::request::RequestId, u32) {
+    let mut harness = deployment.build();
+    for id in 1..=8 {
+        harness.submit(token(id, 64, 1));
+        harness.settle(200);
+    }
+    let running = harness.submit(token(9, 40, 24));
+    harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
+    let units = last_unit(&placed(&mut harness, 0));
+    (harness, running, units)
 }
 
 /// The pages of region `kv-0` the buffer pool placed, from its `skip`th completion on.
@@ -668,6 +694,68 @@ fn a_bound_past_its_deadline_states_what_holds_the_units_past_it() {
     harness.settle(400);
     assert!(harness.finished_with(running, FinishReason::MaxTokens));
     assert_eq!(harness.tokens(running).len(), 60);
+}
+
+/// A yielding bound below the pages a running request holds does not wait for it to end: the
+/// request gives way at once, its KV kept in the host tier, and the bound is reached; the
+/// request then resumes from the host tier's copies of its blocks, runs to its end within the
+/// bound, and generates every token it would have.
+#[test]
+fn a_yielding_bound_has_the_request_past_it_give_way_and_resume_from_the_host_tier() {
+    let (mut harness, running, units) = running_past(Deployment::tokens().host(256));
+    let skip = harness.responses().len();
+    let taken = harness.taken().len();
+
+    let replied = bound_yielding(
+        &mut harness,
+        units,
+        Instant::now() + Duration::from_secs(600),
+        true,
+    );
+    harness.run_until(50, |_| !replied.is_empty());
+    match replied.try_recv().unwrap() {
+        Bounded::Reached(reached) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        harness.terminal(running).is_none(),
+        "the request gave way before its end"
+    );
+
+    harness.settle(400);
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(running).len(), 24);
+    let loaded = harness
+        .taken()
+        .into_iter()
+        .skip(taken)
+        .any(|request| matches!(request, Request::Load { .. }));
+    assert!(loaded, "the request resumed from the host tier");
+    let bytes = u64::from(units) * KV_UNIT;
+    for page in placed(&mut harness, skip) {
+        assert!(page.offset + page.bytes <= bytes, "{page:?} past {bytes}");
+    }
+}
+
+/// A yielding bound of a region without a host tier keeps the request past it running, as its
+/// KV would otherwise be lost: it is answered at once with the request that holds pages past
+/// it, the region keeps its quota, and the request runs to its end.
+#[test]
+fn a_yielding_bound_without_a_host_tier_keeps_its_requests_and_is_unkept() {
+    let (mut harness, running, units) = running_past(Deployment::tokens());
+
+    let replied = bound_yielding(
+        &mut harness,
+        units,
+        Instant::now() + Duration::from_secs(600),
+        true,
+    );
+    harness.run_until(5, |_| !replied.is_empty());
+    assert_eq!(replied.try_recv(), Ok(Bounded::Unkept { requests: 1 }));
+
+    harness.settle(400);
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(running).len(), 24);
 }
 
 /// A drain ends every bound: a bound still owed is responded to with the units its region holds.

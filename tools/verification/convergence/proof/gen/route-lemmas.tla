@@ -279,9 +279,13 @@ LEMMA GenerationReportS ==
     BY <1>1, <1>2, SetUNodesS, SetUS DEF UFields, SeqUFields, RouteUFields
   <1>4. WorldS(SetU(w, "acked", u.acked \cup {i}))
     BY SetUS DEF UFields, SeqUFields, RouteUFields
+  \* An engine's ask for room is asked of the leader, an effect that routes nothing, or refused.
+  <1>5. WorldS(Ask(w, [k |-> "ask_room", ticket |-> Ticket(w), update |-> u.n, host |-> u.nodes[i].host,
+                       launch |-> u.nodes[i].launch, id |-> r.id]))
+    BY AskS
   <1> HIDE DEF v
   <1> QED
-    BY <1>3, <1>4, AbandonS, RollBackS DEF GenerationReport, v
+    BY <1>3, <1>4, <1>5, RefuseRoomS, AbandonS, RollBackS DEF GenerationReport, v
 
 LEMMA TargetReportS ==
   ASSUME NEW w, WorldS(w), NEW j, NEW r,

@@ -1130,7 +1130,7 @@ LEMMA GenerationReportW ==
   <1>3. WorldOK(SetU(w, "acked", u.acked \cup {i}))
     BY SetUW DEF UFields, SeqUFields
   <1> QED
-    BY <1>2, <1>3, AbandonW, RollBackW DEF GenerationReport
+    BY <1>2, <1>3, AskW, RefuseRoomW, AbandonW, RollBackW DEF GenerationReport
 
 LEMMA TargetReportW ==
   ASSUME NEW w, WorldOK(w), NEW j, NEW r
