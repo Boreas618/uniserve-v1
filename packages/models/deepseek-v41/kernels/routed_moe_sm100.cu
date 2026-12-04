@@ -15,7 +15,10 @@
 //   packed slabs; `w2` `[held, 5120, 288]` FP4 and `w2_scales` `[held, 5120, 18]` UE8M0.
 // - `record` (I32, `4 + 2 * cta_words + 8 * ctas`), `permuted` (`[tokens * top]` I32),
 //   `h` (`[8 * ctas, 640]` FP8) and `h_scales` (`8 * ctas * 20` rounded up to 128 rows):
-//   the chain's scratch, written before it is read.
+//   the chain's scratch, written before it is read. A null `permuted` means the route record
+//   is already in `record`, written by the router's one-cluster gate_route (upstream's gate_route
+//   slot: the same Build over the same ids at 1-8 rows), so the chain launches no route kernel
+//   and GEMM1 follows the router directly.
 // - `out` `[tokens * top, 5120]` FP32: route `token * top + k`'s row, `w * bf16(h W2^T)`.
 // `ctas = filled + (slots - filled) / 8` with `slots = tokens * top`, `filled = min(held,
 // slots)`: the most 8-row tiles any routing of the slots makes (upstream's `max_ctas`).
@@ -67,7 +70,7 @@ extern "C" __global__ void dsv41_routed_expert_route_wide(
 extern "C" __global__ void dsv41_routed_expert_gemm1(
     const __grid_constant__ CUtensorMap A, const __grid_constant__ CUtensorMap SFA, uint8_t* X,
     uint8_t* XS, int* route, float clamp_limit, uint16_t* H, uint8_t* HS, int cta_words,
-    int top_k);
+    int top_k, int narrow);
 extern "C" __global__ void dsv41_routed_expert_gemm2(
     const __grid_constant__ CUtensorMap A, const __grid_constant__ CUtensorMap A_tail,
     const uint8_t* A_weights, const uint8_t* SFA, const __grid_constant__ CUtensorMap H,
@@ -80,7 +83,7 @@ constexpr int kHidden = 5120;
 constexpr int kSlice = 576;   // the rank's intermediate columns of one expert
 constexpr int kPadded = 640;  // the intermediate's row, padded to whole 128-K chunks
 constexpr int kTile = 8;
-constexpr int kGemm1Units = 9;   // 64-column units of the 576-wide slice
+constexpr int kGemm1Units = 9;   // 64-column units of the 576-wide slice (18 narrow ones)
 constexpr int kGemm2Units = 40;  // 128-row units of the 5120 outputs
 constexpr int kMaxRows = 48;     // upstream's SERVED_MAX_ROWS
 constexpr int kRouteRows = 8;    // routed_route.cu's bound; routed_route_wide.cu above
@@ -104,8 +107,11 @@ int max_ctas(int rows, int top, int experts) {
 
 int cta_words(int ctas) { return (ctas + 3) / 4 * 4; }
 
-// The two GEMMs' dynamic shared memory opt-in, once per device; switched to relaxed capture mode
-// so a first call under CUDA-graph capture may set it.
+// Each device's multiprocessor count, read once by ensure_smem.
+int device_sms[kMaxDevices];
+
+// The two GEMMs' dynamic shared memory opt-in and the device's multiprocessor count, once per
+// device; switched to relaxed capture mode so a first call under CUDA-graph capture may set it.
 cudaError_t ensure_smem(int device) {
   static std::atomic<bool> ready[kMaxDevices];
   static std::mutex lock;
@@ -125,6 +131,9 @@ cudaError_t ensure_smem(int device) {
     err = cudaFuncSetAttribute(
         reinterpret_cast<const void*>(dsv41_routed_expert_gemm2),
         cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kGemm2Smem));
+  }
+  if (err == cudaSuccess) {
+    err = cudaDeviceGetAttribute(&device_sms[device], cudaDevAttrMultiProcessorCount, device);
   }
   if (swapped) {
     (void)cudaThreadExchangeStreamCaptureMode(&mode);
@@ -183,7 +192,7 @@ extern "C" int32_t evoserve_launch(evoserve_routed_experts_call* call, void* raw
   if (call->codes_ptr == nullptr || call->scales_ptr == nullptr || call->routes_ptr == nullptr ||
       call->w13_ptr == nullptr || call->w13_scales_ptr == nullptr || call->w2_ptr == nullptr ||
       call->w2_scales_ptr == nullptr || call->record_ptr == nullptr ||
-      call->permuted_ptr == nullptr || call->h_ptr == nullptr || call->h_scales_ptr == nullptr ||
+      call->h_ptr == nullptr || call->h_scales_ptr == nullptr ||
       call->out_ptr == nullptr) {
     return fail(call, "null operand pointer");
   }
@@ -209,6 +218,11 @@ extern "C" int32_t evoserve_launch(evoserve_routed_experts_call* call, void* raw
   const int ctas = max_ctas(rows, top, held);
   const int words = cta_words(ctas);
   const uint64_t experts = static_cast<uint64_t>(held);
+  // GEMM1 runs one CTA per SM. When its 64-column tiles fit in two waves or fewer, the second
+  // wave leaves SMs idle while the rest stream their tiles; 32-column (narrow) tiles stream the
+  // same bytes per output over twice the tiles, keeping more SMs reading. Wider batches already
+  // fill every wave, where narrow tiles would only add per-tile pipeline fill.
+  const int narrow = kGemm1Units * ctas <= 2 * device_sms[device] ? 1 : 0;
 
   // GEMM1's weights: w13 rows as TMEM lanes 32 w + 16 p + 8 h + j, columns 16 w + 2 j + p of w1
   // (h = 0) or w3 (h = 1, 576 rows on): {K, row pairs, h, p, w}.
@@ -217,7 +231,8 @@ extern "C" int32_t evoserve_launch(evoserve_routed_experts_call* call, void* raw
     const uint64_t row = kHidden / 2;  // 2560 bytes
     const cuuint64_t dims[5] = {kHidden, experts * kSlice, 2, 2, 4};
     const cuuint64_t strides[4] = {2 * row, kSlice * row, row, 16 * row};
-    const cuuint32_t box[5] = {128, 8, 2, 2, 4};
+    // A narrow unit loads half the column groups (w < 2): its 64 rows.
+    const cuuint32_t box[5] = {128, 8, 2, 2, narrow ? 2u : 4u};
     if (!encode(&w13_map, CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B, 5, call->w13_ptr, dims,
                 strides, box, CU_TENSOR_MAP_SWIZZLE_128B)) {
       return fail(call, "cuTensorMapEncodeTiled failed for w13");
@@ -268,7 +283,11 @@ extern "C" int32_t evoserve_launch(evoserve_routed_experts_call* call, void* raw
   int* record = static_cast<int*>(call->record_ptr);
   int* permuted = static_cast<int*>(call->permuted_ptr);
   const int first = static_cast<int>(call->first);
-  if (rows <= kRouteRows && rows * top <= 64) {
+  if (permuted == nullptr) {
+    if (rows > kRouteRows) {
+      return fail(call, "a route record built by the router covers at most 8 rows");
+    }
+  } else if (rows <= kRouteRows && rows * top <= 64) {
     err = launch_pdl(
         dsv41_routed_expert_route, dim3(1), 64, 0, stream, routes, 2 * top, permuted, record,
         static_cast<unsigned int*>(nullptr), rows, top, held, first);
@@ -285,10 +304,12 @@ extern "C" int32_t evoserve_launch(evoserve_routed_experts_call* call, void* raw
   const uint32_t limit_bits = static_cast<uint32_t>(call->limit_bits);
   std::memcpy(&limit, &limit_bits, sizeof(limit));
   err = launch_pdl(
-      dsv41_routed_expert_gemm1, dim3(kGemm1Units, ctas), kThreads, kGemm1Smem, stream, w13_map,
+      dsv41_routed_expert_gemm1, dim3(kGemm1Units << narrow, ctas), kThreads, kGemm1Smem, stream,
+      w13_map,
       w13_scale_map, static_cast<uint8_t*>(const_cast<void*>(call->codes_ptr)),
       static_cast<uint8_t*>(const_cast<void*>(call->scales_ptr)), record, limit,
-      static_cast<uint16_t*>(call->h_ptr), static_cast<uint8_t*>(call->h_scales_ptr), words, top);
+      static_cast<uint16_t*>(call->h_ptr), static_cast<uint8_t*>(call->h_scales_ptr), words, top,
+      narrow);
   if (err != cudaSuccess) {
     return fail(call, cudaGetErrorString(err));
   }

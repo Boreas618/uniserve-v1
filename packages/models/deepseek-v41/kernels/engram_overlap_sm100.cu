@@ -3,8 +3,11 @@
 // Self-authored Blackwell sm_100a native CUDA library (`cuda.native`) for side-stream Engram
 // prefetch, TP-sharded zero-TMEM MXFP8 WKV quarter projection with NVSwitch tagged mailbox
 // publish, and fused PDL mailbox-collect + signed-sqrt stream gate:
-// - `op = 0` (`engram_lookup_all_sm100`): single-launch multi-layer MXFP8 table lookup writing
-//   `[num_layers, tokens, cols * dim]` BF16 on a branch stream while Layer 0 Attention runs.
+// - `op = 0` (`engram_hash_fork_sm100` + `engram_lookup_all_sm100`): the step's n-gram hashes
+//   (`engram_hash.cuh`, the main-stream hash kernel's body) and then the multi-layer MXFP8 table
+//   lookup writing `[num_layers, tokens, cols * dim]` BF16, both on one branch stream started at
+//   the step start, so neither sits on the main stream (sgl-nvidia-mega's `prologue_fork` slot).
+//   Built with the hashing's shape as module fields (`EVOSERVE_ENGRAM_HASH`).
 // - `op = 1` (`engram_quant_sm100` + `engram_wkv_publish_tcgen05_sm100`): quantizes one reduced
 //   Engram layer `[tokens, depth]` BF16 and computes this rank's contiguous `1/TP` WKV output
 //   slice (`[tokens, quarter_cols]`) via single-split `tcgen05.mma.kind::mxf8f6f4` (64 TMEM cols
@@ -33,6 +36,10 @@
 #include <mutex>
 #include <type_traits>
 #include "evoserve_pdl.h"
+
+#ifdef EVOSERVE_ENGRAM_HASH
+#include "engram_hash.cuh"
+#endif
 
 typedef struct evoserve_engram_overlap_call {
   const void* hashes_ptr;
@@ -68,16 +75,29 @@ typedef struct evoserve_engram_overlap_call {
   int64_t ranks;
   float eps;
   int64_t op;
+  // `op = 0` only: the hash kernel's operands (`engram_hash.cuh`); null for the other ops.
+  const void* ids_ptr;
+  const void* positions_ptr;
+  const void* offsets_ptr;
+  const void* history_ptr;
+  const void* map_ptr;
+  const void* multipliers_ptr;
+  const void* primes_ptr;
+  const void* starts_ptr;
+  int64_t requests;
+  int64_t vocabulary;
   char error[512];
 } evoserve_engram_overlap_call;
 
-static_assert(sizeof(evoserve_engram_overlap_call) == 776,
+static_assert(sizeof(evoserve_engram_overlap_call) == 856,
               "evoserve_engram_overlap_call size must match engram_overlap_build.py");
 static_assert(offsetof(evoserve_engram_overlap_call, eps) == 248,
               "evoserve_engram_overlap_call::eps offset must match engram_overlap_build.py");
 static_assert(offsetof(evoserve_engram_overlap_call, op) == 256,
               "evoserve_engram_overlap_call::op offset must match engram_overlap_build.py");
-static_assert(offsetof(evoserve_engram_overlap_call, error) == 264,
+static_assert(offsetof(evoserve_engram_overlap_call, ids_ptr) == 264,
+              "evoserve_engram_overlap_call::ids_ptr offset must match engram_overlap_build.py");
+static_assert(offsetof(evoserve_engram_overlap_call, error) == 344,
               "evoserve_engram_overlap_call::error offset must match metadata.json");
 
 namespace {
@@ -224,6 +244,43 @@ __device__ __forceinline__ void publish_tagged_u4(
                  : "memory");
   }
 }
+
+// ---------------------------------------------------------------------------
+// 0a. The step's Engram n-gram hashes (`op = 0`, before the lookup on the same stream).
+//     Grid: [ceil(tokens / 4)], Block: 128 threads (one warp per token). The same body as the
+//     main-stream `engram_hash_sm100`, so the hashes are bitwise equal to it.
+// ---------------------------------------------------------------------------
+
+#ifdef EVOSERVE_ENGRAM_HASH
+__global__ void __launch_bounds__(128) engram_hash_fork_sm100(
+    const uint32_t* __restrict__ ids_ptr,
+    const int32_t* __restrict__ positions_ptr,
+    const uint32_t* __restrict__ offsets_ptr,
+    const uint32_t* __restrict__ history_ptr,
+    const int32_t* __restrict__ map_ptr,
+    const uint32_t* __restrict__ multipliers_ptr,
+    const int32_t* __restrict__ primes_ptr,
+    const int32_t* __restrict__ starts_ptr,
+    int32_t* __restrict__ out_ptr,
+    int64_t requests,
+    int64_t tokens,
+    int64_t vocabulary) {
+  // The engram's vocabulary map and hash tables: model parameters, which no kernel of a step
+  // writes, read through the read-only path.
+  EVOSERVE_PDL_CONSTANT(map_ptr);
+  EVOSERVE_PDL_CONSTANT(multipliers_ptr);
+  EVOSERVE_PDL_CONSTANT(primes_ptr);
+  EVOSERVE_PDL_CONSTANT(starts_ptr);
+  // Dependency wait: the step's ids, positions, offsets and history are read only below.
+  asm volatile("griddepcontrol.wait;" : : : "memory");
+  dsv41_engram_hash<EVOSERVE_LAYERS, EVOSERVE_NGRAM, EVOSERVE_HEADS,
+                    EVOSERVE_PER_TOKEN_HISTORY != 0>(
+      launder_after_wait(ids_ptr), launder_after_wait(positions_ptr),
+      launder_after_wait(offsets_ptr), launder_after_wait(history_ptr), map_ptr,
+      multipliers_ptr, primes_ptr, starts_ptr, out_ptr, requests, tokens, vocabulary);
+  asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // 0. Multi-layer PDL MXFP8 Engram lookup (`op = 0`)
@@ -1233,14 +1290,37 @@ extern "C" int32_t evoserve_launch(evoserve_engram_overlap_call* call, void* raw
   DeviceState& state = device_state(device);
 
   if (call->op == 0) {
-    // Multi-layer MXFP8 table lookup (`[num_layers, tokens, cols * dim]` BF16).
-    if (call->num_layers < 1 || call->num_layers > kMaxEngramLayers || call->cols <= 0 ||
-        call->dim <= 0 || (call->dim & 31) != 0) {
-      return fail(call, "engram_overlap_sm100: invalid shape for op=0 lookup_all");
+    // The step's hashes (`hashes_ptr`, written here), then the multi-layer MXFP8 table lookup
+    // (`[num_layers, tokens, cols * dim]` BF16) reading them, in stream order on one stream.
+#ifndef EVOSERVE_ENGRAM_HASH
+    return fail(call, "engram_overlap_sm100: op=0 needs the module built with the hashing's shape");
+#else
+    if (call->num_layers != EVOSERVE_LAYERS ||
+        call->cols != (EVOSERVE_NGRAM - 1) * EVOSERVE_HEADS || call->dim <= 0 ||
+        (call->dim & 31) != 0) {
+      return fail(call, "engram_overlap_sm100: invalid shape for op=0 hash + lookup_all");
     }
     if (call->hashes_ptr == nullptr || call->table0_ptr == nullptr || call->scale0_ptr == nullptr ||
-        call->out_ptr == nullptr) {
+        call->out_ptr == nullptr || call->ids_ptr == nullptr || call->positions_ptr == nullptr ||
+        call->offsets_ptr == nullptr || call->history_ptr == nullptr || call->map_ptr == nullptr ||
+        call->multipliers_ptr == nullptr || call->primes_ptr == nullptr ||
+        call->starts_ptr == nullptr) {
       return fail(call, "engram_overlap_sm100: null operand pointer for op=0");
+    }
+    const cudaError_t hash_err = launch_pdl(
+        engram_hash_fork_sm100, dim3(static_cast<unsigned>((call->tokens + 3) / 4)), 128, 0,
+        stream, static_cast<const uint32_t*>(call->ids_ptr),
+        static_cast<const int32_t*>(call->positions_ptr),
+        static_cast<const uint32_t*>(call->offsets_ptr),
+        static_cast<const uint32_t*>(call->history_ptr),
+        static_cast<const int32_t*>(call->map_ptr),
+        static_cast<const uint32_t*>(call->multipliers_ptr),
+        static_cast<const int32_t*>(call->primes_ptr),
+        static_cast<const int32_t*>(call->starts_ptr),
+        static_cast<int32_t*>(const_cast<void*>(call->hashes_ptr)), call->requests, call->tokens,
+        call->vocabulary);
+    if (hash_err != cudaSuccess) {
+      return fail(call, cudaGetErrorString(hash_err));
     }
     const dim3 grid(
         static_cast<unsigned>(call->tokens), static_cast<unsigned>(call->cols),
@@ -1259,6 +1339,7 @@ extern "C" int32_t evoserve_launch(evoserve_engram_overlap_call* call, void* raw
         static_cast<__nv_bfloat16*>(call->out_ptr), call->tokens, call->num_layers, call->cols,
         call->dim);
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
+#endif
   }
 
   if (call->op == 1) {

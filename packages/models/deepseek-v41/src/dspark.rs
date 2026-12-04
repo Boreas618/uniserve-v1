@@ -17,6 +17,8 @@
 //!     4. Packs `(d0, d1, d2)` into the step's `[rows, 3]` `Proposal`, which the forward
 //!        returns with the target's tokens (`Outputs::propose`).
 
+use std::cell::OnceCell;
+
 use evoserve::checkpoint::Selection;
 use evoserve::compute::Started;
 use evoserve::model::Proposal;
@@ -34,8 +36,8 @@ use crate::kernels::{
     DsparkBuildBlock, DsparkBuildBlockArgs, DsparkPackProposal3, DsparkPackProposal3Args,
     DsparkPrepareEntries, DsparkPrepareEntriesArgs, DsparkWriteContextAll,
     DsparkWriteContextAllArgs, RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant, RopeHeadsInvQuantArgs,
-    SplitQKvNorm, SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs, StreamMeanCatQuant,
-    StreamMeanCatQuantArgs,
+    SplitQKvNorm, SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs, StreamMeanQuantArgs,
+    launch_stream_mean_quant, start_stream_mean_quant,
 };
 use crate::linear::{BlockScaled, Head, quantize_swizzled};
 use crate::moe::Experts;
@@ -454,6 +456,105 @@ impl TargetLayers {
     }
 }
 
+/// `main_proj`'s MXFP8 input `[tokens, 3 * hidden]` and its scales ([`Dspark::main_input`]),
+/// with one handle on each per capture slot for the part that slot writes.
+pub struct MainInput {
+    codes: Tensor,
+    scales: Tensor,
+    code_parts: [Tensor; TARGET_LAYERS],
+    scale_parts: [Tensor; TARGET_LAYERS],
+}
+
+impl MainInput {
+    /// Each capture slot's `(codes, scales)` handles.
+    fn parts(&mut self) -> [(&mut Tensor, &mut Tensor); TARGET_LAYERS] {
+        let [c0, c1, c2] = &mut self.code_parts;
+        let [s0, s1, s2] = &mut self.scale_parts;
+        [(c0, s0), (c1, s1), (c2, s2)]
+    }
+}
+
+/// The target layers' captured inputs, and with a [`MainInput`] the stream mean + MXFP8 quant of
+/// each into its third of `main_proj`'s input as soon as the capture is made: the earlier
+/// captures' parts are started beside the forward (they run beside the following layers), and
+/// only the last capture's part stays in the forward's order before `main_proj`.
+pub struct Captures<'a> {
+    held: &'a [OnceCell<Tensor>; TARGET_LAYERS],
+    parts: [Option<(&'a mut Tensor, &'a mut Tensor)>; TARGET_LAYERS],
+    started: Vec<Started<'a>>,
+}
+
+impl<'a> Captures<'a> {
+    /// Captures into `held`, writing the quantized means into `input` when there is one.
+    pub fn new(
+        held: &'a [OnceCell<Tensor>; TARGET_LAYERS],
+        input: Option<&'a mut MainInput>,
+    ) -> Self {
+        let parts = match input {
+            Some(input) => input.parts().map(Some),
+            None => Default::default(),
+        };
+        Self {
+            held,
+            parts,
+            started: Vec::with_capacity(TARGET_LAYERS - 1),
+        }
+    }
+
+    /// Holds `h`, the input of the layer in capture slot `slot`, and starts its part of
+    /// `main_proj`'s input, or, for the last slot, leaves it to [`Captures::finish`].
+    ///
+    /// Errors when the slot was already captured.
+    pub fn capture(&mut self, slot: usize, h: Tensor) -> Result<()> {
+        if self.held[slot].set(h).is_err() {
+            return Err(Error::new(format!(
+                "DSpark capture slot {slot} captured twice"
+            )));
+        }
+        if slot + 1 == TARGET_LAYERS {
+            return Ok(());
+        }
+        let held: &'a [OnceCell<Tensor>; TARGET_LAYERS] = self.held;
+        if let (Some(h), Some((codes, scales))) = (held[slot].get(), self.parts[slot].take()) {
+            self.started
+                .push(start_stream_mean_quant(StreamMeanQuantArgs {
+                    h,
+                    part: slot,
+                    codes,
+                    scales,
+                })?);
+        }
+        Ok(())
+    }
+
+    /// Writes the last capture's part in the forward's order and waits for the started parts,
+    /// so `main_proj`'s input is complete ([`Dspark::combine_hidden`]).
+    ///
+    /// Errors when a slot with a part holds no capture.
+    pub fn finish(mut self) -> Result<()> {
+        let last = TARGET_LAYERS - 1;
+        let held: &'a [OnceCell<Tensor>; TARGET_LAYERS] = self.held;
+        if let Some((codes, scales)) = self.parts[last].take() {
+            let Some(h) = held[last].get() else {
+                return Err(Error::new("DSpark's last target layer was not captured"));
+            };
+            launch_stream_mean_quant(StreamMeanQuantArgs {
+                h,
+                part: last,
+                codes,
+                scales,
+            })?;
+        }
+        if self.parts.iter().any(Option::is_some) {
+            return Err(Error::new(format!(
+                "DSpark captured {} of its target layers' inputs",
+                held.iter().filter(|h| h.get().is_some()).count()
+            )));
+        }
+        self.started.drain(..).try_for_each(Started::wait)
+    }
+}
+
 /// Complete 3-layer DSpark speculative drafter loaded from `mtp.{0,1,2}`.
 pub struct Dspark {
     main_proj: BlockScaled,
@@ -467,6 +568,8 @@ pub struct Dspark {
     pub target_layers: TargetLayers,
     noise_token_id: usize,
     hidden_size: usize,
+    /// The hyper-connection streams a captured layer input holds (`hc_mult`).
+    hc_mult: usize,
     eps: f32,
     /// `[depths]` F32 on the device: the rates a verification accepts the drafts by
     /// (`Checkpoint::acceptance`).
@@ -540,6 +643,7 @@ impl Dspark {
             target_layers,
             noise_token_id: config.dspark_noise_token_id as usize,
             hidden_size: hidden,
+            hc_mult: config.hc_mult,
             eps,
             rates,
             rule,
@@ -563,44 +667,66 @@ impl Dspark {
         &self.rates
     }
 
+    /// `main_proj`'s MXFP8 input for a step of `tokens` rows, which the captures fill one third
+    /// each as they are made ([`Captures`]); `None` where `main_proj` is BF16 or the device has
+    /// no per-capture quantization, and [`Dspark::combine_hidden`] then concatenates the means
+    /// after the last capture instead.
+    pub fn main_input(&self, tokens: usize) -> Result<Option<MainInput>> {
+        let hidden = self.hidden_size;
+        if !self.main_proj.is_fp8()
+            || self.hc_mult != 4
+            || !hidden.is_multiple_of(1024)
+            || evoserve::compute::properties()?.capability < (10, 0)
+        {
+            return Ok(None);
+        }
+
+        let codes = Tensor::temporary(&[tokens, 3 * hidden], DType::Fp8);
+        // Above 16 rows `main_proj`'s GEMM reads its scales pre-swizzled in 128x4 atoms (1-D).
+        let scales = if tokens > 16 {
+            Tensor::temporary(
+                &[tokens.next_multiple_of(128) * (3 * hidden / 32).next_multiple_of(4)],
+                DType::U8,
+            )
+        } else {
+            Tensor::temporary(&[tokens, 3 * hidden / 32], DType::U8)
+        };
+        // A handle of its own on the same elements for each capture's part: each part writes a
+        // disjoint third, and `main_proj` reads `codes` and `scales` after all parts are waited for.
+        let alias = |t: &Tensor| t.reshape(&t.shape());
+        let code_parts = [alias(&codes)?, alias(&codes)?, alias(&codes)?];
+        let scale_parts = [alias(&scales)?, alias(&scales)?, alias(&scales)?];
+        Ok(Some(MainInput {
+            codes,
+            scales,
+            code_parts,
+            scale_parts,
+        }))
+    }
+
     /// Combines the hyper-connection streams captured at the target layers into `main_x`
     /// `[tokens, hidden_size]` BF16 (`main_norm(main_proj(cat([h0.mean, h1.mean, h2.mean])))`),
-    /// `captured[k]` the input of the layer in capture slot `k` ([`TargetLayers::slot`]).
+    /// `held[k]` the input of the layer in capture slot `k` ([`TargetLayers::slot`]). With
+    /// `input` ([`Dspark::main_input`]), the captures already wrote the quantized means into it
+    /// ([`Captures::finish`]), and only `main_proj` and the norm run here.
     ///
     /// Errors when a slot holds no capture.
-    pub fn combine_hidden(&self, captured: &[Option<Tensor>; TARGET_LAYERS]) -> Result<Tensor> {
-        let [Some(h0), Some(h1), Some(h2)] = captured else {
-            return Err(Error::new(format!(
-                "DSpark captured {} of its target layers' inputs",
-                captured.iter().flatten().count()
-            )));
-        };
-        let tokens = h0.len();
-        let projected = if self.main_proj.is_fp8() {
-            let mut codes = Tensor::temporary(&[tokens, 3 * self.hidden_size], DType::Fp8);
-            let swizzle_scales = tokens > 16
-                && evoserve::compute::properties()?.capability >= (10, 0)
-                && h0.shape()[1] == 4
-                && self.hidden_size.is_multiple_of(32);
-            let mut scales = if swizzle_scales {
-                Tensor::temporary(
-                    &[tokens.next_multiple_of(128)
-                        * (3 * self.hidden_size / 32).next_multiple_of(4)],
-                    DType::U8,
-                )
-            } else {
-                Tensor::temporary(&[tokens, 3 * self.hidden_size / 32], DType::U8)
-            };
-            call::<StreamMeanCatQuant>(StreamMeanCatQuantArgs {
-                h0,
-                h1,
-                h2,
-                codes: &mut codes,
-                scales: &mut scales,
-            })?;
+    pub fn combine_hidden(
+        &self,
+        held: &[OnceCell<Tensor>; TARGET_LAYERS],
+        input: Option<&MainInput>,
+    ) -> Result<Tensor> {
+        let projected = if let Some(input) = input {
             self.main_proj
-                .forward_quantized(&codes, &scales, 1, DType::Bf16)?
+                .forward_quantized(&input.codes, &input.scales, 1, DType::Bf16)?
         } else {
+            let [Some(h0), Some(h1), Some(h2)] = held.each_ref().map(OnceCell::get) else {
+                return Err(Error::new(format!(
+                    "DSpark captured {} of its target layers' inputs",
+                    held.iter().filter(|h| h.get().is_some()).count()
+                )));
+            };
+            let tokens = h0.len();
             let mut joined = Tensor::temporary(&[tokens, 3 * self.hidden_size], DType::Bf16);
             call::<StreamMeanCat>(StreamMeanCatArgs {
                 h0,
@@ -608,7 +734,13 @@ impl Dspark {
                 h2,
                 out: &mut joined,
             })?;
-            self.main_proj.forward(&joined, DType::Bf16)?
+            if self.main_proj.is_fp8() {
+                let (codes, scales) = quantize_swizzled(&joined)?;
+                self.main_proj
+                    .forward_quantized(&codes, &scales, 1, DType::Bf16)?
+            } else {
+                self.main_proj.forward(&joined, DType::Bf16)?
+            }
         };
         self.main_norm.forward(&projected)
     }
@@ -741,10 +873,8 @@ impl Dspark {
         })?;
         drop((next_ids, last));
 
-        let embedded = target_embed.forward(&block_ids)?;
+        let mut h = Some(streams.embed(target_embed, &block_ids)?);
         drop(block_ids);
-        let mut h = Some(streams.expand(&embedded)?);
-        drop(embedded);
 
         // 4. Forward through the 3 DSpark blocks once, fusing adjacent post+reduce+norm+quant
         //    and collapsing the final block directly into normalized hidden states.
