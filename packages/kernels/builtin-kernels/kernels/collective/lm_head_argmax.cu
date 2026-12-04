@@ -5,7 +5,8 @@
 // GEMM + `AllReduceArgmax` boundary for decode and speculative-draft batches (`1 <= rows <= 8`).
 //
 // Each CTA streams 256-bit (`ld.global.L1::no_allocate.L2::256B.L2::cache_hint` `evict_first`)
-// BF16 weight tiles with a 2-deep K prefetch pipeline into `mma.sync.aligned.m16n8k16`, keeping
+// BF16 weight tiles, `kAhead` K chunks in flight a warp across its tiles, into
+// `mma.sync.aligned.m16n8k16`, keeping
 // `hidden` resident in L1 cache, rounds each tile's FP32 dot products once to BF16 (matching
 // `Linear::forward` + `AllReduceArgmax` tie-breaking), and maintains per-lane running
 // `(max_val, min_global_idx)`:
@@ -168,9 +169,19 @@ __device__ __forceinline__ uint64_t warp_max_u64(uint64_t val) {
   return val;
 }
 
-// Persistent/multi-wave 2-deep `LDG.256` projection + per-CTA argmax key reduction into
-// `cta_best[tid]` (`tid < rows`). Preloads the first two 64-col chunks of the first tile's weights
-// strictly before `griddepcontrol.wait`.
+// Persistent/multi-wave `LDG.256` projection + per-CTA argmax key reduction into
+// `cta_best[tid]` (`tid < rows`). A warp streams the K chunks (64 columns) of its 16-row weight
+// tiles, one tile after the other, with `kAhead` chunks in flight while it multiplies the
+// current one; the stream runs on into the warp's next tile, and its first `kAhead` chunks are
+// loaded strictly before `griddepcontrol.wait`.
+//
+// The depth sets the warp's bytes in flight (`kAhead x 2 KB`). The vocabulary shard's tiles are
+// spread over every warp of the grid, so after the first tile of each warp only part of the warps
+// have a second one: they alone keep the device's bandwidth busy, which two chunks in flight a
+// warp do not. Each tile still accumulates its chunks in order `0 .. chunks - 1`, four MMAs a
+// chunk, so the depth changes no sum.
+constexpr int kAhead = 4;
+
 template <int kWarps, int kRowGroups>
 __device__ __forceinline__ void compute_cta_best(
     const __nv_bfloat16* x,
@@ -192,19 +203,38 @@ __device__ __forceinline__ void compute_cta_best(
   const int total_tiles = (valid_cols + 15) >> 4;
   const int tile_stride = gridDim.x * kWarps;
   const uint64_t policy = make_evict_first_policy();
-
-  // Preload the first K-chunk of this warp's first 16-row weight tile BEFORE PDL wait.
   const int tile0 = bid * kWarps + warp;
-  u64x4 w0_pre = {0ULL, 0ULL, 0ULL, 0ULL};
-  u64x4 w1_pre = {0ULL, 0ULL, 0ULL, 0ULL};
-  if (tile0 < total_tiles) {
-    const int r0 = min(tile0 * 16 + g, valid_cols - 1);
-    const int r1 = min(tile0 * 16 + g + 8, valid_cols - 1);
-    w0_pre = load_w256_ef(weight + static_cast<int64_t>(r0) * hidden + col_lane, policy);
-    w1_pre = load_w256_ef(weight + static_cast<int64_t>(r1) * hidden + col_lane, policy);
+
+  // Chunk `q` of the warp's stream counted from tile `tile`'s first chunk (`q` may pass into the
+  // warp's later tiles): this lane's 32 bytes of rows `g` and `g + 8`, zeros past the last tile.
+  auto fetch = [&](int tile, int q, u64x4& w0, u64x4& w1) {
+    while (q >= chunks) {
+      q -= chunks;
+      tile += tile_stride;
+    }
+    w0 = {0ULL, 0ULL, 0ULL, 0ULL};
+    w1 = {0ULL, 0ULL, 0ULL, 0ULL};
+    if (tile < total_tiles) {
+      const int r0 = min(tile * 16 + g, valid_cols - 1);
+      const int r1 = min(tile * 16 + g + 8, valid_cols - 1);
+      w0 = load_w256_ef(weight + static_cast<int64_t>(r0) * hidden + q * 64 + col_lane, policy);
+      w1 = load_w256_ef(weight + static_cast<int64_t>(r1) * hidden + q * 64 + col_lane, policy);
+    }
+  };
+
+  // `w*[k]` holds the stream's chunk `k` after the current one; the first `kAhead` chunks of the
+  // warp's first tile are loaded BEFORE PDL wait.
+  u64x4 w0[kAhead + 1];
+  u64x4 w1[kAhead + 1];
+#pragma unroll
+  for (int k = 0; k < kAhead; ++k) {
+    fetch(tile0, k, w0[k], w1[k]);
   }
-  // Pin preloaded weight chunk above `griddepcontrol.wait`.
-  asm volatile("" : "+l"(w0_pre.a), "+l"(w1_pre.a));
+  // Pin preloaded weight chunks above `griddepcontrol.wait`.
+#pragma unroll
+  for (int k = 0; k < kAhead; ++k) {
+    asm volatile("" : "+l"(w0[k].a), "+l"(w1[k].a));
+  }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -223,15 +253,6 @@ __device__ __forceinline__ void compute_cta_best(
   for (int tile = tile0; tile < total_tiles; tile += tile_stride) {
     const int r0 = tile * 16 + g;
     const int r1 = tile * 16 + g + 8;
-    const __nv_bfloat16* p0 =
-        weight + static_cast<int64_t>(min(r0, valid_cols - 1)) * hidden + col_lane;
-    const __nv_bfloat16* p1 =
-        weight + static_cast<int64_t>(min(r1, valid_cols - 1)) * hidden + col_lane;
-
-    u64x4 w0_0 = (tile == tile0) ? w0_pre : load_w256_ef(p0, policy);
-    u64x4 w1_0 = (tile == tile0) ? w1_pre : load_w256_ef(p1, policy);
-    u64x4 w0_1 = (chunks > 1) ? load_w256_ef(p0 + 64, policy) : u64x4{0ULL, 0ULL, 0ULL, 0ULL};
-    u64x4 w1_1 = (chunks > 1) ? load_w256_ef(p1 + 64, policy) : u64x4{0ULL, 0ULL, 0ULL, 0ULL};
 
     float acc[kRowGroups][4];
 #pragma unroll
@@ -243,29 +264,24 @@ __device__ __forceinline__ void compute_cta_best(
     }
 
     for (int c = 0; c < chunks; ++c) {
-      u64x4 w0_2 = {0ULL, 0ULL, 0ULL, 0ULL};
-      u64x4 w1_2 = {0ULL, 0ULL, 0ULL, 0ULL};
-      if (c + 2 < chunks) {
-        w0_2 = load_w256_ef(p0 + (c + 2) * 64, policy);
-        w1_2 = load_w256_ef(p1 + (c + 2) * 64, policy);
-      }
+      fetch(tile, c + kAhead, w0[kAhead], w1[kAhead]);
       const int col = c * 64 + col_lane;
-      const uint32_t a0_0 = static_cast<uint32_t>(w0_0.a);
-      const uint32_t a0_1 = static_cast<uint32_t>(w0_0.a >> 32);
-      const uint32_t a0_2 = static_cast<uint32_t>(w0_0.b);
-      const uint32_t a0_3 = static_cast<uint32_t>(w0_0.b >> 32);
-      const uint32_t a0_4 = static_cast<uint32_t>(w0_0.c);
-      const uint32_t a0_5 = static_cast<uint32_t>(w0_0.c >> 32);
-      const uint32_t a0_6 = static_cast<uint32_t>(w0_0.d);
-      const uint32_t a0_7 = static_cast<uint32_t>(w0_0.d >> 32);
-      const uint32_t a1_0 = static_cast<uint32_t>(w1_0.a);
-      const uint32_t a1_1 = static_cast<uint32_t>(w1_0.a >> 32);
-      const uint32_t a1_2 = static_cast<uint32_t>(w1_0.b);
-      const uint32_t a1_3 = static_cast<uint32_t>(w1_0.b >> 32);
-      const uint32_t a1_4 = static_cast<uint32_t>(w1_0.c);
-      const uint32_t a1_5 = static_cast<uint32_t>(w1_0.c >> 32);
-      const uint32_t a1_6 = static_cast<uint32_t>(w1_0.d);
-      const uint32_t a1_7 = static_cast<uint32_t>(w1_0.d >> 32);
+      const uint32_t a0_0 = static_cast<uint32_t>(w0[0].a);
+      const uint32_t a0_1 = static_cast<uint32_t>(w0[0].a >> 32);
+      const uint32_t a0_2 = static_cast<uint32_t>(w0[0].b);
+      const uint32_t a0_3 = static_cast<uint32_t>(w0[0].b >> 32);
+      const uint32_t a0_4 = static_cast<uint32_t>(w0[0].c);
+      const uint32_t a0_5 = static_cast<uint32_t>(w0[0].c >> 32);
+      const uint32_t a0_6 = static_cast<uint32_t>(w0[0].d);
+      const uint32_t a0_7 = static_cast<uint32_t>(w0[0].d >> 32);
+      const uint32_t a1_0 = static_cast<uint32_t>(w1[0].a);
+      const uint32_t a1_1 = static_cast<uint32_t>(w1[0].a >> 32);
+      const uint32_t a1_2 = static_cast<uint32_t>(w1[0].b);
+      const uint32_t a1_3 = static_cast<uint32_t>(w1[0].b >> 32);
+      const uint32_t a1_4 = static_cast<uint32_t>(w1[0].c);
+      const uint32_t a1_5 = static_cast<uint32_t>(w1[0].c >> 32);
+      const uint32_t a1_6 = static_cast<uint32_t>(w1[0].d);
+      const uint32_t a1_7 = static_cast<uint32_t>(w1[0].d >> 32);
 
 #pragma unroll
       for (int rg = 0; rg < kRowGroups; ++rg) {
@@ -283,10 +299,11 @@ __device__ __forceinline__ void compute_cta_best(
         mma_m16n8k16(acc[rg], a0_6, a1_6, a0_7, a1_7, static_cast<uint32_t>(xv.d),
                      static_cast<uint32_t>(xv.d >> 32));
       }
-      w0_0 = w0_1;
-      w1_0 = w1_1;
-      w0_1 = w0_2;
-      w1_1 = w1_2;
+#pragma unroll
+      for (int k = 0; k < kAhead; ++k) {
+        w0[k] = w0[k + 1];
+        w1[k] = w1[k + 1];
+      }
     }
 
     const uint32_t g0 = rank_base + static_cast<uint32_t>(r0);
