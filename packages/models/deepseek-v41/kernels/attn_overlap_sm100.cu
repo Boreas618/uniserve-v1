@@ -133,37 +133,33 @@ __device__ __forceinline__ uint2 ovl_ld_nc_u2(const void* p) {
   return v;
 }
 
-// Pin pre-`ACQBULK` immutable weight loads strictly above `griddepcontrol.wait` via a never-taken
-// predicated trap so `ptxas` cannot sink them below `ACQBULK`.
-__device__ __forceinline__ void ovl_pin_before_wait(uint32_t dep, const void* non_null_ptr) {
-  const uint64_t never = reinterpret_cast<uint64_t>(non_null_ptr);
-  asm volatile(
-      "{ .reg .pred a, b; setp.eq.u64 a, %1, 0; setp.eq.u32 b, %0, 1; "
-      "and.pred a, a, b; @a trap; }"
-      :
-      : "r"(dep), "l"(never)
-      : "memory");
-}
-
 template <typename T>
 __device__ __forceinline__ const T* ovl_launder_after_wait(const T* ptr) {
   asm volatile("" : "+l"(ptr) : : "memory");
   return ptr;
 }
 
-__device__ __forceinline__ uint4 ovl_ld_nc_noalloc_u4(const void* p) {
-  uint4 v;
-  asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
-      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-      : "l"(p));
-  return v;
+// `cp.async` of 16 bytes (zero-filled past `src_bytes`) into shared memory, its groups, and
+// shared-memory loads: the operand rings of the warp-MMA projections below.
+__device__ __forceinline__ void ovl_cp_async_16(uint32_t dst, const void* src, uint32_t src_bytes) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(src_bytes)
+               : "memory");
 }
 
-__device__ __forceinline__ uint4 ovl_ld_weak_u4(const void* p) {
+__device__ __forceinline__ void ovl_cp_async_commit() {
+  asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+template <int kPending>
+__device__ __forceinline__ void ovl_cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;" ::"n"(kPending) : "memory");
+}
+
+__device__ __forceinline__ uint4 ovl_ld_shared_u4(uint32_t addr) {
   uint4 v;
-  asm("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
-      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-      : "l"(p));
+  asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "r"(addr));
   return v;
 }
 
@@ -172,10 +168,22 @@ __device__ __forceinline__ uint4 ovl_ld_weak_u4(const void* p) {
 // ---------------------------------------------------------------------------
 // Computes `out[M, N] = bf16(x[M, K] @ w[N, K]^T)` with FP32 accumulation using
 // `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`.
-// Grid: `(N / 8, ceil(M / 16), 1)`, Block: 256 threads (8 K-split warps).
-// Zero TMEM, 4.5 KiB static SMEM, zero split-K scratch, full PDL.
+// Grid: `(N / 8, ceil(M / 16), 1)`, Block: 256 threads (8 K-split warps): warp `w` accumulates
+// the 32-deep blocks `w, w + 8, w + 16, ...` in that order from zero, and the warps' sums are
+// added in warp order. A thread's three 16-byte pieces of a block (its weight row and its two
+// rows of `x`) are `cp.async`ed into a shared-memory ring kProjStages blocks ahead and read back
+// by the same thread, so the MMA chain never waits for a load it could have issued: the weight
+// pieces of the first blocks before the dependency wait, the rows of `x` after it.
+// Zero TMEM, 96 KiB dynamic + 4.5 KiB static SMEM, zero split-K scratch, full PDL.
+constexpr int kProjWarps = 8;
+constexpr int kProjThreads = 32 * kProjWarps;
+constexpr int kProjStages = 8;
+// A ring slot: every thread's weight piece, then its `x` row-`g` piece, then its row-`g + 8`
+// piece, thread-major so a warp's accesses to one operand of a slot are 512 contiguous bytes.
+constexpr int kProjSlotBytes = 3 * kProjThreads * 16;
+constexpr size_t kProjSmemBytes = static_cast<size_t>(kProjStages) * kProjSlotBytes;
 
-__global__ void __launch_bounds__(256, 4) indexer_weights_proj_sm100(
+__global__ void __launch_bounds__(kProjThreads, 1) indexer_weights_proj_sm100(
     const __nv_bfloat16* __restrict__ x_ptr,
     const __nv_bfloat16* __restrict__ w_ptr,
     __nv_bfloat16* __restrict__ out_ptr,
@@ -186,7 +194,8 @@ __global__ void __launch_bounds__(256, 4) indexer_weights_proj_sm100(
   // no kernel of a step writes them.
   HLSE_PDL_CONSTANT(w_ptr);
   HLSE_PDL_CONSTANT(depth);
-  constexpr int kWarps = 8;
+  constexpr int kWarps = kProjWarps;
+  extern __shared__ __align__(16) uint8_t proj_smem[];
   const int tid = threadIdx.x;
   const int k_warp = tid >> 5;
   const int lane = tid & 31;
@@ -195,27 +204,48 @@ __global__ void __launch_bounds__(256, 4) indexer_weights_proj_sm100(
   const int n0 = static_cast<int>(blockIdx.x) * 8;
   const int m0 = static_cast<int>(blockIdx.y) * 16;
   const int k32_total = static_cast<int>(depth >> 5);
+  // The blocks this warp accumulates: k_warp + j * kWarps for j < blocks.
+  const int blocks = k_warp < k32_total ? (k32_total - k_warp + kWarps - 1) / kWarps : 0;
+
+  constexpr uint32_t kOperand = kProjThreads * 16;
+  const uint32_t ring =
+      static_cast<uint32_t>(__cvta_generic_to_shared(proj_smem)) + static_cast<uint32_t>(tid) * 16u;
+  auto slot = [&](int j) { return ring + static_cast<uint32_t>(j % kProjStages) * kProjSlotBytes; };
+  auto column = [&](int j) {
+    return static_cast<size_t>(k_warp + j * kWarps) * 32u + static_cast<size_t>(tid4) * 8u;
+  };
 
   const __nv_bfloat16* w_row = w_ptr + static_cast<size_t>(n0 + gid) * static_cast<size_t>(depth);
+  auto issue_w = [&](int j) { ovl_cp_async_16(slot(j), w_row + column(j), 16u); };
 
-  // Preload slab-0 immutable static weight before `ATTN_OVL_PDL_WAIT()`.
-  uint4 w_cur = make_uint4(0u, 0u, 0u, 0u);
-  if (k_warp < k32_total) {
-    w_cur = ovl_ld_nc_noalloc_u4(
-        w_row + static_cast<size_t>(k_warp) * 32u + static_cast<size_t>(tid4) * 8u);
-    ovl_pin_before_wait(w_cur.x ^ w_cur.y ^ w_cur.z ^ w_cur.w, w_ptr);
+  // The weight pieces of the first kProjStages - 1 blocks, before the dependency wait.
+#pragma unroll
+  for (int j = 0; j < kProjStages - 1; ++j) {
+    if (j < blocks) issue_w(j);
   }
+  ovl_cp_async_commit();
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ATTN_OVL_PDL_WAIT();
   x_ptr = ovl_launder_after_wait(x_ptr);
 
+  // Rows of `x` past `rows` are zero-filled (`src_bytes` 0 at a valid address).
   const bool r0_ok = (m0 + gid) < rows;
   const bool r1_ok = (m0 + gid + 8) < rows;
   const __nv_bfloat16* x_row0 =
-      r0_ok ? (x_ptr + static_cast<size_t>(m0 + gid) * static_cast<size_t>(depth)) : nullptr;
+      x_ptr + (r0_ok ? static_cast<size_t>(m0 + gid) * static_cast<size_t>(depth) : 0u);
   const __nv_bfloat16* x_row1 =
-      r1_ok ? (x_ptr + static_cast<size_t>(m0 + gid + 8) * static_cast<size_t>(depth)) : nullptr;
+      x_ptr + (r1_ok ? static_cast<size_t>(m0 + gid + 8) * static_cast<size_t>(depth) : 0u);
+  auto issue_x = [&](int j) {
+    const size_t col = column(j);
+    ovl_cp_async_16(slot(j) + kOperand, x_row0 + (r0_ok ? col : 0u), r0_ok ? 16u : 0u);
+    ovl_cp_async_16(slot(j) + 2u * kOperand, x_row1 + (r1_ok ? col : 0u), r1_ok ? 16u : 0u);
+  };
+#pragma unroll
+  for (int j = 0; j < kProjStages - 1; ++j) {
+    if (j < blocks) issue_x(j);
+    ovl_cp_async_commit();
+  }
 
   float d0 = 0.0f;
   float d1 = 0.0f;
@@ -241,23 +271,28 @@ __global__ void __launch_bounds__(256, 4) indexer_weights_proj_sm100(
     o3 = (tid4 & 2) ? p3 : r2_1;
   };
 
-  for (int k32 = k_warp; k32 < k32_total; k32 += kWarps) {
-    const size_t col_off = static_cast<size_t>(k32) * 32u + static_cast<size_t>(tid4) * 8u;
-    const uint4 a0_raw = r0_ok ? ovl_ld_weak_u4(x_row0 + col_off) : make_uint4(0u, 0u, 0u, 0u);
-    const uint4 a1_raw = r1_ok ? ovl_ld_weak_u4(x_row1 + col_off) : make_uint4(0u, 0u, 0u, 0u);
-    const int next_k32 = k32 + kWarps;
-    uint4 w_next = make_uint4(0u, 0u, 0u, 0u);
-    if (next_k32 < k32_total) {
-      w_next = ovl_ld_nc_noalloc_u4(
-          w_row + static_cast<size_t>(next_k32) * 32u + static_cast<size_t>(tid4) * 8u);
+  for (int j = 0; j < blocks; ++j) {
+    // Keep kProjStages - 1 blocks in flight: the slot refilled here was read at block j - 1. The
+    // prologue's x groups are the most recent kProjStages - 1 at j = 0, and its weight group
+    // precedes them, so waiting for all but kProjStages - 1 groups completes block j's pieces.
+    if (j + kProjStages - 1 < blocks) {
+      issue_w(j + kProjStages - 1);
+      issue_x(j + kProjStages - 1);
     }
+    ovl_cp_async_commit();
+    ovl_cp_async_wait<kProjStages - 1>();
+
+    const uint32_t s = slot(j);
+    const uint4 w_raw = ovl_ld_shared_u4(s);
+    const uint4 a0_raw = ovl_ld_shared_u4(s + kOperand);
+    const uint4 a1_raw = ovl_ld_shared_u4(s + 2u * kOperand);
 
     uint32_t a0s0, a0s1, a0s2, a0s3;
     uint32_t a1s0, a1s1, a1s2, a1s3;
     uint32_t ws0, ws1, ws2, ws3;
     transpose4(a0_raw, a0s0, a0s1, a0s2, a0s3);
     transpose4(a1_raw, a1s0, a1s1, a1s2, a1s3);
-    transpose4(w_cur, ws0, ws1, ws2, ws3);
+    transpose4(w_raw, ws0, ws1, ws2, ws3);
 
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
@@ -269,9 +304,8 @@ __global__ void __launch_bounds__(256, 4) indexer_weights_proj_sm100(
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0s2), "r"(a1s2), "r"(a0s3), "r"(a1s3), "r"(ws2), "r"(ws3));
-
-    w_cur = w_next;
   }
+  ovl_cp_async_wait<0>();
 
   __shared__ float s_red[kWarps][16][9];
   const int nc0 = tid4 * 2;
@@ -1856,11 +1890,16 @@ extern "C" int32_t hlse_launch(hlse_attn_overlap_call* call, void* raw_stream) {
     } else {
       const dim3 grid(static_cast<unsigned>(cols >> 3),
                       static_cast<unsigned>((rows + 15) >> 4), 1);
-      status = hlse_overlap::launch_pdl(
-          indexer_weights_proj_sm100, grid, 256, 0, target_stream,
-          static_cast<const __nv_bfloat16*>(call->p0),
-          static_cast<const __nv_bfloat16*>(call->p1),
-          static_cast<__nv_bfloat16*>(call->out0), rows, cols, depth);
+      status = cudaFuncSetAttribute(indexer_weights_proj_sm100,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    static_cast<int>(kProjSmemBytes));
+      if (status == cudaSuccess) {
+        status = hlse_overlap::launch_pdl(
+            indexer_weights_proj_sm100, grid, kProjThreads, kProjSmemBytes, target_stream,
+            static_cast<const __nv_bfloat16*>(call->p0),
+            static_cast<const __nv_bfloat16*>(call->p1),
+            static_cast<__nv_bfloat16*>(call->out0), rows, cols, depth);
+      }
     }
   } else if (call->op == 1) {
     const int64_t requests = call->i0;
