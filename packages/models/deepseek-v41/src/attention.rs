@@ -482,6 +482,30 @@ impl Attention {
         // compressor pool projections, followed by a single fused `SplitQKvNormCommit` kernel
         // that produces MXFP8 `qr` and writes packed MXFP8 window keys (and ratio-2 pools)
         // directly into `win_plane` without temporary key buffers or a separate `Commit` launch.
+        // An indexer layer's head weights read only `x`: at a batch the indexer does not row-shard
+        // they start here, beside `wq_kv`, the split and the index query, rather than after the
+        // index query on the forward's stream, and the indexer waits for them where its scores
+        // first read them. The launch writes a view of `head_weights`, which the indexer reads
+        // once it waited for the launch.
+        let head_weights = match (&self.indexer, self.source) {
+            (Some(indexer), Some(_)) if sm100 && indexer.starts_weights_early(x) => {
+                Some(Tensor::temporary(&[tokens, indexer.heads], DType::Bf16))
+            }
+            _ => None,
+        };
+        let mut head_weights_view = head_weights
+            .as_ref()
+            .map(|weights| weights.narrow(0, 0, tokens))
+            .transpose()?;
+        let head_weights_started = match (&self.indexer, head_weights_view.as_mut()) {
+            (Some(indexer), Some(view)) => start_weights_proj(x, &indexer.weights_proj, view)?,
+            _ => None,
+        };
+        let mut early_weights = head_weights.as_ref().map(|weights| EarlyWeights {
+            weights,
+            started: head_weights_started,
+        });
+
         let q_kv = self
             .wq_kv
             .forward_quantized(x_codes, x_scales, 1, DType::Bf16)?;
@@ -597,6 +621,7 @@ impl Attention {
                 source,
                 candidates,
                 comp_proj,
+                early_weights.take(),
                 || {
                     self.wq_b
                         .forward_quantized(&qr_codes, &qr_scales, 1, DType::Bf16)?
@@ -806,7 +831,30 @@ fn can_aux_compress(
         && planes[s.pool_sc_plane].dtype() == DType::Bf16
 }
 
+/// An indexer layer's head weights (`indexer.weights_proj` of `x`, `[tokens, heads]` BF16)
+/// started beside the forward before `wq_kv` ([`Indexer::starts_weights_early`]): `weights` is
+/// readable once `started` is waited for.
+struct EarlyWeights<'a> {
+    weights: &'a Tensor,
+    started: Option<Started<'a>>,
+}
+
 impl Indexer {
+    /// Whether the head weights of `x` start before `wq_kv`: the non-TMEM warp-MMA projection
+    /// (`start_weights_proj`) serves their shapes, and the batch is one [`Indexer::select`] never
+    /// row-shards (sharding takes at least 8 rows a rank), so the weights cover its rows.
+    fn starts_weights_early(&self, x: &Tensor) -> bool {
+        let tokens = x.len();
+        tokens > 0
+            && (self.ranks <= 1 || tokens < 8 * self.ranks)
+            && self.heads.is_multiple_of(8)
+            && self.weights_proj.len() == self.heads
+            && x.width() == self.weights_proj.width()
+            && x.width().is_multiple_of(32)
+            && x.dtype() == DType::Bf16
+            && self.weights_proj.dtype() == DType::Bf16
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn select<F>(
         &self,
@@ -818,6 +866,7 @@ impl Indexer {
         source: SourceRows,
         candidates: &mut Option<Tensor>,
         comp_proj: Option<(&Compressor, &Tensor)>,
+        early: Option<EarlyWeights<'_>>,
         make_query: F,
     ) -> Result<(Tensor, Tensor)>
     where
@@ -903,14 +952,28 @@ impl Indexer {
         // 4 L1 source layers) beside the forward's `SliceSwizzledScales + indexer.wq_b +
         // RopeHeadsIndex` (0 concurrent TMEM). The started launches hold `weights` and the planes
         // they write until they are waited for, after `RopeHeadsIndex`.
-        let mut weights = Tensor::temporary(&[shard_len, self.heads], DType::Bf16);
+        if early.is_some() && sharded {
+            return Err(Error::new(
+                "indexer: head weights started before wq_kv serve only an unsharded batch",
+            ));
+        }
+        let (early_weights, early_started) = match early {
+            Some(early) => (Some(early.weights), early.started),
+            None => (None, None),
+        };
+        // This launch's own head weights, computed below when they were not started early.
+        let mut own_weights = early_weights
+            .is_none()
+            .then(|| Tensor::temporary(&[shard_len, self.heads], DType::Bf16));
         let window1_on_aux = aux_comp.is_some() || (can_fast_wproj && shard_len >= 8);
         let mut compress_planes = aux_comp
             .filter(|_| window1_on_aux)
             .map(|_| batch.planes.borrow_mut());
         let mut window1 = Vec::new();
         if window1_on_aux {
-            window1.extend(start_weights_proj(x_s, &self.weights_proj, &mut weights)?);
+            if let Some(weights) = own_weights.as_mut() {
+                window1.extend(start_weights_proj(x_s, &self.weights_proj, weights)?);
+            }
             if let (Some((compressor, projections)), Some(planes)) =
                 (aux_comp, compress_planes.as_mut())
             {
@@ -984,17 +1047,26 @@ impl Indexer {
             }
         } else {
             drop(window1);
-            if can_fast_wproj {
-                call::<AttnOverlapWeightsProj>(AttnOverlapWeightsProjArgs {
-                    x: x_s,
-                    weight: &self.weights_proj,
-                    out: &mut weights,
-                })?;
-            } else {
-                call::<Gemm>(GemmArgs::nxk(x_s, &self.weights_proj, &mut weights))?;
+            if let Some(weights) = own_weights.as_mut() {
+                if can_fast_wproj {
+                    call::<AttnOverlapWeightsProj>(AttnOverlapWeightsProjArgs {
+                        x: x_s,
+                        weight: &self.weights_proj,
+                        out: weights,
+                    })?;
+                } else {
+                    call::<Gemm>(GemmArgs::nxk(x_s, &self.weights_proj, weights))?;
+                }
             }
         }
         drop(compress_planes);
+        if let Some(started) = early_started {
+            started.wait()?;
+        }
+        let weights: &Tensor = match (early_weights, own_weights.as_ref()) {
+            (Some(weights), _) | (None, Some(weights)) => weights,
+            (None, None) => unreachable!("the head weights are started early or computed here"),
+        };
 
         let scale = 1.0 / ((self.dim * self.heads) as f32).sqrt();
         let mut list_local = Tensor::temporary(&[shard_len, self.topk], DType::I32);
@@ -1025,7 +1097,7 @@ impl Indexer {
                 let started = start_reindex_select(ReindexSelectArgs {
                     q_codes: &q_codes,
                     q_scales: &q_scales,
-                    weights: &weights,
+                    weights,
                     candidates: cand,
                     src_plane,
                     place,
@@ -1057,7 +1129,7 @@ impl Indexer {
                     call::<IndexScoreCandidatesSharded>(IndexScoreCandidatesShardedArgs {
                         q_codes: &q_codes,
                         q_scales: &q_scales,
-                        weights: &weights,
+                        weights,
                         candidates: cand,
                         src_plane,
                         place,
@@ -1073,7 +1145,7 @@ impl Indexer {
                     call::<IndexScoreCandidates>(IndexScoreCandidatesArgs {
                         q_codes: &q_codes,
                         q_scales: &q_scales,
-                        weights: &weights,
+                        weights,
                         candidates: cand,
                         src_plane,
                         place,
@@ -1189,7 +1261,7 @@ impl Indexer {
                     call::<IndexScoreFullBlkmaxSharded>(IndexScoreFullBlkmaxShardedArgs {
                         q_codes: &q_codes,
                         q_scales: &q_scales,
-                        weights: &weights,
+                        weights,
                         src_plane,
                         place,
                         source,
@@ -1205,7 +1277,7 @@ impl Indexer {
                     call::<IndexScoreFullBlkmax>(IndexScoreFullBlkmaxArgs {
                         q_codes: &q_codes,
                         q_scales: &q_scales,
-                        weights: &weights,
+                        weights,
                         src_plane,
                         place,
                         source,
@@ -1319,7 +1391,7 @@ impl Indexer {
                     call::<IndexScoreFullBlkmaxSharded>(IndexScoreFullBlkmaxShardedArgs {
                         q_codes: &q_codes,
                         q_scales: &q_scales,
-                        weights: &weights,
+                        weights,
                         src_plane,
                         place,
                         source,
@@ -1359,7 +1431,7 @@ impl Indexer {
                     call::<IndexScoreFullBlkmax>(IndexScoreFullBlkmaxArgs {
                         q_codes: &q_codes,
                         q_scales: &q_scales,
-                        weights: &weights,
+                        weights,
                         src_plane,
                         place,
                         source,
@@ -1395,7 +1467,7 @@ impl Indexer {
                 call::<IndexScoreFull>(IndexScoreFullArgs {
                     q_codes: &q_codes,
                     q_scales: &q_scales,
-                    weights: &weights,
+                    weights,
                     src_plane,
                     place,
                     source,
