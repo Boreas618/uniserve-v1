@@ -6,6 +6,7 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use proto::config::{ParallelConfig, WorkerGroupConfig, WorkerGroupId, WorkerRank};
+use service::lock;
 
 use super::{by_host, drain, promote, release, state_growth};
 use crate::process::epoch::ask;
@@ -131,6 +132,57 @@ fn an_epoch_of_the_same_layout_resizes_the_shared_region_to_its_own_capacity() {
     let grown = node.successor(4, KV_UNITS);
     promote(&grown.schedulers, Some(&grown.head), &grown.binding).unwrap();
     assert_eq!(node.units_seen(READER), whole);
+}
+
+/// A target of the same layout promoted over a tail its own ranks created grows the shared region
+/// into it; the rollback's promotion of the engine it succeeded, whose ranks never mapped that
+/// tail, shrinks the region back to the engine's own segments. The target's segment then lies
+/// outside every region, so it can leave the space once the target is gone, and the engine
+/// grants its own segment at the same units, as its next grow does.
+#[test]
+fn a_rollback_promotion_shrinks_the_region_off_the_targets_own_segments() {
+    let node = Node::start();
+    let kv = node.kv();
+
+    // The node gives back segments 2 and 3 to make room for the target: segments 0 and 1 hold
+    // units 1 to 31.
+    let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 31, reply)).unwrap();
+    assert_eq!(reached, [31]);
+    release(&node.head, &node.binding, kv, 31).unwrap();
+
+    // The target maps segments 0 and 1, and its ranks create segment 2 under the target's name,
+    // which its head grants; its promotion grows the region into it.
+    let target = node.successor(2, KV_UNITS);
+    let created = storage::Segment {
+        epoch: 2,
+        ordinal: 2,
+    };
+    lock(&target.head)
+        .grant("kv", created, 2 * SEGMENT_UNITS, SEGMENT_UNITS)
+        .unwrap();
+    promote(&target.schedulers, Some(&target.head), &target.binding).unwrap();
+    assert_eq!(node.units_seen(READER), 3 * SEGMENT_UNITS - 1);
+
+    // The rollback: the node serves again over its own segments only.
+    promote(&node.schedulers, Some(&node.head), &node.binding).unwrap();
+    assert_eq!(node.units_seen(READER), 2 * SEGMENT_UNITS - 1);
+
+    // The target ends without withdrawing what it granted. Its segment holds no unit of a
+    // region, so it leaves the space (the Storage Server withdraws it once nothing live holds
+    // it; here the node's head stands in), and the node grants its own segment there.
+    drop(target);
+    lock(&node.head).withdraw("kv", created).unwrap();
+    let own = storage::Segment {
+        epoch: 1,
+        ordinal: 2,
+    };
+    lock(&node.head)
+        .grant("kv", own, 2 * SEGMENT_UNITS, SEGMENT_UNITS)
+        .unwrap();
+    assert_eq!(
+        node.segments_seen(READER),
+        [segment(0), segment(1), segment(2)]
+    );
 }
 
 /// The daemon is told of a release once per host whose devices gave memory back: this

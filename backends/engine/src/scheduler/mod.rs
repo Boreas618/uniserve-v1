@@ -219,8 +219,9 @@ struct Drain {
 
 /// What the `Resized` of a `Resize` the scheduler submitted is owed to.
 enum Owed {
-    /// A `Message::Resize`'s reply: the units the arena reached.
-    Reply(Sender<u32>),
+    /// A `Message::Resize`'s reply: the units the arena reached; with the bytes the resize asked
+    /// for, which a shrink the pool took short holds the arena to ([`Scheduler::hold_shrink`]).
+    Reply(Sender<u32>, u64),
     /// A shrinking drain's give-back or final shrink ([`Scheduler::give_back`]).
     Drain,
     /// A bound's shrink toward it ([`Scheduler::approach_bounds`]).
@@ -1717,11 +1718,8 @@ impl Scheduler {
         if self.context_arenas().contains(&arena) {
             self.pair.submit(runtime::Request::Lease { arena });
         }
-        self.submit_resize(
-            arena,
-            u64::from(units).saturating_mul(part),
-            Owed::Reply(reply),
-        );
+        let bytes = u64::from(units).saturating_mul(part);
+        self.submit_resize(arena, bytes, Owed::Reply(reply, bytes));
     }
 
     /// Submits `Resize { arena, bytes }` to the pool, its `Resized` owed to `owed`.
@@ -1749,8 +1747,15 @@ impl Scheduler {
             .position(|(known, _)| *known == arena)
             .map(|position| self.resizing.remove(position).1);
         match owed {
-            Some(Owed::Reply(reply)) => {
+            Some(Owed::Reply(reply, asked)) => {
                 let _ = reply.send(units);
+                // A shrink the pool took short: a page its ledger holds reaches past the bytes
+                // asked for. The allocator places nothing past them until the arena reaches
+                // them, as the places past them come free.
+                if bytes > asked && self.context_arenas().contains(&arena) {
+                    self.hold_shrink(arena, asked);
+                    return;
+                }
             }
             Some(Owed::Drain) => {
                 // A drain that ended before its resize was answered (a `Resume`) reports none.

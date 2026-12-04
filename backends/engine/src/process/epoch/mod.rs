@@ -19,9 +19,11 @@
 //! an epoch of the same layout shares the regions of the epoch it succeeds, which keep the
 //! serving epoch's sizes through the target's start, and resizes them to its own capacity when
 //! it is promoted ([`promote`]). A promotion of the epoch it succeeds, at a rollback, resizes them
-//! to that epoch's sizes again, and an update abandoned before its switch resizes nothing. A
-//! model that keeps a recurrent state keeps its state blocks in the KV region beside its pages,
-//! so every job names a KV region whose memory the ranks change.
+//! to that epoch's sizes again, within the segments its own ranks map: the target's segments past
+//! them leave the region, and the space once the target's storage is gone. An update abandoned
+//! before its switch resizes nothing. A model that keeps a recurrent state keeps its state blocks
+//! in the KV region beside its pages, so every job names a KV region whose memory the ranks
+//! change.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +37,7 @@ use proto::config::ParallelConfig;
 use proto::request::MigrationCause;
 use service::lock;
 use storage::Segment;
-use storage::runtime::{GroupId, Medium, Open, Opened};
+use storage::runtime::{GroupId, Medium, Open, Opened, Segments};
 
 use crate::memory::client::StorageClient;
 use crate::memory::room::RoomAsk;
@@ -285,21 +287,10 @@ pub(crate) fn state_growth(
                 let &(number, _) = opened.regions.get(index)?;
                 let scheduler = scheduler_of(open, opened, number).ok()?;
                 // The units the region serves, as a promotion resizes it ([`grow_regions`]),
-                // and the units its segments hold now: each table entry is `(segment, first
-                // unit, units)` counted from the region's first unit, the reserved ones included.
+                // and the units its segments hold now.
                 let numbered = stated.limit.saturating_sub(stated.reserved);
                 let serves = stated.units.min(numbered);
-                let held = opened
-                    .segments
-                    .get(index)
-                    .and_then(|table| {
-                        table
-                            .iter()
-                            .map(|&(_, first, units)| first.saturating_add(units))
-                            .max()
-                    })
-                    .unwrap_or(0)
-                    .saturating_sub(stated.reserved);
+                let held = mapped_units(stated.reserved, opened.segments.get(index));
                 Some((scheduler, number, held, serves, groups_of(open, index)))
             })
             .collect()
@@ -589,8 +580,10 @@ fn whole(
 /// layout shares with the serving engine keep the serving epoch's sizes until the target's
 /// promotion at the switch resizes them to its own device cache's capacity and host pools, and
 /// an update abandoned before its switch leaves them as they were. A rollback's promotion of the
-/// engine the target succeeded resizes them to that engine's sizes again. A shrink that stops
-/// short of the blocks requests still hold goes on in the scheduler as they come free.
+/// engine the target succeeded resizes them to that engine's sizes again, a region of the KV
+/// planes to no more than the segments the engine's ranks map ([`grow_regions`]). A shrink that
+/// stops short of the pages the arena's ledger still holds goes on in the scheduler as they come
+/// free, its allocator placing no page past the units asked for meanwhile.
 ///
 /// # Errors
 ///
@@ -664,6 +657,23 @@ pub(super) fn kv_regions(open: &Open) -> Vec<usize> {
     regions.sort_unstable();
     regions.dedup();
     regions
+}
+
+/// The units past `reserved` that the segment table `table` of a device region of the KV planes
+/// covers, as the session's head keeps it: each entry is `(segment, first unit, units)` counted
+/// from the region's first unit, the reserved ones included. The head's table is the segments
+/// this engine's ranks map: those the table held at `Open`, which every rank imported, and those
+/// its head granted since, less those it withdrew. A region with no table covers none.
+fn mapped_units(reserved: u32, table: Option<&Segments>) -> u32 {
+    table
+        .and_then(|table| {
+            table
+                .iter()
+                .map(|&(_, first, units)| first.saturating_add(units))
+                .max()
+        })
+        .unwrap_or(0)
+        .saturating_sub(reserved)
 }
 
 /// A device region of the ranks' KV planes: its index in the session's regions, its number, its
@@ -840,7 +850,8 @@ pub(super) fn grant_held(
 /// Resizes the regions each scheduler's queue pair uses to the units the session states each
 /// serves, within the numbering the buffer pool holds for it, and returns each region's number
 /// with the units it reached. A device region of the KV planes serves the
-/// epoch's capacity, from the numbering the epoch's own division stated (`StorageClient::open`);
+/// epoch's capacity, from the numbering the epoch's own division stated (`StorageClient::open`),
+/// and never past the units of the segments the engine's ranks map ([`mapped_units`]);
 /// every other region serves what the epoch's layout asked for, or the fewer a region of a warm
 /// media rank's slots kept (`StorageClient::keep_units`). A grow takes what its space's free
 /// ranges hold and a shrink frees what its blocks let it; either may stop short, and a scheduler
@@ -865,6 +876,7 @@ pub(super) fn grow_regions(
     let targets: Vec<(usize, u8, u32)> = {
         let head = lock(head);
         let (open, opened) = session(&head)?;
+        let kv = kv_regions(open);
 
         let mut targets = Vec::new();
         for (scheduler, number) in scheduler_regions(open, opened) {
@@ -879,10 +891,19 @@ pub(super) fn grow_regions(
                     continue;
                 }
                 // The units the region serves, never past the numbering it shares with the
-                // epochs that named it before: a region of the KV planes reaches them as far as
-                // the segments granted to its space go.
+                // epochs that named it before.
                 let numbered = stated.limit.saturating_sub(stated.reserved);
-                targets.push((scheduler, number, stated.units.min(numbered)));
+                let mut units = stated.units.min(numbered);
+                // A region of the KV planes takes no unit past the segments this engine's ranks
+                // map: the space's free ranges may hold units of segments only another epoch's
+                // ranks created (a target's tail, which its promotion grew the shared region
+                // into), and a promotion of this engine at a rollback shrinks the region off
+                // them, so its blocks never lie in memory its ranks do not map, and the
+                // segments leave the space once their epoch's storage is gone.
+                if kv.contains(&index) {
+                    units = units.min(mapped_units(stated.reserved, opened.segments.get(index)));
+                }
+                targets.push((scheduler, number, units));
             }
         }
         targets

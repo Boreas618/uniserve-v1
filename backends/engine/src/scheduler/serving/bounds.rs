@@ -49,9 +49,13 @@ pub(in crate::scheduler) struct Bound {
     arena: u32,
     /// The bound in bytes: units of the arena's part bytes.
     bytes: u64,
-    /// When the bound is answered as held, if the region has not reached it by then.
-    deadline: Instant,
-    reply: Sender<Bounded>,
+    /// When the bound is answered as held, if the region has not reached it by then; none for a
+    /// shrink a `Resize` asked that the pool took short ([`Scheduler::hold_shrink`]), which holds
+    /// until the region reaches it.
+    deadline: Option<Instant>,
+    /// Who is answered once the region reaches the bound, or the bound ends; none for a held
+    /// shrink, whose `Resize` was answered already.
+    reply: Option<Sender<Bounded>>,
     /// Whether places may have been freed since the last `Resize` to the bound: the pool
     /// refuses a shrink while a place it holds reaches past it, so a refused resize is asked
     /// again only after a `Freed`.
@@ -92,6 +96,33 @@ impl Scheduler {
         if self.context_arenas().contains(&arena) {
             self.pair.submit(runtime::Request::Lease { arena });
         }
+        self.begin_bound(arena, bytes, (Some(deadline), Some(reply)), true);
+    }
+
+    /// The `Resize` of arena `arena` to `bytes`, a shrink, was answered with more bytes than
+    /// that: a page the pool's ledger holds reaches past them. The arena is bounded to `bytes`
+    /// until it reaches them, with no deadline and no one to answer: the allocator places no page
+    /// past them from now on, and the resize is asked again as places come free, as a bound's
+    /// is. A region shrinks this way when a promotion leaves it fewer units than the arena held,
+    /// such as a rollback's, whose engine maps none of the units past its own segments; the bytes
+    /// the `Resized` stated must never reach the allocator unbounded. A later `Resize` or `Bound`
+    /// of the region, or a drain, ends the bound.
+    pub(in crate::scheduler) fn hold_shrink(&mut self, arena: u32, bytes: u64) {
+        self.end_bounds(Some(arena));
+        // The refused resize is asked again only once places were freed since.
+        self.begin_bound(arena, bytes, (None, None), false);
+    }
+
+    /// Bounds the allocator of arena `arena` to `bytes` and moves the bound toward its region
+    /// ([`Self::approach_bounds`]); `freed` states whether a `Resize` to it may be asked before
+    /// the pool frees a place.
+    fn begin_bound(
+        &mut self,
+        arena: u32,
+        bytes: u64,
+        (deadline, reply): (Option<Instant>, Option<Sender<Bounded>>),
+        freed: bool,
+    ) {
         self.allocator.bound(arena, Some(bytes));
 
         // The cached blocks no request holds are evicted at once, wherever they lie: within the
@@ -104,7 +135,7 @@ impl Scheduler {
             bytes,
             deadline,
             reply,
-            freed: true,
+            freed,
             evicted: true,
             mapping,
         });
@@ -167,9 +198,9 @@ impl Scheduler {
         }
         let bound = self.bounds.remove(position);
         self.allocator.bound(arena, None);
-        let _ = bound
-            .reply
-            .send(Bounded::Reached(self.units_of(arena, bytes)));
+        if let Some(reply) = bound.reply {
+            let _ = reply.send(Bounded::Reached(self.units_of(arena, bytes)));
+        }
     }
 
     /// Answers every bound whose deadline passed as held: its region keeps the quota it holds,
@@ -177,15 +208,20 @@ impl Scheduler {
     /// past the bound.
     pub(in crate::scheduler) fn expire_bounds(&mut self) {
         let now = Instant::now();
-        if self.bounds.iter().all(|bound| bound.deadline > now) {
+        let expired = |bound: &Bound| bound.deadline.is_some_and(|deadline| deadline <= now);
+        if !self.bounds.iter().any(expired) {
             return;
         }
         let running = self.running_owners();
         let (expired, kept): (Vec<Bound>, Vec<Bound>) = std::mem::take(&mut self.bounds)
             .into_iter()
-            .partition(|bound| bound.deadline <= now);
+            .partition(expired);
         self.bounds = kept;
         for bound in expired {
+            // Only a bound with a deadline expires, and each such bound has a reply.
+            let Some(reply) = bound.reply else {
+                continue;
+            };
             self.allocator.bound(bound.arena, None);
             let (_, holds) = self.allocator.usage(bound.arena);
             let (reach, _) = self.allocator.reach(bound.arena);
@@ -199,7 +235,7 @@ impl Scheduler {
                 reach: u32::try_from(reach.div_ceil(self.part(bound.arena))).unwrap_or(u32::MAX),
                 requests: requests.len(),
             };
-            let _ = bound.reply.send(held);
+            let _ = reply.send(held);
         }
     }
 
@@ -213,28 +249,42 @@ impl Scheduler {
         for bound in ended {
             self.allocator.bound(bound.arena, None);
             let (_, holds) = self.allocator.usage(bound.arena);
-            let _ = bound
-                .reply
-                .send(Bounded::Ended(self.units_of(bound.arena, holds)));
+            if let Some(reply) = bound.reply {
+                let _ = reply.send(Bounded::Ended(self.units_of(bound.arena, holds)));
+            }
         }
     }
 
-    /// Whether an arena group `index` takes context pages from has a bound outstanding.
+    /// Whether an arena group `index` takes context pages from has a bound outstanding: its
+    /// admissions read no cached block, which may lie past the bound.
     pub(super) fn bounded(&self, index: usize) -> bool {
+        self.group_bound(index, |_| true)
+    }
+
+    /// Whether an arena group `index` takes context pages from has a bound outstanding that
+    /// returns its room by a deadline ([`Self::expire_bounds`]); a held shrink has none.
+    pub(super) fn bounded_until_due(&self, index: usize) -> bool {
+        self.group_bound(index, |bound| bound.deadline.is_some())
+    }
+
+    /// Whether an arena group `index` takes context pages from has a bound `counts` holds.
+    fn group_bound(&self, index: usize, counts: impl Fn(&Bound) -> bool) -> bool {
         let Some(group) = self.groups.get(index) else {
             return false;
         };
         self.contexts.iter().any(|&class| {
             group.regions(class).iter().any(|&region| {
                 let arena = self.arena(region);
-                self.bounds.iter().any(|bound| bound.arena == arena)
+                self.bounds
+                    .iter()
+                    .any(|bound| bound.arena == arena && counts(bound))
             })
         })
     }
 
     /// The earliest deadline of a bound still owed.
     pub(in crate::scheduler) fn bounds_due(&self) -> Option<Instant> {
-        self.bounds.iter().map(|bound| bound.deadline).min()
+        self.bounds.iter().filter_map(|bound| bound.deadline).min()
     }
 
     /// The owner of every running request the scheduler holds, with its request.
