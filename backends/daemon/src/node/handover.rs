@@ -253,6 +253,7 @@ pub(crate) async fn adopt_handover_replicas(
                                 asleep: replica.asleep,
                                 sleep_paused: replica.sleep_paused,
                                 unavailable: replica.unavailable,
+                                relaunch: false,
                             },
                             options,
                             served,
@@ -310,6 +311,7 @@ pub(crate) fn build_adopted_leader(
         .as_ref()
         .map(|c| (c.interface(), c.build().map(str::to_owned)));
     let first_served = served.engine_config.clone();
+    let mut relaunches = vec![first_handoff.relaunch];
     let leader = Arc::new(
         Leader::finish_optional(
             config,
@@ -358,6 +360,7 @@ pub(crate) fn build_adopted_leader(
             observer,
             client,
         } = adopted;
+        relaunches.push(handoff.relaunch);
         if let Some(client) = &client
             && epoch_records.recorded(served.epoch).is_none()
         {
@@ -384,6 +387,16 @@ pub(crate) fn build_adopted_leader(
         );
     }
     leader.restore_adapters(adapters);
+    // A replica whose engine was lost after the previous image decided a rollback starts here,
+    // from this image and its environment, when this image serves on; an image executed to
+    // converge a change recovers it with that change, as any replica handed over with no engine.
+    if start_monitoring {
+        for (replica, relaunch) in leader.replicas().iter().zip(relaunches) {
+            if relaunch && replica.client().is_none() {
+                replica.relaunch_lost();
+            }
+        }
+    }
     Ok(leader)
 }
 
@@ -409,6 +422,11 @@ pub(super) struct ReplicaHandoff {
     pub(super) asleep: bool,
     pub(super) sleep_paused: bool,
     pub(super) unavailable: Vec<proto::admin::Unavailable>,
+    /// The replica's engine was lost, its end proven, after the previous image decided a
+    /// rollback, which left its start to this image (`EngineHandoff::relaunch`). An image that
+    /// does not write the field hands over no such replica.
+    #[serde(default)]
+    pub(super) relaunch: bool,
 }
 
 

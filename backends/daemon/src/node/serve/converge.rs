@@ -743,9 +743,7 @@ impl Node {
             }
         }
         let rolled_back = ended.is_err();
-        if !rolled_back && let Some(live) = self.live() {
-            self.commit_members(&live);
-        }
+        self.decide(rolled_back, previous.is_some());
         if let Some(command) = command.take() {
             command.ended(ended).await;
         }
@@ -760,6 +758,34 @@ impl Node {
     /// and this image is the one the handoff goes back to should it not, so the deployment goes
     /// on either way.
     pub(super) async fn execute_previous(&self, previous: handoff::Previous) {
+        Box::pin(self.execute_previous_image(previous)).await;
+        // The exec returns only when it did not replace this image, which serves on: the
+        // engines lost while its launches were held start here.
+        if let Some(live) = self.live() {
+            live.leader.release_launches();
+        }
+    }
+
+    /// Ends the change this image was executed for once its result is known: a change that
+    /// converged commits the members to this image, and a change that rolled back to a
+    /// `previous` image holds this image's engine launches from that decision on
+    /// ([`crate::leader::Leader::hold_launches`]). An engine runs from the image and environment
+    /// of the daemon that starts it, so an engine this image started after the decision would
+    /// serve on in the rolled-back deployment beside engines of the previous image.
+    pub(super) fn decide(&self, rolled_back: bool, previous: bool) {
+        let Some(live) = self.live() else {
+            return;
+        };
+        if !rolled_back {
+            self.commit_members(&live);
+        } else if previous {
+            live.leader.hold_launches();
+        }
+    }
+
+    /// Executes `previous` again ([`Self::execute_previous`]); returns only when the exec did
+    /// not replace this image.
+    async fn execute_previous_image(&self, previous: handoff::Previous) {
         let (previous, sysroot, _within) = previous.into_parts();
         let current = self
             .revisions

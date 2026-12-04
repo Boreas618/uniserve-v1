@@ -109,13 +109,16 @@ pub(crate) fn unsupervised(engine: u64) -> EngineProcess {
 /// The daemon's process socket as a test plays it, at a socket of a directory of its own: it
 /// welcomes every connection and responds to each stop of an engine process once `stop` returned
 /// for its launch number, with the error `stop` returns, if any, holds every claim it is asked
-/// for ([`Self::claims`]) and publishes every epoch it is asked to ([`Self::publications`]).
-/// Every other request is responded to with an error.
+/// for ([`Self::claims`]) and publishes every epoch it is asked to ([`Self::publications`]). It
+/// copies the source of every launch and records each spawn it is asked for ([`Self::spawns`]),
+/// which it refuses: no engine process starts. Every other request is responded to with an
+/// error.
 pub(crate) struct Supervision {
     pub(crate) processes: ProcessSocket,
     /// The process socket's endpoint, as an engine control names it.
     pub(crate) endpoint: service::Endpoint,
     claims: Arc<std::sync::Mutex<Vec<proto::process::Claim>>>,
+    spawns: Arc<std::sync::Mutex<Vec<u64>>>,
     publications: Arc<std::sync::Mutex<Vec<proto::process::PublishEpochs>>>,
     _directory: tempfile::TempDir,
 }
@@ -129,6 +132,8 @@ impl Supervision {
         let listener = std::os::unix::net::UnixListener::bind(&path).expect("a process socket");
         let claims = Arc::new(std::sync::Mutex::new(Vec::new()));
         let held = Arc::clone(&claims);
+        let spawns = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let spawned = Arc::clone(&spawns);
         let publications = Arc::new(std::sync::Mutex::new(Vec::new()));
         let published = Arc::clone(&publications);
         std::thread::Builder::new()
@@ -176,6 +181,11 @@ impl Supervision {
                                 responded.kind =
                                     Some(reply::Kind::Claimed(proto::process::Claimed::default()));
                             }
+                            Some(request::Kind::CopySource(_)) => {}
+                            Some(request::Kind::Spawn(spawn)) => {
+                                service::lock(&spawned).push(spawn.generation);
+                                responded.error = "the test starts no engine process".to_owned();
+                            }
                             Some(request::Kind::PublishEpochs(publish)) => {
                                 service::lock(&published).push(publish);
                                 responded.kind = Some(reply::Kind::EpochsPublished(
@@ -202,6 +212,7 @@ impl Supervision {
             processes: ProcessSocket::new(service::Endpoint::unix(&path), "test".to_owned()),
             endpoint: service::Endpoint::unix(&path),
             claims,
+            spawns,
             publications,
             _directory: directory,
         }
@@ -210,6 +221,11 @@ impl Supervision {
     /// Every claim the socket was asked for, in order.
     pub(crate) fn claims(&self) -> Vec<proto::process::Claim> {
         service::lock(&self.claims).clone()
+    }
+
+    /// The launch number of every engine process the socket was asked to spawn, in order.
+    pub(crate) fn spawns(&self) -> Vec<u64> {
+        service::lock(&self.spawns).clone()
     }
 
     /// Every publication of epochs the socket was asked for, in order.

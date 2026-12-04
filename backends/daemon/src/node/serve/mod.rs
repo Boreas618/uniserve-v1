@@ -1800,9 +1800,7 @@ impl Node {
             ),
         }
         let rolled_back = ended.is_err();
-        if !rolled_back && let Some(live) = self.live() {
-            self.commit_members(&live);
-        }
+        self.decide(rolled_back, previous.is_some());
         if let Some(command) = command.take() {
             command
                 .ended(ended.map_err(|refused| refused.message))
