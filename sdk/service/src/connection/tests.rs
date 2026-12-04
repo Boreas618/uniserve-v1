@@ -356,6 +356,27 @@ fn a_large_message_is_written_across_waits() {
     assert!(wire == expected, "the frame arrived changed");
 }
 
+/// A connection whose peer is gone writes nothing more: the frames it could not write go with
+/// the failure, and it passes on to another process, which finds the failure.
+#[test]
+fn a_failed_connection_passes_on_without_its_unwritten_frames() {
+    let (mut connection, peer) = with_raw_peer();
+    restrict_send_buffer(&connection);
+    connection.send(&line(1 << 20)).unwrap();
+    assert!(!connection.passes_on(), "the frame is not written out yet");
+
+    // The peer closes with nothing read: its socket resets the connection.
+    drop(peer);
+    connection
+        .flush()
+        .expect_err("a flush to a peer that is gone fails");
+    let handed = connection
+        .hand_over()
+        .expect("a failed connection has nothing left to write");
+    let mut resumed = Connection::resume(handed).unwrap();
+    receive::<Line>(&mut resumed).expect_err("the resumed connection finds the failure");
+}
+
 /// A message above 64 MiB, the size of one decoded video unit, crosses a TCP connection intact:
 /// a connection carries any message its frame's length field can state unless the message bounds
 /// it.
