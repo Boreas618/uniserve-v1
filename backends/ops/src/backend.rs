@@ -220,8 +220,8 @@ fn host_bytes(storage: &CpuStorage) -> &[u8] {
         CpuStorage::F32(values) => bytes_of(values),
         CpuStorage::F64(values) => bytes_of(values),
         CpuStorage::F8E4M3(values) => bytes_of(values),
-        // F4 is held on the host as its packed bytes.
-        CpuStorage::F4(values) => values,
+        // F4, I8 and E8M0 are held on the host as their bytes.
+        CpuStorage::F4(values) | CpuStorage::I8(values) | CpuStorage::F8E8M0(values) => values,
     }
 }
 
@@ -541,6 +541,8 @@ impl CudaStorage {
                 DType::F8E4M3 => CpuStorage::F8E4M3(self.read_as(stream)?),
                 // The packed types are held on the host as their bytes.
                 DType::F4 => CpuStorage::F4(self.read_as(stream)?),
+                DType::I8 => CpuStorage::I8(self.read_as(stream)?),
+                DType::F8E8M0 => CpuStorage::F8E8M0(self.read_as(stream)?),
                 dtype => {
                     return Err(Error::ElementType {
                         operation: "a device-to-host read",

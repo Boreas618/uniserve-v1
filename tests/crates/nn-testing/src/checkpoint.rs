@@ -33,6 +33,8 @@ fn format_dtype(dtype: DType) -> FormatDtype {
         DType::F64 => FormatDtype::F64,
         DType::F8E4M3 => FormatDtype::F8_E4M3,
         DType::F4 => FormatDtype::F4,
+        DType::I8 => FormatDtype::I8,
+        DType::F8E8M0 => FormatDtype::F8_E8M0,
         other => panic!("a checkpoint stores no {other:?} tensor"),
     }
 }

@@ -692,6 +692,7 @@ fn range(operand: &Operand, bytes: usize) -> DeviceRange {
 fn nccl_type(dtype: DType) -> Option<DataType> {
     Some(match dtype {
         DType::U8 => DataType::Uint8,
+        DType::I8 => DataType::Int8,
         DType::I32 => DataType::Int32,
         DType::U32 => DataType::Uint32,
         DType::I64 => DataType::Int64,

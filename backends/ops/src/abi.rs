@@ -178,6 +178,11 @@ pub enum ElementType {
     I16 = 8,
     U32 = 9,
     F64 = 10,
+    /// A signed byte; DeepSeek-V4.1's checkpoint stores its FP4 expert weights in it, two E2M1
+    /// values to a byte.
+    I8 = 11,
+    /// An MX block scale: eight exponent bits of bias 127.
+    F8E8M0 = 12,
 }
 
 impl TryFrom<DType> for ElementType {
@@ -198,6 +203,8 @@ impl TryFrom<DType> for ElementType {
             DType::I16 => Self::I16,
             DType::U32 => Self::U32,
             DType::F64 => Self::F64,
+            DType::I8 => Self::I8,
+            DType::F8E8M0 => Self::F8E8M0,
             other => {
                 return Err(Error::Shape(format!(
                     "{} elements have no number in the package ABI",
@@ -297,7 +304,7 @@ mod tests {
 
     /// Every element type the ABI states, with its number (which stored modules were compiled
     /// against), its key spelling and its whole-byte size.
-    const TABLE: [(DType, i64, &str, Option<u64>); 11] = [
+    const TABLE: [(DType, i64, &str, Option<u64>); 13] = [
         (DType::U8, 0, "u8", Some(1)),
         (DType::I32, 1, "i32", Some(4)),
         (DType::I64, 2, "i64", Some(8)),
@@ -309,6 +316,8 @@ mod tests {
         (DType::I16, 8, "i16", Some(2)),
         (DType::U32, 9, "u32", Some(4)),
         (DType::F64, 10, "f64", Some(8)),
+        (DType::I8, 11, "i8", Some(1)),
+        (DType::F8E8M0, 12, "f8e8m0", Some(1)),
     ];
 
     #[test]

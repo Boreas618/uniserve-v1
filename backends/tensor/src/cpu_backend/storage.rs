@@ -33,9 +33,22 @@ pub enum CpuStorage {
     F8E4M3(Vec<F8E4M3>),
     /// FP4 (E2M1) elements as their packed bytes, two to a byte ([`DType::F4`]).
     F4(Vec<u8>),
+    /// Signed 8-bit elements as their bytes ([`DType::I8`]): the host only moves them.
+    I8(Vec<u8>),
+    /// E8M0 scales as their bytes ([`DType::F8E8M0`]): the host only moves them.
+    F8E8M0(Vec<u8>),
 }
 
 impl CpuStorage {
+    /// A storage of the byte-element type `dtype` (`I8` or `F8E8M0`) holding `bytes`.
+    pub(crate) fn bytes_of(dtype: DType, bytes: Vec<u8>) -> Self {
+        match dtype {
+            DType::I8 => Self::I8(bytes),
+            DType::F8E8M0 => Self::F8E8M0(bytes),
+            other => unreachable!("{other:?} is not a byte-element type"),
+        }
+    }
+
     pub(crate) fn packed_bytes(elements: usize) -> Result<usize> {
         DType::F4
             .storage_bytes(elements)
@@ -110,6 +123,8 @@ impl CpuStorage {
                     CpuStorage::F8E4M3(v)
                 }
                 DType::F4 => CpuStorage::F4(vec![0u8; Self::packed_bytes(elem_count)?]),
+                DType::I8 => CpuStorage::I8(vec![0u8; elem_count]),
+                DType::F8E8M0 => CpuStorage::F8E8M0(vec![0u8; elem_count]),
             };
             Ok(storage)
         }
@@ -157,7 +172,7 @@ impl CpuStorage {
             Self::F32(v) => v,
             Self::F64(v) => v,
             Self::F8E4M3(v) => v,
-            Self::F4(_) => {
+            Self::F4(_) | Self::I8(_) | Self::F8E8M0(_) => {
                 return Err(Error::UnexpectedDType {
                     expected: D::DTYPE,
                     got: self.dtype(),
@@ -190,7 +205,9 @@ impl CpuStorage {
             Self::F32(vs) => Ok(Self::F32(op.f(vs, layout)?)),
             Self::F64(vs) => Ok(Self::F64(op.f(vs, layout)?)),
             Self::F8E4M3(vs) => Ok(Self::F8E4M3(op.f(vs, layout)?)),
-            Self::F4(_) => Err(Error::UnsupportedDTypeForOp(self.dtype(), "map1").bt()),
+            Self::F4(_) | Self::I8(_) | Self::F8E8M0(_) => {
+                Err(Error::UnsupportedDTypeForOp(self.dtype(), "map1").bt())
+            }
         }
     }
 
@@ -288,7 +305,7 @@ impl CpuStorage {
                 Self::F32(vs) => op.reduce_indices(vs, layout)?,
                 Self::F64(vs) => op.reduce_indices(vs, layout)?,
                 Self::F8E4M3(vs) => op.reduce_indices(vs, layout)?,
-                Self::F4(_) => {
+                Self::F4(_) | Self::I8(_) | Self::F8E8M0(_) => {
                     return Err(Error::UnsupportedDTypeForOp(self.dtype(), "reduce").bt());
                 }
             };
@@ -305,7 +322,9 @@ impl CpuStorage {
                 Self::F32(vs) => Ok(Self::F32(op.reduce_values(vs, layout)?)),
                 Self::F64(vs) => Ok(Self::F64(op.reduce_values(vs, layout)?)),
                 Self::F8E4M3(vs) => Ok(Self::F8E4M3(op.reduce_values(vs, layout)?)),
-                Self::F4(_) => Err(Error::UnsupportedDTypeForOp(self.dtype(), "reduce").bt()),
+                Self::F4(_) | Self::I8(_) | Self::F8E8M0(_) => {
+                    Err(Error::UnsupportedDTypeForOp(self.dtype(), "reduce").bt())
+                }
             }
         }
     }
@@ -329,7 +348,9 @@ impl CpuStorage {
             Self::F32(vs) => op.asort(vs, layout),
             Self::F64(vs) => op.asort(vs, layout),
             Self::F8E4M3(vs) => op.asort(vs, layout),
-            Self::F4(_) => Err(Error::UnsupportedDTypeForOp(DType::F4, "argsort").bt()),
+            Self::F4(_) | Self::I8(_) | Self::F8E8M0(_) => {
+                Err(Error::UnsupportedDTypeForOp(self.dtype(), "argsort").bt())
+            }
         })?;
         Ok(Self::U32(indices))
     }
@@ -486,6 +507,20 @@ impl CpuStorage {
             }
             // An F4 storage of an odd count ends in half a byte, so its bytes do not join.
             Self::F4(_) => Err(Error::UnsupportedDTypeForOp(DType::F4, "concat").bt())?,
+            // A byte-element storage joins as bytes.
+            Self::I8(_) | Self::F8E8M0(_) => {
+                let dtype = storages[0].dtype();
+                let mut joined = Vec::new();
+                for storage in storages {
+                    match storage {
+                        Self::I8(bytes) | Self::F8E8M0(bytes) if storage.dtype() == dtype => {
+                            joined.extend_from_slice(bytes);
+                        }
+                        _ => crate::bail!("dtype mismatch"),
+                    }
+                }
+                Self::bytes_of(dtype, joined)
+            }
         };
         Ok(s)
     }
@@ -505,6 +540,8 @@ impl CpuStorage {
             Self::F64(_) => DType::F64,
             Self::F8E4M3(_) => DType::F8E4M3,
             Self::F4(_) => DType::F4,
+            Self::I8(_) => DType::I8,
+            Self::F8E8M0(_) => DType::F8E8M0,
         }
     }
 
@@ -522,6 +559,7 @@ impl CpuStorage {
             Self::F64(values) => values.len(),
             Self::F8E4M3(values) => values.len(),
             Self::F4(values) => values.len() * 2,
+            Self::I8(values) | Self::F8E8M0(values) => values.len(),
         }
     }
 
@@ -936,6 +974,13 @@ impl CpuStorage {
             }
             // F4 elements are stored packed: no conversion reads or writes them.
             (_, DType::F4) => Err(Error::UnsupportedDTypeForOp(dtype, "to_dtype").bt()),
+            // A byte-element type converts to nothing but itself, which copies its bytes.
+            (Self::I8(bytes) | Self::F8E8M0(bytes), target) if target == self.dtype() => {
+                Ok(Self::bytes_of(target, unary_map(bytes, layout, |v| v)))
+            }
+            (Self::I8(_) | Self::F8E8M0(_), _) | (_, DType::I8 | DType::F8E8M0) => {
+                Err(Error::UnsupportedDTypeForOp(dtype, "to_dtype").bt())
+            }
             (Self::F4(_), _) => Err(Error::UnsupportedDTypeForOp(DType::F4, "to_dtype").bt()),
         }
     }
@@ -1084,7 +1129,9 @@ impl CpuStorage {
             Self::I16(_) => Err(Error::UnsupportedDTypeForOp(DType::I16, "powf").bt()),
             Self::I32(_) => Err(Error::UnsupportedDTypeForOp(DType::I32, "powf").bt()),
             Self::I64(_) => Err(Error::UnsupportedDTypeForOp(DType::I64, "powf").bt()),
-            Self::F4(_) => Err(Error::UnsupportedDTypeForOp(DType::F4, "powf").bt()),
+            Self::F4(_) | Self::I8(_) | Self::F8E8M0(_) => {
+                Err(Error::UnsupportedDTypeForOp(self.dtype(), "powf").bt())
+            }
         }
     }
 
@@ -1116,7 +1163,9 @@ impl CpuStorage {
             Self::I16(_) => Err(Error::UnsupportedDTypeForOp(DType::I16, "elu").bt()),
             Self::I32(_) => Err(Error::UnsupportedDTypeForOp(DType::I32, "elu").bt()),
             Self::I64(_) => Err(Error::UnsupportedDTypeForOp(DType::I64, "elu").bt()),
-            Self::F4(_) => Err(Error::UnsupportedDTypeForOp(DType::F4, "elu").bt()),
+            Self::F4(_) | Self::I8(_) | Self::F8E8M0(_) => {
+                Err(Error::UnsupportedDTypeForOp(self.dtype(), "elu").bt())
+            }
         }
     }
 
@@ -1261,6 +1310,7 @@ impl CpuStorage {
             Self::F32(values) => bytes_of(values),
             Self::F64(values) => bytes_of(values),
             Self::F8E4M3(values) => bytes_of(values),
+            Self::I8(values) | Self::F8E8M0(values) => values.as_slice(),
             // Narrower than a byte: refused above.
             Self::F4(values) => values.as_slice(),
         };
@@ -1278,6 +1328,7 @@ impl CpuStorage {
                 DType::F32 => Self::F32(elements_of(bytes)),
                 DType::F64 => Self::F64(elements_of(bytes)),
                 DType::F8E4M3 => Self::F8E4M3(elements_of(bytes)),
+                DType::I8 | DType::F8E8M0 => Self::bytes_of(dtype, bytes.to_vec()),
                 DType::F4 => return Err(Error::UnsupportedDTypeForOp(dtype, "view").bt()),
             }
         };
@@ -1330,7 +1381,9 @@ impl CpuStorage {
             | Self::I16(_)
             | Self::I32(_)
             | Self::I64(_)
-            | Self::F4(_) => Err(Error::UnsupportedDTypeForOp(self.dtype(), B::NAME).bt()),
+            | Self::F4(_)
+            | Self::I8(_)
+            | Self::F8E8M0(_) => Err(Error::UnsupportedDTypeForOp(self.dtype(), B::NAME).bt()),
         }
     }
 
@@ -1506,6 +1559,10 @@ impl CpuStorage {
             (Self::F8E4M3(src), Self::F8E4M3(dst)) => {
                 copy2d_(src, dst, d1, d2, src_s, dst_s, src_o, dst_o)
             }
+            // Byte elements copy as bytes.
+            (Self::I8(src), Self::I8(dst)) | (Self::F8E8M0(src), Self::F8E8M0(dst)) => {
+                copy2d_(src, dst, d1, d2, src_s, dst_s, src_o, dst_o)
+            }
             // Two F4 elements share a byte: no element offset addresses one.
             (Self::F4(_), Self::F4(_)) => {
                 return Err(Error::UnsupportedDTypeForOp(DType::F4, "copy2d").bt());
@@ -1539,6 +1596,10 @@ impl CpuStorage {
             (Self::F32(src), Self::F32(dst)) => copy_strided_src_(src, dst, dst_offset, src_l),
             (Self::F64(src), Self::F64(dst)) => copy_strided_src_(src, dst, dst_offset, src_l),
             (Self::F8E4M3(src), Self::F8E4M3(dst)) => {
+                copy_strided_src_(src, dst, dst_offset, src_l)
+            }
+            // Byte elements copy as bytes.
+            (Self::I8(src), Self::I8(dst)) | (Self::F8E8M0(src), Self::F8E8M0(dst)) => {
                 copy_strided_src_(src, dst, dst_offset, src_l)
             }
             // Two F4 elements share a byte: no stride addresses one.
@@ -1913,6 +1974,11 @@ impl CpuStorage {
             (Self::F8E4M3(storage), Scalar::F8E4M3(v)) => set(storage, l, v),
             // No scalar is an F4 element, and no layout addresses one.
             (Self::F4(_), _) => Err(Error::UnsupportedDTypeForOp(DType::F4, "const_set").bt())?,
+            // No scalar holds an I8 or E8M0 element.
+            (Self::I8(_), _) => Err(Error::UnsupportedDTypeForOp(DType::I8, "const_set").bt())?,
+            (Self::F8E8M0(_), _) => {
+                Err(Error::UnsupportedDTypeForOp(DType::F8E8M0, "const_set").bt())?
+            }
             (st, s) => crate::bail!(
                 "const_set dtype mismatch, expected {:?} but got {:?}",
                 st.dtype(),

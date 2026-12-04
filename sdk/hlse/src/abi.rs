@@ -268,13 +268,19 @@ pub enum DType {
     U8,
     I16,
     F64,
+    /// A signed byte: what a checkpoint stores packed values in, such as DeepSeek-V4.1's FP4
+    /// expert weights (two E2M1 values a byte).
+    I8,
+    /// An MX block scale (OCP E8M0): eight exponent bits of bias 127, no sign or mantissa,
+    /// `0xff` NaN.
+    E8m0,
 }
 
 impl DType {
     /// The bytes of one element.
     pub fn size(self) -> usize {
         match self {
-            Self::Fp8 | Self::U8 => 1,
+            Self::Fp8 | Self::U8 | Self::I8 | Self::E8m0 => 1,
             Self::Bf16 | Self::F16 | Self::I16 => 2,
             Self::F32 | Self::I32 | Self::U32 => 4,
             Self::I64 | Self::F64 => 8,
@@ -294,6 +300,8 @@ impl DType {
             Self::U8 => "u8",
             Self::I16 => "i16",
             Self::F64 => "f64",
+            Self::I8 => "i8",
+            Self::E8m0 => "e8m0",
         }
     }
 
@@ -313,8 +321,27 @@ impl DType {
             Self::I16 => u64::from(value as i16 as u16),
             Self::I32 => u64::from(value as i32 as u32),
             Self::I64 => value as i64 as u64,
+            Self::I8 => u64::from(value as i8 as u8),
+            Self::E8m0 => u64::from(e8m0_bits(value)),
         }
     }
+}
+
+/// The E8M0 encoding of the power of two nearest `value` (a value from `1.5 · 2^k` up rounds to
+/// `2^(k+1)`), clamped to the exponents `-127..=127` the type holds; NaN (`0xff`) for a value
+/// that is not positive and finite, which no power of two is.
+fn e8m0_bits(value: f64) -> u8 {
+    if !(value.is_finite() && value > 0.0) {
+        return 0xff;
+    }
+    let floor = value.log2().floor();
+    let exponent = if value >= 1.5 * floor.exp2() {
+        floor + 1.0
+    } else {
+        floor
+    };
+
+    (exponent.clamp(-127.0, 127.0) + 127.0) as u8
 }
 
 /// The code of an element type at the boundary.
@@ -330,6 +357,8 @@ pub fn dtype_code(dtype: DType) -> u32 {
         DType::I64 => 7,
         DType::I16 => 8,
         DType::F64 => 9,
+        DType::I8 => 10,
+        DType::E8m0 => 11,
     }
 }
 
@@ -346,6 +375,8 @@ pub fn dtype_of(code: u32) -> Option<DType> {
         7 => DType::I64,
         8 => DType::I16,
         9 => DType::F64,
+        10 => DType::I8,
+        11 => DType::E8m0,
         _ => return None,
     })
 }

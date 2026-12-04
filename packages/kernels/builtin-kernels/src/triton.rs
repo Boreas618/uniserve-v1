@@ -76,7 +76,9 @@ pub(crate) const fn ptr_name(dtype: DType) -> &'static str {
         DType::I32 => "*i32",
         DType::I64 => "*i64",
         DType::U32 => "*u32",
-        DType::U8 => "*u8",
+        // Triton has no E8M0 element: a block scale is addressed as its byte.
+        DType::U8 | DType::E8m0 => "*u8",
+        DType::I8 => "*i8",
         DType::I16 => "*i16",
         DType::F64 => "*fp64",
     }
@@ -154,6 +156,8 @@ pub(crate) const fn native_dtype_code(dtype: DType) -> usize {
         DType::I16 => 8,
         DType::U32 => 9,
         DType::F64 => 10,
+        DType::I8 => 11,
+        DType::E8m0 => 12,
     }
 }
 
@@ -170,6 +174,8 @@ pub(crate) const fn abi_dtype_name(dtype: DType) -> &'static str {
         DType::U8 => "u8",
         DType::I16 => "i16",
         DType::F64 => "f64",
+        DType::I8 => "i8",
+        DType::E8m0 => "f8e8m0",
     }
 }
 

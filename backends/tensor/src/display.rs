@@ -397,7 +397,9 @@ pub(crate) fn format_debug(
         CpuStorage::F32(s) => fmt_debug_typed(s, layout, dtype, location, f),
         CpuStorage::F64(s) => fmt_debug_typed(s, layout, dtype, location, f),
         CpuStorage::F8E4M3(s) => fmt_debug_typed(s, layout, dtype, location, f),
-        CpuStorage::F4(_) => write!(f, "Tensor[{:?}; dtype={}]", layout.shape(), dtype.as_str()),
+        CpuStorage::F4(_) | CpuStorage::I8(_) | CpuStorage::F8E8M0(_) => {
+            write!(f, "Tensor[{:?}; dtype={}]", layout.shape(), dtype.as_str())
+        }
     }
 }
 
@@ -465,6 +467,7 @@ pub(crate) fn format_display(
             CpuStorage::F64(s) => fmt_display_float(s, layout, summarize, &po, f)?,
             CpuStorage::F8E4M3(s) => fmt_display_float(s, layout, summarize, &po, f)?,
             CpuStorage::F4(_) => writeln!(f, "[packed {} elements]", dtype.as_str())?,
+            CpuStorage::I8(_) | CpuStorage::F8E8M0(_) => writeln!(f, "[{} bytes]", dtype.as_str())?,
         }
     }
     let device_str = device_suffix(location);

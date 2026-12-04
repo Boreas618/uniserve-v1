@@ -691,6 +691,7 @@ fn element_type(path: &Path, tensor: &str, dtype: FormatDtype) -> Result<DType> 
     };
     match dtype {
         FormatDtype::U8 => Ok(DType::U8),
+        FormatDtype::I8 => Ok(DType::I8),
         FormatDtype::U32 => Ok(DType::U32),
         FormatDtype::I16 => Ok(DType::I16),
         FormatDtype::I32 => Ok(DType::I32),
@@ -701,15 +702,14 @@ fn element_type(path: &Path, tensor: &str, dtype: FormatDtype) -> Result<DType> 
         FormatDtype::F64 => Ok(DType::F64),
         FormatDtype::F8_E4M3 => Ok(DType::F8E4M3),
         FormatDtype::F4 => Ok(DType::F4),
+        FormatDtype::F8_E8M0 => Ok(DType::F8E8M0),
         FormatDtype::BOOL => refuses("BOOL"),
-        FormatDtype::I8 => refuses("I8"),
         FormatDtype::U16 => refuses("U16"),
         FormatDtype::U64 => refuses("U64"),
         FormatDtype::C64 => refuses("C64"),
         FormatDtype::F6_E2M3 => refuses("F6_E2M3"),
         FormatDtype::F6_E3M2 => refuses("F6_E3M2"),
         FormatDtype::F8_E5M2 => refuses("F8_E5M2"),
-        FormatDtype::F8_E8M0 => refuses("F8_E8M0"),
         FormatDtype::F8_E4M3FNUZ => refuses("F8_E4M3FNUZ"),
         FormatDtype::F8_E5M2FNUZ => refuses("F8_E5M2FNUZ"),
         // The crate marks `Dtype` `#[non_exhaustive]`, so the language requires a catch-all: a

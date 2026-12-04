@@ -240,6 +240,8 @@ pub(crate) fn element(dtype: hlse::tensor::DType) -> DType {
         hlse::tensor::DType::U8 => DType::U8,
         hlse::tensor::DType::I16 => DType::I16,
         hlse::tensor::DType::F64 => DType::F64,
+        hlse::tensor::DType::I8 => DType::I8,
+        hlse::tensor::DType::E8m0 => DType::F8E8M0,
     }
 }
 
@@ -276,6 +278,8 @@ pub(crate) fn package_element(dtype: DType) -> Result<hlse::tensor::DType, Strin
         DType::U8 => Ok(hlse::tensor::DType::U8),
         DType::I16 => Ok(hlse::tensor::DType::I16),
         DType::F64 => Ok(hlse::tensor::DType::F64),
+        DType::I8 => Ok(hlse::tensor::DType::I8),
+        DType::F8E8M0 => Ok(hlse::tensor::DType::E8m0),
         other => Err(format!(
             "{other:?} has no element type at the module boundary"
         )),
