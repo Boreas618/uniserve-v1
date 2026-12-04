@@ -1500,26 +1500,26 @@ impl<'c, 'r> Draft<'c, 'r> {
 
     /// The bytes gathering `gather` moves: every field of the source group on the source rank,
     /// from where its chunks lie to the receiver's GPU.
+    ///
+    /// The group's fields come from the context's index of encoded groups
+    /// ([`Context::group_fields`]), so a gather costs its group's size: every block of every
+    /// candidate asks for one while sources are chosen, and an epoch of stacked experts holds
+    /// hundreds of thousands of fields on each rank.
     fn gather_traffic(&self, gather: &Gather) -> Result<BTreeMap<Pair, u64>> {
         let (receiver_rank, _, source_rank, group) = gather;
         let receiver = Binding::Rank.end(Some(self.gpus[*receiver_rank as usize]))?;
         let rank = self.context.rank(Side::Source, *source_rank);
         let mut traffic = BTreeMap::new();
-        for storage in &rank.storages {
-            for field in &storage.layout.fields {
-                if !matches!(&field.encoding, Encoding::Encoded { group: name, .. } if name == group)
-                {
-                    continue;
-                }
-                let extent = field.bytes();
-                for chunk in &storage.chunks {
-                    let start = extent.start.max(chunk.offset);
-                    let end = extent.end.min(chunk.offset + chunk.length);
-                    if end > start {
-                        *traffic
-                            .entry((chunk.binding.end(rank.gpu)?, receiver.clone()))
-                            .or_insert(0) += end - start;
-                    }
+        for &at in self.context.group_fields(Side::Source, *source_rank, group) {
+            let storage = &rank.storages[at.storage as usize];
+            let extent = storage.layout.fields[at.field as usize].bytes();
+            for chunk in &storage.chunks {
+                let start = extent.start.max(chunk.offset);
+                let end = extent.end.min(chunk.offset + chunk.length);
+                if end > start {
+                    *traffic
+                        .entry((chunk.binding.end(rank.gpu)?, receiver.clone()))
+                        .or_insert(0) += end - start;
                 }
             }
         }
