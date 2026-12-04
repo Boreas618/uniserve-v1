@@ -328,35 +328,28 @@ fn switch_whole(
             return Err(failure.context(format!("switching to generation {generation}")));
         }
     };
+    // The schedulers that took the generation's schedule: the ones a failed switch rolls back,
+    // each once, from the one place below that gives the whole switch back. A scheduler keeps
+    // one replaced schedule, so a second rollback of it finds none.
+    let mut took: Vec<Sender<Message>> = Vec::new();
     let switched = at_boundary(schedulers, || {
         let replies = set_schedules(schedulers, prepared)?;
-        let took: Vec<Sender<Message>> = schedulers
+        took = schedulers
             .iter()
             .zip(&replies)
             .filter(|(_, reply)| reply.is_ok())
             .map(|(inbox, _)| inbox.clone())
             .collect();
-        let back = |failure: anyhow::Error| {
-            let previous = ask(&took, Message::RollbackSchedule)
-                .and_then(|replies| every(replies, "the previous schedule"));
-            if let Err(error) = previous {
-                tracing::error!(%error, generation, "a scheduler did not serve its schedule again");
-            }
-            Err(failure)
-        };
-        if let Err(failure) = every(replies, "the generation's schedule") {
-            return back(failure);
-        }
+        every(replies, "the generation's schedule")?;
 
         // Nothing is in flight: every rank's runners switch their shapes between the same two
-        // batches, the last of the serving shapes and the first of the generation's.
-        let devices = ended(
+        // batches, the last of the serving shapes and the first of the generation's. A rank
+        // whose switch fails leaves its runners as they were (`Runner::switch_shape`), for the
+        // rollback below.
+        ended(
             on_ranks(route, |route| route.switch(generation)),
             &format!("switching to generation {generation}"),
-        );
-        if let Err(failure) = devices {
-            return back(failure);
-        }
+        )?;
         served.set_schedule(generation);
         served.set_kernels(generation);
         renumber(schedulers, trial)?;
@@ -366,6 +359,9 @@ fn switch_whole(
         .map(drop)
     });
     if let Err(failure) = switched {
+        // Every rank gives the generation back, and every scheduler serves the kept stamps,
+        // limits and numerics again, which setting twice leaves as they are; the schedules are
+        // rolled back on the schedulers that took the generation's alone.
         let back = at_boundary(schedulers, || {
             give_back();
             served.set_schedule(kept_generation);
@@ -374,7 +370,7 @@ fn switch_whole(
             let limits = ask(schedulers, |reply| {
                 Message::SetGraphs(Arc::clone(kept), reply)
             });
-            let schedules = ask(schedulers, Message::RollbackSchedule)
+            let schedules = ask(&took, Message::RollbackSchedule)
                 .and_then(|replies| every(replies, "the previous schedule"));
             renumbered.and(limits.map(drop)).and(schedules)
         });

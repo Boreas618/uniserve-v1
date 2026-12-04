@@ -189,7 +189,6 @@ impl Forward for Preparation {
     fn forward(&self, _bucket: &Bucket) -> Result<Vec<Tensor>> {
         // The base's calls of operators resolve in the entered instance; the kernels compute in
         // the model's.
-        let _packages = ops::packages::enter(device::packages());
         let instance = instance();
         let [frame, mean, std] = &self.operands.tensors[..] else {
             unreachable!("a preparation states three tensors");
@@ -236,6 +235,10 @@ impl Forward for Preparation {
 
     fn graphs(&self) -> &Graphs {
         &self.graphs
+    }
+
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
+        device::packages()
     }
 }
 

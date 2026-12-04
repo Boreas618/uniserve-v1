@@ -260,7 +260,6 @@ impl Forward for Products {
     }
 
     fn forward(&self, _bucket: &Bucket) -> Result<Vec<Tensor>> {
-        let _packages = ops::packages::enter(device::packages());
         let [hidden, up_gate, down, ids, weights, live] = &self.call.tensors[..] else {
             unreachable!("a call states six tensors");
         };
@@ -299,6 +298,10 @@ impl Forward for Products {
 
     fn graphs(&self) -> &Graphs {
         &self.graphs
+    }
+
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
+        device::packages()
     }
 }
 

@@ -1242,7 +1242,11 @@ fn load_rank(
                     .chain(crate::runner::Forward::eager_buckets(&profiled))
                     .collect();
                 for bucket in &buckets {
-                    graphs.profile_with(bucket, || profiled.shadow_forward(bucket).map(drop))?;
+                    graphs.profile_with(
+                        bucket,
+                        crate::runner::Forward::packages(&profiled),
+                        || profiled.shadow_forward(bucket).map(drop),
+                    )?;
                 }
                 graphs.profiles()
             }

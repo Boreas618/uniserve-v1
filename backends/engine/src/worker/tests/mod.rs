@@ -189,7 +189,6 @@ impl Forward for LoggingRunner {
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
-        let _packages = ops::packages::enter(crate::runner::graphs::tests::packages());
         let ids = self.graphs.input(0, bucket.rows as usize, DType::U32)?;
         let hidden = crate::runner::graphs::tests::embedded(&ids, &self.table)?;
         Ok(vec![crate::runner::graphs::tests::scaled(
@@ -206,6 +205,10 @@ impl Forward for LoggingRunner {
 
     fn graphs(&self) -> &Graphs {
         &self.graphs
+    }
+
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
+        crate::runner::graphs::tests::packages()
     }
 }
 

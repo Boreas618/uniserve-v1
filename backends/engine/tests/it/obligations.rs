@@ -1109,6 +1109,10 @@ impl Forward for Reader {
     fn graphs(&self) -> &Graphs {
         &self.graphs
     }
+
+    fn packages(&self) -> Arc<dyn ops::Packages> {
+        crate::device::packages()
+    }
 }
 
 impl Runner for Reader {
@@ -1117,7 +1121,10 @@ impl Runner for Reader {
     }
 
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
-        Ok(Box::new(HostForward::new(graphs)))
+        Ok(Box::new(HostForward::new(
+            graphs,
+            crate::device::packages(),
+        )))
     }
 
     fn prepare_inputs(&mut self, _batch: &Batch, _tables: &BlockTables) -> Result<Bucket> {

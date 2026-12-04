@@ -81,6 +81,10 @@ impl Forward for Stub {
     fn graphs(&self) -> &Graphs {
         &self.graphs
     }
+
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
+        crate::runner::graphs::tests::packages()
+    }
 }
 
 impl Runner for Stub {
@@ -89,7 +93,10 @@ impl Runner for Stub {
     }
 
     fn capturer(&self, graphs: Graphs) -> crate::worker::Result<Box<dyn Forward>> {
-        Ok(Box::new(crate::runner::HostForward::new(graphs)))
+        Ok(Box::new(crate::runner::HostForward::new(
+            graphs,
+            crate::runner::graphs::tests::packages(),
+        )))
     }
 
     fn prepare_inputs(&mut self, batch: &Batch, _: &BlockTables) -> crate::worker::Result<Bucket> {

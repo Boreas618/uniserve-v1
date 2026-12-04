@@ -433,7 +433,7 @@ impl StepRunner {
         let (fields, ring) = (state.aligns.dim(0)?, state.ring());
         let arena = state.arena.typed(DType::U8)?;
 
-        self.graphs.run_eager(0, || -> nn::Result<()> {
+        self.graphs.run_eager(self.model.packages(), 0, || -> nn::Result<()> {
             let device = state.table.device();
 
             // The slots' live blocks, `[count, fields]` page indices at each field's alignment
@@ -483,11 +483,9 @@ impl StepRunner {
     /// The step of `bucket` over the runner's input tensors ([`Forward::forward`]), with the
     /// hidden states its model's step computed, `[tokens, hidden]`: what the resident shadow
     /// sandbox computes its probe steps' logits from (`StepRunner::shadow_forward`). `None` for
-    /// a join, which computes no row of its own.
+    /// a join, which computes no row of its own. It runs through graphs that entered the model's
+    /// packages ([`Forward::packages`]), where the base's operators resolve as the model's do.
     pub(super) fn forward_step(&self, bucket: &Bucket) -> Result<(Vec<Tensor>, Option<Tensor>)> {
-        // The base's calls of operators in this forward resolve in its model's modules, as the
-        // model's own calls do: a forward at a generation's model computes with its kernels.
-        let _packages = ops::packages::enter(self.model.packages());
         if !self.buckets.contains(bucket) {
             return Err(Error::Invariant(format!(
                 "bucket {bucket} is none the runner states"
@@ -793,6 +791,10 @@ impl Forward for StepRunner {
     fn graphs(&self) -> &Graphs {
         &self.graphs
     }
+
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
+        self.model.packages()
+    }
 }
 
 impl Runner for StepRunner {
@@ -1042,20 +1044,30 @@ impl Runner for StepRunner {
     }
 
     fn switch_shape(&mut self, number: u64) -> Result<bool> {
-        let Some((prepared, mut shape)) = self.prepared.take() else {
-            return Ok(false);
-        };
-        if prepared != number {
-            self.prepared = Some((prepared, shape));
-            return Err(Error::Invariant(format!(
-                "generation {number} switches, and the runner prepared the shape of generation \
-                 {prepared}"
-            )));
+        match &self.prepared {
+            None => return Ok(false),
+            Some((prepared, _)) if *prepared != number => {
+                return Err(Error::Invariant(format!(
+                    "generation {number} switches, and the runner prepared the shape of \
+                     generation {prepared}"
+                )));
+            }
+            Some(_) => {}
         }
 
-        // The slots' state rings return to their live blocks behind the steps the serving
-        // shape launched: the shape that serves next keeps the spares of its own rings.
+        // What can fail runs while the shape is still prepared and the serving graphs are still
+        // paired with the generation, so a failed switch leaves the runner for the rollback
+        // as it was. The slots' state rings return to their live blocks behind the steps the
+        // serving shape launched (the shape that serves next keeps the spares of its own rings),
+        // then the serving graphs end their pairing, which switched nothing of theirs.
         self.settle(None)?;
+        self.graphs.rollback(number)?;
+
+        let Some((_, mut shape)) = self.prepared.take() else {
+            return Err(Error::Invariant(format!(
+                "generation {number}'s prepared shape left the runner during its switch"
+            )));
+        };
         shape.graphs.take_over(&self.graphs)?;
         self.exchange(&mut shape);
         // The shape that serves now reads the slots' next tokens from its own future when the
@@ -1094,22 +1106,25 @@ impl Runner for StepRunner {
             return Ok(false);
         }
 
-        match self.kept.take() {
-            Some((kept, mut shape)) if kept == number => {
-                self.settle(None)?;
-                shape.graphs.take_over(&self.graphs)?;
-                self.exchange(&mut shape);
-                shape.slots.carry(&self.slots)?;
-                // The rolled-back shape's graphs are released once the device passed them.
-                shape.graphs.wait()?;
-                drop(shape);
-                Ok(true)
-            }
-            other => {
-                self.kept = other;
-                Ok(false)
-            }
+        if !self.kept.as_ref().is_some_and(|(kept, _)| *kept == number) {
+            return Ok(false);
         }
+
+        // The rings of the generation's shape settle while the kept shape is still kept, so a
+        // rollback that fails here can be asked again.
+        self.settle(None)?;
+        let Some((_, mut shape)) = self.kept.take() else {
+            return Err(Error::Invariant(format!(
+                "the shape generation {number} kept left the runner during its rollback"
+            )));
+        };
+        shape.graphs.take_over(&self.graphs)?;
+        self.exchange(&mut shape);
+        shape.slots.carry(&self.slots)?;
+        // The rolled-back shape's graphs are released once the device passed them.
+        shape.graphs.wait()?;
+        drop(shape);
+        Ok(true)
     }
 
     /// Prepares the inputs of a step of `batch` over `tables`.
