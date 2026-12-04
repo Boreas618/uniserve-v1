@@ -232,8 +232,7 @@ impl Server {
             segment: None,
             fabric,
         };
-        self.storages
-            .insert(storage, Backing { record, descriptor });
+        self.back(storage, Backing { record, descriptor });
         let Some(deriving) = self.derives.active.get_mut(&tag) else {
             self.end_derive(tag, derive, None, Some("the derivation ended".to_owned()));
             return;

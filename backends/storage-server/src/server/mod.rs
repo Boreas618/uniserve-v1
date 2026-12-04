@@ -142,6 +142,8 @@ pub struct Server {
     ledger: DeviceStorage,
     /// What the ledger's numbers of deployments, scopes, locations and claimants stand for.
     names: Names,
+    /// The storage part of every quota, kept as the ledger's storages change ([`quota::Tally`]).
+    tally: quota::Tally,
     /// The process behind each worker and local head the ledger may name, by its connection's
     /// number: kept while its connection is open or the ledger knows it, so that a fence or a
     /// follow reaches it after its connection closed.
@@ -213,6 +215,7 @@ impl Server {
             // a GPU's UUID as the server first sees it.
             ledger: DeviceStorage::new((0..GPUS).collect()),
             names: Names::default(),
+            tally: quota::Tally::default(),
             peers: HashMap::new(),
             allocating: BTreeMap::new(),
             totals: BTreeMap::new(),
@@ -232,6 +235,7 @@ impl Server {
             settings,
             node,
         };
+        server.count_all();
         let trace = server.settings.server.buffer_pool_trace.clone();
         server.watch_pools(trace);
         server.traced(|_| serde_json::json!({ "kind": "start" }));

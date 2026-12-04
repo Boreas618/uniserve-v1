@@ -12,7 +12,10 @@
 //! - `pending`: the allocations no tensor lies in yet.
 //!
 //! Each index is stated against the spec's maps (`ledger_ok`), and every change of a tensor or
-//! a storage goes through one of the helpers here, which keep `ledger_ok`.
+//! a storage goes through one of the helpers here, which keep `ledger_ok`. While a backend
+//! tracks changes (`tracking`), each helper also notes the storage it changed, or the storage of
+//! the tensor it changed, in `changed`: the backend's own figures derived from storages and
+//! their tensors (the Storage Server's quota entries) are recounted from those alone.
 
 use vstd::prelude::*;
 
@@ -972,6 +975,10 @@ impl DeviceStorage {
             };
             assert(tens1.dom().finite());
         }
+        // A backend that tracks changes recounts what it derives from this storage.
+        if self.tracking {
+            self.changed.push(s);
+        }
     }
 
     /// Takes tensor `x` out of the ledger and returns its record; its storage stays.
@@ -1061,6 +1068,10 @@ impl DeviceStorage {
                 tens1.contains_key(y) && tensor_refers(tens1[y], p) by {
                 assert(index_has(index_view(pre.refs), p, y));
             };
+        }
+        // A backend that tracks changes recounts what it derives from this storage.
+        if self.tracking {
+            self.changed.push(t.storage);
         }
         t
     }
@@ -1180,6 +1191,10 @@ impl DeviceStorage {
                 }
             };
         }
+        // A backend that tracks changes recounts what it derives from this storage.
+        if self.tracking {
+            self.changed.push(s);
+        }
     }
 
     /// Takes storage `s`, which no tensor lies in, out of the ledger.
@@ -1249,6 +1264,10 @@ impl DeviceStorage {
             assert(self.pending.map_view().dom() =~= pend);
             assert(pre.pending.map_view().dom() =~= pre.pending.dom_spec());
             assert(pend =~= pre.pending.dom_spec().remove(s));
+        }
+        // A backend that tracks changes recounts what it derives from this storage.
+        if self.tracking {
+            self.changed.push(s);
         }
     }
 
@@ -1443,6 +1462,10 @@ impl DeviceStorage {
                     assert(pre.pending.dom_spec().contains(t));
                 }
             };
+        }
+        // A backend that tracks changes recounts what it derives from this storage.
+        if self.tracking {
+            self.changed.push(s);
         }
     }
 }

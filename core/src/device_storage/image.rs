@@ -1239,6 +1239,10 @@ impl DeviceStorage {
             sessions,
             next_storage,
             outputs: FifoQueue::new(),
+            // A restored ledger notes no change until its backend has counted it
+            // (`track_changes`).
+            tracking: false,
+            changed: Vec::new(),
         };
         proof {
             assert(index_view(m.retained) =~= Map::empty());

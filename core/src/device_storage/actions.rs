@@ -580,6 +580,8 @@ impl DeviceStorage {
             sessions: Vec::new(),
             next_storage: 0,
             outputs: FifoQueue::new(),
+            tracking: false,
+            changed: Vec::new(),
         };
         proof {
             res.lemma_abstract_state();

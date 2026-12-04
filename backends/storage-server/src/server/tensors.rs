@@ -513,8 +513,7 @@ impl Server {
                     segment,
                     fabric,
                 };
-                self.storages
-                    .insert(storage, Backing { record, descriptor });
+                self.back(storage, Backing { record, descriptor });
                 Handling::Response(
                     Response::Allocated { storage, record },
                     vec![Attachment::Storage(storage)],
