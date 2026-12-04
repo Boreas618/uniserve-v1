@@ -132,10 +132,18 @@ impl Listener {
 
     /// Binds a Unix-domain listener at `path` with file mode `mode`, taking the path over
     /// atomically by rename.
+    ///
+    /// The socket is bound under a temporary name in `path`'s directory first, so the rename
+    /// stays within it: a dot, the process id and a per-process sequence number, in hexadecimal.
+    /// That name is no longer than the ten bytes of `admin.sock` for a process's first sixteen
+    /// binds, so a path whose own name fits a socket address fits while it is bound.
     pub(crate) fn bind_over(path: &Path, mode: u32) -> Result<Self> {
         use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::{AtomicU32, Ordering};
 
-        let beside = path.with_extension(format!("{}.binding", std::process::id()));
+        static BINDS: AtomicU32 = AtomicU32::new(0);
+        let bind = BINDS.fetch_add(1, Ordering::Relaxed);
+        let beside = path.with_file_name(format!(".{:x}.{bind:x}", std::process::id()));
         let _ = std::fs::remove_file(&beside);
         let listener = std::os::unix::net::UnixListener::bind(&beside)?;
         listener.set_nonblocking(true)?;
@@ -327,6 +335,29 @@ mod tests {
             .expect_err("a regular file must not be replaced");
         assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
         assert_eq!(std::fs::read(&file).unwrap(), b"not a socket");
+    }
+
+    /// A socket path of the longest length a Unix address holds binds: its temporary name is no
+    /// longer than it.
+    #[test]
+    fn a_socket_path_a_unix_address_holds_binds_at_its_full_length() {
+        let directory = tempfile::tempdir().unwrap();
+        // 107 bytes is the longest path a Unix address holds (with its terminating NUL).
+        let name = "admin.sock";
+        let room = 107 - directory.path().as_os_str().len() - 1 - name.len() - 1;
+        let nested = directory.path().join("d".repeat(room));
+        std::fs::create_dir(&nested).unwrap();
+        let path = nested.join(name);
+        assert_eq!(path.as_os_str().len(), 107);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let listener = Listener::bind_over(&path, 0o600).unwrap();
+        std::os::unix::net::UnixStream::connect(&path).unwrap();
+        drop(listener);
     }
 
     #[tokio::test(flavor = "current_thread")]
