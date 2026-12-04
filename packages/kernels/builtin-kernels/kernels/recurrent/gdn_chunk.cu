@@ -103,6 +103,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "hlse_pdl.h"
 
 #ifndef HLSE_DTYPE
 #define HLSE_DTYPE 1  // 1 = bf16, 2 = fp16
@@ -1209,9 +1210,12 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) gdn_chunk_kernel(
   const int t = lane & 3;
 
   // The gate constants are model parameters, read while the upstream grid drains.
+  HLSE_PDL_CONSTANT(a_log_ptr);
+  HLSE_PDL_CONSTANT(dt_bias_ptr);
   const float neg_exp_a_log = -expf(to_f32(a_log_ptr[head]));
   const float dt_bias = to_f32(dt_bias_ptr[head]);
 #if HLSE_NORM
+  HLSE_PDL_CONSTANT(norm_weight_ptr);
   // The norm weight of the thread's output columns `8nt + 2t, + 1`.
   float2 weight[4];
 #pragma unroll
@@ -1528,6 +1532,8 @@ extern "C" __global__ void __launch_bounds__(kThreads, 2) gdn_chunk_transfer_ker
   const int lane = tid & 31;
 
   // The gate constants are model parameters, read while the upstream grid drains.
+  HLSE_PDL_CONSTANT(a_log_ptr);
+  HLSE_PDL_CONSTANT(dt_bias_ptr);
   const float neg_exp_a_log = -expf(to_f32(a_log_ptr[head]));
   const float dt_bias = to_f32(dt_bias_ptr[head]);
 
