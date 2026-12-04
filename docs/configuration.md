@@ -629,13 +629,14 @@ compile_config = { read_only_roots = ["/opt/hlse/modules"] }
 
 ### `profiling_config`
 
-**Destination, per field:** `nvtx_ranges` switches every main process's host NVTX ranges at the engines' next step (`step`, via `Tuning`); `span_window` is read by the leader at each query (`step`).
+**Destination, per field:** `nvtx_ranges` switches every main process's host NVTX ranges and `kernel_records` its file of kernel records at the engines' next step (`step`, via `Tuning`); `span_window` is read by the leader at each query (`step`).
 
 The engine's host NVTX ranges and how far back the observation store reads request timeline spans ([observation and profiling](profiling.md)). What a deployment measures of its own calls, kernels and functions is its probes' (`hlse::probe::Probe`, [probes](profiling.md#probes)), which its root package registers.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `nvtx_ranges` | `false` | Whether every main process emits its NVTX ranges (the `hlse.worker` domain, the scheduler's and the control thread's) for an external profiler such as Nsight Systems. Host ranges no graph captures; switched in place at the next step (`step`) |
+| `kernel_records` | unset | A directory each main process writes CUPTI's record of every kernel its ranks run to, as `kernel-records-<pid>.jsonl`, started anew each time it is set ([kernel records](profiling.md#kernel-records)). While set, graph launches are recorded kernel by kernel, which costs each kernel its timestamps; switched in place at the next step (`step`) |
 | `span_window` | `"5m"` | How far back a read of the `span` events reaches: spans that ended longer ago are not read, whatever the processes' rings still hold. The leader reads it at each query |
 
 ### `kv_events_config`

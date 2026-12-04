@@ -314,6 +314,7 @@ fn step_values_come_back_from_their_command() {
             operator_tolerance: 0.015,
         },
         nvtx_ranges: true,
+        kernel_records: Some(std::path::PathBuf::from("/var/tmp/kernel-records")),
         kv_events: proto::config::KvEventsConfig {
             endpoint: Some("tcp://*:5557".to_owned()),
             replay_endpoint: Some("tcp://*:5600".to_owned()),
@@ -343,6 +344,7 @@ fn step_values_come_back_from_their_command() {
         compare_timeout: Duration::from_secs(300),
         shadow: proto::config::ShadowBounds::default(),
         nvtx_ranges: false,
+        kernel_records: None,
         kv_events: Default::default(),
         starvation_timeout: proto::config::DEFAULT_STARVATION_TIMEOUT,
         prefetch_min_tokens: proto::config::DEFAULT_PREFETCH_MIN_TOKENS,

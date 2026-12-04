@@ -636,6 +636,10 @@ mod tests {
             ("profiling_config.nvtx_ranges", |config: &mut Config| {
                 config.profiling_config.nvtx_ranges = true
             }),
+            ("profiling_config.kernel_records", |config: &mut Config| {
+                config.profiling_config.kernel_records =
+                    Some(std::path::PathBuf::from("/var/tmp/kernel-records"))
+            }),
             // KV cache scheduling policies read per step.
             (
                 "kv_cache_config.boundary_interval",

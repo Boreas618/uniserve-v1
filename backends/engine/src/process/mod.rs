@@ -4496,7 +4496,7 @@ impl MainProcess {
 
     /// Takes every step value of the engine's snapshot that this control thread, the request
     /// router, or the next generation preparation reads: watchdog bound, report period, comparison
-    /// timeout/tolerance, NVTX ranges, scheduler/KV limits, and per-group queue depths.
+    /// timeout/tolerance, NVTX ranges, kernel records, scheduler/KV limits, and per-group queue depths.
     fn retune(&mut self) {
         let Some(tuning) = self.engine.as_ref().map(|engine| engine.tuning.load_full()) else {
             return;
@@ -4535,6 +4535,10 @@ impl MainProcess {
         config.worker.shadow = tuning.shadow;
         config.worker.copy_budget = tuning.copy_budget;
         config.profiling.nvtx_ranges = tuning.nvtx_ranges;
+        config
+            .profiling
+            .kernel_records
+            .clone_from(&tuning.kernel_records);
         config.kv_events.clone_from(&tuning.kv_events);
         for group in &mut config.parallel.worker_groups {
             if let Some(depth) = tuning.queue_depths.get(group.id.0.as_str()) {
@@ -4543,6 +4547,7 @@ impl MainProcess {
         }
         self.next_metrics = self.next_metrics.min(Instant::now() + tuning.report_period);
         crate::profiling::ranges::set_enabled(tuning.nvtx_ranges);
+        crate::profiling::kernel_records::set(tuning.kernel_records.as_deref());
         self.tuned = Some(tuning);
     }
 }

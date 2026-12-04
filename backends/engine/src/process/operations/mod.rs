@@ -522,6 +522,7 @@ fn operate(
         // thread takes at its next turn (`MainProcess::retune`).
         Operation::Rank(RankOperation::Tune(values)) => {
             crate::profiling::ranges::set_enabled(values.nvtx_ranges);
+            crate::profiling::kernel_records::set(values.kernel_records.as_deref());
             tuning.store(Arc::new(*values));
             encoded(&RankReports::None)
         }

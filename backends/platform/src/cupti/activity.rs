@@ -37,8 +37,18 @@
 //!
 //! [`take`] reads the time accumulated since the last take from atomics the
 //! delivery callback publishes, so it never waits for the callback.
+//!
+//! [`record_kernels`] has the delivery also write every kernel record, of
+//! any stream, to a file: one line per kernel with its device interval, its
+//! stream and the graph launch and node it ran in. While graph launches are
+//! recorded whole a graph's kernels have no record of their own, so a reader
+//! of a step's kernels gives up the whole-graph record first
+//! ([`hold_graph_trace`]).
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::CStr;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -131,6 +141,25 @@ const KERNEL: Fields = Fields {
     stream: 48,
 };
 
+/// Where a kernel record keeps what [`record_kernels`] writes beyond its
+/// interval and stream, in bytes from the record's start: the same in
+/// `CUpti_ActivityKernel10` through `13`, each of which extends the one
+/// before it at its end.
+struct KernelDetail;
+
+impl KernelDetail {
+    const DEVICE: usize = 40;
+    const GRID: usize = 52;
+    const BLOCK: usize = 64;
+    /// The correlation id of the API call that launched the kernel; a graph
+    /// launch's kernels share its `cuGraphLaunch`'s.
+    const CORRELATION: usize = 92;
+    /// `const char *`, owned by CUPTI and shared by every record of the kernel.
+    const NAME: usize = 104;
+    const GRAPH_NODE: usize = 144;
+    const GRAPH: usize = 156;
+}
+
 /// `CUpti_ActivityMemcpy7`, `CUpti_ActivityMemcpyPtoP4` and
 /// `CUpti_ActivityMemset5`, which share these offsets.
 const TRANSFER: Fields = Fields {
@@ -164,6 +193,9 @@ const _: () = {
     assert!(std::mem::offset_of!(ActivityKernelPrefix, end) == KERNEL.end);
     assert!(std::mem::offset_of!(ActivityKernelPrefix, context_id) == KERNEL.context);
     assert!(std::mem::offset_of!(ActivityKernelPrefix, stream_id) == KERNEL.stream);
+
+    assert!(std::mem::offset_of!(ActivityKernelPrefix, _device_id) == KernelDetail::DEVICE);
+    assert!(std::mem::offset_of!(ActivityKernelPrefix, stream_id) + 4 == KernelDetail::GRID);
 
     assert!(std::mem::offset_of!(ActivityMemcpyPrefix, kind) == 0);
     assert!(std::mem::offset_of!(ActivityMemcpyPrefix, start) == TRANSFER.start);
@@ -507,16 +539,21 @@ unsafe fn on_activity_buffer(buffer: *mut u8, valid: usize) {
 /// timelines while the delivery holds them.
 struct Delivery {
     timelines: MutexGuard<'static, Option<HashMap<(u32, u32), Timeline>>>,
+    /// Taken after `timelines`, the order every holder of both follows.
+    kernels: MutexGuard<'static, Option<KernelFile>>,
 }
 
 impl Delivery {
     fn begin() -> Self {
+        let timelines = lock(&TIMELINES);
         Self {
-            timelines: lock(&TIMELINES),
+            timelines,
+            kernels: lock(&KERNEL_FILE),
         }
     }
 
-    /// Merge one record of the buffer.
+    /// Merge one record of the buffer, and write it when it is a kernel's
+    /// and [`record_kernels`] names a file.
     ///
     /// # Safety
     /// `record` points at a whole activity record.
@@ -524,6 +561,10 @@ impl Delivery {
         if let Some(timelines) = self.timelines.as_mut() {
             // SAFETY: forwarded from the caller.
             unsafe { merge(timelines, record) };
+        }
+        if let Some(kernels) = self.kernels.as_mut() {
+            // SAFETY: forwarded from the caller.
+            unsafe { kernels.write(record) };
         }
     }
 
@@ -568,6 +609,165 @@ unsafe fn merge(timelines: &mut HashMap<(u32, u32), Timeline>, record: *const u8
     if let Some(timeline) = timelines.get_mut(&(context, stream)) {
         timeline.add(start, end);
     }
+}
+
+/// The most kernel records one [`record_kernels`] file takes: about 600 MB of
+/// lines, and on a GB200 rank decoding DeepSeek V4.1 Flash at one request
+/// more than a thousand steps.
+pub const KERNEL_RECORD_LIMIT: u64 = 1 << 22;
+
+/// The file [`record_kernels`] writes the kernel records to, while it names
+/// one.
+static KERNEL_FILE: Mutex<Option<KernelFile>> = Mutex::new(None);
+
+/// A file of kernel records, JSON lines in delivery order (which is not
+/// device order). A kernel's name is written once, the first time a record
+/// names it, as `{"kernel_id":K,"name":"..."}`; each record is then
+/// `{"device":D,"stream":S,"start":NS,"end":NS,"correlation":C,"graph":G,
+/// "node":N,"grid":[X,Y,Z],"block":[X,Y,Z],"kernel":K}` with CUPTI's
+/// nanosecond timestamps. The kernels of one graph launch share its
+/// `correlation`; `graph` and `node` are 0 for a kernel launched outside a
+/// graph.
+struct KernelFile {
+    out: BufWriter<File>,
+    /// The id each kernel's name was written under, by CUPTI's name pointer,
+    /// which every record of one kernel shares.
+    names: HashMap<usize, u32>,
+    written: u64,
+    /// The first write error, after which nothing more is written.
+    failed: Option<std::io::Error>,
+}
+
+impl KernelFile {
+    /// Write one record when it is a kernel's.
+    ///
+    /// # Safety
+    /// `record` points at a whole activity record.
+    unsafe fn write(&mut self, record: *const u8) {
+        // SAFETY: every record starts with its `CUpti_ActivityKind`.
+        let kind = unsafe { read::<u32>(record, 0) };
+        if kind != sys::CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL
+            || self.written >= KERNEL_RECORD_LIMIT
+            || self.failed.is_some()
+        {
+            return;
+        }
+        // SAFETY: the fields lie inside a kernel record.
+        let (start, end, device, stream, correlation, name, node, graph) = unsafe {
+            (
+                read::<u64>(record, KERNEL.start),
+                read::<u64>(record, KERNEL.end),
+                read::<u32>(record, KernelDetail::DEVICE),
+                read::<u32>(record, KERNEL.stream),
+                read::<u32>(record, KernelDetail::CORRELATION),
+                read::<*const std::ffi::c_char>(record, KernelDetail::NAME),
+                read::<u64>(record, KernelDetail::GRAPH_NODE),
+                read::<u32>(record, KernelDetail::GRAPH),
+            )
+        };
+        // SAFETY: three consecutive `int32_t`s at each offset.
+        let (grid, block) = unsafe {
+            (
+                [0, 4, 8].map(|at| read::<i32>(record, KernelDetail::GRID + at)),
+                [0, 4, 8].map(|at| read::<i32>(record, KernelDetail::BLOCK + at)),
+            )
+        };
+
+        let result = (|| {
+            let known = self.names.len();
+            let kernel = *self.names.entry(name as usize).or_insert(known as u32);
+            if kernel as usize == known {
+                let text = if name.is_null() {
+                    String::new()
+                } else {
+                    // SAFETY: CUPTI's name is a NUL-terminated string that
+                    // lives as long as the kernel's module.
+                    unsafe { CStr::from_ptr(name) }
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                writeln!(
+                    self.out,
+                    r#"{{"kernel_id":{kernel},"name":"{}"}}"#,
+                    escape(&text)
+                )?;
+            }
+            writeln!(
+                self.out,
+                r#"{{"device":{device},"stream":{stream},"start":{start},"end":{end},"correlation":{correlation},"graph":{graph},"node":{node},"grid":[{},{},{}],"block":[{},{},{}],"kernel":{kernel}}}"#,
+                grid[0], grid[1], grid[2], block[0], block[1], block[2],
+            )
+        })();
+        match result {
+            Ok(()) => self.written += 1,
+            Err(error) => self.failed = Some(error),
+        }
+    }
+}
+
+/// `text` as the inside of a JSON string.
+fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            control if u32::from(control) < 0x20 => {
+                escaped.push_str(&format!("\\u{:04x}", u32::from(control)));
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+/// What one [`record_kernels`] file took.
+#[derive(Debug)]
+pub struct KernelsWritten {
+    pub records: u64,
+    pub kernels: usize,
+    /// Whether it reached [`KERNEL_RECORD_LIMIT`] and later records were left out.
+    pub limited: bool,
+    /// The write error that ended it early.
+    pub error: Option<std::io::Error>,
+}
+
+/// Write every kernel record CUPTI delivers from now on to `file`, or with
+/// `None` stop. Records reach the file as the subscription's flush thread
+/// has CUPTI deliver them; a stop first has CUPTI deliver every buffer whose
+/// records completed, so the file holds every kernel that ended before the
+/// call. Returns what the file written until now took, if there was one.
+///
+/// Only the kernel kind enabled by a [`StreamActivity`] is delivered, and a
+/// graph launch's kernels only while the whole-graph record is not held
+/// ([`hold_graph_trace`]).
+///
+/// # Errors
+///
+/// A flush or close of the previous file that fails.
+pub fn record_kernels(file: Option<File>) -> std::io::Result<Option<KernelsWritten>> {
+    if file.is_none() {
+        subscriber::flush(false);
+    }
+    let previous = std::mem::replace(
+        &mut *lock(&KERNEL_FILE),
+        file.map(|file| KernelFile {
+            out: BufWriter::with_capacity(1 << 20, file),
+            names: HashMap::new(),
+            written: 0,
+            failed: None,
+        }),
+    );
+    let Some(mut previous) = previous else {
+        return Ok(None);
+    };
+    previous.out.flush()?;
+    Ok(Some(KernelsWritten {
+        records: previous.written,
+        kernels: previous.names.len(),
+        limited: previous.written >= KERNEL_RECORD_LIMIT,
+        error: previous.failed,
+    }))
 }
 
 /// # Safety

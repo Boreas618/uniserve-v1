@@ -523,6 +523,9 @@ message Tune {
   // The bounds the resident shadow sandbox judges a kernel generation by
   // (`worker_config.shadow`); unset is the deployment's default.
   optional ShadowBounds shadow = 30;
+  // The directory the processes write the kernels' CUPTI records to
+  // (`profiling_config.kernel_records`); unset records none.
+  optional string kernel_records = 31;
 }
 
 // The resident shadow sandbox's bounds (`proto::config::ShadowBounds`).

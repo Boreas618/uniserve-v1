@@ -64,6 +64,7 @@ pub(crate) fn tuned() -> Arc<ArcSwap<Tuning>> {
         compare_timeout: proto::config::DEFAULT_COMPARE_TIMEOUT,
         shadow: proto::config::ShadowBounds::default(),
         nvtx_ranges: false,
+        kernel_records: None,
         kv_events: Default::default(),
         starvation_timeout: proto::config::DEFAULT_STARVATION_TIMEOUT,
         prefetch_min_tokens: proto::config::DEFAULT_PREFETCH_MIN_TOKENS,

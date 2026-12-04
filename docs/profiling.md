@@ -122,6 +122,21 @@ The module boundary's own cost is counted the same way: `hlse_module_crossings_t
 
 Every launch a serving deployment makes is counted, by the launch tables of the graphs and eager forwards its steps ran, in the counter `hlse_kernel_launches_total`, labelled by operator (`op`) and launch table entry (`kernel`: the path its call resolved to, its kernel's identity and the keys of its modules): the deployment's kernel inventory, which one query of `/admin/query` reads, with no probe attached.
 
+## Kernel records
+
+A deployment that sets `profiling_config.kernel_records` to a directory has each main process write CUPTI's record of every kernel its ranks run to `kernel-records-<pid>.jsonl` in it, from the engines' next step until the value is unset or changed (a step value: no generation, no new process). This is the device timeline of a serving step, kernel by kernel, with the graphs, the programmatic dependent launches and the streams the deployment serves with, and no launch added: the kernel records are the same CUPTI activity records the always-on counters read.
+
+The counters record each graph launch as one record, under which a graph's kernels have none of their own, so while the directory is set the process gives that hold up: CUPTI's mode changes, then every executable is declared stale and instantiated again for node records before its next replay (each graph's first replay after the switch pays its instantiation). Recording each node costs each kernel its timestamps, so the steps run slower while it is set than while it is not (on GB200 one request of Qwen3-30B-A3B decoded 133.0 tokens a second recorded by node against 146.8 recorded whole); compare a kernel's time and the gaps between kernels within one recording, and the step's own time with the counters'. Unsetting it writes out every record CUPTI completed, holds the whole-graph record again and renews the executables once more.
+
+The records are written on CUPTI's flush thread as CUPTI delivers them, every 100 ms, never on a serving thread, in delivery order, which is not device order. A kernel's name is written once, the first time a record names it, and each record names the kernel by that id:
+
+```json
+{"kernel_id":3,"name":"_Z14rms_norm_kernelILi128EEvPK13__nv_bfloat16"}
+{"device":0,"stream":13,"start":1764820000123456789,"end":1764820000123460123,"correlation":88213,"graph":7,"node":412,"grid":[132,1,1],"block":[256,1,1],"kernel":3}
+```
+
+`device` is the CUDA device ordinal and `stream` CUPTI's stream id; `start` and `end` are CUPTI's timestamps in nanoseconds; the kernels of one graph launch share its `cuGraphLaunch`'s `correlation`, and `graph` and `node` are the graph's and node's ids (0 for a kernel launched outside a graph). Sorting one device's records by `start` and grouping them by `correlation` gives each replayed step's kernels in device order, and the difference between a kernel's `start` and the previous kernel's `end` its gap. A file takes at most 4,194,304 records (about 600 MB, more than a thousand steps of DeepSeek V4.1 Flash at one request); the process logs what each file took as it closes it.
+
 ## Expert load
 
 A serving deployment counts the tokens each expert of each routed layer processes, always on, from the router's top-k: the input an expert redistribution balances (`moe_config.expert_order`, [admin](admin.md#expert-redistribution)). Each rank's runner owns one `[experts]` I64 counter per routed layer in its device memory, zeroed when the runner is made, and its launching context lends the counters to the forwards by the layer's module path (`ops::moe::ExpertLoad`). The top-k kernel that selects a layer's experts adds one to the counter of the logical expert of each route of a live token, before the logical-to-physical map writes the route's slot, so the counts do not depend on where the experts lie, and a captured bucket's rows past its batch (beyond `live_tokens`) count nothing. The counters are launch values of the same kernel, so a graph captured with them adds into them on every replay and an eager forward does the same; no kernel is added and no launch key changes. A rehearsal counts nothing, and the shadow sandbox counts in its own process, so every served token is counted once.
