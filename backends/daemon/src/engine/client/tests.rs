@@ -518,6 +518,74 @@ async fn an_engines_sink_is_told_last_that_the_engine_ended() {
     assert!(!client.is_serving());
 }
 
+/// Recording the engine's reports of itself never holds back a request's events: a step the
+/// engine writes after a report reaches the request's stream while the statistics sink is
+/// still recording that report.
+#[tokio::test]
+async fn a_request_s_events_pass_a_report_the_sink_is_still_recording() {
+    let supervision = Supervision::serve(|_| Ok(()));
+    let (daemon, engine) = std::os::unix::net::UnixStream::pair().unwrap();
+    let reader = Connection::new(daemon).unwrap();
+    let writer = reader.writer().unwrap();
+    // The sink records a scheduler's report only once the test releases it.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let client = EngineClient::new(
+        reader,
+        writer,
+        1,
+        engine_info(),
+        EngineState::Serving,
+        Box::new(move |report| {
+            if matches!(report, Stats::Scheduler { .. }) {
+                let _ = lock(&released).recv();
+            }
+        }),
+        supervised(7, &supervision),
+    )
+    .unwrap();
+    let mut engine = Connection::new(engine).unwrap();
+    let stepping = std::thread::spawn(move || {
+        let (frame, _) = engine.recv_next_with::<wire::ToEngine>().unwrap();
+        let Some(to_engine::Kind::Submit(submit)) = frame.kind else {
+            panic!("the daemon submits first, not {frame:?}");
+        };
+        let id = submit.requests[0].id;
+        let token = Event::TextToken {
+            id: 1,
+            logprob: None,
+        };
+        for kind in [
+            from_engine::Kind::Accepted(wire::Accepted {
+                request: id,
+                scheduler: 0,
+                engine_request: id,
+            }),
+            from_engine::Kind::Stats(wire::Stats {
+                scheduler: 0,
+                snapshot: Some(wire::SchedulerStats::default()),
+            }),
+            from_engine::Kind::Events(wire::Events {
+                events: vec![token.to_wire(RequestId(id)).0],
+            }),
+        ] {
+            engine
+                .deliver(&wire::FromEngine { kind: Some(kind) })
+                .unwrap();
+        }
+        engine
+    });
+
+    let (mut stream, _) = client.submit(request(5), None).await.unwrap();
+    let event = tokio::time::timeout(std::time::Duration::from_secs(10), stream.recv())
+        .await
+        .expect("the step reaches the stream while its report is being recorded");
+    assert!(matches!(event, Some(Event::TextToken { id: 1, .. })));
+
+    release.send(()).unwrap();
+    drop(stepping.join().unwrap());
+}
+
 /// An engine states its page seeds again when a generation it switches to keys its pages by
 /// other numerics: the client records what it last stated, so the requests leaving it keep
 /// the state that generation computed, keyed by the seeds it computes now.
