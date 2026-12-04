@@ -4223,13 +4223,20 @@ DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_16t_t3_mw8,
 //     One-Cluster Fused Gate-Route (`sgl-nvidia-mega` `gate_route` + `gate_route_early`)
 // ============================================================================
 //
-// Zero TMEM and tiny SMEM (`2.6 KiB` MMA, `0.8-2.6 KiB` route), safe on both the main stream
+// Zero TMEM and small SMEM (`36 KiB` target MMA with its staged weight slice, a few KiB for
+// the draft MMA and the route), safe on both the main stream
 // (`phase = 2` alongside started `SharedOverlap`) and the branch stream (`phase = 0`):
 // 1. `router_mma_cluster_early_impl`: `TILE_N=16 x TILE_M=8`, `m16n8k16` directly from
 //    register-resident weights preloaded before `griddepcontrol.wait`, early PDL release right
 //    after issuing static weight loads, per-chunk FP32 accumulation (exact `m=1..8` slice
 //    invariance), DSMEM `st.async` cluster reduce-scatter into final `[M, N]` logits (no global
 //    split-K partials), and in-kernel zeroing of `counters[0..kCounters)` (no `cudaMemsetAsync`).
+//    The target's form (`kBlockWarps = 8` over `kWarps = 2` MMA warps) takes sgl-nvidia-mega's
+//    launch shape (120 CTAs x 256 threads, clusters of 5): all 8 warps copy the CTA's whole
+//    weight slice into shared memory with `cp.async` before the release, so no weight load is
+//    left after the wait, and the 2 MMA warps then run the same 8-slab accumulation chains
+//    from shared memory. The splits, the slab order of each chain and the reduction tree are
+//    those of the register form, so the logits are the same bits.
 // 2. `router_gate_route_cluster_impl`: `grid = cluster = M` (`1-8` CTAs), `block = kExperts`
 //    (`1` expert/thread), preloads static `bias` and initializes CTA 0's `mbarrier` + split
 //    relaxed `barrier.cluster.arrive` before `griddepcontrol.wait`; selects top-k via hardware
@@ -4300,7 +4307,22 @@ __device__ __forceinline__ void router_mma_slab_accum(
 // 0-bit exact match to `router_gate_mma_m16n32_sk_f32` (`splits = 10`, `slabs = 8`, 4-way
 // `router_reduce_splits_f4` reduction order) for `N = 384` and `router_gate_route_align_m16n64`
 // (`splits = 20`, `slabs = 4`, sequential `0..19` reduction order) for `N = 128`.
-template <int kN, int kK, int kWarps, int kCluster, int kPreload, bool kFourWaySum>
+// The 32-bit words of one 64-element slab of a weight row staged in shared memory, in the
+// register form's order (`router_load_weight_k64_direct`).
+__device__ __forceinline__ void router_load_weight_k64_shared(
+    RouterWords8& r, const __nv_bfloat16* ptr) {
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    r.w[2 * s + 0] = *reinterpret_cast<const uint32_t*>(ptr + s * 16);
+    r.w[2 * s + 1] = *reinterpret_cast<const uint32_t*>(ptr + s * 16 + 8);
+  }
+}
+
+// `kWarps` MMA warps per CTA, each one split of `kSlabs` slabs accumulated in slab order;
+// `kBlockWarps > kWarps` stages the CTA's weight slice in shared memory with every warp (the
+// staged form), else the MMA warps preload `kPreload` slabs into registers (the register form).
+template <int kN, int kK, int kWarps, int kCluster, int kPreload, bool kFourWaySum,
+          int kBlockWarps = kWarps>
 __device__ __forceinline__ void router_mma_cluster_early_impl(
     const __nv_bfloat16* __restrict__ input,
     const __nv_bfloat16* __restrict__ weight,
@@ -4312,12 +4334,20 @@ __device__ __forceinline__ void router_mma_cluster_early_impl(
   constexpr int kNumOutputs = kTileM * kTileN;      // 128
   constexpr int kNumSplits = kWarps * kCluster;     // 10 (target) or 20 (draft)
   constexpr int kSlabs = (kK / 64) / kNumSplits;    // 8 (target) or 4 (draft)
-  constexpr int kBlockSize = kWarps * 32;
+  constexpr int kBlockSize = kBlockWarps * 32;
   constexpr int kSlice = (kNumOutputs + kCluster - 1) / kCluster;
+  constexpr bool kStaged = kBlockWarps > kWarps;
+  static_assert(kBlockWarps >= kWarps, "the MMA warps are the block's first warps");
+  // Staged weight rows: one split's `kSlabs * 64` elements of a row, padded by 8 elements
+  // (16 B) so a warp's fragment loads (row g, word t + 8 s) fall in 32 distinct banks.
+  constexpr int kStagePitch = kSlabs * 64 + 8;
+  constexpr int kStageChunks = kSlabs * 64 * 2 / 16;  // 16-byte copies per staged row
 
   __shared__ __align__(16) float s_inbox[kCluster][kWarps][kSlice];
   __shared__ __align__(16) float s_local[kWarps][kNumOutputs];
   __shared__ __align__(8) uint64_t s_bar;
+  __shared__ __align__(16) __nv_bfloat16 s_w[kStaged ? kWarps : 1][kStaged ? kTileN : 1]
+                                            [kStaged ? kStagePitch : 1];
 
   const uint32_t tid = threadIdx.x;
   const uint32_t warp_id = tid >> 5;
@@ -4329,22 +4359,37 @@ __device__ __forceinline__ void router_mma_cluster_early_impl(
   const uint32_t split = rank * kWarps + warp_id;
   const uint32_t k_begin = split * kSlabs * 64u;
 
-  // Preload static weights directly into registers before `griddepcontrol.wait` and warm any
-  // remaining slabs into L2.
+  // Preload static weights before `griddepcontrol.wait`: the staged form copies the CTA's
+  // whole slice into shared memory with every thread; the register form loads `kPreload` slabs
+  // into registers and warms any remaining slabs into L2.
   const __nv_bfloat16* w_row =
       weight + static_cast<int64_t>(tile * kTileN + g) * kK + k_begin + t * 2u;
-  RouterWords8 w_reg[kPreload][2];
+  RouterWords8 w_reg[kStaged ? 1 : kPreload][2];
+  if constexpr (kStaged) {
+    for (uint32_t i = tid; i < static_cast<uint32_t>(kWarps * kTileN * kStageChunks);
+         i += kBlockSize) {
+      const uint32_t w = i / (kTileN * kStageChunks);
+      const uint32_t r = i / kStageChunks % kTileN;
+      const uint32_t c16 = i % kStageChunks;
+      const uint32_t w_split = rank * kWarps + w;
+      cp_async_cg_16(&s_w[w][r][c16 * 8u],
+                     weight + static_cast<int64_t>(tile * kTileN + r) * kK +
+                         w_split * kSlabs * 64u + c16 * 8u);
+    }
+    cp_async_commit();
+  } else {
 #pragma unroll
-  for (int c = 0; c < kPreload; ++c) {
-    router_load_weight_k64_direct(w_reg[c][0], w_row + c * 64u);
-    router_load_weight_k64_direct(w_reg[c][1], w_row + 8 * kK + c * 64u);
-  }
-  if constexpr (kSlabs > kPreload) {
-    if (t == 0u) {
+    for (int c = 0; c < kPreload; ++c) {
+      router_load_weight_k64_direct(w_reg[c][0], w_row + c * 64u);
+      router_load_weight_k64_direct(w_reg[c][1], w_row + 8 * kK + c * 64u);
+    }
+    if constexpr (kSlabs > kPreload) {
+      if (t == 0u) {
 #pragma unroll
-      for (int c = kPreload; c < kSlabs; ++c) {
-        asm volatile("prefetch.global.L2 [%0];" :: "l"(w_row + c * 64u));
-        asm volatile("prefetch.global.L2 [%0];" :: "l"(w_row + 8 * kK + c * 64u));
+        for (int c = kPreload; c < kSlabs; ++c) {
+          asm volatile("prefetch.global.L2 [%0];" :: "l"(w_row + c * 64u));
+          asm volatile("prefetch.global.L2 [%0];" :: "l"(w_row + 8 * kK + c * 64u));
+        }
       }
     }
   }
@@ -4373,40 +4418,66 @@ __device__ __forceinline__ void router_mma_cluster_early_impl(
   const uint32_t tok_idx = min(g, static_cast<uint32_t>(num_tokens - 1));
   const __nv_bfloat16* x_row = input + static_cast<int64_t>(tok_idx) * kK + k_begin + t * 2u;
 
-  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  RouterWords8 x_cur;
-  router_load_input_k64_direct(x_cur, x_row);
+  if constexpr (kStaged) {
+    // The staged slice is complete and visible to the block; the MMA warps then accumulate
+    // their split's slabs in order, the input slab after next loading beside each MMA slab.
+    cp_async_wait<0>();
+    __syncthreads();
+    if (warp_id < static_cast<uint32_t>(kWarps)) {
+      float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      RouterWords8 x_cur;
+      router_load_input_k64_direct(x_cur, x_row);
 #pragma unroll
-  for (int c = 0; c < kPreload; ++c) {
-    RouterWords8 x_nxt;
-    if (c + 1 < kSlabs) {
-      router_load_input_k64_direct(x_nxt, x_row + (c + 1) * 64u);
+      for (int c = 0; c < kSlabs; ++c) {
+        RouterWords8 x_nxt;
+        if (c + 1 < kSlabs) {
+          router_load_input_k64_direct(x_nxt, x_row + (c + 1) * 64u);
+        }
+        RouterWords8 w_cur[2];
+        router_load_weight_k64_shared(w_cur[0], &s_w[warp_id][g][c * 64 + t * 2]);
+        router_load_weight_k64_shared(w_cur[1], &s_w[warp_id][g + 8][c * 64 + t * 2]);
+        router_mma_slab_accum(acc, w_cur, x_cur);
+        x_cur = x_nxt;
+      }
+      *reinterpret_cast<float4*>(&s_local[warp_id][lane_id * 4u]) =
+          make_float4(acc[0], acc[1], acc[2], acc[3]);
     }
-    router_mma_slab_accum(acc, w_reg[c], x_cur);
-    x_cur = x_nxt;
-  }
-  if constexpr (kSlabs > kPreload) {
-    RouterWords8 w_cur[2];
-    router_load_weight_k64_direct(w_cur[0], w_row + kPreload * 64u);
-    router_load_weight_k64_direct(w_cur[1], w_row + 8 * kK + kPreload * 64u);
+  } else {
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    RouterWords8 x_cur;
+    router_load_input_k64_direct(x_cur, x_row);
 #pragma unroll
-    for (int c = kPreload; c < kSlabs; ++c) {
-      RouterWords8 w_nxt[2];
+    for (int c = 0; c < kPreload; ++c) {
       RouterWords8 x_nxt;
       if (c + 1 < kSlabs) {
-        router_load_weight_k64_direct(w_nxt[0], w_row + (c + 1) * 64u);
-        router_load_weight_k64_direct(w_nxt[1], w_row + 8 * kK + (c + 1) * 64u);
         router_load_input_k64_direct(x_nxt, x_row + (c + 1) * 64u);
       }
-      router_mma_slab_accum(acc, w_cur, x_cur);
-      w_cur[0] = w_nxt[0];
-      w_cur[1] = w_nxt[1];
+      router_mma_slab_accum(acc, w_reg[c], x_cur);
       x_cur = x_nxt;
     }
-  }
+    if constexpr (kSlabs > kPreload) {
+      RouterWords8 w_cur[2];
+      router_load_weight_k64_direct(w_cur[0], w_row + kPreload * 64u);
+      router_load_weight_k64_direct(w_cur[1], w_row + 8 * kK + kPreload * 64u);
+#pragma unroll
+      for (int c = kPreload; c < kSlabs; ++c) {
+        RouterWords8 w_nxt[2];
+        RouterWords8 x_nxt;
+        if (c + 1 < kSlabs) {
+          router_load_weight_k64_direct(w_nxt[0], w_row + (c + 1) * 64u);
+          router_load_weight_k64_direct(w_nxt[1], w_row + 8 * kK + (c + 1) * 64u);
+          router_load_input_k64_direct(x_nxt, x_row + (c + 1) * 64u);
+        }
+        router_mma_slab_accum(acc, w_cur, x_cur);
+        w_cur[0] = w_nxt[0];
+        w_cur[1] = w_nxt[1];
+        x_cur = x_nxt;
+      }
+    }
 
-  *reinterpret_cast<float4*>(&s_local[warp_id][lane_id * 4u]) =
-      make_float4(acc[0], acc[1], acc[2], acc[3]);
+    *reinterpret_cast<float4*>(&s_local[warp_id][lane_id * 4u]) =
+        make_float4(acc[0], acc[1], acc[2], acc[3]);
+  }
   __syncthreads();
   asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
 
@@ -4726,14 +4797,16 @@ __device__ __forceinline__ void router_gate_route_cluster_impl(
   }
 }
 
-extern "C" __global__ void __launch_bounds__(64, 4) router_mma_cluster_e384_k5120_w2_c5(
+// The target router: 10 splits of 8 slabs (2 MMA warps x clusters of 5) in a block of 8 warps
+// that stages the weight slice (120 CTAs x 256 threads).
+extern "C" __global__ void __launch_bounds__(256, 1) router_mma_cluster_e384_k5120_w2_b8_c5(
     const __nv_bfloat16* __restrict__ input,
     const __nv_bfloat16* __restrict__ weight,
     float* __restrict__ logits,
     uint32_t* __restrict__ counters,
     int32_t num_tokens) {
   HLSE_PDL_CONSTANT(weight);
-  router_mma_cluster_early_impl<384, 5120, 2, 5, 4, true>(
+  router_mma_cluster_early_impl<384, 5120, 2, 5, 4, true, 8>(
       input, weight, logits, counters, num_tokens);
 }
 
@@ -5715,8 +5788,8 @@ cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
       cudaError_t err = cudaSuccess;
       if (n == 384) {
         err = launch_pdl_cluster(
-            router_mma_cluster_e384_k5120_w2_c5,
-            dim3(24u * 5u, 1u, 1u), 64, 5, stream,
+            router_mma_cluster_e384_k5120_w2_b8_c5,
+            dim3(24u * 5u, 1u, 1u), 256, 5, stream,
             x, w, logit_buf, scratch->done_cnt, m);
         if (err != cudaSuccess) {
           return err;
