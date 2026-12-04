@@ -503,6 +503,10 @@ pub(super) struct Entry {
     pub(super) seen: bool,
     /// The positions its admission found cached (`Map::prefix`).
     pub(super) cached: u32,
+    /// How deep its admission found the blocks of every appended context cached (`Map::reach`):
+    /// past `cached` when no snapshot of its overwritten contexts was cached there, so its prompt
+    /// steps end there once, and the commit of that step takes the snapshot.
+    pub(super) reach: u32,
     /// Whether its commits publish the blocks they fill (`Arrival::no_write` negated): its cache
     /// policy writes, narrowed at its admission to whether the deployment then caches prefixes
     /// (`kv_cache.prefix_caching`). A request that publishes nothing takes no checkpoint of its
@@ -630,6 +634,7 @@ impl Entry {
             owner: None,
             seen: false,
             cached: 0,
+            reach: 0,
             writes,
             restore: None,
             scored: 0,

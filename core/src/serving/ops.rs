@@ -323,8 +323,8 @@ impl Serving {
             decreases n - i,
         {
             match self.contexts.take_output() {
-                Some(CtxOutput::Admitted { prefix, mapped, live, cloned, .. }) => {
-                    self.emit(Output::Map(Map { request: id, slot, group, prefix, blocks: mapped, live, cloned }));
+                Some(CtxOutput::Admitted { prefix, reach, mapped, live, cloned, .. }) => {
+                    self.emit(Output::Map(Map { request: id, slot, group, prefix, reach, blocks: mapped, live, cloned }));
                 },
                 Some(CtxOutput::Picked { base, top, reserve, .. }) => {
                     drained.picked.push((base, top, reserve));

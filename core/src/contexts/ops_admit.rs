@@ -91,6 +91,37 @@ spec fn block_memos(s: Contexts, salt: Seq<u8>, rec: Seq<Token>, x: Seq<Placehol
         s.ver as nat, c as nat, s.decls@[c], salt, rec, x, s.block_size as nat, (#[trigger] memos[c])@)
 }
 
+/// Whether the appended contexts before `c` of request `r` that keep every block below the
+/// depth (window `0`) all reach depth `d` in group `g`.
+spec fn history_reach_before(s: Contexts, r: int, g: int, c: int, d: int) -> bool {
+    forall|cc: int| 0 <= cc < c && s.decls@[cc].kind == Kind::Append && s.decls@[cc].window == 0
+        ==> #[trigger] spec_reaches(s, r, g, cc, d)
+}
+
+/// Whether some context before `c` is appended and keeps every block below the depth.
+spec fn history_before(s: Contexts, c: int) -> bool {
+    exists|cc: int| 0 <= cc < c && #[trigger] s.decls@[cc].kind == Kind::Append && s.decls@[cc].window == 0
+}
+
+/// `d` is the reach of request `r` admitted at `start`: block-aligned, inside the record, at
+/// least the start, and the deepest depth every appended context without a window reaches in
+/// its group. A request that skips reading the prefix cache, or a layer whose appended contexts
+/// all have windows, reaches its start.
+spec fn spec_reach(s: Contexts, r: int, start: int, d: int) -> bool {
+    let p = s.reqs@[r];
+    let b = s.block_size as int;
+    let nc = s.decls@.len() as int;
+    &&& start <= d
+    &&& d < p.rec@.len()
+    &&& d % b == 0
+    &&& (p.skip_reading_prefix_cache || !history_before(s, nc)) ==> d == start
+    &&& (!p.skip_reading_prefix_cache && history_before(s, nc)) ==> {
+        &&& history_reach_before(s, r, p.group as int, nc, d)
+        &&& forall|e: int| d < e < p.rec@.len() && e % b == 0
+            ==> !#[trigger] history_reach_before(s, r, p.group as int, nc, e)
+    }
+}
+
 /// Whether every overwritten context of request `r` reaches depth `d` in group `g`: the group
 /// holds a snapshot of each at `d`.
 spec fn snapshots_reached(s: Contexts, r: int, g: int, d: int) -> bool {
@@ -979,7 +1010,7 @@ impl Contexts {
         // block-aligned depth every context reaches, and continues from the tails its group
         // holds inside the next block, if every context holds one.
         let given = self.given_memos(request);
-        let (d, memos) = self.start_depth(request, given);
+        let (d, reach, memos) = self.start_depth(request, given);
         let e = self.tail_end(request, d);
         let group = self.reqs[request].group;
         let ghost pre = *self;
@@ -989,7 +1020,7 @@ impl Contexts {
         }
 
         let ghost mid = *self;
-        self.emit(Output::Admitted { request, group, prefix: e, mapped, live, cloned });
+        self.emit(Output::Admitted { request, group, prefix: e, reach, mapped, live, cloned });
         proof {
             lemma_admit_stutter(pre, mid, *self, request);
         }
@@ -1039,10 +1070,13 @@ impl Contexts {
     }
 
     /// `Start(r, g)` of waiting request `r` in its group `g`: the deepest block-aligned depth
-    /// inside its record that every context reaches, and the digests of the blocks of each
-    /// appended context its scan computed or `given` held (`block_memos`), which mapping the
-    /// blocks below it reuses rather than hashing each block again.
-    fn start_depth(&self, r: usize, given: Vec<Vec<Key>>) -> (res: (usize, Vec<Vec<Key>>))
+    /// inside its record that every context reaches; the request's reach (`spec_reach`,
+    /// `Output::Admitted`): the deepest block-aligned depth inside its record that every appended
+    /// context without a window reaches, whatever the windowed and overwritten contexts hold
+    /// there, which a step ending there produces for them; and the digests of the
+    /// blocks of each appended context its scan computed or `given` held (`block_memos`), which
+    /// mapping the blocks below it reuses rather than hashing each block again.
+    fn start_depth(&self, r: usize, given: Vec<Vec<Key>>) -> (res: (usize, usize, Vec<Vec<Key>>))
         requires
             self.wf(),
             (r as int) < self.reqs@.len(),
@@ -1051,8 +1085,9 @@ impl Contexts {
                 self.reqs@[r as int].inputs@, given@),
         ensures
             spec_start(*self, r as int, res.0 as int),
+            spec_reach(*self, r as int, res.0 as int, res.1 as int),
             block_memos(*self, self.reqs@[r as int].salt@, self.reqs@[r as int].rec@,
-                self.reqs@[r as int].inputs@, res.1@),
+                self.reqs@[r as int].inputs@, res.2@),
     {
         let ghost s = *self;
         let ghost g = self.reqs@[r as int].group as int;
@@ -1073,24 +1108,30 @@ impl Contexts {
                 };
                 assert(spec_all_reach(s, r as int, g, 0));
             }
-            return (0, given);
+            return (0, 0, given);
         }
 
         // The block-aligned depths inside the record are `0, b, ..., (depths - 1) * b`.
         let depths = (len - 1) / b + 1;
 
-        // `ok[j]`: every appended context scanned so far reaches depth `j * b`. An appended
-        // context reaches a depth only when its group knows every block below it (within its
-        // window), so each is scanned upward once over all the depths.
+        // `ok[j]`: every appended context scanned so far reaches depth `j * b`; `full[j]`: every
+        // one of them without a window does. An appended context reaches a depth only when its
+        // group knows every block below it (within its window), so each is scanned upward once
+        // over all the depths.
         let mut ok: Vec<bool> = Vec::new();
+        let mut full: Vec<bool> = Vec::new();
         while ok.len() < depths
             invariant
                 ok@.len() <= depths,
+                full@.len() == ok@.len(),
                 forall|j: int| 0 <= j < ok@.len() ==> #[trigger] ok@[j],
+                forall|j: int| 0 <= j < full@.len() ==> #[trigger] full@[j],
             decreases depths - ok@.len(),
         {
             ok.push(true);
+            full.push(true);
         }
+        let mut history = false;
 
         let nc = self.decls.len();
         let ghost p = self.reqs@[r as int];
@@ -1113,6 +1154,10 @@ impl Contexts {
                 ok@.len() == depths,
                 forall|j: int| 0 <= j < depths
                     ==> #[trigger] ok@[j] == appended_reach_before(s, r as int, g, c as int, j * (b as int)),
+                full@.len() == depths,
+                forall|j: int| 0 <= j < depths
+                    ==> #[trigger] full@[j] == history_reach_before(s, r as int, g, c as int, j * (b as int)),
+                history == history_before(s, c as int),
                 memos@.len() == c,
                 forall|cc: int| 0 <= cc < c ==> block_memo(
                     s.ver as nat, cc as nat, s.decls@[cc], p.salt@, p.rec@, p.inputs@, b as nat, (#[trigger] memos@[cc])@),
@@ -1122,15 +1167,80 @@ impl Contexts {
             decreases nc - c,
         {
             let ghost before = ok@;
+            let ghost full_before = full@;
             let appended = matches!(self.decls[c].kind, Kind::Append);
+            let unbounded = appended && self.decls[c].window == 0;
             // The context's digests start from those given; the scan adds those it computes.
             let mut memo: Vec<Key> = Vec::new();
             given.set_and_swap(c, &mut memo);
-            if appended {
+            if unbounded {
+                // Scanned once into `full`; `ok` takes the same depths, since every depth `ok`
+                // held so far `full` held too (each context without a window is appended).
+                self.narrow_appended(r, c, depths, &mut full, &mut memo);
+                let mut j: usize = 0;
+                while j < depths
+                    invariant
+                        0 <= j <= depths,
+                        ok@.len() == depths,
+                        full@.len() == depths,
+                        forall|i: int| 0 <= i < j ==> #[trigger] ok@[i] == (before[i] && full@[i]),
+                        forall|i: int| j <= i < depths ==> #[trigger] ok@[i] == before[i],
+                    decreases depths - j,
+                {
+                    if ok[j] && !full[j] {
+                        ok.set(j, false);
+                    }
+                    j = j + 1;
+                }
+                history = true;
+            } else if appended {
                 self.narrow_appended(r, c, depths, &mut ok, &mut memo);
             }
             memos.push(memo);
             proof {
+                assert forall|j: int| 0 <= j < depths implies #[trigger] full@[j]
+                    == history_reach_before(s, r as int, g, c as int + 1, j * (b as int))
+                by {
+                    let depth = j * (b as int);
+                    assert(full_before[j] == history_reach_before(s, r as int, g, c as int, depth));
+                    if full@[j] {
+                        assert forall|cc: int| 0 <= cc < c as int + 1 && s.decls@[cc].kind == Kind::Append
+                            && s.decls@[cc].window == 0 implies #[trigger] spec_reaches(s, r as int, g, cc, depth)
+                        by {
+                            if cc < c as int {
+                                assert(history_reach_before(s, r as int, g, c as int, depth));
+                            }
+                        };
+                    } else if full_before[j] {
+                        assert(unbounded);
+                        assert(!spec_reaches(s, r as int, g, c as int, depth));
+                    } else {
+                        let cc = choose|cc: int|
+                            0 <= cc < c as int && s.decls@[cc].kind == Kind::Append && s.decls@[cc].window == 0
+                            && !#[trigger] spec_reaches(s, r as int, g, cc, depth);
+                        assert(!spec_reaches(s, r as int, g, cc, depth));
+                    }
+                };
+                if unbounded {
+                    assert(history_before(s, c as int + 1)) by {
+                        assert(s.decls@[c as int].kind == Kind::Append && s.decls@[c as int].window == 0);
+                    };
+                } else if history {
+                    let cc = choose|cc: int|
+                        0 <= cc < c as int && #[trigger] s.decls@[cc].kind == Kind::Append && s.decls@[cc].window == 0;
+                    assert(0 <= cc < c as int + 1);
+                } else {
+                    assert(!history_before(s, c as int + 1)) by {
+                        if history_before(s, c as int + 1) {
+                            let cc = choose|cc: int|
+                                0 <= cc < c as int + 1 && #[trigger] s.decls@[cc].kind == Kind::Append
+                                && s.decls@[cc].window == 0;
+                            if cc < c as int {
+                                assert(history_before(s, c as int));
+                            }
+                        }
+                    };
+                }
                 assert forall|j: int| 0 <= j < depths implies #[trigger] ok@[j]
                     == appended_reach_before(s, r as int, g, c as int + 1, j * (b as int))
                 by {
@@ -1146,6 +1256,18 @@ impl Contexts {
                         };
                     } else if before[j] {
                         assert(appended);
+                        if unbounded {
+                            // Every appended context before `c` reaches the depth, so every one
+                            // without a window does: `full` held it before the scan.
+                            assert(history_reach_before(s, r as int, g, c as int, depth)) by {
+                                assert forall|cc: int| 0 <= cc < c as int && s.decls@[cc].kind == Kind::Append
+                                    && s.decls@[cc].window == 0 implies #[trigger] spec_reaches(s, r as int, g, cc, depth)
+                                by {
+                                    assert(appended_reach_before(s, r as int, g, c as int, depth));
+                                };
+                            };
+                            assert(full_before[j]);
+                        }
                         assert(!spec_reaches(s, r as int, g, c as int, depth));
                     } else {
                         let cc = choose|cc: int|
@@ -1180,6 +1302,10 @@ impl Contexts {
                 ok@.len() == depths,
                 forall|jj: int| 0 <= jj < depths
                     ==> #[trigger] ok@[jj] == appended_reach_before(s, r as int, g, nc as int, jj * (b as int)),
+                full@.len() == depths,
+                forall|jj: int| 0 <= jj < depths
+                    ==> #[trigger] full@[jj] == history_reach_before(s, r as int, g, nc as int, jj * (b as int)),
+                history == history_before(s, nc as int),
                 j < depths,
                 reached ==> spec_all_reach(s, r as int, g, j as int * (b as int)),
                 forall|jj: int| j < jj < depths ==> !#[trigger] spec_all_reach(s, r as int, g, jj * (b as int)),
@@ -1228,7 +1354,54 @@ impl Contexts {
                 assert(!spec_all_reach(s, r as int, g, (e / bi) * bi));
             };
         }
-        (j * b, memos)
+        // The request's reach: the deepest depth every appended context without a window
+        // reaches. It is deeper than the start when an overwritten context holds no snapshot, or
+        // a windowed context no blocks, where those blocks end: the positions between are
+        // computed again for them alone, and a step ending at the reach leaves both there. The
+        // start is such a depth, so the search ends at it at the latest.
+        let mut k: usize = depths - 1;
+        if history {
+            while k > j && !full[k]
+                invariant
+                    j <= k < depths,
+                    full@.len() == depths,
+                    forall|jj: int| k < jj < depths ==> !#[trigger] full@[jj],
+                decreases k,
+            {
+                k = k - 1;
+            }
+        } else {
+            k = j;
+        }
+        proof {
+            let bi = b as int;
+            lemma_floor(len as int - 1, bi);
+            lemma_scale(k as int, (len as int - 1) / bi, bi);
+            lemma_scale(j as int, k as int, bi);
+            lemma_depth(k as int, bi);
+            if history {
+                // The start: every context reaches it, so every appended one without a window.
+                assert(history_reach_before(s, r as int, g, nc as int, j as int * bi)) by {
+                    assert forall|cc: int| 0 <= cc < nc && s.decls@[cc].kind == Kind::Append
+                        && s.decls@[cc].window == 0 implies #[trigger] spec_reaches(s, r as int, g, cc, j as int * bi)
+                    by {
+                        assert(spec_all_reach(s, r as int, g, j as int * bi));
+                    };
+                };
+                assert(full@[k as int]);
+                assert forall|e: int| k as int * bi < e < len && e % bi == 0 implies
+                    !#[trigger] history_reach_before(s, r as int, g, nc as int, e)
+                by {
+                    lemma_aligned(e, bi);
+                    lemma_div_is_ordered(e, len as int - 1, bi);
+                    lemma_scale(k as int, e / bi, bi);
+                    assert(!full@[e / bi]);
+                };
+            }
+        }
+        let reach = k * b;
+
+        (j * b, reach, memos)
     }
 
     /// One empty memo per declared context (`block_memos`).

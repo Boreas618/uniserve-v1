@@ -373,11 +373,17 @@ pub enum Output {
     /// each overwritten context in `live`, copied from its snapshot at `prefix` (or initial).
     /// When `prefix` ends inside a block, every context continues from the tail its group holds
     /// there: `cloned` names, per context, the private block at `prefix / block_size` and the
-    /// digest of the tail it is a copy of (`(context, index, digest)`).
+    /// digest of the tail it is a copy of (`(context, index, digest)`). `reach` is the deepest
+    /// block-aligned depth inside the record that every appended context without a window
+    /// reaches in the group, at least `prefix`'s block (`prefix`'s block itself when every
+    /// appended context has a window, or the request skips reading the cache): deeper when an
+    /// overwritten context holds no snapshot or a windowed context no blocks there, so the
+    /// request computes the positions from `prefix` to `reach` again for those alone.
     Admitted {
         request: usize,
         group: usize,
         prefix: usize,
+        reach: usize,
         mapped: Vec<(usize, usize, Key)>,
         live: Vec<usize>,
         cloned: Vec<(usize, usize, Key)>,
@@ -984,6 +990,7 @@ impl Clone for Output {
                 request,
                 group,
                 prefix,
+                reach,
                 mapped,
                 live,
                 cloned,
@@ -991,6 +998,7 @@ impl Clone for Output {
                 request: *request,
                 group: *group,
                 prefix: *prefix,
+                reach: *reach,
                 mapped: mapped.clone(),
                 live: live.clone(),
                 cloned: cloned.clone(),
