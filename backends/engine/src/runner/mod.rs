@@ -45,6 +45,14 @@
 //! a defect of the rank's wiring: no runner is passed it, and the worker reports it failed
 //! (`Finish { ok: false }`) and logs the regions no runner maps.
 //!
+//! A move of a page the buffer pool asked for is run by the one runner that maps both its places
+//! while no other runner maps either. A region's pages are read and written only by batches of a
+//! runner that maps it, on that runner's stream, so the move's copy runs behind every batch
+//! launched before that wrote the page and ahead of every later batch that reads its new place,
+//! and its source is freed only after the batch that carried it ended, behind every batch that
+//! read the old place: the order is the stream's, with no wait between streams. A move whose
+//! places two runners map is reported not carried out, and the page stays where it is.
+//!
 //! A batch whose work is the host's, a host phase of a media request, runs off the worker
 //! thread: the worker first calls [`Runner::start`], and when the runner started host work it
 //! calls [`Runner::execute`] with the same batch once that work ended, other jobs of the queue

@@ -8,47 +8,57 @@
 //! the shortage's relief and the evictions all run on the scheduler's thread between two steps,
 //! and the evicted pages are placeable only after the next batch completes, so the device waits
 //! for the host. The reserve makes that room earlier, after a step is formed, while the steps in
-//! flight run: per group and context class it keeps at least the pages the steps that may be
-//! placed before its evictions return take ([`Scheduler::refill`]'s low watermark), and refills
-//! to it by evicting the blocks no request holds that were released longest ago. It decides
-//! nothing a schedule decides: it never preempts a request or evicts a held block, it evicts no
-//! block that the cache's least-recently-used order across the classes of an arena would not
-//! evict first (superseded decode checkpoints aside, `Blocks::supersede`), and what it leaves
-//! (a true overload, or room a class makes only from another class's bytes) still falls short
-//! and is relieved by the schedule's `preempt` (`Scheduler::relieve`).
+//! flight run.
+//!
+//! What it keeps is the demand of the steps placed before its evictions return: per group and
+//! context class, the blocks the group's next steps may place, as many as its queue depth and one
+//! more ([`Scheduler::steps_blocks`]), its low watermark, refilled to exactly that. The refill is
+//! the earliest point at which an eviction reaches the pool ahead of the `Grow`s it makes room
+//! for: the queue pair holds every `Evict` behind the releases still being stamped
+//! (`Pair::submit`), so an eviction issued when a step's `Grow`s are formed would reach the pool
+//! after them. It counts each class's room as the allocator places it once
+//! its own moves ended (`Fit::after_moves`): room the allocator makes by moving pages of other
+//! sizes together (a compaction, which the next step-end `migrate` starts) costs no cached
+//! block. What room lacks beyond that, and beyond evictions still on their way back, is evicted
+//! per arena in the cache's one least-recently-used order across the arena's classes,
+//! superseded decode checkpoints first (`Blocks::supersede`), until the evicted bytes cover the
+//! lack: the allocator turns freed bytes of one size into room of another by the same
+//! compaction. It decides nothing a schedule decides: it never preempts a request or evicts a
+//! held block, and what it leaves (a true overload) still falls short and is relieved by the
+//! schedule's `preempt` (`Scheduler::relieve`).
 
 use std::collections::HashMap;
 use std::time::Instant;
 
-use hlse::allocator::Room;
+use hlse::allocator::{Fit, Room};
 use hlse_core::serving::Input;
 use storage::Key;
 
 use super::super::Scheduler;
 use super::super::types::Error;
 
-/// Evictions the reserve made whose pages the pool has not yet freed: per group and context
-/// class, the blocks evicted and the group's completed batches when they were. An evicted block's
-/// pages retire behind no batch and return on the pool's next advance, which the group's next
+/// Evictions the reserve made whose pages the pool has not yet freed: per group and arena, the
+/// bytes evicted and the group's completed batches when they were. An evicted block's pages
+/// retire behind no batch and return on the pool's next advance, which the group's next
 /// completed batch follows, so they count as room until two batches complete after them.
 #[derive(Default)]
 pub(in crate::scheduler) struct Reserve {
-    pending: HashMap<(usize, u8), Vec<(u64, usize)>>,
+    pending: HashMap<(usize, u32), Vec<(u64, u64)>>,
 }
 
 impl Reserve {
-    /// The blocks of `class` evicted on group `index` still on their way back, the expired
+    /// The bytes evicted in `arena` on group `index` still on their way back, the expired
     /// evictions dropped given the group's `completed` batches.
-    fn returning(&mut self, (index, class): (usize, u8), completed: u64) -> usize {
-        let Some(pending) = self.pending.get_mut(&(index, class)) else {
+    fn returning(&mut self, (index, arena): (usize, u32), completed: u64) -> u64 {
+        let Some(pending) = self.pending.get_mut(&(index, arena)) else {
             return 0;
         };
         pending.retain(|&(at, _)| completed < at.saturating_add(2));
-        pending.iter().map(|&(_, blocks)| blocks).sum()
+        pending.iter().map(|&(_, bytes)| bytes).sum()
     }
 }
 
-/// One context class's room on a group, in blocks.
+/// One context class's demand and pages on a group.
 struct ClassRoom {
     class: u8,
     /// The pages of one block of the class, by (bytes, alignment), and how many of each.
@@ -57,31 +67,31 @@ struct ClassRoom {
     block_bytes: u64,
     /// The low watermark: the blocks the steps placed before the refill's evictions return may
     /// place ([`Scheduler::steps_blocks`] of the refill's horizon).
-    low: u64,
+    demand: u64,
+}
+
+/// A cached block the reserve may evict: its class and block bytes, whether it is a superseded
+/// decode checkpoint, and when it was last released.
+struct Candidate {
+    block: usize,
+    bytes: u64,
+    superseded: bool,
+    released: Instant,
 }
 
 impl Scheduler {
     /// Keeps each group's page reserve after a step is formed: per context class, the blocks the
-    /// allocator places now without a move (`Allocator::room`) and the evicted blocks on their
-    /// way back, against the low watermark, the blocks the steps formed before this refill's
-    /// evictions return may place: the next steps of the group, as many as its queue depth and
-    /// one more ([`Scheduler::steps_blocks`]). Below it, the blocks no request holds that were
-    /// released longest ago are evicted to the watermark, in one batch: one machine pass and one
-    /// `Evict` for the batch.
+    /// allocator places once its own moves ended (`Allocator::room`), against the class's low
+    /// watermark ([`Scheduler::steps_blocks`] of the group's queue depth and one more step). Per
+    /// arena, the bytes
+    /// the classes lack beyond the evicted bytes on their way back are evicted in one batch: one
+    /// machine pass and one `Evict` for the arena.
     ///
-    /// The refill is the earliest point at which an eviction reaches the pool ahead of the
-    /// `Grow`s it makes room for. The queue pair holds every `Evict` behind the releases still
-    /// being stamped (`Pair::submit`), whose stamps return only with the executor's next
-    /// submission, so that a block a request just gave up is evicted rather than refused as
-    /// still held. An eviction issued when a step's `Grow`s are formed would reach the pool
-    /// after them and could not serve that step. The watermark therefore covers every step
-    /// placed before the refill's evictions return, and a step falls short only in a true
-    /// overload, or where a class needs another class's bytes, which the shortage's relief
-    /// decides (`Scheduler::relieve`).
-    ///
-    /// An allocator that does not count room is read by the free bytes of its arena. A step whose
-    /// arenas hold four times every class's watermark in free bytes asks nothing, so the
-    /// allocator is crossed into only once the cache runs near full.
+    /// The allocator is asked after every step that has a watermark: an arena's free bytes say
+    /// nothing of whether a page of a given size fits, since a vacant slot holds only pages of
+    /// its run's size and a page of another size needs a whole cell. Its answer is one walk of
+    /// the free cells per size, stopped once the watermark is counted. An allocator that does
+    /// not count room is read by the free bytes of its arena.
     pub(in crate::scheduler) fn refill(&mut self) {
         self.blocks.seed();
         for index in 0..self.groups.len() {
@@ -100,27 +110,12 @@ impl Scheduler {
             return;
         }
 
-        // Nothing to ask while each arena's free bytes cover four times every class's watermark
-        // there: the free bytes then hold the watermark's pages whatever the allocator's runs.
-        let mut low_bytes: HashMap<u32, u64> = HashMap::new();
-        for class in &classes {
-            *low_bytes.entry(class.arena).or_default() +=
-                class.low.saturating_mul(class.block_bytes);
-        }
-        let near_full = low_bytes.iter().any(|(&arena, &low)| {
-            let (held, size) = self.allocator.usage(arena);
-            size.saturating_sub(held) < low.saturating_mul(4)
-        });
-        if !near_full {
-            return;
-        }
-
-        // The allocator's room for every page size of every class, counted to the watermark's
+        // The allocator's room for every page size of every class, counted to the demand's
         // pages.
         let mut sizes: Vec<Room> = Vec::new();
         for class in &classes {
             for &((bytes, align), count) in &class.pages {
-                let enough = class.low.saturating_mul(count);
+                let enough = class.demand.saturating_mul(count);
                 match sizes.iter_mut().find(|size| {
                     (size.arena, size.bytes, size.align) == (class.arena, bytes, align)
                 }) {
@@ -147,104 +142,121 @@ impl Scheduler {
             }
         };
 
-        let mut evict: Vec<(u8, usize)> = Vec::new();
+        // Per arena, the bytes of the blocks its classes lack once the allocator's moves ended.
+        let mut lack: HashMap<u32, u64> = HashMap::new();
         for class in &classes {
-            let low = class.low;
             let room = match &counted {
-                // A block needs each of its page sizes: its room is the scarcest of them.
-                Some(counted) => class
-                    .pages
-                    .iter()
-                    .map(|&((bytes, align), count)| {
-                        let at = sizes.iter().position(|size| {
-                            (size.arena, size.bytes, size.align) == (class.arena, bytes, align)
-                        });
-                        at.and_then(|at| counted.get(at)).copied().unwrap_or(0) / count.max(1)
-                    })
-                    .min()
-                    .unwrap_or(0),
+                Some(counted) => Self::block_room(class, &sizes, counted),
                 None => {
                     let (held, size) = self.allocator.usage(class.arena);
                     size.saturating_sub(held) / class.block_bytes.max(1)
                 }
             };
-            let returning = self.reserve.returning((index, class.class), completed) as u64;
-            let available = room.saturating_add(returning);
-            if available < low {
-                let wanted = low - available;
-                evict.push((class.class, usize::try_from(wanted).unwrap_or(usize::MAX)));
-            }
-        }
-        if evict.is_empty() {
-            return;
+            let short = class.demand.saturating_sub(room);
+            *lack.entry(class.arena).or_default() += short.saturating_mul(class.block_bytes);
         }
 
-        // The oldest released blocks no request of the group holds, offered to the machine in
-        // one pass: each is granted, as nothing holds it.
-        let contexts = self.serving.contexts();
-        let holders = |key: &Key| contexts.holder_count(index, &hlse_core::key::Key(key.0));
-        // Each class's least recently used unheld block: a class gives way only blocks the
-        // cache as a whole gives way first. Its blocks used after another class's oldest one in
-        // the same arena stay; the rest of its lack falls short and is relieved as without a
-        // reserve, where the schedule's shortage policy frees the arena's bytes and the
-        // allocator moves pages to place the class's own (an arena whose classes keep pages of
-        // different sizes in separate runs makes one class's room from another's only so).
-        let oldest: Vec<(u8, u32, Option<Instant>)> = classes
-            .iter()
-            .map(|class| {
-                let used = self.blocks.oldest_use(class.class, holders);
-                (class.class, class.arena, used)
-            })
-            .collect();
-        let mut victims: Vec<(u8, Vec<usize>)> = Vec::new();
-        for (class, wanted) in evict {
-            let arena = classes
-                .iter()
-                .find(|known| known.class == class)
-                .map(|known| known.arena);
-            let bound = oldest
-                .iter()
-                .filter(|&&(other, at, _)| other != class && Some(at) == arena)
-                .filter_map(|&(_, _, used)| used)
-                .min();
-            let candidates = self.blocks.oldest_unheld(class, wanted, holders);
-            // Superseded decode checkpoints lead the order and give way first whatever their age.
-            let blocks = candidates
-                .into_iter()
-                .take_while(|&(block, used)| {
-                    self.blocks.is_superseded(block) || bound.is_none_or(|bound| used <= bound)
-                })
-                .map(|(block, _)| block)
-                .collect();
-            victims.push((class, blocks));
-        }
-        for (class, blocks) in victims {
-            if blocks.is_empty() {
-                continue;
+        let mut arenas: Vec<(u32, u64)> =
+            lack.into_iter().filter(|&(_, bytes)| bytes > 0).collect();
+        arenas.sort_unstable();
+        for (arena, bytes) in arenas {
+            let returning = self.reserve.returning((index, arena), completed);
+            let wanted = bytes.saturating_sub(returning);
+            if wanted > 0 {
+                self.evict_in(index, (arena, wanted), &classes, completed);
             }
-            let granted = self.granted;
-            for &block in &blocks {
-                self.take(Input::Reclaim { block });
-            }
-            self.perform();
-            let evicted = usize::try_from(self.granted - granted).unwrap_or(usize::MAX);
-            tracing::debug!(
-                group = index,
-                class,
-                offered = blocks.len(),
-                evicted,
-                "the page reserve evicted released blocks"
-            );
-            self.reserve
-                .pending
-                .entry((index, class))
-                .or_default()
-                .push((completed, evicted));
         }
     }
 
+    /// The blocks of `class` the allocator places once its moves ended: a block needs each of
+    /// its page sizes, so its room is the scarcest of them.
+    fn block_room(class: &ClassRoom, sizes: &[Room], counted: &[Fit]) -> u64 {
+        class
+            .pages
+            .iter()
+            .map(|&((bytes, align), count)| {
+                let at = sizes.iter().position(|size| {
+                    (size.arena, size.bytes, size.align) == (class.arena, bytes, align)
+                });
+                let room = at
+                    .and_then(|at| counted.get(at))
+                    .map_or(0, |fit| fit.after_moves);
+                room / count.max(1)
+            })
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Evicts, in arena `arena` of group `index`, the cached blocks no request of the group
+    /// holds that the arena's least-recently-used order gives way first, superseded decode
+    /// checkpoints ahead of all, until their bytes cover `wanted`. Each class's order is read
+    /// only as far as `wanted` reaches in its blocks, so the work follows the lack.
+    fn evict_in(
+        &mut self,
+        index: usize,
+        (arena, wanted): (u32, u64),
+        classes: &[ClassRoom],
+        completed: u64,
+    ) {
+        let contexts = self.serving.contexts();
+        let holders = |key: &Key| contexts.holder_count(index, &hlse_core::key::Key(key.0));
+
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for class in classes.iter().filter(|class| class.arena == arena) {
+            let limit = wanted.div_ceil(class.block_bytes.max(1));
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            for (block, released) in self.blocks.oldest_unheld(class.class, limit, holders) {
+                candidates.push(Candidate {
+                    block,
+                    bytes: class.block_bytes,
+                    superseded: self.blocks.is_superseded(block),
+                    released,
+                });
+            }
+        }
+        candidates.sort_by_key(|candidate| (!candidate.superseded, candidate.released));
+
+        let mut offered: Vec<usize> = Vec::new();
+        let mut bytes: u64 = 0;
+        for candidate in candidates {
+            if bytes >= wanted {
+                break;
+            }
+            bytes = bytes.saturating_add(candidate.bytes);
+            offered.push(candidate.block);
+        }
+        if offered.is_empty() {
+            return;
+        }
+
+        let granted = self.granted;
+        for &block in &offered {
+            self.take(Input::Reclaim { block });
+        }
+        self.perform();
+        let evicted = self.granted - granted;
+        // Every block offered is unheld, so each is granted; the bytes count those that were.
+        let evicted_bytes = bytes
+            .saturating_mul(evicted)
+            .checked_div(offered.len() as u64)
+            .unwrap_or(0);
+        tracing::debug!(
+            group = index,
+            arena,
+            wanted,
+            offered = offered.len(),
+            evicted,
+            "the page reserve evicted released blocks"
+        );
+        self.reserve
+            .pending
+            .entry((index, arena))
+            .or_default()
+            .push((completed, evicted_bytes));
+    }
+
     /// The context classes group `index` places pages of, with their page sizes, arena, block
-    /// bytes and the blocks the next `horizon` steps may place.
+    /// bytes and the blocks the next `horizon` steps may place; a class of none is left out.
     fn class_rooms(&self, index: usize, horizon: usize) -> Vec<ClassRoom> {
         let mut classes: Vec<u8> = self.contexts.clone();
         classes.sort_unstable();
@@ -261,13 +273,13 @@ impl Scheduler {
                         None => pages.push((page, 1)),
                     }
                 }
-                let low = self.steps_blocks(index, class, horizon) as u64;
-                (low > 0 && !pages.is_empty()).then_some(ClassRoom {
+                let demand = self.steps_blocks(index, class, horizon) as u64;
+                (demand > 0 && !pages.is_empty()).then_some(ClassRoom {
                     class,
                     pages,
                     arena,
                     block_bytes,
-                    low,
+                    demand,
                 })
             })
             .collect()

@@ -16,6 +16,7 @@ fn base() -> Base {
         index: 0,
         medium: Medium::Device,
         bytes: 8 * MIB,
+        pages: Vec::new(),
     });
     base
 }

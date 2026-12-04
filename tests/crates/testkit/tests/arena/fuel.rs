@@ -20,6 +20,7 @@ impl AllocatorHostObject for Host {
             index: 0,
             medium: Medium::Device,
             bytes: ARENA,
+            pages: Vec::new(),
         }]
     }
 
@@ -111,6 +112,9 @@ impl AllocatorHostObject for Sized {
             index: 0,
             medium: Medium::Device,
             bytes: self.0,
+            // No page size stated: the arena's cell is one slab, so each size keeps a run of its
+            // own span and the windows of the 28-slab page cross the two-slab runs.
+            pages: Vec::new(),
         }]
     }
 

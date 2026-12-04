@@ -242,7 +242,7 @@ mod boundary {
     }
 
     /// One arena of the host, as the allocator sees it.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Arena {
         /// The arena's number, which a [`Page`] and a demand name it by.
         pub index: u32,
@@ -251,6 +251,12 @@ mod boundary {
         /// while it waits for those pages to leave before it takes a lower quota (a bound); the
         /// allocator places no new page there, nor in a vacant slot of its own past them.
         pub bytes: u64,
+        /// The slot of every page size the deployment places in the arena: a page's bytes
+        /// rounded up to its alignment, as the session's layout states its pages before any is
+        /// placed, each once; none when the base states no page. An allocator that lays the
+        /// arena out in units every size fits (the built-in `slab`'s cells) reads them the
+        /// first time it names the arena, before the first page of any size takes a place.
+        pub pages: Vec<u64>,
     }
 
     /// A page's place: its arena and its bytes there.

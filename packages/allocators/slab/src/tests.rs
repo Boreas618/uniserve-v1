@@ -17,6 +17,7 @@ fn base(slabs: u64) -> Base {
         index: 0,
         medium: Medium::Device,
         bytes: slabs * SLAB,
+        pages: Vec::new(),
     });
     base
 }
@@ -364,6 +365,7 @@ fn an_arena_that_grew_is_placed_in_past_its_earlier_end() {
         index: 0,
         medium: Medium::Device,
         bytes: 4 * SLAB,
+        pages: Vec::new(),
     });
     let grown =
         base.run(|| slabs.allocate(&[demand(1, 0, 2 * MIB, 64), demand(1, 0, 2 * MIB, 64)]));
@@ -401,6 +403,7 @@ fn an_arena_that_ends_before_held_pages_places_nothing_past_its_end() {
         index: 0,
         medium: Medium::Device,
         bytes: 2 * SLAB,
+        pages: Vec::new(),
     });
     let bounded: Vec<Demand> = (0..20).map(|_| demand(2, 0, kv, 64)).collect();
     let offsets = base.run(|| slabs.allocate(&bounded));
@@ -415,6 +418,7 @@ fn an_arena_that_ends_before_held_pages_places_nothing_past_its_end() {
         index: 0,
         medium: Medium::Device,
         bytes: 4 * SLAB,
+        pages: Vec::new(),
     });
     let offsets = base.run(|| slabs.allocate(&[demand(3, 0, kv, 64)]));
     assert_eq!(offsets, [Some(3 * SLAB + kv)]);
@@ -437,7 +441,7 @@ fn room_counts_the_pages_allocate_places_without_a_move() {
             align: 256,
             enough: 1_000,
         };
-        base.run(|| slabs.room(&[asked]))[0]
+        base.run(|| slabs.room(&[asked]))[0].now
     };
 
     // Four KV runs (32 slabs) hold 92 pages; the 32 free slabs hold one checkpoint run.
@@ -476,4 +480,175 @@ fn room_counts_the_pages_allocate_places_without_a_move() {
         );
         assert_eq!(room(&mut slabs, &mut base, bytes), 0);
     }
+}
+
+/// Qwen3.6-35B-A3B's pages on a rank of tensor parallelism 4: a KV page of 655,360 bytes, a
+/// short convolution page of 65,536 bytes and a gated delta checkpoint page of 16,097,280 bytes,
+/// the arena's largest.
+const KV: u64 = 655_360;
+const CONV: u64 = 65_536;
+const CHECKPOINT: u64 = 16_097_280;
+
+/// The bytes of a cell of an arena of Qwen3.6's pages: the 31 slabs the checkpoint's run takes
+/// alone, which the KV and convolution pages divide to within 1/64.
+const CELL: u64 = 31 * SLAB;
+
+/// A base whose host has one device arena of `cells` cells of Qwen3.6's three page sizes, and
+/// slabs short of one more past them.
+fn celled(cells: u64) -> Base {
+    let mut base = Base::default();
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: cells * CELL + 30 * SLAB,
+        pages: vec![KV, CONV, CHECKPOINT],
+    });
+    base
+}
+
+/// The room of `bytes` pages, now and once the allocator's moves ended.
+fn fit(slabs: &mut Slabs, base: &mut Base, bytes: u64) -> (u64, u64) {
+    let asked = Room {
+        arena: 0,
+        bytes,
+        align: 256,
+        enough: 10_000,
+    };
+    let fit = base.run(|| slabs.room(&[asked]))[0];
+    (fit.now, fit.after_moves)
+}
+
+/// Places `count` pages of `bytes`, every one of which finds room.
+fn place(slabs: &mut Slabs, base: &mut Base, bytes: u64, count: usize) -> Vec<Page> {
+    let demands: Vec<Demand> = (0..count).map(|_| demand(1, 0, bytes, 64)).collect();
+    base.run(|| slabs.allocate(&demands))
+        .into_iter()
+        .map(|offset| Page {
+            arena: 0,
+            offset: offset.expect("the page finds room"),
+            bytes,
+        })
+        .collect()
+}
+
+/// Every size's run is one cell of the arena's largest page, within 1/64 of it: 99 KV pages
+/// (128 KiB left), 992 convolution pages (none left) and 4 checkpoint pages (608 KiB left), each
+/// run starting where a cell starts; the slabs past the last whole cell take no page.
+#[test]
+fn every_run_is_a_cell_of_the_arenas_largest_page() {
+    let mut base = celled(3);
+    let mut slabs = Slabs::new(64);
+
+    let kv = place(&mut slabs, &mut base, KV, 99);
+    let conv = place(&mut slabs, &mut base, CONV, 992);
+    let state = place(&mut slabs, &mut base, CHECKPOINT, 4);
+    for (pages, cell) in [(&kv, 0), (&conv, 1), (&state, 2)] {
+        assert!(
+            pages
+                .iter()
+                .all(|page| page.offset / CELL == cell && page.end() <= (cell + 1) * CELL),
+            "every page of a size lies in its run's cell {cell}"
+        );
+    }
+    for (bytes, slots) in [(KV, 99), (CONV, 992), (CHECKPOINT, 4)] {
+        assert!(
+            (CELL - slots * bytes) * 64 <= CELL,
+            "a run of {bytes}-byte pages wastes at most 1/64"
+        );
+    }
+
+    // The arena is full: the 30 slabs past the third cell hold no run.
+    let more = [
+        demand(2, 0, KV, 64),
+        demand(2, 1, CONV, 64),
+        demand(2, 2, CHECKPOINT, 64),
+    ];
+    assert_eq!(base.run(|| slabs.allocate(&more)), [None, None, None]);
+}
+
+/// A size short of room is given cells of other sizes: `room` counts, beside what is placed
+/// now, a cell for every run's worth of vacant slots another one-cell size has, and the next
+/// `migrate` with nothing unplaced moves the live pages of the emptiest such run to vacant
+/// slots of their size elsewhere. While the moves are in flight the run takes no page; once the
+/// base gave their sources back its cell takes the short size's run.
+#[test]
+fn a_size_short_of_room_is_given_the_cells_a_compaction_empties() {
+    let mut base = celled(4);
+    let mut slabs = Slabs::new(64);
+    let pages = place(&mut slabs, &mut base, KV, 4 * 99);
+
+    // Cells 0 to 3 keep 50, 10, 60 and 99 of their 99 KV pages: 49 + 89 + 39 vacant slots fill
+    // one run, so one cell can be emptied.
+    let kept = [50, 10, 60, 99];
+    let leaving: Vec<Page> = pages
+        .chunks(99)
+        .zip(kept)
+        .flat_map(|(cell, kept)| cell[kept..].to_vec())
+        .collect();
+    base.run(|| slabs.deallocate(&leaving));
+    assert_eq!(fit(&mut slabs, &mut base, KV).0, 49 + 89 + 39);
+    // The last `room` states the sizes short of room: the checkpoint's.
+    assert_eq!(fit(&mut slabs, &mut base, CHECKPOINT), (0, 4));
+
+    // Cell 1's ten pages move to the fullest runs' vacant slots, outside it.
+    let moves = base.run(|| slabs.migrate(&[]));
+    let sources: Vec<Page> = moves.iter().map(|planned| planned.page).collect();
+    assert_eq!(sources, pages[99..109]);
+    for planned in &moves {
+        let Location::Page(to) = &planned.to else {
+            panic!("a move within the arena");
+        };
+        assert_ne!(
+            to.offset / CELL,
+            1,
+            "a destination lies outside the emptied cell"
+        );
+        assert_eq!(to.bytes, KV);
+    }
+
+    // In flight, the cell takes no page and counts as room once the moves end.
+    assert_eq!(fit(&mut slabs, &mut base, CHECKPOINT), (0, 4));
+    assert!(
+        base.run(|| slabs.migrate(&[])).is_empty(),
+        "a cell emptying is not emptied again"
+    );
+    let kv_now = fit(&mut slabs, &mut base, KV).0;
+    let filled = place(&mut slabs, &mut base, KV, kv_now as usize);
+    assert!(filled.iter().all(|page| page.offset / CELL != 1));
+
+    base.run(|| slabs.deallocate(&sources));
+    let state = [demand(2, 1, CHECKPOINT, 64)];
+    assert_eq!(base.run(|| slabs.allocate(&state)), [Some(CELL)]);
+}
+
+/// A move the base did not carry out gives its destination back while its source stays: the run
+/// it was emptying opens again, and its vacant slots take pages of its size.
+#[test]
+fn a_move_not_carried_out_opens_its_run_again() {
+    let mut base = celled(3);
+    let mut slabs = Slabs::new(64);
+    let pages = place(&mut slabs, &mut base, KV, 3 * 99);
+    let leaving: Vec<Page> = pages
+        .chunks(99)
+        .zip([60, 10, 99])
+        .flat_map(|(cell, kept)| cell[kept..].to_vec())
+        .collect();
+    base.run(|| slabs.deallocate(&leaving));
+    let vacant = fit(&mut slabs, &mut base, KV).0;
+    assert_eq!(fit(&mut slabs, &mut base, CHECKPOINT), (0, 4));
+
+    let moves = base.run(|| slabs.migrate(&[]));
+    assert_eq!(moves.len(), 10);
+    let destinations: Vec<Page> = moves
+        .iter()
+        .map(|planned| match &planned.to {
+            Location::Page(to) => *to,
+            Location::Tier(_) => panic!("a move within the arena"),
+        })
+        .collect();
+    assert_eq!(fit(&mut slabs, &mut base, KV).0, vacant - 89 - 10);
+
+    base.run(|| slabs.deallocate(&destinations));
+    assert_eq!(fit(&mut slabs, &mut base, KV).0, vacant);
+    assert_eq!(fit(&mut slabs, &mut base, CHECKPOINT), (0, 4));
 }

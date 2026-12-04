@@ -668,6 +668,67 @@ fn a_recurrent_decode_through_a_cache_full_of_unheld_blocks_is_never_short() {
     assert_eq!(shortages(&harness), 0, "{}", harness.summary());
 }
 
+/// A model whose recurrent state's page is several times its keys and values' places, where
+/// a decode crosses a block's end, a checkpoint page beside its appended block: eight requests
+/// decoding together through an arena that unheld cached blocks fill, mostly appended ones, each
+/// find room for the checkpoints their steps take on their first `Grow`. The keys and values
+/// (640 KiB) and the state (3 MiB) take runs of one cell of the arena (12 MiB) each, so the
+/// appended blocks the reserve evicts leave cells the checkpoints take once the allocator moved
+/// the appended pages left in them together, rather than vacant slots of the appended blocks'
+/// size that no checkpoint takes. The first step of requests that arrive at an idle server is
+/// not counted: the reserve formed before they arrived could not hold their pages.
+#[test]
+fn requests_decoding_together_through_a_cache_full_of_appended_blocks_find_their_checkpoint_pages()
+{
+    let recurrent = [
+        (ContextPolicy::append(), BLOCK),
+        (ContextPolicy::overwrite(), BLOCK),
+    ];
+    let (kv, state) = (640 << 10, 3 << 20);
+    // 120 slabs of 2 MiB, ten cells. Each filling request leaves fifteen appended blocks and
+    // its prompt's checkpoint, about 13 MiB, of which fourteen fill the arena.
+    let mut harness = Deployment::tokens()
+        .cache(&recurrent)
+        .shapes(&[kv, state])
+        .kv_units(120)
+        .build();
+    let filling: Vec<_> = (1..=14u64)
+        .map(|id| harness.submit(token(id, 60, 1)))
+        .collect();
+    harness.run_until(2000, |harness| {
+        filling.iter().all(|id| harness.terminal(*id).is_some())
+    });
+    for id in &filling {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+    }
+    harness.settle(100);
+
+    let admitted: Vec<_> = (20..28u64)
+        .map(|id| harness.submit(token(id, 4, 12)))
+        .collect();
+    harness.run_until(2000, |harness| {
+        admitted.iter().all(|id| !harness.tokens(*id).is_empty())
+    });
+    let decoding = shortages(&harness);
+    harness.run_until(2000, |harness| {
+        admitted.iter().all(|id| harness.terminal(*id).is_some())
+    });
+
+    for id in &admitted {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(*id).len(), 12);
+    }
+    assert_eq!(shortages(&harness), decoding, "{}", harness.summary());
+}
+
 /// The reserve evicts the cached blocks released longest ago first, whenever they were
 /// published: a request that published its prompt's blocks first but ran longest releases them
 /// last, so the blocks of a later, shorter request, released before them, give way first.

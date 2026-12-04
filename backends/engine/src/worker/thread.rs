@@ -608,7 +608,7 @@ impl Thread {
         if let Some(sequence) = sequence
             && !is_alone
         {
-            self.carry_moves(index, (sequence, batch.copy_budget));
+            self.carry_moves((sequence, batch.copy_budget));
         }
         let writing = service::span::now();
         let wrote_tables = self.write_tables()?;
@@ -924,14 +924,14 @@ impl Thread {
 
     /// Carries out, with the batch numbered `sequence` that runner `index` runs next, the oldest
     /// moves of pages the buffer pool asked for that the batch's copy budget `budget` admits
-    /// ([`BlockTables::start_moves`]): the runner whose memory holds
-    /// both places copies each page on its stream, behind every batch launched before and ahead
-    /// of this one, and the tables repoint every entry that names the page, which the table write
-    /// before this batch states. Each move's `Moved` returns with the batch's end, stamped with
+    /// ([`BlockTables::start_moves`]): the one runner whose memory holds both places
+    /// ([`Thread::mover`]) copies each page on its stream, behind every batch launched before and
+    /// ahead of this one, and the tables repoint every entry that names the page, which the table
+    /// write before this batch states. Each move's `Moved` returns with the batch's end, stamped with
     /// it, and the batch ends only once the device ran the copies ([`Carried`]), whatever device
     /// work the batch itself runs. A move whose copy no runner issues, or whose places the rank
     /// holds one of alone, is reported not carried out, and its entries keep the page they name.
-    fn carry_moves(&mut self, index: usize, (sequence, budget): (u64, u64)) {
+    fn carry_moves(&mut self, (sequence, budget): (u64, u64)) {
         if !self.tables.has_moves() {
             return;
         }
@@ -953,10 +953,10 @@ impl Thread {
                     .into_iter()
                     .filter_map(|arena| u8::try_from(arena).ok())
                     .collect();
-                let result = match self.copier(index, &regions) {
+                let result = match self.mover(&regions) {
                     Some(runner) => self.runners[runner].move_pages(&copied),
                     None => Err(Error::Invalid(format!(
-                        "no runner of the rank maps arena {}, which a move names",
+                        "no one runner of the rank alone maps arena {}, which a move names",
                         page.arena
                     ))),
                 };
@@ -1085,6 +1085,38 @@ impl Thread {
             return Some(index);
         }
         self.runners.iter_mut().position(maps)
+    }
+
+    /// The runner that carries out a move whose places lie in `regions`: the one runner of the
+    /// rank that maps every one of them ([`Runner::maps`]) while no other runner maps any;
+    /// `None` otherwise.
+    ///
+    /// A region's pages are read and written only by the batches of a runner that maps it, on
+    /// that runner's stream, and the worker issues jobs in their order. So a copy issued on the
+    /// stream of a region's one runner, ahead of a batch, runs after every batch launched before
+    /// it that wrote its source (the batches the pool stamps a move after are launched ones) and
+    /// before every later batch reads its destination, and the source is freed only once the
+    /// batch that carried the move ended, behind every batch that read the old place. The order
+    /// holds by the single stream, without a wait between streams; a region two runners map
+    /// would leave the copy unordered against the other runner's batches, so no runner runs it
+    /// and it is reported not carried out, which leaves the page where it was.
+    fn mover(&mut self, regions: &BTreeSet<u8>) -> Option<usize> {
+        let mut mover = None;
+        for (index, runner) in self.runners.iter_mut().enumerate() {
+            let mapped = regions
+                .iter()
+                .filter(|region| runner.maps(**region))
+                .count();
+            if mapped == 0 {
+                continue;
+            }
+            if mapped < regions.len() || mover.is_some() {
+                return None;
+            }
+            mover = Some(index);
+        }
+
+        mover
     }
 
     /// Warms up: hands every bucket a runner states and has no graph of to the capture thread,

@@ -614,11 +614,13 @@ impl Scheduler {
     }
 
     /// The bytes per arena a step through `top` of a request holding `held` computed positions
-    /// on group `index` places: each appended context's blocks past the held ones (a sliding
-    /// window's at most those its window reads and the block it writes), at least one block,
-    /// and, for a request that `writes` the cache, the checkpoint page each overwritten context
-    /// takes where the step crosses a block's end. An upper bound: a step that crosses no
-    /// block's end places no checkpoint, and such a step is rarely short.
+    /// on group `index` places: each appended context's blocks past the held ones, at least one
+    /// block, and, for a request that `writes` the cache, the checkpoint page each overwritten
+    /// context takes where the step crosses a block's end. A sliding window's context places
+    /// every block too: the step's `Grow` places each block from the held positions through
+    /// `top`, and only its `Commit` drops the blocks the window no longer reads. An upper bound:
+    /// a step that crosses no block's end places no checkpoint, and such a step is rarely
+    /// short.
     fn step_lack(
         &self,
         index: usize,
@@ -628,19 +630,14 @@ impl Scheduler {
         let block = self.block_size.max(1);
         let lacking = top.div_ceil(block).saturating_sub(held / block).max(1);
         let mut lack: HashMap<u32, u64> = HashMap::new();
-        for (context, &class) in self.contexts.iter().enumerate() {
+        for &class in &self.contexts {
             let Some((arena, each)) = self.class_pages(index, class) else {
                 continue;
             };
             let blocks = if self.overwritten.contains(&class) {
                 usize::from(writes)
             } else {
-                let window = self.windows.get(context).copied().unwrap_or(0);
-                if window == 0 {
-                    lacking
-                } else {
-                    lacking.min(window.div_ceil(block) + 1)
-                }
+                lacking
             };
             *lack.entry(arena).or_default() += each.saturating_mul(blocks as u64);
         }
@@ -673,17 +670,66 @@ impl Scheduler {
     /// A request whose `t` positions over the steps start inside a block places at most
     /// `ceil(t / block)` blocks of an appended class, at most one more than `t / block`; summed
     /// over the requests, the steps place at most `ceil(tokens / block)` blocks and one per
-    /// request. A request places at most one page of an overwritten class per step (the
-    /// checkpoint it writes, or its live page on its first step).
+    /// request. A request places a page of an overwritten class where its positions cross a
+    /// block's end (the checkpoint the step writes there) and on its first step (its live page),
+    /// at most one a step ([`Scheduler::steps_checkpoints`]).
     pub(super) fn steps_blocks(&self, index: usize, class: u8, steps: usize) -> usize {
-        let (tokens, requests) = self.steps_bounds(index, steps);
         if self.overwritten.contains(&class) {
-            requests.saturating_mul(steps)
-        } else {
-            tokens
-                .div_ceil(self.block_size.max(1))
-                .saturating_add(requests)
+            return self.steps_checkpoints(index, steps);
         }
+        let (tokens, requests) = self.steps_bounds(index, steps);
+        tokens
+            .div_ceil(self.block_size.max(1))
+            .saturating_add(requests)
+    }
+
+    /// The pages of one overwritten class the next `steps` steps of group `index` may place: per
+    /// request that may join them (as [`Scheduler::steps_bounds`] counts them), the block ends
+    /// its positions over the steps cross, each a checkpoint, and its live page when it has none
+    /// yet (one waiting or preempted, or admitted with no step launched); at most one a step per
+    /// request, and the step's calls a step in all.
+    fn steps_checkpoints(&self, index: usize, steps: usize) -> usize {
+        let block = self.block_size.max(1);
+        let chunk = usize::try_from(self.budget.chunk).unwrap_or(usize::MAX);
+        let width = 1 + self.config.draft_tokens;
+        let prefill = chunk.saturating_mul(steps);
+        let decode = width.saturating_mul(steps);
+        // The pages a request from `computed` of `prompt` positions places: the block ends its
+        // positions cross, and its live page when it starts, at most one a step.
+        let pages = |prompt: usize, computed: usize, starts: bool| {
+            let through = prompt
+                .saturating_sub(computed)
+                .min(prefill)
+                .saturating_add(decode)
+                .saturating_add(computed);
+            let crossed = through / block - computed / block;
+            (crossed + usize::from(starts)).min(steps)
+        };
+
+        let running = self
+            .homes
+            .iter()
+            .filter(|&(_, &home)| home == index)
+            .filter_map(|(request, _)| {
+                let view = self.serving.view(request.0)?;
+                // A request no step of which launched yet (its slot not started, `Entry::seen`)
+                // places its live page with its first step's `Grow`.
+                let starts = self.cache.get(request).is_some_and(|entry| !entry.seen);
+                Some(pages(view.prompt, view.computed + view.in_flight, starts))
+            });
+        let waiting = self
+            .waiting
+            .iter()
+            .filter_map(|request| self.cache.get(request))
+            .map(|entry| pages(entry.prompt.len(), 0, true));
+        let resuming = self
+            .preempted
+            .iter()
+            .filter_map(|request| self.serving.view(request.0))
+            .map(|view| pages(view.prompt, 0, true));
+
+        let placed: usize = running.chain(waiting).chain(resuming).sum();
+        placed.min(self.budget.calls.saturating_mul(steps))
     }
 
     /// The most positions and requests the next `steps` steps of group `index` may compute.

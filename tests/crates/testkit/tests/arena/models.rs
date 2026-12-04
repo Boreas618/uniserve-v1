@@ -54,6 +54,7 @@ fn run(model: &Model, allocator: &mut dyn Allocator) -> Measures {
         index: 0,
         medium: Medium::Device,
         bytes: arena,
+        pages: Vec::new(),
     });
 
     base.run(|| replay(&trace(), model, arena, allocator))

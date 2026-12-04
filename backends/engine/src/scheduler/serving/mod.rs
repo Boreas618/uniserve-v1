@@ -1522,9 +1522,10 @@ impl Scheduler {
                 held,
             } => {
                 let read = service::span::now();
-                // Built-in `slab` never moves pages on an empty periodic `migrate(&[])`, so avoid
+                // An empty periodic `migrate(&[])` that moves nothing is answered without
                 // snapshotting all request records and indexing owners on every step completion.
-                let answers = if migrate && demands.is_empty() && self.allocator.uses_builtin() {
+                let answers = if migrate && demands.is_empty() && self.allocator.migrates_nothing()
+                {
                     self.allocator
                         .answer((question, true), &demands, held, |_| None)
                 } else {
