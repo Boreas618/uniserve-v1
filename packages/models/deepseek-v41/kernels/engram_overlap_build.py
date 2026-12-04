@@ -12,9 +12,23 @@ def compile(request):
             "engram_overlap_sm100 requires a Blackwell target with tcgen05 "
             f"tensor memory, not {request.target.name}"
         )
+    # The forked hash + lookup (`op = 0`) is built for the hashing's shape; a module without
+    # these fields serves the other ops.
+    definitions = {}
+    if "layers" in request.fields:
+        definitions = {
+            "EVOSERVE_ENGRAM_HASH": 1,
+            "EVOSERVE_LAYERS": int(request.field("layers")),
+            "EVOSERVE_NGRAM": int(request.field("ngram")),
+            "EVOSERVE_HEADS": int(request.field("heads")),
+            "EVOSERVE_PER_TOKEN_HISTORY": (
+                1 if bool(request.field("per_token_history")) else 0
+            ),
+        }
     unit = cuda.Unit(
         source=request.package / "engram_overlap_sm100.cu",
         standard="c++20",
+        definitions=definitions,
     )
     cuda.native(request, [unit], libraries=["cuda"])
     metadata = {
@@ -53,6 +67,16 @@ def compile(request):
             "ranks": "i64",
             "eps": "fp32",
             "op": "i64",
+            "ids_ptr": "*u8",
+            "positions_ptr": "*u8",
+            "offsets_ptr": "*u8",
+            "history_ptr": "*u8",
+            "map_ptr": "*u8",
+            "multipliers_ptr": "*u8",
+            "primes_ptr": "*u8",
+            "starts_ptr": "*u8",
+            "requests": "i64",
+            "vocabulary": "i64",
         },
         "error_bytes": 512,
     }
