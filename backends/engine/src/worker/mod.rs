@@ -349,8 +349,8 @@ pub(crate) struct Measured {
     /// graph pool (`GraphPool::runner_of`); zero on the meta backend.
     pub(crate) region_base: u64,
     /// The device bytes the shape takes beside what serves until its generation commits: its
-    /// graphs' instantiations at the serving graphs' mean, a rehearsal's memory, the storage it
-    /// does not share, and its region when the runner's does not hold it.
+    /// graphs' instantiations at the serving graphs' mean, the storage it does not share, and,
+    /// when the runner's region does not hold it, its own region and a rehearsal region as large.
     pub(crate) extra: u64,
 }
 
@@ -1126,12 +1126,17 @@ impl Worker {
 
                 let peak = graphs.peak();
                 let buckets = instance.buckets().len() as u64;
-                // The shape's graphs and its rehearsal's memory, as large as its region, sit
-                // beside what serves; so does its region, when the runner's cannot hold it.
-                let own = if peak > region { peak } else { 0 };
+                // The shape's graphs sit beside what serves. A shape the runner's region holds
+                // computes in it and rehearses in the runner's standing rehearsal region
+                // (`Graphs::over`); one that outgrows it takes a region of its own and a
+                // rehearsal region as large beside what serves.
+                let own = if peak > region {
+                    peak.saturating_mul(2)
+                } else {
+                    0
+                };
                 let extra = graph
                     .saturating_mul(buckets)
-                    .saturating_add(peak.max(region))
                     .saturating_add(own)
                     .saturating_add(measure.storage);
 
