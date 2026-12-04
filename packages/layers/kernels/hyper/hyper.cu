@@ -78,6 +78,9 @@ __device__ __forceinline__ void low_act_impl(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
 
   if (t < tokens) {
@@ -97,11 +100,6 @@ __device__ __forceinline__ void low_act_impl(
       }
     }
   }
-
-  __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 }
 
 template <typename T>
@@ -117,6 +115,9 @@ __device__ __forceinline__ void mix_gate_impl(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
 
   if (i < total) {
@@ -145,11 +146,6 @@ __device__ __forceinline__ void mix_gate_impl(
     }
     mixed_out[i] = from_f32<T>(mean);
   }
-
-  __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 }
 
 template <typename T>
@@ -165,6 +161,9 @@ __device__ __forceinline__ void add_broadcast_impl(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
 
   if (i < total) {
@@ -172,11 +171,6 @@ __device__ __forceinline__ void add_broadcast_impl(
     const int64_t d = i % hidden;
     out[i] = from_f32<T>(to_f32(streams[i]) + to_f32(addend[t * hidden + d]));
   }
-
-  __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 }
 
 }  // namespace

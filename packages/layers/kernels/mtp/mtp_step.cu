@@ -165,6 +165,9 @@ extern "C" __global__ void __launch_bounds__(128) hlse_mtp_prepare(
   // until the wait returns.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
   positions = launder_ptr(positions);
   offsets = launder_ptr(offsets);
@@ -302,11 +305,6 @@ extern "C" __global__ void __launch_bounds__(128) hlse_mtp_prepare(
       entry_slots[idx] = kNoSlot;
     }
   }
-
-  __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 }
 
 // Grid: `(ceil(rows / 64), 1, 1)`, Block: `(64, 1, 1)` (2 warps).
@@ -336,6 +334,9 @@ extern "C" __global__ void __launch_bounds__(64) hlse_mtp_pack_proposal(
   // predecessor until the wait returns.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
   d0 = launder_ptr(d0);
   d1 = launder_ptr(d1);
@@ -358,8 +359,4 @@ extern "C" __global__ void __launch_bounds__(64) hlse_mtp_pack_proposal(
     tokens_out[row_base + i] = tok;
     parents_out[row_base + i] = parent;
   }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 }

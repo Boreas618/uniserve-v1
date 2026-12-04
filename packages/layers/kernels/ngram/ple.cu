@@ -105,6 +105,9 @@ __device__ __forceinline__ void ngram_embed_impl(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
 
   if (t < tokens && h < heads) {
@@ -149,11 +152,6 @@ __device__ __forceinline__ void ngram_embed_impl(
       }
     }
   }
-
-  __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 }
 
 template <typename T>
@@ -180,6 +178,9 @@ __device__ __forceinline__ void ple_gate_pre_conv_impl(
   // Before `griddepcontrol.wait` this grid reads and writes nothing of step tensors.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
 
   __shared__ float smem[8];
@@ -246,11 +247,6 @@ __device__ __forceinline__ void ple_gate_pre_conv_impl(
           __fmul_rn(__fmul_rn(gf, inv_g), __fadd_rn(1.0f, to_f32(nc_row[d]))));
     }
   }
-
-  __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 }
 
 template <typename T>
@@ -265,6 +261,9 @@ __device__ __forceinline__ void ple_post_conv_add_impl(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
 
   if (i < elements) {
@@ -273,11 +272,6 @@ __device__ __forceinline__ void ple_post_conv_add_impl(
     const float delta = to_f32(from_f32<T>(to_f32(gated[i]) + act));
     out[i] = (add_streams != 0) ? from_f32<T>(to_f32(streams[i]) + delta) : from_f32<T>(delta);
   }
-
-  __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 }
 
 }  // namespace
@@ -295,6 +289,9 @@ extern "C" __global__ void __launch_bounds__(128) hlse_ngram_context(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
 
   if (t < tokens) {
@@ -313,11 +310,6 @@ extern "C" __global__ void __launch_bounds__(128) hlse_ngram_context(
     }
     dst[width] = ids[t];
   }
-
-  __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 }
 
 // Grid: `(tokens, heads, 1)`, Block: `(128, 1, 1)` (4 warps).
