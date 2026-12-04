@@ -110,6 +110,10 @@ pub(super) const HC_ROPE_QUANT_SM100: Source = Source::Cuda {
         hlse::kernel_file!("hc_rope_quant_sm100_build.py", "hc_rope_quant_sm100_build.py"),
         hlse::kernel_file!("hc_rope_quant_sm100.cu", "hc_rope_quant_sm100.cu"),
         hlse::kernel_file!("engram_hash.cuh", "engram_hash.cuh"),
+        // The fused q-norm `wq_b` the split kernel's `after_query` variant follows, whose release
+        // after its wait the build verifies, and the header it includes.
+        hlse::kernel_file!("block_linear_sm100.cu", "block_linear_sm100.cu"),
+        hlse::kernel_file!("lamport_rings.cuh", "lamport_rings.cuh"),
     ],
     module: "hc_rope_quant_sm100_build",
 };

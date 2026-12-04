@@ -256,6 +256,7 @@ def compile(request):
         swizzle_scales = (
             1 if bool(request.fields.get("swizzle_scales", False)) else 0
         )
+        after_query = 1 if bool(request.fields.get("after_query", False)) else 0
         unit = cuda.Unit(
             source=source,
             standard="c++20",
@@ -264,7 +265,21 @@ def compile(request):
                 "HLSE_YARN": yarn,
                 "HLSE_RATIO": ratio,
                 "HLSE_SWIZZLE_SCALES": swizzle_scales,
+                "HLSE_AFTER_QUERY": after_query,
             },
+        )
+        # The variant launched after the fused q-norm `wq_b` (block_linear
+        # op 14) reads its inputs before its wait: `wq_b`'s release after its
+        # wait is verified on its own module's unit.
+        predecessors = (
+            [
+                cuda.Unit(
+                    source=request.package / "block_linear_sm100.cu",
+                    standard="c++20",
+                )
+            ]
+            if after_query
+            else []
         )
         signature = {
             "q_kv_ptr": "*bf16",
@@ -292,6 +307,7 @@ def compile(request):
             request,
             unit,
             cuda.Kernel(kernel, 7, signature, shared=0, pdl=True),
+            predecessors,
         )
         return
 

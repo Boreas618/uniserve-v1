@@ -49,9 +49,9 @@ only after its own wait (``HLSE_PDL_TRIGGER_AFTER_WAIT``). The module is
 refused unless that predecessor's release after its wait is verified on PTX
 (:class:`Ordering`). The predecessor is either a kernel of the module's own
 units, or a kernel of another module that the module's build states as one
-of :func:`native`'s ``predecessors``. Such a predecessor unit is compiled
-to PTX alone, is linked into nothing, and adds nothing to the module but
-the verification. Its contract:
+of :func:`native`'s or :func:`cubin`'s ``predecessors``. Such a predecessor
+unit is compiled to PTX alone, is linked into nothing, and adds nothing to
+the module but the verification. Its contract:
 
 - the build states the unit as the predecessor's own module compiles it:
   the same source file, shipped among the module's files so a change to it
@@ -648,7 +648,12 @@ def native(
         )
 
 
-def cubin(request: Request, unit: Unit, kernel: Kernel) -> None:
+def cubin(
+    request: Request,
+    unit: Unit,
+    kernel: Kernel,
+    predecessors: Sequence[Unit] = (),
+) -> None:
     """Compile ``unit`` into ``module.cubin`` and write its launch metadata.
 
     The metadata is what ``ops`` reads of a cubin module
@@ -659,7 +664,9 @@ def cubin(request: Request, unit: Unit, kernel: Kernel) -> None:
 
     A kernel launched with programmatic dependent launch is held to the
     dependency-wait contract (:func:`dependence`) with the parameter types its
-    signature states.
+    signature states. A cubin module holds one kernel, so the predecessor an
+    upstream pointer of it names is another module's: ``predecessors`` are
+    that module's units, stated as for :func:`native` (:func:`objects`).
     """
     output = request.output
     dependent = bool(kernel.pdl and request.target.dependent_launch)
@@ -668,18 +675,39 @@ def cubin(request: Request, unit: Unit, kernel: Kernel) -> None:
         command = compile_command(
             request, unit, output / MODULE_CUBIN, form="cubin", keep=keep
         )
-        run(request, [(command, f"compiling {unit.source}")])
+        # Without dependent launch no kernel starts before its predecessor
+        # ends, so no predecessor's release is verified. The predecessors'
+        # PTX lies apart from the PTX the compilation keeps.
+        checked = predecessors if dependent else ()
+        apart = directory / "predecessors"
+        if checked:
+            apart.mkdir()
+        stated = [
+            apart / f"{index}-{one.source.stem}.ptx"
+            for index, one in enumerate(checked)
+        ]
+        run(
+            request,
+            [(command, f"compiling {unit.source}")]
+            + [
+                (
+                    compile_command(request, one, path, form="ptx"),
+                    f"compiling the predecessor {one.source}",
+                )
+                for one, path in zip(checked, stated, strict=True)
+            ],
+        )
         if keep is not None:
             ptx = kept(request, keep, "ptx")
             if ptx is None:
                 raise SystemExit(
                     f"the compilation of {unit.source} kept no PTX"
                 )
-            # A cubin module holds one kernel, so an upstream pointer's
-            # predecessor is never verified in it.
-            dependence(
-                ptx, unit.source, {kernel.name: kernel.signature}
-            ).refuse(request.module)
+            ordering = released_by(stated)
+            ordering.add(
+                dependence(ptx, unit.source, {kernel.name: kernel.signature})
+            )
+            ordering.refuse(request.module)
     metadata = {
         "name": kernel.name,
         "num_warps": kernel.warps,

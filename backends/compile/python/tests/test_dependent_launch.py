@@ -402,10 +402,16 @@ extern "C" __global__ void consume(
 """
 
 
-def compile_consumer(directory: pathlib.Path, **parts: str) -> pathlib.Path:
-    """Compile :data:`CONSUMER` into a native module that states
-    :data:`PRODUCER` with ``parts`` as its predecessor's unit; the module's
-    directory.
+#: The file each form of module the consumer is compiled into holds.
+MODULE_FILES = {"native": cuda.MODULE_SO, "cubin": cuda.MODULE_CUBIN}
+
+
+def compile_consumer(
+    directory: pathlib.Path, form: str, **parts: str
+) -> pathlib.Path:
+    """Compile :data:`CONSUMER` into a module of ``form`` (``native`` or
+    ``cubin``) that states :data:`PRODUCER` with ``parts`` as its
+    predecessor's unit; the module's directory.
     """  # noqa: D205
     package = directory / "package"
     package.mkdir()
@@ -430,24 +436,33 @@ def compile_consumer(directory: pathlib.Path, **parts: str) -> pathlib.Path:
         misses=directory / "misses",
         toolchain=TOOLCHAIN,
     )
-    cuda.native(
-        request,
-        [cuda.Unit(source=consumer, standard="c++17")],
-        predecessors=[cuda.Unit(source=producer, standard="c++17")],
-    )
+    unit = cuda.Unit(source=consumer, standard="c++17")
+    predecessors = [cuda.Unit(source=producer, standard="c++17")]
+    if form == "native":
+        cuda.native(request, [unit], predecessors=predecessors)
+    else:
+        signature = {"record": "*fp32", "middle": "*fp32", "output": "*fp32"}
+        cuda.cubin(
+            request,
+            unit,
+            cuda.Kernel("consume", 1, signature, shared=0, pdl=True),
+            predecessors,
+        )
     return output
 
 
-def test_a_read_ordered_by_another_modules_predecessor_is_built(tmp_path):
+@pytest.mark.parametrize("form", sorted(MODULE_FILES))
+def test_a_read_ordered_by_another_modules_predecessor_is_built(tmp_path, form):
     output = compile_consumer(
         tmp_path,
+        form,
         trigger="HLSE_PDL_TRIGGER_AFTER_WAIT();",
         before="",
         wait=WAIT,
         after=RELEASE,
     )
 
-    assert (output / cuda.MODULE_SO).exists()
+    assert (output / MODULE_FILES[form]).exists()
 
 
 @pytest.mark.parametrize(
@@ -464,15 +479,22 @@ def test_a_read_ordered_by_another_modules_predecessor_is_built(tmp_path):
         ("", "", "build defines no produce"),
     ],
 )
+@pytest.mark.parametrize("form", sorted(MODULE_FILES))
 def test_a_read_another_modules_predecessor_does_not_order_is_refused(
-    tmp_path, trigger, before, rule
+    tmp_path, trigger, before, rule, form
 ):
     with pytest.raises(SystemExit) as refusal:
         compile_consumer(
-            tmp_path, trigger=trigger, before=before, wait=WAIT, after=RELEASE
+            tmp_path,
+            form,
+            trigger=trigger,
+            before=before,
+            wait=WAIT,
+            after=RELEASE,
         )
 
     message = str(refusal.value)
     assert "dependency-wait contract" in message, message
     assert rule in message, message
+    assert not (tmp_path / "module" / cuda.METADATA).exists()
     assert not (tmp_path / "module" / cuda.MODULE_SO).exists()
