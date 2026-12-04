@@ -190,11 +190,19 @@ pub const RING_KEYS: &str = "index_ring";
 /// lanes.
 pub const RING_POSITIONS: &str = "index_ring_positions";
 
-/// Each row's `k` largest values and column indices.
+/// Each row's `k` largest values and their column indices, in ascending column order; among
+/// values equal to the `k`-th largest, the lower columns are kept. `values` is `[rows, k]` F32
+/// and `ids` `[rows, k]` I32.
+///
+/// A row's columns from its `lengths` entry on read as `−inf` and are not read at all, so a row
+/// costs its length rather than the width of `scores`; a row of no more than `k` candidates keeps
+/// its first `k` columns.
 pub struct TopK;
 
 pub struct TopKArgs<'a> {
     pub scores: &'a Tensor,
+    /// `[rows]` U32: the candidate columns of each row, or unbound for every column.
+    pub lengths: &'a Tensor,
     pub k: usize,
     pub values: &'a mut Tensor,
     pub ids: &'a mut Tensor,
@@ -207,6 +215,7 @@ impl Op for TopK {
     fn arguments<'a>(arguments: &'a mut TopKArgs<'_>) -> Vec<Arg<'a>> {
         vec![
             Arg::Read(arguments.scores),
+            Arg::Read(arguments.lengths),
             Arg::from(arguments.k),
             Arg::Output(arguments.values),
             Arg::Output(arguments.ids),
@@ -214,9 +223,10 @@ impl Op for TopK {
     }
 
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<TopKArgs<'a>> {
-        let [scores, k, values, ids] = listed(Self::NAME, arguments)?;
+        let [scores, lengths, k, values, ids] = listed(Self::NAME, arguments)?;
         Ok(TopKArgs {
             scores: scores.read()?,
+            lengths: lengths.read()?,
             k: k.integer()?,
             values: values.output()?,
             ids: ids.output()?,

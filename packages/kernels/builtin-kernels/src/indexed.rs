@@ -22,8 +22,11 @@ const ROWS_SOURCE: Source = Source::Triton {
 
 const ROWS_MAX_BLOCK: usize = 1024;
 const TOP_K_TILE: usize = 2048;
-const TOP_K_BINS: usize = 16;
 
+/// Each row's `k` largest values and their columns in ascending column order, the lower columns
+/// kept among equal values at the boundary: eight four-bit radix passes over the row's candidate
+/// columns find the `k`-th largest, and one more keeps the row's values from it up in column
+/// order.
 struct BuiltinTopK;
 impl Kernel<TopK> for BuiltinTopK {
     fn launch(&self, a: TopKArgs<'_>) -> Result<()> {
@@ -32,17 +35,31 @@ impl Kernel<TopK> for BuiltinTopK {
         let mut values = Tensor::temporary(&[num_rows, a.k], DType::F32);
         let mut ids = Tensor::temporary(&[num_rows, a.k], DType::I32);
         if num_rows > 0 && cols > 0 && a.k > 0 {
-            let mut workspace =
-                Tensor::temporary(&[num_rows, 4 * a.k + 2 * TOP_K_BINS], DType::I32);
-            let constants: [Constant; 10] = [
+            if a.k > cols {
+                return Err(Error::new(format!(
+                    "top_k keeps {} of rows of {cols} columns",
+                    a.k
+                )));
+            }
+            // Without stated lengths the program reads no length and is given a null pointer.
+            let lengths = a.lengths.is_bound();
+            if lengths && (a.lengths.dtype() != DType::U32 || a.lengths.len() != num_rows) {
+                return Err(Error::new(format!(
+                    "top_k reads one U32 length a row, not {:?} {:?} for {num_rows} rows",
+                    a.lengths.dtype(),
+                    a.lengths.shape()
+                )));
+            }
+            let constants: [Constant; 11] = [
                 ("logits_ptr", ptr_unaligned(a.scores.dtype())),
+                ("lengths_ptr", ptr_unaligned(DType::U32)),
                 ("values_ptr", ptr_unaligned(DType::F32)),
                 ("ids_ptr", ptr_unaligned(DType::I32)),
-                ("workspace_ptr", ptr_unaligned(DType::I32)),
                 ("rows", I64_ARG),
                 ("vocabulary", I32_ARG),
                 ("width", I32_ARG),
                 ("TILE", Value::from(TOP_K_TILE)),
+                ("LENGTHS", Value::Bool(lengths)),
                 ("PDL", Value::Bool(false)),
                 ("num_warps", Value::Integer(8)),
             ];
@@ -52,9 +69,12 @@ impl Kernel<TopK> for BuiltinTopK {
                 Grid::linear(num_rows),
                 &mut [
                     Arg::Read(a.scores),
+                    match lengths {
+                        true => Arg::Read(a.lengths),
+                        false => Arg::from(0),
+                    },
                     Arg::Write(&mut values),
                     Arg::Write(&mut ids),
-                    Arg::Write(&mut workspace),
                     Arg::from(num_rows),
                     Arg::from(cols),
                     Arg::from(a.k),

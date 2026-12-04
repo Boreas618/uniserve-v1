@@ -568,29 +568,26 @@ def indexed() -> ModuleType:
 
 
 @pytest.fixture(scope="module")
+def indexed_scaled() -> ModuleType:
+    return _load("indexed_attention_scaled")
+
+
+@pytest.fixture(scope="module")
 def index_scores() -> ModuleType:
     return _load("index_scores")
 
 
-@pytest.mark.parametrize(
-    "dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "e4m3"]
-)
 def test_indexed_attention_reads_selected_positions_through_the_layers_table(
-    indexed: ModuleType, dtype: torch.dtype
+    indexed: ModuleType,
 ) -> None:
-    """Each named position's row, through the row's table, attended.
-
-    A BF16 cache's rows read as stored; an E4M3 cache's as its codes times its
-    page's scale, a key scale and a value scale a page.
-    """
+    """Each named position's row of a BF16 cache, through the row's table,
+    attended, each normalized probability rounded into BF16 before it
+    multiplies its value.
+    """  # noqa: D205
     heads = 2 * KV_HEADS
     rows, max_pages = 2, 4
-    arena = Arena(count=2 * LAYERS * rows * max_pages, dtype=dtype)
+    arena = Arena(count=2 * LAYERS * rows * max_pages, dtype=torch.bfloat16)
     fill(arena, seed=19)
-    scaled = dtype == torch.float8_e4m3fn
-    pages_of_view = arena.keys.shape[0]
-    key_scales = 0.5 + torch.rand(pages_of_view, device="cuda")
-    value_scales = 0.5 + torch.rand(pages_of_view, device="cuda")
     tables = layer_tables(arena, rows, max_pages, seed=23)
     scale = 1.0 / math.sqrt(HEAD_DIM)
     generator = torch.Generator(device="cuda").manual_seed(29)
@@ -609,8 +606,6 @@ def test_indexed_attention_reads_selected_positions_through_the_layers_table(
             query,
             arena.keys,
             arena.values,
-            key_scales,
-            value_scales,
             table,
             torch.tensor(token_rows, dtype=torch.int32, device="cuda"),
             torch.tensor(selection, dtype=torch.int32, device="cuda"),
@@ -625,7 +620,6 @@ def test_indexed_attention_reads_selected_positions_through_the_layers_table(
             DIM_PAD=HEAD_DIM,
             PAGE=PAGE,
             BLOCK_N=16,
-            SCALED=scaled,
         )
         torch.cuda.synchronize()
 
@@ -638,25 +632,116 @@ def test_indexed_attention_reads_selected_positions_through_the_layers_table(
             values = torch.stack(
                 [arena.values[i, p % PAGE] for i, p in zip(pages, positions)]
             ).float()
-            if scaled:
-                index = torch.tensor(pages, device="cuda")
-                keys = keys * key_scales[index][:, None, None]
-                values = values * value_scales[index][:, None, None]
             for head in range(heads):
                 kv = head // (heads // KV_HEADS)
                 scores = (keys[:, kv] @ query[token, head].float()) * scale
-                weights = torch.softmax(scores, 0)
-                if not scaled:
-                    weights = weights.to(torch.bfloat16).float()
+                weights = torch.softmax(scores, 0).to(torch.bfloat16).float()
                 expected = weights @ values[:, kv]
                 torch.testing.assert_close(
                     out[token, head].float(), expected, atol=3e-2, rtol=3e-2
                 )
 
 
-def test_index_scores_read_each_group_through_the_layers_table(
-    index_scores: ModuleType,
+def test_indexed_attention_reads_an_e4m3_cache_through_its_page_scales(
+    indexed_scaled: ModuleType,
 ) -> None:
+    """Each named position's row of an E4M3 cache, its codes times its page's
+    key scale and value scale, through the row's table, attended by every
+    query head of its key/value head. The tiles of sixteen entries put token
+    0's positions in two tiles, so the online softmax rescales across them.
+    """  # noqa: D205
+    heads = 2 * KV_HEADS
+    rows, max_pages = 2, 4
+    arena = Arena(
+        count=2 * LAYERS * rows * max_pages, dtype=torch.float8_e4m3fn
+    )
+    fill(arena, seed=19)
+    pages_of_view = arena.keys.shape[0]
+    key_scales = 0.5 + torch.rand(pages_of_view, device="cuda")
+    value_scales = 0.5 + torch.rand(pages_of_view, device="cuda")
+    tables = layer_tables(arena, rows, max_pages, seed=23)
+    scale = 1.0 / math.sqrt(HEAD_DIM)
+    generator = torch.Generator(device="cuda").manual_seed(29)
+    # Token 0 of row 0 selects positions 3, 40, 17 and 5, then 50 and 8 in its
+    # second tile; token 1 of row 1 positions 0 and 33, and columns naming
+    # none.
+    selection = [
+        [3, 40, 17, 5] + [-1] * 12 + [50, 8],
+        [0, 33] + [-1] * 16,
+    ]
+    token_rows = [0, 1]
+
+    for layer in range(LAYERS):
+        table = as_i32(sum(tables[layer], [])).reshape(rows, max_pages)
+        query = torch.randn(
+            2, heads, HEAD_DIM, device="cuda", generator=generator
+        ).to(torch.bfloat16)
+        out = torch.full_like(query, float("nan"))
+        indexed_scaled._indexed_attention_scaled_kernel[(KV_HEADS, 2, 1)](
+            query,
+            arena.keys,
+            arena.values,
+            key_scales,
+            value_scales,
+            table,
+            torch.tensor(token_rows, dtype=torch.int32, device="cuda"),
+            torch.tensor(selection, dtype=torch.int32, device="cuda"),
+            out,
+            max_pages,
+            18,
+            arena.keys.stride(0),
+            scale,
+            HEADS=heads,
+            KV_HEADS=KV_HEADS,
+            HEAD_DIM=HEAD_DIM,
+            DIM_PAD=HEAD_DIM,
+            BLOCK_M=16,
+            PAGE=PAGE,
+            BLOCK_N=16,
+            STAGES=2,
+        )
+        torch.cuda.synchronize()
+
+        for token, (row, chosen) in enumerate(zip(token_rows, selection)):
+            positions = [p for p in chosen if p >= 0]
+            pages = [tables[layer][row][p // PAGE] for p in positions]
+            index = torch.tensor(pages, device="cuda")
+            keys = (
+                torch.stack(
+                    [arena.keys[i, p % PAGE] for i, p in zip(pages, positions)]
+                ).float()
+                * key_scales[index][:, None, None]
+            )
+            values = (
+                torch.stack(
+                    [
+                        arena.values[i, p % PAGE]
+                        for i, p in zip(pages, positions)
+                    ]
+                ).float()
+                * value_scales[index][:, None, None]
+            )
+            for head in range(heads):
+                kv = head // (heads // KV_HEADS)
+                scores = (keys[:, kv] @ query[token, head].float()) * scale
+                expected = torch.softmax(scores, 0) @ values[:, kv]
+                torch.testing.assert_close(
+                    out[token, head].float(), expected, atol=3e-2, rtol=3e-2
+                )
+
+
+@pytest.mark.parametrize(
+    "token_rows, visible",
+    [([0, 1], [7, 3]), ([0, 0, 0], [7, 5, 2])],
+    ids=["two-requests", "one-request"],
+)
+def test_index_scores_read_each_group_through_the_layers_table(
+    index_scores: ModuleType, token_rows: list[int], visible: list[int]
+) -> None:
+    """Each token's visible groups scored through its row's table, ``-inf``
+    past them: tokens of two requests in one tile, each against its own keys,
+    and tokens of one request, which share each load of the keys.
+    """  # noqa: D205
     # Index keys of 64 elements, four groups a page (a ratio of four
     # positions), kept in pages of 1 KiB of their own field beside 1 KiB of
     # another field: the keys' view steps 2 KiB between two pages.
@@ -673,26 +758,29 @@ def test_index_scores_read_each_group_through_the_layers_table(
     # Pages at indices 2·k (a page of both fields is 2 KiB, aligned at 2 KiB,
     # the keys' index counting 1 KiB): row 0 holds pages 6, 2; row 1 page 10.
     table = as_i32([6, 2, NONE, 10, NONE, NONE]).reshape(2, max_pages)
-    token_rows = [0, 1]
-    visible = [7, 3]
-    query = torch.randn(2, heads, width, device="cuda").to(torch.bfloat16)
+    tokens = len(token_rows)
+    query = torch.randn(tokens, heads, width, device="cuda").to(torch.bfloat16)
     columns = max_pages * groups
-    out = torch.full((2, columns), float("nan"), device="cuda")
-    index_scores._index_scores_kernel[(1, 2, 1)](
+    out = torch.full((tokens, columns), float("nan"), device="cuda")
+    # Tiles of eight tokens of two heads: one tile holds every token.
+    index_scores._index_scores_kernel[(1, 1, 1)](
         query,
         keys,
         table,
         torch.tensor(token_rows, dtype=torch.int32, device="cuda"),
         torch.tensor(visible, dtype=torch.int32, device="cuda"),
         out,
+        tokens,
         max_pages,
         keys.stride(0),
         HEADS=heads,
-        HEADS_PAD=16,
+        HEADS_PAD=heads,
         WIDTH=width,
         WIDTH_PAD=width,
         GROUPS=groups,
+        TOKENS=8,
         BLOCK=16,
+        IEEE=False,
     )
     torch.cuda.synchronize()
 
