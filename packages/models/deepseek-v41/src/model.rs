@@ -688,9 +688,9 @@ impl Model for DeepseekV41 {
 }
 
 impl DeepseekV41 {
-    /// The step's first work on the main stream: the embedding of `ids`, its keys placed in the
-    /// target context (`rows`), and the hyper-connection streams expanded from it, with the
-    /// step's lent placement.
+    /// The step's first work on the main stream: the hyper-connection streams of `ids`, each a
+    /// copy of the token's embedding, and the embedding's keys placed in the target context
+    /// (`rows`) from the first stream, with the step's lent placement.
     fn begin<'s>(
         &'s self,
         ids: &Tensor,
@@ -698,10 +698,8 @@ impl DeepseekV41 {
         offsets: &'s Tensor,
         rows: &mut Context,
     ) -> Result<(Tensor, Step<'s>)> {
-        let embedded = self.embed.forward(ids)?;
-        let (tables, slots, planes) = self.place(&embedded, rows)?;
-        let streams = self.streams.expand(&embedded)?;
-        drop(embedded);
+        let streams = self.streams.embed(&self.embed, ids)?;
+        let (tables, slots, planes) = self.place(&streams, rows)?;
 
         let step = Step {
             lent: Lent {
@@ -802,14 +800,16 @@ impl DeepseekV41 {
     }
 
     /// Binds all 16 planes of the target context (`rows`), the fields of its one layer, returning
-    /// `(tables, slots, planes)`: the layer's table and slots serve every plane.
-    fn place(
-        &self,
-        embedded: &Tensor,
-        rows: &mut Context,
-    ) -> Result<(Tensor, Tensor, Vec<Tensor>)> {
-        let tokens = embedded.len();
-        let key = embedded
+    /// `(tables, slots, planes)`: the layer's table and slots serve every plane. The written mark
+    /// is the first `MARK` features of each token's embedding, read from the first of the streams
+    /// `h` `[tokens, hc, hidden]`, every stream being a copy of the embedding.
+    fn place(&self, h: &Tensor, rows: &mut Context) -> Result<(Tensor, Tensor, Vec<Tensor>)> {
+        let shape = h.shape();
+        let tokens = shape[0];
+        // Rows of `[tokens, hc · hidden]` begin with stream 0, so their first `MARK` columns are
+        // the embedding's.
+        let key = h
+            .reshape(&[tokens, shape[1] * shape[2]])?
             .narrow(1, 0, MARK)?
             .contiguous()?
             .reshape(&[tokens, 1, MARK])?;

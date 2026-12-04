@@ -873,10 +873,8 @@ impl Dspark {
         })?;
         drop((next_ids, last));
 
-        let embedded = target_embed.forward(&block_ids)?;
+        let mut h = Some(streams.embed(target_embed, &block_ids)?);
         drop(block_ids);
-        let mut h = Some(streams.expand(&embedded)?);
-        drop(embedded);
 
         // 4. Forward through the 3 DSpark blocks once, fusing adjacent post+reduce+norm+quant
         //    and collapsing the final block directly into normalized hidden states.
