@@ -40,6 +40,33 @@ of programmatic dependent launch (:mod:`hlse_compile.pdl`): a kernel that
 breaks it refuses the build, naming each offending instruction, its line in
 that PTX and the parameter it reaches. The PTX is the one the compilation
 already produces, so the check costs no second compile.
+
+A kernel may read before its wait a pointer it declares upstream
+(``HLSE_PDL_UPSTREAM(predecessor, parameter)``): data that a launch two or
+more places before it produced, complete once its named predecessor, the
+kernel launched directly before it on its stream, releases its dependents
+only after its own wait (``HLSE_PDL_TRIGGER_AFTER_WAIT``). The module is
+refused unless that predecessor's release after its wait is verified on PTX
+(:class:`Ordering`). The predecessor is either a kernel of the module's own
+units, or a kernel of another module that the module's build states as one
+of :func:`native`'s ``predecessors``. Such a predecessor unit is compiled
+to PTX alone, is linked into nothing, and adds nothing to the module but
+the verification. Its contract:
+
+- the build states the unit as the predecessor's own module compiles it:
+  the same source file, shipped among the module's files so a change to it
+  rebuilds the module, with the same definitions;
+- the build states one unit for every variant (set of definitions) that the
+  host launches directly before the dependent kernel, and the predecessor
+  is verified only when every stated variant that defines it states its
+  release after its wait and keeps it on every path; a variant that states
+  it and breaks it refuses the build;
+- the host launches the dependent kernel directly after one of those
+  variants on the same stream, which the caller of the dependent kernel
+  documents: the check reads neither the host's launch order nor the
+  definitions the predecessor's module is actually built with;
+- on a target without dependent launch no predecessor unit is compiled,
+  since no kernel starts before its predecessor ends.
 """
 
 from __future__ import annotations
