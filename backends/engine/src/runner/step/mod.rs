@@ -163,7 +163,6 @@ pub(crate) mod experts;
 mod output;
 mod parts;
 mod probe;
-pub(crate) use self::probe::ShadowProfile;
 mod readback;
 mod slots;
 pub(crate) mod wiring;

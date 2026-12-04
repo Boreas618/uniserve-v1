@@ -2,6 +2,8 @@
 //! engine's bounds: the per-row distribution metrics ([`ProbeMetrics`]), the per-operator
 //! comparison of a diverging step ([`OperatorCheck`]), and the verdict ([`judge`]).
 
+use std::collections::BTreeSet;
+
 use proto::config::ShadowBounds;
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +40,12 @@ pub(crate) struct ProbeMetrics {
     /// drafts all the same ([`super::worker::run_steps`]), so a proposer's difference is counted here and never
     /// reaches the logits compared.
     pub(crate) draft_mismatches: usize,
+    /// The logits rows of slots that continued from another length than the baseline's after a
+    /// verification: one that chose a draft's position otherwise (a near tie the judgement
+    /// counts among `flips` at that verification's row) commits other drafts, so the slot's
+    /// later rows attend at other positions and compare with none of the baseline's. They are
+    /// left out of every metric above.
+    pub(crate) diverged_rows: usize,
     /// The step whose logits differed most, `(index, label, difference)`.
     pub(crate) worst_step: Option<(usize, String, f64)>,
 }
@@ -140,8 +148,37 @@ impl ProbeMetrics {
                 metrics.worst_step = Some((0, "the suite".into(), f64::NAN));
                 continue;
             }
+            // The slots whose length departed from the baseline's after a step before.
+            let mut diverged = BTreeSet::new();
             for (index, (kept, next)) in baseline.steps.iter().zip(&outputs.steps).enumerate() {
-                let difference = relative_diff(&kept.logits, &next.logits);
+                let label = plan.steps.get(index).map_or("", |step| step.label.as_str());
+                if next.logits.len() != kept.logits.len() {
+                    metrics.l_inf = f64::NAN;
+                    metrics.worst_step = Some((index, label.to_owned(), f64::NAN));
+                    continue;
+                }
+                let width = kept.logits.len() / kept.rows.max(1);
+                if width == 0 {
+                    continue;
+                }
+
+                // The rows of slots that still follow the baseline's, and the slot of each.
+                let slots = plan.steps.get(index).map_or_else(Vec::new, |step| {
+                    step.logits_slots(&plan.buckets[step.bucket])
+                });
+                let compared =
+                    |row: usize| slots.get(row).is_none_or(|slot| !diverged.contains(slot));
+                let rows: Vec<usize> = (0..kept.rows).filter(|&row| compared(row)).collect();
+                metrics.diverged_rows += kept.rows - rows.len();
+                let gather = |logits: &[f32]| -> Vec<f32> {
+                    rows.iter()
+                        .flat_map(|&row| &logits[row * width..(row + 1) * width])
+                        .copied()
+                        .collect()
+                };
+                let (kept_logits, next_logits) = (gather(&kept.logits), gather(&next.logits));
+
+                let difference = relative_diff(&kept_logits, &next_logits);
                 metrics.l_inf = combine(metrics.l_inf, difference);
                 let worse = match &metrics.worst_step {
                     None => true,
@@ -149,18 +186,12 @@ impl ProbeMetrics {
                     Some((_, _, held)) => difference.is_nan() || difference > *held,
                 };
                 if worse {
-                    let label = plan.steps.get(index).map_or("", |step| step.label.as_str());
                     metrics.worst_step = Some((index, label.to_owned(), difference));
                 }
 
-                let width = kept.logits.len() / kept.rows.max(1);
-                if width == 0 || next.logits.len() != kept.logits.len() {
-                    continue;
-                }
-                for (kept_row, next_row) in kept
-                    .logits
+                for (kept_row, next_row) in kept_logits
                     .chunks_exact(width)
-                    .zip(next.logits.chunks_exact(width))
+                    .zip(next_logits.chunks_exact(width))
                 {
                     let Some(row) = row_metrics(kept_row, next_row, near_tie) else {
                         metrics.l_inf = f64::NAN;
@@ -173,13 +204,21 @@ impl ProbeMetrics {
                     near += usize::from(row.near_tie);
                 }
 
-                // A slot's next inputs past the first are the drafts its proposer wrote.
-                if kept.chosen == next.chosen {
-                    metrics.draft_mismatches += kept
-                        .futures
+                // A slot's next inputs past the first are the drafts its proposer wrote, counted
+                // on a step whose compared rows chose every token alike.
+                let step_slots = plan
+                    .steps
+                    .get(index)
+                    .map_or(&[][..], |step| &step.columns.slots[..]);
+                let alike = rows
+                    .iter()
+                    .all(|&row| kept.chosen.get(row) == next.chosen.get(row));
+                if alike {
+                    metrics.draft_mismatches += step_slots
                         .iter()
-                        .zip(&next.futures)
-                        .map(|(kept, next)| {
+                        .zip(kept.futures.iter().zip(&next.futures))
+                        .filter(|(slot, _)| !diverged.contains(&(**slot as u32)))
+                        .map(|(_, (kept, next))| {
                             kept.iter()
                                 .zip(next)
                                 .skip(1)
@@ -187,6 +226,17 @@ impl ProbeMetrics {
                                 .count()
                         })
                         .sum::<usize>();
+                }
+
+                // A slot whose verification committed other drafts than the baseline's
+                // continues from another length.
+                for (slot, (kept, next)) in step_slots
+                    .iter()
+                    .zip(kept.lengths.iter().zip(&next.lengths))
+                {
+                    if kept != next {
+                        diverged.insert(*slot as u32);
+                    }
                 }
             }
         }

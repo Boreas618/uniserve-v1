@@ -117,6 +117,28 @@ impl StepRunner {
         Ok(words)
     }
 
+    /// The length of request slot `slot` as the device holds it, after the steps the runner's
+    /// stream ran: the cache positions the slot committed (`Slots::lengths`), which a
+    /// verification advances by the drafts its model agreed with and the token after them. Zero
+    /// for a runner of no device stream.
+    ///
+    /// # Errors
+    ///
+    /// A slot the runner holds no state for, or the driver's refusal of the copy.
+    pub(crate) fn probe_length(&self, slot: u32) -> Result<u32> {
+        let row = columns::slot_row(slot, self.config.slots)?;
+        let Some(stream) = self.stream.as_ref() else {
+            return Ok(0);
+        };
+        // The lengths table is `[slots + 1]` I32; the slot's entry is element `row`.
+        let start = u64::from(row) * 4;
+        let from = crate::runner::span(self.slots.lengths(), start + 4)?.slice(start, 4)?;
+        let mut length = [0_i32; 1];
+        platform::copy_to_host(bytemuck::cast_slice_mut(&mut length), &from, stream)?;
+        u32::try_from(length[0])
+            .map_err(|_| Error::Invariant(format!("slot {slot} holds a length of {}", length[0])))
+    }
+
     /// Lays out the probe step `columns` of `bucket` in `block`, the runner's input block, after
     /// checking every token against `tables`, the sandbox's block tables: a step's token whose
     /// block the slot does not hold writable is refused, as a served batch's is. The cache slot of

@@ -210,6 +210,10 @@ struct State {
     interfaces: BTreeMap<u64, Option<u32>>,
     /// Where the end of the retention in flight goes ([`Updater::retain`]).
     retained: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    /// The update whose engines reported preparing its generation, and how many times they
+    /// opened a model to prepare it, summed over their `Prepared` reports
+    /// ([`UpdateReport::opens`]).
+    opens: (u64, u64),
 }
 
 /// Notifications accumulated while the machine takes inputs.
@@ -230,10 +234,29 @@ struct Driven {
 impl State {
     /// `report` with what the update's trial and transfers read.
     fn completed(&self, report: UpdateReport) -> UpdateReport {
+        let (opened, opens) = self.opens;
         UpdateReport {
             trial: self.trial.as_ref().map(Trial::report),
             transfers: self.transfers.as_ref().map(|steps| *service::lock(steps)),
+            opens: if opened == report.update { opens } else { 0 },
             ..report
+        }
+    }
+
+    /// Counts the opens of a model an engine's `Prepared` report among `events` states for the
+    /// update it names ([`Self::opens`]).
+    fn count_opens(&mut self, events: &[Event]) {
+        for event in events {
+            let Event::Report { report, .. } = event else {
+                continue;
+            };
+            let Some(proto::process::report::Kind::Prepared(prepared)) = &report.kind else {
+                continue;
+            };
+            if self.opens.0 != prepared.update {
+                self.opens = (prepared.update, 0);
+            }
+            self.opens.1 += prepared.opens;
         }
     }
 
@@ -278,6 +301,7 @@ impl Updater {
                 revocations: Vec::new(),
                 interfaces: BTreeMap::new(),
                 retained: None,
+                opens: (0, 0),
             }),
             phase: tokio::sync::watch::Sender::new(None),
             transitions,
@@ -1098,6 +1122,28 @@ impl Updater {
         }
     }
 
+    /// How update `number` ended, once it ended and left the updater's flight: a committed
+    /// update once the continuation and the cleanup of its committed phase ended too, which
+    /// release what it kept, as a change that follows it converges then. `None` for a number the
+    /// updater never ran an update of, or once the updater ended.
+    pub(crate) async fn settled(&self, number: u64) -> Option<Phase> {
+        let mut phases = self.phase.subscribe();
+        loop {
+            // The update in flight is read before the phase: an update that ends between the two
+            // reads is seen still in flight, and its end changes `phases`, which wakes the wait.
+            let flying = phases
+                .borrow_and_update()
+                .is_some_and(|(flying, _)| flying == number);
+            match self.phase_of(number)? {
+                ended @ (Phase::Committed | Phase::RolledBack | Phase::Abandoned) if !flying => {
+                    return Some(ended);
+                }
+                _ => {}
+            }
+            phases.changed().await.ok()?;
+        }
+    }
+
     /// How update `number` ended, once it committed, rolled back or was abandoned: `Committed`
     /// as soon as it commits, while the effects that release what it kept may still be in
     /// flight. `None` for a number the updater never ran an update of, or once the updater
@@ -1169,6 +1215,7 @@ impl Updater {
         let mut driven = Driven::default();
         self.settle(&mut state, &mut driven);
         let events = state.processes.events();
+        state.count_opens(&events);
         let input_json = (!events.is_empty()).then(|| {
             json!({
                 "k": "advance",

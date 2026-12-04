@@ -601,7 +601,7 @@ fn fold_argument(folder: &mut context::Folder<'_>, argument: &Arg<'_>) {
 /// its launch reached, under the innermost profiler range, with the bytes the shadow outputs of
 /// the tensors it writes take when an update compares it ([`Args::written`]). Two generations whose
 /// tables hold the same entries for a bucket launch the same kernels for it. A profiler set on a
-/// context that captures places its probe around the call's launches ([`crate::profiler::Profiler`]).
+/// context places its probe around the call's launches ([`crate::profiler::Profiler`]).
 ///
 /// # Errors
 ///
@@ -648,10 +648,12 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
         crate::kernel::shadow_bytes(written.into_iter().map(|written| &*written))
     });
 
-    // A profiler is set only on a context that captures, which records the launch table: the
-    // call's key and the innermost range's path name the probe around its launches.
-    let probe = match (&profiler, context.stream(), recording) {
-        (Some(profiler), Some(stream), true) => {
+    // The call's key and the innermost range's path name the probe around its launches. Ranges
+    // keep their paths only while the context records a launch table, as a capture does: a
+    // profiler of a context that records none (a shadow rank's eager forward) is given the key
+    // and an empty path.
+    let probe = match (&profiler, context.stream()) {
+        (Some(profiler), Some(stream)) => {
             let range = crate::base::path(&context.state().paths);
             profiler
                 .launch(O::NAME, &key, &range, stream)
@@ -703,8 +705,8 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
 
 /// Begins a call at `key` whose kernel runs elsewhere than [`call`] (a kernel of a deployment's
 /// module, which reaches this backend through `module` and `launch` alone): the modules it
-/// reaches from now on are its, until [`end_call`], and a profiler set on a context that captures
-/// places its probe before the call's launches, as [`call`] does for its own calls, under the
+/// reaches from now on are its, until [`end_call`], and a profiler set on the context places its
+/// probe before the call's launches, as [`call`] does for its own calls, under the
 /// operator the key names ([`crate::profiler::Profiler::launch`]). Calls nest: each [`end_call`] ends the
 /// innermost call begun.
 ///
@@ -716,21 +718,20 @@ pub fn begin_call(key: &str) -> Result<()> {
     let Some(context) = context::installed() else {
         return Ok(());
     };
-    let (profiler, recording) = {
+    let profiler = {
         let mut state = context.state();
-        let recording = state.launches.is_some();
-        if recording {
+        if state.launches.is_some() {
             state.reached.push(Vec::new());
             state.folding.push(crate::fingerprint::SEED);
         }
-        (state.profiler.clone(), recording)
+        state.profiler.clone()
     };
 
     // The probe's site is kept for the call's end whether or not one was placed, so the ends
     // pair with their beginnings.
     let operator = key.split('/').next().unwrap_or(key);
-    let probe = match (profiler, context.stream(), recording) {
-        (Some(profiler), Some(stream), true) => {
+    let probe = match (profiler, context.stream()) {
+        (Some(profiler), Some(stream)) => {
             let range = crate::base::path(&context.state().paths);
             profiler
                 .launch(operator, key, &range, stream)

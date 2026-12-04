@@ -9,6 +9,7 @@ use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{Scope, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -25,18 +26,19 @@ use crate::package::PackageModel;
 use crate::process::binding::Target;
 use crate::process::generation::same_modules;
 use crate::process::ranks::{
-    Backing, Keys, LeadGuard, Loaded, Meeting, ModelRunner, ProfileRole, ProfileShare, Resolve,
-    is_symmetric_tp, load_model_weights, load_ranks, open_shadow_ranks,
+    Backing, Keys, Loaded, Meeting, ModelRunner, Resolve, load_model_weights, load_ranks,
+    open_shadow_ranks,
 };
 use crate::runner::Forward;
 use crate::runner::buckets::{Bucket, Buckets};
-use crate::runner::step::{ShadowProfile, StepRunner};
+use crate::runner::step::StepRunner;
 
 use super::judge::{OperatorCheck, ProbeMetrics, agreement, judge};
 use super::probes::{
     ProbePlan, ProbeShape, ProbeStep, ProbeText, StepOutputs, SuiteOutputs, probe_tables,
     tokenize_probe_passages,
 };
+use super::progress::{Progress, Watch};
 use super::{ShadowFrame, ShadowRequest, ShadowSpec, VerifyOutcome, read_frame, write_frame};
 
 /// What a rank's region holds beside a candidate's peak, so a candidate whose forwards allocate a
@@ -74,21 +76,11 @@ struct ShadowRank {
     serving: Vec<(nn::WeightKey, bool)>,
     /// Whether the difference kernels of the layouts the probe steps write are loaded.
     differences: bool,
-    /// Whether this rank's worker-group communicator holds symmetric buffer support, checked before
-    /// adopting another symmetric TP rank's profile pass.
-    symmetric: bool,
+    /// Where the rank stands, for the engine's diagnosis of a stalled sandbox.
+    watch: Arc<Watch>,
     /// The baseline's outputs; `None` for a rank that computes no logits (a pipeline stage
     /// before the last, a dedicated expert rank).
     baseline: Option<SuiteOutputs>,
-}
-
-/// Profile output published by rank 0 of a symmetric local TP group during [`Session::remodeled`]
-/// so peer ranks skip redundant meta-model loading and probe profiling.
-#[derive(Clone)]
-struct SharedShadowProfile {
-    symmetric: bool,
-    profile: ShadowProfile,
-    keys: Keys,
 }
 
 /// Combines per-rank preparation results in rank order, escalating to `poisoned: true` if any rank
@@ -116,94 +108,63 @@ pub(super) fn collect_rank_results<T>(
     }
 }
 
-/// [`Session::remodeled`] on one rank.
+/// [`Session::remodeled`] on rank `index`: opens the candidate's model once on the rank's
+/// device over the serving weights ([`open_candidate`]), profiles every probe bucket with it,
+/// compiles and loads the modules the candidate launches that the rank lacks, and makes the
+/// runner over the model.
+///
+/// Every rank profiles every bucket itself: a rank's launches are keyed by modules built for
+/// that rank (a kernel that publishes into its peers' symmetric buffers is one), so the keys and
+/// launch tables of one rank's profile are not another's.
 fn remodel_rank(
     compiler: &crate::modules::kernels::Compiler,
     buckets: &[Bucket],
-    rank: &ShadowRank,
+    (rank, index): (&ShadowRank, usize),
     generation: u64,
     (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
-    profile_role: ProfileRole<SharedShadowProfile>,
 ) -> std::result::Result<Candidate, Failure> {
+    let began = Instant::now();
     let target = target(&rank.model_runner, stated);
     let aimed = rank
         .model_runner
         .aimed(&target)
         .map_err(|error| Failure::clean(format!("aiming the rank: {error:#}")))?;
     let experts = aimed.experts();
+
+    rank.watch.phase("opening the candidate's model");
+    let opened = open_candidate(compiler, rank, (&aimed, &experts), generation, sources)?;
+    let order = rank.store.finish().map_err(|error| {
+        Failure::poisoned(format!("recording the candidate's own weights: {error}"))
+    })?;
+    let opened_at = began.elapsed();
+
+    // The probe steps are profiled on the meta device: the candidate's launches are keyed by its
+    // sources, and no module of it needs to be loaded for its profile.
     let unserved =
         Arc::new(crate::modules::kernels::generation(generation).with_sources(Arc::clone(sources)));
-
-    let adopted = match &profile_role {
-        ProfileRole::Follower(share) => {
-            let shared = share
-                .wait()
-                .map_err(|reason| Failure::clean(format!("rank 0 profile failed: {reason}")))?;
-            (shared.symmetric == rank.symmetric).then_some(shared)
-        }
-        ProfileRole::Lead(_) | ProfileRole::Solo => None,
-    };
-    let lead_guard = match profile_role {
-        ProfileRole::Lead(share) => Some(LeadGuard::new(share)),
-        ProfileRole::Follower(_) | ProfileRole::Solo => None,
-    };
-
-    let (profile, keys) = if let Some(shared) = adopted {
-        (shared.profile, shared.keys)
-    } else {
-        // The kernels the model's opening launches are keyed by the candidate's sources.
-        let profiled = (|| -> std::result::Result<(ShadowProfile, Keys), Failure> {
-            let opening = ops::Context::meta(None);
-            opening.set_kernels(Arc::clone(&unserved));
-            opening.record_launches();
-            let meta = {
-                let _guard = opening.enter();
-                aimed.load_text(&nn::MetaWeights::new(), &experts)
-            }
-            .map_err(|error| Failure::clean(format!("loading the candidate's model: {error:#}")))?;
-            let open_keys: Keys = opening
-                .take_launches()
-                .into_iter()
-                .map(|(operator, key, ..)| (operator, key))
-                .collect();
-
-            let width = stated.num_draft_tokens.saturating_add(1);
-            let profile = rank
-                .runner
-                .profile_shadow_model(&meta, &unserved, buckets, width)
-                .map_err(|error| Failure::clean(format!("profiling the candidate: {error}")))?;
-            let mut keys = profile.keys.clone();
-            keys.extend(open_keys);
-            Ok((profile, keys))
-        })();
-        match profiled {
-            Ok((profile, keys)) => {
-                if let Some(guard) = lead_guard {
-                    guard.complete(SharedShadowProfile {
-                        symmetric: rank.symmetric,
-                        profile: profile.clone(),
-                        keys: keys.clone(),
-                    });
-                }
-                (profile, keys)
-            }
-            Err(failure) => {
-                if let Some(guard) = lead_guard {
-                    guard.fail(failure.reason.clone());
-                }
-                return Err(failure);
-            }
-        }
-    };
+    let width = stated.num_draft_tokens.saturating_add(1);
+    rank.watch.phase("profiling the candidate");
+    let profile = rank
+        .runner
+        .profile_shadow_model(&opened.model, &unserved, buckets, width)
+        .map_err(|error| Failure::clean(format!("profiling the candidate: {error}")))?;
+    let mut keys = profile.keys.clone();
+    keys.extend(opened.keys);
+    let profiled_at = began.elapsed();
 
     let wanted = crate::modules::kernels::module_keys(&keys)
         .map_err(|error| Failure::clean(format!("reading the candidate's keys: {error:#}")))?;
     let missing: BTreeSet<compile::Key> = wanted
         .iter()
         .filter(|key| rank.kernels.module(key).is_none())
+        .filter(|key| !opened.modules.iter().any(|(loaded, _)| loaded == *key))
         .cloned()
         .collect();
-    let loaded = compile_and_load(compiler, rank.device, &missing)?;
+    rank.watch
+        .phase("compiling and loading the candidate's modules");
+    let mut loaded = compile_and_load(compiler, rank.device, &missing)?;
+    loaded.extend(opened.modules);
+    let compiled_at = began.elapsed();
     // The candidate's model launches exactly what its opening and its profile reached: it holds
     // no other module of the serving generation, so a commit leaves those to the release of
     // unused modules.
@@ -221,17 +182,6 @@ fn remodel_rank(
             .with_modules(loaded),
     );
 
-    let model = load_model_weights(
-        &aimed,
-        rank.store.as_ref(),
-        &experts,
-        (rank.device, &kernels),
-    )
-    .map_err(|error| Failure::poisoned(format!("opening the candidate's model: {error:#}")))?;
-    let order = rank.store.finish().map_err(|error| {
-        Failure::poisoned(format!("recording the candidate's own weights: {error}"))
-    })?;
-
     let peak = (profile.peak as usize).max(1);
     let (range, region) = match peak <= rank.region_bytes {
         true => (None, None),
@@ -243,24 +193,131 @@ fn remodel_rank(
             (Some(region.lease()), Some((region, bytes)))
         }
     };
-    let width = stated.num_draft_tokens.saturating_add(1);
+    rank.watch.phase("opening the candidate's runner");
     let runner = rank
         .runner
         .remodel_shadow(
-            &model,
+            &opened.model,
             Arc::clone(&kernels),
             (range, profile.inputs.max(1024 * 1024)),
             &profile.profiles,
             width,
         )
         .map_err(|error| Failure::poisoned(format!("opening the candidate's runner: {error}")))?;
+    tracing::info!(
+        generation,
+        rank = index,
+        opens = opened.opens,
+        profiled_buckets = buckets.len(),
+        open_ms = opened_at.as_millis() as u64,
+        profile_ms = (profiled_at - opened_at).as_millis() as u64,
+        compile_ms = (compiled_at - profiled_at).as_millis() as u64,
+        runner_ms = (began.elapsed() - compiled_at).as_millis() as u64,
+        "a shadow rank opened, profiled and compiled the candidate"
+    );
 
     let changed = changed_paths(&rank.keys, &keys);
     Ok(Candidate {
         kernels,
         keys,
         changed,
-        replacement: Some((model, *runner, region, order)),
+        replacement: Some((opened.model, *runner, region, order)),
+        opens: opened.opens,
+    })
+}
+
+/// The candidate's model as [`open_candidate`] opened it on a rank's device.
+struct Opened {
+    model: Arc<PackageModel>,
+    /// What the opening launched, as `(operator, entry)`.
+    keys: Keys,
+    /// The modules the opening launches that the serving generation lacked, compiled and loaded
+    /// on the rank's device for it.
+    modules: Vec<(compile::Key, Arc<ops::Image>)>,
+    /// How many times the rank opened a model for it, meta opens included.
+    opens: u64,
+}
+
+/// Opens the candidate's model once on `rank`'s device over the serving weights, under the
+/// serving modules keyed by the candidate's kernel sources `sources`: an opening launches only
+/// the kernels that write the tables it allocates, which a candidate rarely changes. One that
+/// launches a kernel no serving module computes is refused before the launch
+/// (`ops::Error::MissingModule`); its kernels are then read from an opening over meta weights,
+/// compiled and loaded, and the model is opened on the device again with them.
+///
+/// # Errors
+///
+/// An opening that fails otherwise, or a module of the opening's that does not compile or
+/// load.
+fn open_candidate(
+    compiler: &crate::modules::kernels::Compiler,
+    rank: &ShadowRank,
+    (aimed, experts): (&ModelRunner, &nn::family::ExpertOrder),
+    generation: u64,
+    sources: &Arc<ops::compute::Sources>,
+) -> std::result::Result<Opened, Failure> {
+    let keyed = Arc::new(
+        rank.kernels
+            .next(generation)
+            .with_sources(Arc::clone(sources)),
+    );
+    let opened = load_model_weights(aimed, rank.store.as_ref(), experts, (rank.device, &keyed));
+    let error = match opened {
+        Ok((model, keys)) => {
+            return Ok(Opened {
+                model,
+                keys,
+                modules: Vec::new(),
+                opens: 1,
+            });
+        }
+        Err(error) if crate::modules::kernels::missing_module(&error) => error,
+        Err(error) => {
+            return Err(Failure::poisoned(format!(
+                "opening the candidate's model: {error:#}"
+            )));
+        }
+    };
+    tracing::info!(
+        generation,
+        %error,
+        "the candidate's opening launches a kernel no serving module computes: its kernels are \
+         read from an opening over meta weights"
+    );
+    // The refused opening's own weights are given back before the model opens again.
+    rank.store.abandon();
+
+    let opening = ops::Context::meta(None);
+    opening.set_kernels(Arc::new(
+        crate::modules::kernels::generation(generation).with_sources(Arc::clone(sources)),
+    ));
+    opening.record_launches();
+    {
+        let _guard = opening.enter();
+        aimed.load_text(&nn::MetaWeights::new(), experts)
+    }
+    .map_err(|error| Failure::clean(format!("loading the candidate's model: {error:#}")))?;
+    let open_keys: Keys = opening
+        .take_launches()
+        .into_iter()
+        .map(|(operator, key, ..)| (operator, key))
+        .collect();
+    let missing: BTreeSet<compile::Key> = crate::modules::kernels::module_keys(&open_keys)
+        .map_err(|error| Failure::clean(format!("reading the candidate's keys: {error:#}")))?
+        .into_iter()
+        .filter(|key| keyed.module(key).is_none())
+        .collect();
+    let modules = compile_and_load(compiler, rank.device, &missing)?;
+    let keyed = Arc::new(keyed.next(generation).with_modules(modules.clone()));
+    let (model, keys) =
+        load_model_weights(aimed, rank.store.as_ref(), experts, (rank.device, &keyed)).map_err(
+            |error| Failure::poisoned(format!("opening the candidate's model: {error:#}")),
+        )?;
+    Ok(Opened {
+        model,
+        keys: keys.into_iter().chain(open_keys).collect(),
+        modules,
+        opens: 3,
     })
 }
 
@@ -282,6 +339,8 @@ struct Candidate {
     keys: Keys,
     changed: Vec<String>,
     replacement: Option<Replacement>,
+    /// How many times the rank opened a model to make the candidate, meta opens included.
+    opens: u64,
 }
 
 /// A verified candidate, kept until it commits or is discarded: its kernel sources, each rank's
@@ -333,7 +392,7 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
     // SAFETY: fcntl takes integers only; the descriptor is this process's.
     unsafe { libc::fcntl(ipc, libc::F_SETFD, libc::FD_CLOEXEC) };
     // SAFETY: the engine passed both descriptors for this process alone (`spawn_child`).
-    let (mut spec_file, mut ipc) = unsafe {
+    let (mut spec_file, ipc) = unsafe {
         (
             std::fs::File::from_raw_fd(spec),
             UnixStream::from_raw_fd(ipc),
@@ -349,17 +408,16 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
 
     let began = Instant::now();
     let grant = Arc::new(Grant::new(QUIET_FLOOR));
-    let requests = listen(&ipc, &grant)?;
-    let mut session = match Session::load(&spec) {
+    let progress = Arc::new(Progress::default());
+    let frames = Frames::new(ipc);
+    let requests = listen(&frames, &grant, &progress)?;
+    let mut session = match Session::load(&spec, &progress) {
         Ok(session) => session,
         Err(error) => {
-            let _ = write_frame(
-                &mut ipc,
-                &ShadowFrame::Failed {
-                    reason: format!("{error:#}"),
-                    poisoned: true,
-                },
-            );
+            let _ = frames.send(&ShadowFrame::Failed {
+                reason: format!("{error:#}"),
+                poisoned: true,
+            });
             return Err(error);
         }
     };
@@ -368,31 +426,22 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
     // destroys a communicator: it ends at once, and its engine, or the engine's daemon, removes
     // what it stated once it was reaped (`ChildState::reaped`).
     crate::process::state_shared_memory();
-    write_frame(
-        &mut ipc,
-        &ShadowFrame::Loaded {
-            init_ms: began.elapsed().as_millis() as u64,
-            ranks: session.ranks.len(),
-        },
-    )?;
+    frames.send(&ShadowFrame::Loaded {
+        init_ms: began.elapsed().as_millis() as u64,
+        ranks: session.ranks.len(),
+    })?;
 
     // The baseline computes its probe steps under the engine's grant.
     match session.compute_baseline(&grant) {
-        Ok((suite, held)) => write_frame(
-            &mut ipc,
-            &ShadowFrame::Ready {
-                suite_ms: suite.as_millis() as u64,
-                held_ms: held.as_millis() as u64,
-            },
-        )?,
+        Ok((suite, held)) => frames.send(&ShadowFrame::Ready {
+            suite_ms: suite.as_millis() as u64,
+            held_ms: held.as_millis() as u64,
+        })?,
         Err(error) => {
-            let _ = write_frame(
-                &mut ipc,
-                &ShadowFrame::Failed {
-                    reason: format!("{error:#}"),
-                    poisoned: true,
-                },
-            );
+            let _ = frames.send(&ShadowFrame::Failed {
+                reason: format!("{error:#}"),
+                poisoned: true,
+            });
             return Err(error);
         }
     }
@@ -403,30 +452,31 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
             return Ok(());
         };
         let failed = match request {
-            // The reader applies the grant itself (`listen`); a ready sandbox needs none.
-            ShadowRequest::Grant { .. } | ShadowRequest::Hold => None,
+            // The reader applies the grant and answers a diagnosis itself (`listen`); a ready
+            // sandbox needs no grant.
+            ShadowRequest::Grant { .. } | ShadowRequest::Hold | ShadowRequest::Diagnose => None,
             ShadowRequest::Verify {
                 generation,
                 stated,
                 serving,
                 bounds,
-            } => match session.verify(generation, (&stated, &serving), &bounds, &mut ipc) {
+            } => match session.verify(generation, (&stated, &serving), &bounds, &frames) {
                 Ok(outcome) => {
-                    write_frame(&mut ipc, &ShadowFrame::Verified(Box::new(outcome)))?;
+                    frames.send(&ShadowFrame::Verified(Box::new(outcome)))?;
                     None
                 }
                 Err(failure) => Some(failure),
             },
             ShadowRequest::Commit { generation, .. } => match session.commit(generation) {
                 Ok(()) => {
-                    write_frame(&mut ipc, &ShadowFrame::Ack)?;
+                    frames.send(&ShadowFrame::Ack)?;
                     None
                 }
                 Err(failure) => Some(failure),
             },
             ShadowRequest::Discard { generation } => match session.discard(generation) {
                 Ok(()) => {
-                    write_frame(&mut ipc, &ShadowFrame::Ack)?;
+                    frames.send(&ShadowFrame::Ack)?;
                     None
                 }
                 Err(failure) => Some(failure),
@@ -439,7 +489,7 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
             }
         };
         if let Some(Failure { reason, poisoned }) = failed {
-            let _ = write_frame(&mut ipc, &ShadowFrame::Failed { reason, poisoned });
+            let _ = frames.send(&ShadowFrame::Failed { reason, poisoned });
             if poisoned {
                 let _ = std::io::stderr().flush();
                 // SAFETY: as above: a context that faulted serves nothing more.
@@ -449,22 +499,22 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
     }
 }
 
-/// Reads the engine's requests from `ipc` on a thread of its own, so a grant reaches a baseline
-/// suite while it computes: `Grant` and `Hold` set `grant`, and every other request is passed on
-/// in order. The engine's end of the socket closing ends `grant`, which ends a suite held at a
-/// probe step, and the channel.
+/// Reads the engine's requests from the socket `frames` writes to on a thread of its own, so a
+/// grant reaches a baseline suite while it computes and a diagnosis is answered while the ranks
+/// compute: `Grant` and `Hold` set `grant`, `Diagnose` is answered with where every rank stands
+/// (`progress`), and every other request is passed on in order. The engine's end of the socket
+/// closing ends `grant`, which ends a suite held at a probe step, and the channel.
 ///
 /// # Errors
 ///
 /// A socket that cannot be shared with the thread, or a thread that does not start.
 fn listen(
-    ipc: &UnixStream,
+    frames: &Frames,
     grant: &Arc<Grant>,
+    progress: &Arc<Progress>,
 ) -> Result<std::sync::mpsc::Receiver<ShadowRequest>> {
-    let mut reader = ipc
-        .try_clone()
-        .context("sharing the sandbox's socket with its reader")?;
-    let grant = Arc::clone(grant);
+    let mut reader = frames.reader()?;
+    let (frames, grant, progress) = (frames.clone(), Arc::clone(grant), Arc::clone(progress));
     let (sender, requests) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("shadow-requests".to_owned())
@@ -473,6 +523,12 @@ fn listen(
                 match read_frame::<ShadowRequest>(&mut reader) {
                     Ok(ShadowRequest::Grant { forced }) => grant.set(true, forced),
                     Ok(ShadowRequest::Hold) => grant.set(false, false),
+                    Ok(ShadowRequest::Diagnose) => {
+                        let report = ShadowFrame::Diagnosis(progress.report());
+                        if frames.send(&report).is_err() {
+                            break;
+                        }
+                    }
                     Ok(request) => {
                         if sender.send(request).is_err() {
                             break;
@@ -485,6 +541,52 @@ fn listen(
         })
         .context("starting the sandbox's reader")?;
     Ok(requests)
+}
+
+/// The sandbox's end of its socket to the engine, which the main thread's frames and the reader
+/// thread's answers to a diagnosis ([`listen`]) share: one frame is written whole under the lock,
+/// so two threads' frames never interleave.
+#[derive(Clone)]
+struct Frames(Arc<Mutex<UnixStream>>);
+
+impl Frames {
+    fn new(ipc: UnixStream) -> Self {
+        Self(Arc::new(Mutex::new(ipc)))
+    }
+
+    /// Writes `frame` to the engine.
+    ///
+    /// # Errors
+    ///
+    /// A frame that cannot be encoded or written.
+    fn send(&self, frame: &ShadowFrame) -> Result<()> {
+        write_frame(&mut service::lock(&self.0), frame)
+    }
+
+    /// The socket's read side, for the reader thread alone.
+    ///
+    /// # Errors
+    ///
+    /// A socket that cannot be shared.
+    fn reader(&self) -> Result<UnixStream> {
+        service::lock(&self.0)
+            .try_clone()
+            .context("sharing the sandbox's socket with its reader")
+    }
+}
+
+/// Runs `work`, rank `index`'s part of a request, in `scope` on a thread named for the rank
+/// (`shadow-rank-N`), which names the rank in the engine's diagnosis of a stalled sandbox (its
+/// threads' `/proc` states). As [`Scope::spawn`], panics when the system cannot start a thread.
+fn spawn_rank<'scope, T: Send + 'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    index: usize,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> ScopedJoinHandle<'scope, T> {
+    std::thread::Builder::new()
+        .name(format!("shadow-rank-{index}"))
+        .spawn_scoped(scope, work)
+        .unwrap_or_else(|error| panic!("starting shadow rank {index}'s thread: {error}"))
 }
 
 /// The shortest time the engine must have stayed idle before a baseline suite passes a point
@@ -684,25 +786,27 @@ pub(super) struct Session {
 
 impl Session {
     /// Sets up the sandbox of `spec`: loads and opens every rank of the engine's launch at the
-    /// serving generation's graph options, over the probe suite's buckets and slots. Its
+    /// serving generation's graph options, over the probe suite's buckets and slots, each rank
+    /// watched in `progress`. Its
     /// baseline is computed apart ([`Self::compute_baseline`]).
     ///
     /// # Errors
     ///
     /// What loading or opening a rank fails with.
-    fn load(spec: &ShadowSpec) -> Result<Self> {
+    fn load(spec: &ShadowSpec, progress: &Progress) -> Result<Self> {
+        let serving = judged(&spec.serving);
         let mut launch = spec.launch.clone();
         let config = &mut launch.engine_config;
-        config.cuda_graph.clone_from(&spec.serving.cuda_graph);
-        config.max_logprobs = spec.serving.max_logprobs;
-        config.speculative.num_draft_tokens = spec.serving.num_draft_tokens;
-        config.speculative.rejection_sample_method = spec.serving.rejection_sample_method;
-        config.speculative.draft_sample_method = spec.serving.draft_sample_method;
-        config.speculative.synthetic_acceptance_length = spec.serving.synthetic_acceptance_length;
+        config.cuda_graph.clone_from(&serving.cuda_graph);
+        config.max_logprobs = serving.max_logprobs;
+        config.speculative.num_draft_tokens = serving.num_draft_tokens;
+        config.speculative.rejection_sample_method = serving.rejection_sample_method;
+        config.speculative.draft_sample_method = serving.draft_sample_method;
+        config.speculative.synthetic_acceptance_length = serving.synthetic_acceptance_length;
         config.speculative.model = None;
-        config.speculative.model_dir = spec.serving.drafter.as_ref().map(PathBuf::from);
-        config.package.clone_from(&spec.serving.package);
-        config.builtins.clone_from(&spec.serving.builtins);
+        config.speculative.model_dir = serving.drafter.as_ref().map(PathBuf::from);
+        config.package.clone_from(&serving.package);
+        config.builtins.clone_from(&serving.builtins);
         let launch = &launch;
 
         crate::modules::kernels::serve(launch)?;
@@ -782,12 +886,12 @@ impl Session {
         let vocabulary = loaded[0].text()?.model.vocabulary();
         let text = tokenize_probe_passages(loaded[0].model_runner.checkpoint(), vocabulary);
         let plan = ProbePlan::build(&shape, (page, &text));
-        let memories = open_shadow_ranks(&mut loaded, (plan.slots, plan.pages))?;
+        let memories = open_shadow_ranks(&mut loaded, &plan.pages)?;
         debug_assert_eq!(plan.buckets.len(), probe_buckets);
         tracing::info!(
             steps = plan.steps.len(),
             slots = plan.slots,
-            pages = plan.pages,
+            pages = ?plan.pages,
             buckets = ?plan.buckets.iter().map(|bucket| (bucket.label().into_owned(), bucket.rows, bucket.tokens)).collect::<Vec<_>>(),
             "the shadow sandbox's probe suite"
         );
@@ -801,13 +905,9 @@ impl Session {
             let store = rank.store.context("a shadow rank holds no weight store")?;
             let serving = rank.weights;
             let Loaded::Text(text) = rank.loaded;
-            let symmetric = text
-                .group
-                .as_ref()
-                .is_some_and(|group| group.communicator().symmetric().is_some());
             let runner = text.runner.context("a shadow rank was not opened")?;
             let layout = Arc::clone(service::lock(&text.cache).layout());
-            let tables = probe_tables(&layout, (plan.slots, plan.pages))?;
+            let tables = probe_tables(&layout, &plan.pages)?;
             service::lock(&text.cache).apply(&tables.changes(), Some(&memory.stream))?;
             memory.stream.synchronize()?;
 
@@ -826,7 +926,7 @@ impl Session {
                 keys: rank.keys,
                 serving,
                 differences: false,
-                symmetric,
+                watch: progress.watch(),
                 baseline: None,
             });
         }
@@ -863,15 +963,16 @@ impl Session {
     /// strict bound, its changed functions are compared call by call on the step that differed
     /// most ([`Session::compare_operators`]). A refusal that is only marginal is judged once
     /// more on a clean re-run ([`super::judge::Judgement::marginal`]). The candidate is staged until it
-    /// commits or is discarded. `ipc` is told when the candidate's forwards begin.
+    /// commits or is discarded. `frames` tells the engine when the candidate's forwards begin.
     fn verify(
         &mut self,
         generation: u64,
         (stated, serving): (&GraphOptions, &GraphOptions),
         bounds: &ShadowBounds,
-        ipc: &mut UnixStream,
+        frames: &Frames,
     ) -> std::result::Result<VerifyOutcome, Failure> {
         self.discard_staged()?;
+        let (stated, serving) = (&judged(stated), &judged(serving));
         let sources = Arc::new(
             crate::modules::sources(&stated.builtins, stated.package.as_ref(), None)
                 .map_err(|error| Failure::clean(format!("reading the kernel sources: {error}")))?,
@@ -888,8 +989,10 @@ impl Session {
             && candidates
                 .iter()
                 .any(|candidate| !candidate.changed.is_empty());
+        let opens = candidates.iter().map(|candidate| candidate.opens).sum();
 
-        write_frame(ipc, &ShadowFrame::Executing)
+        frames
+            .send(&ShadowFrame::Executing)
             .map_err(|error| Failure::poisoned(format!("telling the engine: {error:#}")))?;
         let began = Instant::now();
         self.staged = Some(Staged {
@@ -931,6 +1034,7 @@ impl Session {
             baseline_chosen,
             baseline_candidates,
             forward_ms,
+            opens,
         })
     }
 
@@ -991,41 +1095,49 @@ impl Session {
             let handles: Vec<_> = self
                 .ranks
                 .iter_mut()
-                .map(|rank| {
+                .enumerate()
+                .map(|(index, rank)| {
                     let compiler = Arc::clone(&compiler);
                     let sources = Arc::clone(sources);
-                    scope.spawn(move || -> std::result::Result<Candidate, Failure> {
-                        let serving =
-                            crate::modules::kernels::module_keys(&rank.keys).map_err(|error| {
-                                Failure::clean(format!("reading the serving keys: {error:#}"))
+                    spawn_rank(
+                        scope,
+                        index,
+                        move || -> std::result::Result<Candidate, Failure> {
+                            rank.watch
+                                .phase("compiling and loading the replaced modules");
+                            let serving = crate::modules::kernels::module_keys(&rank.keys)
+                                .map_err(|error| {
+                                    Failure::clean(format!("reading the serving keys: {error:#}"))
+                                })?;
+                            let next = rank.kernels.next(generation).with_sources(sources);
+                            let replaced = next.replaced(&serving).map_err(|error| {
+                                Failure::clean(format!("keying the candidate's modules: {error}"))
                             })?;
-                        let next = rank.kernels.next(generation).with_sources(sources);
-                        let replaced = next.replaced(&serving).map_err(|error| {
-                            Failure::clean(format!("keying the candidate's modules: {error}"))
-                        })?;
-                        let missing: BTreeSet<compile::Key> = replaced
-                            .values()
-                            .filter(|key| rank.kernels.module(key).is_none())
-                            .cloned()
-                            .collect();
-                        let loaded = compile_and_load(&compiler, rank.device, &missing)?;
-                        // The serving modules a replaced key names are no launch's of the
-                        // candidate's: it holds them no more, so a commit leaves them to the
-                        // release of unused modules.
-                        let launched =
-                            crate::process::generation::sourced_modules(&serving, &replaced);
-                        let superseded: Vec<&compile::Key> =
-                            serving.difference(&launched).collect();
-                        Ok(Candidate {
-                            kernels: Arc::new(
-                                next.without_modules(superseded.iter().copied())
-                                    .with_modules(loaded),
-                            ),
-                            keys: relabeled(&rank.keys, &replaced),
-                            changed: replaced_paths(&rank.keys, &replaced),
-                            replacement: None,
-                        })
-                    })
+                            let missing: BTreeSet<compile::Key> = replaced
+                                .values()
+                                .filter(|key| rank.kernels.module(key).is_none())
+                                .cloned()
+                                .collect();
+                            let loaded = compile_and_load(&compiler, rank.device, &missing)?;
+                            // The serving modules a replaced key names are no launch's of the
+                            // candidate's: it holds them no more, so a commit leaves them to the
+                            // release of unused modules.
+                            let launched =
+                                crate::process::generation::sourced_modules(&serving, &replaced);
+                            let superseded: Vec<&compile::Key> =
+                                serving.difference(&launched).collect();
+                            Ok(Candidate {
+                                kernels: Arc::new(
+                                    next.without_modules(superseded.iter().copied())
+                                        .with_modules(loaded),
+                                ),
+                                keys: relabeled(&rank.keys, &replaced),
+                                changed: replaced_paths(&rank.keys, &replaced),
+                                replacement: None,
+                                opens: 0,
+                            })
+                        },
+                    )
                 })
                 .collect();
             handles
@@ -1044,9 +1156,9 @@ impl Session {
     }
 
     /// The candidate of other modules `stated` with the kernel sources `sources`, on every rank
-    /// in parallel: for symmetric local TP groups, rank 0 profiles once and shares the probe
-    /// profile with peer ranks, while compilation (single-flight deduplicated), CUDA loading,
-    /// weight mapping, and runner construction run concurrently across all devices.
+    /// at once ([`remodel_rank`]): each rank opens the candidate's model once on its device
+    /// ([`open_candidate`]), profiles every probe bucket, compiles (single-flight deduplicated
+    /// across the ranks) and loads what it lacks, and makes its runner.
     fn remodeled(
         &mut self,
         generation: u64,
@@ -1058,31 +1170,24 @@ impl Session {
                 rank.store.release_tables();
             }
         };
-        let symmetric_tp = is_symmetric_tp(self.ranks.iter().map(|rank| &rank.model_runner));
-        let shared_profile = symmetric_tp.then(|| Arc::new(ProfileShare::new()));
         let compiler = Arc::clone(&self.compiler);
         let buckets = &self.plan.buckets;
 
         let outcomes: Vec<std::result::Result<Candidate, Failure>> = std::thread::scope(|scope| {
+            // Each rank's thread takes the rank alone: its runner's graphs are the thread's.
             let handles: Vec<_> = self
                 .ranks
                 .iter_mut()
                 .enumerate()
                 .map(|(index, rank)| {
                     let compiler = Arc::clone(&compiler);
-                    let role = match &shared_profile {
-                        Some(share) if index == 0 => ProfileRole::Lead(Arc::clone(share)),
-                        Some(share) => ProfileRole::Follower(Arc::clone(share)),
-                        None => ProfileRole::Solo,
-                    };
-                    scope.spawn(move || {
+                    spawn_rank(scope, index, move || {
                         remodel_rank(
                             &compiler,
                             buckets,
-                            rank,
+                            (&*rank, index),
                             generation,
                             (sources, stated),
-                            role,
                         )
                     })
                 })
@@ -1155,12 +1260,14 @@ impl Session {
             let handles: Vec<_> = self
                 .ranks
                 .iter_mut()
-                .map(|rank| {
+                .enumerate()
+                .map(|(index, rank)| {
                     let compiler = Arc::clone(&compiler);
-                    scope.spawn(move || -> std::result::Result<(), Failure> {
+                    spawn_rank(scope, index, move || -> std::result::Result<(), Failure> {
                         if rank.differences {
                             return Ok(());
                         }
+                        rank.watch.phase("loading the difference kernels");
                         let layouts = Forward::graphs(&rank.runner).written_layouts();
                         let keys: Keys = ops::comparison::profile_difference(
                             Arc::clone(&rank.kernels),
@@ -1212,9 +1319,12 @@ impl Session {
                 .ranks
                 .iter_mut()
                 .zip(staged.candidates.iter_mut())
-                .map(|(rank, candidate)| {
+                .enumerate()
+                .map(|(index, (rank, candidate))| {
                     let slots = &slots;
-                    scope.spawn(move || compare_rank(rank, candidate, plan, (step, slots)))
+                    spawn_rank(scope, index, move || {
+                        compare_rank(rank, candidate, plan, (step, slots))
+                    })
                 })
                 .collect();
             handles
@@ -1466,17 +1576,20 @@ fn compare_rank(
     let region = unsafe { lender.lease(range) };
     let comparison = Arc::new(Mutex::new(ops::Comparison::new(region)));
 
+    rank.watch.phase("comparing the changed operators");
     service::lock(&rank.cache).reset_arena(&rank.stream)?;
     reset_region(&rank.region, &rank.stream)?;
     rank.runner
         .start_probe_slots(&plan.steps[0].columns, slots)?;
-    for earlier in &plan.steps[..step] {
+    for (index, earlier) in plan.steps[..step].iter().enumerate() {
+        rank.watch
+            .step(format!("probe step {index} ({})", earlier.label));
         let bucket = &plan.buckets[earlier.bucket];
         let graphs = Forward::graphs(&rank.runner);
         graphs.run_shadow_eager(
             &rank.runner,
             bucket,
-            Arc::clone(&rank.kernels),
+            (Arc::clone(&rank.kernels), Arc::clone(&rank.watch) as _),
             |block| {
                 rank.runner
                     .probe_inputs(bucket, &earlier.columns, &rank.tables, block)
@@ -1499,6 +1612,8 @@ fn compare_rank(
     };
     let target = &plan.steps[step];
     let bucket = &plan.buckets[target.bucket];
+    rank.watch
+        .step(format!("probe step {step} ({}), compared", target.label));
     let graphs = Forward::graphs(runner);
     Ok(graphs.run_shadow_diagnostic(
         runner,
@@ -1535,7 +1650,7 @@ fn run_suites(
                 .enumerate()
                 .map(|(index, (rank, candidate))| {
                     let kernels = Arc::clone(&candidate.kernels);
-                    scope.spawn(move || {
+                    spawn_rank(scope, index, move || {
                         let (runner, region) = match candidate.replacement.as_mut() {
                             Some((_, runner, region, _)) => (
                                 runner,
@@ -1548,7 +1663,7 @@ fn run_suites(
                             run_suite(
                                 runner,
                                 (&rank.cache, region, &rank.tables, &rank.stream),
-                                kernels,
+                                (kernels, &rank.watch),
                                 plan,
                                 (rank.baseline.as_ref(), None),
                             ),
@@ -1561,13 +1676,13 @@ fn run_suites(
                 .enumerate()
                 .map(|(index, rank)| {
                     let kernels = Arc::clone(&rank.kernels);
-                    scope.spawn(move || {
+                    spawn_rank(scope, index, move || {
                         reported(
                             index,
                             run_suite(
                                 &mut rank.runner,
                                 (&rank.cache, &rank.region, &rank.tables, &rank.stream),
-                                kernels,
+                                (kernels, &rank.watch),
                                 plan,
                                 (None, grant),
                             ),
@@ -1615,7 +1730,7 @@ fn reset_region(region: &Arc<Storage>, stream: &Stream) -> Result<()> {
 fn run_suite(
     runner: &mut StepRunner,
     (cache, region, tables, stream): (&Mutex<KvCacheMemory>, &Arc<Storage>, &BlockTables, &Stream),
-    kernels: Arc<ops::Generation>,
+    (kernels, watch): (Arc<ops::Generation>, &Arc<Watch>),
     plan: &ProbePlan,
     (baseline, grant): (Option<&SuiteOutputs>, Option<&Grant>),
 ) -> Result<Option<SuiteOutputs>> {
@@ -1626,6 +1741,7 @@ fn run_suite(
         tables,
         stream,
         kernels,
+        watch,
     };
     match grant {
         Some(grant) => run_steps(&mut Granted { side, grant }, plan, baseline),
@@ -1655,10 +1771,12 @@ struct RankSide<'a> {
     tables: &'a BlockTables,
     stream: &'a Stream,
     kernels: Arc<ops::Generation>,
+    watch: &'a Arc<Watch>,
 }
 
 impl ProbeSide for RankSide<'_> {
     fn start(&mut self, plan: &ProbePlan) -> Result<()> {
+        self.watch.phase("computing the probe suite");
         service::lock(self.cache).reset_arena(self.stream)?;
         reset_region(self.region, self.stream)?;
         let slots: Vec<u32> = (1..=plan.slots).collect();
@@ -1669,6 +1787,8 @@ impl ProbeSide for RankSide<'_> {
 
     fn step(&mut self, plan: &ProbePlan, index: usize) -> Result<Option<StepOutputs>> {
         let step = &plan.steps[index];
+        self.watch
+            .step(format!("probe step {index} ({})", step.label));
         let bucket = &plan.buckets[step.bucket];
         let rows = bucket.logits() as usize;
         let runner = &*self.runner;
@@ -1676,7 +1796,7 @@ impl ProbeSide for RankSide<'_> {
         let read = Forward::graphs(runner).run_shadow_eager(
             runner,
             bucket,
-            Arc::clone(&self.kernels),
+            (Arc::clone(&self.kernels), Arc::clone(self.watch) as _),
             |block| runner.probe_inputs(bucket, &step.columns, tables, block),
             |stream| match runner.shadow_forward(bucket)? {
                 Some((chosen, logits)) => Ok(Some((chosen, logits, stream.clone()))),
@@ -1689,11 +1809,13 @@ impl ProbeSide for RankSide<'_> {
         let mut outputs = read_outputs(&stream, rows, &chosen, &logits)?;
 
         // Where the suite verifies drafts, each step's proposer wrote its slots' drafts after
-        // the token they read next: what the slot's next step reads, a verification included.
+        // the token they read next: what the slot's next step reads, a verification included;
+        // and the slot's length is what its verifications committed.
         if plan.speculates() {
             for &slot in &step.columns.slots {
                 let slot = u32::try_from(slot).context("a probe slot past u32")?;
                 outputs.futures.push(self.runner.probe_futures(slot)?);
+                outputs.lengths.push(self.runner.probe_length(slot)?);
             }
         }
         Ok(Some(outputs))
@@ -1807,7 +1929,9 @@ pub(super) fn refreshes_baseline(
             (Some(kept), Some(next)) => {
                 kept.steps.len() != next.steps.len()
                     || kept.steps.iter().zip(&next.steps).any(|(kept, next)| {
-                        kept.chosen != next.chosen || kept.futures != next.futures
+                        kept.chosen != next.chosen
+                            || kept.futures != next.futures
+                            || kept.lengths != next.lengths
                     })
             }
             (None, None) => false,
@@ -1882,6 +2006,7 @@ fn read_outputs(
         chosen,
         logits,
         futures: Vec::new(),
+        lengths: Vec::new(),
     })
 }
 
@@ -1936,6 +2061,23 @@ pub(super) fn changed_paths(serving: &Keys, candidate: &Keys) -> Vec<String> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// The graph options the sandbox computes for `options`, a generation's: a synthetic rule's
+/// verifications are judged under the standard rule. The synthetic rule accepts a draft by the
+/// request's draw against a rate, whatever the tokens, so its probe steps would commit drafts the
+/// model did not choose and never reach a partial acceptance the model's choices make; under the
+/// standard rule a greedy verification accepts exactly the drafts the target chooses, which is
+/// the path every standard deployment serves and the one the near-tie judgement reads. The
+/// verification's forward is the same under both rules: only the acceptance kernel's rule
+/// differs. The block rule reads distributions, which shape its verifications, and is kept.
+pub(super) fn judged(options: &GraphOptions) -> GraphOptions {
+    let mut judged = options.clone();
+    if judged.rejection_sample_method == proto::config::RejectionSampleMethod::Synthetic {
+        judged.rejection_sample_method = proto::config::RejectionSampleMethod::Standard;
+        judged.synthetic_acceptance_length = None;
+    }
+    judged
 }
 
 /// Whether `stated` opens the same model target options as `serving` (draft count, acceptance
