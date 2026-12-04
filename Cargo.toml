@@ -248,6 +248,9 @@ syn = "2.0.118"
 tempfile = "3.23.0"
 thiserror = "2.0.16"
 thiserror-ext = "0.3.0"
+# jemalloc as the C allocator (`malloc` and its family): its symbols unprefixed, so the
+# executable's definitions take the place of the C library's for every library it loads.
+tikv-jemalloc-sys = { version = "0.6.1", features = ["unprefixed_malloc_on_supported_platforms"] }
 time = { version = "0.3.47", features = ["formatting", "local-offset", "macros"] }
 tokenizers = "0.22.0"
 tokio = { version = "1.47.1", features = [

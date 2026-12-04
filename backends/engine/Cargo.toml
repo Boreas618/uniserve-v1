@@ -73,6 +73,9 @@ storage-server.workspace = true
 # kept outputs, slot tables), derived from their declarations.
 strum.workspace = true
 thiserror.workspace = true
+# The C allocator's control interface (`mallctl`): the arena that holds the driver's host memory
+# of graph instantiations, which a generation boundary purges (`heap`).
+tikv-jemalloc-sys.workspace = true
 time.workspace = true
 # Hugging Face `tokenizer.json` loading for chat request tokenization and decoding (`process::chat`).
 tokenizers.workspace = true

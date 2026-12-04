@@ -694,7 +694,8 @@ fn renumber(schedulers: &[Sender<Message>], numerics: Numerics) -> Result<()> {
 /// buffers, unreferenced GPU module images ([`Compiler::reclaim_unused_images`]), package modules
 /// no generation holds any more (`crate::modules::release_unused_modules`), deferred CUDA graph
 /// and buffer releases (`platform::reclaim::flush()`) and unused CUDA graph memory pools
-/// (`cuDeviceGraphMemTrim`).
+/// (`cuDeviceGraphMemTrim`), and the host memory the released graphs' driver allocations leave
+/// free in the C heap's capture arena (`crate::heap::release`, on a thread of its own).
 ///
 /// Unreferenced images are kept for a re-attach within a count, and only while the process holds
 /// no more device memory beside its pools and storages than its ranks reserved as their warm
@@ -803,6 +804,11 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
             "reclaimed deferred CUDA resources and trimmed graph memory at batch boundary"
         );
     }
+
+    // The driver's host memory of the superseded generations' graphs, freed by the flush above,
+    // lies in the capture arena: it goes back to the system off this thread, so the boundary's
+    // pause does not wait for it, and off every serving thread, which never allocates there.
+    crate::heap::release();
 
     // What the process holds is final for this boundary once the graph memory is trimmed: its
     // reservation follows it.

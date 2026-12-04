@@ -86,6 +86,8 @@ fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
     logging::init("Engine", levels, logging::Output::Stdout);
     // After the log's panic report, which it keeps.
     exit_reason::report_panics();
+    // Once the log is up, to report a failure: it starts the C allocator's threads.
+    crate::heap::start();
     crate::run(launch)
 }
 
@@ -104,6 +106,7 @@ fn shadow(spec: i32, ipc: i32, lifeline: Option<i32>, levels: &logging::Levels) 
     service::raise_descriptor_limit().context("raising the descriptor limit")?;
     logging::init("Shadow", levels, logging::Output::Stderr);
     exit_reason::report_panics();
+    crate::heap::start();
     crate::process::run_shadow_worker(spec, ipc)
 }
 

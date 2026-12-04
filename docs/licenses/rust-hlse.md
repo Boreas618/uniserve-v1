@@ -4,7 +4,7 @@
 
 The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an installation builds it: without its default `live-source` feature.
 
-329 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 247 linked, 82 used only by the build.
+330 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 248 linked, 82 used only by the build.
 
 | Crate | Version | License | Source | Use | Native library |
 |---|---|---|---|---|---|
@@ -283,6 +283,7 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | thiserror-ext-derive | 0.3.0 | Apache-2.0 | crates.io | build |  |
 | thiserror-impl | 2.0.18 | MIT OR Apache-2.0 | crates.io | build |  |
 | thread_local | 1.1.9 | MIT OR Apache-2.0 | crates.io | linked |  |
+| tikv-jemalloc-sys | 0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7 | (MIT OR Apache-2.0) AND BSD-2-Clause (deny.toml) | crates.io | linked | jemalloc |
 | time | 0.3.47 | MIT OR Apache-2.0 | crates.io | linked |  |
 | time-core | 0.1.8 | MIT OR Apache-2.0 | crates.io | linked |  |
 | time-macros | 0.2.27 | MIT OR Apache-2.0 | crates.io | build |  |

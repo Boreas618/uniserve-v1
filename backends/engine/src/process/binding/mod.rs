@@ -1661,9 +1661,14 @@ impl WeightBinding {
                     )));
                 }
 
-                for runner in runners.iter() {
-                    runner.graphs().instantiate()?;
-                }
+                // The driver's host memory of the warm-up's graphs lies in the capture arena with
+                // that of every later generation's, so the boundary that replaces them returns it
+                // (`crate::heap`); the worker allocates in its own arena again once they are done.
+                crate::heap::on_capture_side(|| {
+                    runners
+                        .iter()
+                        .try_for_each(|runner| runner.graphs().instantiate())
+                })?;
                 // What the instantiation took of the device, both executables of each graph,
                 // beside what the probe projected it to take.
                 let took = free.saturating_sub(device.memory_info()?.free);

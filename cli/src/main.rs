@@ -33,6 +33,13 @@ use crate::cli::{Cli, Command};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+// jemalloc is the C allocator of every process of the executable: its unprefixed `malloc` family
+// takes the C library's place for the libraries the executable loads (the CUDA driver, NCCL, the
+// native kernel modules). Its arenas are explicit, so the engine keeps the driver's host memory of
+// graph instantiation in an arena of its own and purges it without a serving thread
+// (`engine::heap`).
+use tikv_jemalloc_sys as _;
+
 /// Returns a cancellation token triggered by SIGINT (Ctrl-C) or SIGTERM.
 ///
 /// The signals arrive through the one stop mechanism every `hlse` process uses
