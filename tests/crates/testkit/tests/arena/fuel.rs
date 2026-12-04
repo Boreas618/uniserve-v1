@@ -95,3 +95,91 @@ fn the_built_in_allocator_answers_every_call_within_a_schedules_fuel() {
 
     assert_eq!(measures_of, measures(SLAB[0]));
 }
+
+/// The items a scheduler gives one schedule's fuel for: an allocator call runs within
+/// `Budget::SCHEDULE.fuel` for every this many of the demands, held pages and arena granules it is
+/// asked about (the engine's `FETCH_SIZE`), and one at least.
+const FETCH_SIZE: u64 = 512;
+
+/// The base's answers for one arena of the bytes it states, which holds no page before the
+/// allocator names it.
+struct Sized(u64);
+
+impl AllocatorHostObject for Sized {
+    fn arenas(&self) -> Vec<Arena> {
+        vec![Arena {
+            index: 0,
+            medium: Medium::Device,
+            bytes: self.0,
+        }]
+    }
+
+    fn held(&self, _arena: u32, _from: u64) -> Vec<Page> {
+        Vec::new()
+    }
+}
+
+/// A migration that finds no window to empty answers within the fuel its items are given. An
+/// arena of 4096 slabs is filled with 4 MiB pages, a run of two slabs each, and 13 of them, far
+/// apart, are given back: a 56 MiB page asks a window of 28 slabs, whose 14 runs (13 beside a free
+/// pair) need more free pairs outside it than the 13 (or 12) there are. No window can be emptied,
+/// so the migration moves nothing, and judging each window takes a bounded share of the call's
+/// fuel rather than a trial of its pages against the whole arena.
+#[test]
+fn a_migration_that_empties_no_window_answers_within_its_fuel() {
+    const MIB: u64 = 1 << 20;
+    const SLABS: u64 = 4096;
+    const FREED: u64 = 13;
+
+    let mut objects = registry::Objects::new(
+        std::sync::Arc::new(registry::Unread),
+        std::sync::Arc::new(registry::Discard),
+        std::sync::Arc::new(registry::Unreachable),
+    );
+    objects.register_service::<dyn AllocatorHostObject>(
+        Box::new(Sized(SLABS * hlse::allocator::GRANULARITY)),
+        registry::Access::Read,
+    );
+    let builtins = registry::tree_builtins().expect("the built-in packages build");
+    // The arena is filled without a bound on the calls' fuel: only the migration is measured.
+    let unbounded = registry::Budget {
+        fuel: u64::MAX / 2,
+        deadline_ms: 0,
+        ..registry::Budget::SCHEDULE
+    };
+    let registry = registry::Registry::with_builtins(builtins, None, objects, unbounded)
+        .expect("the built-in packages instantiate");
+    let mut hosted = Hosted { registry };
+
+    let demand = |bytes: u64| Demand {
+        request: hlse::request::Request::new(hlse::request::RequestId(1), None),
+        context: 0,
+        arena: 0,
+        bytes,
+        align: 2 * MIB,
+        position: 64,
+        optional: false,
+        copy_of: None,
+    };
+    let pages: Vec<Demand> = (0..SLABS / 2).map(|_| demand(4 * MIB)).collect();
+    let placed: Vec<u64> = hosted.allocate(&pages).into_iter().flatten().collect();
+    assert_eq!(placed.len() as u64, SLABS / 2, "the pages fill the arena");
+    let stride = placed.len() as u64 / FREED;
+    let freed: Vec<Page> = (0..FREED)
+        .map(|k| Page {
+            arena: 0,
+            offset: placed[(k * stride + stride / 2) as usize],
+            bytes: 4 * MIB,
+        })
+        .collect();
+    hosted.deallocate(&freed);
+
+    // The fuel a scheduler gives the migration: its demand, the pages held and the arena's
+    // granules.
+    let items = 1 + (placed.len() as u64 - FREED) + SLABS;
+    let share = registry::Budget::SCHEDULE.fuel * items.div_ceil(FETCH_SIZE);
+    hosted.registry.set_fuel(share);
+    let moves = hosted.migrate(&[demand(56 * MIB)]);
+
+    assert!(moves.is_empty(), "{moves:?}");
+}
