@@ -531,6 +531,37 @@ fn place(slabs: &mut Slabs, base: &mut Base, bytes: u64, count: usize) -> Vec<Pa
         .collect()
 }
 
+/// Every offset the allocator answers is a multiple of its page's alignment. A KV page at the
+/// 128 KiB the engine states for it (the largest power of two dividing its bytes) takes slots
+/// that all start aligned, as a cell of 31 slabs is a multiple of it; at an alignment of its own
+/// 640 KiB, which does not divide the cell, a run's slots cannot all start aligned, so the page
+/// is left unplaced and no room is counted for it.
+#[test]
+fn every_offset_answered_is_a_multiple_of_its_pages_alignment() {
+    let mut base = celled(3);
+    let mut slabs = Slabs::new(64);
+    let at = |align| Demand {
+        align,
+        ..demand(1, 0, KV, 64)
+    };
+
+    let aligned: Vec<Demand> = (0..2 * 99).map(|_| at(128 * KIB)).collect();
+    for offset in base.run(|| slabs.allocate(&aligned)) {
+        let offset = offset.expect("a page at a power-of-two alignment finds room");
+        assert_eq!(offset % (128 * KIB), 0);
+    }
+
+    let own = Room {
+        arena: 0,
+        bytes: KV,
+        align: KV,
+        enough: 10,
+    };
+    let fit = base.run(|| slabs.room(&[own]))[0];
+    assert_eq!((fit.now, fit.after_moves), (0, 0));
+    assert_eq!(base.run(|| slabs.allocate(&[at(KV)])), [None]);
+}
+
 /// Every size's run is one cell of the arena's largest page, within 1/64 of it: 99 KV pages
 /// (128 KiB left), 992 convolution pages (none left) and 4 checkpoint pages (608 KiB left), each
 /// run starting where a cell starts; the slabs past the last whole cell take no page.
