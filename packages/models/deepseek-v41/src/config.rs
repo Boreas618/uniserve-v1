@@ -1,6 +1,81 @@
-//! The fields of `config.json` the model reads: the checkpoint's text configuration.
+//! The fields of `config.json` the model reads, where DeepSeek-V4.1-Flash publishes them: the
+//! text model's configuration under `text_config` and its weights' encoding under
+//! `quantization_config`. The vision tower's `vision_config` is not this package's.
 
+use hlse::checkpoint::Checkpoint;
+use hlse::{Error, Result};
 use serde::Deserialize;
+
+/// `config.json` as the checkpoint publishes it.
+#[derive(Deserialize)]
+struct Published {
+    text_config: Config,
+    quantization_config: Quantization,
+}
+
+/// How the checkpoint encodes its weights (`quantization_config`): E4M3 projections scaled per
+/// `weight_block_size` block, FP4 routed experts scaled per 32 inputs, every scale an E8M0
+/// exponent. The kernels read exactly this encoding, so another value is refused when
+/// `config.json` is read.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Quantization {
+    pub quant_method: QuantMethod,
+    pub scale_fmt: ScaleFormat,
+    /// The `[output, input]` extents of the block one projection scale covers.
+    pub weight_block_size: [usize; 2],
+    pub expert_dtype: ExpertDtype,
+}
+
+/// The projections' element type: E4M3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuantMethod {
+    Fp8,
+}
+
+/// The scales' encoding: unsigned E8M0 exponents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScaleFormat {
+    Ue8m0,
+}
+
+/// The routed experts' element type: FP4 E2M1, two values to each stored I8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExpertDtype {
+    Fp4,
+}
+
+/// The block of a projection's scale the kernels read.
+const WEIGHT_BLOCK: [usize; 2] = [32, 32];
+
+impl Config {
+    /// The text configuration of `checkpoint`'s `config.json`, after checking that its weights
+    /// are encoded as the kernels read them.
+    ///
+    /// # Errors
+    ///
+    /// No `config.json`, a field missing or of another type, or a quantization the kernels do
+    /// not read.
+    pub fn read(checkpoint: &Checkpoint) -> Result<Self> {
+        Self::parse(&checkpoint.file("config.json")?)
+    }
+
+    /// [`Config::read`] of the bytes of a `config.json`.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let published: Published = serde_json::from_slice(bytes)
+            .map_err(|error| Error::new(format!("config.json: {error}")))?;
+        let block = published.quantization_config.weight_block_size;
+        if block != WEIGHT_BLOCK {
+            return Err(Error::new(format!(
+                "config.json: projections scaled per {block:?} block, the kernels read {WEIGHT_BLOCK:?}"
+            )));
+        }
+
+        Ok(published.text_config)
+    }
+}
 
 /// A DeepSeek-V4.1 checkpoint's text configuration (`DeepseekV41ForCausalLM`'s `text_config`).
 #[derive(Clone, Debug, Deserialize)]
@@ -36,13 +111,11 @@ pub struct Config {
     pub index_topk: usize,
     /// The indexer's first level: the candidate-source layer and the blocks of
     /// `candidate_block_size` entries it keeps, `candidate_topk_blocks` of them.
-    #[serde(default)]
-    pub candidate_source_layer_id: Option<usize>,
+    pub candidate_source_layer_id: usize,
     pub candidate_topk_blocks: usize,
     pub candidate_block_size: usize,
     /// Maximum sequence context supported by the checkpoint.
-    #[serde(default)]
-    pub max_position_embeddings: Option<usize>,
+    pub max_position_embeddings: usize,
 
     pub rope_theta: f32,
     /// The base of the rotary embedding of a layer with entries.
@@ -71,43 +144,22 @@ pub struct Config {
     pub engram_head_dim: usize,
     /// The token that stands for a position before the sequence in an n-gram.
     pub engram_pad_token_id: usize,
+    /// The bound below which each n-gram head's table modulus is the next unused prime.
+    pub engram_vocab_size: usize,
+    /// The ids the tokenizer's vocabulary normalizes to, which the n-gram hashes read.
+    pub engram_compressed_vocab_size: usize,
 
-    /// The DSpark drafter's blocks (weights under `mtp.*`): none for a checkpoint without it.
-    #[serde(default)]
+    /// The DSpark drafter's blocks (weights under `mtp.*`).
     pub num_nextn_predict_layers: usize,
     /// The token that fills a draft block's positions after its anchor (`[anchor, noise, noise]`).
-    #[serde(default = "dspark::noise_token_id")]
     pub dspark_noise_token_id: u32,
     /// The target layers whose input streams the drafter reads.
-    #[serde(default)]
     pub dspark_target_layer_ids: Vec<usize>,
     /// The rank of the drafter's Markov head.
-    #[serde(default = "dspark::markov_rank")]
     pub dspark_markov_rank: usize,
     /// The routed experts of a draft block, and the routes of each token over them.
-    #[serde(default = "dspark::routed_experts")]
     pub dspark_n_routed_experts: usize,
-    #[serde(default = "dspark::experts_per_token")]
     pub dspark_num_experts_per_tok: usize,
-}
-
-/// The DSpark fields' values where the checkpoint states none: the released drafter's.
-mod dspark {
-    pub(super) fn noise_token_id() -> u32 {
-        128_799
-    }
-
-    pub(super) fn markov_rank() -> usize {
-        256
-    }
-
-    pub(super) fn routed_experts() -> usize {
-        128
-    }
-
-    pub(super) fn experts_per_token() -> usize {
-        3
-    }
 }
 
 /// YaRN's frequency interpolation (`rope_scaling`), applied in the layers with entries.
@@ -135,10 +187,9 @@ impl Config {
             .max()
     }
 
-    /// The maximum sequence context indexed by the model (`max_position_embeddings`, defaulting
-    /// to 1,048,576 tokens when omitted).
+    /// The maximum sequence context indexed by the model (`max_position_embeddings`).
     pub fn positions(&self) -> usize {
-        self.max_position_embeddings.unwrap_or(1_048_576)
+        self.max_position_embeddings
     }
 
     /// Whether the checkpoint carries a DSpark drafter (`mtp.*`).
@@ -162,5 +213,57 @@ impl Config {
         let high = if low == high { high + 0.001 } else { high };
 
         (scaling.factor, low, high)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DeepSeek-V4.1-Flash-1017's `config.json` as published.
+    const PUBLISHED: &str = include_str!("../tests/fixtures/config.json");
+
+    fn published() -> serde_json::Value {
+        serde_json::from_str(PUBLISHED).unwrap()
+    }
+
+    fn parse(document: &serde_json::Value) -> Result<Config> {
+        Config::parse(document.to_string().as_bytes())
+    }
+
+    #[test]
+    fn reads_the_text_configuration_of_the_published_config() {
+        let config = Config::parse(PUBLISHED.as_bytes()).unwrap();
+
+        assert_eq!(config.vocab_size, 129_280);
+        assert_eq!(config.num_hidden_layers, 40);
+        assert_eq!(config.engram_layer_ids, [1, 14]);
+        assert_eq!(config.engram_compressed_vocab_size, 99_092);
+        assert_eq!(config.num_nextn_predict_layers, 3);
+        assert_eq!(config.candidate_source_layer_id, 20);
+    }
+
+    #[test]
+    fn refuses_weights_encoded_otherwise_than_the_kernels_read() {
+        let mut blocks = published();
+        blocks["quantization_config"]["weight_block_size"] = serde_json::json!([128, 128]);
+        assert!(parse(&blocks).is_err());
+
+        let mut experts = published();
+        experts["quantization_config"]["expert_dtype"] = serde_json::json!("fp8");
+        assert!(parse(&experts).is_err());
+
+        let mut scales = published();
+        scales["quantization_config"]["scale_fmt"] = serde_json::json!("fp32");
+        assert!(parse(&scales).is_err());
+    }
+
+    #[test]
+    fn refuses_a_text_configuration_not_under_text_config() {
+        let document = published();
+        let mut flat = document["text_config"].clone();
+        flat["quantization_config"] = document["quantization_config"].clone();
+
+        assert!(parse(&flat).is_err());
     }
 }

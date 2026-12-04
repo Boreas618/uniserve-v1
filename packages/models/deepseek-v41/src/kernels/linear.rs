@@ -23,7 +23,7 @@ const BLOCK_LINEAR_SM100: Source = Source::Cuda {
 
 operator! {
     /// Quantizes `x` `[rows, width]` BF16 per 32 channels to E4M3 `codes` `[rows, width]` and
-    /// E8M0 exponent `scales` `[rows, width / 32]` U8.
+    /// E8M0 exponent `scales` `[rows, width / 32]` E8M0.
     Quantize, QuantizeArgs = "quantize" {
         x: read,
         codes: write,
@@ -46,7 +46,7 @@ impl Kernel<Quantize> for QuantizeKernel {
             let expected = rows.next_multiple_of(128) * (width / 32).next_multiple_of(4);
             if !width.is_multiple_of(32)
                 || scales_shape[0] != expected
-                || a.scales.dtype() != DType::U8
+                || a.scales.dtype() != DType::E8m0
             {
                 return Err(Error::new(format!(
                     "quantize pre-swizzled 1D scales mismatch: got {:?} ({}), expected [{expected}] (u8)",
@@ -162,8 +162,8 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
             && depth.is_multiple_of(128)
             && a.out.dtype() == DType::Bf16
             && a.codes.dtype() == DType::Fp8
-            && a.a_scale.dtype() == DType::U8
-            && a.scale.dtype() == DType::U8
+            && a.a_scale.dtype() == DType::E8m0
+            && a.scale.dtype() == DType::E8m0
         {
             let a_pitch = a.codes.width();
             let a_scale_swizzled = a.a_scale.shape().len() == 1;
@@ -599,7 +599,7 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
         let swizzle_scales = out_scales_shape.len() == 1;
         if swizzle_scales {
             let expected = rows.next_multiple_of(128) * (out_pitch / 32).next_multiple_of(4);
-            if out_scales_shape[0] != expected || a.out_scales.dtype() != DType::U8 {
+            if out_scales_shape[0] != expected || a.out_scales.dtype() != DType::E8m0 {
                 return Err(Error::new(format!(
                     "block_linear_quant_sm100 pre-swizzled 1D out_scales mismatch: got {:?} ({}), expected [{expected}] (u8)",
                     out_scales_shape,
@@ -859,7 +859,7 @@ impl Kernel<Bf16Linear> for Bf16LinearKernel {
 operator! {
     /// Bounded SwiGLU fused with per-32 E4M3 quantization: `h = bf16(silu(min(gate, limit)) ·
     /// clamp(up, ±limit))` over `x` `[rows, 2 · width]` into `codes` `[rows, width]` E4M3 and
-    /// `scales` `[rows, width / 32]` U8.
+    /// `scales` `[rows, width / 32]` E8M0.
     SwigluQuant, SwigluQuantArgs = "swiglu_quant" {
         x: read,
         limit: float,
@@ -882,7 +882,7 @@ impl Kernel<SwigluQuant> for SwigluQuantKernel {
             let expected = rows.next_multiple_of(128) * (width / 32).next_multiple_of(4);
             if !width.is_multiple_of(32)
                 || scales_shape[0] != expected
-                || a.scales.dtype() != DType::U8
+                || a.scales.dtype() != DType::E8m0
             {
                 return Err(Error::new(format!(
                     "swiglu_quant pre-swizzled 1D scales mismatch: got {:?} ({}), expected [{expected}] (u8)",
@@ -901,7 +901,7 @@ impl Kernel<SwigluQuant> for SwigluQuantKernel {
             && width.is_multiple_of(32)
             && a.x.dtype() == DType::Bf16
             && a.codes.dtype() == DType::Fp8
-            && a.scales.dtype() == DType::U8
+            && a.scales.dtype() == DType::E8m0
         {
             let n_u4 = rows * (width / 8);
             let module = compute::module(

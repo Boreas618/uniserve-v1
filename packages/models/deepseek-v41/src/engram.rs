@@ -9,12 +9,16 @@
 //! h'_c          = h_c + gate_c · value
 //! ```
 //!
-//! Reuses [`layers::nn::token_history`] and [`layers::nn::chunked_rows`] for step token history
-//! retrieval and multi-chunk table loading while dispatching DeepSeek-V4.1's custom MXFP8 Engram
-//! Triton kernels.
+//! The hash's constants (token map, multipliers, primes) are not stored in the checkpoint: they
+//! are derived when the model loads ([`tables`]). The step's token history comes from
+//! [`layers::nn::token_history`].
 
+pub mod tables;
+
+use hlse::checkpoint::Checkpoint;
 use hlse::compute::{Started, collective};
-use layers::nn::{chunked_rows, token_history};
+use hlse::tensor::Element;
+use layers::nn::token_history;
 use layers::prelude::*;
 
 use crate::config::Config;
@@ -26,10 +30,7 @@ use crate::kernels::{
     start_engram_hash_lookup, start_engram_wkv_publish,
 };
 use crate::linear::BlockScaled;
-
-/// The rows of a table the view stores in one tensor: a larger table is stored as row chunks
-/// `<name>.<k>` of this many rows.
-pub const CHUNK_ROWS: usize = 1 << 24;
+use tables::Tables;
 
 /// The n-gram hashing every engram layer shares.
 pub struct Hashing {
@@ -47,27 +48,26 @@ pub struct Hashing {
 }
 
 impl Hashing {
-    /// The hashing the checkpoint's view states, for `config`'s engram layers.
-    pub fn new(config: &Config, weights: &Weights<'_>) -> Result<Self> {
-        let engram = weights.at("engram");
-        let i32_w = engram.with_dtype(DType::I32);
-        let u32_w = engram.with_dtype(DType::U32);
+    /// The hashing of `config`'s engram layers, its constants derived from `checkpoint`'s
+    /// `tokenizer.json` and `config` ([`Tables::derive`]) and moved to the device.
+    pub fn new(config: &Config, checkpoint: &Checkpoint) -> Result<Self> {
+        let tables = Tables::derive(config, &checkpoint.file("tokenizer.json")?)?;
         let layers = config.engram_layer_ids.len();
         let ngram = config.engram_max_ngram_size;
         let heads = config.engram_n_heads;
+
+        // The hash kernel reads each I64 multiplier as two U32 words, low word first.
+        let words: Vec<u32> = tables
+            .multipliers
+            .iter()
+            .flat_map(|&multiplier| [multiplier as u32, (multiplier >> 32) as u32])
+            .collect();
+
         Ok(Self {
-            map: i32_w
-                .at("token_map")
-                .tensor(&[config.vocab_size], Parallel::None)?,
-            multipliers: u32_w
-                .at("multipliers")
-                .tensor(&[layers, ngram, 2], Parallel::None)?,
-            primes: i32_w
-                .at("primes")
-                .tensor(&[layers, ngram - 1, heads], Parallel::None)?,
-            starts: i32_w
-                .at("offsets")
-                .tensor(&[layers, (ngram - 1) * heads], Parallel::None)?,
+            map: device(&tables.token_map, &[config.vocab_size])?,
+            multipliers: device(&words, &[layers, ngram, 2])?,
+            primes: device(&tables.primes, &[layers, ngram - 1, heads])?,
+            starts: device(&tables.starts, &[layers, (ngram - 1) * heads])?,
             pad: config.engram_pad_token_id,
             ngram,
         })
@@ -127,6 +127,12 @@ impl Hashing {
             && self.primes.dtype() == DType::I32
             && self.starts.dtype() == DType::I32
     }
+}
+
+/// A device tensor of extents `shape` holding `values`, computed on the host at load.
+fn device<T: Element>(values: &[T], shape: &[usize]) -> Result<Tensor> {
+    let host = Tensor::host(values, shape)?;
+    host.to_device(&host)
 }
 
 /// One engram layer on one rank.
@@ -196,14 +202,11 @@ impl Engram {
         };
 
         Ok(Self {
-            table: chunked_rows(
-                &embed.with_dtype(DType::Fp8).at("weight"),
-                rows,
-                head_dim,
-                &held,
-                CHUNK_ROWS,
-            )?,
-            scale: embed.with_dtype(DType::U8).at("scale").select(
+            table: embed
+                .with_dtype(DType::Fp8)
+                .at("weight")
+                .select(&[held.len(), head_dim], &[(0, std::slice::from_ref(&held))])?,
+            scale: embed.with_dtype(DType::E8m0).at("scale").select(
                 &[held.len(), head_dim / 32],
                 &[(0, std::slice::from_ref(&held))],
             )?,
@@ -345,7 +348,7 @@ impl EngramPlan {
                 || engram.wkv_out != wkv_out
                 || engram.table.width() != head_dim
                 || engram.table.dtype() != DType::Fp8
-                || engram.scale.dtype() != DType::U8
+                || engram.scale.dtype() != DType::E8m0
                 || engram.q_weight.dtype() != DType::Bf16
                 || engram.k_weight.dtype() != DType::Bf16
             {
@@ -359,7 +362,7 @@ impl EngramPlan {
         let history = hashing.history()?;
         let lookup_all = Tensor::temporary(&[layers.len() * tokens, wkv_in], DType::Bf16);
         let q_codes = Tensor::temporary(&[tokens, wkv_in], DType::Fp8);
-        let q_scales = Tensor::temporary(&[tokens, wkv_in / 32], DType::U8);
+        let q_scales = Tensor::temporary(&[tokens, wkv_in / 32], DType::E8m0);
         let layer_ids = layers.iter().map(|&(id, _)| id).collect();
         Ok(Some(Self {
             layer_ids,

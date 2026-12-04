@@ -11,6 +11,7 @@ chat.workspace = true
 layers.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+unicode-normalization-alignments.workspace = true
 hlse.workspace = true
 
 [lints]

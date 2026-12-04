@@ -3,7 +3,7 @@
 //!
 //! Layout (`PLANES = 16`, `PLANE_WIDTH = 1216` BF16 = `2,432 B` per plane):
 //! - Planes `0..10`: 40 layers' packed MXFP8 sliding-window keys (4 layers/plane, `272` BF16
-//!   = `544 B` each: `512` E4M3 codes + `16` U8 UE8M0 scales + `16 B` pad).
+//!   = `544 B` each: `512` E4M3 codes + `16` UE8M0 scales + `16 B` pad).
 //! - Planes `10..16`:
 //!   - Ratio-2 sources `s in 0..3` (layers `2, 8, 14`): FP32 `pool_kv` (`1024` BF16) at plane
 //!     `10 + 2*s` offset `0`, FP32 `pool_score` (`1024` BF16) at plane `10 + 2*s + 1` offset `0`.
@@ -319,7 +319,7 @@ impl Attention {
         let total_groups = config.o_groups;
         let o_lora_rank = config.o_lora_rank;
         let fp8 = weights.with_dtype(DType::Fp8);
-        let u8_weights = weights.with_dtype(DType::U8);
+        let scales = weights.with_dtype(DType::E8m0);
 
         let compressor = match (owns, source) {
             (true, Some(source)) => {
@@ -371,8 +371,8 @@ impl Attention {
                     heads: config.index_n_heads,
                     dim: config.index_head_dim,
                     topk: config.index_topk,
-                    is_candidate_source: cand_layer == Some(layer),
-                    uses_candidates: cand_layer.is_some_and(|src| layer > src),
+                    is_candidate_source: cand_layer == layer,
+                    uses_candidates: layer > cand_layer,
                     candidate_topk_blocks: config.candidate_topk_blocks,
                     candidate_block_size: config.candidate_block_size,
                     rank: split.index as usize,
@@ -393,8 +393,8 @@ impl Attention {
         let wq_kv_scale = Weights::concat(
             &[(q_lora_rank + dim) / 32, hidden / 32],
             &[
-                (u8_weights.at("wq_a").at("scale"), whole),
-                (u8_weights.at("wkv").at("scale"), whole),
+                (scales.at("wq_a").at("scale"), whole),
+                (scales.at("wkv").at("scale"), whole),
             ],
         )?;
 
@@ -554,10 +554,10 @@ impl Attention {
         let mut qr_scales = if swizzle_qr_scales {
             Tensor::temporary(
                 &[tokens.next_multiple_of(128) * (self.q_lora_rank / 32).next_multiple_of(4)],
-                DType::U8,
+                DType::E8m0,
             )
         } else {
-            Tensor::temporary(&[tokens, self.q_lora_rank / 32], DType::U8)
+            Tensor::temporary(&[tokens, self.q_lora_rank / 32], DType::E8m0)
         };
         let fused_query = {
             let mut planes = batch.planes.borrow_mut();
@@ -695,7 +695,7 @@ impl Attention {
             })?;
         }
         let mut att_codes = Tensor::temporary(&[tokens, heads * dim], DType::Fp8);
-        let mut att_scales = Tensor::temporary(&[tokens, heads * dim / 32], DType::U8);
+        let mut att_scales = Tensor::temporary(&[tokens, heads * dim / 32], DType::E8m0);
         {
             let planes = batch.planes.borrow();
             let win_plane = &planes[self.rows.win_plane];
@@ -1010,10 +1010,10 @@ impl Indexer {
                 let mut sliced = if out_swizzled {
                     Tensor::temporary(
                         &[shard_len.next_multiple_of(128) * k_sf.next_multiple_of(4)],
-                        DType::U8,
+                        DType::E8m0,
                     )
                 } else {
-                    Tensor::temporary(&[shard_len, k_sf], DType::U8)
+                    Tensor::temporary(&[shard_len, k_sf], DType::E8m0)
                 };
                 call::<SliceSwizzledScales>(SliceSwizzledScalesArgs {
                     src: qr_scales,
@@ -1037,7 +1037,7 @@ impl Indexer {
             .forward_quantized(qr_codes_s, qr_scales_s, 1, DType::Bf16)?
             .reshape(&[shard_len, self.heads, self.dim])?;
         let mut q_codes = Tensor::temporary(&[shard_len, self.heads, self.dim], DType::Fp8);
-        let mut q_scales = Tensor::temporary(&[shard_len, self.heads, self.dim / 32], DType::U8);
+        let mut q_scales = Tensor::temporary(&[shard_len, self.heads, self.dim / 32], DType::E8m0);
         call::<RopeHeadsIndex>(RopeHeadsIndexArgs {
             x: &idx_query,
             positions: pos_s,

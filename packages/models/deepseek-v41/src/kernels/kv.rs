@@ -573,7 +573,7 @@ fn fused_split_serves(a: &SplitQKvNormCommitArgs<'_>) -> Result<bool> {
         && a.rotation.freq.len() == 32
         && a.q_kv.dtype() == DType::Bf16
         && a.qr_codes.dtype() == DType::Fp8
-        && a.qr_scales.dtype() == DType::U8
+        && a.qr_scales.dtype() == DType::E8m0
         && a.projections.dtype() == DType::F32)
 }
 
@@ -646,7 +646,7 @@ impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
         }
 
         let mut key_codes = Tensor::temporary(&[tokens, kv_dim], DType::Fp8);
-        let mut key_scales = Tensor::temporary(&[tokens, kv_dim / 32], DType::U8);
+        let mut key_scales = Tensor::temporary(&[tokens, kv_dim / 32], DType::E8m0);
         SplitQKvNormKernel.launch(SplitQKvNormArgs {
             q_kv: a.q_kv,
             q_norm: a.q_norm,

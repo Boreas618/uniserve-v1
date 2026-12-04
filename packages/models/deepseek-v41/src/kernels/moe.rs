@@ -490,7 +490,7 @@ fn launch_sm100_expert_up(
 
     let grid_blocks = (grouping.tiles * wide_tiles).clamp(1, max_ctas);
     let mut g_codes = Tensor::temporary(&[grouping.capacity, depth], DType::Fp8);
-    let mut g_scales = Tensor::temporary(&[grouping.capacity, depth / 32], DType::U8);
+    let mut g_scales = Tensor::temporary(&[grouping.capacity, depth / 32], DType::E8m0);
     let mut args = [
         Arg::Read(codes),
         Arg::Read(scales),
@@ -658,7 +658,7 @@ impl Kernel<RoutedExperts> for RoutedExpertsKernel {
             Tensor::temporary(&[routed_record_len(tokens, top, held) - slots], DType::I32);
         let mut permuted = Tensor::temporary(&[slots], DType::I32);
         let mut h = Tensor::temporary(&[8 * ctas, 640], DType::Fp8);
-        let mut h_scales = Tensor::temporary(&[(8 * ctas).next_multiple_of(128) * 20], DType::U8);
+        let mut h_scales = Tensor::temporary(&[(8 * ctas).next_multiple_of(128) * 20], DType::E8m0);
 
         let module = compute::module(ROUTED_MOE, &[("kernel", Value::Text("routed_experts"))])?;
         let mut args = [
@@ -970,9 +970,9 @@ impl Kernel<SharedUpSwigluQuant> for SharedUpSwigluQuantKernel {
         let swizzle_scales = a.h_scales.shape().len() == 1;
         if swizzle_scales {
             let expected = rows.next_multiple_of(128) * (inter / 32).next_multiple_of(4);
-            if a.h_scales.len() != expected || a.h_scales.dtype() != DType::U8 {
+            if a.h_scales.len() != expected || a.h_scales.dtype() != DType::E8m0 {
                 return Err(Error::new(format!(
-                    "shared_up_swiglu_quant_sm100: 1D swizzled h_scales shape {:?} ({}), expected [{expected}] (u8)",
+                    "shared_up_swiglu_quant_sm100: 1D swizzled h_scales shape {:?} ({}), expected [{expected}] (e8m0)",
                     a.h_scales.shape(),
                     a.h_scales.dtype().name(),
                 )));

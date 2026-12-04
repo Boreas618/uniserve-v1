@@ -147,15 +147,15 @@ pub(crate) fn shared_is_overlapped(
         && inter.is_multiple_of(64)
         && matches!(top, 3 | 6)
         && x_codes.dtype() == DType::Fp8
-        && x_scales.dtype() == DType::U8
+        && x_scales.dtype() == DType::E8m0
         && x_codes.len() == tokens
         && x_codes.width() == hidden
         && x_scales.len() == tokens
         && x_scales.width() == hidden / 32
         && up_weight.dtype() == DType::Fp8
-        && up_scale.dtype() == DType::U8
+        && up_scale.dtype() == DType::E8m0
         && down_weight.dtype() == DType::Fp8
-        && down_scale.dtype() == DType::U8
+        && down_scale.dtype() == DType::E8m0
         && up_weight.len() == 2 * inter
         && up_weight.width() == hidden
         && up_scale.len() == (2 * inter) / 32
@@ -187,7 +187,7 @@ pub(crate) fn shared_down_is_overlapped(
         && inter.is_multiple_of(64)
         && matches!(top, 3 | 6)
         && down_weight.dtype() == DType::Fp8
-        && down_scale.dtype() == DType::U8
+        && down_scale.dtype() == DType::E8m0
         && down_weight.len() == hidden
         && down_weight.width() == inter
         && down_scale.len() == hidden / 32

@@ -498,7 +498,7 @@ impl Kernel<EngramLookup> for EngramLookupKernel {
             && dim.is_multiple_of(32)
             && a.hashes.dtype() == DType::I32
             && a.table.dtype() == DType::Fp8
-            && a.scale.dtype() == DType::U8
+            && a.scale.dtype() == DType::E8m0
             && a.out.dtype() == DType::Bf16
         {
             let module = compute::module(

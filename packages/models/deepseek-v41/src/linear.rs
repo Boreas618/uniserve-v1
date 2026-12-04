@@ -19,11 +19,11 @@ use crate::kernels::{
 };
 
 /// Quantizes `x` `[rows, width]` BF16 to E4M3 codes `[rows, width]` and E8M0 exponent scales
-/// `[rows, width / 32]` U8, once per shared activation tensor.
+/// `[rows, width / 32]` E8M0, once per shared activation tensor.
 pub fn quantize(x: &Tensor) -> Result<(Tensor, Tensor)> {
     let (rows, width) = (x.len(), x.width());
     let mut codes = Tensor::temporary(&[rows, width], DType::Fp8);
-    let mut scales = Tensor::temporary(&[rows, width / 32], DType::U8);
+    let mut scales = Tensor::temporary(&[rows, width / 32], DType::E8m0);
 
     call::<Quantize>(QuantizeArgs {
         x,
@@ -46,10 +46,10 @@ pub fn quantize_swizzled(x: &Tensor) -> Result<(Tensor, Tensor)> {
     let mut scales = if use_swz {
         Tensor::temporary(
             &[rows.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
-            DType::U8,
+            DType::E8m0,
         )
     } else {
-        Tensor::temporary(&[rows, width / 32], DType::U8)
+        Tensor::temporary(&[rows, width / 32], DType::E8m0)
     };
     call::<Quantize>(QuantizeArgs {
         x,
@@ -67,7 +67,7 @@ pub struct BlockScaled {
     scale: Option<Tensor>,
     /// `scale` as the MXFP8 product reads it without arranging it per call, one row per weight
     /// row in the 128x4 scale atom ([`Mxfp8Gemm::WEIGHT_SCALES`], `[ceil128(out) · ceil4(in /
-    /// 32)]` U8), arranged once as the weight loads: the single-group products of more rows than
+    /// 32)]` E8M0), arranged once as the weight loads: the single-group products of more rows than
     /// `BlockLinear` serves read it. `None` for a map read by its caller (`from_parts`).
     product_scale: Option<Tensor>,
     /// Whether the output is this rank's partial sum, which the group adds.
@@ -83,7 +83,7 @@ impl BlockScaled {
         parallel: Parallel,
     ) -> Result<Self> {
         let weight = weights.at("weight").tensor(&[output, input], parallel)?;
-        let scales = weights.with_dtype(DType::U8).at("scale");
+        let scales = weights.with_dtype(DType::E8m0).at("scale");
         let (scale, product_scale) = match weight.dtype() {
             DType::Fp8 => {
                 let scale = scales.tensor(&[output / 32, input / 32], parallel)?;
@@ -168,10 +168,10 @@ impl BlockScaled {
             let mut out_scales = if swizzle_scales {
                 Tensor::temporary(
                     &[rows.next_multiple_of(128) * (self.features() / 32).next_multiple_of(4)],
-                    DType::U8,
+                    DType::E8m0,
                 )
             } else {
-                Tensor::temporary(&[rows, self.features() / 32], DType::U8)
+                Tensor::temporary(&[rows, self.features() / 32], DType::E8m0)
             };
             call::<BlockLinearQuant>(BlockLinearQuantArgs {
                 codes,
@@ -236,7 +236,7 @@ impl BlockScaled {
             && depth == 2048
             && scale_layout_ok
             && codes.dtype() == DType::Fp8
-            && a_scale.dtype() == DType::U8
+            && a_scale.dtype() == DType::E8m0
             && scale.len() == self.features() / 32
             && is_sm100()?
             && lamport_publish_fits(axis, rows)?

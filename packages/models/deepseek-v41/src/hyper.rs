@@ -266,10 +266,10 @@ impl Streams {
             let mut scales = if swizzle_scales {
                 Tensor::temporary(
                     &[tokens.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
-                    DType::U8,
+                    DType::E8m0,
                 )
             } else {
-                Tensor::temporary(&[tokens, width / 32], DType::U8)
+                Tensor::temporary(&[tokens, width / 32], DType::E8m0)
             };
             // The first sublayer has no spread and reads the first stream alone.
             call::<HcReduceNormQuant>(HcReduceNormQuantArgs {
@@ -342,10 +342,10 @@ impl Streams {
             let mut scales = if swizzle_scales {
                 Tensor::temporary(
                     &[tokens.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
-                    DType::U8,
+                    DType::E8m0,
                 )
             } else {
-                Tensor::temporary(&[tokens, width / 32], DType::U8)
+                Tensor::temporary(&[tokens, width / 32], DType::E8m0)
             };
             call::<HcPostReduceNormQuant>(HcPostReduceNormQuantArgs {
                 f: f_bf16,
@@ -424,10 +424,10 @@ impl Streams {
             let mut scales = if swizzle_scales {
                 Tensor::temporary(
                     &[tokens.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
-                    DType::U8,
+                    DType::E8m0,
                 )
             } else {
-                Tensor::temporary(&[tokens, width / 32], DType::U8)
+                Tensor::temporary(&[tokens, width / 32], DType::E8m0)
             };
             call::<AllReduceHcPostReduceNormQuant>(AllReduceHcPostReduceNormQuantArgs {
                 axis: Axis::Tensor.code() as usize,

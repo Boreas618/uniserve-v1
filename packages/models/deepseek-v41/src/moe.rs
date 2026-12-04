@@ -43,12 +43,13 @@ pub struct Experts {
     gate: Tensor,
     /// `[experts]` FP32: each expert's bias in the choice of experts, not in their weights.
     bias: Tensor,
-    /// `[held, 2 · inter_local, hidden / 2]` U8: each held expert's FP4 `w1` rows, then its
-    /// `w3` rows; and their UE8M0 scales ([`up_gate_scales`]): `[held, 2 · inter_local,
-    /// hidden / 32]` in the checkpoint's order, or, where the native `ExpertUp` reads them, the
-    /// 512-byte `tcgen05.cp` slabs `[held, tiles, hidden / 128, 512]` the load arranges once.
+    /// `[held, 2 · inter_local, hidden / 2]` I8, the checkpoint's FP4 pairs: each held expert's
+    /// FP4 `w1` rows, then its `w3` rows; and their UE8M0 scales ([`up_gate_scales`]):
+    /// `[held, 2 · inter_local, hidden / 32]` in the checkpoint's order, or, where the native
+    /// `ExpertUp` reads them, the 512-byte `tcgen05.cp` slabs `[held, tiles, hidden / 128, 512]`
+    /// the load arranges once.
     up_gate: (Tensor, Tensor),
-    /// `[held, hidden, inter_local / 2]` U8 and `[held, hidden, inter_local / 32]`.
+    /// `[held, hidden, inter_local / 2]` I8 and `[held, hidden, inter_local / 32]`.
     down: (Tensor, Tensor),
     /// The shared expert's `[w1 | w3]` and `w2`, sharded identically to the routed experts.
     shared_up_gate: BlockScaled,
@@ -216,7 +217,11 @@ impl Experts {
             .at("bias")
             .tensor(&[experts], Parallel::None)?;
 
-        let routed = weights.with_dtype(DType::U8).at("experts");
+        // The routed experts' weights are FP4 E2M1 pairs the checkpoint stores as I8
+        // (`quantization_config.expert_dtype`, which `Config` requires to be `fp4`), each block of
+        // 32 scaled by an E8M0 exponent.
+        let routed = weights.with_dtype(DType::I8).at("experts");
+        let routed_scales = weights.with_dtype(DType::E8m0).at("experts");
         let (up_gate, down) = if tp_intermediate {
             let row_slice = split.range(intermediate);
             let col_w_slice = split.range(intermediate / 2);
@@ -237,7 +242,7 @@ impl Experts {
                         &[count * 2 * inter_local, hidden / 2],
                     )?
                     .reshape(&[count, 2 * inter_local, hidden / 2])?,
-                    up_gate_scales(&routed, &held, row_slice.clone(), hidden)?,
+                    up_gate_scales(&routed_scales, &held, row_slice.clone(), hidden)?,
                 ),
                 (
                     stack_selected(
@@ -250,7 +255,7 @@ impl Experts {
                     )?
                     .reshape(&[count, hidden, inter_local / 2])?,
                     stack_selected(
-                        &routed,
+                        &routed_scales,
                         &held,
                         &["w2"],
                         "scale",
@@ -273,7 +278,7 @@ impl Experts {
                         &[count * 2 * inter_local, hidden / 2],
                     )?
                     .reshape(&[count, 2 * inter_local, hidden / 2])?,
-                    up_gate_scales(&routed, &held, 0..inter_local, hidden)?,
+                    up_gate_scales(&routed_scales, &held, 0..inter_local, hidden)?,
                 ),
                 (
                     stack_selected(
@@ -286,7 +291,7 @@ impl Experts {
                     )?
                     .reshape(&[count, hidden, inter_local / 2])?,
                     stack_selected(
-                        &routed,
+                        &routed_scales,
                         &held,
                         &["w2"],
                         "scale",
@@ -303,7 +308,7 @@ impl Experts {
         // single all-reduce per layer.
         let shared = weights.at("shared_experts");
         let shared_fp8 = shared.with_dtype(DType::Fp8);
-        let shared_u8 = shared.with_dtype(DType::U8);
+        let shared_scale_weights = shared.with_dtype(DType::E8m0);
         if !intermediate.is_multiple_of(parts) || !(intermediate / 32).is_multiple_of(parts) {
             return Err(Error::new(format!(
                 "shared expert intermediate {intermediate} over {parts} ranks"
@@ -324,8 +329,14 @@ impl Experts {
         let shared_up_scale = Weights::concat(
             &[2 * shared_scales.len(), hidden / 32],
             &[
-                (shared_u8.at("w1").at("scale"), shared_s_sel.as_slice()),
-                (shared_u8.at("w3").at("scale"), shared_s_sel.as_slice()),
+                (
+                    shared_scale_weights.at("w1").at("scale"),
+                    shared_s_sel.as_slice(),
+                ),
+                (
+                    shared_scale_weights.at("w3").at("scale"),
+                    shared_s_sel.as_slice(),
+                ),
             ],
         )?;
         let row = match parts {
@@ -475,10 +486,10 @@ impl Experts {
             if use_down_accum && !overlap_shared_down {
                 Tensor::temporary(
                     &[tokens.next_multiple_of(128) * (shared_inter / 32).next_multiple_of(4)],
-                    DType::U8,
+                    DType::E8m0,
                 )
             } else {
-                Tensor::temporary(&[tokens, shared_inter / 32], DType::U8)
+                Tensor::temporary(&[tokens, shared_inter / 32], DType::E8m0)
             }
         };
 
@@ -577,7 +588,7 @@ impl Experts {
 
             let (sh_codes, sh_scales, shared_out) = shared_buffers.insert((
                 Tensor::temporary(&[tokens, shared_inter], DType::Fp8),
-                Tensor::temporary(&[tokens, shared_inter / 32], DType::U8),
+                Tensor::temporary(&[tokens, shared_inter / 32], DType::E8m0),
                 Tensor::temporary(&[tokens, hidden], DType::F32),
             ));
             shared_started = Some(start_shared_expert(SharedOverlapArgs {
@@ -778,7 +789,7 @@ impl Experts {
         }
 
         let mut h_codes = Tensor::temporary(&[grouping.capacity, intermediate], DType::Fp8);
-        let mut h_scales = Tensor::temporary(&[grouping.capacity, intermediate / 32], DType::U8);
+        let mut h_scales = Tensor::temporary(&[grouping.capacity, intermediate / 32], DType::E8m0);
         let mut work_ctr = up_work_ctr.unwrap_or_else(|| Tensor::temporary(&[1], DType::U32));
         call::<ExpertUp>(ExpertUpArgs {
             codes: x_codes,
@@ -897,7 +908,8 @@ impl Experts {
                 Some(ready) => ready,
                 None => {
                     let mut sh_codes = Tensor::temporary(&[tokens, shared_inter], DType::Fp8);
-                    let mut sh_scales = Tensor::temporary(&[tokens, shared_inter / 32], DType::U8);
+                    let mut sh_scales =
+                        Tensor::temporary(&[tokens, shared_inter / 32], DType::E8m0);
                     call::<SharedUpSwigluQuant>(SharedUpSwigluQuantArgs {
                         codes: x_codes,
                         scales: x_scales,
@@ -987,7 +999,7 @@ impl Experts {
             .forward_quantized(x_codes, x_scales, 1, DType::Bf16)?;
         let width = up_gate.width() / 2;
         let mut h_codes = Tensor::temporary(&[x_codes.len(), width], DType::Fp8);
-        let mut h_scales = Tensor::temporary(&[x_codes.len(), width / 32], DType::U8);
+        let mut h_scales = Tensor::temporary(&[x_codes.len(), width / 32], DType::E8m0);
 
         call::<SwigluQuant>(SwigluQuantArgs {
             x: &up_gate,

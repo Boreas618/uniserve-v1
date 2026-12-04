@@ -312,7 +312,7 @@ impl Kernel<RopeHeadsIndex> for RopeHeadsIndexKernel {
             && a.rotation.freq.len() == 32
             && a.x.dtype() == DType::Bf16
             && a.q_codes.dtype() == DType::Fp8
-            && a.q_scales.dtype() == DType::U8
+            && a.q_scales.dtype() == DType::E8m0
         {
             let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
             let module = compute::module(
@@ -458,9 +458,9 @@ impl Kernel<SplitQKvNorm> for SplitQKvNormKernel {
             && a.positions.dtype() == DType::I32
             && a.rotation.freq.dtype() == DType::F32
             && a.qr_codes.dtype() == DType::Fp8
-            && a.qr_scales.dtype() == DType::U8
+            && a.qr_scales.dtype() == DType::E8m0
             && a.key_codes.dtype() == DType::Fp8
-            && a.key_scales.dtype() == DType::U8
+            && a.key_scales.dtype() == DType::E8m0
         {
             let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
             let module = compute::module(

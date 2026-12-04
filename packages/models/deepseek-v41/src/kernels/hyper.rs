@@ -490,9 +490,9 @@ impl Kernel<HcReduceNormQuant> for HcReduceNormQuantKernel {
             let expected = tokens
                 .next_multiple_of(128)
                 .saturating_mul((width / 32).next_multiple_of(4));
-            if a.scales.len() != expected || a.scales.dtype() != DType::U8 {
+            if a.scales.len() != expected || a.scales.dtype() != DType::E8m0 {
                 return Err(Error::new(format!(
-                    "hc_reduce_norm_quant: 1D swizzled scales shape {:?} ({:?}), expected [{expected}] U8",
+                    "hc_reduce_norm_quant: 1D swizzled scales shape {:?} ({:?}), expected [{expected}] E8M0",
                     a.scales.shape(),
                     a.scales.dtype()
                 )));
@@ -654,9 +654,9 @@ impl Kernel<HcPostReduceNormQuant> for HcPostReduceNormQuantKernel {
             let expected = tokens
                 .next_multiple_of(128)
                 .saturating_mul((width / 32).next_multiple_of(4));
-            if a.scales.len() != expected || a.scales.dtype() != DType::U8 {
+            if a.scales.len() != expected || a.scales.dtype() != DType::E8m0 {
                 return Err(Error::new(format!(
-                    "hc_post_reduce_norm_quant: 1D swizzled scales shape {:?} ({:?}), expected [{expected}] U8",
+                    "hc_post_reduce_norm_quant: 1D swizzled scales shape {:?} ({:?}), expected [{expected}] E8M0",
                     a.scales.shape(),
                     a.scales.dtype()
                 )));
@@ -801,9 +801,9 @@ impl Kernel<AllReduceHcPostReduceNormQuant> for AllReduceHcPostReduceNormQuantKe
             let expected = tokens
                 .next_multiple_of(128)
                 .saturating_mul((width / 32).next_multiple_of(4));
-            if a.scales.len() != expected || a.scales.dtype() != DType::U8 {
+            if a.scales.len() != expected || a.scales.dtype() != DType::E8m0 {
                 return Err(Error::new(format!(
-                    "all_reduce_hc_post_reduce_norm_quant: 1D swizzled scales shape {:?} ({:?}), expected [{expected}] U8",
+                    "all_reduce_hc_post_reduce_norm_quant: 1D swizzled scales shape {:?} ({:?}), expected [{expected}] E8M0",
                     a.scales.shape(),
                     a.scales.dtype()
                 )));
@@ -820,7 +820,7 @@ impl Kernel<AllReduceHcPostReduceNormQuant> for AllReduceHcPostReduceNormQuantKe
             && a.h_out.dtype() == DType::Bf16
             && a.x_out.dtype() == DType::Bf16
             && a.codes.dtype() == DType::Fp8
-            && a.scales.dtype() == DType::U8;
+            && a.scales.dtype() == DType::E8m0;
 
         let routed = routed_args("all_reduce_hc_post_reduce_norm_quant", a.f, a.routes, a.top)?;
         let buffers = LamportBuffers::reserve(axis)?;
