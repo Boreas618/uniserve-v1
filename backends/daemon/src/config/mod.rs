@@ -533,7 +533,9 @@ pub struct UpdateConfig {
     /// How the requests an epoch's switch migrates continue on the target: `keep`, finding
     /// their committed blocks by their keys, or `recompute`, computing their state again.
     pub in_flight: InFlight,
-    /// What the previous epoch keeps while the new one is on trial.
+    /// What the previous epoch keeps while the new one is on trial. An epoch update's targets
+    /// settle only once the previous epoch's processes exited, so an epoch update refuses
+    /// `parked` (`crate::leader::updates::beside_refusal`): the default keeps the weights alone.
     pub previous_epoch: PreviousEpoch,
     /// How much longer than before the change a serving scheduler's step
     /// may take while the next image prepares, as a fraction (`0.1` for
@@ -558,11 +560,11 @@ pub struct UpdateConfig {
     /// as migratable: it bounds the time two epochs share each GPU.
     pub drain_s: f64,
     /// The fraction of the new requests of the replicas an epoch update moves that its targets
-    /// take while the previous epoch serves the rest beside them, in `[0, 1]`: `1` routes every
-    /// new request to the targets once they serve, and the previous epoch drains; below it the
-    /// previous epoch serves on into the trial, until a steer of the update makes the share
-    /// whole or the update commits (`hlse_core::updater::EpochPlan::share`). A generation's
-    /// update moves every request at once and refuses a share below `1`.
+    /// take, in `[0, 1]`: `1` routes every new request to the targets once they serve, and the
+    /// previous epoch drains (`hlse_core::updater::EpochPlan::share`). Every update refuses a
+    /// share below `1`: a generation's update moves every request at once, and an epoch
+    /// update's targets settle only once the previous epoch's processes exited, which a previous
+    /// epoch that serves on beside them never does (`crate::leader::updates::beside_refusal`).
     pub share: f64,
     /// A directory the leader's daemon records its trace of convergence in: every input its
     /// updater and the deployment's revisions act on, with what it sent and the state it left,
@@ -592,7 +594,7 @@ impl Default for UpdateConfig {
         Self {
             trial: TRIAL,
             in_flight: InFlight::Keep,
-            previous_epoch: PreviousEpoch::Parked,
+            previous_epoch: PreviousEpoch::Weights,
             transfer_slowdown: None,
             baseline: BASELINE,
             baseline_batches: BASELINE_BATCHES,

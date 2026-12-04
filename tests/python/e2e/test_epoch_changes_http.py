@@ -6,30 +6,32 @@ when it commits by itself, or until a fault on trial rolls it back.
 Qwen3-MoE streams a long greedy count. While it streams, ``hlse
 serve`` run again changes what only a new epoch executes: the target's engines
 start beside the serving ones on the same GPUs, open their sessions with the
-host's buffer pool, map the weights they share and park. The switch then lets
-both epochs step: the target is promoted and
-admits every new request, and the serving engines drain beside it, stepping
-their running requests until each ends or the drain's deadline
-(``update_config.drain_s``) ends it as migratable, its blocks committed under
-their keys, the partial last one too. The daemon submits it again to the
-target with the tokens it generated. The client reads one uninterrupted
+host's buffer pool, map the weights they share and park. At the switch the
+target is promoted and holds every new request, and the serving engines
+drain, stepping their running requests until each ends or the drain's
+deadline (``update_config.drain_s``) ends it as migratable, its blocks
+committed under their keys, the partial last one too. Once the serving
+engines' processes exited, the target instantiates its graphs, creates its KV
+cache and admits; the daemon submits the migrated request again to the target
+with the tokens it generated. The client reads one uninterrupted
 stream, equal to the count the committed epoch decodes for the same request
 alone, with the same usage.
 
 - A change of the engine alone keeps the layout: the two epochs name the
   same regions, so every block the serving epoch committed is a hit of the
   target at once, on the device; the request that migrates pays one admission
-  and the clone of its partial last block. The commit releases the previous
-  epoch: its engine's process exits and the quotas reserve the committed
-  epoch alone. The deployment runs on one GPU, as two schedulers sharing
-  their experts (``data_parallel_size = 2`` with expert parallelism), or as
+  and the clone of its partial last block. The previous epoch's engine exits
+  at the switch and keeps its weights for the trial; the commit releases
+  them, and the quotas reserve the committed epoch alone. The deployment runs
+  on one GPU, as two schedulers sharing their experts
+  (``data_parallel_size = 2`` with expert parallelism), or as
   attention and expert workers exchanging through DeepEP.
 - A change of the request slots (``max_running_requests``) is another
-  layout (``shrink``): the target opens regions of its own, the serving
-  engines give their device memory back as their requests end, and the
-  target grows into it, so no segment is ever held by both epochs. A cached
-  prompt reaches the target through the host tier, where the write policy
-  stored its blocks.
+  layout (``shrink``): the target opens regions of its own, creates its KV
+  cache in the memory the serving engines freed once they exited, and grows
+  into the rest at the commit, so no segment is ever held by both epochs. A
+  cached prompt reaches the target through the host tier, where the write
+  policy stored its blocks.
 - A change of the model's files keeps the layout and changes every key: the
   target loads its weights beside the serving epoch's and reads none of its
   blocks; the commit leaves its weights alone on the GPU, and a rollback,
@@ -704,22 +706,21 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
             assert trial.epoch != serving
             assert trial.update["shrink"] is False, trial.update
 
-            # The target serves on trial beside the parked previous epoch,
-            # whose main process still runs. Both epochs share each GPU's
-            # quota: the weights and the segments of the regions both name
-            # are reserved once, held by both, beside each epoch's graph
-            # pool and process.
-            assert engines_before <= updates.running_engine_pids(server), (
+            # The target serves on trial once the previous epoch drained
+            # and its processes exited: the target settles its memory only
+            # then. The previous epoch keeps its weights for the trial
+            # (``update_config.previous_epoch`` defaults to ``weights``), so
+            # the weights and the segments of the regions both name are
+            # reserved once, held by both, and only the target's process
+            # and graph pool remain.
+            assert not engines_before & updates.running_engine_pids(server), (
                 engines_before
             )
             quotas = _quotas(server, trial.began)
             both = (serving, trial.epoch)
             assert _epochs_of(quotas, "weights") == {both}, quotas
             assert both in _epochs_of(quotas, "cache_segment"), quotas
-            assert _epochs_of(quotas, "process") == {
-                (serving,),
-                (trial.epoch,),
-            }
+            assert _epochs_of(quotas, "process") == {(trial.epoch,)}, quotas
 
             # The trial ends while the count streams on the target.
             streaming.wait_for(streaming.marked + 64)
@@ -880,9 +881,9 @@ def test_a_change_of_layout_moves_device_memory_and_reaches_the_host_tier(
     deployments: Deployments,
 ):
     """A change of the request slots is another layout. The target opens
-    regions of its own; the serving engines give their device memory back as
-    their requests end or migrate, and the target grows into it, segment by
-    segment, so no segment is held by the two epochs at once (R10). The
+    regions of its own and creates its KV cache in the device memory the
+    serving engines freed once they drained and exited, so no segment is held
+    by the two epochs at once (R10). The
     streaming request migrates at the drain's deadline and computes on the
     target what it reaches through the host tier. A prompt the serving epoch
     cached is found as deep as before, every block of it loaded from the host
@@ -903,8 +904,9 @@ def test_a_change_of_layout_moves_device_memory_and_reaches_the_host_tier(
             assert trial.update["shrink"] is True, trial.update
 
             # The two layouts' device memory is never in two regions: no
-            # segment is reserved for both epochs, the drained epoch holds
-            # fewer than it did, and the target holds the rest.
+            # segment is reserved for both epochs, the drained epoch, whose
+            # processes exited, holds fewer than it did, and the target holds
+            # the rest.
             quotas = _quotas(server, trial.began)
             assert (serving, trial.epoch) not in _epochs_of(
                 quotas, "cache_segment"
@@ -1193,8 +1195,7 @@ def _last_update(server: Server) -> dict[str, Any]:
     [
         # The target serves without the predecessor's weights of the
         # changed files: they are loaded, not mapped.
-        pytest.param("parked", "commit", marks=pytest.mark.missing_state),
-        ("parked", "rollback"),
+        pytest.param("weights", "commit", marks=pytest.mark.missing_state),
         ("weights", "rollback"),
         ("host", "rollback"),
     ],
@@ -1213,9 +1214,9 @@ def test_a_change_of_model_files_loads_the_targets_weights(
     on the target. The target responds with its weights, as its
     checkpoint served alone responds (:func:`_numerics`). The commit leaves
     its weights alone on the GPU; a rollback, which the loss of the target's
-    main process causes, responds as before on the previous epoch: parked,
-    started again on the weights it kept on the GPU, or on the weights it
-    kept in host storage, which return to the GPU first.
+    main process causes, responds as before on the previous epoch, started
+    again on the weights it kept on the GPU, or on the weights it kept in
+    host storage, which return to the GPU first.
     """  # noqa: D205
     change = _model_change()
     target = _numerics_alone(deployments, WEIGHTS_SHARE, change)
