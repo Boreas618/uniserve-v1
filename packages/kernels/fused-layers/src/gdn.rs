@@ -1,6 +1,7 @@
-//! A gated delta + routed experts layer step over hyper-connected streams on one of four ranks of
-//! a tensor split, as a chain of native CUDA kernels (`kernels/gdn/chain.cu`), and the packing of
-//! its weights at open (`kernels/gdn/pack.cu`).
+//! A gated delta + routed experts layer step over hyper-connected streams on one rank of a tensor
+//! split, as a chain of native CUDA kernels (`kernels/gdn/chain.cu`), and the packing of its
+//! weights at open (`kernels/gdn/pack.cu`), both built once for each rank shape the layer runs at
+//! ([`DeltaShape`]: the ranks, and a rank's key heads, value heads and expert columns).
 //!
 //! The chain's kernels hand over through programmatic dependent launch and perform both of the
 //! layer's all-reduces themselves, through the layer's symmetric buffer on the tensor axis
@@ -9,50 +10,80 @@
 //! stream; the state writes run in it after the routed block's read of the streams.
 //!
 //! The kernels are written for this shape of the layer on each rank: four residual streams of
-//! 2560 and a stream gate of rank 320; 4 key heads and 12 value heads of 128, a convolution of
-//! width 4; 512 experts of which 10 are routed a token, 160 of each expert's intermediate
-//! columns and 160 of the shared expert's; NVFP4 experts; up to 256 tokens a step in requests of
-//! 1 to 4 positions. A call of another shape is refused.
+//! 2560 and a stream gate of rank 320; the shape's key and value heads of 128, a convolution of
+//! width 4; 512 experts of which 10 are routed a token, the shape's columns of each expert's
+//! intermediate width and of the shared expert's; NVFP4 experts; up to 256 tokens a step in
+//! requests of 1 to 4 positions. A call of another shape is refused.
 
-use hlse::compute::{self, Arg, Grid, Source, collective};
+use hlse::compute::{self, Arg, Grid, Module, Source, Value, collective};
 use hlse::context::{self, Field};
 use hlse::kernel::Kernel;
 use hlse::mesh::Axis;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
 use layers::ops::{
-    GatedDeltaMoe, GatedDeltaMoeArgs, GatedDeltaMoePack, GatedDeltaMoePackArgs, MATRICES, WINDOW,
+    DeltaShape, GatedDeltaMoe, GatedDeltaMoeArgs, GatedDeltaMoePack, GatedDeltaMoePackArgs,
+    MATRICES, WINDOW,
 };
 
 /// The residual streams and their width, the stream gate's rank.
 const STREAMS: usize = 4;
 const HIDDEN: usize = 2560;
 const RANK: usize = 320;
-/// The rank's convolution channels (4 query, 4 key, 12 value heads of 128), value width, value
-/// heads, head width and the convolution's width.
-const CHANNELS: usize = 2560;
-const VALUES: usize = 1536;
-const VALUE_HEADS: usize = 12;
+/// A head's width and the convolution's width.
 const HEAD: usize = 128;
 const WIDTH: usize = 4;
-/// The routed experts, the rank's columns of each expert's and of the shared expert's width.
+/// The routed experts.
 const EXPERTS: usize = 512;
-const COLUMNS: usize = 160;
 /// The most tokens of a step and the most positions of a request in one.
 const TOKENS: usize = 256;
 const SPAN: usize = 4;
 
-/// Bytes of one layer's packed weights (`weights.cuh`'s `kW.total`), main-chain scratch
-/// (`common.cuh`'s `kL.total`), and snapshot handoff scratch (`common.cuh`'s `kS.total`); the
-/// modules refuse any other.
-const WEIGHT_BYTES: usize = 454_136_064;
-const SCRATCH_BYTES: usize = 55_754_752;
-const SNAP_SCRATCH_BYTES: usize = 16_912_384;
+/// The bytes of a rank shape's buffers: one layer's packed weights (`weights.cuh`'s `kW.total`),
+/// main-chain scratch (`common.cuh`'s `kL.total`) and snapshot handoff scratch (`common.cuh`'s
+/// `kS.total`), which the modules' static assertions state for each shape and their entries
+/// check.
+struct Layout {
+    weights: usize,
+    scratch: usize,
+    snap_scratch: usize,
+}
 
-/// The layer's symmetric buffer: the chain's two all-reduces, each `[4 ranks][256 tokens][2560]`
+impl Layout {
+    /// The buffers of `shape` (one of [`DeltaShape::SUPPORTED`]).
+    fn of(shape: DeltaShape) -> Result<Self> {
+        let [weights, scratch, snap_scratch] = match shape.ranks {
+            4 => [454_136_064, 55_754_752, 16_912_384],
+            8 => [295_641_344, 55_156_736, 8_474_624],
+            ranks => {
+                return Err(Error::new(format!(
+                    "gated_delta_moe: no layout of the modules at {ranks} ranks"
+                )));
+            }
+        };
+        Ok(Self {
+            weights,
+            scratch,
+            snap_scratch,
+        })
+    }
+}
+
+/// The rank's convolution channels (query and key of its key heads, value of its value heads)
+/// and its value width.
+const fn channels(shape: DeltaShape) -> usize {
+    (2 * shape.key_heads + shape.value_heads) * HEAD
+}
+const fn values(shape: DeltaShape) -> usize {
+    shape.value_heads * HEAD
+}
+
+/// The layer's symmetric buffer: the chain's two all-reduces, each `[ranks][256 tokens][2560]`
 /// BF16, and one MiB, every 16-bit word armed with `-0.0`.
 const SYMMETRIC: &str = "fused-layers/gdn";
-const SYMMETRIC_BYTES: usize = 2 * 4 * TOKENS * HIDDEN * 2 + (1 << 20);
+const fn symmetric_bytes(ranks: usize) -> usize {
+    2 * ranks * TOKENS * HIDDEN * 2 + (1 << 20)
+}
 const SENTINEL: u16 = 0x8000;
 
 /// The chain's launch parts (`gdn_layer.h`'s `part`).
@@ -82,6 +113,30 @@ const PACK: Source = Source::Cuda {
     ],
     module: "build",
 };
+
+/// The layer's shape at an axis of `ranks` ranks, or the refusal of `operator` naming the shapes
+/// the modules are built for.
+fn shape_of(operator: &str, ranks: usize) -> Result<DeltaShape> {
+    DeltaShape::of_ranks(ranks).ok_or_else(|| {
+        Error::new(format!(
+            "{operator}: the layer's modules are built for {:?} ranks, and the axis has {ranks}",
+            DeltaShape::SUPPORTED.map(|shape| shape.ranks)
+        ))
+    })
+}
+
+/// `source`'s module of `shape` (its constants, `chain_build.py` and `pack_build.py`).
+fn module_of(source: Source, shape: DeltaShape) -> Result<Module> {
+    compute::module(
+        source,
+        &[
+            ("ranks", Value::from(shape.ranks)),
+            ("key_heads", Value::from(shape.key_heads)),
+            ("value_heads", Value::from(shape.value_heads)),
+            ("columns", Value::from(shape.columns)),
+        ],
+    )
+}
 
 /// Refuses `tensor` unless it is `shape` of `dtype`, contiguous.
 fn expect(
@@ -175,7 +230,7 @@ fn token_pages(field: &Field, tokens: usize) -> Result<(&Tensor, usize)> {
 }
 
 /// `gated_delta_moe` as the layer chain (`chain.cu`), on devices with tensor memory and a tensor
-/// axis of four ranks that meet through a symmetric buffer.
+/// axis of the ranks of a [`DeltaShape`] that meet through a symmetric buffer.
 struct ChainLayer;
 
 impl Kernel<GatedDeltaMoe> for ChainLayer {
@@ -183,12 +238,22 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
         const NAME: &str = "gated_delta_moe";
         let axis = Axis::of(a.axis as u32)
             .ok_or_else(|| Error::new(format!("{NAME}: unknown axis {}", a.axis)))?;
+        let no_buffers = || {
+            Error::new(format!(
+                "{NAME}: the axis has no symmetric buffers to reduce through"
+            ))
+        };
+        // The axis's ranks name the layer's shape, and with it the modules, the buffers' sizes and
+        // the weights' layout.
+        let ranks = collective::symmetric_ranks(axis)?.ok_or_else(no_buffers)? as usize;
+        let shape = shape_of(NAME, ranks)?;
+        let layout = Layout::of(shape)?;
         let tokens = a.streams.len();
         let width = STREAMS * HIDDEN;
         expect(NAME, "streams", a.streams, &[tokens, width], DType::Bf16)?;
         expect(NAME, "output", a.output, &[tokens, HIDDEN], DType::Bf16)?;
         expect(NAME, "logits", a.logits, &[tokens, STREAMS], DType::Bf16)?;
-        expect(NAME, "weights", a.weights, &[WEIGHT_BYTES], DType::U8)?;
+        expect(NAME, "weights", a.weights, &[layout.weights], DType::U8)?;
         expect_made(NAME, "streams_out", a.streams_out, &[tokens, width])?;
         expect_made(NAME, "output_out", a.output_out, &[tokens, HIDDEN])?;
         expect_made(NAME, "logits_out", a.logits_out, &[tokens, STREAMS])?;
@@ -205,18 +270,14 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
         let mut buffer = collective::symmetric(
             axis,
             SYMMETRIC,
-            SYMMETRIC_BYTES,
+            symmetric_bytes(shape.ranks),
             0,
             collective::Fill::Bits16(SENTINEL),
         )?
-        .ok_or_else(|| {
-            Error::new(format!(
-                "{NAME}: the axis has no symmetric buffers to reduce through"
-            ))
-        })?;
-        if buffer.ranks != 4 {
+        .ok_or_else(no_buffers)?;
+        if buffer.ranks as usize != shape.ranks {
             return Err(Error::new(format!(
-                "{NAME}: the layer chain meets four ranks, the axis has {}",
+                "{NAME}: the axis's symmetric buffers span {} ranks, not the {ranks} it states",
                 buffer.ranks
             )));
         }
@@ -229,8 +290,8 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
                 "{NAME}: the two fields lend different steps"
             )));
         }
-        let window_page = (WIDTH - 1) * CHANNELS;
-        let matrix_page = VALUE_HEADS * HEAD * HEAD;
+        let window_page = (WIDTH - 1) * channels(shape);
+        let matrix_page = shape.value_heads * HEAD * HEAD;
         for (name, arena, dtype, elements) in [
             ("window", &window.arena, DType::Bf16, window_page),
             ("matrices", &matrices.arena, DType::F32, matrix_page),
@@ -250,9 +311,9 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
         let view = |tensor: &Tensor| tensor.narrow(0, 0, tensor.len());
         let (window_tokens, matrix_tokens) = (view(window_tokens)?, view(matrix_tokens)?);
 
-        let program = compute::module(CHAIN, &[])?;
-        let mut scratch = Tensor::temporary(&[SCRATCH_BYTES], DType::U8);
-        let mut snap_scratch = Tensor::temporary(&[SNAP_SCRATCH_BYTES], DType::U8);
+        let program = module_of(CHAIN, shape)?;
+        let mut scratch = Tensor::temporary(&[layout.scratch], DType::U8);
+        let mut snap_scratch = Tensor::temporary(&[layout.snap_scratch], DType::U8);
         let (region, local) = (buffer.unicast.len(), buffer.local.len());
         let sms = properties.multiprocessors as usize;
         let (rank, ranks) = (buffer.rank, buffer.ranks);
@@ -285,11 +346,11 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
                 Arg::Write(a.streams_out),
                 Arg::Write(a.output_out),
                 Arg::Write(a.logits_out),
-                Arg::from(WEIGHT_BYTES),
-                Arg::from(SNAP_SCRATCH_BYTES),
+                Arg::from(layout.weights),
+                Arg::from(layout.snap_scratch),
                 Arg::from(region),
                 Arg::from(local),
-                Arg::from(SCRATCH_BYTES),
+                Arg::from(layout.scratch),
                 Arg::from(rank),
                 Arg::from(ranks),
                 Arg::from(tokens),
@@ -333,11 +394,11 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
                 Arg::Write(a.streams_out),
                 Arg::Read(a.weights),
                 Arg::Read(a.weights),
-                Arg::from(WEIGHT_BYTES),
-                Arg::from(SNAP_SCRATCH_BYTES),
+                Arg::from(layout.weights),
+                Arg::from(layout.snap_scratch),
                 Arg::from(region),
                 Arg::from(local),
-                Arg::from(SCRATCH_BYTES),
+                Arg::from(layout.scratch),
                 Arg::from(rank),
                 Arg::from(ranks),
                 Arg::from(tokens),
@@ -378,8 +439,8 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
                 Arg::Read(a.weights),
                 Arg::Read(a.weights),
                 Arg::Read(a.weights),
-                Arg::from(WEIGHT_BYTES),
-                Arg::from(SNAP_SCRATCH_BYTES),
+                Arg::from(layout.weights),
+                Arg::from(layout.snap_scratch),
                 Arg::from(0_usize),
                 Arg::from(0_usize),
                 Arg::from(0_usize),
@@ -420,11 +481,11 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
                 Arg::Read(a.weights),
                 Arg::Write(a.output_out),
                 Arg::Write(a.logits_out),
-                Arg::from(WEIGHT_BYTES),
+                Arg::from(layout.weights),
                 Arg::from(0_usize),
                 Arg::from(region),
                 Arg::from(local),
-                Arg::from(SCRATCH_BYTES),
+                Arg::from(layout.scratch),
                 Arg::from(rank),
                 Arg::from(ranks),
                 Arg::from(tokens),
@@ -449,9 +510,12 @@ struct PackLayer;
 impl Kernel<GatedDeltaMoePack> for PackLayer {
     fn launch(&self, a: GatedDeltaMoePackArgs<'_>) -> Result<()> {
         const NAME: &str = "gated_delta_moe_pack";
+        let shape = shape_of(NAME, a.ranks)?;
+        let layout = Layout::of(shape)?;
+        let (heads, columns) = (shape.value_heads, shape.columns);
         let width = STREAMS * HIDDEN;
-        let in_rows = CHANNELS + VALUES + 2 * VALUE_HEADS;
-        let router_rows = EXPERTS + 2 * COLUMNS + 1;
+        let in_rows = channels(shape) + values(shape) + 2 * heads;
+        let router_rows = EXPERTS + 2 * columns + 1;
         let (bf16, f32, u8, fp8) = (DType::Bf16, DType::F32, DType::U8, DType::Fp8);
         let checks: [(&str, &Tensor, Vec<usize>, DType); 22] = [
             ("attn_down", a.attn_down, vec![RANK + STREAMS, width], bf16),
@@ -461,17 +525,17 @@ impl Kernel<GatedDeltaMoePack> for PackLayer {
             ("mlp_up", a.mlp_up, vec![width, RANK], bf16),
             ("mlp_norm", a.mlp_norm, vec![width], f32),
             ("in_proj", a.in_proj, vec![in_rows, HIDDEN], bf16),
-            ("conv", a.conv, vec![CHANNELS, WIDTH], f32),
-            ("a_log", a.a_log, vec![VALUE_HEADS], f32),
-            ("dt_bias", a.dt_bias, vec![VALUE_HEADS], f32),
+            ("conv", a.conv, vec![channels(shape), WIDTH], f32),
+            ("a_log", a.a_log, vec![heads], f32),
+            ("dt_bias", a.dt_bias, vec![heads], f32),
             ("norm", a.norm, vec![HEAD], f32),
-            ("out_proj", a.out_proj, vec![HIDDEN, VALUES], bf16),
+            ("out_proj", a.out_proj, vec![HIDDEN, values(shape)], bf16),
             ("router", a.router, vec![router_rows, HIDDEN], bf16),
-            ("shared_down", a.shared_down, vec![HIDDEN, COLUMNS], bf16),
+            ("shared_down", a.shared_down, vec![HIDDEN, columns], bf16),
             (
                 "up_gate",
                 a.up_gate,
-                vec![EXPERTS, (2 * COLUMNS).next_multiple_of(128), HIDDEN / 2],
+                vec![EXPERTS, (2 * columns).next_multiple_of(128), HIDDEN / 2],
                 u8,
             ),
             (
@@ -479,7 +543,7 @@ impl Kernel<GatedDeltaMoePack> for PackLayer {
                 a.up_gate_scales,
                 vec![
                     EXPERTS,
-                    (2 * COLUMNS).next_multiple_of(128),
+                    (2 * columns).next_multiple_of(128),
                     (HIDDEN / 16).next_multiple_of(4),
                 ],
                 fp8,
@@ -487,13 +551,13 @@ impl Kernel<GatedDeltaMoePack> for PackLayer {
             (
                 "down",
                 a.down,
-                vec![EXPERTS, HIDDEN, (COLUMNS / 2).next_multiple_of(32)],
+                vec![EXPERTS, HIDDEN, (columns / 2).next_multiple_of(32)],
                 u8,
             ),
             (
                 "down_scales",
                 a.down_scales,
-                vec![EXPERTS, HIDDEN, (COLUMNS / 16).next_multiple_of(4)],
+                vec![EXPERTS, HIDDEN, (columns / 16).next_multiple_of(4)],
                 fp8,
             ),
             ("up_gate_scale", a.up_gate_scale, vec![2, EXPERTS], f32),
@@ -505,14 +569,14 @@ impl Kernel<GatedDeltaMoePack> for PackLayer {
             expect(NAME, name, tensor, shape, *dtype)?;
         }
 
-        let mut packed = Tensor::new(&[WEIGHT_BYTES], DType::U8);
-        let program = compute::module(PACK, &[])?;
+        let mut packed = Tensor::new(&[layout.weights], DType::U8);
+        let program = module_of(PACK, shape)?;
         let mut arguments: Vec<Arg<'_>> = checks
             .iter()
             .map(|(_, tensor, _, _)| Arg::Read(tensor))
             .collect();
         arguments.push(Arg::Write(&mut packed));
-        arguments.push(Arg::from(WEIGHT_BYTES));
+        arguments.push(Arg::from(layout.weights));
         compute::launch(&program, Grid::linear(1), &mut arguments)?;
         drop(arguments);
         *a.packed = packed;

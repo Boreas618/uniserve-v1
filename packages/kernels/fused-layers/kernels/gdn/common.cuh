@@ -15,12 +15,16 @@ using namespace tc;
 
 constexpr float RMS_EPS = 1e-6f;
 
-// Token-major accumulator row for main-chain stages: acc[token * ACC_STRIDE + offset + row].
-// `inproj` writes into its own contiguous region of `snap_scratch` (`INPROJ_STRIDE = 4128`,
+// Token-major accumulator row for main-chain stages: acc[token * ACC_STRIDE + offset + row], each
+// stage's rows from a multiple of 32 floats (the 324 rows of a down projection, the 2560 of the out
+// projection, the router's ROUTER_ROWS, the experts' 2560). `inproj` writes into its own contiguous
+// region of `snap_scratch` (`INPROJ_STRIDE`, its rows rounded up to 32 floats so a token's row is
 // 128-byte aligned for `bulk_g2s` in `k_gdn`) so `k_snap` (part 2) and `tail` (part 3) touch
 // completely disjoint scratch buffers.
-constexpr int A_DOWN1 = 0, A_OUT = 352, A_DOWN2 = 2912, A_ROUTER = 3264, A_EXP = 4128, ACC_STRIDE = 6688;
-constexpr int INPROJ_STRIDE = 4128;
+constexpr int round32(int n) { return (n + 31) / 32 * 32; }
+constexpr int A_DOWN1 = 0, A_OUT = 352, A_DOWN2 = 2912, A_ROUTER = 3264, A_EXP = A_ROUTER + round32(ROUTER_ROWS);
+constexpr int ACC_STRIDE = A_EXP + HIDDEN;
+constexpr int INPROJ_STRIDE = round32(INPROJ_ROWS);
 
 // The MoE input of a token quantized to NVFP4: [1280 B of E2M1 codes][160 block scales].
 constexpr int EXP_N = 16;              // tokens per expert job
@@ -29,8 +33,8 @@ constexpr int XQ_ROW = HIDDEN / 2 + HIDDEN / 16;
 // Shared partial-reduction / routed-expert buffer: never live for both at once.
 // - k_gemm split-K partials: <= NSM_MAX (256) * TG * 128 * NW * 4 B (max 24 MiB for down at T<64,
 //   16 MiB for all other GEMMs with NW <= 128).
-// - k_expert deterministic routed outputs: T <= 64 -> <= 64 * 30 * 2560 * 4 B (18.75 MiB);
-//   T > 64 -> <= 256 * 10 * 2560 * 4 B (25.0 MiB).
+// - k_expert deterministic routed outputs: T <= 16 -> <= 16 * NPART * 10 * 2560 * 4 B (at most
+//   4.7 MiB); T > 16 -> <= 256 * 10 * 2560 * 4 B (25.0 MiB).
 constexpr uint64_t PART_BYTES = (uint64_t)T_MAX * TOPK * HIDDEN * 4;
 
 // The main-chain scratch of one call (`call->scratch`), used by parts 0, 1, and 3.
@@ -53,7 +57,7 @@ constexpr Layout make_layout() {
   L.bin2op = take(T * HIDDEN * 2);
   L.oop = take(T * Z_DIM * 2);
   L.attn = take(T * HIDDEN * 2);
-  L.shop = take(T * ED * 2);                       // shared expert's intermediate, operand layout [20][N][16 B]
+  L.shop = take(T * ED * 2);                       // shared expert's intermediate, operand layout [ED / 8][N][16 B]
   L.gsh = take(T * 4);                             // shared expert's gate per token
   L.list_tok = take((uint64_t)NE * T * 4);         // per expert: its tokens
   L.list_w = take((uint64_t)NE * T * 4);           // and their routing weights
@@ -69,7 +73,8 @@ constexpr Layout make_layout() {
   return L;
 }
 constexpr Layout kL = make_layout();
-static_assert(kL.total == 55754752, "sync SCRATCH_BYTES in gdn.rs and test_fused_gdn_layer_kernel.py");
+static_assert(RANKS != 4 || kL.total == 55754752, "sync Layout::of in gdn.rs (and test_fused_gdn_layer_kernel.py)");
+static_assert(RANKS != 8 || kL.total == 55156736, "sync Layout::of in gdn.rs");
 
 // The snapshot handoff scratch (`call->snap_scratch`), written by part 1 (`inproj`, `k_gdn`) and
 // consumed by part 2 (`k_snap`) concurrently with part 3 (`tail`).
@@ -90,7 +95,8 @@ constexpr SnapLayout make_snap_layout() {
   return S;
 }
 constexpr SnapLayout kS = make_snap_layout();
-static_assert(kS.total == 16912384, "sync SNAP_SCRATCH_BYTES in gdn.rs and test_fused_gdn_layer_kernel.py");
+static_assert(RANKS != 4 || kS.total == 16912384, "sync Layout::of in gdn.rs (and test_fused_gdn_layer_kernel.py)");
+static_assert(RANKS != 8 || kS.total == 8474624, "sync Layout::of in gdn.rs");
 
 // ---------------------------------------------------------------------------------------------
 // Tensor-memory allocation without giving up the allocation permit (warp-wide).

@@ -80,8 +80,17 @@ A13 = ACTIVATION_AMAX / (FP4_MAX * E4M3_MAX)
 A2 = INTERMEDIATE_AMAX / (FP4_MAX * E4M3_MAX)
 WEIGHTS_SEED = 3838
 
-#: Bytes of one layer's packed weights and of a call's scratch (the
-#: modules' `kW.total` and `kL.total`, which they check).
+#: The rank shape the modules are built for here (the build's fields, as
+#: `gdn.rs` passes them): four ranks of the tensor split.
+SHAPE = {
+    "ranks": WORLD,
+    "key_heads": KEY_HEADS,
+    "value_heads": VALUE_HEADS,
+    "columns": EXPERT_DIM,
+}
+
+#: Bytes of one layer's packed weights and of a call's scratch at that shape
+#: (the modules' `kW.total` and `kL.total`, which they check).
 WEIGHT_BYTES = 454_136_064
 SCRATCH_BYTES = 55_754_752
 SNAP_SCRATCH_BYTES = 16_912_384
@@ -804,6 +813,7 @@ def _build(build: str, directory: Path):
             target=Target.named("sm_100a"),
             jobs=8,
             toolchain=toolchain,
+            field=SHAPE.__getitem__,
         )
         module.compile(request)
     finally:

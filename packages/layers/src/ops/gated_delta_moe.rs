@@ -10,18 +10,59 @@
 //! output₂       = all_reduce(experts(y) + shared(y))             top-k routed experts and the gated shared expert
 //! ```
 //!
-//! [`GatedDeltaMoe`] computes one step of the layer on one rank of its tensor axis and returns
-//! `(streams', output₂, logits₂)`: the streams the routed block read and its output and combine
-//! logits, pending on them as [`crate::nn::HyperConnection::forward`] leaves a block's. The
-//! recurrent state is the layer's overwritten context ([`super::WINDOW`], [`super::MATRICES`]),
-//! read and written through `hlse::context::field` as [`super::GatedDelta`] does. Both sums
-//! over the axis are part of the operator. [`GatedDeltaMoePack`] writes, once at a model's open,
-//! the rank's packed weights from its checkpoint shards; their layout is the kernel package's,
-//! and the step reads them whole.
+//! [`GatedDeltaMoe`] computes one step of the layer on one rank of its tensor axis, of the ranks
+//! of a [`DeltaShape`], and returns `(streams', output₂, logits₂)`: the streams the routed block
+//! read and its output and combine logits, pending on them as
+//! [`crate::nn::HyperConnection::forward`] leaves a block's. The recurrent state is the layer's
+//! overwritten context ([`super::WINDOW`], [`super::MATRICES`]), read and written through
+//! `hlse::context::field` as [`super::GatedDelta`] does. Both sums over the axis are part of the
+//! operator. [`GatedDeltaMoePack`] writes, once at a model's open, the rank's packed weights from
+//! its checkpoint shards; their layout is the kernel package's, and the step reads them whole.
+
+/// A rank's share of the layer, the shape the operators' modules are compiled for: the ranks of
+/// the tensor axis its products are split over and its two all-reduces meet, and the key heads,
+/// value heads (of 128 each) and intermediate columns of every routed expert, and of the shared
+/// expert, that a rank holds. A rank's expert columns that are no multiple of the NVFP4 products'
+/// 64-value step end in a part of 32 whose channels past them are zero (the kernel package's
+/// `weights.cuh`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaShape {
+    pub ranks: usize,
+    pub key_heads: usize,
+    pub value_heads: usize,
+    pub columns: usize,
+}
+
+impl DeltaShape {
+    /// The shapes the modules are built for: a layer of 16 key heads, 48 value heads and experts
+    /// of 640 intermediate columns split over four or eight ranks.
+    pub const SUPPORTED: [Self; 2] = [
+        Self {
+            ranks: 4,
+            key_heads: 4,
+            value_heads: 12,
+            columns: 160,
+        },
+        Self {
+            ranks: 8,
+            key_heads: 2,
+            value_heads: 6,
+            columns: 80,
+        },
+    ];
+
+    /// The shape of an axis of `ranks` ranks, if the modules are built for one.
+    #[must_use]
+    pub fn of_ranks(ranks: usize) -> Option<Self> {
+        Self::SUPPORTED
+            .into_iter()
+            .find(|shape| shape.ranks == ranks)
+    }
+}
 
 operator! {
     /// One step of a gated delta + routed experts layer over hyper-connected streams on one rank
-    /// of the tensor axis `axis`.
+    /// of the tensor axis `axis`, whose ranks are those of a [`DeltaShape`].
     ///
     /// `streams` are the residual streams, `[tokens, C · H]`; `output`, `[tokens, H]`, and
     /// `logits`, `[tokens, C]`, the pending block's output and combine logits (zero for none).
@@ -44,8 +85,9 @@ operator! {
 }
 
 operator! {
-    /// The packed weights of one gated delta + routed experts layer on one rank, bound into
-    /// `packed`, from the rank's shards of its checkpoint, each row-major:
+    /// The packed weights of one gated delta + routed experts layer on one rank of `ranks` (those
+    /// of a [`DeltaShape`], which names the module and the shards' extents), bound into `packed`,
+    /// from the rank's shards of its checkpoint, each row-major:
     ///
     /// - each hyper-connection's (`attn_*` the token mixer's, `mlp_*` the routed block's)
     ///   `input_mix_weight_down` with `block_inject_weight` stacked under it, `[rank + C, C · H]`,
@@ -88,6 +130,7 @@ operator! {
         down_scale: read,
         hidden_scale: read,
         gated_scale: read,
+        ranks: integer,
         packed: output,
     }
 }

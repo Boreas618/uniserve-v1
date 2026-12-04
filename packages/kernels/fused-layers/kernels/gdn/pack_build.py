@@ -2,7 +2,8 @@
 
 One unit, the packing kernels and their C entry (``pack.cu``), compiled into
 a native module whose entry writes one layer's packed weights from its
-checkpoint shards. The module takes no constant.
+checkpoint shards. The module is compiled once per rank shape of the layer's
+tensor split, with the chain's constants (``chain_build.py``, ``weights.cuh``).
 """
 
 import json
@@ -41,8 +42,18 @@ SIGNATURE = {
 def compile(request):
     # nvcc also emits portable compute_100 PTX, whose pass compiles the kernel
     # bodies away (`tc.cuh`) and leaves their constants unused (#177).
+    # The rank shape (`weights.cuh`), one value of each for the whole unit.
+    definitions = {
+        "GDN_RANKS": int(request.field("ranks")),
+        "GDN_KEY_HEADS": int(request.field("key_heads")),
+        "GDN_VALUE_HEADS": int(request.field("value_heads")),
+        "GDN_EXPERT_COLUMNS": int(request.field("columns")),
+    }
     unit = cuda.Unit(
-        source=request.package / "pack.cu", standard="c++17", suppressed=[177]
+        source=request.package / "pack.cu",
+        standard="c++17",
+        suppressed=[177],
+        definitions=definitions,
     )
     cuda.native(request, [unit])
     metadata = {
