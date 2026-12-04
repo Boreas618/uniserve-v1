@@ -2536,6 +2536,15 @@ mxfp8_warp_splitk_sm100(
     // reads it through the read-only path before the wait; the other variants pass the step's
     // activation scales there, which they read only after the wait.
     HLSE_PDL_CONSTANT(a_sc_ptr);
+    // `q_kv` (`a_ptr`) is `wq_kv`'s output, complete when this kernel starts: the split kernel
+    // launched directly before it (`hc_rope_quant_sm100.cu`) releases its dependents only after
+    // its own wait, which `wq_kv`'s completion satisfies. The q-LoRA RMSNorm reads it, and the
+    // whole projection runs, before this kernel's wait; only the output stores follow it.
+    HLSE_PDL_UPSTREAM(split_q_kv_norm_commit_sm100, a_ptr);
+    // The row pitch of `q_kv`, a launch scalar its pre-wait address arithmetic uses.
+    HLSE_PDL_CONSTANT(a_pitch);
+    // The B-loader warp releases the dependent (the attention) right after its wait.
+    HLSE_PDL_TRIGGER_AFTER_WAIT();
   }
   static_assert(OUTPUT_TILE == 16 || OUTPUT_TILE == 32, "OUTPUT_TILE must be 16 or 32");
   static_assert(TOKEN_TILE == 8 || TOKEN_TILE == 16, "TOKEN_TILE must be 8 or 16");
@@ -2709,11 +2718,10 @@ mxfp8_warp_splitk_sm100(
     // 5-warp (`warps 2..6`, 160 threads) bit-exact `split_q_kv_norm_commit_sm100` q-LoRA RMSNorm
     // + per-32 MXFP8 quant into `sB[0..4]`/`sSFB[0..4]` while A-loader warps stream `wq_b`
     // weights in parallel. Batches up to 4 active rows into 1 L2 round-trip and 2 total barriers.
+    // It runs before the wait: `q_kv` is complete when the kernel starts (see the declaration).
     static_assert(K_TILE == 256 && STAGES == 5 && !REUSE_STAGES && B_LOADER_WARPS == 1,
                   "FUSE_QNORM requires K_TILE=256, STAGES=5, REUSE_STAGES=false, 1 B-loader warp");
-    asm volatile("griddepcontrol.wait;" : : : "memory");
-    const __nv_bfloat16* q_kv_ptr =
-        launder_after_wait(reinterpret_cast<const __nv_bfloat16*>(a_ptr));
+    const __nv_bfloat16* q_kv_ptr = reinterpret_cast<const __nv_bfloat16*>(a_ptr);
     const float eps = __uint_as_float(static_cast<uint32_t>(rank));
     const int q_warp = warp_idx - A_LOADER_WARPS;  // 0..4 == stage `kt`
     const int q_tid = q_warp * 32 + lane;
@@ -2801,6 +2809,10 @@ mxfp8_warp_splitk_sm100(
     }
     asm volatile("bar.sync 2, 160;" ::: "memory");
     if (warp_idx < COMPUTE_WARP_BASE) {
+      // The B-loader warp waits for the split kernel and releases the attention at once: the
+      // attention's launch and prologue overlap this kernel's MMA and epilogue, and its own wait
+      // still waits for this grid to complete.
+      asm volatile("griddepcontrol.wait;" : : : "memory");
       asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
       return;
     }
@@ -3045,6 +3057,10 @@ mxfp8_warp_splitk_sm100(
   asm volatile("barrier.cta.sync 1, 128;" ::: "memory");
 
   if (compute_warp == 0) {
+    if constexpr (FUSE_QNORM) {
+      // The fused projection computed everything before its wait; its output stores follow it.
+      asm volatile("griddepcontrol.wait;" : : : "memory");
+    }
     if constexpr (QUANT_OUT) {
       // `OUTPUT_TILE == 32`: lane `0..31` directly holds one complete 32-channel MXFP8 scale
       // block per token (`n_global = n_global_base + lane`), 100% bit-exact with `store_quant_row`.

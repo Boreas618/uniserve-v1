@@ -372,3 +372,107 @@ def test_a_read_the_predecessor_does_not_order_is_refused(
     assert "dependency-wait contract" in message, message
     assert rule in message, message
     assert not (tmp_path / "module" / cuda.MODULE_SO).exists()
+
+
+#: `produce` of :data:`CHAIN` alone, a kernel another module launches.
+PRODUCER = """
+#include "hlse_pdl.h"
+
+extern "C" __global__ void produce(const float* input, float* middle) {{
+  {trigger}
+  {before}
+  {wait}
+  {after}
+  middle[threadIdx.x] = input[threadIdx.x];
+}}
+"""
+
+#: `consume` of :data:`CHAIN` alone, launched directly after another
+#: module's `produce`.
+CONSUMER = """
+#include "hlse_pdl.h"
+
+extern "C" __global__ void consume(
+    const float* __restrict__ record, const float* middle, float* output) {
+  HLSE_PDL_UPSTREAM(produce, record);
+  const float first = __ldg(record + threadIdx.x);
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  output[threadIdx.x] = first + middle[threadIdx.x];
+}
+"""
+
+
+def compile_consumer(directory: pathlib.Path, **parts: str) -> pathlib.Path:
+    """Compile :data:`CONSUMER` into a native module that states
+    :data:`PRODUCER` with ``parts`` as its predecessor's unit; the module's
+    directory.
+    """  # noqa: D205
+    package = directory / "package"
+    package.mkdir()
+    consumer = package / "consume.cu"
+    consumer.write_text(CONSUMER)
+    producer = package / "produce.cu"
+    producer.write_text(PRODUCER.format(**parts))
+
+    output = directory / "module"
+    output.mkdir()
+    request = request_module.Request(
+        kind="cuda",
+        key="consume",
+        module="build",
+        kernel=None,
+        fields={},
+        package=package,
+        output=output,
+        target=TARGET,
+        jobs=2,
+        cache=directory / "pins",
+        misses=directory / "misses",
+        toolchain=TOOLCHAIN,
+    )
+    cuda.native(
+        request,
+        [cuda.Unit(source=consumer, standard="c++17")],
+        predecessors=[cuda.Unit(source=producer, standard="c++17")],
+    )
+    return output
+
+
+def test_a_read_ordered_by_another_modules_predecessor_is_built(tmp_path):
+    output = compile_consumer(
+        tmp_path,
+        trigger="HLSE_PDL_TRIGGER_AFTER_WAIT();",
+        before="",
+        wait=WAIT,
+        after=RELEASE,
+    )
+
+    assert (output / cuda.MODULE_SO).exists()
+
+
+@pytest.mark.parametrize(
+    ("trigger", "before", "rule"),
+    [
+        # The other module's predecessor releases before its wait.
+        (
+            "HLSE_PDL_TRIGGER_AFTER_WAIT();",
+            RELEASE,
+            "releases its dependents on a path that has not passed "
+            "griddepcontrol.wait",
+        ),
+        # The other module's predecessor does not state its release.
+        ("", "", "build defines no produce"),
+    ],
+)
+def test_a_read_another_modules_predecessor_does_not_order_is_refused(
+    tmp_path, trigger, before, rule
+):
+    with pytest.raises(SystemExit) as refusal:
+        compile_consumer(
+            tmp_path, trigger=trigger, before=before, wait=WAIT, after=RELEASE
+        )
+
+    message = str(refusal.value)
+    assert "dependency-wait contract" in message, message
+    assert rule in message, message
+    assert not (tmp_path / "module" / cuda.MODULE_SO).exists()

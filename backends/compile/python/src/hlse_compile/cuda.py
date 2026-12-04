@@ -399,8 +399,52 @@ def dependence(
     return ordering
 
 
+def released_by(predecessors: Sequence[pathlib.Path]) -> Ordering:
+    """The kernels of the PTX files ``predecessors`` whose statement that
+    they release their dependents after their wait holds
+    (:func:`hlse_compile.pdl.released`); a statement that does not hold
+    refuses the build.
+
+    A kernel the files define several times (one predecessor compiled with
+    several sets of definitions) is verified only when every definition of it
+    states and keeps that release: each is a variant its own module may
+    launch.
+    """  # noqa: D205
+    defined: dict[str, int] = {}
+    stated: dict[str, int] = {}
+    refused = []
+    for ptx in predecessors:
+        text = ptx.read_text()
+        for name in pdl.entries(text):
+            defined[name] = defined.get(name, 0) + 1
+            _, triggers = pdl.ordering(text, name)
+            if not triggers:
+                continue
+            unreleased = pdl.released(text, name)
+            if unreleased:
+                refused.append(
+                    f"{name} breaks its release after its wait in {ptx}:\n"
+                    + "\n".join(f"  {violation}" for violation in unreleased)
+                )
+                continue
+            stated[name] = stated.get(name, 0) + 1
+    if refused:
+        raise SystemExit(
+            "the dependency-wait contract of programmatic dependent launch "
+            "is broken:\n" + "\n".join(refused)
+        )
+    ordering = Ordering()
+    for name, count in defined.items():
+        if stated.get(name, 0) == count:
+            ordering.verified |= {name, pdl.unqualified(name) or name}
+    return ordering
+
+
 def objects(
-    request: Request, units: Sequence[Unit], directory: pathlib.Path
+    request: Request,
+    units: Sequence[Unit],
+    directory: pathlib.Path,
+    predecessors: Sequence[Unit] = (),
 ) -> list[pathlib.Path]:
     """Compile each unit into an object in ``directory``; the objects, in the
     units' order.
@@ -413,6 +457,13 @@ def objects(
     parameters named as its definition in the unit's preprocessed device
     source names them. A kernel defined outside the package's sources and the
     shared kernel headers is a third party's and is not checked.
+
+    ``predecessors`` are units of other modules whose kernels the module's
+    kernels name as the predecessor of an upstream pointer
+    (``HLSE_PDL_UPSTREAM``), each with the definitions its own module compiles
+    it with, once for every variant launched directly before them: each is
+    compiled to PTX alone, linked into nothing, and its kernels' release after
+    their wait is verified there (:func:`released_by`).
     """  # noqa: D205
     made = [
         directory / f"{index}-{unit.source.name}.o"
@@ -426,6 +477,13 @@ def objects(
     for keep in keeps:
         if keep is not None:
             keep.mkdir()
+    # Without dependent launch no kernel starts before its predecessor ends,
+    # so no predecessor's release is verified.
+    checked = predecessors if dependent else ()
+    stated = [
+        directory / f"predecessor-{index}-{unit.source.stem}.ptx"
+        for index, unit in enumerate(checked)
+    ]
     run(
         request,
         [
@@ -434,11 +492,19 @@ def objects(
                 f"compiling {unit.source}",
             )
             for unit, output, keep in zip(units, made, keeps, strict=True)
+        ]
+        + [
+            (
+                compile_command(request, unit, output, form="ptx"),
+                f"compiling the predecessor {unit.source}",
+            )
+            for unit, output in zip(checked, stated, strict=True)
         ],
     )
-    # A kernel's predecessor may be another unit's: the launch-order
-    # statements are decided over the whole module.
-    ordering = Ordering()
+    # A kernel's predecessor may be another unit's, or another module's
+    # compiled here to PTX: the launch-order statements are decided over the
+    # whole module.
+    ordering = released_by(stated)
     for unit, keep in zip(units, keeps, strict=True):
         ptx = kept(request, keep, "ptx") if keep is not None else None
         if ptx is not None:
@@ -515,11 +581,15 @@ def link(
 
 
 def native(
-    request: Request, units: Sequence[Unit], libraries: Sequence[str] = ()
+    request: Request,
+    units: Sequence[Unit],
+    libraries: Sequence[str] = (),
+    predecessors: Sequence[Unit] = (),
 ) -> None:
     """Compile ``units`` and link them with the named libraries into the
     request's ``module.so``; a unit that names a library's headers gets them
-    (:func:`library`).
+    (:func:`library`). ``predecessors`` are other modules' units whose kernels
+    the module's kernels read upstream pointers after (:func:`objects`).
     """  # noqa: D205
     headers = [
         directory
@@ -540,6 +610,7 @@ def native(
                 for unit in units
             ],
             directory,
+            predecessors,
         )
         link(
             request,

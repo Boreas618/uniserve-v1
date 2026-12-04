@@ -1,7 +1,7 @@
 //! Compact 16-plane KV context descriptors (`SourceRows`, `Place`), key commit, fused Q/KV commit,
 //! and compression.
 
-use hlse::compute::{self, Arg, Constant, Grid, Started, Value};
+use hlse::compute::{self, Arg, Constant, Grid, Value};
 use hlse::kernel::{Kernel, Op, listed};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
@@ -608,24 +608,6 @@ fn fused_split<'a>(a: SplitQKvNormCommitArgs<'a>) -> Result<(compute::Module, Ve
         Arg::from(high),
     ];
     Ok((module, args))
-}
-
-/// Starts [`SplitQKvNormCommit`]'s fused kernel beside the forward, so the window (and pool) KV
-/// norm + RoPE + commit runs beside a `wq_b` that normalizes and quantizes the q-LoRA rows itself
-/// ([`crate::linear::BlockScaled::forward_qnorm`]). The started launch holds the planes until it
-/// is waited for; the attention that reads them follows the wait.
-///
-/// Errors where the fused kernel does not serve `a`'s shapes (the caller checks them first), so
-/// no step goes on without its KV rows.
-pub fn start_split_q_kv_norm_commit<'a>(a: SplitQKvNormCommitArgs<'a>) -> Result<Started<'a>> {
-    if !fused_split_serves(&a)? {
-        return Err(Error::new(
-            "split_q_kv_norm_commit: the started form serves only the fused sm_100a kernel's shapes",
-        ));
-    }
-    let tokens = a.q_kv.len();
-    let (module, args) = fused_split(a)?;
-    compute::start(&module, Grid::linear(tokens), args)
 }
 
 struct SplitQKvNormCommitKernel;
