@@ -2721,19 +2721,30 @@ extern "C" __global__ void __launch_bounds__(256) compress_sm100(
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_HC_EXPAND
-// Vectorized coherent PDL `out[t, s] = x[t]` for `hc = 4`, `dim % 8 == 0`.
+#ifdef EVOSERVE_KERNEL_HC_EMBED
+// Vectorized coherent PDL `out[t, s] = table[ids[t]]` for `hc = 4`, `dim % 8 == 0`: the
+// embedding row of each token written straight into its 4 hyper-connection streams, one 16-byte
+// load and 4 stores per thread. An id outside `[0, rows)` writes zero rows, as the shared
+// embedding gather does, so the streams are bit-identical to an embedding followed by a copy
+// into each stream.
 // Grid: [tokens, ceil(dim / 2048), 1], Block: 256 threads (8 BF16/thread).
-extern "C" __global__ void __launch_bounds__(256) hc_expand_sm100(
-    const __nv_bfloat16* __restrict__ x_ptr,
+extern "C" __global__ void __launch_bounds__(256) hc_embed_sm100(
+    const uint32_t* ids_ptr,
+    const __nv_bfloat16* __restrict__ table_ptr,
     __nv_bfloat16* __restrict__ out_ptr,
-    int64_t dim) {
+    int64_t dim,
+    int64_t rows) {
     const int64_t tok = blockIdx.x;
     const int64_t c8 = (static_cast<int64_t>(blockIdx.y) * 256 + threadIdx.x) * 8;
-    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
+    // Dependency wait: `ids` is written within the step, and `out` may still be read by a
+    // predecessor, so no memory is touched above it.
     DSV41_PDL_WAIT();
     if (c8 < dim) {
-        const uint4 v = dsv41_ld_u4(x_ptr + tok * dim + c8);
+        // `ids` is step data written before the dependency wait resolves, so it is read through
+        // the coherent path; `__restrict__` const would let the compiler pick `ld.global.nc`.
+        const int64_t id = static_cast<int64_t>(dsv41_ld_u32(ids_ptr + tok));
+        const uint4 v = id < rows ? dsv41_ld_u4(table_ptr + id * dim + c8)
+                                  : make_uint4(0u, 0u, 0u, 0u);
         __nv_bfloat16* base = out_ptr + tok * 4 * dim + c8;
         *reinterpret_cast<uint4*>(base + 0 * dim) = v;
         *reinterpret_cast<uint4*>(base + 1 * dim) = v;

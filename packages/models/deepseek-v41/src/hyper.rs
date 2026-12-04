@@ -14,14 +14,14 @@
 //! DeepSeek-V4.1's custom Blackwell `sm_100a` fused Sinkhorn/RMSNorm/MXFP8 kernels.
 
 use evoserve::compute::Started;
-use layers::nn::{HyperStreams, RmsNorm, SinkhornConfig};
+use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig};
 use layers::ops::{AllReduce, AllReduceArgs};
 use layers::prelude::*;
 
 use crate::kernels::{
     AllReduceHcPost, AllReduceHcPostArgs, AllReduceHcPostReduceNorm, AllReduceHcPostReduceNormArgs,
     AllReduceHcPostReduceNormQuant, AllReduceHcPostReduceNormQuantArgs, CombineRoutes,
-    CombineRoutesArgs, DsparkReduceArgmax, DsparkReduceArgmaxArgs, HcExpand, HcExpandArgs, HcPost,
+    CombineRoutesArgs, DsparkReduceArgmax, DsparkReduceArgmaxArgs, HcEmbed, HcEmbedArgs, HcPost,
     HcPostArgs, HcPostReduceNormQuant, HcPostReduceNormQuantArgs, HcReduce, HcReduceArgs,
     HcReduceNormQuant, HcReduceNormQuantArgs, HcSpread, HcSpreadArgs, HcSpreadOverlapArgs,
     LamportAllGatherI32, LamportAllGatherI32Args, LamportAllReduce, LamportAllReduceArgs,
@@ -145,14 +145,24 @@ impl Streams {
         Self { config }
     }
 
-    /// The streams of the embeddings `x` `[tokens, hidden]`: each a copy of the row.
-    pub fn expand(&self, x: &Tensor) -> Result<Tensor> {
+    /// The streams of the tokens `ids`: each a copy of the token's row of `embedding`,
+    /// `[tokens, hc, hidden]`, gathered once and written into every stream by one kernel.
+    ///
+    /// Errors when `embedding` is vocabulary-sharded, whose rows no rank holds whole.
+    pub fn embed(&self, embedding: &Embedding, ids: &Tensor) -> Result<Tensor> {
+        let table = embedding.table().ok_or_else(|| {
+            Error::new("hyper-connection streams embed from a replicated embedding table")
+        })?;
         let mut h = Tensor::temporary(
-            &[x.len(), self.config.streams.streams, x.width()],
-            x.dtype(),
+            &[ids.len(), self.config.streams.streams, table.width()],
+            table.dtype(),
         );
 
-        call::<HcExpand>(HcExpandArgs { x, out: &mut h })?;
+        call::<HcEmbed>(HcEmbedArgs {
+            ids,
+            table,
+            out: &mut h,
+        })?;
         Ok(h)
     }
 
