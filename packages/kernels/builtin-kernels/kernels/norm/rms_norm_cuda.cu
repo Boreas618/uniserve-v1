@@ -92,6 +92,9 @@ extern "C" __global__ void __launch_bounds__(256) hlse_rms_norm_bf16(
     // the wait returns.
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs, and their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     const __nv_bfloat16* x_row = x + row * columns;
@@ -149,10 +152,6 @@ extern "C" __global__ void __launch_bounds__(256) hlse_rms_norm_bf16(
             store_bf16x8(y_row + (v << 3), out_packed, aligned_y);
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 namespace {

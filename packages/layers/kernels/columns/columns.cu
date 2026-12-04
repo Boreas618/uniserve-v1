@@ -27,6 +27,9 @@ extern "C" __global__ void __launch_bounds__(128) hlse_columns_build(
   // Before `griddepcontrol.wait` this grid reads and writes nothing.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs, and their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
 
   if (t < tokens) {
@@ -64,9 +67,4 @@ extern "C" __global__ void __launch_bounds__(128) hlse_columns_build(
     leading_out[t] = lead;
     trailing_out[t] = end - t - 1;
   }
-
-  __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 }

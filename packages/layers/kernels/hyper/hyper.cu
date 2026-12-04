@@ -42,6 +42,9 @@ __device__ __forceinline__ void combine_impl(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs, and their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
 
   if (b < tokens * count) {
@@ -59,11 +62,6 @@ __device__ __forceinline__ void combine_impl(
       dst[d] = from_f32<T>(__fadd_rn(to_f32(s_row[d]), update));
     }
   }
-
-  __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 }
 
 template <typename T>

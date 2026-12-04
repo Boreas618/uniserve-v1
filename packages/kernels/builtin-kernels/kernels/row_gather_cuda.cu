@@ -50,6 +50,9 @@ __device__ __forceinline__ void row_gather_u128_impl(
     // predecessor's writes, and `ptxas` may move it above the wait.
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs, and their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     int64_t local = static_cast<int64_t>(ids[token]) - first;
@@ -86,10 +89,6 @@ __device__ __forceinline__ void row_gather_u128_impl(
             d[i] = s[i];
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 }  // namespace
@@ -217,6 +216,9 @@ __device__ __forceinline__ void batched_row_gather_u256_impl(
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs, and their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     const int64_t chosen = static_cast<int64_t>(ids[j]);
@@ -266,9 +268,6 @@ __device__ __forceinline__ void batched_row_gather_u256_impl(
                              : "memory");
             }
         }
-#if __CUDA_ARCH__ >= 900
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
         return;
     }
 #endif
@@ -305,10 +304,6 @@ __device__ __forceinline__ void batched_row_gather_u256_impl(
             }
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 }  // namespace

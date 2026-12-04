@@ -170,6 +170,10 @@ __global__ void __launch_bounds__(128, 3) hlse_hyper_mixer_small_kernel(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents (the LM head) as soon as this grid's own wait returns: every CTA of
+  // this cooperative grid is already resident, so they take only the room it leaves and load
+  // their first weight chunks while it runs; their wait still orders every read of its output.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   // Stage 0: per-stream zero-centred RMSNorm -> `norm_buf[tokens, 10240]`.
@@ -381,10 +385,6 @@ __global__ void __launch_bounds__(128, 3) hlse_hyper_mixer_small_kernel(
     }
   }
 
-  __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // =========================================================================
