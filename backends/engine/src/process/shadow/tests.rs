@@ -15,8 +15,8 @@ use service::shared_memory::ChildSection;
 use tensor::DType;
 
 use crate::memory::client::StorageLaunch;
+use crate::process::ranks::Keys;
 use crate::process::ranks::probe_placement;
-use crate::process::ranks::{Keys, LeadGuard, ProfileShare};
 
 use super::judge::*;
 use super::probes::*;
@@ -42,17 +42,20 @@ fn shape(max_model_len: u32, decode_rows: u32, drafts: u32) -> ProbeShape {
 
 /// A model of a few tokens that computes the probe suite on the host: every row's logits
 /// favour the token after the sum of its slot's history, except at the decode of history
-/// length [`ToySide::TIE_AT`], where two tokens tie but for `tilt`, the one place a
-/// candidate's arithmetic differs from the baseline's.
+/// length `tie_at` ([`ToySide::TIE_AT`] unless stated), where two tokens tie but for `tilt`,
+/// the one place a candidate's arithmetic differs from the baseline's.
 ///
 /// Where the suite verifies drafts, a proposer writes each slot's drafts after every step by
 /// the same rule, each draft continuing the tokens before it, except at the history length
 /// [`ToySide::DRAFT_TIE_AT`], where its two tokens tie but for `draft_tilt`. A verification
 /// computes one logits row per token, each over the slot's history through that token, as a
-/// verification reads its slot's next token and drafts.
+/// verification reads its slot's next token and drafts, and commits, as the standard rule of a
+/// greedy step does, each draft its row before chose, up to the first it did not, and then
+/// the token its last committed row chose.
 struct ToySide {
     tilt: f32,
     draft_tilt: f32,
+    tie_at: usize,
     histories: BTreeMap<u32, Vec<u32>>,
     /// Each slot's next inputs: the token it reads next and the drafts after it.
     next: BTreeMap<u32, Vec<u32>>,
@@ -71,8 +74,17 @@ impl ToySide {
         Self {
             tilt,
             draft_tilt,
+            tie_at: Self::TIE_AT,
             histories: BTreeMap::new(),
             next: BTreeMap::new(),
+        }
+    }
+
+    /// A side whose tie lies at history length `tie_at`.
+    fn tied_at(tilt: f32, tie_at: usize) -> Self {
+        Self {
+            tie_at,
+            ..Self::new(tilt)
         }
     }
 
@@ -80,7 +92,7 @@ impl ToySide {
         let favoured = (history.iter().sum::<u32>() as usize + 1) % Self::VOCABULARY;
         let mut logits = vec![0.0_f32; Self::VOCABULARY];
         logits[favoured] = 1.0;
-        if history.len() == Self::TIE_AT {
+        if history.len() == self.tie_at {
             let other = (favoured + 3) % Self::VOCABULARY;
             logits[other] = 1.0 - 1e-4 + self.tilt;
         }
@@ -125,20 +137,37 @@ impl ProbeSide for ToySide {
             );
             // A decode's tokens are the slot's next inputs, a prompt's its columns' ids.
             let futures = self.next.get(&call.slot).cloned().unwrap_or_default();
-            let mut top = 0;
+            let before = self.histories.get(&call.slot).map_or(0, Vec::len);
+            let (mut inputs, mut row_chosen) = (Vec::new(), Vec::new());
             for (offset, token) in (first..end).enumerate() {
                 let input = match columns.input_ids[token] {
                     -1 => futures[offset],
                     id => id as u32,
                 };
+                inputs.push(input);
                 self.histories.entry(call.slot).or_default().push(input);
                 if decode || token + 1 == end {
                     let row_logits = self.logits(&self.histories[&call.slot]);
-                    top = top_tokens(&row_logits, 1)[0];
-                    chosen.push(top);
+                    row_chosen.push(top_tokens(&row_logits, 1)[0]);
                     logits.extend(row_logits);
                 }
             }
+            chosen.extend_from_slice(&row_chosen);
+
+            // A verification commits the drafts its rows chose, up to the first they did not,
+            // and continues from the token its last committed row chose.
+            let top = match decode && inputs.len() > 1 {
+                true => {
+                    let accepted = (1..inputs.len())
+                        .take_while(|&at| row_chosen[at - 1] == inputs[at])
+                        .count();
+                    if let Some(history) = self.histories.get_mut(&call.slot) {
+                        history.truncate(before + 1 + accepted);
+                    }
+                    row_chosen[accepted]
+                }
+                false => row_chosen.last().copied().unwrap_or(0),
+            };
 
             // The proposer drafts after the chosen token, each draft after the one before.
             let mut proposed = self.histories[&call.slot].clone();
@@ -152,19 +181,23 @@ impl ProbeSide for ToySide {
             self.next.insert(call.slot, row);
         }
 
-        let futures = match plan.speculates() {
+        let (futures, lengths) = match plan.speculates() {
             true => columns
                 .slots
                 .iter()
-                .map(|&slot| self.next[&(slot as u32)].clone())
-                .collect(),
-            false => Vec::new(),
+                .map(|&slot| {
+                    let slot = slot as u32;
+                    (self.next[&slot].clone(), self.histories[&slot].len() as u32)
+                })
+                .unzip(),
+            false => (Vec::new(), Vec::new()),
         };
         Ok(Some(StepOutputs {
             rows: chosen.len(),
             chosen,
             logits,
             futures,
+            lengths,
         }))
     }
 
@@ -243,8 +276,11 @@ fn a_verification_reads_the_baselines_drafts_when_the_proposer_drafts_otherwise(
         &shape(512, 1, 3),
         (16, &formula(ToySide::VOCABULARY as u32)),
     );
-    let verification = plan.steps.len() - 1;
-    assert_eq!(plan.buckets[plan.steps[verification].bucket].stride(), 4);
+    assert!(
+        plan.steps
+            .iter()
+            .any(|step| plan.buckets[step.bucket].stride() == 4)
+    );
 
     let baseline = run_steps(&mut ToySide::drafting(0.0, 0.0), &plan, None)
         .unwrap()
@@ -338,8 +374,9 @@ fn a_long_context_suite_covers_partial_tails_two_rows_and_a_long_prompt() {
     // Two chunks, 16 decodes, slot 2's prompt and 4 decodes of two rows, the long prompt's
     // two chunks and its 2 decodes.
     assert_eq!(plan.steps.len(), 27);
-    // The long prompt and its decodes take 769 tokens: 13 pages of 64.
-    assert_eq!(plan.pages, 13);
+    // Each slot takes the pages it reaches: slot 1 209 tokens, slot 2 59 (at least two
+    // pages), and the long prompt and its decodes 769 tokens, 13 pages of 64.
+    assert_eq!(plan.pages, vec![4, 2, 13]);
 
     // The second chunk continues the first past its 128 cached tokens, ending on a partial
     // tile, and the decodes after it cross the page boundary at 192.
@@ -375,48 +412,110 @@ fn a_long_context_suite_covers_partial_tails_two_rows_and_a_long_prompt() {
 }
 
 #[test]
-fn a_speculating_suite_ends_its_slots_with_verifications_of_one_and_four_rows() {
+fn a_speculating_suite_verifies_eight_rows_twice_and_decodes_after_them() {
     let plan = ProbePlan::build(&shape(4096, 8, 3), (64, &formula(129_280)));
 
-    assert_eq!(plan.slots, 5);
-    let verifications: Vec<&ProbeStep> = plan
+    assert_eq!(plan.slots, 9);
+    let verifications: Vec<(usize, &ProbeStep)> = plan
         .steps
         .iter()
-        .filter(|step| plan.buckets[step.bucket].stride() > 1)
+        .enumerate()
+        .filter(|(_, step)| plan.buckets[step.bucket].stride() > 1)
         .collect();
-    assert_eq!(verifications.len(), 2);
+    assert_eq!(verifications.len(), 3);
 
     // Slot 1's verification of its token and three drafts, after its 16 decodes and 4
     // decodes beside slot 2.
-    let one = &verifications[0].columns;
-    assert_eq!(plan.buckets[verifications[0].bucket].tokens, 4);
-    assert_eq!(one.slots, vec![1]);
-    assert_eq!(one.rows.positions, vec![209, 210, 211, 212]);
-    assert_eq!(one.rows.seq_lens, vec![213]);
-    assert_eq!(one.rows.query_offsets, vec![0, 4]);
+    let (_, one) = verifications[0];
+    assert_eq!(plan.buckets[one.bucket].tokens, 4);
+    assert_eq!(one.columns.slots, vec![1]);
+    assert_eq!(one.columns.rows.positions, vec![209, 210, 211, 212]);
+    assert_eq!(one.columns.rows.seq_lens, vec![213]);
+    assert_eq!(one.columns.rows.query_offsets, vec![0, 4]);
 
-    // The wide verification is the suite's last step, over slots 2 to 5, each of a
-    // history of its own: slot 3's long prompt among them.
-    let last = plan.steps.last().unwrap();
-    assert_eq!(plan.buckets[last.bucket].rows, 4);
-    assert_eq!(plan.buckets[last.bucket].tokens, 16);
-    assert_eq!(last.columns.slots, vec![2, 3, 4, 5]);
-    assert_eq!(last.columns.rows.seq_lens, vec![63, 773, 59, 59]);
-    assert_eq!(last.columns.rows.query_offsets, vec![0, 4, 8, 12, 16]);
-
-    // No step of a slot follows its verification.
-    let index = |step: &ProbeStep| {
-        plan.steps
-            .iter()
-            .position(|held| std::ptr::eq(held, step))
-            .unwrap()
-    };
-    let first = index(verifications[0]);
-    assert!(
-        plan.steps[first + 1..]
-            .iter()
-            .all(|step| !step.columns.slots.contains(&1))
+    // The wide verification holds eight requests, 32 rows, over slots 2 to 9 of contexts of
+    // their own: slot 3's long prompt, slots 4 and 5 of two and one thousand tokens.
+    let (first, wide) = verifications[1];
+    assert_eq!(plan.buckets[wide.bucket].rows, 8);
+    assert_eq!(plan.buckets[wide.bucket].tokens, 32);
+    let slots: Vec<i32> = (2..=9).collect();
+    assert_eq!(wide.columns.slots, slots);
+    assert_eq!(
+        wide.columns.rows.seq_lens,
+        vec![63, 773, 2307, 1283, 59, 59, 59, 59]
     );
+    assert_eq!(
+        wide.columns.rows.query_offsets,
+        (0..=8).map(|row| row * 4).collect::<Vec<_>>()
+    );
+
+    // The same slots verify again and then decode, each from wherever the verification
+    // before left it: at most the positions full acceptance reaches.
+    let (second, again) = verifications[2];
+    assert_eq!(second, first + 1);
+    assert_eq!(again.columns.slots, slots);
+    assert!(again.label.contains("2@≤63"));
+    let decode = &plan.steps[second + 1];
+    assert_eq!(second + 2, plan.steps.len());
+    assert_eq!(plan.buckets[decode.bucket].stride(), 1);
+    assert_eq!(decode.columns.slots, slots);
+    assert_eq!(decode.columns.rows.seq_lens[2], 2312);
+
+    // Each slot takes the pages of the furthest position it may reach: slot 4's 2312
+    // tokens 37 pages of 64, a short slot's 64 tokens two.
+    assert_eq!(plan.pages[3], 37);
+    assert_eq!(plan.pages[8], 2);
+}
+
+/// A candidate that chooses otherwise at a near tie of a verification commits other drafts
+/// than the baseline: its slot continues from another length, so its later rows compare with
+/// none of the baseline's. They are counted apart and judged by nothing, and the flip itself is
+/// judged at its own row, a near tie.
+#[test]
+fn a_verification_that_commits_otherwise_at_a_near_tie_leaves_its_slot_out_of_the_comparison() {
+    let plan = ProbePlan::build(
+        &shape(512, 1, 3),
+        (16, &formula(ToySide::VOCABULARY as u32)),
+    );
+    // Slot 1's first verification reads its token and drafts at history lengths 206 to 209:
+    // the tie at 207 is the row that decides whether the second draft is committed.
+    let baseline = run_steps(&mut ToySide::tied_at(0.0, 207), &plan, None)
+        .unwrap()
+        .unwrap();
+    let candidate = run_steps(&mut ToySide::tied_at(2e-4, 207), &plan, Some(&baseline))
+        .unwrap()
+        .unwrap();
+
+    // The verification committed one draft where the baseline's committed three, and the
+    // slot's later steps continue two positions short of the baseline's.
+    let lengths = |suite: &SuiteOutputs| -> Vec<u32> {
+        suite
+            .steps
+            .iter()
+            .flat_map(|step| step.lengths.clone())
+            .collect()
+    };
+    let (kept, next) = (lengths(&baseline), lengths(&candidate));
+    let departed = kept.iter().zip(&next).position(|(kept, next)| kept != next);
+    let departed = departed.expect("the candidate's slot continues from another length");
+    assert_eq!(kept[departed] - next[departed], 2);
+    assert!(
+        kept[departed..]
+            .iter()
+            .zip(&next[departed..])
+            .all(|(kept, next)| kept != next)
+    );
+
+    let metrics = ProbeMetrics::of(&plan, &[Some(&baseline)], &[Some(candidate.clone())], 0.5);
+    assert!(metrics.diverged_rows > 0);
+    assert_eq!(metrics.flips, 1);
+    assert_eq!(metrics.near_tie_pass, 1.0);
+    assert!(metrics.l_inf < 1e-3);
+    let judgement = judge(&metrics, None, &ShadowBounds::default(), false);
+    assert_eq!(judgement.verdict, Verdict::Strict);
+
+    // The run committed other drafts, so a commit computes its baseline again.
+    assert!(refreshes_baseline(&[Some(baseline)], &[Some(candidate)]));
 }
 
 #[test]
@@ -488,26 +587,26 @@ fn probe_layout() -> crate::memory::pool::CacheLayout {
     crate::memory::pool::CacheLayout::new(&contexts, 16, DType::BF16).unwrap()
 }
 
-/// Every probe slot holds its own writable blocks: `pages` blocks of the attention context
-/// and the live block of the recurrent one, each page at its alignment, no two pages
+/// Every probe slot holds its own writable blocks: its own count of blocks of the attention
+/// context and the live block of the recurrent one, each page at its alignment, no two pages
 /// overlapping and every page within the bytes the placement states, and no block past
 /// them; the slots' blocks of one position lie apart, so a step that read a slot's pages as
 /// if consecutive would read another slot's.
 #[test]
 fn each_probe_slot_holds_writable_blocks_of_its_own_within_the_placement() {
     let layout = probe_layout();
-    let (placed, bytes) = probe_placement(&layout, (2, 3));
-    let tables = probe_tables(&layout, (2, 3)).unwrap();
+    let (placed, bytes) = probe_placement(&layout, &[3, 2]);
+    let tables = probe_tables(&layout, &[3, 2]).unwrap();
 
     let mut pages: Vec<storage::runtime::Page> = Vec::new();
-    for slot in 1..=2 {
-        for position in 0..3 {
+    for (slot, taken) in [(1, 3), (2, 2)] {
+        for position in 0..taken {
             assert!(tables.writable(slot, 0, position));
             // A block is one page, its layers' pages inside it.
             assert_eq!(tables.pages(slot, 0, position).len(), 1);
             pages.extend_from_slice(tables.pages(slot, 0, position));
         }
-        assert!(tables.pages(slot, 0, 3).is_empty());
+        assert!(tables.pages(slot, 0, taken).is_empty());
         assert!(tables.writable(slot, 1, 0));
         assert_eq!(tables.pages(slot, 1, 0).len(), 1);
         pages.extend_from_slice(tables.pages(slot, 1, 0));
@@ -654,6 +753,7 @@ fn the_metrics_cover_every_row_and_count_flips_and_drafts() {
         chosen: vec![chosen],
         logits,
         futures: vec![futures],
+        lengths: Vec::new(),
     };
     let kept = SuiteOutputs {
         steps: vec![
@@ -830,6 +930,30 @@ fn changing_speculative_options_remodels_the_shadow_candidate() {
     let mut external_drafter = with_drafts.clone();
     external_drafter.drafter = Some("/tmp/drafter".to_owned());
     assert!(!same_model_options(&external_drafter, &with_drafts));
+}
+
+/// The sandbox verifies a deployment of the synthetic rule under the standard rule, whose
+/// greedy verifications accept the drafts the model chooses, and keeps every other rule: a
+/// candidate that only moves between the synthetic and the standard rule computes the serving
+/// model.
+#[test]
+fn the_sandbox_judges_a_synthetic_deployment_under_the_standard_rule() {
+    use proto::config::RejectionSampleMethod;
+
+    let mut standard = testkit::serving::launch().engine_config.graph_options();
+    standard.num_draft_tokens = 3;
+    standard.rejection_sample_method = RejectionSampleMethod::Standard;
+    let mut synthetic = standard.clone();
+    synthetic.rejection_sample_method = RejectionSampleMethod::Synthetic;
+    synthetic.synthetic_acceptance_length = Some(3.25);
+
+    assert_eq!(judged(&synthetic), standard);
+    assert_eq!(judged(&standard), standard);
+    assert!(same_model_options(&judged(&synthetic), &judged(&standard)));
+
+    let mut block = standard.clone();
+    block.rejection_sample_method = RejectionSampleMethod::Block;
+    assert_eq!(judged(&block), block);
 }
 
 /// An engine's sandbox handle in `slot`, whose sandboxes run `program` and state their NCCL
@@ -1061,6 +1185,7 @@ fn an_update_grants_a_pending_baseline_the_gpus_under_load() {
         baseline_chosen: Vec::new(),
         baseline_candidates: Vec::new(),
         forward_ms: 0,
+        opens: 0,
     };
     write_frame(&mut sandbox_end, &ShadowFrame::Executing).unwrap();
     write_frame(&mut sandbox_end, &ShadowFrame::Verified(Box::new(outcome))).unwrap();
@@ -1354,7 +1479,8 @@ fn a_verification_after_a_commit_is_judged_against_the_committed_generation() {
                 Ok(ShadowRequest::Discard { .. }) => {
                     write_frame(&mut sandbox_end, &ShadowFrame::Ack).unwrap();
                 }
-                Ok(ShadowRequest::Grant { .. } | ShadowRequest::Hold) => {}
+                Ok(ShadowRequest::Grant { .. } | ShadowRequest::Hold | ShadowRequest::Diagnose) => {
+                }
                 Ok(ShadowRequest::Verify { generation, .. }) => {
                     judged.push((generation, baseline));
                     let outcome = VerifyOutcome {
@@ -1367,6 +1493,7 @@ fn a_verification_after_a_commit_is_judged_against_the_committed_generation() {
                         baseline_chosen: Vec::new(),
                         baseline_candidates: Vec::new(),
                         forward_ms: 0,
+                        opens: 0,
                     };
                     write_frame(&mut sandbox_end, &ShadowFrame::Executing).unwrap();
                     write_frame(&mut sandbox_end, &ShadowFrame::Verified(Box::new(outcome)))
@@ -1405,30 +1532,64 @@ fn a_verification_after_a_commit_is_judged_against_the_committed_generation() {
     assert_eq!(sandbox_side.join().unwrap(), vec![(3, 2)]);
 }
 
+/// A sandbox whose probe forwards send no frame within the forward bound fails the
+/// verification with the bound it missed and where its ranks stood, as its reader thread
+/// answered the engine's diagnosis before the kill.
 #[test]
-fn profile_share_broadcasts_to_followers_and_wakes_on_early_lead_drop() {
-    let share = Arc::new(ProfileShare::<String>::new());
-    let followers: Vec<_> = (0..3)
-        .map(|_| {
-            let share = Arc::clone(&share);
-            std::thread::spawn(move || share.wait())
-        })
-        .collect();
-    let guard = LeadGuard::new(Arc::clone(&share));
-    guard.complete("shared-profile".to_owned());
-    for handle in followers {
-        assert_eq!(handle.join().unwrap().as_deref(), Ok("shared-profile"));
-    }
+fn a_silent_sandbox_is_diagnosed_before_it_is_killed() {
+    let (engine_end, mut sandbox_end) = UnixStream::pair().unwrap();
+    let sandbox = served_sandbox(engine_end);
+    let options = service::lock(&sandbox.spec).serving.clone();
 
-    // Dropping LeadGuard without calling complete must wake waiting followers with an error.
-    let aborted = Arc::new(ProfileShare::<String>::new());
-    let waiting = {
-        let aborted = Arc::clone(&aborted);
-        std::thread::spawn(move || aborted.wait())
+    let stalled = progress::Standing {
+        rank: 1,
+        phase: "computing the probe suite".to_owned(),
+        for_ms: 12_000,
+        step: Some("probe step 4 (decode)".to_owned()),
+        module: Some("model.layers.3.mlp".to_owned()),
+        operator: Some("all_reduce".to_owned()),
     };
-    let guard = LeadGuard::new(Arc::clone(&aborted));
-    drop(guard);
-    assert!(waiting.join().unwrap().is_err());
+    let sandbox_side = std::thread::spawn(move || {
+        loop {
+            match read_frame::<ShadowRequest>(&mut sandbox_end) {
+                // The forwards begin, and no frame of theirs follows.
+                Ok(ShadowRequest::Verify { .. }) => {
+                    write_frame(&mut sandbox_end, &ShadowFrame::Executing).unwrap();
+                }
+                Ok(ShadowRequest::Diagnose) => {
+                    let answer = ShadowFrame::Diagnosis(vec![stalled.clone()]);
+                    write_frame(&mut sandbox_end, &answer).unwrap();
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    });
+
+    let error = sandbox
+        .verify(
+            3,
+            (options.clone(), options),
+            (ShadowBounds::default(), MIN_FORWARD_TIMEOUT),
+        )
+        .unwrap_err();
+    let report = format!("{error:#}");
+    assert!(
+        report.contains(&format!(
+            "no frame within {}s",
+            MIN_FORWARD_TIMEOUT.as_secs()
+        )),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            "rank 1: computing the probe suite for 12000 ms, probe step 4 (decode), in \
+             model.layers.3.mlp, last launched all_reduce"
+        ),
+        "{report}"
+    );
+    drop(sandbox);
+    sandbox_side.join().unwrap();
 }
 
 #[test]

@@ -14,8 +14,8 @@ pub(crate) use self::blocks::Partitioning;
 pub use self::layout::text_layout;
 pub(crate) use self::layout::{group_numbers, layout};
 pub(crate) use self::load::{
-    Backing, FIRST_GENERATION, LeadGuard, Loaded, LoadedRank, Meeting, ProfileRole, ProfileShare,
-    Resolve, Resolved, is_symmetric_tp, load_model_weights, load_ranks,
+    Backing, FIRST_GENERATION, Loaded, LoadedRank, Meeting, Resolve, Resolved, load_model_weights,
+    load_ranks,
 };
 pub(crate) use self::media::Placement;
 pub(crate) use self::model::{
@@ -35,17 +35,17 @@ pub(crate) const SHADOW_ENGINE_ID: u64 = u64::MAX - 1;
 /// of the class, and its pages in the sandbox's arena, in the order a placement states them.
 pub(crate) type ProbeBlock = (u32, u8, u32, Vec<storage::runtime::Page>);
 
-/// The blocks the probe slots `1..=slots` hold in a sandbox's arena of `layout`, and the bytes
-/// of the region they take: each slot `pages` blocks of every appended context, positions
-/// `0..pages`, and the live block (position 0) of every overwritten context. Every page lies at
-/// a multiple of its alignment, the slots' blocks interleaved so a step that read a slot's pages
-/// as if they were consecutive would read another slot's.
+/// The blocks the probe slots `1..=pages.len()` hold in a sandbox's arena of `layout`, and the
+/// bytes of the region they take: slot `s` `pages[s - 1]` blocks of every appended context,
+/// positions `0..pages[s - 1]`, and the live block (position 0) of every overwritten context.
+/// Every page lies at a multiple of its alignment, the slots' blocks interleaved so a step that
+/// read a slot's pages as if they were consecutive would read another slot's.
 ///
 /// A recurrent state's checkpoints are positions no probe block names: a step that would write
 /// one finds no page there and writes none.
 pub(crate) fn probe_placement(
     layout: &crate::memory::pool::CacheLayout,
-    (slots, pages): (u32, u32),
+    pages: &[u32],
 ) -> (Vec<ProbeBlock>, u64) {
     let mut end = 0_u64;
     let mut place = |(bytes, align): (u64, u64)| {
@@ -61,16 +61,19 @@ pub(crate) fn probe_placement(
     let mut blocks = Vec::new();
     for (class, _) in layout.appended() {
         let shape = layout.classes[usize::from(class)].pages();
-        for position in 0..pages {
-            for slot in 1..=slots {
-                let placed = shape.iter().map(|&page| place(page)).collect();
-                blocks.push((slot, class, position, placed));
+        let furthest = pages.iter().copied().max().unwrap_or(0);
+        for position in 0..furthest {
+            for (slot, &taken) in (1..).zip(pages) {
+                if position < taken {
+                    let placed = shape.iter().map(|&page| place(page)).collect();
+                    blocks.push((slot, class, position, placed));
+                }
             }
         }
     }
     for (class, _) in layout.overwritten() {
         let shape = layout.classes[usize::from(class)].pages();
-        for slot in 1..=slots {
+        for slot in (1..).take(pages.len()) {
             let placed = shape.iter().map(|&page| place(page)).collect();
             blocks.push((slot, class, 0, placed));
         }

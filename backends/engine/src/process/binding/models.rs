@@ -149,6 +149,7 @@ impl WeightBinding {
                     ctx.record_launches();
                     ctx
                 });
+                self.count_open();
                 let loaded = {
                     let _guard = meta_ctx.as_ref().map(ops::Context::enter);
                     model.model(&target, &meta).map_err(Error::Invalid)?
@@ -318,6 +319,7 @@ impl WeightBinding {
             platform::Lease::empty(),
         );
 
+        self.count_open();
         let opened = {
             let _load_guard = load_ctx.enter();
             let result = model

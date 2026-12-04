@@ -1,8 +1,10 @@
 //! The engine's resident shadow sandbox: a process of its own in which a generation update is
 //! verified before anything of it reaches the serving engine.
 //!
-//! An engine whose ranks all lie on its host starts the sandbox once it serves
-//! ([`ShadowSandbox::spawn`]): the same executable, as `evoserve engine --shadow-worker`, which
+//! An engine whose ranks all lie on its host starts the sandbox once its own start ended, and
+//! ends that start only once the sandbox holds its baseline ([`ShadowSandbox::spawn`],
+//! [`ShadowSandbox::baseline_ready`]), so a deployment that converged to the engine serves with
+//! no sandbox setup or baseline suite left to compute beside its requests: the same executable, as `evoserve engine --shadow-worker`, which
 //! loads every rank of the engine through the engine's own start ([`super::ranks::load_ranks`]
 //! onto `Backing::Shadow`, then [`super::ranks::open_shadow_ranks`]), so its communicators, their
 //! symmetric buffers, its expert union and its content context are the engine's, whatever the
@@ -20,10 +22,12 @@
 //!
 //! The baseline's suite computes only while the engine grants it the GPUs. Without MPS the
 //! engine's and the sandbox's contexts time-slice every device they share, so a suite computed
-//! beside served requests slows their steps. The sandbox's setup (its process, contexts,
-//! communicators, modules and the read-only weights) runs as soon as the engine serves and ends
-//! with [`ShadowFrame::Loaded`]; its baseline then passes each probe step only under the engine's
-//! grant ([`worker::Grant`]): `ShadowRequest::Grant` while every scheduler of the engine holds no request
+//! beside served requests slows their steps. At the engine's start the grant is forced: the
+//! engine serves nothing yet, and its start ends once the baseline exists. A sandbox started
+//! while the engine serves (after one failed, or by a standby that gave its device memory back
+//! while it parked) is paced instead. The sandbox's setup (its process, contexts,
+//! communicators, modules and the read-only weights) ends with [`ShadowFrame::Loaded`]; its
+//! baseline then passes each probe step only under the engine's grant ([`worker::Grant`]): `ShadowRequest::Grant` while every scheduler of the engine holds no request
 //! (`scheduler::Output::Idle`), or once an update needs the baseline ([`ShadowSandbox::verify`]),
 //! which then pays the suite as it pays its candidate's; `ShadowRequest::Hold` once a request
 //! arrives, which stops the suite before its next step. A step a request interrupts runs to its
@@ -50,9 +54,11 @@
 //! The engine watches the sandbox in two phases: compiling and loading the candidate within
 //! [`COMPILE_TIMEOUT`], then its probe forwards within the update's `compare_timeout`. A
 //! sandbox that misses either, crashes, or reports a fault of its device is killed with its
-//! process group and replaced in the background; the update fails, and the serving engine is
-//! untouched either way. A commit makes the candidate the sandbox's baseline, and a discard
-//! drops it.
+//! process group and replaced in the background. One that sent no frame within its bound is
+//! first diagnosed: the failure states each of its threads' `/proc` states and where each rank
+//! stands ([`progress`]: its phase, probe step, module and last call launched). The update
+//! fails, and the serving engine is untouched either way. A commit makes the candidate the
+//! sandbox's baseline, and a discard drops it.
 //!
 //! The sandbox's communicators keep NCCL files linked in `/dev/shm` as the engine's do, and the
 //! sandbox never destroys them: it ends at once however it ends. It states them as they form in
@@ -64,6 +70,7 @@
 
 mod judge;
 mod probes;
+mod progress;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -143,6 +150,10 @@ enum ShadowRequest {
     },
     /// Drop the candidate `generation`.
     Discard { generation: u64 },
+    /// Answer where every rank stands now ([`ShadowFrame::Diagnosis`]): the sandbox's reader
+    /// thread answers it whatever the ranks compute, so the engine asks before it kills a
+    /// sandbox that sent no frame within a bound.
+    Diagnose,
     /// End the sandbox.
     Shutdown,
 }
@@ -166,6 +177,8 @@ enum ShadowFrame {
     /// A request failed: `poisoned` when the sandbox's device context may be faulted, after
     /// which the sandbox ends and the engine starts another.
     Failed { reason: String, poisoned: bool },
+    /// Where every rank stands, in rank order: the answer to `ShadowRequest::Diagnose`.
+    Diagnosis(Vec<progress::Standing>),
 }
 
 /// What verifying a candidate found ([`ShadowSandbox::verify`]): how its probe logits compare
@@ -189,6 +202,10 @@ pub(crate) struct VerifyOutcome {
     pub(crate) baseline_candidates: Vec<Vec<u32>>,
     /// The wall time of the candidate's probe forwards, in milliseconds.
     pub(crate) forward_ms: u64,
+    /// How many times the sandbox opened a model for the candidate, over every rank, meta opens
+    /// included: none for a candidate of the serving modules with other kernel sources, which
+    /// replaces modules in the serving model.
+    pub(crate) opens: u64,
 }
 
 /// The sandbox's process as the engine holds it.
@@ -226,6 +243,45 @@ impl ChildState {
                     files = removed.len(),
                     "removed the NCCL shared memory the shadow sandbox left"
                 );
+            }
+        }
+    }
+
+    /// Where the sandbox stalled, for the report of `error`, a read of its socket that failed:
+    /// empty unless the read found no frame within its bound ([`Silent`]). Then, before the
+    /// sandbox is killed, the state of each of its threads (`/proc`), which names a host thread
+    /// that waits and what it waits in, and the sandbox's own answer of where every rank stands
+    /// (`ShadowRequest::Diagnose`), which its reader thread gives whatever the ranks compute.
+    fn diagnosis(&mut self, error: &anyhow::Error) -> String {
+        if error.downcast_ref::<Silent>().is_none() {
+            return String::new();
+        }
+        let threads = thread_states(self.pid);
+        let ranks = match self.standings() {
+            Ok(standings) => standings
+                .iter()
+                .map(|standing| format!("\n  {standing}"))
+                .collect::<String>(),
+            Err(error) => format!("\n  no answer: {error:#}"),
+        };
+        format!("\n--- shadow sandbox ranks ---{ranks}{threads}")
+    }
+
+    /// Asks the sandbox where every rank stands ([`ShadowRequest::Diagnose`]). A frame the
+    /// sandbox sent late, before the answer, is passed over: the request it answers has
+    /// failed already.
+    ///
+    /// # Errors
+    ///
+    /// A request that cannot be written, or no answer within [`REPLY_TIMEOUT`].
+    fn standings(&mut self) -> Result<Vec<progress::Standing>> {
+        write_frame(&mut self.ipc, &ShadowRequest::Diagnose)?;
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match read_frame_within(&mut self.ipc, left.max(Duration::from_millis(1)))? {
+                ShadowFrame::Diagnosis(standings) => return Ok(standings),
+                late => tracing::info!(frame = ?late, "a late frame of the shadow sandbox"),
             }
         }
     }
@@ -362,7 +418,8 @@ impl ShadowSandbox {
 
     /// Starts the sandbox of an engine of `launch` on a thread of its own, over the Storage
     /// Server `storage`, computing the serving generation of graph options `serving`: the
-    /// engine serves meanwhile. `idle` states whether every scheduler of the engine holds no
+    /// engine goes on meanwhile, and waits for the baseline where it must
+    /// ([`Self::baseline_ready`]). `idle` states whether every scheduler of the engine holds no
     /// request now; each change reaches [`Self::serving_idle`].
     pub(crate) fn spawn(
         launch: EngineArgs,
@@ -425,19 +482,22 @@ impl ShadowSandbox {
     }
 
     /// Starts a sandbox on a thread of its own, when none runs or starts: at the engine's start,
-    /// and after a sandbox failed.
+    /// and after a sandbox failed. The slot is spawning from the call on, so a wait for the
+    /// baseline that follows at once ([`Self::baseline_ready`]) waits for this start rather than
+    /// spawning another.
     fn start(sandbox: Arc<Self>) {
+        {
+            let mut slot = service::lock(&sandbox.slot);
+            if !matches!(*slot, Slot::Empty) {
+                return;
+            }
+            *slot = Slot::Spawning { pid: 0 };
+        }
+        let starting = Arc::clone(&sandbox);
         let started = std::thread::Builder::new()
             .name("shadow-start".to_owned())
             .spawn(move || {
-                {
-                    let mut slot = service::lock(&sandbox.slot);
-                    if !matches!(*slot, Slot::Empty) {
-                        return;
-                    }
-                    *slot = Slot::Spawning { pid: 0 };
-                }
-
+                let sandbox = starting;
                 let spec = service::lock(&sandbox.spec).clone();
                 let child = match sandbox.spawn_child(&spec) {
                     Ok(child) => child,
@@ -465,6 +525,11 @@ impl ShadowSandbox {
             });
         if let Err(error) = started {
             tracing::warn!(%error, "the shadow sandbox's start thread did not start");
+            let mut slot = service::lock(&sandbox.slot);
+            if matches!(*slot, Slot::Spawning { pid: 0 }) {
+                *slot = Slot::Empty;
+            }
+            sandbox.changed.notify_all();
         }
     }
 
@@ -663,9 +728,9 @@ impl ShadowSandbox {
             // after.
             let first = read_frame_within(&mut child.ipc, COMPILE_TIMEOUT).map_err(|error| {
                 anyhow!(
-                    "the shadow sandbox did not compile and load generation {generation} within \
-                     {}s: {error:#}{}",
-                    COMPILE_TIMEOUT.as_secs(),
+                    "the shadow sandbox did not compile and load generation {generation}: \
+                     {error:#}{}{}",
+                    child.diagnosis(&error),
                     child.stderr_tail()
                 )
             })?;
@@ -674,8 +739,8 @@ impl ShadowSandbox {
                     .map_err(|error| {
                         anyhow!(
                             "the shadow sandbox's probe forwards of generation {generation} did \
-                             not end within {}s: {error:#}{}",
-                            forward_timeout.as_secs(),
+                             not end: {error:#}{}{}",
+                            child.diagnosis(&error),
                             child.stderr_tail()
                         )
                     })?,
@@ -776,6 +841,20 @@ impl ShadowSandbox {
         }
     }
 
+    /// Waits until the sandbox holds its baseline, its suite granted the GPUs whatever the load
+    /// ([`Self::ready`]): what an engine does before its start ends, so the sandbox's setup and
+    /// its baseline suite run before the engine serves, and none of it computes beside the
+    /// requests the engine serves once the deployment converged to it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::ready`]: a closed sandbox, one that does not start, or one whose baseline does
+    /// not compute within [`COMPILE_TIMEOUT`]. The engine serves without it then, and the next
+    /// update starts another.
+    pub(crate) fn baseline_ready(&self) -> Result<()> {
+        self.ready().map(drop)
+    }
+
     /// The slot once a sandbox serves and holds its baseline. The update that asks needs the
     /// baseline now: a sandbox whose baseline waits for idle GPUs is granted them whatever the
     /// load ([`Self::force`]), a starting one is waited for, and one is started when none runs.
@@ -814,11 +893,14 @@ impl ShadowSandbox {
                     let since = *granted_at.get_or_insert_with(Instant::now);
                     let left = COMPILE_TIMEOUT.saturating_sub(since.elapsed());
                     if left.is_zero() {
-                        // Its socket ends with it, and the start's thread reaps it.
+                        // The start's thread reads the sandbox's socket: the threads' states are
+                        // what this one can read of where it stalled. Its socket ends with it,
+                        // and the start's thread reaps it.
+                        let threads = thread_states(pid);
                         kill_group(pid, self.section.as_deref());
                         bail!(
                             "the shadow sandbox did not compute its baseline within {}s of an \
-                             update's grant",
+                             update's grant{threads}",
                             COMPILE_TIMEOUT.as_secs()
                         );
                     }
@@ -938,8 +1020,8 @@ fn wait_loaded(child: &mut ChildState) -> Result<(u64, usize)> {
         ),
         Ok(other) => bail!("the shadow sandbox started with {other:?}"),
         Err(error) => bail!(
-            "the shadow sandbox was not set up within {}s: {error:#}{}",
-            COMPILE_TIMEOUT.as_secs(),
+            "the shadow sandbox was not set up: {error:#}{}{}",
+            child.diagnosis(&error),
             child.stderr_tail()
         ),
     }
@@ -960,7 +1042,8 @@ fn wait_baseline(child: &mut ChildState, timeout: Option<Duration>) -> Result<(u
         ),
         Ok(other) => bail!("the shadow sandbox answered its baseline with {other:?}"),
         Err(error) => bail!(
-            "the shadow sandbox did not compute its baseline: {error:#}{}",
+            "the shadow sandbox did not compute its baseline: {error:#}{}{}",
+            child.diagnosis(&error),
             child.stderr_tail()
         ),
     }
@@ -1094,6 +1177,10 @@ fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<T
 }
 
 /// Reads one frame within `timeout`.
+///
+/// # Errors
+///
+/// [`Silent`] when no frame arrived within `timeout`, else what reading the frame fails with.
 fn read_frame_within<T: for<'de> Deserialize<'de>>(
     stream: &mut UnixStream,
     timeout: Duration,
@@ -1101,5 +1188,68 @@ fn read_frame_within<T: for<'de> Deserialize<'de>>(
     stream.set_read_timeout(Some(timeout))?;
     let read = read_frame(stream);
     let _ = stream.set_read_timeout(None);
-    read
+    // A read that times out fails with `EAGAIN` (`SO_RCVTIMEO`), which says nothing of a bound.
+    read.map_err(|error| {
+        let kind = error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind);
+        match kind {
+            Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                Silent(timeout).into()
+            }
+            _ => error,
+        }
+    })
+}
+
+/// The sandbox sent no frame within the bound it holds.
+#[derive(Debug)]
+struct Silent(Duration);
+
+impl std::fmt::Display for Silent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "no frame within {}s", self.0.as_secs())
+    }
+}
+
+impl std::error::Error for Silent {}
+
+/// The state of every thread of the sandbox `pid` as `/proc/PID/task/TID` states it: its name
+/// (`comm`; a rank's thread is `shadow-rank-N`), its scheduler state (`stat`), the kernel
+/// function it sleeps in (`wchan`) and the system call it is blocked in with its arguments
+/// (`syscall`). Threads alike in all of them are one line with their count. Empty when the
+/// process's threads cannot be read.
+fn thread_states(pid: i32) -> String {
+    let task = PathBuf::from(format!("/proc/{pid}/task"));
+    let Ok(entries) = std::fs::read_dir(&task) else {
+        return String::new();
+    };
+    let read = |tid: &std::ffi::OsStr, file: &str| {
+        std::fs::read_to_string(task.join(tid).join(file))
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default()
+    };
+    let mut alike: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for entry in entries.flatten() {
+        let tid = entry.file_name();
+        // The state follows the name in `stat`, which is parenthesized and may hold spaces.
+        let stat = read(&tid, "stat");
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or("?")
+            .to_owned();
+        let line = format!(
+            "{} {state} wchan={} syscall={}",
+            read(&tid, "comm"),
+            read(&tid, "wchan"),
+            read(&tid, "syscall"),
+        );
+        *alike.entry(line).or_default() += 1;
+    }
+    let lines: String = alike
+        .into_iter()
+        .map(|(line, count)| format!("\n  {count} x {line}"))
+        .collect();
+    format!("\n--- shadow sandbox threads ---{lines}")
 }

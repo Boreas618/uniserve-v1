@@ -633,6 +633,7 @@ pub(crate) fn snapshot_to_report(
         epoch_form,
         trial: None,
         transfers: None,
+        opens: 0,
     }
 }
 

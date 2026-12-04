@@ -398,6 +398,10 @@ pub(crate) struct WeightBinding {
     reserved: Mutex<Vec<Reservation>>,
     /// What each rank's device maps, in rank order, as its owners publish it.
     gauges: Vec<Gauge>,
+    /// How many times a rank's model was opened for a kernel generation, over meta weights
+    /// ([`Self::meta_models`]) or on the device ([`Self::load_models`]), since the binding was
+    /// made: a generation update reports the opens it took as this count's growth across it.
+    opens: AtomicU64,
     /// The bytes the driver stated in use on each device beyond what the GPU's ledger counted,
     /// at the end of the last update ([`Self::state_ledger`]).
     unaccounted: Mutex<BTreeMap<DeviceId, i64>>,
@@ -733,8 +737,20 @@ impl WeightBinding {
             derived_stale: AtomicBool::new(false),
             poisoned: Mutex::new(None),
             reserved: Mutex::new(Vec::new()),
+            opens: AtomicU64::new(0),
             unaccounted: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// How many times a rank's model was opened for a kernel generation since the binding was
+    /// made: what a generation update counts its opens by.
+    pub(crate) fn opens(&self) -> u64 {
+        self.opens.load(Ordering::Relaxed)
+    }
+
+    /// Counts one open of a rank's model for a kernel generation ([`Self::opens`]).
+    fn count_open(&self) {
+        self.opens.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The KV gauge of rank `index`, on a rank that keeps a cache ([`Gauge::kv`]).

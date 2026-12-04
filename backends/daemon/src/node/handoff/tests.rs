@@ -161,6 +161,7 @@ fn an_update_report_crosses_the_handoff() {
         epoch_form: None,
         trial: None,
         transfers: None,
+        opens: 2,
     };
     let encoded = service::msgpack::encode(&report).expect("the report encodes");
     let decoded: UpdateReport = service::msgpack::decode(&encoded).expect("the report decodes");

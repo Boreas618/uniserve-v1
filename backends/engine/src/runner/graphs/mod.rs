@@ -1507,8 +1507,10 @@ impl Graphs {
     /// launching context, on the runner's stream, with every kernel issued back to back as a
     /// replay issues them, and reads what it needs of the outputs. The stream is synchronized
     /// once behind it and the device's sticky error checked, so a kernel that faulted fails the
-    /// run instead of a later one. The context's kernels are the serving generation's again
-    /// afterwards.
+    /// run instead of a later one. `watch` is the forward's profiler, which follows the modules
+    /// it enters and the calls it launches for the sandbox's diagnosis of a rank that stalls.
+    /// The context's kernels are the serving generation's again afterwards, and it holds no
+    /// profiler.
     ///
     /// # Errors
     ///
@@ -1517,7 +1519,7 @@ impl Graphs {
         &self,
         runner: &dyn Forward,
         bucket: &Bucket,
-        kernels: Arc<Generation>,
+        (kernels, watch): (Arc<Generation>, Arc<dyn ops::Profiler>),
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
         run: impl FnOnce(&Stream) -> Result<T>,
     ) -> Result<T> {
@@ -1543,10 +1545,12 @@ impl Graphs {
         cuda.launching.set_expert_load(None);
         cuda.launching.set_kernels(kernels);
         cuda.launching.reset();
+        cuda.launching.set_profiler(Some(watch));
         let result = {
             let _guard = cuda.launching.enter();
             run(&cuda.stream)
         };
+        cuda.launching.set_profiler(None);
         cuda.launching.set_kernels(serving);
         cuda.launching.set_expert_load(load);
 

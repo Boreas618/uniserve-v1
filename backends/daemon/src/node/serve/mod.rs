@@ -46,6 +46,7 @@ use crate::updates::{Updater, spawn_advancer};
 /// The submitter a revision records for the package a node started with.
 mod converge;
 pub(crate) use converge::roll_back_members;
+use converge::Followed;
 mod member;
 pub(crate) use member::run_resumed_member;
 use member::{HandingRecovery, member, recover_handing};
@@ -1646,12 +1647,15 @@ impl Node {
             Err(error) => Err(crate::updates::UpdateError::Refused(format!("{error:#}"))),
         };
         let held = submission.map(|submission| submission.held.clone());
+        // How the update the change started committed, which the change's end reports.
+        let mut followed = None;
         let ended = match applied {
             Ok(Convergence::Unchanged | Convergence::InPlace) => Ok(()),
             Ok(Convergence::Update(_)) => {
                 match Self::follow_update(leader, id, &mut phases, held.as_ref()).await {
-                    Ok(as_program) => {
-                        program = as_program;
+                    Ok(update) => {
+                        program = update.program;
+                        followed = Some(update);
                         Ok(())
                     }
                     Err(refused) => Err(refused),
@@ -1682,6 +1686,22 @@ impl Node {
             );
         }
         let seconds = began.elapsed().as_secs_f64();
+        // An update's latency splits at its switch: what preparing and verifying its generation
+        // took before it, and what the trial took after it until the change converged.
+        if let Some(Followed {
+            switched: Some(switched),
+            opens,
+            ..
+        }) = &followed
+        {
+            info!(
+                revision = number,
+                begin_to_switch_s = switched.saturating_duration_since(began).as_secs_f64(),
+                switch_to_converged_s = switched.elapsed().as_secs_f64(),
+                opens,
+                "an update committed"
+            );
+        }
         let revisions = Arc::clone(&self.revisions);
         let refused = ended.as_ref().err().map(|refused| refused.message.clone());
         revised(move || match refused {

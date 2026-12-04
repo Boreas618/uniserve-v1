@@ -1031,7 +1031,7 @@ const SHADOW_UNIT: u64 = crate::memory::pool::layout::MAX_ALIGN;
 
 /// Opens every rank loaded onto [`super::Backing::Shadow`], each on a thread of its own: an arena
 /// in this process's own memory (no segment of the Storage Server, no share of the GPU's quota)
-/// that holds the blocks of `probe`'s `(slots, pages)` probe slots
+/// that holds the blocks of the probe slots, slot `s` taking `probe[s - 1]` pages
 /// (`crate::process::shadow::probe_placement`), and its runner over that arena in a region of
 /// its own, with its rank's communicators, expert union and content context, which takes the
 /// launch tables of its profile pass. Its forwards run eagerly: nothing is captured.
@@ -1041,7 +1041,7 @@ const SHADOW_UNIT: u64 = crate::memory::pool::layout::MAX_ALIGN;
 /// What allocating the arena, the region or the runner fails with.
 pub(crate) fn open_shadow_ranks(
     ranks: &mut [LoadedRank],
-    probe: (u32, u32),
+    probe: &[u32],
 ) -> Result<Vec<ShadowRankMemory>> {
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ranks.len());
@@ -1064,7 +1064,7 @@ pub(crate) fn open_shadow_ranks(
 }
 
 /// One rank of [`open_shadow_ranks`].
-fn open_shadow_rank(rank: &mut LoadedRank, probe: (u32, u32)) -> Result<ShadowRankMemory> {
+fn open_shadow_rank(rank: &mut LoadedRank, probe: &[u32]) -> Result<ShadowRankMemory> {
     let device = rank.device()?;
     let LoadedRank {
         model_runner,
