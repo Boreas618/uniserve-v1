@@ -658,9 +658,10 @@ pub open spec fn spec_put_fits(pre: DeviceStorageSpec, p: ProcId, id: (TensorKey
     &&& pt.offset + pt.len <= pre.storages[pt.storage].size
 }
 
-/// The tensors once `p` put `puts`: a new key lies in its put's storage; a read-only key another
-/// epoch on trial published, which `p` does not see, takes `p`'s storage; a read-only key `p`
-/// sees keeps its copy and adds `p`'s retainer.
+/// The tensors once `p` put `puts`: a new key lies in its put's storage; a read-only key that a
+/// discarded epoch published, which `p` does not see, takes `p`'s storage (`spec_put` refuses a
+/// copy of an epoch held and not published); a read-only key `p` sees keeps its copy and adds
+/// `p`'s retainer.
 pub open spec fn spec_put_tensors(
     pre: DeviceStorageSpec,
     p: ProcId,
@@ -734,7 +735,8 @@ pub open spec fn spec_put(
     &&& forall|id: (TensorKey, LocationId)| #[trigger] puts.contains_key(id) && pre.tensors.contains_key(id) ==> (
         pre.tensors[id].access == TensorAccess::Shared
         && puts[id].access == TensorAccess::Shared
-        && pre.tensors[id].publisher.0 == pre.procs[proc_id].identity.deployment)
+        && pre.tensors[id].publisher.0 == pre.procs[proc_id].identity.deployment
+        && (pre.sees(proc_id, pre.tensors[id]) || pre.dropped(pre.tensors[id])))
     &&& forall|id: (TensorKey, LocationId), id2: (TensorKey, LocationId)|
         #[trigger] puts.contains_key(id) && #[trigger] puts.contains_key(id2) && id != id2
         && puts[id].access == TensorAccess::Private ==> puts[id2].storage != puts[id].storage

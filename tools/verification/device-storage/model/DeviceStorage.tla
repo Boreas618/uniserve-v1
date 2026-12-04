@@ -135,6 +135,10 @@ ForeignMerge == H("ForeignMerge")
 UnclaimedSession == H("UnclaimedSession")
 \* A derived tensor is put at its derivation's submission, before its copies landed.
 EarlyPublish == H("EarlyPublish")
+\* A put takes the place of a copy its caller does not see whatever epoch published it: the
+\* copy of an epoch held and not published moves to the caller's storage with its retainers, and
+\* the storage that epoch's processes read is released.
+HiddenReplace == H("HiddenReplace")
 \* A head reclaims an epoch it previously discarded on trial under the same claim, and
 \* publishing does not clear it from `disc`, leaving the committed epoch permanently private.
 DiscardedReuse == H("DiscardedReuse")
@@ -193,6 +197,10 @@ Sees(p, t) ==
           \/ ForeignRead
        /\ \/ t.pub[2] \notin Private(t.pub[1])
           \/ TrialVisible
+
+(* `dropped`: the epoch that published a tensor was discarded after a      *)
+(* rolled-back trial, so no process reads the tensor as its epoch's own.   *)
+Dropped(t) == t.pub[2] \in dep[t.pub[1]].disc
 
 Exists(id) == ten[id].on
 RetainedBy(id, d) == Exists(id) /\ \E r \in ten[id].ret : r[1] = d
@@ -576,10 +584,12 @@ Get(p, K, mode) ==
 (* that location and has not put yet, within its observed size; the quota  *)
 (* counted each allocation when it was made, so a put adds nothing to it.   *)
 (* A read-only key already at the location adds p's retainer and keeps its *)
-(* copy, unless p does not see the copy there, which then takes p's storage; *)
-(* an exclusive one, or one of another deployment, is refused. An exclusive *)
-(* tensor lies alone in its storage. An allocation the put names and no     *)
-(* tensor lies in afterwards is freed.                                      *)
+(* copy, unless p does not see the copy there: a copy a discarded epoch    *)
+(* published then takes p's storage, and one an epoch held and not        *)
+(* published still reads is refused, its retainers left on the storage its *)
+(* processes map. An exclusive one, or one of another deployment, is        *)
+(* refused. An exclusive tensor lies alone in its storage. An allocation    *)
+(* the put names and no tensor lies in afterwards is freed.                 *)
 Put(p, puts) ==
     LET d == Dep(p)
         r == Retainer(p)
@@ -612,6 +622,7 @@ Put(p, puts) ==
     /\ \A pt \in puts : fits(pt) \/ brought(pt)
     /\ \A pt, q \in puts : idOf(pt) = idOf(q) => pt = q
     /\ \A pt \in puts : Exists(idOf(pt)) => (ten[idOf(pt)].acc = "ro" /\ KeyAccess[pt[1]] = "ro")
+    /\ \A pt \in puts : replacing(pt) => (Dropped(ten[idOf(pt)]) \/ HiddenReplace)
     \* A deployment's storage is its own: a key another deployment retains at the
     \* location is neither shared with p nor replaced by it.
     /\ \A pt \in puts : Exists(idOf(pt)) => (ten[idOf(pt)].pub[1] = d \/ ForeignRead)

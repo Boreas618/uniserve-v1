@@ -403,6 +403,11 @@ pub(super) fn refused(reason: Refusal, what: &str) -> (ErrorKind, String) {
             ErrorKind::Invalid,
             "an exclusive tensor is already retained, or lies beside another tensor",
         ),
+        Refusal::HiddenCopy => (
+            ErrorKind::Invalid,
+            "an epoch of the deployment that is held and not published reads its copy of the \
+             key at the location; its successor maps that copy once the epoch is published",
+        ),
         Refusal::QuotaExceeded => (
             ErrorKind::Quota,
             "the storage would take its deployment's quota of the GPU past its limit",

@@ -759,6 +759,10 @@ pub enum Refusal {
     ForeignDeployment,
     StorageExists,
     ExclusivePutExists,
+    /// A put names a key whose copy at the location an epoch the caller does not see published,
+    /// and that epoch is held and not discarded: its processes read that copy, which stays
+    /// theirs.
+    HiddenCopy,
     QuotaExceeded,
     NotStandby,
     UnknownProcess,

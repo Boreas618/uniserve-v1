@@ -251,6 +251,14 @@ fn check_step(before: &Image, after: &Image, token: Option<Option<u128>>) {
     let old = |id: &(Key, LocationId)| before.tensors.iter().find(|(x, _)| x == id).map(|(_, t)| t);
     for (id, t) in &after.tensors {
         let prev = old(id);
+        // A copy that stays keeps its storage, unless the epoch that published it was discarded.
+        if let Some(p) = prev.filter(|p| p.storage != t.storage) {
+            let (d, e) = p.publisher;
+            let dropped = before.deployments.iter().any(|(x, dep)| *x == d && dep.discarded.contains(&e));
+            if !dropped {
+                violated("CopyKept", format!("{:?} at {} moved from storage {} to {}", id.0, id.1, p.storage, t.storage));
+            }
+        }
         for r in &t.retainers {
             if prev.is_some_and(|p| p.retainers.contains(r)) {
                 continue;
@@ -352,27 +360,63 @@ fn stated_admission() {
     r.made(s.unwrap(), 2);
 }
 
-/// A put of epoch 2 in place of epoch 1's copy it does not see, into an allocation whose
-/// allocator has not reported the size it made: the design puts only into an allocation
-/// granted at its observed size, so a put never brings storage the quota counts at the
-/// size asked. The allocator made two bytes of the one asked; the quota then admits a
-/// further allocation past the limit of two.
+/// A put in place of a discarded epoch's copy, into an allocation whose allocator has not
+/// reported the size it made: the design puts only into an allocation granted at its observed
+/// size, so a put never brings storage the quota counts at the size asked. The served epoch 1
+/// offloads its copy, its trial epoch 2 puts the key on the GPU, the restore merges epoch 1's
+/// retainer into that copy, and the rollback discards epoch 2, which leaves the copy to epoch
+/// 1, which does not see it. Epoch 1's put takes its place; the allocator made two bytes of the
+/// one asked, and the quota then admits a further allocation past the limit of two.
 fn unadmitted_replace() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.publish(1, vec![1]);
+    r.launch(1, 1, 1, 1, Some(11));
+    let s1 = r.storage(1, GPU, 1);
+    r.put(1, 1, TensorAccess::Shared, s1);
+    r.take(Input::Offload { head: 1, epoch: 1, host: HOST, tag: 7 });
+    premise(r.moves.len() == 1, "the offload copies epoch 1's storage");
+    let (target, mv) = r.moves.pop_first().unwrap();
+    r.made.insert(target, 1);
+    r.take(mv.done(1));
+
+    r.claim(1, 2, vec![], 11);
+    r.launch(2, 1, 2, 2, Some(11));
+    let s2 = r.storage(2, GPU, 1);
+    r.put(2, 1, TensorAccess::Shared, s2);
+    r.take(Input::Restore { head: 1, epoch: 1, tag: 8 });
+    premise(r.moves.len() == 1, "the restore copies epoch 1's host storage");
+    let (target, mv) = r.moves.pop_first().unwrap();
+    r.made.insert(target, 1);
+    r.take(mv.done(1));
+    r.claim(1, 1, vec![2], 11);
+    premise(
+        r.tensor(1, GPU).is_some_and(|t| t.publisher == (1, 2) && t.retainers.iter().any(|x| x.2 == 1)),
+        "the discarded epoch 2's copy holds epoch 1's retainer",
+    );
+
+    r.reserve(1, Some(2), vec![]);
+    let s3 = r.allocate(1, GPU, 1);
+    premise(s3.is_some(), "epoch 1's allocation of one byte is admitted");
+    let s3 = s3.unwrap();
+    r.put(1, 1, TensorAccess::Shared, s3);
+    r.made(s3, 2);
+    r.allocate(1, GPU, 1);
+}
+
+/// A put of epoch 2 in place of the copy epoch 1, held and not published, put and reads.
+fn hidden_replace() {
     let mut r = Rig::new();
     r.head(1, 1);
     r.claim(1, 1, vec![], 11);
     r.claim(1, 2, vec![], 11);
     r.launch(1, 1, 1, 1, Some(11));
     r.launch(2, 1, 2, 2, Some(11));
-    r.reserve(1, Some(2), vec![]);
     let s1 = r.storage(1, GPU, 1);
     r.put(1, 1, TensorAccess::Shared, s1);
-    let s2 = r.allocate(2, GPU, 1);
-    premise(s2.is_some(), "epoch 2's allocation of one byte is admitted");
-    let s2 = s2.unwrap();
+    let s2 = r.storage(2, GPU, 1);
     r.put(2, 1, TensorAccess::Shared, s2);
-    r.made(s2, 2);
-    r.allocate(1, GPU, 1);
 }
 
 /// A process that stated no token reserves.
@@ -516,11 +560,12 @@ fn discarded_reuse() {
 }
 
 fn main() {
-    let scenarios: [(&str, fn()); 14] = [
+    let scenarios: [(&str, fn()); 15] = [
         ("ShrinkingLimit", shrinking_limit),
         ("NoAdmission", no_admission),
         ("StatedAdmission", stated_admission),
         ("UnadmittedReplace", unadmitted_replace),
+        ("HiddenReplace", hidden_replace),
         ("StaleAccess", stale_access),
         ("ForeignRead", foreign_read),
         ("TrialVisible", trial_visible),

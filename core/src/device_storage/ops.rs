@@ -583,6 +583,26 @@ impl DeviceStorage {
         !set_u64_contains(&priv_eps, t.publisher.1)
     }
 
+    /// Whether the epoch that published `t` was discarded ([`DeviceStorageSpec::dropped`]).
+    pub(crate) fn dropped(&self, t: &TensorRecord) -> (res: bool)
+        requires
+            self.wf_struct(),
+            t.wf(),
+        ensures
+            res == self.spec_view().dropped(t.spec_view()),
+    {
+        let d_idx = match self.find_dep(t.publisher.0) {
+            Some(idx) => idx,
+            None => {
+                proof {
+                    assert(self.spec_view().dep_of(t.publisher.0).discarded =~= Set::empty());
+                }
+                return false;
+            }
+        };
+        set_u64_contains(&self.deployments[d_idx].1.discarded, t.publisher.1)
+    }
+
     pub(crate) fn superseded(&self, writer: ProcId, requester: ProcId) -> (res: bool)
         requires
             self.wf_struct(),

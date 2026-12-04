@@ -1275,8 +1275,9 @@ fn a_listing_states_which_epochs_map_a_tensor_as_a_get_grants_it() {
 }
 
 /// A rollback discards what the epoch on trial published: the read-only tensors it alone put
-/// leave the server. Until then the serving epoch reads none of them, and a tensor of the same
-/// key that the serving epoch puts carries the serving epoch's bytes.
+/// leave the server. Until then the serving epoch reads none of them, and its put of a key the
+/// epoch on trial holds is refused, since the trial's processes read that copy; once the trial is
+/// discarded, the serving epoch puts the key with its own bytes.
 #[test]
 fn a_rollback_discards_what_the_epoch_on_trial_published() {
     let server = Running::start();
@@ -1313,24 +1314,32 @@ fn a_rollback_discards_what_the_epoch_on_trial_published() {
     assert!(got.tensors.is_empty());
     assert_eq!(got.missing, vec![key(6), key(7)]);
     serving_worker.retain(vec![key(6)], Vec::new()).unwrap();
-    // A key it puts itself holds its own bytes, for every epoch.
+    // Nor does it take the place of the copy the trial reads: its put is refused, and the trial
+    // reads its own bytes.
     let serving_bytes = memfd(b"good");
+    let refused = publish(
+        &mut serving_worker,
+        vec![tensor(key(6), "weights", 0, 0, Sharing::Shared)],
+        &[(host(4), serving_bytes.as_fd())],
+    );
+    assert_eq!(server_error(refused), ErrorKind::Invalid);
+    let (_, mut descriptors) = trial_worker
+        .get(vec![key(6)], Mode::Read, Vec::new())
+        .unwrap();
+    assert_eq!(contents(descriptors.remove(0)), b"bad!");
+
+    // The rollback retires epoch 2: what it alone put leaves the server, and the serving
+    // epoch's put of the key holds its own bytes.
+    daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], vec![2])
+        .unwrap();
+    assert!(retained_names(&mut daemon).is_empty());
     publish(
         &mut serving_worker,
         vec![tensor(key(6), "weights", 0, 0, Sharing::Shared)],
         &[(host(4), serving_bytes.as_fd())],
     )
     .unwrap();
-    let (_, mut descriptors) = trial_worker
-        .get(vec![key(6)], Mode::Read, Vec::new())
-        .unwrap();
-    assert_eq!(contents(descriptors.remove(0)), b"good");
-
-    // The rollback retires epoch 2: what it alone put leaves the server.
-    daemon
-        .claim(Claimant::Head, 1, vec![scope("text", 0)], vec![2])
-        .unwrap();
-    assert_eq!(retained_names(&mut daemon), vec!["weights"]);
     let (_, mut descriptors) = serving_worker
         .get(vec![key(6)], Mode::Read, Vec::new())
         .unwrap();

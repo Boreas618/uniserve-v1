@@ -256,8 +256,10 @@ tlaps_prove() {
 # - HAZARDS=Name[,Name...] switches those hazards on (`Hazards = {}` of the configuration);
 # - RULES=Def replaces the configuration's rules by that definition (`Rules <- AllRules`): the
 #   mutation that leaves a rule out;
-# - ONLY="Name..." replaces the configuration's invariants by TypeOK and the names it does not
-#   state among its properties;
+# - ONLY="Name..." checks those names alone: the configuration's invariants become TypeOK and the
+#   names it does not state among its properties, and its properties the names it does (a hazard
+#   that makes another property fail first, such as one switched on only to reach the step under
+#   test, does not hide the property it is checked against);
 # - LIVE=1 checks the configuration under `FairSpec` with no symmetry (TLC may miss a violation of
 #   a temporal property under symmetry), adding the model's TLC_LIVE_PROPERTIES to its
 #   properties, defined in the model's TLC_LIVE_MODULE when it names one; the liveness check runs
@@ -333,15 +335,22 @@ tlc_run() {
         cfg=$logs/$name.cfg
     fi
     if [[ -n ${ONLY:-} ]]; then
-        local stated invariants="" word
+        local stated invariants="" properties="" word
         stated=$(awk '/^PROPERTIES/ { s = 1; for (i = 2; i <= NF; i++) print $i; next }
                       s && /^[ \t]/ { for (i = 1; i <= NF; i++) print $i; next } { s = 0 }' "$cfg")
         for word in $ONLY; do
-            grep -qxF "$word" <<<"$stated" || invariants+="$word "
+            if grep -qxF "$word" <<<"$stated"; then
+                properties+="$word "
+            else
+                invariants+="$word "
+            fi
         done
         name=$name-${ONLY// /-}
-        awk -v only="$invariants" '/^INVARIANTS/ { print; print "    TypeOK " only; skip = 1; next }
-                                   skip && /^[ \t]/ { next } { skip = 0; print }' "$cfg" > "$logs/$name.cfg.tmp"
+        # A PROPERTIES section left with no name is dropped: TLC rejects an empty one.
+        awk -v only="$invariants" -v props="$properties" '
+            /^INVARIANTS/ { print; print "    TypeOK " only; skip = 1; next }
+            /^PROPERTIES/ { if (props != "") { print; print "    " props } skip = 1; next }
+            skip && /^[ \t]/ { next } { skip = 0; print }' "$cfg" > "$logs/$name.cfg.tmp"
         mv "$logs/$name.cfg.tmp" "$logs/$name.cfg"
         cfg=$logs/$name.cfg
     fi

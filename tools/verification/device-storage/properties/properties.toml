@@ -34,11 +34,16 @@ kind = "safety"
 statement = """A claim's storage is reached only through its claim: every tensor a request maps, \
 retains or puts, every region of a task and every reservation is granted to a process of its \
 deployment's current claim, every tensor to a process of the deployment that published it, and \
-one an epoch keeps private to that epoch alone; a retainer a relocation carries goes with the copy \
+one an epoch keeps private to that epoch alone; a copy that stays keeps its storage unless the \
+epoch that published it was discarded (`CopyKept`); a retainer a relocation carries goes with the copy \
 that takes its place; a session opens only for a connected head of the deployment stating its \
 current claim, of an epoch the claim holds; one live process writes an exclusive tensor."""
-formulas = ["Scoped", "SessionScoped", "OneWriter", "PublishedReadable"]
-violated_by = ["StaleAccess", "UnheldEpoch", "BlindPromote", "ForeignRead", "TrialVisible", "UnfencedWriter", "UnclaimedSession", "DiscardedReuse"]
+formulas = ["Scoped", "SessionScoped", "OneWriter", "PublishedReadable", "CopyKept"]
+proved_formulas = ["Scoped", "SessionScoped", "OneWriter", "PublishedReadable"]
+not_proved = """`CopyKept` is neither proved nor checked by a complete search: `MC_Quota` and \
+`MC_Claims`, whose searches have not completed (`log.md` entry 17), state it, and \
+`HiddenReplace` violates it in `MC_Quota` (entry 22); the proof of steps does not state it."""
+violated_by = ["StaleAccess", "UnheldEpoch", "BlindPromote", "ForeignRead", "TrialVisible", "UnfencedWriter", "UnclaimedSession", "DiscardedReuse", "HiddenReplace"]
 guarantee_to = []
 status = "proved"
 assumes = ["Design", "WellFormed"]
