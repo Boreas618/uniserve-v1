@@ -28,6 +28,19 @@
 //! the thread instances of what serves, which capture every later generation
 //! ([`Capturer::renew`]).
 //!
+//! A warm-up rehearses before it captures anything: each worker's capture thread rehearses
+//! every bucket of its warm-up in its turn among the process's workers ([`Turn`]), one worker at a
+//! time, and captures only once every worker of the process has rehearsed. So every kernel's
+//! first use, and every plan a native module builds for a shape on its first launch (cuBLASLt's
+//! algorithm choice, the loading of the kernels the algorithm runs), happens with no capture
+//! open and no other rank of the process launching. Such a first use waits for its device under
+//! a lock of the whole process (the driver's when it sets a kernel's attributes, cuBLASLt's while
+//! it loads a kernel library): taken while another device of the process captured or rehearsed,
+//! it held every other rank of the process in front of that lock. A capture then finds every
+//! plan built and loads nothing. A bucket of a later generation is rehearsed before its capture
+//! when it launches a kernel whose first use has not run on the device, when it is captured over
+//! the generation's own instances, or when it was never rehearsed on the device.
+//!
 //! The thread touches nothing of the runners' graphs, which the worker thread alone does: it
 //! captures over its own instances, and a graph reaches the runner only through the worker's
 //! queue. Its device work is a rehearsal's, on streams no serving forward uses. A capture records
@@ -35,7 +48,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -97,6 +110,108 @@ pub(crate) struct Work {
     pub(crate) resident: BTreeMap<Key, u64>,
     /// Set once the generation was rolled back: the thread examines no further bucket of it.
     pub(crate) cancelled: Arc<AtomicBool>,
+    /// A warm-up's turn among the process's workers ([`Turn`]): the thread rehearses every bucket
+    /// in it and captures once every worker of the process rehearsed. `None` for a generation
+    /// prepared beside serving.
+    pub(crate) turn: Option<Turn>,
+}
+
+/// The rehearsals of one warm-up of a process: each of its workers rehearses every bucket of its
+/// warm-up in its turn, after every earlier turn ended, and captures once every turn ended
+/// ([`Turn`]). A turn records whether its rehearsals succeeded.
+///
+/// No lock is held across device work: a turn's thread waits for the earlier turns, rehearses
+/// holding nothing, and states its end.
+pub(crate) struct Rehearsals {
+    /// Each turn's end: `None` until it ends, then whether its rehearsals succeeded.
+    ended: Mutex<Vec<Option<bool>>>,
+    changed: Condvar,
+}
+
+impl Rehearsals {
+    /// The rehearsals of a warm-up of `workers` workers, whose turns are their indices.
+    pub(crate) fn new(workers: usize) -> Arc<Self> {
+        Arc::new(Self {
+            ended: Mutex::new(vec![None; workers]),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// Turn `index` of the rehearsals.
+    ///
+    /// # Panics
+    ///
+    /// When `index` is not below the workers' count.
+    pub(crate) fn turn(self: &Arc<Self>, index: usize) -> Turn {
+        assert!(index < lock(&self.ended).len(), "turn {index} of a warm-up");
+        Turn {
+            rehearsals: Arc::clone(self),
+            index,
+            ended: false,
+        }
+    }
+
+    /// Waits until `done` holds of the turns' ends.
+    fn wait(&self, done: impl Fn(&[Option<bool>]) -> bool) -> Vec<Option<bool>> {
+        let mut ended = lock(&self.ended);
+        while !done(&ended) {
+            ended = self
+                .changed
+                .wait(ended)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        ended.clone()
+    }
+}
+
+/// A worker's turn in a warm-up's [`Rehearsals`]. A turn dropped before it ended ends as failed,
+/// so a worker whose warm-up failed before its rehearsals holds no other worker back.
+pub(crate) struct Turn {
+    rehearsals: Arc<Rehearsals>,
+    index: usize,
+    ended: bool,
+}
+
+impl Turn {
+    /// The only turn of a warm-up of one worker.
+    #[cfg(test)]
+    pub(crate) fn alone() -> Self {
+        Rehearsals::new(1).turn(0)
+    }
+
+    /// Waits until every earlier turn ended: whether they all succeeded.
+    fn begin(&self) -> bool {
+        let index = self.index;
+        // An earlier turn that failed ends the wait too: the warm-up fails either way.
+        let ended = self.rehearsals.wait(|ended| {
+            ended[..index].iter().all(Option::is_some) || ended[..index].contains(&Some(false))
+        });
+        ended[..index].iter().all(|end| *end == Some(true))
+    }
+
+    /// Ends the turn, its rehearsals having `succeeded` or not.
+    fn end(&mut self, succeeded: bool) {
+        if self.ended {
+            return;
+        }
+        self.ended = true;
+        lock(&self.rehearsals.ended)[self.index] = Some(succeeded);
+        self.rehearsals.changed.notify_all();
+    }
+
+    /// Waits until every turn ended: whether they all succeeded.
+    fn finished(&self) -> bool {
+        let ended = self
+            .rehearsals
+            .wait(|ended| ended.iter().all(Option::is_some));
+        ended.iter().all(|end| *end == Some(true))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.end(false);
+    }
 }
 
 /// What a worker hands its capture thread, in order.
@@ -147,12 +262,21 @@ impl Capturer {
                 };
 
                 // The native kernels whose first use ran on the device, over every generation
-                // the thread captures: each is rehearsed once.
+                // the thread captures: each is rehearsed once. And the buckets rehearsed on the
+                // device: the plans native modules build for a bucket's shapes on its first
+                // launch are built by its rehearsal.
                 let mut used = FirstUses::new();
+                let mut rehearsed = BTreeSet::new();
                 for job in jobs {
                     match job {
                         CaptureJob::Work(work) => {
-                            capture(device, &instances, &queue, work, &mut used);
+                            capture(
+                                device,
+                                &instances,
+                                &queue,
+                                work,
+                                (&mut used, &mut rehearsed),
+                            );
                         }
                         CaptureJob::Renew(runner, pair, done) => {
                             let previous = instances.insert(runner, pair);
@@ -226,9 +350,24 @@ fn capture(
     instances: &Instances,
     queue: &Queue,
     mut work: Work,
-    used: &mut FirstUses,
+    (used, rehearsed): (&mut FirstUses, &mut BTreeSet<Key>),
 ) {
     let generation = work.kernels.number();
+
+    // A warm-up rehearses every bucket in its turn and captures once every worker rehearsed.
+    if let Some(turn) = work.turn.take()
+        && let Err((key, error)) =
+            rehearse_warm_up(device, instances, &work, (used, rehearsed), turn)
+    {
+        if let Some(key) = key {
+            let _ = queue.submit(Job::Captured {
+                generation,
+                key,
+                result: Err(error),
+            });
+        }
+        return;
+    }
 
     // Process pre-planned kernel-source graph retargets first (hottest MRU buckets first) across
     // a small background worker pool so serving decode steps never pause during `cuGraphClone`.
@@ -326,7 +465,7 @@ fn capture(
                     (&**capture, &**rehearsal),
                     (*runner, bucket),
                     (held.as_ref(), *examined),
-                    (&work, used),
+                    (&work, used, rehearsed),
                 ),
                 None => Err(Error::Invariant(format!(
                     "generation {generation} names runner {runner}, and the worker holds {}",
@@ -391,7 +530,7 @@ fn capture(
                     (&**primary, &**rehearsal),
                     (*runner, bucket),
                     (held.as_ref(), *examined),
-                    (&work, used),
+                    (&work, used, rehearsed),
                 );
                 let failed = result.is_err();
                 let job = Job::Captured {
@@ -503,6 +642,86 @@ fn capture(
     }
 }
 
+/// Rehearses every bucket of the warm-up `work` on this device in `turn`, after every earlier
+/// turn of the process's workers ended, records the kernels and buckets it rehearsed, ends the
+/// turn, and waits until every turn ended, so that the thread captures only once no worker of the
+/// process rehearses any more ([`Rehearsals`]).
+///
+/// # Errors
+///
+/// The first bucket whose rehearsal failed, with its key; or, keyed by the work's first bucket
+/// (none for a work of no bucket), the failure of another worker's rehearsals.
+fn rehearse_warm_up(
+    device: Option<DeviceId>,
+    instances: &Instances,
+    work: &Work,
+    (used, rehearsed): (&mut FirstUses, &mut BTreeSet<Key>),
+    mut turn: Turn,
+) -> std::result::Result<(), (Option<Key>, Error)> {
+    let first_key = work.buckets.first().map(|(key, _, _)| key.clone());
+    if !turn.begin() {
+        return Err((
+            first_key,
+            Error::State("another worker of the process failed its warm-up rehearsals"),
+        ));
+    }
+
+    let began = Instant::now();
+    for ((runner, bucket), _, _) in &work.buckets {
+        if work.cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        let key = (*runner, bucket.clone());
+        let Some((capture, rehearsal)) =
+            work.instances.get(runner).or_else(|| instances.get(runner))
+        else {
+            turn.end(false);
+            let error = Error::Invariant(format!(
+                "generation {} names runner {runner}, and the worker holds {}",
+                work.kernels.number(),
+                instances.len()
+            ));
+            return Err((Some(key), error));
+        };
+        let rehearsed_bucket = capture
+            .graphs()
+            .first_uses(bucket, None, &work.kernels, used)
+            .and_then(|first| {
+                rehearsal
+                    .graphs()
+                    .rehearse(&**rehearsal, bucket, &work.kernels)?;
+                Ok(first)
+            });
+        match rehearsed_bucket {
+            Ok(first) => {
+                for kernel in &first {
+                    used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
+                }
+                rehearsed.insert(key);
+            }
+            Err(error) => {
+                turn.end(false);
+                return Err((Some(key), error));
+            }
+        }
+    }
+    turn.end(true);
+    tracing::info!(
+        device = ?device,
+        buckets = work.buckets.len(),
+        elapsed_ms = began.elapsed().as_millis() as u64,
+        "the warm-up rehearsed every bucket on the device"
+    );
+
+    if !turn.finished() {
+        return Err((
+            first_key,
+            Error::State("another worker of the process failed its warm-up rehearsals"),
+        ));
+    }
+    Ok(())
+}
+
 /// Records `bucket`'s CUDA graph on `capture` when the bucket is already examined and all native
 /// kernels it launches have completed their first-use rehearsal.
 fn capture_bucket_recorded(
@@ -536,15 +755,17 @@ fn capture_bucket_recorded(
 /// The result of one bucket: its graph under `work`'s generation, or `None` when it keeps the
 /// graph it serves from. A bucket the generation `examined` already (every bucket of a warm-up,
 /// whose launches the start's profile pass states, and one a generation of another model
-/// profiled) is captured without another examination. A bucket that launches a native kernel
-/// whose first use has not run on the device (`used`) is rehearsed first, and the kernels it
-/// rehearsed are recorded there.
+/// profiled) is captured without another examination. A bucket is rehearsed first when it
+/// launches a native kernel whose first use has not run on the device (`used`), when it is
+/// captured over the generation's own instances, or when it was never rehearsed on the device
+/// (`rehearsed`): its rehearsal builds the plans native modules make for its shapes, which a
+/// capture does not build. The kernels and the bucket it rehearsed are recorded there.
 fn capture_bucket(
     device: Option<DeviceId>,
     (capture, rehearsal): (&dyn Forward, &dyn Forward),
     (runner, bucket): (usize, &Bucket),
     (held, examined): (Option<&Launches>, bool),
-    (work, used): (&Work, &mut FirstUses),
+    (work, used, rehearsed): (&Work, &mut FirstUses, &mut BTreeSet<Key>),
 ) -> Result<Option<Graph>> {
     let generation = work.kernels.number();
     let began = Instant::now();
@@ -559,15 +780,18 @@ fn capture_bucket(
 
     let began = Instant::now();
     let first = graphs.first_uses(bucket, serving, &work.kernels, used)?;
-    if !first.is_empty() {
+    let key = (runner, bucket.clone());
+    let own_instances = work.instances.contains_key(&runner);
+    if !first.is_empty() || own_instances || !rehearsed.contains(&key) {
         rehearsal
             .graphs()
             .rehearse(rehearsal, bucket, &work.kernels)?;
         for kernel in &first {
             used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
         }
+        rehearsed.insert(key);
     }
-    let rehearsed = began.elapsed();
+    let rehearsal_time = began.elapsed();
 
     // The capture runs the forward once, on this thread: the crossings of the module boundary it
     // makes are its forward's (none for a model of the base's built-in packages).
@@ -597,7 +821,7 @@ fn capture_bucket(
         %bucket,
         generation,
         examine_ms = examined.as_secs_f64() * 1e3,
-        rehearse_ms = rehearsed.as_secs_f64() * 1e3,
+        rehearse_ms = rehearsal_time.as_secs_f64() * 1e3,
         first_uses = first.len(),
         capture_ms = costs.capture.as_secs_f64() * 1e3,
         segments = costs.segments,
@@ -747,5 +971,57 @@ fn finish(settled: Vec<(Arc<SubmissionState>, std::result::Result<(), String>)>)
             }
         };
         state.finish(status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::Rehearsals;
+
+    /// How long a turn that must not begin yet is given to begin anyway.
+    const HELD: Duration = Duration::from_millis(200);
+
+    /// A turn begins only once every earlier turn ended, and every turn learns of the end of
+    /// the last: the turns rehearse one at a time, in their order, and capture together.
+    #[test]
+    fn turns_rehearse_in_order_and_capture_once_every_turn_ended() {
+        let rehearsals = Rehearsals::new(2);
+        let mut first = rehearsals.turn(0);
+        let second = rehearsals.turn(1);
+
+        let (began, beginning) = mpsc::channel();
+        let waiting = std::thread::spawn(move || {
+            let mut second = second;
+            began.send(second.begin()).unwrap();
+            second.end(true);
+            second.finished()
+        });
+        assert!(
+            beginning.recv_timeout(HELD).is_err(),
+            "the second turn began before the first ended"
+        );
+
+        assert!(first.begin());
+        first.end(true);
+        assert_eq!(beginning.recv_timeout(Duration::from_secs(10)), Ok(true));
+        assert!(first.finished());
+        assert!(waiting.join().unwrap());
+    }
+
+    /// A turn dropped before it ended, as by a worker whose warm-up failed before its
+    /// rehearsals, ends as failed: no later turn waits for it, and every turn learns the warm-up
+    /// failed.
+    #[test]
+    fn a_dropped_turn_fails_the_warm_up_without_holding_later_turns() {
+        let rehearsals = Rehearsals::new(2);
+        drop(rehearsals.turn(0));
+        let mut second = rehearsals.turn(1);
+
+        assert!(!second.begin());
+        second.end(true);
+        assert!(!second.finished());
     }
 }
