@@ -1330,6 +1330,9 @@ pub struct Group {
     ends: Vec<Event>,
     /// The end event the next started collective takes, modulo [`ENDS`].
     next: AtomicUsize,
+    /// For each end event under a capture, the nodes its started collective ended the side
+    /// stream with, which the wait for it joins the forward's stream to ([`platform::join`]).
+    end_nodes: Mutex<Vec<Vec<CaptureNode>>>,
     /// How the group's members on this host meet before each collective launch outside a
     /// capture ([`Group::with_meet`]); `None` for a group whose members need not.
     meet: Option<Meet>,
@@ -1354,6 +1357,7 @@ impl Group {
                 .map(|_| Event::new(EventFlags::default()))
                 .collect(),
             next: AtomicUsize::new(0),
+            end_nodes: Mutex::new(vec![Vec::new(); ENDS]),
             meet: None,
             step_barrier: None,
         })
@@ -1420,6 +1424,7 @@ impl Group {
                 .map(|_| Event::new(EventFlags::default()))
                 .collect(),
             next: AtomicUsize::new(0),
+            end_nodes: Mutex::new(vec![Vec::new(); ENDS]),
             meet: None,
             step_barrier: None,
         })
@@ -1488,16 +1493,27 @@ impl Group {
 
         let end = self.next.fetch_add(1, Ordering::Relaxed) % ENDS;
         self.ends[end].record(&self.side)?;
+        self.end_nodes()[end] = platform::frontier(&self.side)?;
         Ok(end)
     }
 
-    /// Orders `stream` after the started collective `started`.
+    /// Orders `stream` after the started collective `started`: under a capture through one empty
+    /// node ([`platform::join`]), as a started launch's branch joins ([`Branch::finish`]).
     pub(crate) fn wait_started(&self, stream: &Stream, started: usize) -> Result<()> {
         let end = self.ends.get(started).ok_or_else(|| Error::Collective {
             collective: "finish",
             problem: format!("{started} names no started collective"),
         })?;
-        Ok(stream.wait_event(end)?)
+        let nodes = std::mem::take(&mut self.end_nodes()[started]);
+
+        stream.wait_event(end)?;
+        Ok(platform::join(stream, &nodes)?)
+    }
+
+    fn end_nodes(&self) -> MutexGuard<'_, Vec<Vec<CaptureNode>>> {
+        self.end_nodes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Meets the other members of this group on the host before a collective launch on `stream`,
