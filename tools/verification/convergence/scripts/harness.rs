@@ -1434,7 +1434,8 @@ impl RevisionStore {
             .ended
             .iter()
             .any(|(num, st)| *num == n && matches!(st, Stage::RolledBack | Stage::Abandoned));
-        // GUARD:UncheckedConverge (mirrors `node/serve.rs::converge` only calling `revisions.converged` on `Phase::Committed`)
+        // GUARD:UncheckedConverge (mirrors `node/serve/mod.rs` calling `revisions.converged` only when
+        // `node/serve/converge.rs::follow_update` saw the update settle `Phase::Committed`)
         if failed {
             self.ended_rev(n, RevStatus::RolledBack);
             return;
