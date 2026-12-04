@@ -703,8 +703,9 @@ fn renumber(schedulers: &[Sender<Message>], numerics: Numerics) -> Result<()> {
 /// figure would keep every image a generation left and shrink the KV cache by each.
 ///
 /// Last, the process's `Item::Process` in each GPU's quota is set to what it measures once all of
-/// that is released and trimmed (`WeightBinding::settle_process`): it falls by what the superseded
-/// generation's storages took, which a generation's preparation charged
+/// that is released and trimmed, with the growth part of the standing update room the next
+/// generation takes (`WeightBinding::settle_process`): it falls by what the superseded
+/// generation's storages took past that room, which a generation's preparation charged
 /// (`crate::process::operations::charge_process`), and the KV cache grows into it at the update's
 /// end.
 ///

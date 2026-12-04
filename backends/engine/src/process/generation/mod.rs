@@ -324,7 +324,7 @@ pub(crate) fn kernels(
     };
     if let Some(recaptured) = recaptured {
         room(&recaptured, &shapes)
-            .context("making the room the generation's graphs take")
+            .context("holding the generation's graphs in the standing update room")
             .map_err(given_back)?;
     }
 
@@ -482,8 +482,9 @@ fn stage_kernels(
                 .iter()
                 .map(|_| Recaptured::Named(Arc::clone(replaced)))
                 .collect();
-            let made = room(&named, &Shapes::new())
-                .context("making the room the copies of the generation's graphs take");
+            let made = room(&named, &Shapes::new()).context(
+                "holding the copies of the generation's graphs in the standing update room",
+            );
             let staged = staging
                 .join()
                 .map_err(|_| anyhow!("staging the generation's modules panicked"))?;
@@ -1299,18 +1300,15 @@ fn serving_kernels(workers: &[Arc<Worker>]) -> Result<Vec<Arc<ops::Generation>>>
 
 /// What a generation update that captures `recaptured` again on each of this process's workers
 /// asks of every rank's device until its commit, this process's ranks then every peer's, in rank
-/// order: the device bytes its graphs and rehearsals take beside the serving graphs, the room the
-/// device has, and the KV units the rank's cache gives up while the update holds both
-/// generations' graphs when the room does not hold them (`binding::UpdateRoom`). A generation of
+/// order: the device bytes its graphs and rehearsals take beside the serving graphs, and the room
+/// the device has for them (`binding::UpdateRoom`), which [`refuse_lacking`] holds the
+/// generation to. A generation of
 /// other graph options (`stated`, which every peer measures its own runners under) counts, for
 /// each runner its options shape, what `shapes` measured of it in place of its graphs' own
 /// figure: every graph of the shape, its rehearsal, its storage and its region. A peer counts
 /// every graph of the runners the options keep the shape of: its own preparation, from its own
 /// daemon's command, is what states which of them its ranks capture again. What a validation of
-/// the update states before it begins; the KV policy demotes those units' pages to host memory
-/// and the ranks give their segments back (`WeightBinding::release_segments`) before the
-/// update's captures, and create them again once it committed or rolled back
-/// (`WeightBinding::create_segments`).
+/// the update states before it begins.
 ///
 /// # Errors
 ///
@@ -1323,6 +1321,43 @@ pub(crate) fn update_room(
 ) -> Result<Vec<UpdateRoom>> {
     let extra = update_bytes(workers, recaptured, shapes)?;
     Ok(binding.update_rooms(stated, |device| extra.get(&device.0).copied().unwrap_or(0))?)
+}
+
+/// Refuses generation `generation` when a rank's room (`rooms`, from [`update_room`]) does not
+/// hold what the generation takes on the rank's device beside what serves: the ranks' standing
+/// update rooms and what the quota leaves beside them are all a generation takes, since the KV
+/// cache gives a generation nothing (`UpdateRoom`). The refusal names each such GPU with the
+/// bytes the generation takes there and the bytes its room holds.
+///
+/// # Errors
+///
+/// The refusal, when any rank's room lacks.
+pub(crate) fn refuse_lacking(generation: u64, rooms: &[UpdateRoom]) -> Result<()> {
+    let lacking: Vec<String> = rooms
+        .iter()
+        .filter(|room| room.lacking() > 0)
+        .map(|room| {
+            let gpu: String = room.gpu.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!(
+                "GPU {gpu}, where it takes {} bytes beside serving and the room holds {}",
+                room.extra, room.room
+            )
+        })
+        .collect();
+    if lacking.is_empty() {
+        return Ok(());
+    }
+
+    tracing::warn!(
+        generation,
+        ?rooms,
+        "a generation outgrows the standing update room"
+    );
+    bail!(
+        "generation {generation} does not fit the standing update room, and the KV cache gives \
+         a generation no room: {}",
+        lacking.join("; ")
+    )
 }
 
 /// [`update_room`] of this process's ranks alone, every graph of a runner `shapes` does not

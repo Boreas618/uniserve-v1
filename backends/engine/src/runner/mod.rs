@@ -340,6 +340,15 @@ pub trait Runner: Forward {
         Ok(None)
     }
 
+    /// The device bytes the runner's serving shape allocates beside its region
+    /// ([`Measure::storage`] of the serving shape): what a generation of other graph options of
+    /// the same extents allocates again beside serving until it commits, which the rank's
+    /// standing update room holds (`crate::process::binding::Rank::growth_reserve`). Zero for a
+    /// runner whose computation no option shapes.
+    fn shape_storage(&self) -> u64 {
+        0
+    }
+
     /// Prepares the runner's shape under `options` for kernel generation `number`, whose
     /// kernels are `kernels`, beside the serving shape: its graphs over the given region (the
     /// runner's own for `None`) with input slots of the given value bytes

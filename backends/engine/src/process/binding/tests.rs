@@ -86,12 +86,12 @@ fn table(held: u32) -> CacheTable {
     }
 }
 
-/// An update's graphs take the standing update room its device's ranks reserved before any KV
-/// unit: a generation whose graphs fit the reserve and the quota's room beside it gives up no
-/// unit, and one that outgrows them gives up the fewest units that cover the rest, never more
-/// than the device has free allows for.
+/// An update's room is the quota's room with both parts of the standing update room its
+/// device's ranks reserved, within what the device has free beside the graphs part (which the
+/// driver holds for instantiations, so the device's free bytes do not count it); an update
+/// that passes the room lacks the difference, which the KV cache never gives.
 #[test]
-fn an_update_takes_its_standing_room_before_any_kv_unit() {
+fn an_update_takes_only_its_standing_room_and_the_quota_s() {
     const MIB: u64 = 1 << 20;
     let room = Room {
         quota: 30 * MIB,
@@ -100,21 +100,22 @@ fn an_update_takes_its_standing_room_before_any_kv_unit() {
         elsewhere: 0,
     };
 
-    // 40 MiB of graphs in a 40 MiB reserve beside 30 MiB of quota room: no unit.
-    let fits = UpdateRoom::of([0; 16], 40 * MIB, (&room, 40 * MIB), 2 * MIB);
-    assert_eq!((fits.room, fits.kv_units), (70 * MIB, 0));
+    // 40 MiB of graphs and 20 MiB of storage beside 30 MiB of quota room fit 90 MiB.
+    let fits = UpdateRoom::of([0; 16], 90 * MIB, &room, (40 * MIB, 20 * MIB));
+    assert_eq!((fits.room, fits.lacking()), (90 * MIB, 0));
 
-    // With no reserve, the 10 MiB the quota's room lacks are five units of 2 MiB.
-    let lacks = UpdateRoom::of([0; 16], 40 * MIB, (&room, 0), 2 * MIB);
-    assert_eq!((lacks.room, lacks.kv_units), (30 * MIB, 5));
+    // Without the standing room, 60 MiB of the same update lie past the quota's room.
+    let lacks = UpdateRoom::of([0; 16], 90 * MIB, &room, (0, 0));
+    assert_eq!((lacks.room, lacks.lacking()), (30 * MIB, 60 * MIB));
 
-    // A device with less free than the reserve holds the update to what it has.
+    // A device with 50 MiB free holds the graphs part, which the driver holds, beside them: the
+    // room is 90 MiB, not the 50 MiB the device states free.
     let tight = Room {
         free: 50 * MIB,
         ..room
     };
-    let bounded = UpdateRoom::of([0; 16], 60 * MIB, (&tight, 40 * MIB), 2 * MIB);
-    assert_eq!((bounded.room, bounded.kv_units), (50 * MIB, 5));
+    let bounded = UpdateRoom::of([0; 16], 100 * MIB, &tight, (40 * MIB, 20 * MIB));
+    assert_eq!((bounded.room, bounded.lacking()), (90 * MIB, 10 * MIB));
 }
 
 /// The room a grow creates segments in leaves the Transfer Server's context, which the server

@@ -1166,15 +1166,15 @@ message Rooms {
 }
 
 message DeviceRoom {
+  reserved 4;
   // The GPU's UUID, its sixteen bytes.
   bytes gpu = 1;
-  // The bytes the update's graphs and rehearsals take beside what serves.
+  // The bytes the update's graphs, rehearsals and storage take beside what
+  // serves.
   uint64 extra = 2;
-  // What the device holds of them now.
+  // What the rank's standing update room and the quota's room beside it hold
+  // of them now; an update whose extra passes it is refused.
   uint64 room = 3;
-  // The KV units the rank's cache demotes and gives back while the update
-  // holds both generations' graphs; zero when the room holds them.
-  uint64 kv_units = 4;
 }
 
 // Each rank's prepared allocation for a new expert order, in rank order.

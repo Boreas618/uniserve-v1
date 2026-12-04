@@ -785,7 +785,6 @@ impl MainProcess {
                             gpu: room.gpu.to_vec(),
                             extra: room.extra,
                             room: room.room,
-                            kv_units: room.kv_units,
                         })
                         .collect();
                     Some(wire::operated::Reports::Rooms(wire::Rooms { devices }))
@@ -926,17 +925,14 @@ impl MainProcess {
                     result: Box::new(woken.map(|_| None)),
                 }
             }),
-            Ok(wire::CacheChange::Grow) => {
-                let held = Arc::clone(&self.update_yielded);
-                Box::new(move || {
-                    let grown = epoch::grow(&schedulers, &head, &binding, &held);
-                    Completed::Operated {
-                        front,
-                        id,
-                        result: Box::new(grown.map(|_| None)),
-                    }
-                })
-            }
+            Ok(wire::CacheChange::Grow) => Box::new(move || {
+                let grown = epoch::grow(&schedulers, &head, &binding);
+                Completed::Operated {
+                    front,
+                    id,
+                    result: Box::new(grown.map(|_| None)),
+                }
+            }),
             Ok(wire::CacheChange::MakeRoom) => {
                 let room = resize.room_bytes;
                 let devices = match device_bytes(&resize.device_bytes) {
@@ -949,20 +945,17 @@ impl MainProcess {
                 if room == 0 && !binding.touches_devices(&devices) {
                     return self.operated(front, id, Ok(None));
                 }
-                // Room asked while this engine prepares a generation is that update's own (an
-                // engine of its world on a peer host lacks it for the generation's load): the
-                // cache holds it until the update ends and grows back then, and the requests that
-                // hold the tail give way at once, their KV kept in the host tier, as for the room
-                // this engine's own load asks ([`Self::want_room`]). Room for another epoch's
-                // target waits for those requests within the update's preparation bound.
-                let preparing = match self.update {
-                    Update::Preparing(generation) => Some(generation),
-                    _ => None,
-                };
-                if let Some(generation) = preparing
-                    && let Err(error) = self.hold_room(generation)
-                {
-                    return self.operated(front, id, Err(error));
+                // The KV cache gives no room while this engine prepares a generation: the
+                // segments it would give back would lie under the generation's instantiations.
+                if let Update::Preparing(generation) = self.update {
+                    return self.operated(
+                        front,
+                        id,
+                        Err(anyhow::anyhow!(
+                            "the engine prepares generation {generation}, and its KV cache gives \
+                             no room while a generation prepares"
+                        )),
+                    );
                 }
                 let wait = self.launch.engine_config.worker.compare_timeout;
                 Box::new(move || {
@@ -971,7 +964,7 @@ impl MainProcess {
                         &head,
                         &binding,
                         (room, &devices),
-                        preparing.is_some(),
+                        false,
                         wait,
                     );
                     Completed::Operated {

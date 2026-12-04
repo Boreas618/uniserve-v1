@@ -949,6 +949,13 @@ impl Runner for StepRunner {
         Ok(out)
     }
 
+    /// The serving shape's own storage: the constants of its recurrent state and the step pages
+    /// it holds of its own. Its ban masks, future tokens and content staging are the slots' and
+    /// the content state's, which a shape of the same extents shares (`StepRunner::shape_bytes`).
+    fn shape_storage(&self) -> u64 {
+        self.state.as_ref().map_or(0, State::bytes)
+    }
+
     /// The forward of a shape of `options` over graphs that hold no device, for the profile run
     /// that measures it before anything of it is allocated: its peak, its input values and its
     /// kernels. Every shape of options the runner serves is measured so (module documentation,
