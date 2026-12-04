@@ -5,15 +5,18 @@
 //! the ranks through memory reserve (a Lamport all-reduce, a multimem barrier). Each buffer is
 //! one `cuMulticastCreate` object backed by memory of every rank's device, every rank's memory
 //! also mapped side by side into one team range every device of the team loads from and stores
-//! to, and memory of each rank alone beside it ([`SymmetricWindow`]). The first reservation of a
-//! name makes the buffer for every rank at once, fills it once as the reservation states
-//! ([`Fill`]) and keeps it for the communicator's life; every later reservation of the name, by
-//! any rank, returns the same buffer. The heap owns the memory and its lifetime; a kernel owns
-//! the protocol of the buffers it reserves.
+//! to, and memory of each rank alone beside it ([`SymmetricWindow`]). A buffer is its name and
+//! its reservation ([`Reservation`]): the first reservation of the two makes the buffer for every
+//! rank at once and fills it once as the reservation states ([`Fill`]); every later reservation
+//! of both, by any rank, returns the same buffer. A reservation of a made name that states
+//! another buffer (a generation of a kernel whose buffer changed size) makes a buffer of its own
+//! beside the first, so the generation that serves keeps its buffer while its successor prepares
+//! with the new one. The heap owns the memory and its lifetime; a kernel owns the protocol of the
+//! buffers it reserves.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::UniqueId;
@@ -116,8 +119,10 @@ impl fmt::Display for Fill {
 /// What a reservation of a symmetric buffer asks: `bytes` of every rank's memory bound to the
 /// multicast object, filled with `fill`, and `local_bytes` of each rank's memory alone, zeroed.
 ///
-/// Every reservation of one name states the same, on every rank: a name is one buffer of one
-/// protocol, so a reservation that states otherwise is refused ([`SymmetricHeap::reserve`]).
+/// A buffer is its name and its reservation: every rank of one generation of a kernel reserves
+/// a name with the same reservation, and a reservation of the name that states another is
+/// another buffer ([`SymmetricHeap::reserve`]), which a generation whose kernel changed the
+/// buffer's size or fill reserves beside the one its predecessor serves with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reservation {
     pub bytes: usize,
@@ -132,23 +137,6 @@ impl fmt::Display for Reservation {
             "{} bytes filled with {} and {} local bytes",
             self.bytes, self.fill, self.local_bytes
         )
-    }
-}
-
-impl Reservation {
-    /// Checks that `asked`, a reservation of the buffer `name` this reservation made, states the
-    /// same buffer.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidArgument`] naming the buffer and both reservations when they differ.
-    pub(super) fn admits(&self, name: &str, asked: &Self) -> Result<()> {
-        if self == asked {
-            return Ok(());
-        }
-        Err(Error::invalid(format!(
-            "symmetric buffer `{name}` is reserved as {self}, and a reservation asks {asked}"
-        )))
     }
 }
 
@@ -561,6 +549,88 @@ struct Made {
     region: MulticastBuffer,
     /// Each rank's zeroed local memory, `None` where the reservation asked none.
     locals: Vec<Option<DeviceAllocation>>,
+    /// Per rank, what every lease of a window of the buffer holds ([`SymmetricHeap::window`]):
+    /// the buffer is leased on a rank while the mark lives.
+    marks: Vec<Weak<()>>,
+    /// When the buffer was made, by the team's clock ([`Buffers::clock`]).
+    made: u64,
+    /// When the buffer was last reserved, by the team's clock.
+    used: u64,
+}
+
+impl Made {
+    /// Whether no lease of a window of the buffer is held on any rank: no tensor is lent over it
+    /// and no graph or unfinished device work names it.
+    fn idle(&self) -> bool {
+        self.marks.iter().all(|mark| mark.strong_count() == 0)
+    }
+}
+
+/// The memory of a symmetric buffer no generation reserves any longer, which the team keeps to
+/// make a later buffer of the same extent with ([`Team::make`]): the process's device memory for
+/// symmetric buffers stands at what two generations take and is never returned to the driver
+/// while the communicator lives.
+struct Spare {
+    region: MulticastBuffer,
+    locals: Vec<Option<DeviceAllocation>>,
+    local_bytes: usize,
+}
+
+/// The symmetric buffers of a team: every buffer made under each name, one per reservation, and
+/// the memory of the buffers retired.
+#[derive(Default)]
+struct Buffers {
+    made: BTreeMap<String, Vec<Made>>,
+    spares: Vec<Spare>,
+    /// Counts the team's reservations: each buffer states when it was made and last reserved.
+    clock: u64,
+}
+
+impl Buffers {
+    /// The buffer of `name` that `reservation` states, reserved now.
+    fn find(&mut self, name: &str, reservation: &Reservation) -> Option<&mut Made> {
+        self.clock += 1;
+        let clock = self.clock;
+        let made = self
+            .made
+            .get_mut(name)?
+            .iter_mut()
+            .find(|made| made.reservation == *reservation)?;
+        made.used = clock;
+        Some(made)
+    }
+
+    /// Retires every buffer that a later buffer of its name superseded and no generation uses:
+    /// one made before the newest of its name, not reserved since that one was made, and idle
+    /// on every rank ([`Made::idle`]). The generation that serves holds leases of its buffers
+    /// through its graphs and reserves them again in its eager forwards, so its buffers stay,
+    /// as do the newest of each name, which a successor that prepares reserves; what a
+    /// predecessor that retired, or a successor rolled back, held becomes a spare.
+    ///
+    /// A buffer is idle on every rank only once every collective that named it completed on
+    /// every device, so all ranks are at the same point of its protocol. A retired buffer that is
+    /// reserved again (an eager forward of a generation that reserved it last before its
+    /// successor's buffer was made) is therefore made anew in the state its first reservation
+    /// gave it, the same for every rank, as at the communicator's start.
+    ///
+    /// The caller flushed the reclaimer first, so the leases of graphs whose last replay passed
+    /// were returned.
+    fn retire(&mut self) {
+        for buffers in self.made.values_mut() {
+            let Some(newest) = buffers.iter().map(|made| made.made).max() else {
+                continue;
+            };
+            let (retired, kept): (Vec<Made>, Vec<Made>) = std::mem::take(buffers)
+                .into_iter()
+                .partition(|made| made.made < newest && made.used < newest && made.idle());
+            *buffers = kept;
+            self.spares.extend(retired.into_iter().map(|made| Spare {
+                region: made.region,
+                locals: made.locals,
+                local_bytes: made.reservation.local_bytes,
+            }));
+        }
+    }
 }
 
 /// The devices of one single-process communicator that NVSwitch multicast joins, and the
@@ -575,7 +645,7 @@ struct Team {
     /// The buffers made so far. A reservation that makes one holds the lock until the buffer is
     /// filled on every device, so a rank that reserves the same name meanwhile waits and then
     /// finds it made.
-    buffers: Mutex<BTreeMap<String, Made>>,
+    buffers: Mutex<Buffers>,
 }
 
 impl Team {
@@ -619,7 +689,7 @@ impl Team {
             api,
             devices: devices.to_vec(),
             granularity,
-            buffers: Mutex::new(BTreeMap::new()),
+            buffers: Mutex::new(Buffers::default()),
         }))
     }
 
@@ -633,26 +703,52 @@ impl Team {
             .ok_or_else(|| Error::invalid(format!("a symmetric buffer of {bytes} bytes overflows")))
     }
 
-    /// Makes the buffer `reservation` asks on every device of the team, filled and zeroed.
-    fn make(&self, reservation: Reservation) -> Result<Made> {
+    /// Makes the buffer `reservation` asks on every device of the team, filled and zeroed: over
+    /// the memory of a spare of the same extent when `buffers` keeps one, which is filled again
+    /// as the reservation states, or over memory new to the team otherwise.
+    fn make(&self, buffers: &mut Buffers, reservation: Reservation) -> Result<Made> {
         let driver = driver()?;
         let bytes = self.extent(reservation.bytes)?;
-        let region = MulticastBuffer::create(
-            self.api,
-            driver,
-            &self.devices,
-            self.granularity,
-            bytes,
-            reservation.fill,
-        )?;
+        let spare = buffers
+            .spares
+            .iter()
+            .position(|spare| spare.region.bytes == bytes)
+            .map(|at| buffers.spares.swap_remove(at));
+
+        let (region, mut kept) = match spare {
+            Some(spare) => {
+                // The spare is idle on every rank: no kernel reads or writes it while it is
+                // filled anew, and the fill completes on every device before this returns.
+                for (slice, &device) in spare.region.slices.iter().zip(&self.devices) {
+                    let _guard = slice.context.enter()?;
+                    fill_device_memory(slice.uc_addr, bytes, reservation.fill, device)?;
+                }
+                let kept = (spare.local_bytes == reservation.local_bytes).then_some(spare.locals);
+                (spare.region, kept)
+            }
+            None => (
+                MulticastBuffer::create(
+                    self.api,
+                    driver,
+                    &self.devices,
+                    self.granularity,
+                    bytes,
+                    reservation.fill,
+                )?,
+                None,
+            ),
+        };
 
         let mut locals = Vec::with_capacity(self.devices.len());
-        for &device in &self.devices {
+        for (rank, &device) in self.devices.iter().enumerate() {
             if reservation.local_bytes == 0 {
                 locals.push(None);
                 continue;
             }
-            let local = DeviceAllocation::linear(device, reservation.local_bytes)?;
+            let local = match kept.as_mut().and_then(|kept| kept[rank].take()) {
+                Some(local) => local,
+                None => DeviceAllocation::linear(device, reservation.local_bytes)?,
+            };
             let stream = Stream::new(device)?;
             // SAFETY: the allocation belongs to this buffer alone and no kernel addresses it yet.
             unsafe { memset_d8(local.address(), 0, reservation.local_bytes, &stream)? };
@@ -660,10 +756,14 @@ impl Team {
             locals.push(Some(local));
         }
 
+        buffers.clock += 1;
         Ok(Made {
             reservation,
             region,
             locals,
+            marks: self.devices.iter().map(|_| Weak::new()).collect(),
+            made: buffers.clock,
+            used: buffers.clock,
         })
     }
 }
@@ -671,10 +771,13 @@ impl Team {
 /// The symmetric buffers of a communicator's ranks, as one rank reaches them: the heap every rank
 /// of a single-process NVSwitch multicast communicator shares ([`super::Communicator::symmetric`]).
 ///
-/// A buffer is reserved by name. The first reservation of a name, by whichever rank comes
-/// first, makes it for every rank (one multicast object of the reservation's extent, each rank's
-/// memory bound to it and filled, each rank's local memory zeroed) and every later reservation of
-/// the name returns the same buffer, as long as the communicator lives. Making a buffer
+/// A buffer is reserved by name and reservation. The first reservation of the two, by whichever
+/// rank comes first, makes it for every rank (one multicast object of the reservation's extent,
+/// each rank's memory bound to it and filled, each rank's local memory zeroed) and every later
+/// reservation of both returns the same buffer. A reservation of a name that states another
+/// buffer makes one beside it: a generation update whose kernel resizes its buffer prepares with
+/// the new one while the serving generation keeps its own, and the buffer of a generation that
+/// retired is retired in turn once a later one of its name is made. Making a buffer
 /// allocates, maps and fills device memory of every rank and waits for the fill: it is host work
 /// no CUDA graph can record, so the engine reserves every buffer in its profile run, before any
 /// capture, and a capture only finds buffers ([`Self::reserved`]).
@@ -751,26 +854,36 @@ impl SymmetricHeap {
         }
     }
 
-    /// The buffer `name` as this rank reaches it, made by this reservation when no earlier one
-    /// of the name made it (on every rank, filled and zeroed before this returns).
+    /// The buffer `name` of `reservation` as this rank reaches it, made by this reservation when
+    /// no earlier one of both made it (on every rank, filled and zeroed before this returns).
+    ///
+    /// On a heap of this process's devices, a reservation that makes a buffer first retires the
+    /// buffers a later one of their names superseded and no generation uses, whose memory makes
+    /// later buffers of the same extent. A fabric heap carves each buffer from its arena's spare
+    /// granules and keeps every buffer it carved (`fabric::FabricState::map`).
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] when `name` was reserved with another [`Reservation`] (the
-    /// message names the buffer and both), or `reservation` asks no bytes; the driver's error
-    /// when the buffer cannot be made, in which case no part of it stays.
+    /// [`Error::InvalidArgument`] when `reservation` asks no bytes; the driver's error when the
+    /// buffer cannot be made, in which case no part of it stays.
     pub fn reserve(&self, name: &str, reservation: Reservation) -> Result<SymmetricWindow> {
         match &self.backend {
             HeapBackend::Local(team) => {
-                let mut buffers = lock(&team.buffers);
-                if let Some(made) = buffers.get(name) {
-                    made.reservation.admits(name, &reservation)?;
+                if let Some(made) = lock(&team.buffers).find(name, &reservation) {
                     return Ok(self.window(made));
                 }
 
-                let made = team.make(reservation)?;
-                let window = self.window(&made);
-                buffers.insert(name.to_owned(), made);
+                // A buffer is made: the leases of graphs whose last replay passed return before
+                // the buffers retire. A rank that made it meanwhile is found under the lock.
+                reclaim::flush()?;
+                let mut buffers = lock(&team.buffers);
+                if let Some(made) = buffers.find(name, &reservation) {
+                    return Ok(self.window(made));
+                }
+                buffers.retire();
+                let mut made = team.make(&mut buffers, reservation)?;
+                let window = self.window(&mut made);
+                buffers.made.entry(name.to_owned()).or_default().push(made);
                 Ok(window)
             }
             HeapBackend::Fabric { team, local_idx } => {
@@ -785,25 +898,14 @@ impl SymmetricHeap {
             .require_idle("a communicator's symmetric buffers")
     }
 
-    /// The buffer `name` as this rank reaches it when a reservation made it, `None` otherwise:
-    /// what a reservation finds without making anything.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidArgument`] when `name` was reserved with another [`Reservation`].
-    pub fn reserved(
-        &self,
-        name: &str,
-        reservation: Reservation,
-    ) -> Result<Option<SymmetricWindow>> {
+    /// The buffer `name` of `reservation` as this rank reaches it when a reservation made it,
+    /// `None` otherwise: what a reservation finds without making or retiring anything.
+    pub fn reserved(&self, name: &str, reservation: Reservation) -> Option<SymmetricWindow> {
         match &self.backend {
             HeapBackend::Local(team) => {
-                let buffers = lock(&team.buffers);
-                let Some(made) = buffers.get(name) else {
-                    return Ok(None);
-                };
-                made.reservation.admits(name, &reservation)?;
-                Ok(Some(self.window(made)))
+                let mut buffers = lock(&team.buffers);
+                let made = buffers.find(name, &reservation)?;
+                Some(self.window(made))
             }
             HeapBackend::Fabric { team, local_idx } => {
                 team.reserved(name, reservation, self.rank, *local_idx, &self.lender)
@@ -811,20 +913,38 @@ impl SymmetricHeap {
         }
     }
 
-    fn window(&self, made: &Made) -> SymmetricWindow {
+    /// The window of `made` on this rank. Every lease of it holds the rank's mark of the buffer
+    /// ([`Made::idle`]) beside a lease of the heap's lender, which the communicator's destruction
+    /// waits for.
+    fn window(&self, made: &mut Made) -> SymmetricWindow {
         let region = &made.region;
         let slice = &region.slices[self.rank];
         let ranks = region.slices.len();
         let local = made.locals[self.rank].as_ref();
         let local_addr = local.map_or(0, DeviceAllocation::address);
         let local_bytes = made.reservation.local_bytes;
+
+        let mark = made.marks[self.rank].upgrade().unwrap_or_else(|| {
+            let mark = Arc::new(());
+            made.marks[self.rank] = Arc::downgrade(&mark);
+            mark
+        });
+        // SAFETY: the team range is the buffer's, mapped as long as the team keeps the buffer,
+        // which it retires only once no lease holds the mark beside this one.
+        let held = unsafe {
+            self.lender.lease_symmetric(DeviceRange::new(
+                DevicePtr::from_address(region.team),
+                ranks * region.bytes,
+            ))
+        };
+        let lender = Lender::keeping((held, mark));
         let lease = |address: u64, bytes: usize| {
-            // SAFETY: the ranges are the buffer's mappings and this rank's allocation, which live
-            // as long as the communicator; its destruction asks the lender first
-            // (`Communicator::destroy`).
+            // SAFETY: the ranges are the buffer's mappings and this rank's allocation, which the
+            // team keeps while any lease holds the buffer's mark and the communicator lives; its
+            // destruction asks the heap's lender first (`Communicator::destroy`), which every
+            // lease of `lender` holds a lease of.
             unsafe {
-                self.lender
-                    .lease_symmetric(DeviceRange::new(DevicePtr::from_address(address), bytes))
+                lender.lease_symmetric(DeviceRange::new(DevicePtr::from_address(address), bytes))
             }
         };
         let local_lease = if local_bytes == 0 {

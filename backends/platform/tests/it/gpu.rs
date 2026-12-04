@@ -3078,7 +3078,7 @@ fn filled_buffers_rank(
     let half = heap.reserve("halves", halves).map_err(|e| e.to_string())?;
     let word = heap.reserve("words", words).map_err(|e| e.to_string())?;
     let again = heap.reserve("halves", halves).map_err(|e| e.to_string())?;
-    let found = heap.reserved("halves", halves).map_err(|e| e.to_string())?;
+    let found = heap.reserved("halves", halves);
     let same = |a: &platform::SymmetricWindow, b: &platform::SymmetricWindow| {
         a.unicast == b.unicast
             && a.multicast == b.multicast
@@ -3111,28 +3111,23 @@ fn filled_buffers_rank(
         return Err(format!("rank {rank}: local memory {half:?} and {word:?}"));
     }
 
-    // A reservation of a made name that states another buffer is refused, and
-    // the refusal names the buffer and both reservations.
-    let other = Reservation {
-        fill: Fill::Zero,
+    // A reservation of a made name that states another buffer (a generation whose kernel
+    // resized it) is a buffer of its own, of its own extent, and the first stays as it was.
+    let resized = Reservation {
+        bytes: 5 << 20,
         ..halves
     };
-    match heap.reserve("halves", other) {
-        Ok(window) => {
-            return Err(format!(
-                "rank {rank}: a mismatched reservation made {window:?}"
-            ));
-        }
-        Err(error) => {
-            let message = error.to_string();
-            if !message.contains("`halves`")
-                || !message.contains(&halves.to_string())
-                || !message.contains(&other.to_string())
-            {
-                return Err(format!("rank {rank}: the refusal reads {message:?}"));
-            }
-        }
+    let wider = heap.reserve("halves", resized).map_err(|e| e.to_string())?;
+    let first = heap.reserved("halves", halves);
+    if wider.unicast == half.unicast
+        || wider.bytes != heap.extent(resized.bytes).map_err(|e| e.to_string())?
+        || !first.as_ref().is_some_and(|w| same(w, &half))
+    {
+        return Err(format!(
+            "rank {rank}: `halves` resized is {wider:?} beside {half:?}, found {first:?}"
+        ));
     }
+    drop((wider, first));
 
     // The fill is visible in every rank's memory through `peers`, from its
     // first and last words, and the local memory is zeroed.
@@ -3204,7 +3199,8 @@ fn filled_buffers_rank(
 /// Every rank reserves the same named buffers: each name is made once, filled
 /// with its reservation's pattern in every rank's memory, its local memory
 /// zeroed, and a store through its multicast mapping lands in every rank's
-/// memory; a reservation of a made name that states another buffer is refused.
+/// memory; a reservation of a made name that states another buffer makes one of its own beside
+/// it.
 #[test]
 #[ignore = "requires at least two NVSwitch-connected CUDA devices and NCCL"]
 fn every_rank_reaches_one_filled_buffer_per_name() {
@@ -3259,7 +3255,7 @@ fn a_dropped_pending_parks_its_leases_until_its_point_is_passed() {
 /// Runs the fabric MNNVL symmetric heap verification for one `(rank, size, device_id)` using
 /// `Communicator::init` (which initializes the `CU_MEM_HANDLE_TYPE_FABRIC` arena across processes
 /// and hosts): verifies two carved buffers (offset 0 and non-zero offset), `peers` direct NVLink
-/// stores, `multicast` stores, `two_shot_sum` reduction, reservation mismatch refusal, and clean
+/// stores, `multicast` stores, `two_shot_sum` reduction, a resized reservation beside the first, and clean
 /// teardown.
 fn verify_fabric_rank(device_id: i32, rank: i32, size: i32, id: UniqueId) -> Result<(), String> {
     const OFFSET: u64 = 1 << 20;
@@ -3280,9 +3276,16 @@ fn verify_fabric_rank(device_id: i32, rank: i32, size: i32, id: UniqueId) -> Res
     let second = heap
         .reserve("fabric-two-shot", zeroed(3 * SLOT_BYTES as usize))
         .map_err(|e| format!("reserve second: {e}"))?;
-    if heap.reserve("fabric-peer-store", zeroed(4 << 20)).is_ok() {
-        return Err("mismatched reservation was admitted".into());
+    // Another reservation of a carved name is a buffer of its own, carved beside the first.
+    let resized = heap
+        .reserve("fabric-peer-store", zeroed(4 << 20))
+        .map_err(|e| format!("reserve resized: {e}"))?;
+    if resized.unicast == first.unicast || resized.bytes < 4 << 20 {
+        return Err(format!(
+            "rank {rank}: the resized buffer is {resized:?} beside {first:?}"
+        ));
     }
+    drop(resized);
     let ranks = size as usize;
     if first.ranks != ranks || first.unicast != first.peers + rank as u64 * first.bytes as u64 {
         return Err(format!("rank {rank} first window layout mismatch"));

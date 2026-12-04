@@ -201,7 +201,15 @@ struct FabricState {
     /// Per-rank granule handles (`[ranks][num_granules]`): local ranks' handles are populated at
     /// init; remote ranks' handles are lazily imported from `remote_fabrics` on first carve.
     phys_handles: Vec<Vec<u64>>,
-    map: BTreeMap<String, CarvedBuffer>,
+    /// Every buffer carved under each name, one per reservation ([`SymmetricHeap::reserve`]).
+    ///
+    /// A buffer a later reservation of its name superseded keeps its granules for the team's
+    /// life. Every process carves the same granules for the same reservations, in the order
+    /// its ranks reserve them, with no exchange between the processes; which buffers a
+    /// process's generations still lease is its own, so a carving decided by it could differ
+    /// between processes. The arena's spare granules hold the buffers a generation update
+    /// resizes, and a reservation past the arena is refused, naming it.
+    map: BTreeMap<String, Vec<CarvedBuffer>>,
 }
 
 /// Process-shared MNNVL fabric multicast arena backing all local ranks of a multi-process
@@ -252,8 +260,7 @@ impl FabricTeam {
         lender: &Lender,
     ) -> Result<SymmetricWindow> {
         let mut state = lock(&self.state);
-        if let Some(carved) = state.map.get(name) {
-            carved.reservation.admits(name, &reservation)?;
+        if let Some(carved) = Self::find(&state, name, &reservation) {
             return Ok(self.window(carved, rank, local_idx, lender));
         }
 
@@ -267,8 +274,9 @@ impl FabricTeam {
         })?;
         if end_granule > self.num_granules {
             return Err(Error::invalid(format!(
-                "symmetric buffer `{name}` ({bytes} bytes at granule {first_granule}) exceeds \
-                 {}-byte fabric multicast arena",
+                "symmetric buffer `{name}` ({reservation}: {bytes} bytes at granule \
+                 {first_granule}) exceeds the {}-byte fabric multicast arena, whose granules hold \
+                 every buffer carved in the communicator's life",
                 self.arena_bytes
             )));
         }
@@ -281,8 +289,21 @@ impl FabricTeam {
         )?;
         let window = self.window(&carved, rank, local_idx, lender);
         state.next_granule = end_granule;
-        state.map.insert(name.to_owned(), carved);
+        state.map.entry(name.to_owned()).or_default().push(carved);
         Ok(window)
+    }
+
+    /// The buffer of `name` that `reservation` states, when one was carved.
+    fn find<'a>(
+        state: &'a FabricState,
+        name: &str,
+        reservation: &Reservation,
+    ) -> Option<&'a CarvedBuffer> {
+        state
+            .map
+            .get(name)?
+            .iter()
+            .find(|carved| carved.reservation == *reservation)
     }
 
     pub(super) fn reserved(
@@ -292,13 +313,10 @@ impl FabricTeam {
         rank: usize,
         local_idx: usize,
         lender: &Lender,
-    ) -> Result<Option<SymmetricWindow>> {
+    ) -> Option<SymmetricWindow> {
         let state = lock(&self.state);
-        let Some(carved) = state.map.get(name) else {
-            return Ok(None);
-        };
-        carved.reservation.admits(name, &reservation)?;
-        Ok(Some(self.window(carved, rank, local_idx, lender)))
+        let carved = Self::find(&state, name, &reservation)?;
+        Some(self.window(carved, rank, local_idx, lender))
     }
 
     fn carve(
@@ -493,7 +511,7 @@ impl Drop for FabricTeam {
             let first_ctx = local_slices.first().map(|s| s.context.raw());
 
             // 1. Unmap every granule and free every carved buffer's contiguous `peers` range.
-            for (_, carved) in buffers {
+            for carved in buffers.into_values().flatten() {
                 if reclaim::discarding() {
                     return result;
                 }

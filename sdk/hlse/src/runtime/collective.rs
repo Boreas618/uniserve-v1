@@ -191,10 +191,11 @@ pub struct Symmetric {
 /// The symmetric buffer `name` of `axis`'s ranks: `bytes` of every rank's memory bound to one
 /// multicast object and filled with `fill`, and `local_bytes` of the rank's own memory, zeroed.
 ///
-/// The first reservation of `name` on the axis makes the buffer, on every rank at once; every
-/// later one, by any rank, returns the same buffer, which lives as long as the axis's
-/// communicator. Every reservation of a name states the same `bytes`, `local_bytes` and `fill`;
-/// one that states another is refused, naming both. Every rank of the axis reserves the same
+/// A buffer is its name and its `bytes`, `local_bytes` and `fill`. The first reservation of them
+/// on the axis makes the buffer, on every rank at once; every later one, by any rank, returns the
+/// same buffer. A generation of the kernel that states the name with other `bytes`, `local_bytes`
+/// or `fill` reserves another buffer, beside the one the serving generation keeps until it
+/// retires, so a generation update may resize a kernel's buffer. Every rank of the axis reserves the same
 /// buffers, in the order its collectives are issued, under every context: under the meta context
 /// of a profile run the reservation makes the buffer too and lends meta tensors, so a start's
 /// profile run makes every buffer its forwards reserve before any of them is captured, and a
@@ -208,8 +209,8 @@ pub struct Symmetric {
 ///
 /// # Errors
 ///
-/// A reservation of `name` that states another buffer than the one its name made, a first
-/// reservation under a capture, a reservation of no bytes, or a buffer the driver cannot make.
+/// A first reservation under a capture, a reservation of no bytes, or a buffer the driver cannot
+/// make.
 pub fn symmetric(
     axis: Axis,
     name: &str,
