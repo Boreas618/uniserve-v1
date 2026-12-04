@@ -24,10 +24,6 @@ use storage::runtime::{GroupId, OwnerId};
 use crate::batch::MediaRow;
 use crate::package::Waiting;
 
-/// The entries of a class's eviction order [`Blocks::oldest_use`] reads at most: past them, the
-/// class's front is held or stale blocks alone, and the class bounds no other.
-const OLDEST_USE_READ: usize = 4096;
-
 /// The requests and shared blocks a scheduler names to the machine and the pool.
 #[derive(Default)]
 pub(super) struct Blocks {
@@ -131,23 +127,6 @@ impl Blocks {
             self.released.insert(id, (self.sequence, Instant::now()));
             order.push_back((self.sequence, id));
         }
-    }
-
-    /// The last use of the least recently used block of class `class` that `holders` counts no
-    /// holder of, superseded decode checkpoints aside: how old the blocks are that the class
-    /// gives way first. `None` when the first [`OLDEST_USE_READ`] entries of the order name no
-    /// such block. The read changes nothing.
-    pub(super) fn oldest_use(&self, class: u8, holders: impl Fn(&Key) -> usize) -> Option<Instant> {
-        let order = self.unheld.get(&class)?;
-        order
-            .iter()
-            .take(OLDEST_USE_READ)
-            .find_map(|&(sequence, id)| {
-                let (last, used) = *self.released.get(&id)?;
-                let (key, ..) = self.keys.get(&id)?;
-                (last == sequence && !self.superseded.contains(&id) && holders(key) == 0)
-                    .then_some(used)
-            })
     }
 
     /// Whether block `id` is a superseded decode checkpoint ([`Blocks::supersede`]).

@@ -1,100 +1,132 @@
-//! Slabs: an allocator that cuts the arena into slabs of 2 MiB and gives each run of slabs pages
-//! of one size (Bonwick's slab allocator, 1994).
+//! Slabs: an allocator that cuts each arena into cells of whole 2 MiB slabs and gives each run of
+//! cells pages of one size (Bonwick's slab allocator, 1994).
 //!
-//! A page takes a slot of a run that holds pages of its size, the fullest such run first, so
-//! partly used runs fill before free slabs are taken. A slot is the page's bytes rounded up to its
+//! An arena's cell is the fewest slabs side by side, from those its largest page's slot needs,
+//! whose bytes every page slot of the arena ([`Arena::pages`]) divides to within 1/64. A run of
+//! every size the arena states is one cell, so no size wastes more than 1/64 of its run, and a
+//! cell the pages of any size left is a place for a run of every size: room for one size never
+//! waits on runs of another size whose spans cross its window. A size the base did not state
+//! takes the fewest cells it divides to within 1/64. An arena whose pages the base does not state
+//! has cells of one slab. The bytes past the arena's last whole cell take no page.
+//!
+//! A page takes a slot of a run that holds pages of its size, the fullest open run first, so
+//! partly used runs fill before free cells are taken. A slot is the page's bytes rounded up to its
 //! alignment, and a run's pages all have the same bytes, so a page the allocator moves is named by
-//! the bytes the base holds it with, which the base requires of a move; a run whose last page leaves is free again
-//! for pages of any size. A run is the fewest slabs side by side whose bytes the size divides to
-//! within 1/64 (one slab for 128 KiB and for 2 MiB, three for 3 MiB), so no size wastes more.
-//! When pages find no room, the windows of slabs side by side that hold the fewest live bytes
-//! give their pages to free slots of their sizes elsewhere, which leaves a free window.
+//! the bytes the base holds it with, which the base requires of a move; a run whose last page
+//! leaves is free again for pages of any size.
 //!
-//! Each arena of the host (a GPU's, the host's) has slabs of its own. An optional page that
+//! When pages find no room, the windows of cells side by side that hold the fewest live bytes
+//! give their pages to free slots of their sizes elsewhere, which leaves a free window. Ahead of
+//! that, [`Allocator::room`] answers for each size the pages it places now and those it places
+//! once the cells it can empty are empty (a compaction): one-cell runs of other sizes whose live
+//! pages all find vacant slots of their size in other runs, the runs of the fewest live pages
+//! first. The sizes whose room now falls short of that are recorded, and the next `migrate` with
+//! nothing unplaced empties cells for them, at most [`COMPACTION_CELLS`] a call. A run being
+//! emptied is closed: no page takes its vacant slots, and its cell counts as room of every
+//! one-cell size until its last page left, when the cell is free; a move the base did not carry
+//! out (its destination returned while its source stays) opens the run again once no other move
+//! of it is in flight. A run that moves in flight arrive in is no window's or compaction's to
+//! empty until they ended, so no page is the source of one move while it is the destination of
+//! another.
+//!
+//! Each arena of the host (a GPU's, the host's) has cells of its own. An optional page that
 //! copies bytes held elsewhere (a host copy of a device page, a prefetch) is always kept; one a
 //! step computes (a recurrent state's copy) is kept every `interval` positions and at the
-//! position a request ends at, as SGLang's `--mamba-track-interval` keeps them. The allocator
-//! moves nothing on its own.
+//! position a request ends at, as SGLang's `--mamba-track-interval` keeps them.
 //!
 //! An arena's bytes may end before pages the base holds past them: the base lowered its quota
-//! and waits for those pages to leave (a bound). The slabs past the end take no new page, and a
+//! and waits for those pages to leave (a bound). The cells past the end take no new page, and a
 //! run there takes none in its vacant slots; each is given up once its last page left.
 //!
 //! The first time it names an arena, the allocator reads the pages the base already holds there
 //! ([`allocator::held`]): a page that lies where a run of its size would hold it joins that run,
-//! and any other page keeps every slab it overlaps out of use until it leaves. It records each
+//! and any other page keeps every cell it overlaps out of use until it leaves. It records each
 //! page as the base delivers it, so learning an arena another epoch filled costs each batch of
 //! pages the base delivers its own share of the call's budget, never the whole arena's at once.
 //!
 //! # Work per call
 //!
-//! The choices are those of a scan of every slab for every page, made from indexes instead, so a
-//! call's work grows with the pages it names and not with the arena's slabs, within the fuel a
+//! The choices are those of a scan of every cell for every page, made from indexes instead, so a
+//! call's work grows with the pages it names and not with the arena's cells, within the fuel a
 //! schedule's call is given for the largest admissions of a full arena (the call that first names
 //! an arena also records the pages the base holds there, within the budget each batch of them
 //! re-arms):
 //!
-//! - for each size, a tree of maxima over the slabs whose root is the fullest run with a vacant
-//!   slot, ties to the highest first slab (the run the scan keeps last), and the vacant slots of
-//!   all its runs;
-//! - a tree over the slabs of the free slabs side by side at each node's ends and within it
-//!   ([`Gaps`]), down one path of which the lowest window of free slabs for a new run is found,
-//!   below or past a window a migration empties, whether or not one exists, and which a run made
-//!   or given up changes by one rewrite of the levels above its slabs;
+//! - for each size, a tree of maxima over the cells whose root is the fullest open run with a
+//!   vacant slot, ties to the highest first cell (the run the scan keeps last), and the vacant
+//!   slots of all its open runs;
+//! - a bitset of the free cells and their count, searched a word at a time for the lowest free
+//!   window, and the fewest cells side by side a search found no window of, so pages of a size
+//!   that finds no room walk the bitset once until a cell is freed, not once each;
 //! - while a migration ranks the windows it may empty, a heap of them by their live bytes, from
-//!   which it takes only the windows ranked before the one it empties, each at most once: one
-//!   that could not be emptied leaves the ranking, as the room outside it only shrinks while the
-//!   migration empties others ([`Windows`]);
-//! - per size, the vacant slots of all its runs and the free slabs of the arena, from which a
-//!   window is judged by its contents before any page moves: its pages of each size need
-//!   `⌈(pages − vacant outside) / slots⌉` new runs outside it, which either take free slabs
-//!   outside it or show that it cannot be emptied ([`Mirror::prepare`]);
-//! - while a migration judges windows, the runs of each span the arena's gaps hold, read once a
-//!   window it empties: a window whose runs of some span exceed what the gaps outside it hold
-//!   cannot be emptied, which the gaps it meets tell without making a run ([`Mirror::holds`]).
+//!   which it takes only the windows ranked before the one it empties. A window whose runs are
+//!   each one cell is judged before any page moves, by counting the vacant slots of each size and
+//!   the free cells outside it, which tells exactly whether its trial would fail; when no such
+//!   window can fit, the migration knows it without judging any. Any other window's trial whose
+//!   pages do not all find a slot is undone from a record of what it changed.
 //!
-//! A migration's work is then bounded by its input. For each size it makes room for, it ranks
-//! the arena's windows once (a sliding sum over the slabs) and judges each window at most once,
-//! by one read of its slabs and the gaps it meets. Only a window whose runs of each span the
-//! gaps outside it hold has those runs made, each found by two descents of the free slabs' tree
-//! and recorded by one rewrite above its slabs; runs of several spans share the gaps, so such a
-//! window may still find one short, and its runs are then given up. A window has its pages
-//! placed only once its runs are made, which empties it unless slots of a size lie vacant past a
-//! bounded arena's end, each page by the trees above at `O(log slabs)` and one adjustment of the
-//! span of windows that hold its slot; each window emptied reads the arena's gaps once. So the
-//! work grows with the arena's slabs times a window's span and with the pages it moves, never
-//! with the product of the windows it judges and the windows it empties, nor with the pages of a
-//! window that cannot be emptied, nor with a walk of the arena for each page it places.
-//!
-//! The indexes cover the arena's slabs, so they are built when a call first names an arena,
+//! The indexes cover the arena's cells, so they are built when a call first names an arena,
 //! extended when its bytes change, and rebuilt whole when the arena grows past a power of two of
-//! slabs (a size's tree of maxima doubles), and a migration ranks the windows of the arena's
-//! slabs: work that grows with the arena, which the base gives a call fuel for by the arena's
-//! granules ([`allocator::GRANULARITY`], one per slab). The base gives that fuel to the first call
-//! that names an arena at its bytes, so each call brings the index of every arena it names up to
-//! date before anything else, whether or not it then places there. Through the built-in packages'
-//! module a call that rebuilds them over 16,385 slabs of three page sizes takes about 7.1 million
-//! instructions, some 430 a slab, far within a granule's share of a call's fuel.
+//! cells (a size's tree of maxima doubles); a migration ranks the windows of the arena's cells,
+//! and `room` counts the cells a compaction can empty by one pass over the runs: work that grows
+//! with the arena, which the base gives a call fuel for by the arena's granules
+//! ([`allocator::GRANULARITY`], one per slab, so at least one per cell). The base gives that fuel
+//! to the first call that names an arena at its bytes, so each call brings the index of every
+//! arena it names up to date before anything else, whether or not it then places there. Through
+//! the built-in packages' module a call that rebuilds them over 16,385 cells of three page sizes
+//! takes about 7.1 million instructions, some 430 a cell, far within a granule's share of a
+//! call's fuel.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::ops::Range;
 
-use hlse::allocator::{self, Allocator, Arena, Demand, Location, Move, Page, Room};
+use hlse::allocator::{self, Allocator, Arena, Demand, Fit, Location, Move, Page, Room};
 
 /// Bytes of a slab: the driver's allocation granularity on Hopper and Blackwell, so a slab is
 /// also the quantum the arena grows and shrinks by when the device's quota changes, and the
-/// granule a call is given fuel for the arena's indexes by.
+/// granule a call is given fuel for the arena's indexes by. A cell is a whole number of slabs.
 pub const SLAB: u64 = allocator::GRANULARITY;
 
-/// The slabs of the run of `size`-byte slots: the fewest, from those `size` needs, whose bytes
-/// it divides to within 1/64.
-fn span_of(size: u64) -> usize {
-    let least = size.div_ceil(SLAB) as usize;
+/// The most cells one `migrate` with nothing unplaced starts emptying for the sizes whose room
+/// fell short ([`Slabs::short`]): the copies of two cells of a Qwen3.6 TP4 arena (62 MiB each)
+/// take some 40 µs of a GB200's HBM bandwidth beside a step, and a cell emptied a step outpaces
+/// the room one step's admissions take of a size.
+pub const COMPACTION_CELLS: usize = 2;
+
+/// The units of `unit` bytes of the run of `size`-byte slots: the fewest, from those `size`
+/// needs, whose bytes it divides to within 1/64.
+fn span_of(size: u64, unit: u64) -> usize {
+    let least = size.div_ceil(unit) as usize;
 
     (least..least + 64)
-        .find(|&span| (span as u64 * SLAB) % size * 64 <= span as u64 * SLAB)
+        .find(|&span| (span as u64 * unit) % size * 64 <= span as u64 * unit)
         .unwrap_or(least)
+}
+
+/// The bytes of a cell of an arena whose page slots are `pages`: the fewest slabs, from those
+/// of the largest slot's run ([`span_of`]), whose bytes every slot divides to within 1/64; one
+/// slab when the base states no page. Every slot of at most 1/64 of a cell fits any cell, so
+/// only the slots larger than that decide, and a cell of 64 times the largest slot's run fits
+/// them all.
+fn cell_of(pages: &[u64]) -> u64 {
+    let Some(&largest) = pages.iter().filter(|&&size| size > 0).max() else {
+        return SLAB;
+    };
+    let least = span_of(largest, SLAB);
+
+    let fits = |span: usize| {
+        let bytes = span as u64 * SLAB;
+        pages
+            .iter()
+            .filter(|&&size| size > 0)
+            .all(|&size| bytes % size * 64 <= bytes)
+    };
+    let span = (least..=least * 64)
+        .find(|&span| fits(span))
+        .unwrap_or(least);
+
+    span as u64 * SLAB
 }
 
 /// The bytes a page of `bytes` takes at alignment `align`, so every slot starts aligned.
@@ -104,7 +136,7 @@ fn size_of(bytes: u64, align: u64) -> u64 {
     bytes.div_ceil(align) * align
 }
 
-/// One run of slabs side by side holding slots of one size, as its first slab records it.
+/// One run of cells side by side holding slots of one size, as its first cell records it.
 #[derive(Clone, Debug)]
 struct Run {
     /// The bytes of a slot.
@@ -114,7 +146,7 @@ struct Run {
     bytes: u64,
     /// The mirror's class of the size ([`Mirror::classes`]).
     class: usize,
-    /// The slabs of the run.
+    /// The cells of the run.
     span: usize,
     /// The slots the run's bytes hold.
     slots: u32,
@@ -122,11 +154,25 @@ struct Run {
     used: Vec<u64>,
     /// The slots that hold a page.
     live: u32,
+    /// The moves of its pages a migration chose whose source the base has not yet given up:
+    /// while any is in flight the run is closed, and no page takes its vacant slots, which its
+    /// class does not count ([`Class::vacant`]), so its cells are free once the last one ends.
+    closing: u32,
+    /// The moves in flight whose destination is one of its slots: while any is, the run is no
+    /// migration's to empty, so a page never moves again before its last move ended.
+    arriving: u32,
+    /// The moves in flight out of the run (while it is closed) or into it (while moves arrive),
+    /// by the slot here and the first byte of the move's other end: a closed run takes no move's
+    /// destination and an arriving run is no window's to empty, so one run holds one kind. The
+    /// base gives up the source of a move it carried out and the destination of one it did not,
+    /// which ends the move at both runs ([`Mirror::release`]).
+    moves: Vec<(u32, u64)>,
 }
 
 impl Run {
-    fn new(size: u64, bytes: u64, span: usize, class: usize) -> Self {
-        let slots = (span as u64 * SLAB / size) as u32;
+    fn new(size: u64, bytes: u64, span: usize, class: usize, unit: u64) -> Self {
+        // A run of more slots than a `u32` counts leaves the rest of its bytes unused.
+        let slots = u32::try_from(span as u64 * unit / size).unwrap_or(u32::MAX);
 
         Self {
             size,
@@ -136,7 +182,17 @@ impl Run {
             slots,
             used: vec![0; (slots as usize).div_ceil(64)],
             live: 0,
+            closing: 0,
+            arriving: 0,
+            moves: Vec::new(),
         }
+    }
+
+    /// Ends the move in flight whose end here is `slot`: the first byte of its other end.
+    fn end(&mut self, slot: u32) -> Option<u64> {
+        let at = self.moves.iter().position(|&(held, _)| held == slot)?;
+
+        Some(self.moves.swap_remove(at).1)
     }
 
     fn taken(&self, slot: u32) -> bool {
@@ -185,22 +241,22 @@ impl Run {
 }
 
 #[derive(Clone, Debug)]
-enum Slab {
+enum Cell {
     Free,
-    /// The first slab of a run.
+    /// The first cell of a run.
     Head(Run),
-    /// A later slab of the run that starts at slab `head`.
+    /// A later cell of the run that starts at cell `head`.
     Tail {
         head: usize,
     },
-    /// A slab that `pages` pages the base held before the allocator named the arena overlap,
+    /// A cell that `pages` pages the base held before the allocator named the arena overlap,
     /// pages no run holds: it takes no page until they all left.
     Held {
         pages: u32,
     },
 }
 
-/// The bits of word `word` of a slab bitset that lie in `range`.
+/// The bits of word `word` of a cell bitset that lie in `range`.
 fn bits_in(word: usize, range: &Range<usize>) -> u64 {
     let (first, end) = (word * 64, word * 64 + 64);
     let (from, to) = (range.start.max(first), range.end.min(end));
@@ -217,218 +273,30 @@ fn bits_in(word: usize, range: &Range<usize>) -> u64 {
     ones << (from - first)
 }
 
-/// The free slabs side by side at the start and end of a range of slabs, and the most anywhere
-/// in it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Gap {
-    prefix: usize,
-    suffix: usize,
-    longest: usize,
-}
-
-impl Gap {
-    /// A range of `width` slabs, all free or none.
-    fn of(free: bool, width: usize) -> Self {
-        let free = if free { width } else { 0 };
-
-        Self {
-            prefix: free,
-            suffix: free,
-            longest: free,
-        }
+/// Bit `i` set where bits `i..i + span` of `word` are all set, within the word (`span <= 64`).
+fn starts_of(word: u64, span: usize) -> u64 {
+    let mut starts = word;
+    let mut covered = 1;
+    while covered < span {
+        let step = covered.min(span - covered);
+        starts &= starts >> step;
+        covered += step;
     }
 
-    /// The range of two side by side of `width` slabs each, `low` first.
-    fn joined(low: Self, high: Self, width: usize) -> Self {
-        Self {
-            prefix: if low.prefix == width {
-                width + high.prefix
-            } else {
-                low.prefix
-            },
-            suffix: if high.suffix == width {
-                width + low.suffix
-            } else {
-                high.suffix
-            },
-            longest: low.longest.max(high.longest).max(low.suffix + high.prefix),
-        }
-    }
-}
-
-/// The free slabs of an arena as a tree over its slabs, each node the [`Gap`] of the slabs below
-/// it: the lowest window of `span` free slabs within a range is found down one path of the tree
-/// from the nodes that cover the range, `O(log slabs)` whatever the free slabs' pattern; a
-/// slab's change rewrites one path, and a run's slabs the levels above them once. A search that
-/// walked the free slabs would cost the arena's slabs each time it finds no window, which a
-/// migration's trial of every window it ranks asks.
-#[derive(Debug)]
-struct Gaps {
-    /// The leaves: the arena's slabs rounded up to a power of two; a leaf past them is no free
-    /// slab.
-    leaves: usize,
-    /// Node 1 is the root, node `i`'s children are `2i` and `2i + 1`, leaf `index` is node
-    /// `leaves + index`.
-    nodes: Vec<Gap>,
-}
-
-impl Gaps {
-    /// The tree over the slabs whose freedom `free` states, of which there are `slabs`.
-    fn new(slabs: usize, free: impl Fn(usize) -> bool) -> Self {
-        let leaves = slabs.next_power_of_two();
-        let mut nodes = vec![Gap::default(); 2 * leaves];
-        for index in 0..slabs {
-            nodes[leaves + index] = Gap::of(free(index), 1);
-        }
-        let mut gaps = Self { leaves, nodes };
-        for node in (1..leaves).rev() {
-            gaps.nodes[node] = gaps.join(node);
-        }
-
-        gaps
-    }
-
-    /// The slabs below node `node`.
-    fn width(&self, node: usize) -> usize {
-        self.leaves >> node.ilog2()
-    }
-
-    /// The first slab below node `node`.
-    fn first(&self, node: usize) -> usize {
-        (node << (self.leaves.ilog2() - node.ilog2())) - self.leaves
-    }
-
-    /// Node `node`'s gap from its children's.
-    fn join(&self, node: usize) -> Gap {
-        let width = self.width(2 * node);
-        Gap::joined(self.nodes[2 * node], self.nodes[2 * node + 1], width)
-    }
-
-    /// Slab `index` is free, or not.
-    fn set(&mut self, index: usize, free: bool) {
-        let mut node = self.leaves + index;
-        self.nodes[node] = Gap::of(free, 1);
-
-        // A node whose gap stays leaves every node above it as it was.
-        while node > 1 {
-            node /= 2;
-            let gap = self.join(node);
-            if self.nodes[node] == gap {
-                break;
-            }
-            self.nodes[node] = gap;
-        }
-    }
-
-    /// Slabs `range` are free or not as `free` states each, rewriting the nodes above them
-    /// level by level: `O(range + log slabs)` for the slabs of a run, where one change at a
-    /// time would rewrite a path for each of them.
-    fn set_range(&mut self, range: Range<usize>, free: impl Fn(usize) -> bool) {
-        let end = range.end.min(self.leaves);
-        if range.start >= end {
-            return;
-        }
-        for index in range.start..end {
-            self.nodes[self.leaves + index] = Gap::of(free(index), 1);
-        }
-
-        // The nodes above the leaves, a level at a time, cover the range's ancestors.
-        let (mut low, mut high) = (self.leaves + range.start, self.leaves + end - 1);
-        while low > 1 {
-            (low, high) = (low / 2, high / 2);
-            for node in low..=high {
-                self.nodes[node] = self.join(node);
-            }
-        }
-    }
-
-    /// The most free slabs side by side anywhere.
-    fn longest(&self) -> usize {
-        self.nodes[1].longest
-    }
-
-    /// The first slab of the lowest window of `span` free slabs side by side within `range`.
-    ///
-    /// The nodes that cover `range`, lowest first, are read with the free slabs carried from the
-    /// end of the ones before: a window that starts in the carried slabs ends in the node's
-    /// prefix, and one that lies inside a node is found by descending it, to the left child
-    /// whenever that holds one and else to the two children's meeting gap or the right child.
-    fn lowest(&self, span: usize, range: Range<usize>) -> Option<usize> {
-        let end = range.end.min(self.leaves);
-        if span == 0 || range.start >= end || self.longest() < span {
-            return None;
-        }
-
-        // The nodes covering `range`, at most one a level on each side: those of its low side
-        // come in order as the climb finds them, those of its high side in reverse.
-        let mut covering = [0usize; 2 * usize::BITS as usize];
-        let (mut lows, mut highs) = (0, covering.len());
-        let (mut low, mut high) = (self.leaves + range.start, self.leaves + end);
-        while low < high {
-            if low % 2 == 1 {
-                covering[lows] = low;
-                lows += 1;
-                low += 1;
-            }
-            if high % 2 == 1 {
-                high -= 1;
-                highs -= 1;
-                covering[highs] = high;
-            }
-            low /= 2;
-            high /= 2;
-        }
-
-        let mut carried = 0;
-        let nodes = covering[..lows].iter().chain(&covering[highs..]).copied();
-        for node in nodes {
-            let width = self.width(node);
-            let gap = self.nodes[node];
-            if carried + gap.prefix >= span {
-                return Some(self.first(node) - carried);
-            }
-            if gap.longest >= span {
-                return Some(self.descend(node, span));
-            }
-            carried = if gap.prefix == width {
-                carried + width
-            } else {
-                gap.suffix
-            };
-        }
-
-        None
-    }
-
-    /// The first slab of the lowest window of `span` free slabs that lies below node `node`,
-    /// whose gap holds one.
-    fn descend(&self, mut node: usize, span: usize) -> usize {
-        while node < self.leaves {
-            let (low, high) = (self.nodes[2 * node], self.nodes[2 * node + 1]);
-            if low.longest >= span {
-                node *= 2;
-            } else if low.suffix + high.prefix >= span {
-                return self.first(2 * node + 1) - low.suffix;
-            } else {
-                node = 2 * node + 1;
-            }
-        }
-
-        node - self.leaves
-    }
+    starts
 }
 
 /// What a migration's trial of a window changed in a mirror, in order.
 #[derive(Clone, Copy, Debug)]
 enum Change {
-    /// A run was made at this head from free slabs.
+    /// A run was made at this head from free cells.
     Made(usize),
     /// The slot of the run at this head took a page.
     Took(usize, u32),
 }
 
-/// The windows of `span` slabs side by side a migration may empty in one arena, ranked by the
-/// live bytes of the runs whose first slab lies inside each, then by the window's first slab:
+/// The windows of `span` cells side by side a migration may empty in one arena, ranked by the
+/// live bytes of the runs whose first cell lies inside each, then by the window's first cell:
 /// the order a migration tries them in. A migration takes them from the ranking in that order,
 /// so it judges only the windows ranked before the one it empties.
 ///
@@ -438,31 +306,25 @@ enum Change {
 /// lower is filed again under its live bytes, and every window judged is then the one of the
 /// fewest live bytes among those not yet judged.
 ///
-/// A window judged once leaves the ranking for good, whether it was judged unable to be emptied
-/// from its contents (a run crosses its edge, a held page keeps a slab, or the runs its pages
-/// need find no free slabs outside it) or its trial failed. A migration frees nothing: a page it
-/// moves keeps its slot until the base releases it, and each window it empties takes vacant slots
-/// and free slabs outside it, a run it makes giving its size no more slots than the free slabs it
-/// takes would have held. The room outside a window judged before therefore only shrinks, and
-/// judging it again would spend the migration's work for every window it empties on the windows
-/// that could not be emptied before it. Each window is judged at most once in a migration, which
-/// bounds the migration's work by the arena's windows rather than by their product with the
-/// windows it empties.
+/// A migration frees nothing, so a window it judged unable to be emptied without a trial
+/// (a run crosses its edge, a held page keeps a cell, or its pages cannot all find a slot of a
+/// one-cell size) stays so until the migration ends, and leaves the ranking for good; a window
+/// whose trial failed is filed again for the next window the migration empties.
 #[derive(Debug)]
 struct Windows {
     span: usize,
-    /// The live bytes of the window that starts at each slab; `None` for a window that overlaps
+    /// The live bytes of the window that starts at each cell; `None` for a window that overlaps
     /// one already taken in this migration.
     sums: Vec<Option<u64>>,
-    /// The windows by the sum each is filed under, then by first slab, the least first.
+    /// The windows by the sum each is filed under, then by first cell, the least first.
     ranked: BinaryHeap<Reverse<(u64, usize)>>,
 }
 
 impl Windows {
-    /// The windows of `mirror` of `span` slabs that overlap none of `taken`.
+    /// The windows of `mirror` of `span` cells that overlap none of `taken`.
     fn new(mirror: &Mirror, span: usize, taken: &[Range<usize>]) -> Self {
-        // A window past the arena's end frees no slab a page may take.
-        let count = mirror.end.min(mirror.slabs.len());
+        // A window past the arena's end frees no cell a page may take.
+        let count = mirror.end.min(mirror.cells.len());
         let mut windows = Self {
             span,
             sums: Vec::new(),
@@ -472,29 +334,30 @@ impl Windows {
             return windows;
         };
 
-        // The live bytes counted at each run's first slab, summed over each window by a sliding
+        // The live bytes counted at each run's first cell, summed over each window by a sliding
         // sum.
         let live: Vec<u64> = (0..count).map(|index| mirror.live(index)).collect();
         let mut sum: u64 = live[..span].iter().sum();
-        windows.sums.reserve(last + 1);
+        let mut ranked = Vec::with_capacity(last + 1);
         for first in 0..=last {
             if first > 0 {
                 sum = sum - live[first - 1] + live[first + span - 1];
             }
-            windows.sums.push(Some(sum));
+            let apart = taken
+                .iter()
+                .all(|window| first + span <= window.start || first >= window.end);
+            windows.sums.push(apart.then_some(sum));
+            if apart {
+                ranked.push(Reverse((sum, first)));
+            }
         }
-        // The windows that overlap one taken leave, each taken window clearing the windows over
-        // its own slabs; the rest make a heap at once, without sorting them.
-        for window in taken {
-            windows.take(window);
-        }
-        let ranked = (0..=last).filter_map(|first| Some(Reverse((windows.sums[first]?, first))));
-        windows.ranked = ranked.collect();
+        // A heap made of them at once, without sorting them.
+        windows.ranked = BinaryHeap::from(ranked);
 
         windows
     }
 
-    /// The run whose first slab is `head` holds `bytes` more live bytes, or fewer; the windows
+    /// The run whose first cell is `head` holds `bytes` more live bytes, or fewer; the windows
     /// that hold it stay filed where they are.
     fn adjust(&mut self, head: usize, bytes: u64, grew: bool) {
         let firsts = head.saturating_sub(self.span - 1)..(head + 1).min(self.sums.len());
@@ -505,7 +368,7 @@ impl Windows {
         }
     }
 
-    /// The window of the fewest live bytes not yet judged, by its filed sum and first slab, or
+    /// The window of the fewest live bytes not yet judged, by its filed sum and first cell, or
     /// none; windows taken leave the ranking as they come.
     fn next(&mut self) -> Option<(u64, usize)> {
         loop {
@@ -527,32 +390,21 @@ impl Windows {
     }
 }
 
-/// A migration's trial of a window: the changes it made, the runs it made that no page took
-/// yet, and the ranking its taken slots keep current.
+/// A migration's trial of a window: the changes it made, and the ranking its taken slots keep
+/// current.
 struct Trial<'a> {
     changes: Vec<Change>,
-    /// The heads of the runs made for the window's pages before any moved ([`Mirror::prepare`]),
-    /// in the order they were made, each until its first page takes a slot.
-    made: Vec<usize>,
     windows: &'a mut Windows,
 }
 
-/// The pages of one class the runs inside a window hold, and the slots vacant in those runs.
-#[derive(Clone, Copy, Debug)]
-struct Inside {
-    class: usize,
-    pages: u64,
-    vacant: u64,
-}
-
-/// The runs of one size that have a vacant slot, as a tree of maxima over the arena's slabs:
-/// leaf `head` holds `live << 32 | head` while the run whose first slab is `head` has `live`
+/// The runs of one size that have a vacant slot, as a tree of maxima over the arena's cells:
+/// leaf `head` holds `live << 32 | head` while the run whose first cell is `head` has `live`
 /// live slots and a vacant one, and 0 otherwise, and every node the larger of its two children.
-/// The largest key is the fullest run, ties to the highest first slab; the fullest run outside
-/// a range of slabs is the larger of two range maxima; and a run's change rewrites one path.
+/// The largest key is the fullest run, ties to the highest first cell; the fullest run outside
+/// a range of cells is the larger of two range maxima; and a run's change rewrites one path.
 #[derive(Debug)]
 struct Open {
-    /// The leaves: the arena's slabs rounded up to a power of two.
+    /// The leaves: the arena's cells rounded up to a power of two.
     leaves: usize,
     /// Node 1 is the root, node `i`'s children are `2i` and `2i + 1`, leaf `head` is node
     /// `leaves + head`.
@@ -560,8 +412,8 @@ struct Open {
 }
 
 impl Open {
-    fn new(slabs: usize) -> Self {
-        let leaves = slabs.next_power_of_two();
+    fn new(cells: usize) -> Self {
+        let leaves = cells.next_power_of_two();
 
         Self {
             leaves,
@@ -569,9 +421,9 @@ impl Open {
         }
     }
 
-    /// The tree over at least `slabs` slabs, its runs' keys as they are: an arena that grew.
-    fn grown(&self, slabs: usize) -> Self {
-        let leaves = slabs.next_power_of_two().max(self.leaves);
+    /// The tree over at least `cells` cells, its runs' keys as they are: an arena that grew.
+    fn grown(&self, cells: usize) -> Self {
+        let leaves = cells.next_power_of_two().max(self.leaves);
         let mut nodes = vec![0; 2 * leaves];
         nodes[leaves..leaves + self.leaves].copy_from_slice(&self.nodes[self.leaves..]);
         for node in (1..leaves).rev() {
@@ -622,7 +474,7 @@ impl Open {
         max
     }
 
-    /// The first slab of the fullest run whose `span` slabs lie outside `skip` and before slab
+    /// The first cell of the fullest run whose `span` cells lie outside `skip` and before slab
     /// `end`, the arena's end.
     fn fullest(&self, span: usize, skip: &Range<usize>, end: usize) -> Option<usize> {
         let head = |key: u64| (key > 0).then_some((key & u64::from(u32::MAX)) as usize);
@@ -649,13 +501,27 @@ struct Class {
     size: u64,
     /// The bytes of each page its runs hold ([`Run::bytes`]).
     bytes: u64,
-    /// The slabs and slots of a run of the size.
+    /// The cells and slots of a run of the size.
     span: usize,
     slots: u32,
-    /// The runs with a vacant slot.
+    /// The open runs with a vacant slot.
     open: Open,
-    /// The vacant slots of all the runs.
+    /// The vacant slots of all the open runs ([`Mirror::counted`]).
     vacant: u64,
+}
+
+impl Class {
+    /// The one-cell runs of the class a compaction can empty: each run emptied gives its live
+    /// pages to vacant slots of other runs and takes its own vacant slots out of the class's, so
+    /// it costs the class a run's slots whatever its live pages, and the class gives as many
+    /// runs as its vacant slots fill. No run is empty, so the class has more runs than that.
+    fn compactable(&self) -> u64 {
+        if self.span != 1 {
+            return 0;
+        }
+
+        self.vacant / u64::from(self.slots.max(1))
+    }
 }
 
 /// One arena as the allocator records it.
@@ -663,30 +529,39 @@ struct Class {
 struct Mirror {
     /// The arena's number, which every page this mirror records lies in.
     arena: u32,
-    /// The arena's slabs, and past `end` the slabs of the runs and held pages that still lie
-    /// there; the last is never a free slab past `end`.
-    slabs: Vec<Slab>,
-    /// The slabs the arena's bytes hold: no page is placed past them.
+    /// The arena's cells, and past `end` the cells of the runs and held pages that still lie
+    /// there; the last is never a free cell past `end`.
+    cells: Vec<Cell>,
+    /// The cells the arena's bytes hold: no page is placed past them.
     end: usize,
-    /// Bit `index % 64` of word `index / 64` is set while slab `index` is free and before `end`.
+    /// Bit `index % 64` of word `index / 64` is set while cell `index` is free and before `end`.
     free: Vec<u64>,
-    /// The free slabs before `end`.
+    /// The free cells before `end`.
     unused: usize,
-    /// The free slabs before `end` as runs side by side, which a new run's slabs are found in.
-    gaps: Gaps,
+    /// The fewest cells side by side that no window of free cells before `end` is known to hold,
+    /// or `usize::MAX` while none is known: a search that walked the whole bitset and found no
+    /// window of `span` free cells records `span` here, and every later search for `span` or
+    /// more answers at once. Taking cells only narrows the windows, so the fact stands until a
+    /// cell becomes free ([`Self::set_free`]), which forgets it.
+    short: usize,
     /// The runs of each slot size the arena has held, in the order the sizes came: an arena
     /// holds pages of a few sizes, which a search of this list finds sooner than a map would.
     classes: Vec<Class>,
     /// The pages the base held when the allocator named the arena that no run holds, by their
     /// first byte, with their bytes.
     pinned: BTreeMap<u64, u64>,
+    /// The bytes of a cell ([`cell_of`]), fixed when the arena is first named.
+    unit: u64,
+    /// The cells of the closed runs ([`Run::closing`]), free once their moves ended.
+    closing: usize,
 }
 
 impl Mirror {
     /// An arena of `bytes` bytes in which the base holds `held`, which come by offset
     /// ([`allocator::held`]) and are recorded as they come.
-    fn new(arena: u32, bytes: u64, held: impl IntoIterator<Item = Page>) -> Self {
-        let count = (bytes / SLAB) as usize;
+    /// Its cells are `unit` bytes ([`cell_of`]).
+    fn new(arena: u32, bytes: u64, unit: u64, held: impl IntoIterator<Item = Page>) -> Self {
+        let count = (bytes / unit) as usize;
         let mut free = vec![0; count.div_ceil(64)];
         for (word, bits) in free.iter_mut().enumerate() {
             *bits = bits_in(word, &(0..count));
@@ -694,13 +569,15 @@ impl Mirror {
 
         let mut mirror = Self {
             arena,
-            slabs: vec![Slab::Free; count],
+            cells: vec![Cell::Free; count],
             end: count,
             free,
             unused: count,
-            gaps: Gaps::new(count, |_| true),
+            short: usize::MAX,
             classes: Vec::new(),
             pinned: BTreeMap::new(),
+            unit,
+            closing: 0,
         };
         for page in held {
             mirror.adopt(page);
@@ -709,40 +586,49 @@ impl Mirror {
         mirror
     }
 
-    /// The arena now holds `bytes`: a grown arena's new slabs join it free, and a shrunk one
-    /// gives back its free slabs past the new end. A shrink below pages the base still holds
+    /// The arena now holds `bytes`: a grown arena's new cells join it free, and a shrunk one
+    /// gives back its free cells past the new end. A shrink below pages the base still holds
     /// (a bound) keeps the runs and held pages past the end, which take no new page and are given
     /// up as their last page leaves ([`Self::trim`]).
     fn resize(&mut self, bytes: u64) {
-        let count = (bytes / SLAB) as usize;
+        let count = (bytes / self.unit) as usize;
         let before = self.end;
         self.end = count;
-        if count > self.slabs.len() {
+        if count > self.cells.len() {
             self.cover(count);
         }
 
-        // The free slabs between the two ends join the free ones before the end, or leave them.
-        for index in before.min(count)..before.max(count).min(self.slabs.len()) {
-            if matches!(self.slabs[index], Slab::Free) {
+        // The free cells between the two ends join the free ones before the end, or leave them;
+        // and a run the end now cuts, or no longer cuts, leaves its class's open runs, or joins
+        // them.
+        for index in before.min(count)..before.max(count).min(self.cells.len()) {
+            if matches!(self.cells[index], Cell::Free) {
                 self.set_free(index, index < count);
+            }
+        }
+        for head in 0..self.cells.len() {
+            let Cell::Head(run) = &self.cells[head] else {
+                continue;
+            };
+            let (inside, was) = (head + run.span <= count, head + run.span <= before);
+            if run.closing == 0 && inside != was {
+                self.count(head, inside);
             }
         }
         self.trim();
     }
 
-    /// Extends the slabs to `count`, the new ones free: the arena grew, or a page the base holds
-    /// past its end needs slabs to be recorded in.
+    /// Extends the cells to `count`, the new ones free: the arena grew, or a page the base holds
+    /// past its end needs cells to be recorded in.
     fn cover(&mut self, count: usize) {
-        let before = self.slabs.len();
-        self.slabs.resize(count, Slab::Free);
+        let before = self.cells.len();
+        self.cells.resize(count, Cell::Free);
         self.free.resize(count.div_ceil(64), 0);
-        if self.gaps.leaves < count {
-            let free = &self.free;
-            self.gaps = Gaps::new(count, |index| free[index / 64] >> (index % 64) & 1 == 1);
+        for index in before..count {
+            self.set_free(index, true);
         }
-        self.set_free_run(before..count, true);
 
-        // Each size's tree of open runs covers the new slabs, where its runs may start.
+        // Each size's tree of open runs covers the new cells, where its runs may start.
         for class in &mut self.classes {
             if class.open.leaves < count {
                 class.open = class.open.grown(count);
@@ -750,15 +636,15 @@ impl Mirror {
         }
     }
 
-    /// Gives up the free slabs past the end at the top of the slabs.
+    /// Gives up the free cells past the end at the top of the cells.
     fn trim(&mut self) {
-        while self.slabs.len() > self.end && matches!(self.slabs.last(), Some(Slab::Free)) {
-            self.slabs.pop();
+        while self.cells.len() > self.end && matches!(self.cells.last(), Some(Cell::Free)) {
+            self.cells.pop();
         }
-        self.free.truncate(self.slabs.len().div_ceil(64));
+        self.free.truncate(self.cells.len().div_ceil(64));
     }
 
-    /// Marks slab `index` free or not; a slab past the end is never free, so no run starts there.
+    /// Marks cell `index` free or not; a cell past the end is never free, so no run starts there.
     fn set_free(&mut self, index: usize, free: bool) {
         let free = free && index < self.end;
         let bit = 1u64 << (index % 64);
@@ -769,57 +655,35 @@ impl Mirror {
         if free {
             *word |= bit;
             self.unused += 1;
+            // A cell freed may join others into a window the last failed search did not find.
+            self.short = usize::MAX;
         } else {
             *word &= !bit;
             self.unused -= 1;
         }
-        self.gaps.set(index, free);
-    }
-
-    /// Marks slabs `range` free or not, as [`Self::set_free`] does each, with one rewrite of the
-    /// free slabs' tree for all of them ([`Gaps::set_range`]).
-    fn set_free_run(&mut self, range: Range<usize>, free: bool) {
-        for index in range.clone() {
-            let free = free && index < self.end;
-            let bit = 1u64 << (index % 64);
-            let word = &mut self.free[index / 64];
-            if (*word & bit != 0) == free {
-                continue;
-            }
-            if free {
-                *word |= bit;
-                self.unused += 1;
-            } else {
-                *word &= !bit;
-                self.unused -= 1;
-            }
-        }
-        let words = &self.free;
-        self.gaps
-            .set_range(range, |index| words[index / 64] >> (index % 64) & 1 == 1);
     }
 
     fn run_at(&self, head: usize) -> &Run {
-        match &self.slabs[head] {
-            Slab::Head(run) => run,
+        match &self.cells[head] {
+            Cell::Head(run) => run,
             _ => unreachable!("a run starts at its head"),
         }
     }
 
-    /// The live bytes of slab `index`'s run, counted at its head.
+    /// The live bytes of cell `index`'s run, counted at its head.
     fn live(&self, index: usize) -> u64 {
-        match &self.slabs[index] {
-            Slab::Head(run) => run.size * u64::from(run.live),
-            Slab::Free | Slab::Tail { .. } | Slab::Held { .. } => 0,
+        match &self.cells[index] {
+            Cell::Head(run) => run.size * u64::from(run.live),
+            Cell::Free | Cell::Tail { .. } | Cell::Held { .. } => 0,
         }
     }
 
-    /// The run slab `index` belongs to, by its head and span; `None` for a slab of no run.
+    /// The run cell `index` belongs to, by its head and span; `None` for a cell of no run.
     fn run(&self, index: usize) -> Option<Range<usize>> {
-        let head = match self.slabs.get(index)? {
-            Slab::Free | Slab::Held { .. } => return None,
-            Slab::Head(_) => index,
-            Slab::Tail { head } => *head,
+        let head = match self.cells.get(index)? {
+            Cell::Free | Cell::Held { .. } => return None,
+            Cell::Head(_) => index,
+            Cell::Tail { head } => *head,
         };
 
         Some(head..head + self.run_at(head).span)
@@ -833,20 +697,49 @@ impl Mirror {
             .find(|class| class.size == size && class.bytes == bytes)
     }
 
+    /// The room of `size`-byte slots holding `bytes`, each count at most `enough`: the pages
+    /// [`Self::slot`] places now ([`Self::placeable`]), and those it places once the moves a
+    /// compaction chooses, and those in flight, ended. A size of one-cell runs gains a run's
+    /// slots for every cell the closed runs hold and for every run of another size a compaction
+    /// can empty ([`Class::compactable`]), which [`Self::compact`] empties in the same terms. A
+    /// size of wider runs is given no compaction: its `after_moves` is its `now`.
+    fn room(&self, size: u64, bytes: u64, enough: u64) -> Fit {
+        let now = self.placeable(size, bytes, enough);
+        if now >= enough || span_of(size, self.unit) != 1 {
+            return Fit {
+                now,
+                after_moves: now,
+            };
+        }
+
+        let slots = self.unit / size;
+        let others: u64 = self
+            .classes
+            .iter()
+            .filter(|class| (class.size, class.bytes) != (size, bytes))
+            .map(Class::compactable)
+            .sum();
+        let cells = others.saturating_add(self.closing as u64);
+        Fit {
+            now,
+            after_moves: now.saturating_add(cells.saturating_mul(slots)).min(enough),
+        }
+    }
+
     /// The pages of `size`-byte slots holding `bytes` that [`Self::slot`] would place now, at
-    /// most `enough`: the vacant slots of the size's runs, and a run's slots for every window of
-    /// its span that the free slabs side by side hold apart from one another. One walk of the
-    /// free bitset, a word at a time where a word is all free or all taken, which stops once
-    /// `enough` is counted.
-    fn room(&self, size: u64, bytes: u64, enough: u64) -> u64 {
+    /// most `enough`: the vacant slots of the size's open runs, and a run's slots for every
+    /// window of its span that the free cells side by side hold apart from one another. One walk
+    /// of the free bitset, a word at a time where a word is all free or all taken, which stops
+    /// once `enough` is counted.
+    fn placeable(&self, size: u64, bytes: u64, enough: u64) -> u64 {
         let mut room = self.class_of(size, bytes).map_or(0, |class| class.vacant);
-        let span = span_of(size);
-        if room >= enough || span == 0 || span > self.gaps.longest() {
+        let span = span_of(size, self.unit);
+        if room >= enough || span == 0 || span >= self.short {
             return room.min(enough);
         }
-        let slots = span as u64 * SLAB / size;
+        let slots = span as u64 * self.unit / size;
 
-        // `carried`: the free slabs side by side that end where the walk is; each run of them
+        // `carried`: the free cells side by side that end where the walk is; each run of them
         // holds `carried / span` windows that do not overlap.
         let mut carried = 0usize;
         for &word in &self.free {
@@ -876,7 +769,7 @@ impl Mirror {
         room.min(enough)
     }
 
-    /// Makes a run of `size`-byte slots holding pages of `bytes` over the free slabs
+    /// Makes a run of `size`-byte slots holding pages of `bytes` over the free cells
     /// `head..head + span`.
     fn make(&mut self, head: usize, size: u64, bytes: u64, span: usize) {
         let class = self
@@ -890,40 +783,54 @@ impl Mirror {
                     size,
                     bytes,
                     span,
-                    slots: (span as u64 * SLAB / size) as u32,
-                    open: Open::new(self.slabs.len()),
+                    slots: (span as u64 * self.unit / size) as u32,
+                    open: Open::new(self.cells.len()),
                     vacant: 0,
                 });
                 self.classes.len() - 1
             }
         };
-        let run = Run::new(size, bytes, span, class);
-        self.classes[class].vacant += u64::from(run.slots);
-        self.slabs[head] = Slab::Head(run);
-        for index in head + 1..head + span {
-            self.slabs[index] = Slab::Tail { head };
+        let run = Run::new(size, bytes, span, class, self.unit);
+        if head + span <= self.end {
+            self.classes[class].vacant += u64::from(run.slots);
         }
-        self.set_free_run(head..head + span, false);
+        self.cells[head] = Cell::Head(run);
+        self.set_free(head, false);
+        for index in head + 1..head + span {
+            self.cells[index] = Cell::Tail { head };
+            self.set_free(index, false);
+        }
     }
 
-    /// Frees the slabs of the run at `head`, whose slots hold no page.
+    /// Frees the cells of the run at `head`, whose slots hold no page and which no move closes.
     fn unmake(&mut self, head: usize) {
         let run = self.run_at(head);
+        debug_assert_eq!(
+            run.closing, 0,
+            "a closed run holds the sources of its moves"
+        );
         let (span, class, vacant) = (run.span, run.class, run.slots - run.live);
-        self.classes[class].vacant -= u64::from(vacant);
-        for index in head..head + span {
-            self.slabs[index] = Slab::Free;
+        if self.counted(head) {
+            self.classes[class].vacant -= u64::from(vacant);
         }
-        self.set_free_run(head..head + span, true);
+        for index in head..head + span {
+            self.cells[index] = Cell::Free;
+            self.set_free(index, true);
+        }
     }
 
     /// Marks slot `slot` of the run at `head` as holding a page, or as vacant, and keeps its
-    /// class's runs with a vacant slot and its vacant slots current.
+    /// class's open runs with a vacant slot and its vacant slots current: a closed run's slots
+    /// are none of them.
     fn mark(&mut self, head: usize, slot: u32, taken: bool) {
-        let Slab::Head(run) = &mut self.slabs[head] else {
+        let counted = self.counted(head);
+        let Cell::Head(run) = &mut self.cells[head] else {
             unreachable!("a run starts at its head");
         };
         run.set(slot, taken);
+        if !counted {
+            return;
+        }
 
         let class = &mut self.classes[run.class];
         class.open.set(head, run.live, run.slots);
@@ -934,81 +841,63 @@ impl Mirror {
         }
     }
 
-    /// The free slabs side by side from slab `index` up, `index` itself first: 0 when it is not
-    /// free.
-    fn free_from(&self, index: usize) -> usize {
-        let (mut at, mut count) = (index, 0);
-        while at < self.slabs.len() {
-            let offset = at % 64;
-            let ones = ((self.free[at / 64] >> offset).trailing_ones() as usize).min(64 - offset);
-            count += ones;
-            at += ones;
-            if ones < 64 - offset {
-                break;
+    /// The lowest first cell of `span` free cells side by side outside `skip`.
+    ///
+    /// A search that finds no window walks the whole bitset, `cells / 64` words, which is the
+    /// arena's work and not a page's: when the free cells lie apart (single cells left between
+    /// runs as pages of many sizes come and go), every page of a size whose runs span more cells
+    /// than any window would walk it again, and a call of thousands of such pages would spend
+    /// the arena's walk on each of them. The search records the span it failed for
+    /// ([`Mirror::short`]), so a call walks the bitset once for each span it finds no room for,
+    /// until a cell is freed.
+    fn first_free(&mut self, span: usize, skip: &Range<usize>) -> Option<usize> {
+        // No window of `span` free cells anywhere: none outside `skip` either.
+        if span == 0 || span >= self.short {
+            return None;
+        }
+
+        // The free cells outside `skip` bound every run of them, which settles a full arena at
+        // once.
+        let skipped: usize = (skip.start / 64..skip.end.div_ceil(64).min(self.free.len()))
+            .map(|word| (self.free[word] & bits_in(word, skip)).count_ones() as usize)
+            .sum();
+        if self.unused - skipped < span {
+            return None;
+        }
+
+        // `carried`: the free cells side by side that end where the word starts.
+        let mut carried = 0;
+        for (index, &word) in self.free.iter().enumerate() {
+            let word = word & !bits_in(index, skip);
+            if word == u64::MAX {
+                carried += 64;
+                if carried >= span {
+                    return Some(index * 64 + 64 - carried);
+                }
+                continue;
             }
-        }
-
-        count
-    }
-
-    /// The free slabs side by side that end just below slab `index`: 0 when the slab below it is
-    /// not free.
-    fn free_below(&self, index: usize) -> usize {
-        let (mut at, mut count) = (index, 0);
-        while at > 0 {
-            let offset = (at - 1) % 64;
-            let ones = ((self.free[(at - 1) / 64] << (63 - offset)).leading_ones() as usize)
-                .min(offset + 1);
-            count += ones;
-            at -= ones;
-            if ones < offset + 1 {
-                break;
+            if carried + word.trailing_ones() as usize >= span {
+                return Some(index * 64 - carried);
             }
-        }
-
-        count
-    }
-
-    /// The first free slab at or past slab `index`.
-    fn next_free(&self, index: usize) -> Option<usize> {
-        let mut word = index / 64;
-        let mut bits = self.free.get(word)? & (u64::MAX << (index % 64));
-        while bits == 0 {
-            word += 1;
-            bits = *self.free.get(word)?;
-        }
-
-        Some(word * 64 + bits.trailing_zeros() as usize)
-    }
-
-    /// The runs of each span of `spans` the arena's free slabs hold, a gap of `length` free
-    /// slabs side by side holding `⌊length / span⌋`: the runs of that span new runs could take,
-    /// lowest gap first, were no window skipped. One walk of the free slabs.
-    fn capacities(&self, spans: &[usize]) -> Vec<(usize, u64)> {
-        let mut capacities: Vec<(usize, u64)> = spans.iter().map(|&span| (span, 0)).collect();
-        let mut at = 0;
-        while let Some(start) = self.next_free(at) {
-            let length = self.free_from(start);
-            for (span, runs) in &mut capacities {
-                *runs += (length / *span) as u64;
+            if span <= 64 {
+                let starts = starts_of(word, span);
+                if starts != 0 {
+                    return Some(index * 64 + starts.trailing_zeros() as usize);
+                }
             }
-            at = start + length;
+            carried = word.leading_ones() as usize;
         }
 
-        capacities
-    }
-
-    /// The lowest first slab of `span` free slabs side by side outside `skip`: below it, or
-    /// past it, since a window that overlaps it is not outside it. Two descents of the free
-    /// slabs' tree ([`Gaps::lowest`]), whatever the arena's slabs and however they lie apart.
-    fn first_free(&self, span: usize, skip: &Range<usize>) -> Option<usize> {
-        let below = self.gaps.lowest(span, 0..skip.start);
-
-        below.or_else(|| self.gaps.lowest(span, skip.end..self.end))
+        // The walk saw every free cell: with nothing skipped, no window of `span` or more
+        // exists until a cell is freed.
+        if skip.is_empty() {
+            self.short = span;
+        }
+        None
     }
 
     /// A `size`-byte slot for a page of `bytes` in a run that lies outside `skip`: the fullest run
-    /// of the slot and page sizes with a vacant slot, else a new run at the lowest free slabs.
+    /// of the slot and page sizes with a vacant slot, else a new run at the lowest free cells.
     fn slot(
         &mut self,
         size: u64,
@@ -1016,22 +905,12 @@ impl Mirror {
         skip: &Range<usize>,
         mut trial: Option<&mut Trial<'_>>,
     ) -> Option<u64> {
-        let span = span_of(size);
+        let span = span_of(size, self.unit);
 
         let fullest = self
             .class_of(size, bytes)
             .and_then(|class| class.open.fullest(span, skip, self.end));
-        // Once no open run has room, a run the trial made for this size takes the page, as it
-        // would had the trial made it at this page.
-        let mut made = || {
-            let trial = trial.as_deref_mut()?;
-            let made = trial.made.iter().position(|&head| {
-                let run = self.run_at(head);
-                run.size == size && run.bytes == bytes
-            })?;
-            Some(trial.made.remove(made))
-        };
-        let head = match fullest.or_else(&mut made) {
+        let head = match fullest {
             Some(head) => head,
             None => {
                 let head = self.first_free(span, skip)?;
@@ -1050,7 +929,7 @@ impl Mirror {
             trial.windows.adjust(head, size, true);
         }
 
-        Some(head as u64 * SLAB + u64::from(slot) * size)
+        Some(head as u64 * self.unit + u64::from(slot) * size)
     }
 
     /// Undoes what a trial changed, last change first.
@@ -1068,12 +947,13 @@ impl Mirror {
     }
 
     /// The pages of the runs inside `window`, as the base holds them, each with the bytes of its
-    /// slot; `None` when a run crosses its edge, or a held page keeps a slab of it, so the window
-    /// cannot be emptied by moving whole pages out.
+    /// slot; `None` when a run crosses its edge, or a held page keeps a cell of it, so the window
+    /// cannot be emptied by moving whole pages out, or a run of it is closed, whose pages move
+    /// already.
     fn pages_in(&self, window: &Range<usize>) -> Option<Vec<(Page, u64)>> {
         let mut pages = Vec::new();
         for index in window.clone() {
-            if matches!(self.slabs[index], Slab::Held { .. }) {
+            if matches!(self.cells[index], Cell::Held { .. }) {
                 return None;
             }
             let Some(run) = self.run(index) else {
@@ -1082,11 +962,14 @@ impl Mirror {
             if run.start < window.start || run.end > window.end {
                 return None;
             }
-            if let Slab::Head(run) = &self.slabs[index] {
+            if let Cell::Head(run) = &self.cells[index] {
+                if run.closing > 0 || run.arriving > 0 {
+                    return None;
+                }
                 pages.extend(run.pages().map(|slot| {
                     let page = Page {
                         arena: self.arena,
-                        offset: index as u64 * SLAB + u64::from(slot) * run.size,
+                        offset: index as u64 * self.unit + u64::from(slot) * run.size,
                         bytes: run.bytes,
                     };
                     (page, run.size)
@@ -1097,173 +980,75 @@ impl Mirror {
         Some(pages)
     }
 
-    /// The pages of each class the runs inside `window` hold with their vacant slots, into
-    /// `inside`, and the free slabs inside it; `None` when a run crosses the window's edge or a
-    /// held page keeps a slab of it, so the window cannot be emptied by moving whole pages out.
-    /// One read of the window's slabs.
-    fn contents(&self, window: &Range<usize>, inside: &mut Vec<Inside>) -> Option<usize> {
-        inside.clear();
+    /// Whether the pages of `window` all find a slot of their size outside it, when that can be
+    /// told without a trial: `None` when a run crosses the window's edge, a held page keeps a
+    /// cell of it or a run of it is closed (the window cannot be emptied, as [`Self::pages_in`]
+    /// states); `Some(None)` when
+    /// a run inside it spans more than one cell, which only a trial tells.
+    ///
+    /// A page of a one-cell size takes a vacant slot of an open run of its size outside the
+    /// window, else makes a run of its size in any free cell outside it, which then serves the
+    /// pages of its size after it. So the pages of each size beyond its vacant slots outside the
+    /// window need one free cell per run's slots, whatever their order, and the trial fails
+    /// exactly when those exceed the free cells outside the window.
+    fn fits(&self, window: &Range<usize>) -> Option<Option<bool>> {
+        // Each class inside the window, up to `SIZES` of them: its pages, its vacant slots there
+        // and a run's slots. A window of more classes is left to its trial.
+        const SIZES: usize = 8;
+        let mut inside = [(0usize, 0u64, 0u64, 0u32); SIZES];
+        let mut sizes = 0;
         let mut unused = 0;
+        let mut single = true;
         for index in window.clone() {
-            match &self.slabs[index] {
-                Slab::Free => unused += 1,
-                Slab::Held { .. } => return None,
-                Slab::Tail { head } => {
+            match &self.cells[index] {
+                Cell::Free => unused += 1,
+                Cell::Held { .. } => return None,
+                Cell::Tail { head } => {
                     if *head < window.start {
                         return None;
                     }
                 }
-                Slab::Head(run) => {
-                    if index + run.span > window.end {
+                Cell::Head(run) => {
+                    if index + run.span > window.end || run.closing > 0 || run.arriving > 0 {
                         return None;
                     }
+                    single &= run.span == 1;
                     let vacant = u64::from(run.slots - run.live);
-                    match inside.iter_mut().find(|held| held.class == run.class) {
-                        Some(held) => {
-                            held.pages += u64::from(run.live);
-                            held.vacant += vacant;
+                    match inside[..sizes]
+                        .iter_mut()
+                        .find(|(class, ..)| *class == run.class)
+                    {
+                        Some((_, pages, slots, _)) => {
+                            *pages += u64::from(run.live);
+                            *slots += vacant;
                         }
-                        None => inside.push(Inside {
-                            class: run.class,
-                            pages: u64::from(run.live),
-                            vacant,
-                        }),
+                        None if sizes < SIZES => {
+                            inside[sizes] = (run.class, u64::from(run.live), vacant, run.slots);
+                            sizes += 1;
+                        }
+                        None => single = false,
                     }
                 }
             }
         }
+        if !single {
+            return Some(None);
+        }
 
-        Some(unused)
+        let runs: u64 = inside[..sizes]
+            .iter()
+            .map(|&(class, pages, vacant, slots)| {
+                let outside = self.classes[class].vacant - vacant;
+                pages.saturating_sub(outside).div_ceil(u64::from(slots))
+            })
+            .sum();
+        Some(Some(runs <= (self.unused - unused) as u64))
     }
 
-    /// Whether the gaps outside `window` hold the runs of each span `needs` names, each span on
-    /// its own: a gap of `length` free slabs side by side holds `⌊length / span⌋` of them, lowest
-    /// gap first, and a gap the window meets holds only those of its parts below and past the
-    /// window, which is all a new run outside the window may take ([`Self::first_free`]). The
-    /// gaps the window meets are read from `capacities`, the arena's runs of each span, so the
-    /// answer costs the window's slabs, not the arena's. Runs of several spans share the gaps,
-    /// so a window this holds for may still find its runs short when they are made.
-    fn holds(
-        &self,
-        window: &Range<usize>,
-        needs: &[(usize, u64)],
-        capacities: &[(usize, u64)],
-    ) -> bool {
-        // The gaps that meet the window, as their first slab and length.
-        let mut met: Vec<(usize, usize)> = Vec::new();
-        let mut at = window.start;
-        while let Some(first) = self.next_free(at).filter(|&first| first < window.end) {
-            let start = if first == window.start {
-                first - self.free_below(first)
-            } else {
-                first
-            };
-            let length = first - start + self.free_from(first);
-            met.push((start, length));
-            at = start + length;
-        }
-
-        needs.iter().all(|&(span, needed)| {
-            let Some(&(_, total)) = capacities.iter().find(|(of, _)| *of == span) else {
-                return true;
-            };
-            let outside = met.iter().fold(total, |runs, &(start, length)| {
-                let below = window.start.saturating_sub(start).min(length);
-                let past = (start + length).saturating_sub(window.end).min(length);
-                runs - (length / span) as u64 + (below / span + past / span) as u64
-            });
-            needed <= outside
-        })
-    }
-
-    /// Makes, outside `window`, the runs its pages need beyond the vacant slots of their sizes
-    /// there, in the order a move of its pages one after another would make them, recording each
-    /// in `trial`; `false`, with the runs made so far left in `trial` to undo, when a run finds no
-    /// free slabs, or when the runs need more free slabs than lie outside the window.
-    ///
-    /// A page takes a vacant slot of an open run of its size outside the window, and makes a
-    /// run at the lowest free slabs outside it only when none has room, which then serves the
-    /// pages of its size after it. The runs the window's pages need are therefore known from
-    /// the counts alone, `runs = ⌈(pages − vacant outside) / slots⌉` a size, and a window that
-    /// cannot be emptied is judged by making at most those runs, without moving a page: never
-    /// by moving its pages and undoing them, a cost of every page the window holds for each
-    /// window judged. The window's runs are read in slab order and a size's next run is made
-    /// where its pages read so far pass the room it has, so the runs lie where the moves would
-    /// have made them. For a window whose runs are each one slab, any free slab holds a run, and
-    /// the count of free slabs outside it decides exactly.
-    fn prepare(
-        &mut self,
-        window: &Range<usize>,
-        (inside, unused): (&mut [Inside], usize),
-        capacities: &[(usize, u64)],
-        trial: &mut Trial<'_>,
-    ) -> bool {
-        // Each size's room outside the window, which `pages` then counts down as its runs are
-        // read; the free slabs the runs it needs take, and the runs of each span.
-        let mut slabs = 0;
-        let mut needs: Vec<(usize, u64)> = Vec::new();
-        for held in inside.iter_mut() {
-            let class = &self.classes[held.class];
-            let outside = class.vacant - held.vacant;
-            let runs = held
-                .pages
-                .saturating_sub(outside)
-                .div_ceil(u64::from(class.slots));
-            slabs += runs as usize * class.span;
-            held.vacant = outside;
-            match needs.iter_mut().find(|(span, _)| *span == class.span) {
-                Some((_, needed)) => *needed += runs,
-                None => needs.push((class.span, runs)),
-            }
-        }
-        if slabs > self.unused - unused {
-            return false;
-        }
-        if slabs == 0 {
-            return true;
-        }
-        if !self.holds(window, &needs, capacities) {
-            return false;
-        }
-
-        let mut index = window.start;
-        while index < window.end {
-            let Slab::Head(run) = &self.slabs[index] else {
-                index += 1;
-                continue;
-            };
-            let (class, live, span) = (run.class, u64::from(run.live), run.span);
-            index += span;
-
-            // `contents` counted every run of the window by its class.
-            let Some(held) = inside.iter_mut().find(|held| held.class == class) else {
-                return false;
-            };
-            let mut live = live;
-            while live > held.vacant {
-                live -= held.vacant;
-                let (size, bytes, span, slots) = {
-                    let class = &self.classes[class];
-                    (class.size, class.bytes, class.span, class.slots)
-                };
-                let Some(head) = self.first_free(span, window) else {
-                    return false;
-                };
-                self.make(head, size, bytes, span);
-                trial.changes.push(Change::Made(head));
-                trial.made.push(head);
-                held.vacant = u64::from(slots);
-            }
-            held.vacant -= live;
-        }
-
-        true
-    }
-
-    /// Whether no window of one slab can be emptied, which a walk of the windows would judge
+    /// Whether no window of one cell can be emptied, which a walk of the windows would judge
     /// every window to learn. Such a window that is no run's is skipped, and one that holds a
-    /// one-slab run fits exactly when a free slab, or a run's worth of slots of its size, is
-    /// vacant outside it ([`Self::prepare`]): with no free slab and no one-slab size whose vacant
+    /// one-cell run fits exactly when a free cell, or a run's worth of slots of its size, is
+    /// vacant outside it ([`Self::fits`]): with no free cell and no one-cell size whose vacant
     /// slots fill a run, none fits.
     fn stuck(&self) -> bool {
         self.unused == 0
@@ -1274,48 +1059,33 @@ impl Mirror {
     }
 
     /// Empties the window of `windows` that holds the fewest live bytes, by moving its pages to
-    /// free slots of their sizes outside it; `None` when no window can be emptied. Every window
-    /// judged before the one emptied, which could not be emptied, leaves the ranking
-    /// ([`Windows`]).
+    /// free slots of their sizes outside it; `None` when no window can be emptied.
     fn empty_window(&mut self, windows: &mut Windows) -> Option<(Range<usize>, Vec<Move>)> {
         let span = windows.span;
         if span == 1 && self.stuck() {
             return None;
         }
 
-        // The runs of each multi-slab span the arena's gaps hold, which the windows judged here
-        // read: a trial that fails leaves the gaps as they were.
-        let mut spans: Vec<usize> = self
-            .classes
-            .iter()
-            .map(|class| class.span)
-            .filter(|&span| span > 1)
-            .collect();
-        spans.sort_unstable();
-        spans.dedup();
-        let capacities = self.capacities(&spans);
-
-        let mut inside = Vec::new();
-        loop {
-            let (_, first) = windows.next()?;
-            let window = first..first + span;
-            let Some(unused) = self.contents(&window, &mut inside) else {
+        // The windows whose trial failed, which stay candidates of the next window emptied.
+        let mut failed = Vec::new();
+        let emptied = loop {
+            let Some(ranked) = windows.next() else {
+                break None;
+            };
+            let window = ranked.1..ranked.1 + span;
+            let fits = match self.fits(&window) {
+                None | Some(Some(false)) => continue,
+                Some(fits) => fits,
+            };
+            let Some(pages) = self.pages_in(&window) else {
                 continue;
             };
 
-            // The runs the window's pages need outside it first, then every page to a slot
-            // outside it; a window that cannot be emptied leaves the mirror as it was.
+            // Every page to a slot outside the window; a window whose pages do not all find
+            // one leaves the mirror as it was.
             let mut trial = Trial {
                 changes: Vec::new(),
-                made: Vec::new(),
                 windows: &mut *windows,
-            };
-            if !self.prepare(&window, (&mut inside, unused), &capacities, &mut trial) {
-                self.undo(trial);
-                continue;
-            }
-            let Some(pages) = self.pages_in(&window) else {
-                unreachable!("a window whose contents were read holds whole runs");
             };
             let mut moves: Vec<Move> = Vec::with_capacity(pages.len());
             for (page, size) in &pages {
@@ -1328,35 +1098,220 @@ impl Mirror {
                 });
             }
             if moves.len() == pages.len() {
-                return Some((window, moves));
+                break Some((window, moves));
             }
-            // Only a size whose vacant slots lie partly in runs past a bounded arena's end,
-            // which no page takes, has less room than its count: its page found none.
+            debug_assert!(
+                fits.is_none(),
+                "a window judged to fit has its trial succeed"
+            );
             self.undo(trial);
+            failed.push(Reverse(ranked));
+        };
+        windows.ranked.extend(failed);
+
+        emptied
+    }
+
+    /// Starts emptying, for pages of `size`-byte slots holding `bytes`, at most `cells` one-cell
+    /// runs of other sizes, the runs of the fewest live pages first: each run whose class's
+    /// vacant slots outside it hold its live pages ([`Class::compactable`]) gives every page to
+    /// such a slot and is closed until the moves ended ([`Self::close`]). Returns the moves and
+    /// the runs closed. One pass over the cells before the end, which every `migrate` is given
+    /// fuel for.
+    fn compact(&mut self, size: u64, bytes: u64, cells: usize) -> (Vec<Move>, usize) {
+        let mut candidates: Vec<(u32, usize)> = self.cells[..self.end.min(self.cells.len())]
+            .iter()
+            .enumerate()
+            .filter_map(|(head, cell)| match cell {
+                Cell::Head(run)
+                    if run.span == 1
+                        && run.closing == 0
+                        && run.arriving == 0
+                        && run.live > 0
+                        && (run.size, run.bytes) != (size, bytes) =>
+                {
+                    Some((run.live, head))
+                }
+                _ => None,
+            })
+            .collect();
+        candidates.sort_unstable();
+
+        let mut moves = Vec::new();
+        let mut closed = 0;
+        for (_, head) in candidates {
+            if closed == cells {
+                break;
+            }
+            // The run's live pages find vacant slots outside it exactly when its class's vacant
+            // slots, its own among them, fill a run: the earlier runs closed took theirs out.
+            let (class, slots) = (self.run_at(head).class, self.run_at(head).slots);
+            if self.classes[class].vacant < u64::from(slots) {
+                continue;
+            }
+            let window = head..head + 1;
+            let Some(pages) = self.pages_in(&window) else {
+                continue;
+            };
+
+            let mut chosen = Vec::with_capacity(pages.len());
+            for (page, size) in pages {
+                let Some(offset) = self.slot(size, page.bytes, &window, None) else {
+                    break;
+                };
+                chosen.push(Move {
+                    page,
+                    to: Location::Page(Page { offset, ..page }),
+                });
+            }
+            self.close(&chosen);
+            moves.extend(chosen);
+            closed += 1;
+        }
+
+        (moves, closed)
+    }
+
+    /// Records `moves`, which a migration chose, as in flight: the run of each source is closed
+    /// ([`Run::closing`]) until the base gave up one end of each of them ([`Self::release`]), and
+    /// the run of each destination counts it arriving ([`Run::arriving`]).
+    fn close(&mut self, moves: &[Move]) {
+        for chosen in moves {
+            let Location::Page(to) = chosen.to else {
+                continue;
+            };
+            let Some((head, slot)) = self.slot_at(chosen.page.offset) else {
+                continue;
+            };
+            if self.run_at(head).closing == 0 {
+                // The run's vacant slots leave its class's, and it leaves the open runs.
+                if self.counted(head) {
+                    self.count(head, false);
+                }
+                self.closing += self.run_at(head).span;
+            }
+            if let Cell::Head(run) = &mut self.cells[head] {
+                run.closing += 1;
+                run.moves.push((slot, to.offset));
+            }
+
+            let Some((head, slot)) = self.slot_at(to.offset) else {
+                continue;
+            };
+            if let Cell::Head(run) = &mut self.cells[head] {
+                run.arriving += 1;
+                run.moves.push((slot, chosen.page.offset));
+            }
+        }
+    }
+
+    /// The first cell of the run that holds the byte at `offset`, and the slot of it there.
+    fn slot_at(&self, offset: u64) -> Option<(usize, u32)> {
+        let head = self.run((offset / self.unit) as usize)?.start;
+        let slot = (offset - head as u64 * self.unit) / self.run_at(head).size;
+
+        Some((head, slot as u32))
+    }
+
+    /// The base gave up the page at `offset`, an end of a move in flight when its run's moves
+    /// name its slot: the move ends at both runs. The base gives up the source of a move it
+    /// carried out and the destination of one it did not, so a closed run's page is a source
+    /// and an arriving run's a destination.
+    fn end_move(&mut self, offset: u64) {
+        let Some((head, slot)) = self.slot_at(offset) else {
+            return;
+        };
+        let Cell::Head(run) = &mut self.cells[head] else {
+            unreachable!("a run starts at its head");
+        };
+        let source = run.closing > 0;
+        if run.closing == 0 && run.arriving == 0 {
+            return;
+        }
+        let Some(other) = run.end(slot) else {
+            return;
+        };
+        if !source {
+            run.arriving -= 1;
+        }
+
+        let ended = self.slot_at(other).and_then(|(far, slot)| {
+            let Cell::Head(run) = &mut self.cells[far] else {
+                unreachable!("a run starts at its head");
+            };
+            run.end(slot)?;
+            if source {
+                run.arriving -= 1;
+            }
+            Some(far)
+        });
+        // The source's run counts the move closing until now.
+        match (source, ended) {
+            (true, _) => self.ended(head),
+            (false, Some(far)) => self.ended(far),
+            (false, None) => {}
+        }
+    }
+
+    /// Whether the run at `head` counts among its class's open runs: no move of it is in flight
+    /// and it lies before the end, where its vacant slots take pages.
+    fn counted(&self, head: usize) -> bool {
+        let run = self.run_at(head);
+        run.closing == 0 && head + run.span <= self.end
+    }
+
+    /// Enters the run at `head` among its class's open runs, its vacant slots its class's, or
+    /// takes it out of them.
+    fn count(&mut self, head: usize, counted: bool) {
+        let run = self.run_at(head);
+        let (class, vacant, live, slots) = (run.class, run.slots - run.live, run.live, run.slots);
+        let class = &mut self.classes[class];
+        if counted {
+            class.vacant += u64::from(vacant);
+            class.open.set(head, live, slots);
+        } else {
+            class.vacant -= u64::from(vacant);
+            class.open.set(head, 0, slots);
+        }
+    }
+
+    /// One move out of the run at `head` ended: the run opens again once none is in flight, its
+    /// vacant slots its class's again.
+    fn ended(&mut self, head: usize) {
+        let Cell::Head(run) = &mut self.cells[head] else {
+            unreachable!("a run starts at its head");
+        };
+        run.closing -= 1;
+        if run.closing == 0 {
+            self.closing -= run.span;
+            if self.counted(head) {
+                self.count(head, true);
+            }
         }
     }
 
     /// Records a page the base held before the allocator named the arena: in the run of pages of
-    /// its size that holds the slab it starts in, when it lies at a vacant slot of it, or in a new
-    /// run of slots of its bytes there; held over every slab it overlaps otherwise. The base
+    /// its size that holds the cell it starts in, when it lies at a vacant slot of it, or in a new
+    /// run of slots of its bytes there; held over every cell it overlaps otherwise. The base
     /// states no alignment of a held page, so only a run another held page made, or one this
     /// allocator made, tells the slot it rounds up to.
     fn adopt(&mut self, page: Page) {
-        let index = (page.offset / SLAB) as usize;
+        let index = (page.offset / self.unit) as usize;
         if page.bytes == 0 {
             return;
         }
-        // A page past the arena's end (a bound the base waits to shrink to) is recorded in slabs
-        // past it, so that the slabs it keeps stay out of use when the arena grows back.
-        let last = page.end().div_ceil(SLAB) as usize;
-        if last > self.slabs.len() {
+        // A page past the arena's end (a bound the base waits to shrink to) is recorded in cells
+        // past it, so that the cells it keeps stay out of use when the arena grows back.
+        let last = page.end().div_ceil(self.unit) as usize;
+        if last > self.cells.len() {
             self.cover(last);
         }
         let size = page.bytes;
-        let span = span_of(size);
+        let unit = self.unit;
+        let span = span_of(size, unit);
         // The slot of a run at `head` of `size`-byte slots, `slots` of them, the page lies at.
         let grid = |head: usize, size: u64, slots: u32| {
-            let within = page.offset - head as u64 * SLAB;
+            let within = page.offset - head as u64 * unit;
             let slot = within / size;
             (within.is_multiple_of(size) && slot < u64::from(slots)).then_some(slot as u32)
         };
@@ -1372,17 +1327,17 @@ impl Mirror {
                     return;
                 }
             }
-            None if matches!(self.slabs[index], Slab::Free) => {
+            None if matches!(self.cells[index], Cell::Free) => {
                 let heads = (index.saturating_sub(span - 1)..=index).rev();
-                let slots = (span as u64 * SLAB / size) as u32;
+                let slots = u32::try_from(span as u64 * unit / size).unwrap_or(u32::MAX);
                 for head in heads {
                     let Some(slot) = grid(head, size, slots) else {
                         continue;
                     };
-                    let free = head + span <= self.slabs.len()
-                        && self.slabs[head..head + span]
+                    let free = head + span <= self.cells.len()
+                        && self.cells[head..head + span]
                             .iter()
-                            .all(|slab| matches!(slab, Slab::Free));
+                            .all(|cell| matches!(cell, Cell::Free));
                     if free {
                         self.make(head, size, size, span);
                         self.mark(head, slot, true);
@@ -1396,14 +1351,14 @@ impl Mirror {
         self.pin(page);
     }
 
-    /// Keeps every slab `page` overlaps out of use until it leaves. The pages of a run among
+    /// Keeps every cell `page` overlaps out of use until it leaves. The pages of a run among
     /// them are held the same way, and their run is undone.
     fn pin(&mut self, page: Page) {
-        let first = (page.offset / SLAB) as usize;
-        let last = ((page.end() - 1) / SLAB) as usize;
-        let slabs = first..(last + 1).min(self.slabs.len());
+        let first = (page.offset / self.unit) as usize;
+        let last = ((page.end() - 1) / self.unit) as usize;
+        let cells = first..(last + 1).min(self.cells.len());
 
-        for index in slabs.clone() {
+        for index in cells.clone() {
             let Some(run) = self.run(index) else {
                 continue;
             };
@@ -1413,7 +1368,7 @@ impl Mirror {
                 run.pages()
                     .map(|slot| Page {
                         arena: self.arena,
-                        offset: head as u64 * SLAB + u64::from(slot) * run.size,
+                        offset: head as u64 * self.unit + u64::from(slot) * run.size,
                         bytes: run.bytes,
                     })
                     .collect()
@@ -1426,11 +1381,11 @@ impl Mirror {
             }
         }
 
-        for index in slabs {
-            match &mut self.slabs[index] {
-                Slab::Held { pages } => *pages += 1,
-                slab => {
-                    *slab = Slab::Held { pages: 1 };
+        for index in cells {
+            match &mut self.cells[index] {
+                Cell::Held { pages } => *pages += 1,
+                cell => {
+                    *cell = Cell::Held { pages: 1 };
                     self.set_free(index, false);
                 }
             }
@@ -1438,37 +1393,40 @@ impl Mirror {
         self.pinned.insert(page.offset, page.bytes);
     }
 
-    /// The bytes of a held page left: the slabs it alone kept are free again.
+    /// The bytes of a held page left: the cells it alone kept are free again.
     fn unpin(&mut self, offset: u64, bytes: u64) {
-        let first = (offset / SLAB) as usize;
-        let last = ((offset + bytes - 1) / SLAB) as usize;
-        for index in first..(last + 1).min(self.slabs.len()) {
-            let Slab::Held { pages } = &mut self.slabs[index] else {
+        let first = (offset / self.unit) as usize;
+        let last = ((offset + bytes - 1) / self.unit) as usize;
+        for index in first..(last + 1).min(self.cells.len()) {
+            let Cell::Held { pages } = &mut self.cells[index] else {
                 continue;
             };
             *pages -= 1;
             if *pages == 0 {
-                self.slabs[index] = Slab::Free;
+                self.cells[index] = Cell::Free;
                 self.set_free(index, true);
             }
         }
     }
 
-    /// A page the base gave up: its slot is vacant, and a run whose last page left is free.
+    /// A page the base gave up: its slot is vacant, and a run whose last page left is free. A
+    /// move in flight ends with either of its pages: its source when the base carried it out,
+    /// its destination when it did not.
     fn release(&mut self, page: &Page) {
         if let Some(bytes) = self.pinned.remove(&page.offset) {
             self.unpin(page.offset, bytes);
             self.trim();
             return;
         }
+        self.end_move(page.offset);
 
         // A page of no run is none this allocator placed or adopted, and holds nothing of it.
-        let Some(run) = self.run((page.offset / SLAB) as usize) else {
+        let Some(run) = self.run((page.offset / self.unit) as usize) else {
             return;
         };
         let head = run.start;
         let size = self.run_at(head).size;
-        let slot = ((page.offset - head as u64 * SLAB) / size) as u32;
+        let slot = ((page.offset - head as u64 * self.unit) / size) as u32;
         if !self.run_at(head).taken(slot) {
             return;
         }
@@ -1477,12 +1435,12 @@ impl Mirror {
         if self.run_at(head).live == 0 {
             self.unmake(head);
         }
-        // A run past the end that emptied leaves the slabs.
+        // A run past the end that emptied leaves the cells.
         self.trim();
     }
 }
 
-/// The slab allocator over every arena of the host.
+/// The cell allocator over every arena of the host.
 #[derive(Debug)]
 pub struct Slabs {
     interval: u32,
@@ -1493,6 +1451,10 @@ pub struct Slabs {
     /// once a call, since a call names an arena for every page of its demands, and a crossing of
     /// the module boundary for each would spend the call's fuel on reading one fact again.
     arenas: Vec<Arena>,
+    /// The sizes whose room at the last `room` fell short of what a compaction makes, by arena,
+    /// slot size and page bytes, with the cells to empty for each beyond those emptying: the
+    /// next `migrate` with nothing unplaced empties them ([`Mirror::compact`]).
+    short: Vec<(u32, u64, u64, usize)>,
 }
 
 impl Slabs {
@@ -1502,6 +1464,7 @@ impl Slabs {
             interval: interval.max(1),
             mirrors: Vec::new(),
             arenas: Vec::new(),
+            short: Vec::new(),
         }
     }
 
@@ -1526,24 +1489,25 @@ impl Slabs {
     /// The mirror of `arena`, made from the arena's bytes and the pages the base holds there
     /// the first time it is named, and sized to the arena's bytes as the call began every time:
     /// an arena grows as its device's quota gives it room (a target's after an epoch switch, a
-    /// wake) and shrinks to make room, and the slabs it gained are placed in from then on.
+    /// wake) and shrinks to make room, and the cells it gained are placed in from then on.
+    /// Its cells are fixed then, by the arena's page slots ([`cell_of`]).
     fn mirror(&mut self, arena: u32) -> &mut Mirror {
-        let bytes = self
+        let (bytes, unit) = self
             .arenas
             .iter()
             .find(|known| known.index == arena)
-            .map_or(0, |known| known.bytes);
+            .map_or((0, SLAB), |known| (known.bytes, cell_of(&known.pages)));
         let index = match self.mirrors.iter().position(|mirror| mirror.arena == arena) {
             Some(index) => {
                 let mirror = &mut self.mirrors[index];
-                if mirror.end != (bytes / SLAB) as usize {
+                if mirror.end != (bytes / mirror.unit) as usize {
                     mirror.resize(bytes);
                 }
                 index
             }
             None => {
                 self.mirrors
-                    .push(Mirror::new(arena, bytes, allocator::held(arena)));
+                    .push(Mirror::new(arena, bytes, unit, allocator::held(arena)));
                 self.mirrors.len() - 1
             }
         };
@@ -1590,6 +1554,9 @@ impl Allocator for Slabs {
 
     fn migrate(&mut self, unplaced: &[Demand]) -> Vec<Move> {
         self.begin(unplaced.iter().map(|demand| demand.arena));
+        if unplaced.iter().all(|demand| demand.optional) {
+            return self.compact();
+        }
 
         // One new run for every `slots` pages of a size that found none, in each arena.
         let mut sizes: BTreeMap<(u32, u64), u64> = BTreeMap::new();
@@ -1602,14 +1569,14 @@ impl Allocator for Slabs {
 
         // The windows emptied in each arena, which no later size of the same arena empties again;
         // and the ranking of the last size's windows, kept current, which is the ranking of the
-        // next size of the same arena whose runs span as many slabs.
+        // next size of the same arena whose runs span as many cells.
         let mut moves = Vec::new();
         let mut emptied: BTreeMap<u32, Vec<Range<usize>>> = BTreeMap::new();
         let mut ranking: Option<(u32, Windows)> = None;
         for ((arena, size), pages) in sizes {
             let mirror = self.mirror(arena);
-            let span = span_of(size);
-            let runs = pages.div_ceil(span as u64 * SLAB / size);
+            let span = span_of(size, mirror.unit);
+            let runs = pages.div_ceil(span as u64 * mirror.unit / size);
             let taken = emptied.entry(arena).or_default();
             if span == 1 && mirror.stuck() {
                 return moves;
@@ -1625,6 +1592,7 @@ impl Allocator for Slabs {
                 let Some((window, moved)) = mirror.empty_window(windows) else {
                     return moves;
                 };
+                mirror.close(&moved);
                 windows.take(&window);
                 taken.push(window);
                 moves.extend(moved);
@@ -1634,19 +1602,61 @@ impl Allocator for Slabs {
         moves
     }
 
-    fn room(&mut self, sizes: &[Room]) -> Vec<u64> {
+    fn room(&mut self, sizes: &[Room]) -> Vec<Fit> {
         self.begin(sizes.iter().map(|size| size.arena));
-        sizes
-            .iter()
-            .map(|asked| {
-                let size = size_of(asked.bytes, asked.align);
-                if size == 0 {
-                    return asked.enough;
-                }
-                self.mirror(asked.arena)
-                    .room(size, asked.bytes, asked.enough)
-            })
-            .collect()
+        self.short.clear();
+
+        let mut fits = Vec::with_capacity(sizes.len());
+        for asked in sizes {
+            let size = size_of(asked.bytes, asked.align);
+            if size == 0 {
+                fits.push(Fit {
+                    now: asked.enough,
+                    after_moves: asked.enough,
+                });
+                continue;
+            }
+            let mirror = self.mirror(asked.arena);
+            let fit = mirror.room(size, asked.bytes, asked.enough);
+
+            // The cells to empty for the size: what a compaction makes of its lack beyond the
+            // cells already emptying, a run's slots a cell.
+            let slots = mirror.unit / size;
+            let coming = fit
+                .now
+                .saturating_add((mirror.closing as u64).saturating_mul(slots));
+            let cells = fit
+                .after_moves
+                .saturating_sub(coming)
+                .div_ceil(slots.max(1));
+            if fit.now < asked.enough && cells > 0 {
+                let cells = usize::try_from(cells).unwrap_or(usize::MAX);
+                self.short.push((asked.arena, size, asked.bytes, cells));
+            }
+            fits.push(fit);
+        }
+
+        fits
+    }
+}
+
+impl Slabs {
+    /// The moves of a `migrate` with nothing unplaced: the cells the sizes short at the last
+    /// `room` lack ([`Self::short`]), at most [`COMPACTION_CELLS`] of them, emptied in the order
+    /// the sizes were asked. Each size is short once: the next `room` states what still lacks.
+    fn compact(&mut self) -> Vec<Move> {
+        let mut moves = Vec::new();
+        let mut budget = COMPACTION_CELLS;
+        for (arena, size, bytes, cells) in std::mem::take(&mut self.short) {
+            if budget == 0 {
+                break;
+            }
+            let (moved, closed) = self.mirror(arena).compact(size, bytes, cells.min(budget));
+            budget -= closed;
+            moves.extend(moved);
+        }
+
+        moves
     }
 }
 

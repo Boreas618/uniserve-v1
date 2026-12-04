@@ -139,6 +139,20 @@ pub struct Room {
     pub enough: u64,
 }
 
+/// An allocator's room for one size of a [`Room`] question, in pages of the size, each at most
+/// the question's `enough`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fit {
+    /// The pages `allocate` would place now without a move.
+    pub now: u64,
+    /// The pages `allocate` would place once the moves the allocator chooses at the next
+    /// `migrate` with nothing unplaced, and those it chose before that are still in flight,
+    /// complete: at least `now`. The allocator chooses those moves itself, for the sizes whose
+    /// `now` fell short at the last `room` (a compaction), so the base evicts no cached block
+    /// for room the allocator makes by moving pages.
+    pub after_moves: u64,
+}
+
 /// Where every page lies. A deployment registers one ([`crate::register::allocator`]) at the key
 /// `allocator`; the built-in packages register `slab` there.
 ///
@@ -160,12 +174,16 @@ pub trait Allocator {
     fn migrate(&mut self, unplaced: &[Demand]) -> Vec<Move>;
 
     /// After every step, once the cache runs near full: for each size of `sizes`, how many more
-    /// pages of it `allocate` would place now without a move, at most its `enough`. The base
-    /// keeps that many free ahead of the steps in flight by evicting cached blocks no request
-    /// holds, so that a step's pages find room on their first `allocate`; the answer must not
-    /// count a place `allocate` would refuse. An allocator that does not answer (the default, a
-    /// reply of another length) leaves the base to count the arena's free bytes instead.
-    fn room(&mut self, sizes: &[Room]) -> Vec<u64> {
+    /// pages of it `allocate` would place now without a move, and once the allocator's own moves
+    /// complete ([`Fit`]), each at most its `enough`. The base keeps that many free ahead of the
+    /// steps in flight by evicting cached blocks no request holds, so that a step's pages find
+    /// room on their first `allocate`: it evicts only what `after_moves` lacks, and asks the
+    /// allocator's moves at the next `migrate` with nothing unplaced whenever `now` falls short
+    /// of `after_moves`. Neither count may include a place `allocate` would refuse, and the
+    /// moves the next `migrate` chooses must make `after_moves` true once they complete. An
+    /// allocator that does not answer (the default, a reply of another length) leaves the base
+    /// to count the arena's free bytes instead.
+    fn room(&mut self, sizes: &[Room]) -> Vec<Fit> {
         let _ = sizes;
         Vec::new()
     }

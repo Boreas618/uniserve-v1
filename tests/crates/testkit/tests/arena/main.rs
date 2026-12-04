@@ -35,10 +35,10 @@ type Row = (u64, f64, usize, u64, u64, f64);
 
 /// The published measures of `slab` on each workload of [`SEEDS`].
 const SLAB: [Row; 4] = [
-    (763, 25.56, 45, 123, 18_378_194_944, 0.9221143680922633),
-    (755, 25.97, 43, 101, 15_409_938_432, 0.9523690533397405),
-    (752, 25.51, 45, 106, 13_837_434_880, 0.8869005285920231),
-    (732, 25.88, 44, 89, 16_026_206_208, 0.9136376741950986),
+    (763, 25.56, 42, 124, 16_457_891_840, 0.9217491590581451),
+    (755, 25.98, 43, 120, 14_953_316_352, 0.9153099471407977),
+    (752, 25.51, 43, 110, 13_514_539_008, 0.8519557904853435),
+    (731, 25.92, 44, 87, 16_081_289_216, 0.9136376741950986),
 ];
 
 /// The published measures of `bands` on each workload of [`SEEDS`].
@@ -72,6 +72,7 @@ fn replayed(seed: u32, allocator: &mut dyn Allocator) -> Measures {
         index: 0,
         medium: Medium::Device,
         bytes: ARENA,
+        pages: Vec::new(),
     });
 
     base.run(|| replay(&trace::shifting(seed), &Model::qwen36(), ARENA, allocator))

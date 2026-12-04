@@ -64,7 +64,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use hlse::allocator::{
-    Arena, Demand, FETCH_MAX_PAGES, GRANULARITY, Location, Medium, Move, Page, Room,
+    Arena, Demand, FETCH_MAX_PAGES, Fit, GRANULARITY, Location, Medium, Move, Page, Room,
 };
 use hlse::objects::{AllocatorHostObject, ClockObject, RequestStoreObject};
 use hlse::request::{Request as View, RequestId as ViewId};
@@ -162,7 +162,7 @@ impl AllocatorHostObject for Host {
             .iter()
             .map(|arena| Arena {
                 bytes: places.quota(arena),
-                ..*arena
+                ..arena.clone()
             })
             .collect()
     }
@@ -225,6 +225,9 @@ pub(super) struct Allocator {
     /// The bytes of each page the last `allocate` placed nowhere: what a shortage that follows
     /// it lacked, by page size (a context class's pages).
     unplaced: Vec<u64>,
+    /// Whether the last `room` answered a size short of room now that the allocator's own moves
+    /// make ([`hlse::allocator::Fit`]): the next empty periodic `migrate` asks for them.
+    compacting: bool,
 }
 
 impl Allocator {
@@ -265,6 +268,7 @@ impl Allocator {
             indexed: BTreeMap::new(),
             unstarted: BTreeMap::new(),
             unplaced: Vec::new(),
+            compacting: false,
         })
     }
 
@@ -357,11 +361,16 @@ impl Allocator {
     /// Whether the built-in `slab` allocator currently serves `"Allocator"` (no deployment
     /// allocator registered, or the deployment allocator faulted and fell back).
     ///
-    /// The built-in `slab` allocator's `migrate(&[])` has no side effects and always returns no
-    /// moves, so the scheduler can answer empty periodic migrations without snapshotting request
-    /// state or entering WebAssembly.
     pub(super) fn uses_builtin(&self) -> bool {
         !self.registry.resolves_in_deployment(INTERFACE, KEY)
+    }
+
+    /// Whether an empty periodic `migrate(&[])` moves nothing: the built-in `slab` allocator
+    /// moves pages on its own only for the sizes its last `room` answered short of the room its
+    /// moves make, so otherwise the scheduler answers it without snapshotting request state or
+    /// entering WebAssembly.
+    pub(super) fn migrates_nothing(&self) -> bool {
+        self.uses_builtin() && !self.compacting
     }
 
     /// The answer to the pool's question `question` over `demands` (`Completion::Upcall`), each
@@ -413,10 +422,10 @@ impl Allocator {
                 self.unstarted.clear();
             }
         }
-        // The built-in `slab` allocator never emits proactive moves on an empty periodic
-        // `migrate(&[])`, so answer directly after applying any `held` snapshot above without
-        // entering WebAssembly.
-        if migrate && demands.is_empty() && self.uses_builtin() {
+        // An empty periodic `migrate(&[])` the built-in `slab` allocator moves nothing on is
+        // answered directly after applying any `held` snapshot above without entering
+        // WebAssembly.
+        if migrate && demands.is_empty() && self.migrates_nothing() {
             answers.insert(
                 0,
                 runtime::Request::Reply {
@@ -434,6 +443,11 @@ impl Allocator {
 
         let method = if migrate { "migrate" } else { "allocate" };
         let items = asked.len();
+        // The allocator takes the sizes short at its last `room` into this call's moves.
+        if migrate && asked.is_empty() {
+            self.compacting = false;
+        }
+
         // Whether the built-in allocator serves the call, read before it: a fault ends the
         // deployment's registration, and the built-in one has nothing below it to answer in its
         // place.
@@ -577,7 +591,9 @@ impl Allocator {
     }
 
     /// The serving instance's room for each of `sizes` ([`hlse::allocator::Allocator::room`]):
-    /// how many pages of it `allocate` would place now without a move, at most its `enough`.
+    /// how many pages of it `allocate` would place now without a move, and once the allocator's
+    /// own moves ended ([`Fit`]), each at most its `enough`. A size short now of what the moves
+    /// make has the next empty periodic `migrate` enter the allocator ([`Self::migrates_nothing`]).
     /// `None` when the instance does not count room (a reply of another length), which leaves
     /// the caller to count free bytes; a fault of the deployment's allocator makes the built-in
     /// one answer from now on, and returns `Instance` for the pool.
@@ -588,11 +604,11 @@ impl Allocator {
     pub(super) fn room(
         &mut self,
         sizes: &[Room],
-    ) -> Result<(Option<Vec<u64>>, Vec<runtime::Request>), Fault> {
+    ) -> Result<(Option<Vec<Fit>>, Vec<runtime::Request>), Fault> {
         let items = sizes.len();
         let named: BTreeSet<u32> = sizes.iter().map(|size| size.arena).collect();
         let builtin = self.uses_builtin();
-        let counted = self.call::<_, Vec<u64>>(
+        let counted = self.call::<_, Vec<Fit>>(
             hlse::abi::allocator::ROOM,
             &(sizes.to_vec(),),
             items,
@@ -611,6 +627,11 @@ impl Allocator {
             }
         };
         let counted = (counted.len() == sizes.len()).then_some(counted);
+        self.compacting = counted.as_ref().is_some_and(|fits| {
+            fits.iter()
+                .zip(sizes)
+                .any(|(fit, size)| fit.now < size.enough && fit.after_moves > fit.now)
+        });
 
         Ok((counted, answers))
     }
@@ -838,13 +859,16 @@ fn instance(
 /// its units of its part bytes (the bytes of one rank's part, in which every offset is stated),
 /// named by the number the buffer pool gave it, which every page it states names. `opened`
 /// states the regions in the layout's order, each with that number, which is not the region's
-/// position in the layout once the host holds another session's regions.
+/// position in the layout once the host holds another session's regions. Each arena states its
+/// page slots: the slot (bytes at alignment) of every page of a class whose blocks some group
+/// places in the region, or whose host copies lie there.
 pub(super) fn arenas(layout: &runtime::Open, opened: &runtime::Opened) -> Vec<Arena> {
     opened
         .regions
         .iter()
         .zip(&layout.regions)
-        .filter_map(|(&(number, units), region)| {
+        .enumerate()
+        .filter_map(|(position, (&(number, units), region))| {
             let medium = match region.tier {
                 runtime::Medium::Device => Medium::Device,
                 runtime::Medium::Host => Medium::Host,
@@ -854,9 +878,45 @@ pub(super) fn arenas(layout: &runtime::Open, opened: &runtime::Opened) -> Vec<Ar
                 index: u32::from(number),
                 medium,
                 bytes: u64::from(units).saturating_mul(region.part_bytes),
+                pages: page_slots(layout, position),
             })
         })
         .collect()
+}
+
+/// The page slots of the classes `layout` places in the region at `position`, each once: a
+/// page's bytes rounded up to its alignment, as an allocator places it.
+fn page_slots(layout: &runtime::Open, position: usize) -> Vec<u64> {
+    let placed = layout.groups.iter().flat_map(|group| {
+        group
+            .regions
+            .iter()
+            .enumerate()
+            .filter(|(_, regions)| {
+                regions
+                    .iter()
+                    .any(|&region| usize::from(region) == position)
+            })
+            .map(|(class, _)| class)
+    });
+    let copied = layout
+        .classes
+        .iter()
+        .enumerate()
+        .filter(|(_, class)| {
+            class
+                .host
+                .is_some_and(|(region, _)| usize::from(region) == position)
+        })
+        .map(|(class, _)| class);
+
+    let slots: BTreeSet<u64> = placed
+        .chain(copied)
+        .filter_map(|class| layout.classes.get(class))
+        .flat_map(|class| class.pages.iter())
+        .map(|&(bytes, align)| bytes.div_ceil(align.max(1)) * align.max(1))
+        .collect();
+    slots.into_iter().collect()
 }
 
 fn page_of(page: &runtime::Page) -> Page {
@@ -889,6 +949,7 @@ mod tests {
             index: 0,
             medium: Medium::Device,
             bytes,
+            pages: Vec::new(),
         };
 
         Allocator::new(
@@ -1284,8 +1345,9 @@ mod tests {
     }
 
     /// The pool starts the move a shortage's migration names: its destination holds the page from
-    /// then on, so of the four vacant slots of 1 MiB three remain, and the next question's fourth
-    /// page finds no room.
+    /// then on, and the slab its source leaves takes no page while the move is in flight, so of
+    /// the four vacant slots of 1 MiB two remain, and the next question's last two pages find no
+    /// room.
     #[test]
     fn a_move_the_pool_started_keeps_its_destination_held() {
         let (mut allocator, (page, to)) = shortage_with_one_move();
@@ -1299,8 +1361,8 @@ mod tests {
         let placed = offsets(answers);
         assert_eq!(
             placed.iter().filter(|offset| offset.is_some()).count(),
-            3,
-            "the started move's destination takes no page: {placed:?}"
+            2,
+            "neither the started move's destination nor its emptying slab takes a page: {placed:?}"
         );
         let runtime::Location::Page(to) = to else {
             panic!("the move goes to a place: {to:?}");

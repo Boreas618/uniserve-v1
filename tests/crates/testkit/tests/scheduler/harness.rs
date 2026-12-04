@@ -105,6 +105,9 @@ pub(crate) struct Deployment {
     /// part of the arena, the size its used pages are stated in) holds the pages of several
     /// blocks, as a model's large arena parts do.
     page_bytes: u64,
+    /// The page each cache group's block takes, by group, in bytes at its alignment where a case
+    /// states one ([`Deployment::shapes`]); `page_bytes` for the rest.
+    shapes: Vec<Option<u64>>,
     /// The units of the host latent pool.
     latent_units: u32,
     /// The units of the host KV tier, a block a unit; 0 for a deployment without one.
@@ -165,6 +168,7 @@ impl Deployment {
             storage: None,
             pages: 1,
             page_bytes: KV_UNIT,
+            shapes: Vec::new(),
             latent_units: 1 << 12,
             host_units: 0,
             slots: 8,
@@ -308,6 +312,14 @@ impl Deployment {
     /// layout grows the regions it shares into segments its own ranks map.
     pub(crate) fn kv_limit(mut self, units: u32) -> Self {
         self.kv_limit = units;
+        self
+    }
+
+    /// Blocks of one page of `shapes[c]` bytes, aligned to themselves, for cache group `c`: a
+    /// model whose cache groups lay out pages of different sizes, as an attention layer's keys
+    /// and values and a recurrent layer's state matrix are.
+    pub(crate) fn shapes(mut self, shapes: &[u64]) -> Self {
+        self.shapes = shapes.iter().copied().map(Some).collect();
         self
     }
 
@@ -579,7 +591,8 @@ impl Deployment {
         let mut classes: Vec<Class> = self
             .cache
             .iter()
-            .map(|(policy, positions)| Class {
+            .enumerate()
+            .map(|(group, (policy, positions))| Class {
                 units: 0,
                 host: host
                     .filter(|_| !policy.is_overwrite())
@@ -593,7 +606,10 @@ impl Deployment {
                         positions: *positions,
                     }
                 }),
-                pages: vec![(self.page_bytes, self.page_bytes); self.pages],
+                pages: match self.shapes.get(group).copied().flatten() {
+                    Some(bytes) => vec![(bytes, bytes)],
+                    None => vec![(self.page_bytes, self.page_bytes); self.pages],
+                },
             })
             .collect();
         let sized = |host| Class {
