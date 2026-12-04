@@ -288,44 +288,33 @@ pub(crate) fn make_room(
 /// Charges what a generation's preparation grew the epoch's processes by in their GPUs' quotas,
 /// once the preparation allocated its storages (its kernel modules loaded, what a native module
 /// allocated for itself) and before it reports the generation prepared. `grown` is each process
-/// on a GPU that measured past its reservation there ([`WeightBinding::process_use`]): the KV
-/// cache gives back the room the GPU's quota lacks for the bytes past it ([`make_room`], the
-/// blocks the shrink evicts demoted to the host tier first, their requests waited for within
-/// `wait`), and the process's `Item::Process` is raised to what it measured. Runs on the
-/// operations thread, as the room of the generation's graphs does, so no grow takes the room
-/// between the release and the raise. The reservations fall back to what the processes measure
-/// once the update's commit, rollback or discard released the superseded storages
-/// (`WeightBinding::settle_process`), and the KV cache grows into the room then.
+/// on a GPU that measured past its reservation there ([`WeightBinding::process_use`]), which
+/// holds the growth part of the ranks' standing update rooms beside what the process measured
+/// when it last settled: the process's `Item::Process` is raised to what it measured, out of
+/// what the quota leaves. The KV cache gives nothing back for it. The reservations return to
+/// what the processes measure with the growth part once the update's commit, rollback or
+/// discard released the superseded storages (`WeightBinding::settle_process`).
 ///
 /// # Errors
 ///
-/// As [`make_room`] when the KV cache cannot give back the room, with no reservation raised; the
-/// quota's refusal of a raise. The preparation fails with it, and its discard releases what it
-/// allocated.
-pub(crate) fn charge_process(
-    schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
-    binding: &WeightBinding,
-    grown: &[ProcessUse],
-    wait: Duration,
-) -> Result<()> {
+/// The quota's refusal of a raise, naming the growth past the standing room. The preparation
+/// fails with it, and its discard releases what it allocated.
+pub(crate) fn charge_process(binding: &WeightBinding, grown: &[ProcessUse]) -> Result<()> {
     tracing::info!(
         ?grown,
-        "the KV cache gives room to what a generation's preparation grew the process by"
+        "a generation's preparation grew the process past its standing update room"
     );
-    let lacking: BTreeMap<[u8; 16], u64> = grown
-        .iter()
-        .map(|process| (process.gpu, process.growth()))
-        .collect();
-    make_room(schedulers, head, binding, (0, &lacking), true, wait)?;
-
     let measured: BTreeMap<[u8; 16], u64> = grown
         .iter()
         .map(|process| (process.gpu, process.measured))
         .collect();
-    binding
-        .charge_process(&measured)
-        .context("raising the process's reservation to what it measured")
+    binding.charge_process(&measured).with_context(|| {
+        let past: u64 = grown.iter().map(ProcessUse::growth).sum();
+        format!(
+            "the generation grew the process {past} bytes past its standing update room, and the \
+             GPU's quota holds no more for it"
+        )
+    })
 }
 
 /// Lowers every rank's share of its GPU to `fractions`'s, by the rank's number

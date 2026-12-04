@@ -303,6 +303,11 @@ pub(crate) struct LoadedRank {
     pub(crate) keys: Keys,
     /// The generation the rank serves.
     pub(crate) kernels: Arc<Generation>,
+    /// The device bytes the rank's kernel modules took when its start loaded them, which a
+    /// generation of other kernel sources takes again beside them: the modules part of the
+    /// rank's standing update room (`crate::process::binding::Growth::modules`). Zero for a
+    /// meta or shadow start, which serves no update.
+    pub(crate) modules_bytes: u64,
     /// What the rank computes with.
     pub(crate) loaded: Loaded,
 }
@@ -428,6 +433,12 @@ impl LoadedRank {
             // rest once the ranks are bound, and states the room of every graph then
             // (`WeightBinding::instantiate_graphs`).
             update_reserve: worker.update_bytes(crate::worker::Recaptured::Every, Vec::new())?,
+            // The runners' storage part is measured with the graphs part
+            // (`WeightBinding::instantiate_graphs`).
+            growth_reserve: crate::process::binding::Growth {
+                modules: self.modules_bytes,
+                storage: 0,
+            },
             model: Arc::new(RankModel::new(self.model_runner.clone(), expert_layers)),
             serving: self.weights.clone(),
             encodes: self.encodes(),
@@ -1348,6 +1359,7 @@ fn load_rank(
                 streams: Vec::new(),
                 keys,
                 kernels,
+                modules_bytes: 0,
                 loaded: Loaded::Text(Box::new(TextRank {
                     model,
                     units,
@@ -1383,6 +1395,7 @@ fn load_rank(
                 streams: Vec::new(),
                 keys,
                 kernels: Arc::new(crate::modules::kernels::generation(FIRST_GENERATION)),
+                modules_bytes: 0,
                 loaded: Loaded::Text(Box::new(TextRank {
                     model: meta,
                     units,
@@ -1405,8 +1418,15 @@ fn load_rank(
     };
     let client = client.context("a served rank holds its Storage Server client")?;
 
-    // Step 9: the generation the rank serves, every kernel it launches resolved.
+    // Step 9: the generation the rank serves, every kernel it launches resolved. What the load
+    // grows the process by on the device (NVML's figure, which counts module images the driver
+    // places) is what a generation of other kernel sources loads again beside serving, which
+    // the rank's standing update room holds from its start.
+    let nvml = platform::Nvml::init()?;
+    let before = crate::memory::division::process_bytes(&nvml, device, 0, 0)?;
     let modules = resolve(device, &keys).context("resolving the rank's kernels")?;
+    let modules_bytes =
+        crate::memory::division::process_bytes(&nvml, device, 0, 0)?.saturating_sub(before);
     let kernels =
         Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
 
@@ -1560,6 +1580,7 @@ fn load_rank(
         streams: Vec::new(),
         keys,
         kernels,
+        modules_bytes,
         loaded: Loaded::Text(Box::new(TextRank {
             model,
             units,

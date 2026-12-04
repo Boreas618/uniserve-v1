@@ -26,7 +26,6 @@
 //! change.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -216,11 +215,6 @@ pub(crate) fn by_host(
 /// A rank's failure or refusal, the Storage Server's refusal of a grant, or a scheduler that
 /// stopped.
 ///
-/// `held` is set while a generation update holds the segments its graphs' room took
-/// ([`super::operations::make_room`]): the grow then stops before its next round, so the room
-/// the update made is never taken back while it prepares or is on trial, and the update's end
-/// grows the cache back. A round runs on the operations thread as the update's room does, so the
-/// two never change a region's segments at once.
 /// Maximum segments per region created in one grow round: `WeightBinding::create_segments`
 /// allocates and resets segments off worker threads and outside cache locks, so 256-segment
 /// rounds finish large regrows in a handful of rounds while the exponential ramp from 1 still
@@ -231,21 +225,15 @@ pub(crate) fn grow(
     schedulers: &[Sender<Message>],
     head: &Mutex<StorageClient>,
     binding: &WeightBinding,
-    held: &AtomicBool,
 ) -> Result<Vec<(u8, u32)>> {
     // The regions below their numbering grow while the rounds run: a request they cannot hold
     // yet waits for them, and is decided once the grow ended ([`state_growth`]).
     state_growth(schedulers, head, binding, true)?;
     let grown = (|| -> Result<Vec<(u8, u32)>> {
         let mut round = 1_u32;
-        let mut reached = Vec::new();
         loop {
-            if held.load(Ordering::Acquire) {
-                tracing::info!("a grow stops: a generation update holds the room it made");
-                return Ok(reached);
-            }
             let created = create_fitting(&mut lock(head), binding, None, Some(round))?;
-            reached = grow_regions(schedulers, head)?;
+            let reached = grow_regions(schedulers, head)?;
             if created == 0 {
                 return Ok(reached);
             }

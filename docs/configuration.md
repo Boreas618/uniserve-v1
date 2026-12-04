@@ -371,7 +371,7 @@ Effect: `epoch`.
 
 ### `kv_cache_config`
 
-Effect: `epoch`, except `prefix_caching` and `host_tier` switched off (`step`) and `boundary_interval`, `prefetch_timeout_base`, `prefetch_timeout_per_ki_token` and `lease` (`step`). Beside the KV cache, every rank of a text model reserves a standing update room from its start, the device memory a kernel generation takes beside the serving graphs (a rehearsal region as large as the runner's region, and room for a second instantiation of every graph), so a generation update maps and frees no device memory; a generation that needs more has the KV cache give back segments until it ends.
+Effect: `epoch`, except `prefix_caching` and `host_tier` switched off (`step`) and `boundary_interval`, `prefetch_timeout_base`, `prefetch_timeout_per_ki_token` and `lease` (`step`). Beside the KV cache, every rank of a text model reserves a standing update room from its start, the device memory a kernel generation takes beside the serving graphs (a rehearsal region as large as the runner's region, and room for a second instantiation of every graph), so a generation update maps and frees no device memory and gives back no KV segment; a generation that needs more than that room and the quota's room beside it is refused before it captures, naming each GPU with the bytes it takes and the bytes its room holds, and the deployment serves on as it was.
 
 | Option | Default | Meaning |
 | --- | --- | --- |

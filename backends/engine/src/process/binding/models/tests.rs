@@ -223,6 +223,7 @@ impl Bench {
             stream: Stream::new(device).unwrap(),
             unattributed: 0,
             update_reserve: 0,
+            growth_reserve: Default::default(),
             model: Arc::new(Unloaded),
             serving,
             encodes: false,

@@ -269,6 +269,15 @@ pub(crate) struct Rank {
     /// device memory the process holds from the worker's start (`Graphs::rehearsal`), which the
     /// measurement counts too.
     pub update_reserve: u64,
+    /// The growth part of the rank's standing update room: the device bytes a generation
+    /// allocates beside serving outside its graphs, reserved in the GPU's quota as part of the
+    /// process's `Item::Process` and left free on the device, so the KV cache never grows into
+    /// it ([`WeightBinding::reserve_serving`]). It is the sum of two measured figures: the bytes
+    /// the rank's kernel modules took when its start loaded them (`modules`), which a generation
+    /// of other kernel sources loads again beside the serving ones, and the storage of its
+    /// runners' serving shapes (`storage`, `Runner::shape_storage`), which a generation of other
+    /// graph options of the same extents allocates again beside serving.
+    pub growth_reserve: Growth,
     /// How the rank loads its model.
     pub model: Arc<dyn ModelLoad>,
     /// The weights the rank serves, in its load's order, each with whether the model writes it
@@ -326,6 +335,24 @@ pub(crate) struct Replacement {
 
 pub(crate) use crate::memory::room::{ProcessUse, Room, UpdateRoom};
 
+/// The growth part of a rank's standing update room ([`Rank::growth_reserve`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Growth {
+    /// The device bytes the rank's kernel modules took at its start (NVML's figure of the
+    /// process on the device across the load).
+    pub modules: u64,
+    /// The device bytes its runners' serving shapes allocate beside their regions, measured once
+    /// the start instantiated their graphs ([`WeightBinding::instantiate_graphs`]).
+    pub storage: u64,
+}
+
+impl Growth {
+    /// The bytes the growth part holds.
+    pub(crate) fn bytes(self) -> u64 {
+        self.modules.saturating_add(self.storage)
+    }
+}
+
 /// What one rank's process holds in its GPU's quota beside its pools and the Storage Server's
 /// storages, as `Item::Process`. The process's first rank on a device holds the device's figures
 /// and its other ranks there none, since NVML states the process whole.
@@ -335,12 +362,16 @@ struct Reservation {
     /// process keeps unreferenced module images for a re-attach
     /// ([`WeightBinding::exceeding_reservation`]).
     warm: u64,
-    /// What `Item::Process` reserves for the process now: the warm figure at first, raised to
-    /// what the process measures once a generation's preparation allocated its storages
-    /// ([`WeightBinding::charge_process`]), and set to what it measures once a commit, rollback
-    /// or discard released the superseded storages ([`WeightBinding::settle_process`]): the GPU's
-    /// quota counts what the process holds on the device through every generation update, and
-    /// a growth it cannot make room for fails the update instead of passing the quota unseen.
+    /// The growth parts of the standing update rooms of the process's ranks on the device
+    /// ([`Rank::growth_reserve`]), which the reservation holds beside what the process measures.
+    growth: u64,
+    /// What `Item::Process` reserves for the process now: the warm figure with the growth part
+    /// at first, raised to what the process measures when a generation's preparation allocated
+    /// past it ([`WeightBinding::charge_process`]), and set to what the process measures with
+    /// the growth part once a commit, rollback or discard released the superseded storages
+    /// ([`WeightBinding::settle_process`]): the GPU's quota counts what the process holds on the
+    /// device through every generation update with the room the next one takes, and a growth
+    /// the quota cannot hold fails the update instead of passing the quota unseen.
     process: u64,
 }
 
@@ -900,29 +931,27 @@ impl WeightBinding {
         extra: impl Fn(DeviceId) -> u64,
     ) -> Result<Vec<UpdateRoom>> {
         // The standing update rooms of each device's ranks, which their process reserves in the
-        // GPU's quota and holds free on the device: an update's graphs take them first.
-        let mut reserves: BTreeMap<DeviceId, u64> = BTreeMap::new();
+        // GPU's quota: the graphs part, which the driver holds for instantiations, and the growth
+        // part, which the device keeps free.
+        let mut reserves: BTreeMap<DeviceId, (u64, u64)> = BTreeMap::new();
         for rank in &self.ranks {
             let rank = lock(rank);
-            *reserves.entry(rank.device).or_default() += rank.update_reserve;
+            let (graphs, growth) = reserves.entry(rank.device).or_default();
+            *graphs += rank.update_reserve;
+            *growth += rank.growth_reserve.bytes();
         }
 
         let mut rooms = Vec::with_capacity(self.ranks.len());
         for rank in &self.ranks {
             let rank = lock(rank);
             let room = room_of(&rank)?;
-            let reserve = reserves.get(&rank.device).copied().unwrap_or(0);
-            // A rank without a cache has no unit to give up: its room stands as it is.
-            let unit_bytes = rank
-                .cache
-                .as_ref()
-                .map_or(0, |cache| lock(cache).unit_bytes());
+            let reserve = reserves.get(&rank.device).copied().unwrap_or_default();
 
             rooms.push(UpdateRoom::of(
                 rank.device.uuid()?.0,
                 extra(rank.device),
-                (&room, reserve),
-                unit_bytes,
+                &room,
+                reserve,
             ));
         }
         Ok(rooms)
@@ -1099,6 +1128,14 @@ impl WeightBinding {
             Box::new(move |_: &mut [Box<dyn Runner>]| measure(&nvml, device, &pools, unattributed))
         })?;
 
+        // The growth parts of the standing update rooms of each device's ranks, which the
+        // process's reservation there holds beside what it measures.
+        let mut growths: BTreeMap<DeviceId, u64> = BTreeMap::new();
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            *growths.entry(rank.device).or_default() += rank.growth_reserve.bytes();
+        }
+
         // The figure is the process's whole on the device: the first of its ranks there reserves
         // it, and the others none.
         let mut counted = BTreeSet::new();
@@ -1107,25 +1144,33 @@ impl WeightBinding {
             .iter()
             .zip(measured)
             .map(|(rank, process)| {
-                let process = if counted.insert(lock(rank).device) {
-                    process
-                } else {
-                    0
-                };
+                let device = lock(rank).device;
+                if !counted.insert(device) {
+                    return Reservation {
+                        warm: 0,
+                        growth: 0,
+                        process: 0,
+                    };
+                }
+                let growth = growths.get(&device).copied().unwrap_or(0);
                 Reservation {
                     warm: process,
-                    process,
+                    growth,
+                    process: process.saturating_add(growth),
                 }
             })
             .collect();
         for (rank, reservation) in self.ranks.iter().zip(&reservations) {
             let rank = lock(rank);
             // The process's figure counts the rank's standing update room: its rehearsal region
-            // as device memory the process holds, and its graphs part as `update_reserve`.
+            // as device memory the process holds, its graphs part as `update_reserve`, which the
+            // driver holds, and its growth part, which the reservation adds.
             tracing::info!(
                 device = rank.device.0,
                 process = reservation.process,
                 update_reserve = rank.update_reserve,
+                growth_modules = rank.growth_reserve.modules,
+                growth_storage = rank.growth_reserve.storage,
                 "the serving rank reserves its process's device storage"
             );
             self.reserve(&rank, reservation.process)?;
@@ -1250,7 +1295,7 @@ impl WeightBinding {
     /// Reserves, on each GPU `processes` names by its identity, the bytes it states as the
     /// `Item::Process` of the process whose ranks run there, this process's then every peer's.
     /// An epoch's ranks on one GPU are threads of one process, so the GPU names the process.
-    /// The caller made the room a raise needs first (`crate::process::operations::make_room`).
+    /// Nothing is given back for a raise: the quota holds it or refuses it.
     ///
     /// # Errors
     ///
@@ -1296,23 +1341,30 @@ impl WeightBinding {
         Ok(())
     }
 
-    /// Sets this process's `Item::Process` on each device of its ranks to what it measures now:
-    /// at a quiescent batch boundary after a generation's commit, rollback or discard, once the
-    /// superseded generation's releases are flushed (`generation::reclaim_local`, which every
-    /// process of the epoch runs on its own ranks). The reservation falls by what those releases
-    /// freed, and the KV cache grows into the quota it gives back once the update ended. A
-    /// process that measures more than it reserved (storage it allocated after the generation's
-    /// preparation charged it) asks the quota for that, which refuses it past the limit.
+    /// Sets this process's `Item::Process` on each device of its ranks to what it measures now
+    /// with the growth part of its ranks' standing update rooms there, which the next update
+    /// takes: at a quiescent batch boundary after a generation's commit, rollback or discard,
+    /// once the superseded generation's releases are flushed (`generation::reclaim_local`, which
+    /// every process of the epoch runs on its own ranks). The reservation falls by what those
+    /// releases freed, and the KV cache grows into the quota it gives back once the update
+    /// ended. A process that measures more than it reserved (storage it allocated after the
+    /// generation's preparation charged it) asks the quota for that, which refuses it past the
+    /// limit.
     ///
     /// # Errors
     ///
     /// When NVML cannot state the process's storage, or the quota refuses the figure.
     pub(crate) fn settle_process(&self) -> Result<()> {
         let processes: BTreeMap<[u8; 16], u64> = self
-            .process_use_here()?
+            .measure_reserved()?
             .into_iter()
-            .map(|process| (process.gpu, process.measured))
-            .collect();
+            .map(|(device, reservation, measured)| {
+                Ok((
+                    device.uuid()?.0,
+                    measured.saturating_add(reservation.growth),
+                ))
+            })
+            .collect::<Result<_>>()?;
         self.charge_here(&processes)
     }
 
@@ -1622,7 +1674,8 @@ impl WeightBinding {
     /// [`Self::instantiate_graphs`] on this process's ranks, each on its worker, all at once:
     /// every graph not yet instantiated, both executables of each (`Graphs::instantiate`), so no
     /// replay instantiates one on the serving thread. Each rank's standing update room is then
-    /// the bytes its graphs' instantiations took ([`Rank::update_reserve`]).
+    /// the bytes its graphs' instantiations took ([`Rank::update_reserve`]) and, in its growth
+    /// part, the storage of its runners' serving shapes ([`Rank::growth_reserve`]).
     ///
     /// A rank whose device has less free memory than the instantiation is projected to take
     /// ([`crate::runner::graphs::Graphs::instantiation_ahead`]) instantiates nothing: the start
@@ -1679,15 +1732,22 @@ impl WeightBinding {
                     took,
                     "the warm-up instantiated its graphs"
                 );
-                Ok(runners
+                let graphs = runners
                     .iter()
                     .map(|runner| runner.graphs().update_bytes(None))
-                    .sum::<u64>())
+                    .sum::<u64>();
+                let storage = runners
+                    .iter()
+                    .map(|runner| runner.shape_storage())
+                    .sum::<u64>();
+                Ok((graphs, storage))
             })
         })?;
 
-        for (rank, reserve) in self.ranks.iter().zip(reserves) {
-            lock(rank).update_reserve = reserve;
+        for (rank, (graphs, storage)) in self.ranks.iter().zip(reserves) {
+            let mut rank = lock(rank);
+            rank.update_reserve = graphs;
+            rank.growth_reserve.storage = storage;
         }
         Ok(())
     }

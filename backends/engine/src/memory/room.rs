@@ -42,11 +42,11 @@ pub(crate) struct Room {
 }
 
 /// What a generation update that replaces kernels asks of one rank's device until its commit
-/// (`crate::process::generation::update_room`): the bytes its graphs take beside the serving
-/// graphs, the room the device has for them (the standing update room the rank reserved and what
-/// the quota leaves beside it), and the KV units the rank's cache gives up while the update holds
-/// both generations' graphs when the room does not hold them: none for a generation that keeps
-/// the runners' shapes, whose graphs the standing room holds.
+/// (`crate::process::generation::update_room`): the bytes its graphs and storage take beside
+/// what serves, and the room the device has for them, which the rank's standing update room
+/// gives (`Rank::update_reserve`, `Rank::growth_reserve`) with what the quota leaves beside it.
+/// An update the room does not hold is refused: the KV cache never gives a generation room, so
+/// no graph is instantiated while any of its tail segments is given back.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UpdateRoom {
     /// The identity of the rank's GPU.
@@ -55,42 +55,36 @@ pub(crate) struct UpdateRoom {
     /// it captures again (`Graphs::update_bytes`), and for a runner the generation reshapes,
     /// what its shape measured.
     pub extra: u64,
-    /// What the device holds of them now: the lesser of the device's free bytes and the
-    /// quota's room with the standing update rooms of the device's ranks
-    /// (`Rank::update_reserve`).
+    /// What the device holds of them now: the quota's room with the standing update rooms of the
+    /// device's ranks, within what the device has free beside the graphs part, which the driver
+    /// holds for the update's instantiations.
     pub room: u64,
-    /// The KV units whose device memory covers what the room lacks, rounded up: what the rank's
-    /// cache demotes and gives back by its segments before the update captures, and creates
-    /// again once it committed. Zero when the room holds the update.
-    pub kv_units: u64,
 }
 
 impl UpdateRoom {
     /// What an update that takes `extra` bytes beside what serves asks of the device of GPU
-    /// `gpu`, whose room is `room` and whose ranks reserved `reserve` bytes of standing update
-    /// room in its quota beside their processes (`Rank::update_reserve`), from a cache of
-    /// `unit_bytes` a unit: the reserve is the quota's for the update, so the room is the
-    /// quota's room with it, within what the device has free, and the cache gives up the fewest
-    /// units that cover what the room lacks. A cache of no unit gives up none.
-    pub(crate) fn of(
-        gpu: [u8; 16],
-        extra: u64,
-        (room, reserve): (&Room, u64),
-        unit_bytes: u64,
-    ) -> Self {
-        let room = room.quota.saturating_add(reserve).min(room.free);
-        let lacking = extra.saturating_sub(room);
-        let kv_units = match unit_bytes {
-            0 => 0,
-            unit_bytes => lacking.div_ceil(unit_bytes),
-        };
+    /// `gpu`, whose room is `room` and whose ranks reserved a standing update room of `graphs`
+    /// bytes of graph instantiations and `growth` bytes of modules and shape storage in its
+    /// quota beside their processes (`Rank::update_reserve`, `Rank::growth_reserve`).
+    ///
+    /// Both parts are the quota's for the update. The graphs part is memory the driver keeps
+    /// for instantiations, which the device's free bytes do not count; the growth part is free
+    /// device memory the quota holds from the KV cache. The room is therefore the quota's room
+    /// with both, within the device's free bytes with the graphs part.
+    pub(crate) fn of(gpu: [u8; 16], extra: u64, room: &Room, (graphs, growth): (u64, u64)) -> Self {
+        let quota = room.quota.saturating_add(graphs).saturating_add(growth);
+        let device = room.free.saturating_add(graphs);
 
         Self {
             gpu,
             extra,
-            room,
-            kv_units,
+            room: quota.min(device),
         }
+    }
+
+    /// The bytes the update takes past the room: zero when the room holds it.
+    pub(crate) fn lacking(&self) -> u64 {
+        self.extra.saturating_sub(self.room)
     }
 }
 
