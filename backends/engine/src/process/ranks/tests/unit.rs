@@ -72,3 +72,63 @@ mod profile_share_unit {
         assert!(waiting.join().unwrap().is_err());
     }
 }
+
+mod selection_roots_unit {
+    use std::path::Path;
+
+    use crate::parallel::HostGroup;
+    use crate::process::ranks::load::{SelectionRoots, share_selections};
+
+    /// Runs [`share_selections`] on a group of two members of this process, each stating itself
+    /// a process of its own on one host with `writable[member]` as its writable root; returns
+    /// each member's outcome, its error's message on a refusal.
+    fn share(writable: [&Path; 2]) -> Vec<Result<(), String>> {
+        let members = HostGroup::local(2).unwrap();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = members
+                .into_iter()
+                .map(|member| {
+                    let own = SelectionRoots {
+                        host: "host".to_owned(),
+                        process: 100 + member.rank() as u32,
+                        roots: Some((Vec::new(), writable[member.rank()].to_path_buf())),
+                    };
+                    scope.spawn(move || {
+                        share_selections(&member, own).map_err(|error| format!("{error:#}"))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        })
+    }
+
+    /// Processes that record in one directory start: each sees the file member 0 created there.
+    #[test]
+    fn processes_sharing_one_root_start() {
+        let root = tempfile::tempdir().unwrap();
+
+        assert_eq!(share([root.path(), root.path()]), vec![Ok(()), Ok(())]);
+    }
+
+    /// Processes that record in different directories would each keep their own first choice, so
+    /// every member refuses the group, naming every member's root.
+    #[test]
+    fn processes_with_different_roots_are_refused_naming_each_root() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+
+        for outcome in share([first.path(), second.path()]) {
+            let refusal = outcome.expect_err("processes with different roots started");
+            for root in [first.path(), second.path()] {
+                assert!(
+                    refusal.contains(&root.display().to_string()),
+                    "{} is not named: {refusal}",
+                    root.display()
+                );
+            }
+        }
+    }
+}

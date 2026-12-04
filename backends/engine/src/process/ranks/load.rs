@@ -1,6 +1,7 @@
 //! Rank loading, collective setup, and `ModelRunner` construction.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, Mutex, OnceLock, Weak};
 
 use anyhow::{Context as _, Result, bail};
@@ -831,6 +832,163 @@ impl Drop for RoomGuard {
     }
 }
 
+/// What a member of a host group states of its process and its kernel selection roots
+/// ([`share_selections`]).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct SelectionRoots {
+    /// The member's host, which with `process` names the member's process.
+    pub(super) host: String,
+    pub(super) process: u32,
+    /// The read-only roots and the writable root, each resolved to its canonical path (a
+    /// read-only root that does not exist, which holds no choice, as stated); `None` when the
+    /// process set none (`ops::selection::roots`).
+    pub(super) roots: Option<(Vec<PathBuf>, PathBuf)>,
+}
+
+impl SelectionRoots {
+    /// This process's statement: its host, its process id and the roots it set.
+    ///
+    /// # Errors
+    ///
+    /// When the host's name cannot be read or a root that exists cannot be resolved.
+    fn of_process() -> Result<Self> {
+        let canonical = |path: &Path| {
+            std::fs::canonicalize(path)
+                .with_context(|| format!("resolving the kernel selection root {}", path.display()))
+        };
+        let roots = match ops::selection::roots() {
+            Some((read_only, writable)) => Some((
+                read_only
+                    .iter()
+                    .map(|root| {
+                        if root.exists() {
+                            canonical(root)
+                        } else {
+                            Ok(root.clone())
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                canonical(writable)?,
+            )),
+            None => None,
+        };
+
+        Ok(Self {
+            host: std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .context("reading this host's name")?
+                .trim()
+                .to_owned(),
+            process: std::process::id(),
+            roots,
+        })
+    }
+}
+
+/// Checks that every process holding a member of `host` reads and records kernel selections in
+/// the same roots, `own` being this member's statement ([`SelectionRoots::of_process`]), so that the group's ranks run one choice for a problem (`ops::selection`).
+///
+/// A module agrees a choice with the other ranks of its process in memory and with other
+/// processes only through the writable root's files: two processes that record in different
+/// directories each keep their own first proposal, and their ranks would run different kernels
+/// behind one collective. The writable root resolves per host by default (the cache directory),
+/// and one path names a different directory on every host that mounts host-local storage there,
+/// so equal paths do not prove one directory. Member 0 therefore creates a file of a name no other
+/// start uses in its writable root, and every member looks for it in its own: the group starts
+/// only when every member states the same canonical roots and sees that file. A group whose
+/// members are all of one process shares its table in memory and is not checked.
+///
+/// Every member calls it at the same point of its load: it runs three collectives of `host`.
+///
+/// # Errors
+///
+/// On every member, naming each member's host, process and roots, when the members' processes
+/// state different roots, a process set none, or a member does not see member 0's file; a
+/// collective's failure; member 0's failure to create or remove its file.
+pub(super) fn share_selections(host: &HostGroup, own: SelectionRoots) -> Result<()> {
+    let stated = host
+        .all_gather_bytes(&serde_json::to_vec(&own)?)?
+        .iter()
+        .map(|bytes| serde_json::from_slice::<SelectionRoots>(bytes))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("reading the members' selection roots")?;
+    let first = &stated[0];
+    if stated
+        .iter()
+        .all(|member| member.host == first.host && member.process == first.process)
+    {
+        return Ok(());
+    }
+
+    // Member 0's mark: a file named by its host, its process and the time, so no earlier start's
+    // file can stand in for it. A member 0 with no writable root broadcasts no name.
+    let mark = match (&own.roots, host.rank()) {
+        (Some((_, writable)), 0) => {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos());
+            let name = format!(".shared-{}-{}-{nanos}", own.host, own.process);
+            let path = writable.join(&name);
+            std::fs::File::create_new(&path).with_context(|| {
+                format!("creating the selection root's mark {}", path.display())
+            })?;
+            Some((name, path))
+        }
+        _ => None,
+    };
+    let name = host.broadcast_bytes(mark.as_ref().map(|(name, _)| name.as_bytes()), 0)?;
+    let sees = match &own.roots {
+        Some((_, writable)) if !name.is_empty() => {
+            let name = String::from_utf8(name).context("reading member 0's mark")?;
+            writable.join(name).is_file()
+        }
+        _ => false,
+    };
+    let seen = host.all_gather_bytes(&[u8::from(sees)])?;
+    // Every member looked before the gather returned, so the mark is no longer needed.
+    if let Some((_, path)) = mark {
+        std::fs::remove_file(&path)
+            .with_context(|| format!("removing the selection root's mark {}", path.display()))?;
+    }
+
+    let shared = stated
+        .iter()
+        .all(|member| member.roots.is_some() && member.roots == first.roots)
+        && seen.iter().all(|sees| sees.as_slice() == [1]);
+    if shared {
+        return Ok(());
+    }
+    let members: Vec<String> = stated
+        .iter()
+        .zip(&seen)
+        .enumerate()
+        .map(|(member, (stated, sees))| {
+            let roots = match &stated.roots {
+                Some((read_only, writable)) => format!(
+                    "writable root {}, read-only roots {read_only:?}, {}",
+                    writable.display(),
+                    if sees.as_slice() == [1] {
+                        "sees member 0's mark"
+                    } else {
+                        "does not see member 0's mark"
+                    }
+                ),
+                None => "no selection roots".to_owned(),
+            };
+            format!(
+                "member {member} on {} (process {}): {roots}",
+                stated.host, stated.process
+            )
+        })
+        .collect();
+    bail!(
+        "the group's ranks are held by several processes, which agree their kernel selections \
+         only through one writable selection root every one of them reads at one path; set \
+         `compile_config.writable_root` (and the cache directory whose key seals its modules) \
+         to a directory on storage every host mounts at that path: {}",
+        members.join("; ")
+    )
+}
+
 /// Loads one rank onto `backing` to its division over `host`, its member of the deployment's host
 /// group, and in an expert union `union`, its member of the union's host group with the union's
 /// join targets. `meets` holds the host meeting of each of the rank's collective groups that meets
@@ -853,6 +1011,12 @@ fn load_rank(
     // The start's phases are logged with the time since the rank's load began.
     let began = std::time::Instant::now();
     let elapsed_ms = || began.elapsed().as_millis() as u64;
+
+    // The group's ranks run one kernel selection only when their processes share one record of
+    // the choices; nothing has been chosen yet, so a group that cannot share fails here.
+    SelectionRoots::of_process()
+        .and_then(|own| share_selections(&host, own))
+        .context("checking that the group's processes share kernel selections")?;
 
     // Step 1: the rank's Storage Server client, and the epoch's limit of its GPU: the shares of
     // every rank the deployment places on the GPU, which each of them states alike.
