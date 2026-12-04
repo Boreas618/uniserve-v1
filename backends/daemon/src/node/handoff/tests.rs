@@ -567,9 +567,9 @@ fn a_refused_handoff_is_the_previous_images_own_with_the_refusal_stated() {
 }
 
 /// The client listener moves to the address the options this image serves with state while the
-/// image accepts the handoff, before it takes any descriptor: an address no listener holds is
-/// bound, the address the exec handed over binds nothing, and an address another socket holds
-/// fails, which refuses the handoff, so the previous image goes on serving where it was.
+/// image accepts the handoff, before it takes any descriptor: the address the exec handed over
+/// binds nothing, an address another socket holds fails, which refuses the handoff, so the
+/// previous image goes on serving where it was, and an address no socket holds is bound.
 #[tokio::test]
 async fn a_client_address_that_cannot_be_bound_refuses_the_handoff() {
     let bound_at = AdminConfig {
@@ -577,17 +577,19 @@ async fn a_client_address_that_cannot_be_bound_refuses_the_handoff() {
         port: 1,
         ..AdminConfig::default()
     };
-    let printed =
+    let at_port =
         |port: u16| format!("model = \"m\"\n[admin_config]\nhost = \"127.0.0.1\"\nport = {port}\n");
 
-    let unmoved = bind_moved_client_listener(&bound_at, &printed(1))
+    let unmoved = bind_moved_client_listener(&bound_at, &at_port(1))
         .await
         .unwrap();
     assert!(unmoved.is_none());
 
+    // A port this test holds for its whole length, so no other socket of the host frees or takes
+    // it meanwhile.
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let held_port = held.local_addr().unwrap().port();
-    let Err(refused) = bind_moved_client_listener(&bound_at, &printed(held_port)).await else {
+    let Err(refused) = bind_moved_client_listener(&bound_at, &at_port(held_port)).await else {
         panic!("a port another socket holds is bound");
     };
     assert!(
@@ -595,13 +597,19 @@ async fn a_client_address_that_cannot_be_bound_refuses_the_handoff() {
         "{refused:#}"
     );
 
-    // A port no listener holds: the one `held` frees.
-    drop(held);
-    let moved = bind_moved_client_listener(&bound_at, &printed(held_port))
+    // A Unix socket in a directory of this test's own, which no other socket can hold.
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("client.sock");
+    let at_path = format!(
+        "model = \"m\"\n[admin_config]\nuds = {:?}\n",
+        path.to_str().unwrap()
+    );
+    let moved = bind_moved_client_listener(&bound_at, &at_path)
         .await
         .unwrap()
         .expect("a moved address is bound");
-    assert_eq!(moved.endpoint().unwrap().port(), Some(held_port));
+    assert_eq!(moved.endpoint().unwrap(), service::Endpoint::unix(&path));
+    drop(held);
 }
 
 /// An image executed again on a rollback states first whether it reads the handoff: one that
