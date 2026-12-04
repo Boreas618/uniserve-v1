@@ -2383,11 +2383,11 @@ proof fn lemma_tail_slots(n: int, b: int)
     let q = n / b;
     let m = n % b;
     // `n - 1 = q * b + (m - 1)` with `0 <= m - 1 < b`: its quotient is `q` and its remainder
-    // `m - 1`.
+    // `m - 1`. The converse lemma states the quotient on the left of the product (`q * b`).
     assert(n - 1 == b * q + (m - 1)) by (nonlinear_arith)
         requires n == b * q + m;
-    lemma_fundamental_div_mod_converse(n - 1, b, q, m - 1);
     assert(q * b == b * q) by (nonlinear_arith);
+    lemma_fundamental_div_mod_converse(n - 1, b, q, m - 1);
 }
 
 /// The tail entry `KeepTail` adds holds what its key names.
