@@ -152,6 +152,12 @@ extern "C" __global__ void hlse_topk_softmax(const void* scores, int score_kind,
   // order-identical, so we avoid 256-way `expf` and evaluate `expf` only on the `top` picks.
   // Each lane captures only its own pick (`lane == j`) into scalar registers, avoiding any
   // dynamic array indexing or local-memory spills.
+  //
+  // The picks run as a rolled loop (`#pragma unroll 1`), the scores' registers unrolled inside
+  // it. A launch is one warp a token, so a step of a few tokens runs this code on a few warps of
+  // as many SMs, each fetching it once, cold behind the step's larger kernels: the instruction
+  // fetch of a pick loop unrolled `kTop` times (about 2,500 instructions, 40 KB) is the kernel's
+  // latency, where the rolled loop fetches one pick's body.
   if (renormalize) {
     float top_max = -INFINITY;
     float my_raw = 0.f;
@@ -180,11 +186,8 @@ extern "C" __global__ void hlse_topk_softmax(const void* scores, int score_kind,
           ord[chunk * 4 + 2] = f32_to_ordered_u32(raw.z);
           ord[chunk * 4 + 3] = f32_to_ordered_u32(raw.w);
         }
-#pragma unroll
-        for (int j = 0; j < kTop; ++j) {
-          if (j >= top) {
-            continue;
-          }
+#pragma unroll 1
+        for (int j = 0; j < top; ++j) {
           uint32_t local_best = 0u;
           uint32_t local_exp = 0xffffffffu;
           int local_slot = -1;
@@ -266,11 +269,8 @@ extern "C" __global__ void hlse_topk_softmax(const void* scores, int score_kind,
                                static_cast<uint32_t>(0xffffu - static_cast<uint32_t>(base + it)));
           }
         }
-#pragma unroll
-        for (int j = 0; j < kTop; ++j) {
-          if (j >= top) {
-            continue;
-          }
+#pragma unroll 1
+        for (int j = 0; j < top; ++j) {
           uint32_t local_best = 0u;
 #pragma unroll
           for (int it = 0; it < kVecCount; ++it) {
@@ -291,14 +291,10 @@ extern "C" __global__ void hlse_topk_softmax(const void* scores, int score_kind,
           if (winner != 0u) {
             pick_val = ordered_u16_to_f32(static_cast<uint16_t>(winner >> 16));
             pick_expert = static_cast<int>(0xffffu - (winner & 0xffffu));
-            if (local_best == winner) {
+            // A key holds its expert id, so at most one entry of one lane equals the winner.
 #pragma unroll
-              for (int it = 0; it < kVecCount; ++it) {
-                if (packed[it] == winner) {
-                  packed[it] = 0u;
-                  break;
-                }
-              }
+            for (int it = 0; it < kVecCount; ++it) {
+              packed[it] = packed[it] == winner ? 0u : packed[it];
             }
           }
           if (j == 0) {
@@ -318,11 +314,8 @@ extern "C" __global__ void hlse_topk_softmax(const void* scores, int score_kind,
         values[it] = expert < experts ? load_value(scores, score_kind, row_off + expert) : -INFINITY;
       }
       unsigned taken = 0u;
-#pragma unroll
-      for (int j = 0; j < kTop; ++j) {
-        if (j >= top) {
-          continue;
-        }
+#pragma unroll 1
+      for (int j = 0; j < top; ++j) {
         float best = -INFINITY;
         int best_expert = INT_MAX;
         int best_it = -1;
