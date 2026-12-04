@@ -9,22 +9,22 @@ edition = "2024"
 publish = false
 
 # The packages the deployment is composed of: the interface crate and the controller `chunk`, each
-# a directory of the EvoServe repository.
+# a directory of the HLSE repository.
 [dependencies]
-evoserve = { path = "../../../sdk/evoserve" }
+hlse = { path = "../../../sdk/hlse" }
 chunk = { path = "../../../packages/controllers/chunk" }
 
 # The deployment's options.
-[package.metadata.evoserve]
+[package.metadata.hlse]
 model = "Qwen/Qwen3-30B-A3B"
 
-[package.metadata.evoserve.moe_config]
+[package.metadata.hlse.moe_config]
 expert_parallel = true
 
-[[package.metadata.evoserve.worker_groups]]
+[[package.metadata.hlse.worker_groups]]
 id = "model"
 ranks = ["cuda:0-3"]
 queue_depth = 2
 
-[package.metadata.evoserve.worker_groups.blocks.model]
+[package.metadata.hlse.worker_groups.blocks.model]
 tensor_parallel_size = 4

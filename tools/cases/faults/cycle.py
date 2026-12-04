@@ -1,8 +1,8 @@
 """Mounts one faulting plugin through the operator path and holds it to fault.
 
-`evoserve-eval` runs this script as a `command` change of a timeline load, in
+`hlse-eval` runs this script as a `command` change of a timeline load, in
 the deployment's working directory and environment (protocol.md section 4):
-`evoserve serve PACKAGE` applies a package whose plugin faults `SERVES` after
+`hlse serve PACKAGE` applies a package whose plugin faults `SERVES` after
 its first call (packages.py); the change must converge with effect
 `program`, which mounts the plugin at the engines' next step. The script then
 holds for `--hold-s` seconds, during which the plugin faults and the base
@@ -29,14 +29,14 @@ import time
 
 #: The line the command prints once a change converged, rolled back or was
 #: abandoned (cli/src/serve.rs).
-REVISION = re.compile(r"^evoserve: revision (\d+) (.+?) \(effect (\w+)")
+REVISION = re.compile(r"^hlse: revision (\d+) (.+?) \(effect (\w+)")
 
 
-def apply(evoserve: str, package: str) -> dict:
-    """Runs `evoserve serve PACKAGE` to its end, its lines stamped."""
+def apply(hlse: str, package: str) -> dict:
+    """Runs `hlse serve PACKAGE` to its end, its lines stamped."""
     spawned = time.time_ns()
     process = subprocess.Popen(
-        [evoserve, "serve", package],
+        [hlse, "serve", package],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -76,12 +76,12 @@ def apply(evoserve: str, package: str) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--evoserve", required=True)
+    parser.add_argument("--hlse", required=True)
     parser.add_argument("--package", required=True)
     parser.add_argument("--hold-s", type=float, required=True)
     args = parser.parse_args()
 
-    applied = apply(args.evoserve, args.package)
+    applied = apply(args.hlse, args.package)
     revision = applied["revision"] or {}
     converged = (
         applied["code"] == 0

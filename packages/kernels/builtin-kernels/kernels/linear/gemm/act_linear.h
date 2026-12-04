@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of `act_linear`'s native CUDA + cuBLASLt module (`evoserve_launch`).
+// The call structure of `act_linear`'s native CUDA + cuBLASLt module (`hlse_launch`).
 //
 // Packed positionally by the compile base according to `act_linear_build.py`'s `metadata.json`.
 
@@ -9,13 +9,13 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
-/// Call structure passed to `act_linear.cu`'s `evoserve_launch` entry: applies `relu(input)^2`
+/// Call structure passed to `act_linear.cu`'s `hlse_launch` entry: applies `relu(input)^2`
 /// into `activated` (`[m, k]` contiguous BF16) and runs the cuBLASLt projection into `out` on the
 /// same stream, enabling both direct launch (`ActLinear`) and branch-stream launch
 /// (`compute::start`).
-struct EvoserveActLinearCall {
+struct HlseActLinearCall {
   /// `[m, n]` row-major BF16 output.
   void* out;
   /// `[m, k]` row-major pre-activation input (BF16 or F32, strided by `input_row_stride`).
@@ -43,36 +43,36 @@ struct EvoserveActLinearCall {
   /// Scalar applied to the product; 1.0 for a plain projection.
   float alpha;
   /// Entry error message on nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
-static_assert(sizeof(EvoserveActLinearCall) == 616,
-              "the package's packing of EvoserveActLinearCall");
-static_assert(offsetof(EvoserveActLinearCall, out) == 0,
-              "the package's packing of EvoserveActLinearCall");
-static_assert(offsetof(EvoserveActLinearCall, input) == 8,
-              "the package's packing of EvoserveActLinearCall");
-static_assert(offsetof(EvoserveActLinearCall, weight) == 16,
-              "the package's packing of EvoserveActLinearCall");
-static_assert(offsetof(EvoserveActLinearCall, activated) == 24,
-              "the package's packing of EvoserveActLinearCall");
-static_assert(offsetof(EvoserveActLinearCall, workspace) == 32,
-              "the package's packing of EvoserveActLinearCall");
-static_assert(offsetof(EvoserveActLinearCall, m) == 40,
-              "the package's packing of EvoserveActLinearCall");
-static_assert(offsetof(EvoserveActLinearCall, n) == 48,
-              "the package's packing of EvoserveActLinearCall");
-static_assert(offsetof(EvoserveActLinearCall, k) == 56,
-              "the package's packing of EvoserveActLinearCall");
-static_assert(offsetof(EvoserveActLinearCall, input_row_stride) == 64,
-              "the package's packing of EvoserveActLinearCall");
-static_assert(offsetof(EvoserveActLinearCall, weight_row_stride) == 72,
-              "the package's packing of EvoserveActLinearCall");
-static_assert(offsetof(EvoserveActLinearCall, out_row_stride) == 80,
-              "the package's packing of EvoserveActLinearCall");
-static_assert(offsetof(EvoserveActLinearCall, workspace_bytes) == 88,
-              "the package's packing of EvoserveActLinearCall");
-static_assert(offsetof(EvoserveActLinearCall, alpha) == 96,
-              "the package's packing of EvoserveActLinearCall");
-static_assert(offsetof(EvoserveActLinearCall, error) == 100,
-              "the package's packing of EvoserveActLinearCall");
+static_assert(sizeof(HlseActLinearCall) == 616,
+              "the package's packing of HlseActLinearCall");
+static_assert(offsetof(HlseActLinearCall, out) == 0,
+              "the package's packing of HlseActLinearCall");
+static_assert(offsetof(HlseActLinearCall, input) == 8,
+              "the package's packing of HlseActLinearCall");
+static_assert(offsetof(HlseActLinearCall, weight) == 16,
+              "the package's packing of HlseActLinearCall");
+static_assert(offsetof(HlseActLinearCall, activated) == 24,
+              "the package's packing of HlseActLinearCall");
+static_assert(offsetof(HlseActLinearCall, workspace) == 32,
+              "the package's packing of HlseActLinearCall");
+static_assert(offsetof(HlseActLinearCall, m) == 40,
+              "the package's packing of HlseActLinearCall");
+static_assert(offsetof(HlseActLinearCall, n) == 48,
+              "the package's packing of HlseActLinearCall");
+static_assert(offsetof(HlseActLinearCall, k) == 56,
+              "the package's packing of HlseActLinearCall");
+static_assert(offsetof(HlseActLinearCall, input_row_stride) == 64,
+              "the package's packing of HlseActLinearCall");
+static_assert(offsetof(HlseActLinearCall, weight_row_stride) == 72,
+              "the package's packing of HlseActLinearCall");
+static_assert(offsetof(HlseActLinearCall, out_row_stride) == 80,
+              "the package's packing of HlseActLinearCall");
+static_assert(offsetof(HlseActLinearCall, workspace_bytes) == 88,
+              "the package's packing of HlseActLinearCall");
+static_assert(offsetof(HlseActLinearCall, alpha) == 96,
+              "the package's packing of HlseActLinearCall");
+static_assert(offsetof(HlseActLinearCall, error) == 100,
+              "the package's packing of HlseActLinearCall");

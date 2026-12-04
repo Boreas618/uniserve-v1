@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use ::storage::protocol::{LinkEnd, Registration};
 use ::storage::settings::Transports;
-use evoserve::kv::Transport;
+use hlse::kv::Transport;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;

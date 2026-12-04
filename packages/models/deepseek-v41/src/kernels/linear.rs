@@ -1,10 +1,10 @@
 //! Quantization, block-scaled MXFP8 and BF16 linear projections, and bounded SwiGLU kernels.
 
-use evoserve::compute::{self, Arg, Grid, Source, Value, collective};
-use evoserve::kernel::Kernel;
-use evoserve::mesh::Axis;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, register};
+use hlse::compute::{self, Arg, Grid, Source, Value, collective};
+use hlse::kernel::Kernel;
+use hlse::mesh::Axis;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, register};
 
 use super::hyper::lamport_rings;
 use super::{HC_ROPE_QUANT_SM100, Param, device_sms, is_sm100, launch, warps};
@@ -13,10 +13,10 @@ use super::{HC_ROPE_QUANT_SM100, Param, device_sms, is_sm100, launch, warps};
 /// (host-encoded TMA descriptors, double-buffered TMEM, vectorized PDL split-K reduction).
 const BLOCK_LINEAR_SM100: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("block_linear_sm100_build.py", "block_linear_sm100_build.py"),
-        evoserve::kernel_file!("block_linear_sm100.cu", "block_linear_sm100.cu"),
+        hlse::kernel_file!("block_linear_sm100_build.py", "block_linear_sm100_build.py"),
+        hlse::kernel_file!("block_linear_sm100.cu", "block_linear_sm100.cu"),
         // The Lamport data ring's layout, which op 6 stores into.
-        evoserve::kernel_file!("lamport_rings.cuh", "lamport_rings.cuh"),
+        hlse::kernel_file!("lamport_rings.cuh", "lamport_rings.cuh"),
     ],
     module: "block_linear_sm100_build",
 };

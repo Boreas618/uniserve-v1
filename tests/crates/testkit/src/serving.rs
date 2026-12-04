@@ -85,7 +85,7 @@ impl StorageServer {
     /// (`storage_server::Children::of` of its settings, which name no transfer calibration): the
     /// allocator of the server's device storage, which serves every GPU the driver shows the
     /// test's process (`CUDA_VISIBLE_DEVICES`) and copies over no path. `program` is an
-    /// executable whose `storage-server` command its prefix selects, such as `evoserve` with the
+    /// executable whose `storage-server` command its prefix selects, such as `hlse` with the
     /// prefix `storage-server`.
     ///
     /// Returns once the Transfer Server has connected and listed the context it measured on each
@@ -100,7 +100,7 @@ impl StorageServer {
     }
 
     /// [`StorageServer::with_transfer_server`] whose Transfer Server copies by the host's
-    /// transfer calibration at `calibration` (`evoserve storage-server calibrate --output`), as a
+    /// transfer calibration at `calibration` (`hlse storage-server calibrate --output`), as a
     /// daemon's server does whose `storage_config.transfer_calibration` names it: it copies over
     /// every path the calibration timed, between GPUs among them.
     ///

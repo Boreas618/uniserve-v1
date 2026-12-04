@@ -1,7 +1,7 @@
 //! The model: open, declare, next, forward.
 
-use evoserve::compute::collective;
-use evoserve::context;
+use hlse::compute::collective;
+use hlse::context;
 use layers::nn::{
     Columns, Embedding, FUSED_SPAN, FUSED_STEP_TOKENS, Head, HyperConnection, HyperStreams,
     kv_split, ngram_context, sample, token_history,

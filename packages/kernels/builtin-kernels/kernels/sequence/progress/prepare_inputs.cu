@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Native Blackwell-PDL CUDA kernel for preparing a step's inputs from request progress
-// (`evoserve::progress::PrepareInputs`):
+// (`hlse::progress::PrepareInputs`):
 //
 // One 128-thread CTA per row (`Grid::linear(rows)`):
 // - Parallelizes recurrent-state checkpoint discovery and live/checkpoint page bounds checks

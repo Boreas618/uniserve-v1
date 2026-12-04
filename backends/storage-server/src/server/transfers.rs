@@ -562,7 +562,7 @@ impl Server {
         peer: ClientId,
         deployment: &str,
         ranges: &[Extent],
-        transport: evoserve::kv::Transport,
+        transport: hlse::kv::Transport,
         write: bool,
     ) -> Result<Handling, (ErrorKind, String)> {
         let Some(transfer_server) = self.transfers.client else {
@@ -1151,7 +1151,7 @@ impl Server {
         let page = rustix::param::page_size() as u64;
         let mut storages = Vec::with_capacity(2);
         for _ in 0..2 {
-            match crate::memory::shared_memory("evoserve-task-timing", page, None, false) {
+            match crate::memory::shared_memory("hlse-task-timing", page, None, false) {
                 Ok((descriptor, _)) => {
                     let storage = self.next_part;
                     self.next_part += 1;
@@ -1899,7 +1899,7 @@ fn remote(
     deployment: &str,
     endpoint: &str,
     region: &Region,
-    transport: evoserve::kv::Transport,
+    transport: hlse::kv::Transport,
 ) -> Result<Allocation, (ErrorKind, String)> {
     if !matches!(region, Region::Tensor { .. } | Region::Part { .. }) {
         return Err(invalid(

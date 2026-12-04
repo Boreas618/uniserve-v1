@@ -10,7 +10,7 @@ The kernel body imports nothing but Triton.
 
 import triton
 import triton.language as tl
-from evoserve_kernels import dependent_launch
+from hlse_kernels import dependent_launch
 
 
 @triton.jit(do_not_specialize=["tokens", "hidden", "first", "rows"])

@@ -14,7 +14,7 @@ deployment's buffer pool under the trajectory's key, and later restores it
   denoises the steps left;
 - by an epoch change whose denoising computes the same (a change of the
   room of the main process's media pool, ``worker_config.host_queue_depth``,
-  which starts a new epoch, applied with ``evoserve serve`` run again): the
+  which starts a new epoch, applied with ``hlse serve`` run again): the
   switch promotes the target and drains the serving engine with the deadline of
   zero its package states (``update_config.drain_s``), which ends the
   request in flight at its next step boundary with its trajectory saved; the
@@ -74,10 +74,10 @@ from typing import Any
 
 import httpx
 import pytest
-from evoserve_testing import admin, assets, client, media, packages
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.packages import merged
-from evoserve_testing.servers import Server
+from hlse_testing import admin, assets, client, media, packages
+from hlse_testing.deployments import Deployments
+from hlse_testing.packages import merged
+from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,

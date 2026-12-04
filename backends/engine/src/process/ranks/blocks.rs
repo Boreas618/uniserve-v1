@@ -3,7 +3,7 @@
 //!
 //! A worker group names each block it runs and the ranks that run it (`[worker_groups.blocks.*]`,
 //! `proto::config::BlockConfig`); the model declares what each block reads and computes and how
-//! its ranks may divide it (`evoserve::model::Partition`). This module checks the one against
+//! its ranks may divide it (`hlse::model::Partition`). This module checks the one against
 //! the other and derives, from the statement alone, every rank's place in each block that holds
 //! it (a [`DeviceMesh`], which the model reads through `Checkpoint::mesh`) and the collective
 //! groups the blocks' axes form over the deployment's ranks, which the rank path makes
@@ -17,8 +17,8 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result, bail};
-use evoserve::mesh::{Axis, DeviceMesh, Projection, Split};
-use evoserve::model::{Block, Partition};
+use hlse::mesh::{Axis, DeviceMesh, Projection, Split};
+use hlse::model::{Block, Partition};
 use proto::config::{
     BlockConfig, BlockWeights, DEFAULT_BLOCK, HeadProjection, SequenceParallel, WorkerGroupConfig,
 };

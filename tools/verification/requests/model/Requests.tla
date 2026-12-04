@@ -1,6 +1,6 @@
 ------------------------------ MODULE Requests ------------------------------
 (***************************************************************************)
-(* The design model of EvoServe's Requests machine                         *)
+(* The design model of HLSE's Requests machine                         *)
 (* (docs/architecture.md, The request interface, Failure handling).        *)
 (*                                                                         *)
 (* Requests lives in the state-holding daemon: it holds every request's    *)

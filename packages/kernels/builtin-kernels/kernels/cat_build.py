@@ -1,6 +1,6 @@
 """Build module for vectorized single-launch last-axis concat CUDA kernel."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 SIGNATURE = {
     "left": "*u8",

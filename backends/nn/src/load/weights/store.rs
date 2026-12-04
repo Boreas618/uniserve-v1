@@ -50,7 +50,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 
-pub use evoserve::checkpoint::{Layout, Padding, Rows, Tiles};
+pub use hlse::checkpoint::{Layout, Padding, Rows, Tiles};
 use sha2::{Digest, Sha256};
 use tensor::{DType, Shape, Tensor};
 
@@ -479,7 +479,7 @@ impl WeightKey {
             digest.update((text.len() as u64).to_le_bytes());
             digest.update(text.as_bytes());
         };
-        text("evoserve-weight-tensor");
+        text("hlse-weight-tensor");
         text(tensor);
         text(ops::abi::name(self.dtype));
 

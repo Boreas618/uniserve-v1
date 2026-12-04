@@ -2,7 +2,7 @@
 //! ([`TokenBatch`]), and the plain values of a video pipeline's rules and media formats.
 //!
 //! Execution dispatches by model interface, never by concrete model: a causal language model is a
-//! model package (`evoserve::model::Model`), which the base serves over the contexts it declares,
+//! model package (`hlse::model::Model`), which the base serves over the contexts it declares,
 //! with the index columns of [`TokenBatch`], and a video pipeline is called by its functions'
 //! names. Every call takes and returns tensors and small
 //! plain values: no request identity, no sampling state, no pool slot, no context and no stream
@@ -44,7 +44,7 @@ pub const NO_SLOT: u32 = u32::MAX;
 
 /// The entry of a page column that names no page, `u64::MAX` (−1 as the I64 element the column
 /// holds it in): a padding row reads and writes no recurrent state
-/// (`evoserve::context::NO_PAGE`).
+/// (`hlse::context::NO_PAGE`).
 pub const NO_PAGE: i64 = -1;
 
 /// The index columns of one batch, as a model's modules read them.
@@ -115,7 +115,7 @@ pub struct TokenBatch {
     /// read for a row that continues and written with the state after its last token;
     /// [`NO_PAGE`] for a padding row, whose state is neither read nor written. The page columns
     /// carry `u64` offsets bit for bit in the tensor library's 64-bit integer element, as
-    /// `evoserve::context::Field::pages` states them to a kernel.
+    /// `hlse::context::Field::pages` states them to a kernel.
     pub state_pages: Option<Tensor>,
     /// `[state rows]` U32: the absolute token count after which each row's state is kept in its
     /// checkpoint page, a page boundary inside the row's tokens or at its end; zero for a row

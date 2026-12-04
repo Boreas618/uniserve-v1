@@ -23,7 +23,7 @@
 //! A deployment's package registered at `latency` or `requests` covers the built-in one, as at
 //! every key.
 
-use evoserve::prelude::*;
+use hlse::prelude::*;
 
 /// Time to first token and inter-token latency.
 pub struct Latency;

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use evoserve_core::machine::{Machine, drain};
-use evoserve_core::requests::{Input, Output, RankId, RecordState, Requests, Stop, Token};
+use hlse_core::machine::{Machine, drain};
+use hlse_core::requests::{Input, Output, RankId, RecordState, Requests, Stop, Token};
 
 /// The model's symbols (requests, ranks, tokens, seeds) and the ids the machine knows them by.
 struct Ids {

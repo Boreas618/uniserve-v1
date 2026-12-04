@@ -33,7 +33,7 @@
 //!   the address of the token the draft's row samples, independent of that
 //!   token's own draw; stage 2 is a drafter's draw of the draft it proposes at
 //!   a position, which `prepare_inputs` takes on the device for a drafter that
-//!   draws its drafts (`evoserve::progress`);
+//!   draws its drafts (`hlse::progress`);
 //! - uniform = `(word0 >> 8) * 2^-24`, a 24-bit dyadic value in `[0, 1)`.
 
 const PHILOX_M0: u32 = 0xD251_1F53;

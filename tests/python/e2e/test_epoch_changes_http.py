@@ -3,7 +3,7 @@
 The target serves on trial until its trial lasted ``update_config.trial``,
 when it commits by itself, or until a fault on trial rolls it back.
 
-Qwen3-MoE streams a long greedy count. While it streams, ``evoserve
+Qwen3-MoE streams a long greedy count. While it streams, ``hlse
 serve`` run again changes what only a new epoch executes: the target's engines
 start beside the serving ones on the same GPUs, open their sessions with the
 host's buffer pool, map the weights they share and park. The switch then lets
@@ -39,18 +39,18 @@ alone, with the same usage.
   host tier or the remote store behind it.
 
 A change is applied on a thread of its own
-(:func:`evoserve_testing.admin.changing`), whose response arrives once it
+(:func:`hlse_testing.admin.changing`), whose response arrives once it
 committed or rolled back, while the case reads the target on trial. A case
 that reads the trial serves with a trial of :data:`READ_TRIAL`, one whose
 target a fault rolls back with :data:`FAULT_TRIAL`, and one that reads
 nothing of the trial with :data:`SHORT_TRIAL`. What the tests check is what
-the admin API reports: ``evoserve serve`` run again reports the revision the
+the admin API reports: ``hlse serve`` run again reports the revision the
 change converged to and the current revision states the configuration that
 serves; the observation store (``/admin/query``) holds the update as it entered
 each phase (``log`` events of source ``update``), the main processes' states
 (``process`` events), the epoch replica 0 executes
-(``evoserve_replica_epoch``), every GPU's quota and its reservations
-(``evoserve_gpu_quota_bytes``, ``evoserve_gpu_reserved_bytes``) and the
+(``hlse_replica_epoch``), every GPU's quota and its reservations
+(``hlse_gpu_quota_bytes``, ``hlse_gpu_reserved_bytes``) and the
 prefix cache's counters. The tests print the time of every switch. Each
 test's deployment runs a Storage Server of its own.
 """
@@ -71,12 +71,12 @@ from typing import Any
 
 import httpx
 import pytest
-from evoserve_testing import admin, chat, client, updates
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import HOST_CACHE_GIB, Deployments, two_hosts
-from evoserve_testing.packages import Config, merged
-from evoserve_testing.remote import RemoteHost
-from evoserve_testing.servers import Server
+from hlse_testing import admin, chat, client, updates
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import HOST_CACHE_GIB, Deployments, two_hosts
+from hlse_testing.packages import Config, merged
+from hlse_testing.remote import RemoteHost
+from hlse_testing.servers import Server
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 
@@ -523,7 +523,7 @@ def _quotas(server: Server, after: int | None = None) -> list[dict[str, Any]]:
         gpu = (labels["host"], labels["gpu"])
         return quotas.setdefault(gpu, {"limit": None, "reservations": []})
 
-    for sample in admin.gauge(server, "evoserve_gpu_quota_bytes", after=after):
+    for sample in admin.gauge(server, "hlse_gpu_quota_bytes", after=after):
         quota(sample.labels)["limit"] = int(sample.value)
     for sample in updates.reservations(server, after=after):
         quota(sample.labels)["reservations"].append(
@@ -557,7 +557,7 @@ def _cache_bytes_of(
     GPUs, in a second after the moment `after` (:func:`_quotas`).
 
     The quota states the segments of one scope and set of epochs as one
-    reservation of their bytes together (``evoserve_gpu_reserved_bytes``), so
+    reservation of their bytes together (``hlse_gpu_reserved_bytes``), so
     an epoch that gives segments back holds fewer bytes, not fewer
     reservations.
     """  # noqa: D205
@@ -599,7 +599,7 @@ def _counters(server: Server) -> dict[str, float]:
     loaded from the host tier (``host_hits``).
     """  # noqa: D205
     return {
-        name: admin.counter(server, f"evoserve_prefix_cache_{counter}_total")
+        name: admin.counter(server, f"hlse_prefix_cache_{counter}_total")
         for name, counter in (
             ("queries", "queried_tokens"),
             ("hits", "hit_tokens"),
@@ -1028,13 +1028,13 @@ def _degree_changed(
     read = {
         sample.labels["rank"]: int(sample.value)
         for sample in admin.gauge(
-            server, "evoserve_weights_checkpoint_bytes", after=after
+            server, "hlse_weights_checkpoint_bytes", after=after
         )
     }
     derived = {
         sample.labels["rank"]: int(sample.value)
         for sample in admin.gauge(
-            server, "evoserve_weights_derived_bytes", after=after
+            server, "hlse_weights_derived_bytes", after=after
         )
     }
 
@@ -1070,8 +1070,8 @@ def test_a_change_of_tensor_parallel_degree_copies_the_weights_between_gpus(
     epoch's GPUs hold, sliced anew for its ranks, through the Storage
     Server's copy manifests within each GPU and over the links between them:
     no rank of the committed epoch reads a byte from the checkpoint
-    (``evoserve_weights_checkpoint_bytes``), and each derived its weights
-    (``evoserve_weights_derived_bytes``). The count streaming across the
+    (``hlse_weights_checkpoint_bytes``), and each derived its weights
+    (``hlse_weights_derived_bytes``). The count streaming across the
     switch moves to the target, which continues it, so the client reads one
     uninterrupted count.
     """  # noqa: D205
@@ -1120,8 +1120,8 @@ def test_a_tensor_group_over_two_hosts_changes_its_degree_in_place(
     the slices of this host's ranks that the peer's GPUs held cross from
     the peer. Every rank the leader states, those of this host's main
     process, read no byte from the checkpoint
-    (``evoserve_weights_checkpoint_bytes``) and derived its weights
-    (``evoserve_weights_derived_bytes``). The count streaming across the
+    (``hlse_weights_checkpoint_bytes``) and derived its weights
+    (``hlse_weights_derived_bytes``). The count streaming across the
     switch continues on the target unbroken.
     """  # noqa: D205
     config = merged(

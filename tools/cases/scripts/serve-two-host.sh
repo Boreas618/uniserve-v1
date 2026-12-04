@@ -1,10 +1,10 @@
 #!/bin/bash
 # Serves a two-host case's deployment on this host, the leader, and on its peer while a package
-# lists it: `serve-two-host.sh serve <package> [--ready-fd N]`, the `evoserve serve` command of
+# lists it: `serve-two-host.sh serve <package> [--ready-fd N]`, the `hlse serve` command of
 # docs/configuration.md on both hosts. Each case's own serve.sh runs it with its settings:
 #
-#   CASE              the case's name: its work directory $EVOSERVE_CASES_WORK/<case>, its
-#                     host-local state $EVOSERVE_CASES_STATE/<case> and its package directory
+#   CASE              the case's name: its work directory $HLSE_CASES_WORK/<case>, its
+#                     host-local state $HLSE_CASES_STATE/<case> and its package directory
 #   LEADER_DEVICES    the leader's devices its transfer calibration measures (default: all)
 #   MOONCAKE_MASTER   when set, a Mooncake master executable started on the peer for every fresh
 #                     start (ports 50281 and 50282), so no point reads what an earlier one stored
@@ -12,7 +12,7 @@
 #                     entered its trial, as an operator interrupts it; the script then ends with
 #                     status 0 when the update rolled back and 1 when it converged first
 #
-# The peer is the host of EVOSERVE_HOSTS that is not this one (EVOSERVE_PEER names another).
+# The peer is the host of HLSE_HOSTS that is not this one (HLSE_PEER names another).
 # The first run (no daemon of the deployment on the leader) starts it fresh: it clears both hosts'
 # state of the deployment, measures each host's transfer calibration where the package names it
 # when the host has none (the peer on its GPUs 0 and 1 alone), starts the follower on the peer
@@ -22,18 +22,18 @@
 # run of the name), and then runs the update on this host, ending with its status. An update
 # refused because another one is in flight (the `chunk` controller's) is submitted again.
 #
-# The executable is the one built in the export of the tree under test (EVOSERVE_TREE). Every
-# process it starts carries TMPDIR under $EVOSERVE_CASES_WORK, so the serial runner stops what a
+# The executable is the one built in the export of the tree under test (HLSE_TREE). Every
+# process it starts carries TMPDIR under $HLSE_CASES_WORK, so the serial runner stops what a
 # point leaves on its GPUs.
 set -uo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 CASE=${CASE:?the case whose deployment this serves}
-TREE=${EVOSERVE_TREE:?the export of the tree under test}
-BIN=${EVOSERVE_BIN:-$TREE/target/release/evoserve}
-WORK=$EVOSERVE_CASES_WORK/$CASE
-STATE=$EVOSERVE_CASES_STATE/$CASE
-RUNTIME=/tmp/evoserve-cases-$CASE-run
+TREE=${HLSE_TREE:?the export of the tree under test}
+BIN=${HLSE_BIN:-$TREE/target/release/hlse}
+WORK=$HLSE_CASES_WORK/$CASE
+STATE=$HLSE_CASES_STATE/$CASE
+RUNTIME=/tmp/hlse-cases-$CASE-run
 CALIBRATION=$STATE/transfer-calibration.json
 
 [ "${1:-}" = serve ] && [ -n "${2:-}" ] || { echo "usage: serve.sh serve <package> [--ready-fd N]" >&2; exit 2; }
@@ -42,8 +42,8 @@ shift 2
 
 host=$(uname -n)
 case_hosts || exit 2
-if [ -n "${EVOSERVE_PEER:-}" ]; then
-  PEER=$EVOSERVE_PEER
+if [ -n "${HLSE_PEER:-}" ]; then
+  PEER=$HLSE_PEER
 elif [ "$host" = "$PRIMARY_HOST" ]; then
   PEER=$SECONDARY_HOST
 else
@@ -106,7 +106,7 @@ done
 if [ $start = 1 ]; then
   for h in "$host" "$PEER"; do
     ssh -n "$h" "pkill -TERM -f '^$BIN serve .*/tools/cases/$CASE/'; sleep 5; \
-      for p in \$(pgrep -f 'evoserve|/proc/self/exe'); do grep -qaF $WORK/state /proc/\$p/environ 2>/dev/null && kill -9 \$p; done; true"
+      for p in \$(pgrep -f 'hlse|/proc/self/exe'); do grep -qaF $WORK/state /proc/\$p/environ 2>/dev/null && kill -9 \$p; done; true"
   done
 fi
 
@@ -117,7 +117,7 @@ if ! serving "$host"; then
   # work tree.
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   for h in "$host" "$PEER"; do
-    ssh -n "$h" "rm -rf $WORK/state/$h $RUNTIME/evoserve; mkdir -p $WORK/tmp/$h $RUNTIME; \
+    ssh -n "$h" "rm -rf $WORK/state/$h $RUNTIME/hlse; mkdir -p $WORK/tmp/$h $RUNTIME; \
       cd $STATE 2>/dev/null && for run in \$(ls traces 2>/dev/null); do \
         mkdir -p $WORK/traces/\$run/$h && cp -r traces/\$run/. $WORK/traces/\$run/$h/ && rm -rf traces/\$run; done; \
       mkdir -p $STATE/traces/$stamp && ln -sfn $STATE/traces/$stamp $STATE/trace"
@@ -153,8 +153,8 @@ for attempt in $(seq 1 30); do
     # The trial begins at the phase `trial` of an update the engines prepare; a change that takes
     # effect in place (a `step` effect) prints no phase and is on trial from its submission.
     waited=0
-    while kill -0 $command 2>/dev/null && ! grep -q '^evoserve: trial' "$log"; do
-      if grep -q '^evoserve: updating' "$log" && ! grep -q '^evoserve: preparing' "$log"; then
+    while kill -0 $command 2>/dev/null && ! grep -q '^hlse: trial' "$log"; do
+      if grep -q '^hlse: updating' "$log" && ! grep -q '^hlse: preparing' "$log"; then
         waited=$((waited + 1))
         [ $waited -ge 10 ] && break
       fi
@@ -176,7 +176,7 @@ for attempt in $(seq 1 30); do
   if [ -n "${ROLLBACK_AFTER_S:-}" ]; then
     # An interrupted command ends without the revision's record: the change rolled back unless the
     # command reported it converged first.
-    grep -qE '^evoserve: revision [0-9]+ converged' "$log" && status=1 || status=0
+    grep -qE '^hlse: revision [0-9]+ converged' "$log" && status=1 || status=0
   fi
   rm -f "$log"
   exit $status

@@ -12,9 +12,9 @@
 
 use std::ops::Range;
 
-use evoserve::compute::collective;
-use evoserve::mesh::{Axis, Split};
-use evoserve::primitives::{RgbBytes, RgbBytesArgs};
+use hlse::compute::collective;
+use hlse::mesh::{Axis, Split};
+use hlse::primitives::{RgbBytes, RgbBytesArgs};
 use layers::nn::{Linear, Rotary};
 use layers::ops::{
     DenseAttentionVarlen, DenseAttentionVarlenArgs, Gemm, GemmArgs, GridPositions,
@@ -285,7 +285,7 @@ impl DecoderBlock {
                         x: &hidden,
                         weight: &self.norm1,
                         eps: self.eps,
-                        dtype: evoserve::abi::dtype_code(ACTIVATION) as usize,
+                        dtype: hlse::abi::dtype_code(ACTIVATION) as usize,
                         out,
                     })
                 })?;

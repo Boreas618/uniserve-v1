@@ -3,7 +3,7 @@
 //!
 //! Registering a request in the serving machine names every block of its prompt by the SHA-256
 //! chain of the blocks before it, and its admission looks each appended context's blocks up by
-//! their digests (`evoserve_core::contexts::Chained`): about 3 ms of host time for the chain of
+//! their digests (`hlse_core::contexts::Chained`): about 3 ms of host time for the chain of
 //! a 129K-token prompt in 64-token blocks and about 2 ms for the digests of each appended
 //! context, which on the scheduler's thread delay every request behind it. A request's chain and
 //! digests are hashed here as it is queued, and the arrival carries them to the machine, which
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, mpsc};
 
-use evoserve_core::contexts::{Chained, ContextDecl};
+use hlse_core::contexts::{Chained, ContextDecl};
 use proto::request::RequestId;
 
 /// A prompt to hash, the declaration its digests are keyed by, and where its chain goes.

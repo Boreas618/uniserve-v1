@@ -33,7 +33,7 @@ pub(crate) type Resume = Arc<dyn Fn(&Arc<ActiveStreams>, StreamHandoff) + Send +
 /// One in-flight compute response: its connection, whether it streams (its head left with its
 /// request's commit), where an exec's pause reaches it, and its task.
 struct ActiveStream {
-    conn_id: evoserve_core::connections::ConnId,
+    conn_id: hlse_core::connections::ConnId,
     streamed: bool,
     pause: PauseTx,
     task: tokio::task::JoinHandle<()>,
@@ -95,7 +95,7 @@ impl ActiveStreams {
     /// nothing, once [`Self::pause_all`] froze the registry for an exec.
     pub(super) fn spawn<F, Fut>(
         self: &Arc<Self>,
-        conn_id: evoserve_core::connections::ConnId,
+        conn_id: hlse_core::connections::ConnId,
         streamed: bool,
         task: F,
     ) -> bool
@@ -323,7 +323,7 @@ pub(super) fn http_error_response(
 /// (`Recorder::requests`).
 pub(super) fn end_unfinished(
     conns: &ConnectionManager,
-    conn_id: evoserve_core::connections::ConnId,
+    conn_id: hlse_core::connections::ConnId,
     streamed: bool,
 ) {
     if !streamed {
@@ -356,7 +356,7 @@ impl Drop for ActiveStreamGuard {
 /// leader and recorder, the connections it writes to, and its registration in [`ActiveStreams`]
 /// with the pause an exec sends it there.
 pub(super) struct Response {
-    pub(super) conn_id: evoserve_core::connections::ConnId,
+    pub(super) conn_id: hlse_core::connections::ConnId,
     pub(super) leader: Arc<Leader>,
     pub(super) recorder: Recorder,
     pub(super) conns: Arc<ConnectionManager>,
@@ -391,7 +391,7 @@ async fn send_format(
     leader: &Arc<Leader>,
     recorder: &Recorder,
     conns: &Arc<ConnectionManager>,
-    conn_id: evoserve_core::connections::ConnId,
+    conn_id: hlse_core::connections::ConnId,
     op: crate::engine::client::EngineOp,
     trace: u64,
 ) -> Option<FormatResult> {
@@ -405,7 +405,7 @@ async fn send_format_with(
     leader: &Arc<Leader>,
     recorder: &Recorder,
     conns: &Arc<ConnectionManager>,
-    conn_id: evoserve_core::connections::ConnId,
+    conn_id: hlse_core::connections::ConnId,
     op: crate::engine::client::EngineOp,
     body: Option<&[u8]>,
     trace: u64,
@@ -444,8 +444,8 @@ async fn send_format_with(
                     match conns.respond(conn_id, generation, response) {
                         Ok(()) => true,
                         Err(
-                            evoserve_core::connections::ConnectionFault::StaleGeneration { .. }
-                            | evoserve_core::connections::ConnectionFault::EngineNotAlive,
+                            hlse_core::connections::ConnectionFault::StaleGeneration { .. }
+                            | hlse_core::connections::ConnectionFault::EngineNotAlive,
                         ) if attempt < FORMAT_ATTEMPTS => {
                             attempt += 1;
                             continue;
@@ -947,7 +947,7 @@ pub(super) async fn refuse_compute(
     leader: Arc<Leader>,
     recorder: Recorder,
     conns: Arc<ConnectionManager>,
-    conn_id: evoserve_core::connections::ConnId,
+    conn_id: hlse_core::connections::ConnId,
     session: Vec<u8>,
     kind: proto::request::RejectionKind,
     message: String,
@@ -1474,7 +1474,7 @@ mod tests {
     }
 
     /// The handoff of a response on `conn_id`.
-    fn handoff(conn_id: evoserve_core::connections::ConnId) -> StreamHandoff {
+    fn handoff(conn_id: hlse_core::connections::ConnId) -> StreamHandoff {
         StreamHandoff {
             conn_id,
             arrival: 0,
@@ -1492,7 +1492,7 @@ mod tests {
 
     /// A response that answers an exec's pause with its handoff.
     async fn handing_over(
-        conn_id: evoserve_core::connections::ConnId,
+        conn_id: hlse_core::connections::ConnId,
         pause: PauseRx,
         _guard: ActiveStreamGuard,
     ) {
@@ -1505,7 +1505,7 @@ mod tests {
     fn connection(
         conns: &Arc<ConnectionManager>,
         shutdown: &CancellationToken,
-    ) -> (evoserve_core::connections::ConnId, UnixStream) {
+    ) -> (hlse_core::connections::ConnId, UnixStream) {
         let (server, client) = UnixStream::pair().unwrap();
         let id = conns
             .accept_stream_on(

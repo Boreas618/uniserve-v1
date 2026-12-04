@@ -42,10 +42,10 @@ from typing import Any
 
 import httpx
 import pytest
-from evoserve_testing import admin, chat, packages
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.servers import Server
+from hlse_testing import admin, chat, packages
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
+from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -93,7 +93,7 @@ SAMPLE = re.compile(
 
 #: A probe of two functions inside the model's `forward`, by their symbols in
 #: the deployment's module.
-FORWARD_TIME = """use evoserve::prelude::*;
+FORWARD_TIME = """use hlse::prelude::*;
 
 struct ForwardTime;
 
@@ -127,7 +127,7 @@ def forward_time(directory: Path, repository: Path) -> Path:
         'version = "0.1.0"\n'
         'edition = "2024"\n\n'
         "[dependencies]\n"
-        f'evoserve = {{ path = "{repository / "sdk" / "evoserve"}" }}\n'
+        f'hlse = {{ path = "{repository / "sdk" / "hlse"}" }}\n'
     )
     (crate / "src" / "lib.rs").write_text(FORWARD_TIME)
     return crate
@@ -297,7 +297,7 @@ def test_a_probe_is_a_package_attached_and_detached_by_an_update(
                     {
                         k: built_in[k]
                         for k in sorted(built_in)
-                        if not k.startswith("evoserve_")
+                        if not k.startswith("hlse_")
                     }
                 ),
             )
@@ -316,7 +316,7 @@ def test_a_probe_is_a_package_attached_and_detached_by_an_update(
             lines = [
                 line
                 for line in attached.output.splitlines()
-                if "evoserve: probes:" in line
+                if "hlse: probes:" in line
             ]
             assert lines, attached.output
             assert "before and after the switch" in attached.output, (

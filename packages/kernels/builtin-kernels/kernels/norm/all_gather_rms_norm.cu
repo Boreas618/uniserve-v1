@@ -18,7 +18,7 @@
 #include <exception>
 
 #include "all_gather_rms_norm.h"
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 namespace {
 
@@ -251,7 +251,7 @@ __device__ __forceinline__ uint32_t norm_scale_bf16x2(
 
 }  // namespace
 
-__global__ void __launch_bounds__(kWideThreads, 1) evoserve_all_gather_rms_norm_bf16(
+__global__ void __launch_bounds__(kWideThreads, 1) hlse_all_gather_rms_norm_bf16(
     const void* local_in,
     const void* __restrict__ weight_ptr,
     void* out_ptr,
@@ -267,7 +267,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_all_gather_rms_norm_
     float eps,
     int32_t centred) {
   // The norm's gain is a model parameter, which no kernel of a step writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(weight_ptr);
+  HLSE_PDL_CONSTANT(weight_ptr);
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t block_u4 = static_cast<int32_t>(block >> 3);
@@ -401,7 +401,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_all_gather_rms_norm_
 // Zero-barrier 3-ring Lamport NVSwitch all-gather + RMSNorm (`Fill::Bits16(0x8000)`):
 // eliminates both global NVSwitch barriers by scrubbing BF16 `-0.0` (`0x8000`) on `multimem.st`
 // publish and polling local unicast slots directly inside the 1024-thread RMSNorm loop.
-__global__ void __launch_bounds__(kWideThreads, 1) evoserve_all_gather_rms_norm_lamport_bf16(
+__global__ void __launch_bounds__(kWideThreads, 1) hlse_all_gather_rms_norm_lamport_bf16(
     const void* local_in,
     const void* __restrict__ weight_ptr,
     void* out_ptr,
@@ -415,7 +415,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_all_gather_rms_norm_
     float eps,
     int32_t centred) {
   // The norm's gain is a model parameter, which no kernel of a step writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(weight_ptr);
+  HLSE_PDL_CONSTANT(weight_ptr);
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t block_u4 = static_cast<int32_t>(block >> 3);
@@ -604,7 +604,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_all_gather_rms_norm_
 
 namespace {
 
-int32_t refuse(evoserve_all_gather_rms_norm_call* call, const char* message) {
+int32_t refuse(hlse_all_gather_rms_norm_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
 }
@@ -645,7 +645,7 @@ cudaError_t launch_pdl(void (*kernel)(Args...), int grid, cudaStream_t stream, A
   return cudaLaunchKernelEx(&config, kernel, args...);
 }
 
-int32_t launch(evoserve_all_gather_rms_norm_call* call, cudaStream_t stream) {
+int32_t launch(hlse_all_gather_rms_norm_call* call, cudaStream_t stream) {
   if (call->rows <= 0) {
     return 0;
   }
@@ -702,7 +702,7 @@ int32_t launch(evoserve_all_gather_rms_norm_call* call, cudaStream_t stream) {
       void* out_ptr =
           static_cast<void*>(static_cast<char*>(call->out) + first * out_row_bytes);
       cudaError_t status = launch_pdl(
-          evoserve_all_gather_rms_norm_lamport_bf16, grid, stream, in_ptr, call->weight, out_ptr,
+          hlse_all_gather_rms_norm_lamport_bf16, grid, stream, in_ptr, call->weight, out_ptr,
           call->lamport_unicast, call->lamport_multicast, lamport_state, call->rank, call->ranks,
           rows, call->block, call->eps, centred);
       if (status != cudaSuccess) {
@@ -721,7 +721,7 @@ int32_t launch(evoserve_all_gather_rms_norm_call* call, cudaStream_t stream) {
     void* out_ptr =
         static_cast<void*>(static_cast<char*>(call->out) + first * out_row_bytes);
     cudaError_t status = launch_pdl(
-        evoserve_all_gather_rms_norm_bf16, grid, stream, in_ptr, call->weight, out_ptr,
+        hlse_all_gather_rms_norm_bf16, grid, stream, in_ptr, call->weight, out_ptr,
         static_cast<void*>(uc + kTwoShotOffset), static_cast<void*>(mc + kTwoShotOffset),
         mc_flag2, uc_flag2, state2, call->rank, call->ranks, rows, call->block, call->eps, centred);
     if (status != cudaSuccess) {
@@ -733,7 +733,7 @@ int32_t launch(evoserve_all_gather_rms_norm_call* call, cudaStream_t stream) {
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_all_gather_rms_norm_call* call, void* stream) {
+extern "C" int32_t hlse_launch(hlse_all_gather_rms_norm_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

@@ -163,7 +163,7 @@ pub const JOIN_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long a leader that accepts other nodes holds a request that starts something on a node of
 /// the deployment that has not joined it (the copy of the module's source, a reserved socket, a
 /// process's start) before it refuses the request naming the node: the node joins once its
-/// operator runs `evoserve serve` with the deployment's package there, as after an update that
+/// operator runs `hlse serve` with the deployment's package there, as after an update that
 /// added it to `hosts`. It is shorter than the bound the updater gives a node to reply to a spawn
 /// (two minutes), so an update whose node never joined ends with this refusal.
 pub const JOIN_WAIT: Duration = Duration::from_secs(90);
@@ -243,7 +243,7 @@ pub struct DaemonOptions {
     /// deployment, so the Storage Server a node starts for it serves with them.
     pub storage: storage::Settings,
     /// The executable image the node's engines run, as its `engine` command
-    /// (`proto::ENGINE_COMMAND`): the running `evoserve`'s own ([`RUNNING_IMAGE`]), so every engine
+    /// (`proto::ENGINE_COMMAND`): the running `hlse`'s own ([`RUNNING_IMAGE`]), so every engine
     /// a daemon starts runs the build the daemon runs.
     pub image: PathBuf,
 }
@@ -933,7 +933,7 @@ impl Daemon {
     }
 
     /// Asks every connected member daemon to `fexecve` in place into `image` (verified against
-    /// `digest` when non-empty) with the stated `EVOSERVE_SYSROOT` (`None` keeps the member's
+    /// `digest` when non-empty) with the stated `HLSE_SYSROOT` (`None` keeps the member's
     /// environment, `Some(None)` unsets it, `Some(Some(path))` sets it), returning once every
     /// member has replied or disconnected.
     pub(crate) fn member_exec(

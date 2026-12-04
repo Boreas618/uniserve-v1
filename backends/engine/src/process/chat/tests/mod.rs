@@ -8,9 +8,9 @@ use std::io::Cursor;
 use std::path::Path;
 
 use base64::Engine as _;
-use evoserve::handler::{Failure, Output, Stop, Usage};
-use evoserve::processor::{Messages, Piece, Prompt};
-use evoserve::request::{Generate, Prompt as RequestPrompt, TokenBound};
+use hlse::handler::{Failure, Output, Stop, Usage};
+use hlse::processor::{Messages, Piece, Prompt};
+use hlse::request::{Generate, Prompt as RequestPrompt, TokenBound};
 use proto::request::{
     Event, FinishReason, GenerationLimits, ImageEncoder, PositionLogprobs, RequestId, StopReason,
     TokenLogprob,
@@ -383,7 +383,7 @@ fn checkpoint_generation_config_defaults_and_bool_prompt_logprobs() {
     let AcceptedFrame::Compute { request, .. } = host.accept(req_wire.as_bytes()).unwrap() else {
         panic!("expected Compute frame");
     };
-    let Some(evoserve::request::Action::Generate(generate)) = request.action() else {
+    let Some(hlse::request::Action::Generate(generate)) = request.action() else {
         panic!("expected Action::Generate");
     };
     let lowered = engine
@@ -927,7 +927,7 @@ fn chat_format_session_stays_small_for_large_prompts_and_coalesces_tokens() {
 /// the workers cannot compute, naming the field of `Generate` it refused.
 #[test]
 fn a_typed_generation_lowers_without_a_protocol_schema() {
-    use evoserve::request::SamplingParams as Params;
+    use hlse::request::SamplingParams as Params;
 
     let dir = fixture_checkpoint(false, None);
     let engine = engine(dir.path(), 64);
@@ -1053,7 +1053,7 @@ fn openai_host() -> crate::process::handlers::HandlerHost {
 fn accept_completion(
     host: &mut crate::process::handlers::HandlerHost,
     body: &Value,
-) -> (String, evoserve::request::Request) {
+) -> (String, hlse::request::Request) {
     let body = body.to_string();
     let wire = format!(
         "POST /v1/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
@@ -1072,7 +1072,7 @@ fn lower_completion(engine: &ChatEngine, body: &Value) -> Result<Vec<LoweredChat
 
 /// `body` posted to `path` through the built-in OpenAI handler: the request it accepted, or
 /// the failure its refusal states (its status and error document).
-fn accept_openai(path: &str, body: &[u8]) -> Result<evoserve::request::Request, Failure> {
+fn accept_openai(path: &str, body: &[u8]) -> Result<hlse::request::Request, Failure> {
     use crate::process::handlers::{AcceptedFrame, HandlerHost};
 
     thread_local! {
@@ -1113,7 +1113,7 @@ fn lower_posted(
     max_logprobs: u32,
 ) -> Result<Vec<LoweredChatRequest>, Failure> {
     let request = accept_openai(path, body)?;
-    let Some(evoserve::request::Action::Generate(generate)) = request.action() else {
+    let Some(hlse::request::Action::Generate(generate)) = request.action() else {
         panic!("expected Action::Generate from {path}");
     };
     engine.lower(&modules(), generate, request_id, 0, limits, max_logprobs)
@@ -1160,7 +1160,7 @@ fn lower_completions(
 fn completion_session(
     _engine: &ChatEngine,
     key: String,
-    request: evoserve::request::Request,
+    request: hlse::request::Request,
     choices: Vec<LoweredChatRequest>,
 ) -> ChatFormatSession {
     let request = request.accepted();

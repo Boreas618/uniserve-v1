@@ -1,6 +1,6 @@
 //! Released checkpoints the engine's tests read, identified by Hugging Face repository.
 //!
-//! Each release resolves from `EVOSERVE_MODELS_DIR` or through the standard Hugging Face cache
+//! Each release resolves from `HLSE_MODELS_DIR` or through the standard Hugging Face cache
 //! ([`Release::snapshot`]). Tests that read one are ignored by default: the repository holds
 //! none of them.
 

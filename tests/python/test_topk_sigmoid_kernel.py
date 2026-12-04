@@ -13,7 +13,7 @@ ids     = slots[chosen]
 
 and adds each live token's chosen experts into the block's expert load. The
 kernel is built as its package's build module states it (the module's
-``evoserve_compile.cuda`` calls are recorded and compiled here by nvcc) and
+``hlse_compile.cuda`` calls are recorded and compiled here by nvcc) and
 launched with the warps the package's launch (``src/moe.rs``) chooses. The
 references are evaluated in FP64; the selections are compared exactly, over
 scores whose selection keys are either far apart or exactly equal, and the
@@ -31,7 +31,7 @@ import types
 from pathlib import Path
 
 import pytest
-from evoserve_testing.devices import check_cuda as _checked
+from hlse_testing.devices import check_cuda as _checked
 
 torch = pytest.importorskip("torch")
 
@@ -98,15 +98,15 @@ class Program:
         def cubin(request, unit, kernel) -> None:
             recorded["unit"], recorded["kernel"] = unit, kernel
 
-        package = types.ModuleType("evoserve_compile")
+        package = types.ModuleType("hlse_compile")
         package.cuda = types.SimpleNamespace(
             Unit=Unit, Kernel=Kernel, cubin=cubin
         )
         request = types.SimpleNamespace(
             fields=fields, field=lambda name: fields[name], package=KERNELS
         )
-        saved = sys.modules.get("evoserve_compile")
-        sys.modules["evoserve_compile"] = package
+        saved = sys.modules.get("hlse_compile")
+        sys.modules["hlse_compile"] = package
         try:
             path = KERNELS / "topk_sigmoid_build.py"
             spec = importlib.util.spec_from_file_location(
@@ -118,9 +118,9 @@ class Program:
             module.compile(request)
         finally:
             if saved is None:
-                del sys.modules["evoserve_compile"]
+                del sys.modules["hlse_compile"]
             else:
-                sys.modules["evoserve_compile"] = saved
+                sys.modules["hlse_compile"] = saved
 
         unit, kernel = recorded["unit"], recorded["kernel"]
         major, minor = torch.cuda.get_device_capability()

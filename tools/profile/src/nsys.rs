@@ -292,14 +292,14 @@ fn scopes(db: &rusqlite::Connection, prefix: &str) -> Result<BTreeMap<i64, Vec<S
          FROM NVTX_EVENTS n LEFT JOIN StringIds s ON s.id = n.textId \
          WHERE n.end IS NOT NULL AND n.end >= n.start \
            AND (n.endGlobalTid IS NULL OR n.endGlobalTid = n.globalTid) \
-           AND (instr(coalesce(n.text, s.value), ?1) = 1 OR instr(coalesce(n.text, s.value), 'evoserve.worker.') = 1) \
+           AND (instr(coalesce(n.text, s.value), ?1) = 1 OR instr(coalesce(n.text, s.value), 'hlse.worker.') = 1) \
          ORDER BY n.start, n.end DESC",
     )?;
     let rows = statement.query_map([prefix], |row| {
         let name: String = row.get(4)?;
         let batch: Option<i64> = row.get(3)?;
         Ok(Scope {
-            batch_id: if name.starts_with("evoserve.worker.") {
+            batch_id: if name.starts_with("hlse.worker.") {
                 batch
             } else {
                 None

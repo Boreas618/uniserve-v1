@@ -5,12 +5,12 @@ module (``pack.cu``), which writes a layer's packed weights from a rank's
 checkpoint shards, and the layer chain (``chain.cu``), which runs one step of
 the layer on each of four ranks of a tensor split, both all-reduces inside
 its own kernels through a multicast buffer. Each module is built as its build
-module states it, through the compile helper (``evoserve_compile.cuda``), and
+module states it, through the compile helper (``hlse_compile.cuda``), and
 launched through its C entry with ctypes.
 
 A step's requests read their recurrent state from pages of two arenas, the
 convolution window and the rule's matrices
-(``evoserve::context::Field``), and write the state after each position to
+(``hlse::context::Field``), and write the state after each position to
 the pages the step names: in a decode the live page in place, in a
 verification each position's token page and the live page. The expected
 values are the layer's definition in float32 (the challenge's
@@ -61,7 +61,7 @@ INCLUDE = (
     / "python"
     / "kernels"
     / "src"
-    / "evoserve_kernels"
+    / "hlse_kernels"
     / "include"
 )
 
@@ -89,7 +89,7 @@ SNAP_SCRATCH_BYTES = 16_912_384
 #: tokens][2560] bf16 and one MiB, every 16-bit word armed with -0.0.
 SYMMETRIC_BYTES = 2 * 4 * 256 * HIDDEN * 2 + (1 << 20)
 
-#: The alignment of every page in an arena (`evoserve::context::PAGE_ALIGN`).
+#: The alignment of every page in an arena (`hlse::context::PAGE_ALIGN`).
 PAGE_ALIGN = 256
 WINDOW_PAGE = WINDOW_ROWS * CONV_DIM * 2
 MATRIX_PAGE = VALUE_HEADS * HEAD_DIM * HEAD_DIM * 4
@@ -685,7 +685,7 @@ def compare(output, ref, tol):
 
 
 class LayerCall(ctypes.Structure):
-    """`evoserve_gdn_layer_call` (`gdn_layer.h`)."""
+    """`hlse_gdn_layer_call` (`gdn_layer.h`)."""
 
     _fields_ = (
         [
@@ -740,7 +740,7 @@ class LayerCall(ctypes.Structure):
 
 
 class PackCall(ctypes.Structure):
-    """`evoserve_gdn_pack_call` (`pack.h`)."""
+    """`hlse_gdn_pack_call` (`pack.h`)."""
 
     _fields_ = [
         (name, ctypes.c_void_p)
@@ -779,8 +779,8 @@ def _build(build: str, directory: Path):
     assert CUDA_HOME is not None, "the CUDA toolkit compiles the modules"
     sys.path.insert(0, str(COMPILE))
     try:
-        from evoserve_compile import cuda  # noqa: F401
-        from evoserve_compile.request import Target
+        from hlse_compile import cuda  # noqa: F401
+        from hlse_compile.request import Target
 
         spec = importlib.util.spec_from_file_location(
             f"fused_layers_{build}", KERNELS / f"{build}.py"
@@ -809,8 +809,8 @@ def _build(build: str, directory: Path):
     finally:
         sys.path.remove(str(COMPILE))
     library = ctypes.CDLL(str(output / "module.so"))
-    library.evoserve_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    library.evoserve_launch.restype = ctypes.c_int32
+    library.hlse_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    library.hlse_launch.restype = ctypes.c_int32
     return library
 
 
@@ -860,7 +860,7 @@ class _MulticastProp(ctypes.Structure):
 
 @dataclass
 class Symmetric:
-    """The layer's symmetric buffer as `evoserve::collective::Symmetric`."""
+    """The layer's symmetric buffer as `hlse::collective::Symmetric`."""
 
     extent: int
     multicast: int
@@ -1017,7 +1017,7 @@ def make_layer(directory: Path) -> Layer:
         call = PackCall(
             *[t.data_ptr() for t in inputs], out.data_ptr(), WEIGHT_BYTES
         )
-        status = pack.evoserve_launch(
+        status = pack.hlse_launch(
             ctypes.byref(call), torch.cuda.current_stream(rank).cuda_stream
         )
         assert status == 0, call.error.decode()
@@ -1227,7 +1227,7 @@ def launch(layer: Layer, staged: Staged, parts: bool = False) -> None:
 
         def go(part, stream, call=call):
             call.part = part
-            status = layer.chain.evoserve_launch(
+            status = layer.chain.hlse_launch(
                 ctypes.byref(call), stream.cuda_stream
             )
             assert status == 0, call.error.decode()

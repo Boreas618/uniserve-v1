@@ -1,11 +1,11 @@
 //! The defects of the ownership design's defect experiment (`docs/ownership.md`, "Which defects
-//! the rules stop"), each written as the smallest code that commits it against EvoServe's
+//! the rules stop"), each written as the smallest code that commits it against HLSE's
 //! interfaces.
 //!
 //! The experiment asks how many defects of the class the design addresses are stopped at compile
-//! time. Its defects are the 17 of the EvoServe core audit and the 29 historical KV-cache defects
+//! time. Its defects are the 17 of the HLSE core audit and the 29 historical KV-cache defects
 //! of vLLM and SGLang that KVGuard collected (arXiv:2611.06138). Each one is rewritten as the
-//! plugin or base code that would commit it in EvoServe, and has one of four outcomes:
+//! plugin or base code that would commit it in HLSE, and has one of four outcomes:
 //!
 //! - **compile error**: the rules make the code unwritable. The defect is a `compile_fail`
 //!   doctest of this crate with the error code the compiler gives, beside a doctest of the same

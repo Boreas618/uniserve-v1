@@ -319,7 +319,7 @@ mod tests {
     }
 
     /// Each choice's engine request is recorded once when it ends, as `docs/admin.md` states the
-    /// `request` event and `evoserve_requests_total`: a request that finished under its finish
+    /// `request` event and `hlse_requests_total`: a request that finished under its finish
     /// reason with its usage and timings, and one whose response stopped reading it first (its
     /// client gone) as aborted.
     #[tokio::test]
@@ -413,7 +413,7 @@ mod tests {
         let span = std::time::Duration::from_secs(60);
         let counted = |reason: &str| {
             requests
-                .series("evoserve_requests_total")
+                .series("hlse_requests_total")
                 .label("finish_reason", reason)
                 .window(span)
                 .sum()

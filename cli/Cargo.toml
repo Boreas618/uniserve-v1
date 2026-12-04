@@ -1,23 +1,23 @@
-# The `evoserve` executable, the single user-facing CLI entrypoint of an EvoServe
+# The `hlse` executable, the single user-facing CLI entrypoint of an HLSE
 # deployment: `serve` (node daemon / live updates), `engine` (hidden per-epoch
 # worker process), `storage-server` (node Storage Server), and `stats` (probe
 # series reader).
 
 [package]
-name = "evoserve-cli"
+name = "hlse-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
 [[bin]]
-name = "evoserve"
+name = "hlse"
 path = "src/main.rs"
 
 # A development build serves the checkout it was compiled in as its sysroot (`compile::sysroot`):
 # a Cargo build in a checkout, and the editable install of the repository's environment
 # (`setup.py`). An installation is built without it and finds its sysroot in
-# `<prefix>/share/evoserve` beside `<prefix>/bin/evoserve`.
+# `<prefix>/share/hlse` beside `<prefix>/bin/hlse`.
 [features]
 default = ["live-source"]
 live-source = ["compile/live-source"]

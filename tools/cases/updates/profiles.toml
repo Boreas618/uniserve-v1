@@ -6,7 +6,7 @@ root = "../../.."
 host = "127.0.0.1"
 port = 18797
 ready_path = "/health"
-command = ["target/release/evoserve", "serve", "${UPDATES_WORK}/packages/base"]
+command = ["target/release/hlse", "serve", "${UPDATES_WORK}/packages/base"]
 
 [servers.base.environment]
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
@@ -22,7 +22,7 @@ CARGO_BUILD_JOBS = "16"
 host = "127.0.0.1"
 port = 18797
 ready_path = "/health"
-command = ["target/release/evoserve", "serve", "${UPDATES_WORK}/packages/kernel"]
+command = ["target/release/hlse", "serve", "${UPDATES_WORK}/packages/kernel"]
 
 [servers.kernel.environment]
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
@@ -151,13 +151,13 @@ protocol = "tools/cases/updates/protocol.md"
 [[benchmarks.scheduler-slice.changes]]
 name = "scheduler-01"
 at_s = 30.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-slice.changes]]
 name = "scheduler-02"
 after = "scheduler-01"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [benchmarks.scheduler-run]
 server = "base"
@@ -200,121 +200,121 @@ protocol = "tools/cases/updates/protocol.md"
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-01"
 at_s = 30.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-02"
 after = "scheduler-01"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-03"
 after = "scheduler-02"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-04"
 after = "scheduler-03"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-05"
 after = "scheduler-04"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-06"
 after = "scheduler-05"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-07"
 after = "scheduler-06"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-08"
 after = "scheduler-07"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-09"
 after = "scheduler-08"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-10"
 after = "scheduler-09"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-11"
 after = "scheduler-10"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-12"
 after = "scheduler-11"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-13"
 after = "scheduler-12"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-14"
 after = "scheduler-13"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-15"
 after = "scheduler-14"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-16"
 after = "scheduler-15"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-17"
 after = "scheduler-16"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-18"
 after = "scheduler-17"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-19"
 after = "scheduler-18"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.scheduler-run.changes]]
 name = "scheduler-20"
 after = "scheduler-19"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [benchmarks.kernel-slice]
 server = "base"
@@ -357,14 +357,14 @@ protocol = "tools/cases/updates/protocol.md"
 [[benchmarks.kernel-slice.changes]]
 name = "kernel-01"
 at_s = 30.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-slice.changes]]
 name = "kernel-02"
 after = "kernel-01"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [benchmarks.kernel-run]
@@ -408,140 +408,140 @@ protocol = "tools/cases/updates/protocol.md"
 [[benchmarks.kernel-run.changes]]
 name = "kernel-01"
 at_s = 30.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-02"
 after = "kernel-01"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-03"
 after = "kernel-02"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-04"
 after = "kernel-03"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-05"
 after = "kernel-04"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-06"
 after = "kernel-05"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-07"
 after = "kernel-06"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-08"
 after = "kernel-07"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-09"
 after = "kernel-08"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-10"
 after = "kernel-09"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-11"
 after = "kernel-10"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-12"
 after = "kernel-11"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-13"
 after = "kernel-12"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-14"
 after = "kernel-13"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-15"
 after = "kernel-14"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-16"
 after = "kernel-15"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-17"
 after = "kernel-16"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-18"
 after = "kernel-17"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-19"
 after = "kernel-18"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.kernel-run.changes]]
 name = "kernel-20"
 after = "kernel-19"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [benchmarks.latency-slice]
@@ -585,25 +585,25 @@ protocol = "tools/cases/updates/protocol.md"
 [[benchmarks.latency-slice.changes]]
 name = "unchanged-01"
 at_s = 30.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "unchanged", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "unchanged", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-slice.changes]]
 name = "scheduler-01"
 after = "unchanged-01"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-slice.changes]]
 name = "edit-01"
 after = "scheduler-01"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "edit", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "edit", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-slice.changes]]
 name = "kernel-01"
 after = "edit-01"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [benchmarks.latency-run]
@@ -647,115 +647,115 @@ protocol = "tools/cases/updates/protocol.md"
 [[benchmarks.latency-run.changes]]
 name = "unchanged-01"
 at_s = 30.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "unchanged", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "unchanged", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "unchanged-02"
 after = "unchanged-01"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "unchanged", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "unchanged", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "unchanged-03"
 after = "unchanged-02"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "unchanged", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "unchanged", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "unchanged-04"
 after = "unchanged-03"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "unchanged", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "unchanged", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "unchanged-05"
 after = "unchanged-04"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "unchanged", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "unchanged", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "scheduler-01"
 after = "unchanged-05"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "scheduler-02"
 after = "scheduler-01"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "scheduler-03"
 after = "scheduler-02"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "scheduler-04"
 after = "scheduler-03"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "scheduler-05"
 after = "scheduler-04"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "scheduler-06"
 after = "scheduler-05"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/schedule", "--back", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "edit-01"
 after = "scheduler-06"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "edit", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "edit", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "edit-02"
 after = "edit-01"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "edit", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "edit", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "edit-03"
 after = "edit-02"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "edit", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "edit", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "edit-04"
 after = "edit-03"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "edit", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "edit", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "edit-05"
 after = "edit-04"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "edit", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "edit", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/base"]
 
 [[benchmarks.latency-run.changes]]
 name = "kernel-01"
 after = "edit-05"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.latency-run.changes]]
 name = "kernel-02"
 after = "kernel-01"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"
 
 [[benchmarks.latency-run.changes]]
 name = "kernel-03"
 after = "kernel-02"
 delay_s = 15.0
-command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--hlse", "target/release/hlse", "--hold-s", "10.0", "--to", "${UPDATES_WORK}/packages/kernel"]
 trial_configuration = "kernel"

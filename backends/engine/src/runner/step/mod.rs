@@ -173,7 +173,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::batch::{Batch, BatchOutput, Shape as BatchShape, TimingCounters};
-use evoserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
+use hlse::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 use nn::TokenBatch;
 use platform::Stream;
 use service::span::{self, Stage};
@@ -1088,7 +1088,7 @@ impl StepRunner {
     }
 
     /// Scores `tokens` under `logits` (`[rows, vocabulary]`): the `logprobs` operator
-    /// (`evoserve::sampling::Logprobs`), into the outputs of [`StepRunner::scores`], in the order
+    /// (`hlse::sampling::Logprobs`), into the outputs of [`StepRunner::scores`], in the order
     /// a step's outputs state them.
     pub(crate) fn score_logits(&self, logits: &Tensor, tokens: &Tensor) -> Result<Vec<Tensor>> {
         let rows = tokens.dims().first().copied().unwrap_or(0);
@@ -1516,7 +1516,7 @@ pub(super) struct Prepared {
 
 impl StepRunner {
     /// The inputs of a step of `rows` rows and `tokens` tokens from the requests' progress on
-    /// the device: the base's call of `prepare_inputs` (`evoserve::progress`) for each appended
+    /// the device: the base's call of `prepare_inputs` (`hlse::progress`) for each appended
     /// context of `pages`, the rows' gathered tables, which a forward issues before anything
     /// that reads its inputs. Each row's progress row, random stream and staged ids are the
     /// host's columns ([`Column::Progress`], [`Column::Seeds`], [`Column::StagedIds`], with

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of `all_reduce`'s module entry (`evoserve_launch`).
+// The call structure of `all_reduce`'s module entry (`hlse_launch`).
 //
 // The package launches the module positionally (`core.rs`): the compile base packs the launch's
 // arguments into this structure by the signature the module's `metadata.json` states
@@ -12,10 +12,10 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
-struct evoserve_all_reduce_call {
-  /// In-place buffer `[count]` of `dtype` (`EVOSERVE_DTYPE_BF16` or `EVOSERVE_DTYPE_F32`).
+struct hlse_all_reduce_call {
+  /// In-place buffer `[count]` of `dtype` (`HLSE_DTYPE_BF16` or `HLSE_DTYPE_F32`).
   void *x;
   /// The rank's unicast and multicast addresses of the module's symmetric buffer.
   void *unicast;
@@ -30,7 +30,7 @@ struct evoserve_all_reduce_call {
   int64_t ranks;
   /// Total number of elements in `x`.
   int64_t count;
-  /// Element type code (`EVOSERVE_DTYPE_BF16` or `EVOSERVE_DTYPE_F32`).
+  /// Element type code (`HLSE_DTYPE_BF16` or `HLSE_DTYPE_F32`).
   int64_t dtype;
   /// Dedicated zero-barrier 3-ring Lamport + peer-unicast BT two-shot buffer
   /// (`Fill::Bits16(0x8000)`, optional: null falls back to barrier paths).
@@ -41,13 +41,13 @@ struct evoserve_all_reduce_call {
   int64_t bt_region_bytes;
   int64_t bt_local_bytes;
   /// NUL-terminated refusal message on a nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
-static_assert(offsetof(evoserve_all_reduce_call, x) == 0, "the package's packing of evoserve_all_reduce_call");
-static_assert(offsetof(evoserve_all_reduce_call, local) == 24, "the package's packing of evoserve_all_reduce_call");
-static_assert(offsetof(evoserve_all_reduce_call, count) == 64, "the package's packing of evoserve_all_reduce_call");
-static_assert(offsetof(evoserve_all_reduce_call, dtype) == 72, "the package's packing of evoserve_all_reduce_call");
-static_assert(offsetof(evoserve_all_reduce_call, bt_unicast) == 80, "the package's packing of evoserve_all_reduce_call");
-static_assert(offsetof(evoserve_all_reduce_call, error) == 128, "the package's packing of evoserve_all_reduce_call");
-static_assert(sizeof(evoserve_all_reduce_call) == 640, "the package's packing of evoserve_all_reduce_call");
+static_assert(offsetof(hlse_all_reduce_call, x) == 0, "the package's packing of hlse_all_reduce_call");
+static_assert(offsetof(hlse_all_reduce_call, local) == 24, "the package's packing of hlse_all_reduce_call");
+static_assert(offsetof(hlse_all_reduce_call, count) == 64, "the package's packing of hlse_all_reduce_call");
+static_assert(offsetof(hlse_all_reduce_call, dtype) == 72, "the package's packing of hlse_all_reduce_call");
+static_assert(offsetof(hlse_all_reduce_call, bt_unicast) == 80, "the package's packing of hlse_all_reduce_call");
+static_assert(offsetof(hlse_all_reduce_call, error) == 128, "the package's packing of hlse_all_reduce_call");
+static_assert(sizeof(hlse_all_reduce_call) == 640, "the package's packing of hlse_all_reduce_call");

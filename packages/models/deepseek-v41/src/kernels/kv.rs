@@ -1,10 +1,10 @@
 //! Compact 16-plane KV context descriptors (`SourceRows`, `Place`), key commit, fused Q/KV commit,
 //! and compression.
 
-use evoserve::compute::{self, Arg, Constant, Grid, Started, Value};
-use evoserve::kernel::{Kernel, Op, listed};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, register};
+use hlse::compute::{self, Arg, Constant, Grid, Started, Value};
+use hlse::kernel::{Kernel, Op, listed};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, register};
 
 use super::rope::{Rotation, SplitQKvNormArgs, SplitQKvNormKernel};
 use super::{HC_ROPE_QUANT_SM100, Param, is_sm100, launch, request_lanes, warps};
@@ -77,7 +77,7 @@ pub(super) fn page_stride(plane: &Tensor) -> Result<usize> {
     let (shape, strides) = (plane.shape(), plane.strides());
     match (&shape[..], &strides[..]) {
         ([_, _, width], [stride, row, 1]) if row == width => Ok(*stride),
-        _ => Err(evoserve::Error::new(format!(
+        _ => Err(hlse::Error::new(format!(
             "a plane is [pages, page, width] with each page's rows contiguous, not {shape:?} at \
              strides {strides:?}"
         ))),
@@ -94,7 +94,7 @@ pub(super) fn shared_stride(planes: &[&Tensor]) -> Result<usize> {
     let first = strides.next().transpose()?.unwrap_or(0);
     for stride in strides {
         if stride? != first {
-            return Err(evoserve::Error::new(
+            return Err(hlse::Error::new(
                 "a launch's planes lie in the same pages, at one page stride",
             ));
         }
@@ -683,7 +683,7 @@ impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
 
 /// Registers the fused commit and compression kernels. [`CommitKernel`] is launched directly by
 /// [`SplitQKvNormCommitKernel`]'s fallback and registered at no path: `commit` is the base's own
-/// operator ([`evoserve::kernel::RESERVED`]), whose path no package registers at.
+/// operator ([`hlse::kernel::RESERVED`]), whose path no package registers at.
 pub(super) fn register() {
     register::kernel::<SplitQKvNormCommit>("", SplitQKvNormCommitKernel);
     register::kernel::<Compress>("", CompressKernel);

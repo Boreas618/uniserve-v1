@@ -88,13 +88,13 @@ LEASES = {
 
 #: The readings compared at rest, by metric family.
 AT_REST = (
-    "evoserve_kv_cache_used_pages",
-    "evoserve_gpu_reserved_bytes",
-    "evoserve_host_unallocated_bytes",
-    "evoserve_requests_in_flight",
-    "evoserve_requests_held",
-    "evoserve_scheduler_running_requests",
-    "evoserve_scheduler_waiting_requests",
+    "hlse_kv_cache_used_pages",
+    "hlse_gpu_reserved_bytes",
+    "hlse_host_unallocated_bytes",
+    "hlse_requests_in_flight",
+    "hlse_requests_held",
+    "hlse_scheduler_running_requests",
+    "hlse_scheduler_waiting_requests",
 )
 
 #: Device memory the driver may round a context's allocations to, in MiB.
@@ -296,7 +296,7 @@ def remote_ends(
         {
             key: value
             for key, value in before[-1]["m"].items()
-            if key.startswith("evoserve_requests_in_flight")
+            if key.startswith("hlse_requests_in_flight")
         }
         if before
         else {}

@@ -2,8 +2,8 @@
 //! over an arena that holds about eight of its longest requests, which the pool's arena ledger
 //! checks offset by offset.
 
-use evoserve::allocator::{Allocator, Arena, Medium};
-use evoserve_testing::Base;
+use hlse::allocator::{Allocator, Arena, Medium};
+use hlse_testing::Base;
 
 use crate::replay::{Arrival, Measures, Model, replay};
 

@@ -1,7 +1,7 @@
 //! The wasmtime backend for package modules: compiles modules (rejecting every import but the
-//! `evoserve` module's, so a module reaches the host through the base's imports alone), hosts
-//! `evoserve-builtins` and the deployment module in one `Store`, enforces fuel, memory, and epoch
-//! deadlines, checks every handle call in the calling instance's own `evoserve_core::Handles`
+//! `hlse` module's, so a module reaches the host through the base's imports alone), hosts
+//! `hlse-builtins` and the deployment module in one `Store`, enforces fuel, memory, and epoch
+//! deadlines, checks every handle call in the calling instance's own `hlse_core::Handles`
 //! table, and seals the registration table when `main` returns.
 
 mod imports;
@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant as Clock;
 
-use evoserve::abi;
-use evoserve_core::Registry as CoreRegistry;
+use hlse::abi;
+use hlse_core::Registry as CoreRegistry;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::Digest as _;
@@ -64,12 +64,12 @@ impl std::fmt::Debug for Module {
 }
 
 impl Module {
-    /// Compiles the module `bytes` once they are verified to import only from `"evoserve"` (no
+    /// Compiles the module `bytes` once they are verified to import only from `"hlse"` (no
     /// WASI) and to speak this base's SDK.
     ///
     /// # Errors
     ///
-    /// [`Error::Load`] for invalid bytes, any import outside `"evoserve"`, or another SDK's ABI.
+    /// [`Error::Load`] for invalid bytes, any import outside `"hlse"`, or another SDK's ABI.
     pub fn new(bytes: &[u8]) -> Result<Self> {
         checked(bytes)?;
         let module = crate::compiling(|| wasmtime::Module::new(crate::engine()?, bytes))
@@ -438,12 +438,12 @@ impl Instance {
 /// Checks the module `bytes` before anything compiles, reads or keeps code of them: they speak
 /// the encodings of this base's SDK (a module speaks those of the SDK it was built against, and
 /// only one of this base's SDK reads and writes what this base does), and they import only from
-/// `"evoserve"`, as the bytes themselves state it.
+/// `"hlse"`, as the bytes themselves state it.
 ///
 /// # Errors
 ///
 /// [`Error::Load`] for bytes that do not parse, another SDK's ABI identity, or an import
-/// outside `"evoserve"`.
+/// outside `"hlse"`.
 fn checked(bytes: &[u8]) -> Result<()> {
     let built = identity(bytes)?;
     if built.as_deref() != Some(abi::IDENTITY) {
@@ -502,7 +502,7 @@ fn identity(bytes: &[u8]) -> Result<Option<String>> {
 fn compiled_name(engine: &wasmtime::Engine, bytes: &[u8]) -> String {
     use std::hash::{Hash as _, Hasher as _};
 
-    let mut digest = evoserve_core::sha256::Sha256::new();
+    let mut digest = hlse_core::sha256::Sha256::new();
     digest.update(bytes);
     let digest: String = digest
         .finalize()
@@ -530,7 +530,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let module = |name: &str| {
             wat::parse_str(format!(
-                r#"(module (@custom "evoserve_abi" "{}") (func (export "{name}")))"#,
+                r#"(module (@custom "hlse_abi" "{}") (func (export "{name}")))"#,
                 abi::IDENTITY
             ))
             .unwrap()
@@ -586,7 +586,7 @@ mod tests {
         assert!(matches!(err, Error::Load(ref msg) if msg.contains("ABI identity none")));
 
         let wrong = wat::parse_str(
-            r#"(module (@custom "evoserve_abi" "0000000000000000000000000000000000000000000000000000000000000000") (func (export "f")))"#,
+            r#"(module (@custom "hlse_abi" "0000000000000000000000000000000000000000000000000000000000000000") (func (export "f")))"#,
         )
         .unwrap();
         let err = Module::new(&wrong).expect_err("mismatched ABI section must fail");
@@ -648,11 +648,11 @@ mod tests {
         .expect("builtins instantiate");
         assert!(
             instance.exports.invoke_fast.is_some(),
-            "evoserve-builtins must export evoserve_invoke_fast"
+            "hlse-builtins must export hlse_invoke_fast"
         );
         assert!(
             instance.exports.launch.is_some(),
-            "evoserve-builtins must export evoserve_launch"
+            "hlse-builtins must export hlse_launch"
         );
     }
 }

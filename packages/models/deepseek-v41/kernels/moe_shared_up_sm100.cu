@@ -26,9 +26,9 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
-typedef struct evoserve_shared_up_call {
+typedef struct hlse_shared_up_call {
   const void* a_ptr;
   const void* a_sc_ptr;
   const void* w_ptr;
@@ -46,12 +46,12 @@ typedef struct evoserve_shared_up_call {
   int64_t grid_blocks;
   int64_t swizzle_scales;
   char error[512];
-} evoserve_shared_up_call;
+} hlse_shared_up_call;
 
-static_assert(sizeof(evoserve_shared_up_call) == 640,
-              "evoserve_shared_up_call size must match moe_shared_up_sm100_build.py");
-static_assert(offsetof(evoserve_shared_up_call, error) == 128,
-              "evoserve_shared_up_call::error offset must match metadata.json");
+static_assert(sizeof(hlse_shared_up_call) == 640,
+              "hlse_shared_up_call size must match moe_shared_up_sm100_build.py");
+static_assert(offsetof(hlse_shared_up_call, error) == 128,
+              "hlse_shared_up_call::error offset must match metadata.json");
 
 namespace {
 
@@ -965,10 +965,10 @@ __global__ void __launch_bounds__(192, 3) shared_up_small_kernel(
     float limit,
     int64_t splits,
     int64_t chunk_k) {
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
-  EVOSERVE_PDL_CONSTANT(inter);
-  EVOSERVE_PDL_CONSTANT(depth);
-  EVOSERVE_PDL_CONSTANT(chunk_k);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(inter);
+  HLSE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(chunk_k);
   shared_up_impl<BM, STAGES, SPLIT_K, SWIZZLE>(
       &w_tmap,
       nullptr,
@@ -1001,10 +1001,10 @@ __global__ void __launch_bounds__(224, (BM == 64 && !SPLIT_K) ? 2 : 3) shared_up
     float limit,
     int64_t splits,
     int64_t chunk_k) {
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
-  EVOSERVE_PDL_CONSTANT(inter);
-  EVOSERVE_PDL_CONSTANT(depth);
-  EVOSERVE_PDL_CONSTANT(chunk_k);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(inter);
+  HLSE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(chunk_k);
   shared_up_impl<BM, STAGES, SPLIT_K, SWIZZLE>(
       &w_tmap,
       &a_tmap,
@@ -1046,9 +1046,9 @@ __global__ void __cluster_dims__(1, 1, 2) __launch_bounds__(224, 1)
         int64_t depth,
         float limit) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
-  EVOSERVE_PDL_CONSTANT(inter);
-  EVOSERVE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(inter);
+  HLSE_PDL_CONSTANT(depth);
   static constexpr int BM = 64;
   static constexpr int STAGES = 3;
   static constexpr int ACC_COLS = 64;
@@ -1423,9 +1423,9 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
         int64_t depth,
         float limit) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
-  EVOSERVE_PDL_CONSTANT(inter);
-  EVOSERVE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(inter);
+  HLSE_PDL_CONSTANT(depth);
   static_assert(
       BM == 32 || BM == 64 || BM == 128,
       "shared_up_c4_dsmem_kernel supports BM in {32, 64, 128}");
@@ -1915,7 +1915,7 @@ __global__ void __launch_bounds__(576, 2) shared_swiglu_quant_reduce_kernel(
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 
-int32_t fail_sh_up(evoserve_shared_up_call* call, const char* msg) {
+int32_t fail_sh_up(hlse_shared_up_call* call, const char* msg) {
   std::snprintf(call->error, sizeof(call->error), "%s", msg);
   return 1;
 }
@@ -1960,7 +1960,7 @@ template <int BM, bool SWIZZLE>
 cudaError_t launch_shared_up_c4_dsmem(
     DeviceState& state,
     int kid,
-    const evoserve_shared_up_call* call,
+    const hlse_shared_up_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap& a_tmap,
     unsigned n_tiles,
@@ -1995,7 +1995,7 @@ template <bool SWIZZLE>
 cudaError_t launch_shared_up_c2_dsmem(
     DeviceState& state,
     int kid,
-    const evoserve_shared_up_call* call,
+    const hlse_shared_up_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap& a_tmap,
     unsigned n_tiles,
@@ -2030,7 +2030,7 @@ template <int BM, bool SPLIT_K, bool SWIZZLE>
 cudaError_t launch_shared_up_variant(
     DeviceState& state,
     int kid,
-    const evoserve_shared_up_call* call,
+    const hlse_shared_up_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap* a_tmap,
     float limit,
@@ -2094,7 +2094,7 @@ template <bool SPLIT_K, bool SWIZZLE>
 cudaError_t dispatch_shared_up_bm(
     DeviceState& state,
     int base_kid,
-    const evoserve_shared_up_call* call,
+    const hlse_shared_up_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap* a_tmap,
     float limit,
@@ -2119,7 +2119,7 @@ cudaError_t dispatch_shared_up_bm(
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_shared_up_call* call, void* raw_stream) {
+extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
   if (call == nullptr) {
     return 1;
   }

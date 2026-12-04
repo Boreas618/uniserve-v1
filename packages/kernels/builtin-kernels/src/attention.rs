@@ -35,11 +35,11 @@
 //! `staged_attention` keeps the selection above: its caller stages a verification's queries for
 //! the trtllm-gen kernels (`rope_kv_stage`).
 
-use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
-use evoserve::context::{self, Pages};
-use evoserve::kernel::Kernel;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, kernel_file, register};
+use hlse::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use hlse::context::{self, Pages};
+use hlse::kernel::Kernel;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, kernel_file, register};
 use layers::ops::{
     ActAndMulArgs, DEFAULT_SPAN, GatedScatter, GatedScatterArgs, INDEX_KEYS, IndexScores,
     IndexScoresArgs, IndexedAttention, IndexedAttentionArgs, KEYS, KvWrite, KvWriteArgs,
@@ -201,7 +201,7 @@ const INDEXED_WARPS: i64 = 4;
 /// which bounds its rows for a wide head so that the tile stays in registers.
 const INDEXED_TILE_ELEMENTS: usize = 8192;
 
-/// The phase of a trtllm-gen call, as `paged_attention.h` numbers it (`evoserve_phase`).
+/// The phase of a trtllm-gen call, as `paged_attention.h` numbers it (`hlse_phase`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
     /// Packed query rows with their offsets: the context kernels.
@@ -782,8 +782,8 @@ fn write_scaled_pair(
 ) -> Result<()> {
     let dtype = key.dtype();
     let kernel = match dtype {
-        DType::Bf16 => "evoserve_kv_write_scaled_bf16",
-        DType::F32 => "evoserve_kv_write_scaled_f32",
+        DType::Bf16 => "hlse_kv_write_scaled_bf16",
+        DType::F32 => "hlse_kv_write_scaled_f32",
         _ => {
             return Err(Error::new(format!(
                 "{operator}: an E4M3 cache is written from bf16 or f32 rows, not {dtype:?}"
@@ -1063,12 +1063,12 @@ fn stage(
     {
         let (kernel_name, grid) = if slots >= 128 && width >= 1024 {
             (
-                "evoserve_unstage_w4_bf16",
+                "hlse_unstage_w4_bf16",
                 Grid::new([slots, width.div_ceil(1024), 1]),
             )
         } else {
             (
-                "evoserve_unstage_bf16",
+                "hlse_unstage_bf16",
                 Grid::new([slots, width.div_ceil(256), 1]),
             )
         };
@@ -1641,7 +1641,7 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
                 }
                 let module = compute::module(
                     FUSED_ATTENTION,
-                    &[("KERNEL", Value::Text("evoserve_unstage_inplace_bf16"))],
+                    &[("KERNEL", Value::Text("hlse_unstage_inplace_bf16"))],
                 )?;
                 let row_stride = a.out.strides()[0];
                 return compute::launch(
@@ -1917,56 +1917,56 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 0
             };
             let kernel_name = match (check_slots, weight_f32, unit_fp8, query_fp8, tier) {
-                (false, true, true, true, 2) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q_v16_w4",
-                (false, true, true, true, 1) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q_w4",
-                (false, true, true, true, _) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q",
-                (false, true, true, false, 2) => "evoserve_rope_kv_stage_128_f32w_fp8kv_v16_w4",
-                (false, true, true, false, 1) => "evoserve_rope_kv_stage_128_f32w_fp8kv_w4",
-                (false, true, true, false, _) => "evoserve_rope_kv_stage_128_f32w_fp8kv",
-                (false, true, false, _, 2) => "evoserve_rope_kv_stage_128_f32w_bf16kv_v16_w4",
-                (false, true, false, _, 1) => "evoserve_rope_kv_stage_128_f32w_bf16kv_w4",
-                (false, true, false, _, _) => "evoserve_rope_kv_stage_128_f32w_bf16kv",
+                (false, true, true, true, 2) => "hlse_rope_kv_stage_128_f32w_fp8kv_fp8q_v16_w4",
+                (false, true, true, true, 1) => "hlse_rope_kv_stage_128_f32w_fp8kv_fp8q_w4",
+                (false, true, true, true, _) => "hlse_rope_kv_stage_128_f32w_fp8kv_fp8q",
+                (false, true, true, false, 2) => "hlse_rope_kv_stage_128_f32w_fp8kv_v16_w4",
+                (false, true, true, false, 1) => "hlse_rope_kv_stage_128_f32w_fp8kv_w4",
+                (false, true, true, false, _) => "hlse_rope_kv_stage_128_f32w_fp8kv",
+                (false, true, false, _, 2) => "hlse_rope_kv_stage_128_f32w_bf16kv_v16_w4",
+                (false, true, false, _, 1) => "hlse_rope_kv_stage_128_f32w_bf16kv_w4",
+                (false, true, false, _, _) => "hlse_rope_kv_stage_128_f32w_bf16kv",
                 (false, false, true, true, 2) => {
-                    "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q_v16_w4"
+                    "hlse_rope_kv_stage_128_bf16w_fp8kv_fp8q_v16_w4"
                 }
-                (false, false, true, true, 1) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q_w4",
-                (false, false, true, true, _) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q",
-                (false, false, true, false, 2) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_v16_w4",
-                (false, false, true, false, 1) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_w4",
-                (false, false, true, false, _) => "evoserve_rope_kv_stage_128_bf16w_fp8kv",
-                (false, false, false, _, 2) => "evoserve_rope_kv_stage_128_bf16w_bf16kv_v16_w4",
-                (false, false, false, _, 1) => "evoserve_rope_kv_stage_128_bf16w_bf16kv_w4",
-                (false, false, false, _, _) => "evoserve_rope_kv_stage_128_bf16w_bf16kv",
+                (false, false, true, true, 1) => "hlse_rope_kv_stage_128_bf16w_fp8kv_fp8q_w4",
+                (false, false, true, true, _) => "hlse_rope_kv_stage_128_bf16w_fp8kv_fp8q",
+                (false, false, true, false, 2) => "hlse_rope_kv_stage_128_bf16w_fp8kv_v16_w4",
+                (false, false, true, false, 1) => "hlse_rope_kv_stage_128_bf16w_fp8kv_w4",
+                (false, false, true, false, _) => "hlse_rope_kv_stage_128_bf16w_fp8kv",
+                (false, false, false, _, 2) => "hlse_rope_kv_stage_128_bf16w_bf16kv_v16_w4",
+                (false, false, false, _, 1) => "hlse_rope_kv_stage_128_bf16w_bf16kv_w4",
+                (false, false, false, _, _) => "hlse_rope_kv_stage_128_bf16w_bf16kv",
                 (true, true, true, true, 2) => {
-                    "evoserve_rope_kv_stage_128_owned_f32w_fp8kv_fp8q_v16_w4"
+                    "hlse_rope_kv_stage_128_owned_f32w_fp8kv_fp8q_v16_w4"
                 }
                 (true, true, true, true, 1) => {
-                    "evoserve_rope_kv_stage_128_owned_f32w_fp8kv_fp8q_w4"
+                    "hlse_rope_kv_stage_128_owned_f32w_fp8kv_fp8q_w4"
                 }
-                (true, true, true, true, _) => "evoserve_rope_kv_stage_128_owned_f32w_fp8kv_fp8q",
-                (true, true, true, false, 2) => "evoserve_rope_kv_stage_128_owned_f32w_fp8kv_v16_w4",
-                (true, true, true, false, 1) => "evoserve_rope_kv_stage_128_owned_f32w_fp8kv_w4",
-                (true, true, true, false, _) => "evoserve_rope_kv_stage_128_owned_f32w_fp8kv",
-                (true, true, false, _, 2) => "evoserve_rope_kv_stage_128_owned_f32w_bf16kv_v16_w4",
-                (true, true, false, _, 1) => "evoserve_rope_kv_stage_128_owned_f32w_bf16kv_w4",
-                (true, true, false, _, _) => "evoserve_rope_kv_stage_128_owned_f32w_bf16kv",
+                (true, true, true, true, _) => "hlse_rope_kv_stage_128_owned_f32w_fp8kv_fp8q",
+                (true, true, true, false, 2) => "hlse_rope_kv_stage_128_owned_f32w_fp8kv_v16_w4",
+                (true, true, true, false, 1) => "hlse_rope_kv_stage_128_owned_f32w_fp8kv_w4",
+                (true, true, true, false, _) => "hlse_rope_kv_stage_128_owned_f32w_fp8kv",
+                (true, true, false, _, 2) => "hlse_rope_kv_stage_128_owned_f32w_bf16kv_v16_w4",
+                (true, true, false, _, 1) => "hlse_rope_kv_stage_128_owned_f32w_bf16kv_w4",
+                (true, true, false, _, _) => "hlse_rope_kv_stage_128_owned_f32w_bf16kv",
                 (true, false, true, true, 2) => {
-                    "evoserve_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q_v16_w4"
+                    "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q_v16_w4"
                 }
                 (true, false, true, true, 1) => {
-                    "evoserve_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q_w4"
+                    "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q_w4"
                 }
-                (true, false, true, true, _) => "evoserve_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q",
+                (true, false, true, true, _) => "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q",
                 (true, false, true, false, 2) => {
-                    "evoserve_rope_kv_stage_128_owned_bf16w_fp8kv_v16_w4"
+                    "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_v16_w4"
                 }
-                (true, false, true, false, 1) => "evoserve_rope_kv_stage_128_owned_bf16w_fp8kv_w4",
-                (true, false, true, false, _) => "evoserve_rope_kv_stage_128_owned_bf16w_fp8kv",
+                (true, false, true, false, 1) => "hlse_rope_kv_stage_128_owned_bf16w_fp8kv_w4",
+                (true, false, true, false, _) => "hlse_rope_kv_stage_128_owned_bf16w_fp8kv",
                 (true, false, false, _, 2) => {
-                    "evoserve_rope_kv_stage_128_owned_bf16w_bf16kv_v16_w4"
+                    "hlse_rope_kv_stage_128_owned_bf16w_bf16kv_v16_w4"
                 }
-                (true, false, false, _, 1) => "evoserve_rope_kv_stage_128_owned_bf16w_bf16kv_w4",
-                (true, false, false, _, _) => "evoserve_rope_kv_stage_128_owned_bf16w_bf16kv",
+                (true, false, false, _, 1) => "hlse_rope_kv_stage_128_owned_bf16w_bf16kv_w4",
+                (true, false, false, _, _) => "hlse_rope_kv_stage_128_owned_bf16w_bf16kv",
             };
             let grid = match tier {
                 2 => Grid::new([tokens.div_ceil(8), q_heads + kv_heads, 1]),
@@ -2144,17 +2144,17 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 && cache_strides[2].is_multiple_of(8);
             let (kernel_name, grid) = if fast_256 && tokens >= 64 && tokens.is_multiple_of(4) {
                 (
-                    "evoserve_rope_kv_stage_256_w4_bf16",
+                    "hlse_rope_kv_stage_256_w4_bf16",
                     Grid::new([tokens / 4, q_heads + kv_heads, 1]),
                 )
             } else if fast_256 {
                 (
-                    "evoserve_rope_kv_stage_256_bf16",
+                    "hlse_rope_kv_stage_256_bf16",
                     Grid::new([tokens, q_heads + kv_heads, 1]),
                 )
             } else {
                 (
-                    "evoserve_rope_kv_stage_bf16",
+                    "hlse_rope_kv_stage_bf16",
                     Grid::new([tokens, q_heads + kv_heads, 1]),
                 )
             };
@@ -2473,18 +2473,18 @@ impl Kernel<RopeKvWrite> for BuiltinRopeKvWrite {
                 0
             };
             let kernel_name = match (weight_f32, unit_fp8, tier) {
-                (true, true, 2) => "evoserve_rope_kv_write_multi_128_f32w_fp8kv_v16_w4",
-                (true, true, 1) => "evoserve_rope_kv_write_multi_128_f32w_fp8kv_w4",
-                (true, true, _) => "evoserve_rope_kv_write_multi_128_f32w_fp8kv",
-                (true, false, 2) => "evoserve_rope_kv_write_multi_128_f32w_bf16kv_v16_w4",
-                (true, false, 1) => "evoserve_rope_kv_write_multi_128_f32w_bf16kv_w4",
-                (true, false, _) => "evoserve_rope_kv_write_multi_128_f32w_bf16kv",
-                (false, true, 2) => "evoserve_rope_kv_write_multi_128_bf16w_fp8kv_v16_w4",
-                (false, true, 1) => "evoserve_rope_kv_write_multi_128_bf16w_fp8kv_w4",
-                (false, true, _) => "evoserve_rope_kv_write_multi_128_bf16w_fp8kv",
-                (false, false, 2) => "evoserve_rope_kv_write_multi_128_bf16w_bf16kv_v16_w4",
-                (false, false, 1) => "evoserve_rope_kv_write_multi_128_bf16w_bf16kv_w4",
-                (false, false, _) => "evoserve_rope_kv_write_multi_128_bf16w_bf16kv",
+                (true, true, 2) => "hlse_rope_kv_write_multi_128_f32w_fp8kv_v16_w4",
+                (true, true, 1) => "hlse_rope_kv_write_multi_128_f32w_fp8kv_w4",
+                (true, true, _) => "hlse_rope_kv_write_multi_128_f32w_fp8kv",
+                (true, false, 2) => "hlse_rope_kv_write_multi_128_f32w_bf16kv_v16_w4",
+                (true, false, 1) => "hlse_rope_kv_write_multi_128_f32w_bf16kv_w4",
+                (true, false, _) => "hlse_rope_kv_write_multi_128_f32w_bf16kv",
+                (false, true, 2) => "hlse_rope_kv_write_multi_128_bf16w_fp8kv_v16_w4",
+                (false, true, 1) => "hlse_rope_kv_write_multi_128_bf16w_fp8kv_w4",
+                (false, true, _) => "hlse_rope_kv_write_multi_128_bf16w_fp8kv",
+                (false, false, 2) => "hlse_rope_kv_write_multi_128_bf16w_bf16kv_v16_w4",
+                (false, false, 1) => "hlse_rope_kv_write_multi_128_bf16w_bf16kv_w4",
+                (false, false, _) => "hlse_rope_kv_write_multi_128_bf16w_bf16kv",
             };
             let grid = match tier {
                 2 => Grid::new([tokens.div_ceil(8), chunk_len * a.kv_heads, 1]),
@@ -2650,12 +2650,12 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
             };
             let (kernel_name, grid) = if tokens >= 128 && width >= 1024 {
                 (
-                    "evoserve_gated_scatter_w4_bf16",
+                    "hlse_gated_scatter_w4_bf16",
                     Grid::new([tokens, width.div_ceil(1024), 1]),
                 )
             } else {
                 (
-                    "evoserve_gated_scatter_bf16",
+                    "hlse_gated_scatter_bf16",
                     Grid::new([tokens, width.div_ceil(256), 1]),
                 )
             };

@@ -4,7 +4,7 @@ Usage:
     python3 report.py <bundle> [--artifacts-dir <dir>] > report.md
 
 Reads:
-- `<bundle>/case.json`: `evoserve-eval check-case` output against
+- `<bundle>/case.json`: `hlse-eval check-case` output against
   `controls/chat-tools-bf16` (pass item 1);
 - `<bundle>/timeline.json` and `<bundle>/server-logs/*.log`: update events and
   per-generation phase timestamps dividing edit-to-serving time into build,
@@ -363,7 +363,7 @@ def main() -> None:
                 f"{item.get('count')} of {item.get('of')} ({first})"
             )
     else:
-        print("- `case.json` not found; run `evoserve-eval check-case` first.")
+        print("- `case.json` not found; run `hlse-eval check-case` first.")
 
     # Pass items 2 & 3: iterations, 5-part edit-to-serving split, 60 s windows.
     updates = parse_update_events(timeline)

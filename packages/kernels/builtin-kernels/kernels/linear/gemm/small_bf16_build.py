@@ -1,6 +1,6 @@
 """Build module for small-M BF16 PDL GEMV and Tensor-Core GEMM."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 SIGNATURE = {
     "input": "*bf16",
@@ -16,17 +16,17 @@ SIGNATURE = {
 }
 
 KERNELS = {
-    "evoserve_gemv_bf16_m1_r1": 4,
-    "evoserve_gemv_bf16_m1_r2": 4,
-    "evoserve_gemv_bf16_m1_r4": 4,
-    "evoserve_gemv_bf16_m4_r1": 4,
-    "evoserve_gemv_bf16_m4_r2": 4,
-    "evoserve_gemv_bf16_m4_r4": 4,
-    "evoserve_gemv_bf16_m8_r1": 4,
-    "evoserve_gemv_bf16_m8_r2": 4,
-    "evoserve_gemv_bf16_m8_r4": 4,
-    "evoserve_gemm_bf16_m8_kw8": 8,
-    "evoserve_gemm_bf16_m8_kw16": 16,
+    "hlse_gemv_bf16_m1_r1": 4,
+    "hlse_gemv_bf16_m1_r2": 4,
+    "hlse_gemv_bf16_m1_r4": 4,
+    "hlse_gemv_bf16_m4_r1": 4,
+    "hlse_gemv_bf16_m4_r2": 4,
+    "hlse_gemv_bf16_m4_r4": 4,
+    "hlse_gemv_bf16_m8_r1": 4,
+    "hlse_gemv_bf16_m8_r2": 4,
+    "hlse_gemv_bf16_m8_r4": 4,
+    "hlse_gemm_bf16_m8_kw8": 8,
+    "hlse_gemm_bf16_m8_kw16": 16,
 }
 
 

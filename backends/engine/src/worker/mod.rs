@@ -531,19 +531,19 @@ impl Job {
     /// ([`profiling::ranges`]): one per kind of job.
     fn range(&self) -> &'static CStr {
         match self {
-            Self::Execute { .. } => c"evoserve.worker.execute",
-            Self::Resume { .. } => c"evoserve.worker.resume",
-            Self::Pass { .. } => c"evoserve.worker.pass",
-            Self::Map { .. } => c"evoserve.worker.map",
-            Self::Stamp(_) => c"evoserve.worker.stamp",
-            Self::Capture(_) => c"evoserve.worker.capture",
-            Self::Prepare(..) => c"evoserve.worker.prepare",
-            Self::Captured { .. } => c"evoserve.worker.captured",
-            Self::SwitchBuckets(..) => c"evoserve.worker.switch_buckets",
-            Self::Switch(_) => c"evoserve.worker.switch",
-            Self::Commit(_) => c"evoserve.worker.commit",
-            Self::Rollback(_) => c"evoserve.worker.rollback",
-            Self::Control { .. } => c"evoserve.worker.control",
+            Self::Execute { .. } => c"hlse.worker.execute",
+            Self::Resume { .. } => c"hlse.worker.resume",
+            Self::Pass { .. } => c"hlse.worker.pass",
+            Self::Map { .. } => c"hlse.worker.map",
+            Self::Stamp(_) => c"hlse.worker.stamp",
+            Self::Capture(_) => c"hlse.worker.capture",
+            Self::Prepare(..) => c"hlse.worker.prepare",
+            Self::Captured { .. } => c"hlse.worker.captured",
+            Self::SwitchBuckets(..) => c"hlse.worker.switch_buckets",
+            Self::Switch(_) => c"hlse.worker.switch",
+            Self::Commit(_) => c"hlse.worker.commit",
+            Self::Rollback(_) => c"hlse.worker.rollback",
+            Self::Control { .. } => c"hlse.worker.control",
         }
     }
 }

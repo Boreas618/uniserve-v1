@@ -12,8 +12,8 @@
 //! The headers are found through the standard mechanisms of the packages that ship them:
 //!
 //! - `cuda.h`, `nvml.h` and the CUPTI headers through the `cuda-*` `pkg-config` module of
-//!   NVIDIA's CUDA packages (overridable via `EVOSERVE_CUDA_PKG_CONFIG`, or discovered via
-//!   `pkg-config --list-all` / `CUDA_HOME`), and `cudart-*` (`EVOSERVE_CUDART_PKG_CONFIG`) for the
+//!   NVIDIA's CUDA packages (overridable via `HLSE_CUDA_PKG_CONFIG`, or discovered via
+//!   `pkg-config --list-all` / `CUDA_HOME`), and `cudart-*` (`HLSE_CUDART_PKG_CONFIG`) for the
 //!   runtime headers `nccl.h` includes;
 //! - `nccl.h` through the compiler's default include path, where NVIDIA's `libnccl-dev` package
 //!   installs it.
@@ -46,8 +46,8 @@ enum PkgFamily {
 impl PkgFamily {
     fn env_var(self) -> &'static str {
         match self {
-            Self::Cuda => "EVOSERVE_CUDA_PKG_CONFIG",
-            Self::Runtime => "EVOSERVE_CUDART_PKG_CONFIG",
+            Self::Cuda => "HLSE_CUDA_PKG_CONFIG",
+            Self::Runtime => "HLSE_CUDART_PKG_CONFIG",
         }
     }
 

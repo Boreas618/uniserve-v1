@@ -23,34 +23,34 @@ const DATA: &str = r#"
     (data (i32.const 56) "\00\00")
 "#;
 
-/// A module of this base's ABI whose `main` is `main` and whose `evoserve_invoke` is `invoke`.
+/// A module of this base's ABI whose `main` is `main` and whose `hlse_invoke` is `invoke`.
 fn module(main: &str, invoke: &str) -> Module {
     let text = format!(
         r#"(module
-            (@custom "evoserve_abi" "{identity}")
-            (import "evoserve" "register"
+            (@custom "hlse_abi" "{identity}")
+            (import "hlse" "register"
                 (func $register (param i32 i32 i32 i32 i32 i32) (result i32)))
-            (import "evoserve" "call"
+            (import "hlse" "call"
                 (func $call (param i32 i32 i32 i32 i32) (result i32)))
             (memory (export "memory") 1)
             {DATA}
-            (func (export "evoserve_alloc") (param i32) (result i32) i32.const 1024)
-            (func (export "evoserve_free") (param i32 i32))
-            (func (export "evoserve_invoke")
+            (func (export "hlse_alloc") (param i32) (result i32) i32.const 1024)
+            (func (export "hlse_free") (param i32 i32))
+            (func (export "hlse_invoke")
                 (param $dispatch i32) (param $entry i32) (param $method i32)
                 (param $input i32) (param $len i32) (result i64)
                 {invoke})
             (func (export "main") (param i32 i32) (result i32)
                 {main}
                 i32.const 0))"#,
-        identity = evoserve::abi::IDENTITY
+        identity = hlse::abi::IDENTITY
     );
     Module::new(&wat::parse_str(text).expect("the module parses")).expect("the module compiles")
 }
 
-/// The reply at `pointer` of `len` bytes, packed as `evoserve_invoke` returns it.
+/// The reply at `pointer` of `len` bytes, packed as `hlse_invoke` returns it.
 fn reply(pointer: u32, len: u32) -> String {
-    format!("i64.const {}", evoserve::abi::pack(pointer, len))
+    format!("i64.const {}", hlse::abi::pack(pointer, len))
 }
 
 /// The built-in packages' module: the model `m` (entry 1), which launches `k`, and the kernel `k`

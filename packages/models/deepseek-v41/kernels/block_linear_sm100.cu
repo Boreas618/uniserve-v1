@@ -45,9 +45,9 @@
 #include <type_traits>
 
 #include "lamport_rings.cuh"
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
-typedef struct evoserve_block_linear_call {
+typedef struct hlse_block_linear_call {
   const void* a_ptr;
   const void* a_sc_ptr;
   const void* w_ptr;
@@ -68,12 +68,12 @@ typedef struct evoserve_block_linear_call {
   int64_t grid_blocks;
   int64_t op;
   char error[512];
-} evoserve_block_linear_call;
+} hlse_block_linear_call;
 
-static_assert(sizeof(evoserve_block_linear_call) == 664,
-              "evoserve_block_linear_call size must match block_linear_sm100_build.py");
-static_assert(offsetof(evoserve_block_linear_call, error) == 152,
-              "evoserve_block_linear_call::error offset must match metadata.json");
+static_assert(sizeof(hlse_block_linear_call) == 664,
+              "hlse_block_linear_call size must match block_linear_sm100_build.py");
+static_assert(offsetof(hlse_block_linear_call, error) == 152,
+              "hlse_block_linear_call::error offset must match metadata.json");
 
 namespace {
 
@@ -1196,10 +1196,10 @@ block_linear_mxfp8_small_kernel(
     int64_t chunk_k) {
   // Model parameters and the launch scalars that address them, read before the dependency wait:
   // no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
-  EVOSERVE_PDL_CONSTANT(rows);
-  EVOSERVE_PDL_CONSTANT(depth);
-  EVOSERVE_PDL_CONSTANT(chunk_k);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(rows);
+  HLSE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(chunk_k);
   block_linear_tcgen05_body<BM, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES>(
       &w_tmap, nullptr, a_ptr, a_sc_ptr, w_sc_ptr, out_ptr, part_ptr, out_codes_ptr,
       out_scales_ptr, rows, width, depth, a_pitch, s_pitch, out_pitch, groups, splits, chunk_k);
@@ -1227,10 +1227,10 @@ block_linear_mxfp8_tma_kernel(
     int64_t chunk_k) {
   // Model parameters and the launch scalars that address them, read before the dependency wait:
   // no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
-  EVOSERVE_PDL_CONSTANT(rows);
-  EVOSERVE_PDL_CONSTANT(depth);
-  EVOSERVE_PDL_CONSTANT(chunk_k);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(rows);
+  HLSE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(chunk_k);
   block_linear_tcgen05_body<BM, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, SWIZZLED_A_SC>(
       &w_tmap, &a_tmap, nullptr, a_sc_ptr, w_sc_ptr, out_ptr, part_ptr, out_codes_ptr,
       out_scales_ptr, rows, width, depth, a_pitch, s_pitch, out_pitch, groups, splits, chunk_k);
@@ -1259,9 +1259,9 @@ block_linear_mxfp8_tma_publish_kernel(
     int64_t ranks) {
   // Model parameters and the launch scalars that address them, read before the dependency wait:
   // no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
-  EVOSERVE_PDL_CONSTANT(rows);
-  EVOSERVE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(rows);
+  HLSE_PDL_CONSTANT(depth);
   block_linear_tcgen05_body<BM, false, false, false, true, true>(
       &w_tmap, &a_tmap, nullptr, a_sc_ptr, w_sc_ptr, out_ptr, nullptr, nullptr, nullptr, rows,
       width, depth, a_pitch, s_pitch, out_pitch, 1, 1, depth, mc_window_base, local_window_base,
@@ -1291,8 +1291,8 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   // Model parameters and the launch scalars that address them, read before the dependency wait:
   // no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
-  EVOSERVE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(depth);
   static_assert(BM == 32 || BM == 64 || BM == 128,
                 "block_linear_c4_dsmem_kernel supports BM in {32, 64, 128}");
   static constexpr int STAGES = 3;
@@ -2219,8 +2219,8 @@ __global__ void __cluster_dims__(1, 1, 8) __launch_bounds__(224, 1)
         int64_t out_pitch) {
   // Model parameters and the launch scalars that address them, read before the dependency wait:
   // no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
-  EVOSERVE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(depth);
   block_linear_cluster_dsmem_body<8, BM, false, false>(
       w_tmap, a_tmap, a_sc_ptr, w_sc_ptr, out_ptr, nullptr, nullptr, rows, width, depth, s_pitch,
       out_pitch, 1);
@@ -2467,7 +2467,7 @@ __global__ void __launch_bounds__(128) linear_sum_quant_sm100(
 
 // ---------------------------------------------------------------------------
 // 3. Zero-TMEM single-launch `CpAsyncMxFp8WarpSplitK` (`op=3` BF16, `op=5` grouped MXFP8 quant)
-//    Ported from FlashInfer SM100 WarpSplitK with EvoServe-native 32-row shared weight scales,
+//    Ported from FlashInfer SM100 WarpSplitK with HLSE-native 32-row shared weight scales,
 //    pre-`griddepcontrol.wait` static weight streaming, runtime `L2::evict_first`, and ptxas 13.0
 //    tile-0 plain-`cp.async` workaround. Eliminates TMEM alloc/dealloc and all split-K partials.
 // ---------------------------------------------------------------------------
@@ -2527,15 +2527,15 @@ mxfp8_warp_splitk_sm100(
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   // Model parameters and the launch scalars that address them, read before the dependency wait:
   // no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(w_ptr);
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
-  EVOSERVE_PDL_CONSTANT(width);
-  EVOSERVE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(w_ptr);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(width);
+  HLSE_PDL_CONSTANT(depth);
   if constexpr (FUSE_QNORM) {
     // The fused q-LoRA RMSNorm passes its gain (`q_norm`, a model parameter) in `a_sc_ptr` and
     // reads it through the read-only path before the wait; the other variants pass the step's
     // activation scales there, which they read only after the wait.
-    EVOSERVE_PDL_CONSTANT(a_sc_ptr);
+    HLSE_PDL_CONSTANT(a_sc_ptr);
   }
   static_assert(OUTPUT_TILE == 16 || OUTPUT_TILE == 32, "OUTPUT_TILE must be 16 or 32");
   static_assert(TOKEN_TILE == 8 || TOKEN_TILE == 16, "TOKEN_TILE must be 8 or 16");
@@ -3196,7 +3196,7 @@ DeviceState& device_state(int device) {
   return states[device];
 }
 
-int32_t fail(evoserve_block_linear_call* call, const char* msg) {
+int32_t fail(hlse_block_linear_call* call, const char* msg) {
   std::snprintf(call->error, sizeof(call->error), "%s", msg);
   return 1;
 }
@@ -3287,7 +3287,7 @@ template <int BM, bool SWIZZLED_A_SC>
 cudaError_t launch_c4_dsmem_variant(
     DeviceState& state,
     int kid,
-    const evoserve_block_linear_call* call,
+    const hlse_block_linear_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap& a_tmap,
     unsigned n_tiles,
@@ -3310,7 +3310,7 @@ template <int BM>
 cudaError_t launch_c8_dsmem_bf16_variant(
     DeviceState& state,
     int kid,
-    const evoserve_block_linear_call* call,
+    const hlse_block_linear_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap& a_tmap,
     unsigned n_tiles,
@@ -3350,7 +3350,7 @@ template <int BM, bool SPLIT_K, bool QUANT_OUT, bool SWIZZLE_SCALES, bool SWIZZL
 cudaError_t launch_mxfp8_variant(
     DeviceState& state,
     int kid,
-    const evoserve_block_linear_call* call,
+    const hlse_block_linear_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap* a_tmap,
     unsigned grid_blocks,
@@ -3394,7 +3394,7 @@ template <bool SPLIT_K, bool QUANT_OUT, bool SWIZZLE_SCALES>
 cudaError_t dispatch_mxfp8_bm(
     DeviceState& state,
     int base_kid,
-    const evoserve_block_linear_call* call,
+    const hlse_block_linear_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap* a_tmap,
     unsigned grid_blocks,
@@ -3424,7 +3424,7 @@ template <bool SPLIT_K>
 cudaError_t dispatch_mxfp8_swizzled_bm(
     DeviceState& state,
     int base_kid,
-    const evoserve_block_linear_call* call,
+    const hlse_block_linear_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap* a_tmap,
     unsigned grid_blocks,
@@ -3458,7 +3458,7 @@ template <
 cudaError_t launch_wsk_variant(
     DeviceState& state,
     int kid,
-    const evoserve_block_linear_call* call,
+    const hlse_block_linear_call* call,
     cudaStream_t stream) {
   constexpr size_t kSmem = wsk_smem_bytes<OUTPUT_TILE, TOKEN_TILE, K_TILE, STAGES>();
   constexpr int kThreads = (6 + B_LOADER_WARPS) * 32;
@@ -3491,7 +3491,7 @@ template <int TOKEN_TILE>
 cudaError_t dispatch_wsk_dense(
     DeviceState& state,
     int base_kid,
-    const evoserve_block_linear_call* call,
+    const hlse_block_linear_call* call,
     cudaStream_t stream) {
   constexpr int B_WARPS_DEEP = 2;
   constexpr int B_WARPS_SHALLOW = (TOKEN_TILE >= 16) ? 2 : 1;
@@ -3550,7 +3550,7 @@ cudaError_t dispatch_wsk_dense(
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_block_linear_call* call, void* raw_stream) {
+extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
   if (call == nullptr) {
     return 1;
   }

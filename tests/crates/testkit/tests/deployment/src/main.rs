@@ -18,14 +18,14 @@
 
 use std::num::NonZeroU32;
 
-use evoserve::checkpoint::Checkpoint;
-use evoserve::decision::{Candidates, Pick};
-use evoserve::mesh::DeviceMesh;
-use evoserve::model::{Batch as Call, Forward, Model, Outputs};
-use evoserve::register;
-use evoserve::request::Request;
-use evoserve::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
-use evoserve::{Error, Result};
+use hlse::checkpoint::Checkpoint;
+use hlse::decision::{Candidates, Pick};
+use hlse::mesh::DeviceMesh;
+use hlse::model::{Batch as Call, Forward, Model, Outputs};
+use hlse::register;
+use hlse::request::Request;
+use hlse::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
+use hlse::{Error, Result};
 
 /// The priority of a request whose presence makes `pick` panic.
 const TRAP: i32 = -1;

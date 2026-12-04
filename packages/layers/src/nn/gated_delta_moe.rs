@@ -4,12 +4,12 @@
 
 use std::ops::Range;
 
-use evoserve::checkpoint::Weights;
-use evoserve::context::Context;
-use evoserve::kernel::call;
-use evoserve::mesh::{Axis, DeviceMesh, Parallel};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result};
+use hlse::checkpoint::Weights;
+use hlse::context::Context;
+use hlse::kernel::call;
+use hlse::mesh::{Axis, DeviceMesh, Parallel};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result};
 
 use super::experts::Nvfp4Stacks;
 use super::gated_delta::GatedDeltaConfig;
@@ -44,7 +44,7 @@ pub(super) fn fused_device(mesh: &DeviceMesh) -> Result<bool> {
     // A process that serves no GPU states no device properties (a CPU-only profile run): it
     // serves no fused layer.
     let sm100 =
-        evoserve::compute::properties().is_ok_and(|properties| properties.capability == (10, 0));
+        hlse::compute::properties().is_ok_and(|properties| properties.capability == (10, 0));
     Ok(sm100
         && mesh.tensor.parts == 4
         && mesh.experts.parts == 1

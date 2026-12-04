@@ -8,7 +8,7 @@ description = "A deployment whose schedule is the package `pd-schedule` and whos
 
 [dependencies]
 chunk = { path = "../../../packages/controllers/chunk" }
-evoserve.workspace = true
+hlse.workspace = true
 pd-schedule = { path = "../../../packages/schedules/pd-schedule" }
 
 [lints]

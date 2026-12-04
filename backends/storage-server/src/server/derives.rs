@@ -24,7 +24,7 @@ use ::storage::protocol::{
     Allocation, ErrorKind, Event, FabricHandle, Location, Priority, Region, Response,
     STAGING_BYTES, Span, StorageRecord, TaskStatus, TensorRecord,
 };
-use evoserve_core::device_storage::{Derive, Done, Refusal, TensorId};
+use hlse_core::device_storage::{Derive, Done, Refusal, TensorId};
 
 use super::ledger::{Answer, Backing, Input, Meta, refused};
 use super::{Handling, Server, invalid};
@@ -535,7 +535,7 @@ mod tests {
                 key: Key([1; 32]),
                 at: Some(Location::Device { gpu: [2; 16] }),
             }),
-            transport: evoserve::kv::Transport::Nixl,
+            transport: hlse::kv::Transport::Nixl,
         }
     }
 

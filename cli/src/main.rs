@@ -1,4 +1,4 @@
-//! `evoserve`: the one executable of a deployment.
+//! `hlse`: the one executable of a deployment.
 //!
 //! A deployment runs this executable as its processes: a node's daemon (`serve`), the engine
 //! process of each node and epoch (`engine`, [`engine::command`]), which the daemon starts from
@@ -35,7 +35,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Returns a cancellation token triggered by SIGINT (Ctrl-C) or SIGTERM.
 ///
-/// The signals arrive through the one stop mechanism every `evoserve` process uses
+/// The signals arrive through the one stop mechanism every `hlse` process uses
 /// (`service::stop_signals`): a self-pipe the runtime waits on. Must be called from within a Tokio
 /// runtime, since it spawns the waiting task. When the pipe or its handlers cannot be installed,
 /// that is logged and the token never fires.
@@ -69,7 +69,7 @@ pub(crate) fn shutdown_signal() -> CancellationToken {
     token
 }
 
-/// Starts the EvoServe command-line process.
+/// Starts the HLSE command-line process.
 fn main() -> Result<std::process::ExitCode> {
     let cli = <Cli as clap::Parser>::parse();
     match cli.command {

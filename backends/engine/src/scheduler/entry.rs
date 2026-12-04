@@ -1,20 +1,20 @@
 //! The execution cache: what the scheduler keeps of each request beside the serving machine, to
-//! perform its effects (`evoserve_core::serving::Admit` inserts an entry, `Forget` removes it).
+//! perform its effects (`hlse_core::serving::Admit` inserts an entry, `Forget` removes it).
 //!
 //! An entry holds what the daemon submitted, which is immutable (the prompt, the sampling
 //! parameters, the stop facts, the event window), the request's owner at the buffer pool, and the
 //! bookkeeping of the effects in progress: the model's question held for the consumer's credit,
 //! the scores of the tokens a row returned until their `Emit`, the clocks the statistics and
 //! probes read. It holds no progress: what a request computed, holds and generated is the
-//! machine's ([`evoserve_core::serving::Serving::view`], `Requests`' record), and nothing here
+//! machine's ([`hlse_core::serving::Serving::view`], `Requests`' record), and nothing here
 //! decides what a request computes next.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use evoserve::request::Media;
-use evoserve_core::serving::{Launch, LaunchRow, RequestView, RowOutcome};
+use hlse::request::Media;
+use hlse_core::serving::{Launch, LaunchRow, RequestView, RowOutcome};
 use proto::request::{
     CacheResume, Event, FinishReason, GenerationRequest, MigrationCause, RequestId, TokenLogprob,
 };
@@ -361,7 +361,7 @@ pub(super) struct MediaWork {
     /// The request's record, which every call and every `next` reads.
     record: Arc<Media>,
     /// The containers of its conditions, in condition order, which its ranks decode as each
-    /// condition states (`evoserve::request::Condition::decode`) when its first call runs there.
+    /// condition states (`hlse::request::Condition::decode`) when its first call runs there.
     conditions: Vec<Arc<proto::MappedMedia>>,
     /// The number of each call's function in the function table, in order: the request's
     /// prompt as the machine records it.
@@ -477,7 +477,7 @@ impl MediaWork {
 }
 
 /// The function of `calls` called `steps` times in a row and nowhere else: the schedule's
-/// denoising steps, one call of the network each (`evoserve::request::Media::steps`).
+/// denoising steps, one call of the network each (`hlse::request::Media::steps`).
 fn steps_function(calls: &[u32], steps: u32) -> Option<u32> {
     if steps == 0 {
         return None;
@@ -543,7 +543,7 @@ pub(super) struct Entry {
     /// The model's question about the request with the model's answer, held while its
     /// consumer's window lacks room for the events its next step may add; answered once credit
     /// returns.
-    pub(super) held: Option<(evoserve_core::serving::Next, Option<(u32, u32)>)>,
+    pub(super) held: Option<(hlse_core::serving::Next, Option<(u32, u32)>)>,
     /// The function the model stated for its next step, by its number in the function table.
     pub(super) function: Option<u32>,
     /// The scores of the tokens its last finished row returned, in order, taken as `Emit` sends

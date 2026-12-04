@@ -1,10 +1,10 @@
 """Build module for fused Blackwell PDL E4M3 KV-cache writes.
 
 Source: `kv_write_scaled_cuda.cu`. `KERNEL` selects
-`evoserve_kv_write_scaled_bf16` or `evoserve_kv_write_scaled_f32`.
+`hlse_kv_write_scaled_bf16` or `hlse_kv_write_scaled_f32`.
 """
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def _signature(src_ptr: str) -> dict[str, str]:
@@ -31,8 +31,8 @@ def _signature(src_ptr: str) -> dict[str, str]:
 
 
 KERNELS = {
-    "evoserve_kv_write_scaled_bf16": _signature("*bf16"),
-    "evoserve_kv_write_scaled_f32": _signature("*fp32"),
+    "hlse_kv_write_scaled_bf16": _signature("*bf16"),
+    "hlse_kv_write_scaled_f32": _signature("*fp32"),
 }
 
 

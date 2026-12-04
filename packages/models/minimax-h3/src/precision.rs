@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use evoserve::prelude::*;
+use hlse::prelude::*;
 use layers::quantization::{Fields, Quantization as LayerQuantization};
 use serde_json::{Map, Value};
 

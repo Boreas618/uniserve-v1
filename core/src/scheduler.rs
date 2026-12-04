@@ -62,7 +62,7 @@
 //! A backend that launches a batch the scheduler did not accept does not compile:
 //!
 //! ```compile_fail,E0451
-//! use evoserve_core::scheduler::{Batch, Launch};
+//! use hlse_core::scheduler::{Batch, Launch};
 //! let forged = Launch { step: 0, batch: Batch { group: 0, work: Vec::new() } };
 //! ```
 //!
@@ -70,9 +70,9 @@
 //! reports that the pick's lifetime may not live long enough, an error without a code):
 //!
 //! ```compile_fail
-//! use evoserve_core::Machine;
-//! use evoserve_core::decision::Brand;
-//! use evoserve_core::scheduler::{Budget, Input, Scheduler};
+//! use hlse_core::Machine;
+//! use hlse_core::decision::Brand;
+//! use hlse_core::scheduler::{Budget, Input, Scheduler};
 //!
 //! let budget = Budget { tokens: 1, requests: 1, queue_depth: 1, call_window: 1 };
 //! let mut scheduler = Scheduler::new(1, budget, 2);
@@ -87,10 +87,10 @@
 //!
 //! ```compile_fail,E0382
 //! use std::num::NonZeroU32;
-//! use evoserve_core::Machine;
-//! use evoserve_core::scheduler::{Budget, Input, Output, Scheduler};
+//! use hlse_core::Machine;
+//! use hlse_core::scheduler::{Budget, Input, Output, Scheduler};
 //!
-//! fn submit(_: evoserve_core::scheduler::Launch) {}
+//! fn submit(_: hlse_core::scheduler::Launch) {}
 //!
 //! let budget = Budget { tokens: 1, requests: 1, queue_depth: 1, call_window: 1 };
 //! let mut scheduler = Scheduler::new(1, budget, 2);
@@ -113,10 +113,10 @@
 //! ```
 //! use std::collections::VecDeque;
 //! use std::num::NonZeroU32;
-//! use evoserve_core::decision::{Candidates, Pick};
-//! use evoserve_core::Machine;
-//! use evoserve_core::machine::{Backend, run};
-//! use evoserve_core::scheduler::{Batch, Budget, Input, Output, Scheduler};
+//! use hlse_core::decision::{Candidates, Pick};
+//! use hlse_core::Machine;
+//! use hlse_core::machine::{Backend, run};
+//! use hlse_core::scheduler::{Batch, Budget, Input, Output, Scheduler};
 //!
 //! /// A schedule: every lent request, all its stated tokens, on the first lent group.
 //! fn all<'s>(

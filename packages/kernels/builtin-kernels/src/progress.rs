@@ -1,20 +1,20 @@
-//! The kernels of the requests' progress on the device (`evoserve::progress`): the operator every
+//! The kernels of the requests' progress on the device (`hlse::progress`): the operator every
 //! step begins with (`PrepareInputs`), a step's inputs from the progress, one native PDL CUDA
 //! kernel; and the two the base calls after the step's forward, the commit of the step's commit
 //! flags and proposal into the progress (`Commit`), one warp per row, with the copy of the
-//! proposal's distributions into the slots that keep them (`evoserve_commit_distributions`), and
+//! proposal's distributions into the slots that keep them (`hlse_commit_distributions`), and
 //! the moves of the cache entries of a tree path it compacted in every appended context
 //! (`CompactEntries`), one warp per row, field view and chunk of an entry.
 
 use std::collections::BTreeMap;
 
-use evoserve::compute::{self, Arg, Grid, Source, Value};
-use evoserve::kernel::{Kernel, Op};
-use evoserve::progress::{
+use hlse::compute::{self, Arg, Grid, Source, Value};
+use hlse::kernel::{Kernel, Op};
+use hlse::progress::{
     Commit, CommitArgs, CompactEntries, CompactEntriesArgs, PrepareArgs, PrepareInputs,
 };
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, kernel_file, register};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, kernel_file, register};
 
 const PREPARE_INPUTS: Source = Source::Cuda {
     files: &[
@@ -40,7 +40,7 @@ const COMPACT_ENTRIES: Source = Source::Cuda {
     module: "build",
 };
 
-/// The tokens of a distribution one `evoserve_commit_distributions` CTA copies.
+/// The tokens of a distribution one `hlse_commit_distributions` CTA copies.
 const DISTRIBUTION_BLOCK: usize = 2048;
 
 /// The views one `compact_entries` launch moves the entries of: the kernel's view parameters.
@@ -368,8 +368,8 @@ impl Kernel<PrepareInputs> for PrepareInputsCuda {
     }
 }
 
-/// `commit` on its native PDL CUDA cubins: one warp a row (`evoserve_commit`), followed when draft
-/// distributions are bound by `evoserve_commit_distributions`. An unbound tensor the call lends
+/// `commit` on its native PDL CUDA cubins: one warp a row (`hlse_commit`), followed when draft
+/// distributions are bound by `hlse_commit_distributions`. An unbound tensor the call lends
 /// none of is never read, and a bound tensor of the same element type stands in its place at the
 /// launch.
 struct CommitCuda;
@@ -517,7 +517,7 @@ impl Kernel<Commit> for CommitCuda {
             return Ok(());
         }
 
-        let module = compute::module(COMMIT, &[("KERNEL", Value::Text("evoserve_commit"))])?;
+        let module = compute::module(COMMIT, &[("KERNEL", Value::Text("hlse_commit"))])?;
         compute::launch(
             &module,
             Grid::linear(rows),
@@ -560,7 +560,7 @@ impl Kernel<Commit> for CommitCuda {
         )?;
 
         // Behind the commit on the stream, the distributions of every row whose proposal it
-        // installed (`commit.cu`, `evoserve_commit_distributions`), which reads the rows'
+        // installed (`commit.cu`, `hlse_commit_distributions`), which reads the rows'
         // committed counts.
         let (Some(table), true) = (args.distributions, distributed) else {
             return Ok(());
@@ -570,7 +570,7 @@ impl Kernel<Commit> for CommitCuda {
         }
         let module = compute::module(
             COMMIT,
-            &[("KERNEL", Value::Text("evoserve_commit_distributions"))],
+            &[("KERNEL", Value::Text("hlse_commit_distributions"))],
         )?;
         compute::launch(
             &module,
@@ -713,9 +713,9 @@ impl Kernel<CompactEntries> for CompactEntriesCuda {
 
         for (words, mut views) in widths {
             let kernel = if words {
-                "evoserve_compact_entries_u32"
+                "hlse_compact_entries_u32"
             } else {
-                "evoserve_compact_entries_u8"
+                "hlse_compact_entries_u8"
             };
             let module = compute::module(COMPACT_ENTRIES, &[("KERNEL", Value::Text(kernel))])?;
             for chunk in views.chunks_mut(VIEWS) {

@@ -6,7 +6,7 @@
 //! A decision is divided into parts, one per child. Each part is the child's candidates (the
 //! requests of its class and the groups it owns, split from the decision's with
 //! `Candidates::partition`) and its share of the budget (split with `Budget::split_off`); the part
-//! is lent on to the schedule mounted at the child's path (`evoserve::interface::mounted`). Every
+//! is lent on to the schedule mounted at the child's path (`hlse::interface::mounted`). Every
 //! candidate is in at most one part, so two children never pick the same request or group, and
 //! the parts' budgets never add up to more than the whole.
 //!
@@ -42,11 +42,11 @@
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 
-use evoserve::decision::{Candidates, Pick};
-use evoserve::interface;
-use evoserve::register;
-use evoserve::request::Request;
-use evoserve::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
+use hlse::decision::{Candidates, Pick};
+use hlse::interface;
+use hlse::register;
+use hlse::request::Request;
+use hlse::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 use serde::{Deserialize, Serialize};
 
 /// The child path of the prefill groups' schedule in [`Division::role`].
@@ -403,11 +403,11 @@ impl Schedule for Hierarchical {
             turn: self.turn,
             children,
         };
-        evoserve::abi::encode(&state).unwrap_or_default()
+        hlse::abi::encode(&state).unwrap_or_default()
     }
 
     fn restore(&mut self, state: Vec<u8>) {
-        let Ok(state) = evoserve::abi::decode::<State>(&state) else {
+        let Ok(state) = hlse::abi::decode::<State>(&state) else {
             return;
         };
         if state.format != FORMAT {
@@ -435,8 +435,8 @@ pub fn register_child(path: &str, schedule: impl Schedule + 'static) {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::decision::Brand;
-    use evoserve::request::RequestId;
+    use hlse::decision::Brand;
+    use hlse::request::RequestId;
 
     use super::*;
 

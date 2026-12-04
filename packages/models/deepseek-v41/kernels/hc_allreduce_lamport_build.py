@@ -1,7 +1,7 @@
 """Build module for DeepSeek-V4.1's zero-barrier 3-ring Lamport collectives.
 
 Compiles `hc_allreduce_lamport_sm100.cu` into one native module
-(`evoserve_launch`) serving:
+(`hlse_launch`) serving:
   - op 0: fused `AllReduce(BF16 [rows, 5120]) + hc_post + hc_reduce + norm +
     MXFP8 quant`
   - op 1: standalone in-place `AllReduce(BF16 [count])`
@@ -13,7 +13,7 @@ Compiles `hc_allreduce_lamport_sm100.cu` into one native module
 
 import json
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -23,7 +23,7 @@ def compile(request):
     )
     cuda.native(request, [unit])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "f": "*u8",
             "residual": "*u8",

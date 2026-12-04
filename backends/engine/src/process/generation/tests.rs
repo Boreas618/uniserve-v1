@@ -72,13 +72,13 @@ fn keeps_a_schedule(node: &Node) -> bool {
 fn trapping() -> registry::Module {
     let text = format!(
         r#"(module
-        (@custom "evoserve_abi" "{}")
+        (@custom "hlse_abi" "{}")
         (memory (export "memory") 1)
-        (func (export "evoserve_alloc") (param i32) (result i32) i32.const 0)
-        (func (export "evoserve_free") (param i32 i32))
-        (func (export "evoserve_invoke") (param i32 i32 i32 i32 i32) (result i64) i64.const 0)
+        (func (export "hlse_alloc") (param i32) (result i32) i32.const 0)
+        (func (export "hlse_free") (param i32 i32))
+        (func (export "hlse_invoke") (param i32 i32 i32 i32 i32) (result i64) i64.const 0)
         (func (export "main") (param i32 i32) (result i32) unreachable))"#,
-        evoserve::abi::IDENTITY,
+        hlse::abi::IDENTITY,
     );
     registry::Module::new(&wat::parse_str(&text).unwrap()).unwrap()
 }

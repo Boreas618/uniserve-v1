@@ -2,7 +2,7 @@
 
 # Sysroot packages
 
-The crates the packages of the installed sysroot (`<prefix>/share/evoserve/packages`) build into a deployment's WebAssembly module. The sysroot holds these packages' sources and the lockfile; a deployment's build fetches the crates.io crates below on the host that builds it.
+The crates the packages of the installed sysroot (`<prefix>/share/hlse/packages`) build into a deployment's WebAssembly module. The sysroot holds these packages' sources and the lockfile; a deployment's build fetches the crates.io crates below on the host that builds it.
 
 166 crates for `wasm32-unknown-unknown`: 130 linked, 36 used only by the build.
 
@@ -49,11 +49,11 @@ The crates the packages of the installed sysroot (`<prefix>/share/evoserve/packa
 | either | 1.16.0 | MIT OR Apache-2.0 | crates.io | build |  |
 | email_address | 0.2.9 | MIT | crates.io | linked |  |
 | equivalent | 1.0.2 | Apache-2.0 OR MIT | crates.io | linked |  |
-| evoserve | 2.0.0 | Apache-2.0 | workspace: sdk/evoserve | linked |  |
-| evoserve-builtins | 2.0.0 | Apache-2.0 | workspace: packages/builtins | linked |  |
-| evoserve-core | 2.0.0 | Apache-2.0 | workspace: core | linked |  |
-| evoserve-identity | 2.0.0 | Apache-2.0 | workspace: sdk/evoserve/identity | build |  |
-| evoserve-macros | 2.0.0 | Apache-2.0 | workspace: sdk/evoserve/macros | build |  |
+| hlse | 2.0.0 | Apache-2.0 | workspace: sdk/hlse | linked |  |
+| hlse-builtins | 2.0.0 | Apache-2.0 | workspace: packages/builtins | linked |  |
+| hlse-core | 2.0.0 | Apache-2.0 | workspace: core | linked |  |
+| hlse-identity | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/identity | build |  |
+| hlse-macros | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/macros | build |  |
 | fancy-regex | 0.20.2 | MIT | crates.io | linked |  |
 | float8 | 0.7.0 | MIT | crates.io | linked |  |
 | fluent-uri | 0.4.1 | MIT | crates.io | linked |  |

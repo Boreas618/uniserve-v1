@@ -61,7 +61,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::ops::Range;
 
-use evoserve::allocator::{self, Allocator, Arena, Demand, Location, Move, Page, Room};
+use hlse::allocator::{self, Allocator, Arena, Demand, Location, Move, Page, Room};
 
 /// Bytes of a slab: the driver's allocation granularity on Hopper and Blackwell, so a slab is
 /// also the quantum the arena grows and shrinks by when the device's quota changes, and the
@@ -1274,7 +1274,7 @@ impl Allocator for Slabs {
 
 /// Registers the allocator, keeping a recurrent state's copy every `interval` positions.
 pub fn register(interval: u32) {
-    evoserve::register::allocator(Slabs::new(interval));
+    hlse::register::allocator(Slabs::new(interval));
 }
 
 #[cfg(test)]

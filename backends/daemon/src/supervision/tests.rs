@@ -333,7 +333,7 @@ fn a_service_taken_back_after_a_failed_exec_serves_its_connections_and_reservati
 
 /// The variable that marks the process [`a_service_whose_handoff_fails_goes_on_serving`]
 /// runs its case in.
-const OWN_PROCESS: &str = "EVOSERVE_TEST_HANDOFF_WITHOUT_DESCRIPTORS";
+const OWN_PROCESS: &str = "HLSE_TEST_HANDOFF_WITHOUT_DESCRIPTORS";
 
 /// A service whose handoff fails before it passed anything on (here: no descriptor of its
 /// processes can be made) goes on serving in this image: the handoff fails, and the service
@@ -1110,10 +1110,10 @@ fn member_exec_handoff_preserves_running_process_and_commits() {
         let MemberEnded::Exec(incoming) = member.wait_member().unwrap() else {
             panic!("expected MemberEnded::Exec");
         };
-        assert_eq!(incoming.request.image, "/opt/evoserve/next");
+        assert_eq!(incoming.request.image, "/opt/hlse/next");
         assert_eq!(incoming.request.digest, "abc123");
         assert!(incoming.request.has_sysroot);
-        assert_eq!(incoming.request.sysroot, "/opt/evoserve/sysroot");
+        assert_eq!(incoming.request.sysroot, "/opt/hlse/sysroot");
         let id = incoming.request.id;
         // Exercise the full ServiceHandoff::Member serialize -> adopt round trip.
         let (handoff, fds) = incoming
@@ -1133,9 +1133,9 @@ fn member_exec_handoff_preserves_running_process_and_commits() {
 
     let outcome = leader
         .member_exec(
-            "/opt/evoserve/next".to_owned(),
+            "/opt/hlse/next".to_owned(),
             "abc123".to_owned(),
-            Some(Some("/opt/evoserve/sysroot".to_owned())),
+            Some(Some("/opt/hlse/sysroot".to_owned())),
         )
         .unwrap();
     assert_eq!(outcome.succeeded, vec!["member".to_owned()]);
@@ -1238,21 +1238,21 @@ fn member_exec_partial_failure_rolls_back_upgraded_member() {
             .reply_member_exec(
                 incoming.request.id,
                 false,
-                "opening /missing/evoserve: ENOENT".to_owned(),
+                "opening /missing/hlse: ENOENT".to_owned(),
             )
             .unwrap();
         Daemon::resume_member_state(incoming.state).unwrap()
     });
 
     let outcome = leader
-        .member_exec("/missing/evoserve".to_owned(), "deadbeef".to_owned(), None)
+        .member_exec("/missing/hlse".to_owned(), "deadbeef".to_owned(), None)
         .unwrap();
     assert_eq!(outcome.succeeded, vec!["m1".to_owned()]);
     assert_eq!(
         outcome.errors,
         vec![(
             "m2".to_owned(),
-            "opening /missing/evoserve: ENOENT".to_owned()
+            "opening /missing/hlse: ENOENT".to_owned()
         )]
     );
 

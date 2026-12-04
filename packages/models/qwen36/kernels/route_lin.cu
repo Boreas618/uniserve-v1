@@ -16,14 +16,14 @@
 //       C_r   = A[:, 512*r : 512*(r+1)]                                    [1288,  512]
 //       W_rlin_r = [B_r | C_r]                                             [1288, 1536]
 //     Step-time (2 kernels, direct Lamport publish, 0 extra barriers):
-//       1. `evoserve_oproj_rlin_publish_bf16` (grid `(256 + 161, 1, 1)` = `(417, 1, 1)`, 256 thr):
+//       1. `hlse_oproj_rlin_publish_bf16` (grid `(256 + 161, 1, 1)` = `(417, 1, 1)`, 256 thr):
 //          Uses Tensor Core `mma.sync.aligned.m16n8k16` (8 rows/CTA, 8 warps split K) so all
 //          `T = 1..16` tokens share ONE weight load with exact `m=1..16` 0-ULP bit invariance.
 //          CTAs 0..255 compute `out_r` (`K=1024`, 2 chunks/warp, 100% preloaded before ACQBULK)
 //          and publish via `multimem.st.v4.bf16x2`. CTAs 256..288 compute `router+sg` (33 CTAs)
 //          and publish via `multimem.st.v4.bf16x2`. CTAs 289..416 compute each peer rank `q`'s
 //          `shared_gu` (32 CTAs/rank) and publish via peer-unicast `st` to `peers[q]`.
-//       2. `evoserve_lamport_ar_norm_rlin_bf16` (grid `(T, 1, 1)`, 384 thr = 12 warps):
+//       2. `hlse_lamport_ar_norm_rlin_bf16` (grid `(T, 1, 1)`, 384 thr = 12 warps):
 //          Single-phase pipelined parallel polling (warps 0..7 poll `out_proj`, warps 8..10
 //          concurrently poll `router+sg+own_shared_gu`, 1 single `__syncthreads()`!), updates
 //          `residual`, writes normalized `out_norm [T, 2048]` and `combined [T, 520]`, clears
@@ -39,7 +39,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 namespace {
 
@@ -238,7 +238,7 @@ __device__ __forceinline__ uint32_t scale_bf16x2(float c0, float c1, float inv_r
 //   W_rlin[row, k]        = bf16_rn(sum_{h=0..2047} A[row, h] * W_out[h, k]) for k in 0..1024
 //   W_rlin[row, 1024 + j] = bf16_rn(A[row, h0_slice_offset + j])             for j in 0..512
 // Grid: `(1288, 6, 1)`, Block: `(256, 1, 1)` (8 warps).
-extern "C" __global__ void __launch_bounds__(256) evoserve_fold_route_lin_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_fold_route_lin_bf16(
     const __nv_bfloat16* __restrict__ w_lin,
     const __nv_bfloat16* __restrict__ w_norm,
     const __nv_bfloat16* __restrict__ w_out,
@@ -280,7 +280,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_fold_route_lin_bf16(
 // Fused Tensor-Core (`mma.m16n8k16`) `out_proj` (256 CTAs) + `route_lin + shared_gu` (161 CTAs)
 // with direct 3-ring Lamport NVSwitch/NVLink publish for `1 <= tokens <= 16` (1x weight read!).
 // Grid: `(417, 1, 1)`, Block: `(256, 1, 1)` (8 warps).
-extern "C" __global__ void __launch_bounds__(256, 4) evoserve_oproj_rlin_publish_bf16(
+extern "C" __global__ void __launch_bounds__(256, 4) hlse_oproj_rlin_publish_bf16(
     const __nv_bfloat16* z_r,
     const __nv_bfloat16* h0_r,
     const __nv_bfloat16* __restrict__ w_out,
@@ -292,8 +292,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) evoserve_oproj_rlin_publish
     int32_t tokens,
     int32_t my_rank) {
   // The projection weights, model parameters no kernel of a step writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(w_out);
-  EVOSERVE_PDL_CONSTANT(w_rlin);
+  HLSE_PDL_CONSTANT(w_out);
+  HLSE_PDL_CONSTANT(w_rlin);
   constexpr int32_t kWarps = 8;
   __shared__ float red[kWarps][16][8];
 
@@ -526,7 +526,7 @@ __device__ __forceinline__ void publish_n16_u4(
 // N=16 (`209` CTAs, 2x activation reuse, 8-way split-K -> 0-bit exact with `publish_bf16`!)
 // fused `out_proj` + `route_lin + shared_gu` direct Lamport publish for `17 <= tokens <= 32`.
 // Grid: `(209, 1, 1)`, Block: `(256, 1, 1)` (8 warps, 0 B spills).
-extern "C" __global__ void __launch_bounds__(256, 2) evoserve_oproj_rlin_publish_32_bf16(
+extern "C" __global__ void __launch_bounds__(256, 2) hlse_oproj_rlin_publish_32_bf16(
     const __nv_bfloat16* z_r,
     const __nv_bfloat16* h0_r,
     const __nv_bfloat16* __restrict__ w_out,
@@ -538,8 +538,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) evoserve_oproj_rlin_publish
     int32_t tokens,
     int32_t my_rank) {
   // The projection weights, model parameters no kernel of a step writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(w_out);
-  EVOSERVE_PDL_CONSTANT(w_rlin);
+  HLSE_PDL_CONSTANT(w_out);
+  HLSE_PDL_CONSTANT(w_rlin);
   constexpr int32_t kWarps = 8;
   __shared__ float red[kWarps][32][8];
 
@@ -714,7 +714,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) evoserve_oproj_rlin_publish
 // `first_token ..` (a step of 65..=128 tokens launches it twice, rows 64.. second, re-reading the
 // weights from L2): a token's published value is the same whichever launch carries it.
 // Grid: `(209, 1, 1)`, Block: `(256, 1, 1)` (8 warps, 0 B spills).
-extern "C" __global__ void __launch_bounds__(256, 2) evoserve_oproj_rlin_publish_64_bf16(
+extern "C" __global__ void __launch_bounds__(256, 2) hlse_oproj_rlin_publish_64_bf16(
     const __nv_bfloat16* z_r,
     const __nv_bfloat16* h0_r,
     const __nv_bfloat16* __restrict__ w_out,
@@ -727,8 +727,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) evoserve_oproj_rlin_publish
     int32_t my_rank,
     int32_t first_token) {
   // The projection weights, model parameters no kernel of a step writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(w_out);
-  EVOSERVE_PDL_CONSTANT(w_rlin);
+  HLSE_PDL_CONSTANT(w_out);
+  HLSE_PDL_CONSTANT(w_rlin);
   constexpr int32_t kWarpsK = 4;
   __shared__ float red[kWarpsK][64][8];
 
@@ -918,7 +918,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) evoserve_oproj_rlin_publish
 // Grid: `(T, 1, 1)` (`1 <= T <= 128`), Block: `(384, 1, 1)` (12 warps: 8 warps `out_proj` + 4 warps `rlin`).
 // Produces updated `residual [T, 2048]`, normalized `out_norm [T, 2048]`, and `combined [T, 520]`
 // (`[router (256) | sg_pad (8) | own_shared_gate (128) | own_shared_up (128)]`) with ONE barrier!
-extern "C" __global__ void __launch_bounds__(384) evoserve_lamport_ar_norm_rlin_bf16(
+extern "C" __global__ void __launch_bounds__(384) hlse_lamport_ar_norm_rlin_bf16(
     __nv_bfloat16* residual_ptr,
     const __nv_bfloat16* __restrict__ weight_ptr,
     __nv_bfloat16* __restrict__ out_norm_ptr,
@@ -928,7 +928,7 @@ extern "C" __global__ void __launch_bounds__(384) evoserve_lamport_ar_norm_rlin_
     int32_t tokens,
     float eps) {
   // The RMSNorm gain, a model parameter no kernel of a step writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(weight_ptr);
+  HLSE_PDL_CONSTANT(weight_ptr);
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;

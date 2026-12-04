@@ -11,7 +11,7 @@ use ::storage::protocol::{
     Claim, Claimant, ErrorKind, FabricHandle, HostStorage, Item, Key, Location, Mode, Response,
     Scope, Segment, StorageRecord, TensorRecord, Tensors, Usage,
 };
-use evoserve_core::device_storage::{Allocate, Done, Put, Refusal};
+use hlse_core::device_storage::{Allocate, Done, Put, Refusal};
 
 use super::ledger::{
     Answer, Backing, Input, Meta, access_of, item_id, mode_of, random_token, refused, token,
@@ -437,8 +437,7 @@ impl Server {
                 // The host admits it whole, as the server creates it; the ledger counts it at
                 // the size the server made it.
                 let created = self.admit_host(bytes).and_then(|()| {
-                    memory::shared_memory("evoserve-storage", bytes, numa_node, false)
-                        .map_err(resource)
+                    memory::shared_memory("hlse-storage", bytes, numa_node, false).map_err(resource)
                 });
                 match created {
                     Ok((descriptor, observed)) => Ok(self.grant(

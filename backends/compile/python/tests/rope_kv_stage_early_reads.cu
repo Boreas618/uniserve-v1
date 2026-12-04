@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // A fused rope/KV stage that breaks the dependency-wait contract of programmatic dependent
-// launch: `evoserve_rope_kv_stage_256_bf16` of the built-in kernels' `fused_attention.cu`, with
+// launch: `hlse_rope_kv_stage_256_bf16` of the built-in kernels' `fused_attention.cu`, with
 // its signature, reading the step-produced `queries`, `slots` and `cos`/`sin` before
 // `griddepcontrol.wait`, and Q/K/V through the read-only path after it. Launched behind the
 // kernel that writes the slots, it may read a reused buffer's earlier contents as slots and
@@ -12,7 +12,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 namespace {
 
@@ -256,7 +256,7 @@ __device__ __forceinline__ void rope_kv_stage_256_warp(
 
 // Zero-smem specialized `head_dim == 256` 1-warp variant (for small batches `tokens < 64`).
 // Grid: `(tokens, q_heads + kv_heads, 1)`, Block: `32` threads.
-extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_256_bf16(
+extern "C" __global__ void __launch_bounds__(32) hlse_rope_kv_stage_256_bf16(
     const __nv_bfloat16* __restrict__ query,
     const __nv_bfloat16* __restrict__ key,
     const __nv_bfloat16* __restrict__ value,
@@ -286,8 +286,8 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_256_bf16
     int32_t centred,
     float eps) {
     // The gains are model parameters, as the stage it copies declares them.
-    EVOSERVE_PDL_CONSTANT(q_weight);
-    EVOSERVE_PDL_CONSTANT(k_weight);
+    HLSE_PDL_CONSTANT(q_weight);
+    HLSE_PDL_CONSTANT(k_weight);
     (void)kv_heads;
     (void)head_dim;
     rope_kv_stage_256_warp(

@@ -1,6 +1,6 @@
 //! Composition of decisions through the registry: a schedule mounted at `schedule` divides each
 //! decision it is lent between the schedules mounted at its child paths, which it calls through
-//! the base (`evoserve::interface::mounted`), each call holding a share of its mount point on the
+//! the base (`hlse::interface::mounted`), each call holding a share of its mount point on the
 //! permission map until it returns. The test deployment (`tests/composition`) mounts a
 //! hierarchical schedule by role with `Arrival` children, the decode child trapping on a marked
 //! request, and one by tenant with a child path nothing is mounted at.
@@ -11,11 +11,11 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
 
-use evoserve::decision::Brand;
-use evoserve::interface::Stub;
-use evoserve::objects::{QueueObject, RequestStoreObject};
-use evoserve::request::{Request, RequestId};
-use evoserve::schedule::{Budget as StepBudget, Group, Schedule as _};
+use hlse::decision::Brand;
+use hlse::interface::Stub;
+use hlse::objects::{QueueObject, RequestStoreObject};
+use hlse::request::{Request, RequestId};
+use hlse::schedule::{Budget as StepBudget, Group, Schedule as _};
 use registry::{Access, Budget, Error, Module, Objects, Registry};
 
 const INTERFACE: &str = "Schedule";
@@ -77,7 +77,7 @@ impl RequestStoreObject for Records {
 
 impl QueueObject for Records {
     fn options(&self) -> Vec<u8> {
-        evoserve::abi::encode(&evoserve::options::Options {
+        hlse::abi::encode(&hlse::options::Options {
             model: "toy".to_owned(),
             max_model_len: 4096,
             max_num_batched_tokens: 8192,
@@ -134,9 +134,9 @@ fn pick(
     let mut call = |method: u32, input: &[u8]| {
         registry
             .lease(INTERFACE, key, method, input)
-            .map_err(|error| evoserve::Error::new(format!("{error:?}")))
+            .map_err(|error| hlse::Error::new(format!("{error:?}")))
     };
-    let mut schedule = Stub::<dyn evoserve::schedule::Schedule, evoserve::Error>::new(&mut call);
+    let mut schedule = Stub::<dyn hlse::schedule::Schedule, hlse::Error>::new(&mut call);
     let batches = Brand::new(|brand| {
         let batches = schedule.pick(brand.lease(views), brand.lease(groups), budget);
         batches

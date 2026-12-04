@@ -636,7 +636,7 @@ fn a_generated_video_is_muxed_at_the_rates_the_model_generates() {
 /// ([`CharacterTokenizer`]), and a media object whose probe states every image 1344x768.
 struct Services;
 
-impl evoserve::base::test_objects::Dispatcher for Services {
+impl hlse::base::test_objects::Dispatcher for Services {
     fn call(
         &mut self,
         _handle: u32,
@@ -644,24 +644,19 @@ impl evoserve::base::test_objects::Dispatcher for Services {
         method: u32,
         input: &[u8],
     ) -> SdkResult<Vec<u8>> {
-        use evoserve::interface::Interface;
+        use hlse::interface::Interface;
         match interface {
             "Vocabulary" => {
-                let mut vocabulary: Box<dyn evoserve::objects::VocabularyObject> =
-                    Box::new(Characters);
-                <dyn evoserve::objects::VocabularyObject as Interface>::dispatch(
+                let mut vocabulary: Box<dyn hlse::objects::VocabularyObject> = Box::new(Characters);
+                <dyn hlse::objects::VocabularyObject as Interface>::dispatch(
                     &mut *vocabulary,
                     method,
                     input,
                 )
             }
             "Media" => {
-                let mut media: Box<dyn evoserve::objects::MediaObject> = Box::new(Probe);
-                <dyn evoserve::objects::MediaObject as Interface>::dispatch(
-                    &mut *media,
-                    method,
-                    input,
-                )
+                let mut media: Box<dyn hlse::objects::MediaObject> = Box::new(Probe);
+                <dyn hlse::objects::MediaObject as Interface>::dispatch(&mut *media, method, input)
             }
             other => panic!("a processor lowering a request calls no {other}"),
         }
@@ -675,7 +670,7 @@ impl evoserve::base::test_objects::Dispatcher for Services {
 /// [`CharacterTokenizer`] as the base's vocabulary service.
 struct Characters;
 
-impl evoserve::objects::VocabularyObject for Characters {
+impl hlse::objects::VocabularyObject for Characters {
     fn token_id(&self, token: &str) -> Option<u32> {
         CharacterTokenizer.token_id(token)
     }
@@ -690,7 +685,7 @@ impl evoserve::objects::VocabularyObject for Characters {
 /// A media object that probes every image as 1344x768 and decodes nothing.
 struct Probe;
 
-impl evoserve::objects::MediaObject for Probe {
+impl hlse::objects::MediaObject for Probe {
     fn decode_image(&self, _bytes: &[u8]) -> SdkResult<(u32, u32, Vec<u8>)> {
         Err(SdkError::new("a processor decodes no image"))
     }
@@ -768,11 +763,10 @@ fn lowered(
     tasks: &[VideoTask],
     video: &Video,
     served: &Served,
-) -> std::result::Result<evoserve::request::Media, Refusal> {
+) -> std::result::Result<hlse::request::Media, Refusal> {
     let processor = processor(tasks, 15.0).unwrap();
-    let (_, result) = evoserve::base::test_objects::scope(Box::new(Services), || {
-        processor.process(video, served)
-    });
+    let (_, result) =
+        hlse::base::test_objects::scope(Box::new(Services), || processor.process(video, served));
     result
 }
 
@@ -820,8 +814,8 @@ fn a_keyframe_lowers_into_a_decoded_and_presented_condition() {
         prompt: "a river".to_owned(),
         seconds: Some(5.0),
         seed: 7,
-        references: vec![evoserve::processor::Reference {
-            kind: evoserve::processor::ReferenceKind::Image,
+        references: vec![hlse::processor::Reference {
+            kind: hlse::processor::ReferenceKind::Image,
             bytes: b"an image".to_vec(),
             frame_index: Some(0),
             start_time_seconds: None,

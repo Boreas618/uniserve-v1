@@ -19,7 +19,7 @@ entries than candidates fills the rest with ``-inf`` and id ``-1``.
 
 import triton
 import triton.language as tl
-from evoserve_kernels import dependent_launch
+from hlse_kernels import dependent_launch
 
 
 @triton.jit(do_not_specialize=["width", "tiles"])

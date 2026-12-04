@@ -25,7 +25,7 @@ operator requires and nothing else may be.
 
 import triton
 import triton.language as tl
-from evoserve_kernels import dependent_launch
+from hlse_kernels import dependent_launch
 
 #: Key tiles one program reduces per step. It is a register tile: the contraction is
 #: `WIDTH`, and how many keys a step holds changes no result.

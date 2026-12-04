@@ -1,4 +1,4 @@
-//! Verified, zero-`external_body` fundamental collections for `evoserve-core`:
+//! Verified, zero-`external_body` fundamental collections for `hlse-core`:
 //! - [`FifoQueue<T>`]: amortized O(1) FIFO queue backed by `Vec<Option<T>>` with a moving read
 //!   cursor, abstracted as `Seq<T>` (`view()`).
 //! - [`DenseMap<K, V>`]: O(1) amortized open-addressed hash-indexed dense map backed by parallel

@@ -1,6 +1,6 @@
-//! Engine-hosted WebAssembly [`Controller`](evoserve::controller::Controller) runtime.
+//! Engine-hosted WebAssembly [`Controller`](hlse::controller::Controller) runtime.
 //!
-//! Runs `evoserve-builtins` (including the built-in `trial` controller) layered under any
+//! Runs `hlse-builtins` (including the built-in `trial` controller) layered under any
 //! deployment-supplied package through the single wasm32 [`registry::Registry`]. The daemon
 //! drives controllers over [`proto::request::wire::TuneControllers`], and the engine also
 //! invokes `ControllerHost` directly once the resident shadow sandbox passed a generation's
@@ -11,16 +11,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use evoserve::controller::{Event, TargetLost, Trial};
-use evoserve::objects::ControllerHostObject;
-use evoserve::options::Options;
-use evoserve::time::Duration;
+use hlse::controller::{Event, TargetLost, Trial};
+use hlse::objects::ControllerHostObject;
+use hlse::options::Options;
+use hlse::time::Duration;
 use registry::{Access, Budget, Module, Objects, Registry};
 
 /// Interface name of deployment controllers.
 const INTERFACE: &str = "Controller";
 
-/// Method indices of `#[interface] pub trait Controller` (`evoserve::controller`).
+/// Method indices of `#[interface] pub trait Controller` (`hlse::controller`).
 const PERIOD: u32 = 0;
 const TUNE: u32 = 1;
 const TARGET_LOST: u32 = 2;
@@ -235,7 +235,7 @@ pub(super) fn objects(shared: &SharedState) -> Objects {
     objects
 }
 
-/// Engine-hosted wasm [`Controller`](evoserve::controller::Controller) runtime.
+/// Engine-hosted wasm [`Controller`](hlse::controller::Controller) runtime.
 pub(crate) struct ControllerHost {
     registry: Registry,
     shared: SharedState,
@@ -395,8 +395,8 @@ mod tests {
     use std::path::Path;
     use std::sync::OnceLock;
 
-    use evoserve::controller::{Trial, TrialPhase};
-    use evoserve::time::Instant;
+    use hlse::controller::{Trial, TrialPhase};
+    use hlse::time::Instant;
 
     use super::*;
 

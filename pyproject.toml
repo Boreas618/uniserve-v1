@@ -8,10 +8,10 @@ requires = [
 build-backend = "setuptools.build_meta"
 
 # The repository's Python environment. This project is what `uv sync` builds
-# and installs: the `evoserve` executable, onto the environment's `bin/`, with
+# and installs: the `hlse` executable, onto the environment's `bin/`, with
 # the development and test tools beside it. A non-editable install of it (`pip
-# install`, `uv pip install`, a wheel) is EvoServe's installation: the
-# executables and, in `<prefix>/share/evoserve`, the sources they serve with
+# install`, `uv pip install`, a wheel) is HLSE's installation: the
+# executables and, in `<prefix>/share/hlse`, the sources they serve with
 # (`setup.py`). Its Python packages are
 # the workspace's members (`[tool.uv.workspace]`). The compile cache keeps its
 # own locked environment (`backends/compile/python`), the one place a compiler
@@ -20,9 +20,9 @@ build-backend = "setuptools.build_meta"
 # `requires-python` is the one statement of the Python release: uv selects the
 # interpreter by it, and ruff reads its target from it.
 [project]
-name = "evoserve"
+name = "hlse"
 version = "2.0.0"
-description = "EvoServe: the Rust serving runtime."
+description = "HLSE: the Rust serving runtime."
 readme = "README.md"
 # The source's license; LICENSE and NOTICE travel in every distribution built from it.
 license = "Apache-2.0"
@@ -33,8 +33,8 @@ dependencies = []
 [project.optional-dependencies]
 # The media component (`backends/media/package`), a distribution of its own
 # under the GPL-3.0-or-later, which video generation and media inputs need: an
-# environment that serves media installs it beside `evoserve`.
-media = ["evoserve-media"]
+# environment that serves media installs it beside `hlse`.
+media = ["hlse-media"]
 test = [
     "httpx",
     "pytest>=8.1",
@@ -43,10 +43,10 @@ test = [
     # GPUs it leases (tests/python/e2e/conftest.py).
     "pytest-xdist>=3.6",
     # The tests' pytest plugin and shared helpers (`tests/support`).
-    "evoserve-testing",
+    "hlse-testing",
     # The library the package's kernel sources import, as the compile environment installs
     # it: the GPU tests of a kernel launch its source as the package compiles it.
-    "evoserve-kernels",
+    "hlse-kernels",
     # The HTTP tests compare served tensors, and tokenize with the
     # tokenizer of the checkpoint they serve.
     "safetensors",
@@ -75,9 +75,9 @@ gpu = [
 ]
 
 [tool.uv.sources]
-evoserve-testing = { workspace = true }
-evoserve-kernels = { workspace = true }
-evoserve-media = { path = "backends/media/package" }
+hlse-testing = { workspace = true }
+hlse-kernels = { workspace = true }
+hlse-media = { path = "backends/media/package" }
 
 # The Python packages the repository holds, locked with the root project. The
 # compile cache's environment is a project of its own with its own lock, which
@@ -140,17 +140,17 @@ cache-keys = [
 # Python packages are the workspace's members.
 packages = []
 
-# The executables of an EvoServe deployment, installed onto PATH:
-# - `evoserve`: `serve` (node daemon), `stats` (probe series), `storage-server`,
+# The executables of an HLSE deployment, installed onto PATH:
+# - `hlse`: `serve` (node daemon), `stats` (probe series), `storage-server`,
 #   `sysroot`, and hidden `engine` worker processes. Links zero FFmpeg and zero
 #   `hf-hub`. It is built without its default `live-source` feature: an
-#   installed `evoserve` serves the sysroot installed beside it,
-#   `<prefix>/share/evoserve`, which `setup.py` installs, never the checkout it
+#   installed `hlse` serves the sysroot installed beside it,
+#   `<prefix>/share/hlse`, which `setup.py` installs, never the checkout it
 #   was built from. An editable install builds it with the feature
 #   (`setup.py`).
-# - `evoserve-download`: dedicated checkpoint resolution and download subprocess.
+# - `hlse-download`: dedicated checkpoint resolution and download subprocess.
 #
-# The media component, the `evoserve-media` process that runs every FFmpeg call,
+# The media component, the `hlse-media` process that runs every FFmpeg call,
 # is not part of this distribution: it links an FFmpeg built with libx264 and is
 # licensed under the GPL-3.0-or-later, so it is its own package
 # (`backends/media/package`), which a host that serves media installs beside
@@ -160,18 +160,18 @@ packages = []
 # so they build with Cargo's release profile even for an editable install, where
 # setuptools-rust would otherwise choose a debug build.
 [[tool.setuptools-rust.bins]]
-target = "evoserve"
+target = "hlse"
 path = "cli/Cargo.toml"
 args = ["--no-default-features"]
 debug = false
 
 [[tool.setuptools-rust.bins]]
-target = "evoserve-download"
+target = "hlse-download"
 path = "backends/download/Cargo.toml"
 debug = false
 
 # The tests import no module by its position in the tree: the shared helpers
-# and the plugin are the installed `evoserve-testing` package, and each test
+# and the plugin are the installed `hlse-testing` package, and each test
 # module is imported on its own (`importlib` mode), so no test directory is a
 # package and none is put on the search path.
 #

@@ -38,7 +38,7 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
-/// The index's file in EvoServe's cache directory (`$XDG_CACHE_HOME/evoserve/index`).
+/// The index's file in HLSE's cache directory (`$XDG_CACHE_HOME/hlse/index`).
 const FILE: &str = "index";
 
 /// What the index's file is sealed as.

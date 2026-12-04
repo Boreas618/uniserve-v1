@@ -60,7 +60,7 @@ using DeviceCounter = cuda::atomic_ref<unsigned long long, cuda::thread_scope_de
 // - `stamps`: `16 * 2 * N` bytes of pinned host storage, `filled`: `u64[2]` of pinned host
 //   storage;
 // - `shift`: `log2 N`.
-extern "C" __global__ void evoserve_range_marker(uint32_t* switches, uint32_t klass,
+extern "C" __global__ void hlse_range_marker(uint32_t* switches, uint32_t klass,
                                                  uint32_t marker, uint32_t* cell, uint32_t mark,
                                                  uint32_t step, unsigned long long* counter,
                                                  uint32_t* written, unsigned long long* stamps,
@@ -112,7 +112,7 @@ extern "C" __global__ void evoserve_range_marker(uint32_t* switches, uint32_t kl
 
 // A clock read for a calibration: stores `%globaltimer` into `out`, a word of pinned host storage
 // the engine reads once the kernel completed.
-extern "C" __global__ void evoserve_clock(unsigned long long* out) {
+extern "C" __global__ void hlse_clock(unsigned long long* out) {
   if (threadIdx.x != 0) {
     return;
   }

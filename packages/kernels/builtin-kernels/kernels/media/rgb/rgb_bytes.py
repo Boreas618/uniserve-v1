@@ -33,7 +33,7 @@ the shape is compiled in, so one module serves every raster.
 
 import triton
 import triton.language as tl
-from evoserve_kernels import dependent_launch
+from hlse_kernels import dependent_launch
 
 #: 2^23: the magnitude at which an FP32's ulp is one, and therefore the constant that
 #: turns an addition into a round-half-to-even at one byte. It is a `tl.constexpr`

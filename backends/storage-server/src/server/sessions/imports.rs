@@ -24,7 +24,7 @@ use std::io;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use evoserve::kv::Transport;
+use hlse::kv::Transport;
 use storage::protocol::{Lent, LentRank, Region, Span};
 use storage::runtime::OwnerId;
 use storage::{Client, Result};
@@ -835,7 +835,7 @@ fn borrow_at(
 mod tests {
     use std::collections::BTreeMap;
 
-    use evoserve::kv::Transport;
+    use hlse::kv::Transport;
     use storage::protocol::{Region, Span, UnitRun};
     use storage::{Key, Location};
 

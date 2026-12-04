@@ -7,7 +7,7 @@ largest power of two dividing its bytes, and a table entry is its index at
 that alignment. The kernels read and write the keys and values through views
 of the arena, ``[pages, page, kv_heads, head_dim]`` at a page stride of the
 alignment, the values' view starting at the keys' part of a page, and each
-layer through its own table (``evoserve::context::Pages``). These checks place
+layer through its own table (``hlse::context::Pages``). These checks place
 every layer's pages at scattered indices of one arena and hold
 
 - ``kv_write`` and ``kv_write_scaled`` to writing each token's row into its

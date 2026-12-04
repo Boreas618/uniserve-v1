@@ -1,4 +1,4 @@
-//! `evoserve-download`: dedicated subprocess backend for checkpoint resolution and downloads.
+//! `hlse-download`: dedicated subprocess backend for checkpoint resolution and downloads.
 //!
 //! Communicates with its supervisor over an inherited Unix `socketpair` (`--channel FD`) carrying
 //! MessagePack-encoded [`service::download::Request`] and [`service::download::Response`] frames via
@@ -16,7 +16,7 @@ use service::{Connection, exit_reason, follow_lifeline, logging, take_inherited_
 use tracing::level_filters::LevelFilter;
 
 #[derive(Debug, clap::Parser)]
-#[command(name = "evoserve-download")]
+#[command(name = "hlse-download")]
 struct Args {
     /// Inherited Unix socketpair descriptor carrying MessagePack frames (`service::Connection`).
     #[arg(long, value_name = "FD")]
@@ -36,14 +36,14 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             exit_reason::state(&format!("{error:#}"));
-            eprintln!("evoserve-download: {error:#}");
+            eprintln!("hlse-download: {error:#}");
             ExitCode::FAILURE
         }
     }
 }
 
 fn run() -> anyhow::Result<()> {
-    let args = Args::try_parse().context("parsing evoserve-download arguments")?;
+    let args = Args::try_parse().context("parsing hlse-download arguments")?;
     let channel = take_inherited_fd(args.channel)
         .with_context(|| format!("taking inherited channel descriptor {}", args.channel))?;
     let lifeline = args

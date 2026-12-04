@@ -1,27 +1,27 @@
 """Build module for vectorized 16-byte Blackwell PDL row-gather CUDA kernels."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 ID_TYPES = {
-    "evoserve_row_gather_u32_u128": "*u32",
-    "evoserve_row_gather_i32_u128": "*i32",
-    "evoserve_row_gather_i64_u128": "*i64",
+    "hlse_row_gather_u32_u128": "*u32",
+    "hlse_row_gather_i32_u128": "*i32",
+    "hlse_row_gather_i64_u128": "*i64",
 }
 
 ELEM_GATHER_TYPES = {
-    "evoserve_elem_gather_u32_b1": ("*u32", "*u8"),
-    "evoserve_elem_gather_u32_b2": ("*u32", "*u16"),
-    "evoserve_elem_gather_u32_b4": ("*u32", "*u32"),
-    "evoserve_elem_gather_u32_b8": ("*u32", "*u64"),
-    "evoserve_elem_gather_i64_b1": ("*i64", "*u8"),
-    "evoserve_elem_gather_i64_b2": ("*i64", "*u16"),
-    "evoserve_elem_gather_i64_b4": ("*i64", "*u32"),
-    "evoserve_elem_gather_i64_b8": ("*i64", "*u64"),
+    "hlse_elem_gather_u32_b1": ("*u32", "*u8"),
+    "hlse_elem_gather_u32_b2": ("*u32", "*u16"),
+    "hlse_elem_gather_u32_b4": ("*u32", "*u32"),
+    "hlse_elem_gather_u32_b8": ("*u32", "*u64"),
+    "hlse_elem_gather_i64_b1": ("*i64", "*u8"),
+    "hlse_elem_gather_i64_b2": ("*i64", "*u16"),
+    "hlse_elem_gather_i64_b4": ("*i64", "*u32"),
+    "hlse_elem_gather_i64_b8": ("*i64", "*u64"),
 }
 
 BATCHED_GATHER_TYPES = {
-    "evoserve_batched_row_gather_u32_u256": "*u32",
-    "evoserve_batched_row_gather_i64_u256": "*i64",
+    "hlse_batched_row_gather_u32_u256": "*u32",
+    "hlse_batched_row_gather_i64_u256": "*i64",
 }
 
 

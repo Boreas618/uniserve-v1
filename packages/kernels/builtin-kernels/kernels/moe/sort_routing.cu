@@ -106,13 +106,13 @@ __device__ __forceinline__ int32_t tiles_of(int32_t count, int32_t tile_tokens) 
 /// extent belongs to no token: it is not counted into a tile, it receives no permuted row, and the
 /// map states it as `-2` rather than letting a reader dereference an index that names nothing.
 /// A null count states no count, and every row is live.
-__device__ __forceinline__ int64_t live_routes(const evoserve_moe_sort_call& call) {
+__device__ __forceinline__ int64_t live_routes(const hlse_moe_sort_call& call) {
   const int64_t expanded = call.tokens * call.top;
   return call.live_tokens == nullptr ? expanded : call.live_tokens[0] * call.top;
 }
 
 /// The local expert of one route of a live row, or -1 when this rank does not hold it.
-__device__ __forceinline__ int32_t local_expert_of(const evoserve_moe_sort_call& call,
+__device__ __forceinline__ int32_t local_expert_of(const hlse_moe_sort_call& call,
                                                    int64_t route) {
   const int64_t local = static_cast<int64_t>(call.ids[route]) - call.local_offset;
   return (local >= 0 && local < call.local_experts) ? static_cast<int32_t>(local) : -1;
@@ -154,7 +154,7 @@ __device__ __forceinline__ void zero_warp_counts(uint16_t* warp_counts, int elem
 /// Counts the routes of `[first, past)` into each warp's row of `warp_counts`, then turns the rows
 /// into where each warp's slice starts within the chunk, and leaves the chunk's counts in `totals`.
 /// When `prezeroed` is true, `warp_counts` has already been zeroed and synchronized before `pdl_wait`.
-__device__ __forceinline__ void count_chunk(const evoserve_moe_sort_call& call, int64_t first,
+__device__ __forceinline__ void count_chunk(const hlse_moe_sort_call& call, int64_t first,
                                             int64_t past, int64_t live, uint16_t* warp_counts,
                                             int32_t* totals, bool prezeroed = false) {
   const int local_experts = static_cast<int>(call.local_experts);
@@ -195,7 +195,7 @@ __device__ __forceinline__ void count_chunk(const evoserve_moe_sort_call& call, 
 
 /// Emits `tile_to_expert`, `tile_to_limit`, and `-1` padding for each expert's final partial tile
 /// from already-populated `totals` and `bases` (first tile index per expert).
-__device__ __forceinline__ void emit_tiles_and_padding(const evoserve_moe_sort_call& call,
+__device__ __forceinline__ void emit_tiles_and_padding(const hlse_moe_sort_call& call,
                                                        const int32_t* totals,
                                                        const int32_t* bases) {
   const int local_experts = static_cast<int>(call.local_experts);
@@ -254,7 +254,7 @@ __device__ __forceinline__ void emit_tiles_and_padding(const evoserve_moe_sort_c
 
 /// Writes each expert's first tile into `bases` from the counts in `totals`, the tile metadata, the
 /// two scalars and the padding rows of each expert's last tile.
-__device__ __forceinline__ void write_tiles(const evoserve_moe_sort_call& call,
+__device__ __forceinline__ void write_tiles(const hlse_moe_sort_call& call,
                                             const int32_t* totals, int32_t* bases) {
   const int local_experts = static_cast<int>(call.local_experts);
   const int32_t tile_tokens = static_cast<int32_t>(call.tile_tokens);
@@ -332,7 +332,7 @@ __device__ __forceinline__ void write_tiles(const evoserve_moe_sort_call& call,
 /// Places the routes of `[first, past)`: `warp_counts` holds where each warp's slice starts within
 /// the chunk, and `starts` holds either permuted row starts (`scale = 1`) or tile starts
 /// (`scale = tile_tokens`).
-__device__ __forceinline__ void place_chunk(const evoserve_moe_sort_call& call, int64_t first,
+__device__ __forceinline__ void place_chunk(const hlse_moe_sort_call& call, int64_t first,
                                             int64_t past, int64_t live, uint16_t* warp_counts,
                                             const int32_t* starts, int32_t start_scale = 1) {
   const int local_experts = static_cast<int>(call.local_experts);
@@ -384,7 +384,7 @@ constexpr int64_t kSmallMaxExperts = 256;
 
 template <int kMaskWords>
 __global__ void __launch_bounds__(kSmallThreads)
-    sort_small_bitmap_kernel(evoserve_moe_sort_call call) {
+    sort_small_bitmap_kernel(hlse_moe_sort_call call) {
   static_assert(kMaskWords == 1 || kMaskWords == 4, "bitmap words must be 1 or 4");
   __shared__ uint64_t route_mask[kSmallMaxExperts][kMaskWords];
   __shared__ int32_t starts[kSmallMaxExperts];
@@ -533,7 +533,7 @@ __global__ void __launch_bounds__(kSmallThreads)
 }
 
 /// A whole batch of at most `kChunk` routes.
-__global__ void __launch_bounds__(kThreads) sort_block_kernel(evoserve_moe_sort_call call) {
+__global__ void __launch_bounds__(kThreads) sort_block_kernel(hlse_moe_sort_call call) {
   extern __shared__ uint16_t shared_u16[];
   const int local_experts = static_cast<int>(call.local_experts);
   const int stride = warp_counts_stride(local_experts);
@@ -711,7 +711,7 @@ __global__ void __launch_bounds__(kThreads) sort_block_kernel(evoserve_moe_sort_
 }
 
 /// The chunk `blockIdx.x` owns, as `[first, past)`.
-__device__ __forceinline__ void chunk_of(const evoserve_moe_sort_call& call, int64_t* first,
+__device__ __forceinline__ void chunk_of(const hlse_moe_sort_call& call, int64_t* first,
                                          int64_t* past) {
   const int64_t expanded = call.tokens * call.top;
   *first = static_cast<int64_t>(blockIdx.x) * kChunk;
@@ -719,7 +719,7 @@ __device__ __forceinline__ void chunk_of(const evoserve_moe_sort_call& call, int
 }
 
 /// The first of three launches: each chunk's counts, at the head of its own routes in the map.
-__global__ void __launch_bounds__(kThreads) sort_count_kernel(evoserve_moe_sort_call call) {
+__global__ void __launch_bounds__(kThreads) sort_count_kernel(hlse_moe_sort_call call) {
   extern __shared__ uint16_t shared_u16[];
   const int local_experts = static_cast<int>(call.local_experts);
   const int wc_elems = warp_counts_elems(local_experts);
@@ -742,7 +742,7 @@ __global__ void __launch_bounds__(kThreads) sort_count_kernel(evoserve_moe_sort_
 }
 
 /// The second: turns each chunk's counts into its first row in each expert, and writes the tiles.
-__global__ void __launch_bounds__(kThreads) sort_tiles_kernel(evoserve_moe_sort_call call,
+__global__ void __launch_bounds__(kThreads) sort_tiles_kernel(hlse_moe_sort_call call,
                                                               int chunks) {
   extern __shared__ int32_t shared[];
   const int local_experts = static_cast<int>(call.local_experts);
@@ -774,7 +774,7 @@ __global__ void __launch_bounds__(kThreads) sort_tiles_kernel(evoserve_moe_sort_
 }
 
 /// The third: each chunk reads its row before it overwrites the routes that row sits in.
-__global__ void __launch_bounds__(kThreads) sort_place_kernel(evoserve_moe_sort_call call) {
+__global__ void __launch_bounds__(kThreads) sort_place_kernel(hlse_moe_sort_call call) {
   extern __shared__ uint16_t shared_u16[];
   const int local_experts = static_cast<int>(call.local_experts);
   const int wc_elems = warp_counts_elems(local_experts);
@@ -801,7 +801,7 @@ __global__ void __launch_bounds__(kThreads) sort_place_kernel(evoserve_moe_sort_
 
 }  // namespace
 
-int32_t evoserve_moe_sort_launch(const evoserve_moe_sort_call* call, void* stream) {
+int32_t hlse_moe_sort_launch(const hlse_moe_sort_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

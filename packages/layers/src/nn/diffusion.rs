@@ -1,13 +1,13 @@
 //! Diffusion transformer layers with explicit weight shape declarations.
 
-use evoserve::Result;
-use evoserve::abi;
-use evoserve::checkpoint::Weights;
-use evoserve::compute::collective;
-use evoserve::kernel::call;
-use evoserve::mesh::{Axis, Parallel, Split};
-use evoserve::primitives::Unary;
-use evoserve::tensor::{DType, Tensor};
+use hlse::Result;
+use hlse::abi;
+use hlse::checkpoint::Weights;
+use hlse::compute::collective;
+use hlse::kernel::call;
+use hlse::mesh::{Axis, Parallel, Split};
+use hlse::primitives::Unary;
+use hlse::tensor::{DType, Tensor};
 
 use super::layers::{Linear, Partial, RmsNorm, RowLinear};
 use crate::ops::{

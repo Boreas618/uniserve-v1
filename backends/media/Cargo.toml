@@ -8,9 +8,9 @@ publish = false
 
 [features]
 # Link the FFmpeg 8.1 C shim (`src/ffi/shim.c`) directly into this crate for the standalone
-# `evoserve-media` subprocess binary and FFmpeg integration tests. Without this feature, the
+# `hlse-media` subprocess binary and FFmpeg integration tests. Without this feature, the
 # library links zero FFmpeg C libraries and delegates FFmpeg-requiring operations to a supervised
-# `evoserve-media` subprocess over `service::Connection` + `SCM_RIGHTS` `memfd`. Images decode in
+# `hlse-media` subprocess over `service::Connection` + `SCM_RIGHTS` `memfd`. Images decode in
 # the calling process in every build (`image`, `png`).
 ffmpeg = []
 # Build the pinned FFmpeg 8.1.2 and libx264 from their release sources into the build's output
@@ -35,8 +35,8 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [[bin]]
-name = "evoserve-media"
-path = "src/bin/evoserve_media.rs"
+name = "hlse-media"
+path = "src/bin/hlse_media.rs"
 required-features = ["ffmpeg"]
 
 [[test]]
@@ -44,7 +44,7 @@ name = "codec"
 required-features = ["ffmpeg"]
 
 # The audio and video readers decode in-process only in the `ffmpeg` build; without it they hand
-# media to the `evoserve-media` child. Images decode in-process in every build (`tests/image.rs`).
+# media to the `hlse-media` child. Images decode in-process in every build (`tests/image.rs`).
 [[test]]
 name = "read"
 required-features = ["ffmpeg"]
@@ -68,7 +68,7 @@ tempfile.workspace = true
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hlse_slice, values("device"))'] }
 
 [lints.clippy]
 clone_on_ref_ptr = "warn"

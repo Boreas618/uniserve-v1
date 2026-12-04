@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use evoserve::request::{Decode, Media};
+use hlse::request::{Decode, Media};
 use serde::{Deserialize, Serialize};
 
 use super::{CachePolicy, RequestId};
@@ -154,7 +154,7 @@ impl MediaRequest {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::request::{AudioDecode, Capacity, Condition, Role, Span, Vision};
+    use hlse::request::{AudioDecode, Capacity, Condition, Role, Span, Vision};
 
     use super::*;
     use crate::request::{CacheResume, wire};

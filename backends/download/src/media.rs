@@ -54,7 +54,7 @@ pub async fn fetch(fetch: &MediaFetch) -> Result<Fetched, String> {
             allow_private: fetch.allow_private,
         }))
         .connect_timeout(fetch.connect_timeout)
-        .user_agent(concat!("evoserve/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("hlse/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| format!("the HTTP client could not start: {error}"))?;
 
@@ -337,7 +337,7 @@ fn embedded_v4(address: Ipv6Addr) -> Option<Ipv4Addr> {
 
 /// A new anonymous memory file that may be sealed.
 fn memory_file() -> std::io::Result<File> {
-    service::sealable_memfd(c"evoserve-media")
+    service::sealable_memfd(c"hlse-media")
 }
 
 /// Seals `file` against writes, size changes and further seals, as a medium that crosses a

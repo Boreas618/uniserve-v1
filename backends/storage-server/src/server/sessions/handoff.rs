@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use evoserve::kv::Transport;
+use hlse::kv::Transport;
 use storage::protocol::{Key, PageLayout, PageShape, Region, Span, UnitLayout, UnitRun, planes};
 
 use super::hosts::Here;
@@ -720,7 +720,7 @@ pub(super) fn unit_key(key: &Key, unit: u32) -> Key {
     if unit == 0 {
         return *key;
     }
-    let mut digest = storage::key::Digest::new(b"evoserve block unit");
+    let mut digest = storage::key::Digest::new(b"hlse block unit");
     digest.bytes(&key.0);
     digest.number(u64::from(unit));
     digest.key()
@@ -731,7 +731,7 @@ pub(super) fn unit_key(key: &Key, unit: u32) -> Key {
 /// that a region of one name on every host stores its blocks under the same
 /// objects.
 pub(super) fn part_shape(region: &str, rank: u32, bytes: u64) -> PageShape {
-    let mut layout = storage::key::Digest::new(b"evoserve host region");
+    let mut layout = storage::key::Digest::new(b"hlse host region");
     layout.text(region);
     PageShape {
         layout: layout.key(),

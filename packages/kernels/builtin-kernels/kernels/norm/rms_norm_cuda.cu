@@ -13,7 +13,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 namespace {
 
@@ -54,7 +54,7 @@ __device__ __forceinline__ void store_bf16x8(__nv_bfloat16* ptr, uint4 v, bool a
 
 // Grid: `(rows, 1, 1)`, Block: `(256, 1, 1)` (8 warps).
 // Requires `columns > 0`, `columns <= 8192`, `columns % 8 == 0`, contiguous rows.
-extern "C" __global__ void __launch_bounds__(256) evoserve_rms_norm_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_rms_norm_bf16(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
     __nv_bfloat16* __restrict__ y,
@@ -63,7 +63,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_rms_norm_bf16(
     float eps,
     int32_t centred) {
     // The gain, a model parameter no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(w);
+    HLSE_PDL_CONSTANT(w);
     const int64_t row = static_cast<int64_t>(blockIdx.x);
     if (row >= rows) {
         return;
@@ -263,13 +263,13 @@ __device__ __forceinline__ void gated_residual_norm_impl(
     }
 
     // The gains and gates, model parameters no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(next_weight);
+    HLSE_PDL_CONSTANT(next_weight);
     if constexpr (kBranch) {
-        EVOSERVE_PDL_CONSTANT(post_weight);
-        EVOSERVE_PDL_CONSTANT(gate);
+        HLSE_PDL_CONSTANT(post_weight);
+        HLSE_PDL_CONSTANT(gate);
     }
     if constexpr (kShared) {
-        EVOSERVE_PDL_CONSTANT(shared_weight);
+        HLSE_PDL_CONSTANT(shared_weight);
     }
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -400,13 +400,13 @@ __device__ __forceinline__ void gated_residual_norm_chunked_impl(
     }
 
     // The gains and gates, model parameters no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(next_weight);
+    HLSE_PDL_CONSTANT(next_weight);
     if constexpr (kBranch) {
-        EVOSERVE_PDL_CONSTANT(post_weight);
-        EVOSERVE_PDL_CONSTANT(gate);
+        HLSE_PDL_CONSTANT(post_weight);
+        HLSE_PDL_CONSTANT(gate);
     }
     if constexpr (kShared) {
-        EVOSERVE_PDL_CONSTANT(shared_weight);
+        HLSE_PDL_CONSTANT(shared_weight);
     }
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -549,7 +549,7 @@ __device__ __forceinline__ void gated_residual_norm_chunked_impl(
 
 }  // namespace
 
-#define EVOSERVE_DEFINE_GRN(NAME, BRANCH, SHARED, WARPS)                                        \
+#define HLSE_DEFINE_GRN(NAME, BRANCH, SHARED, WARPS)                                        \
     extern "C" __global__ void __launch_bounds__((WARPS) * 32) NAME(                            \
         const __nv_bfloat16* branch,                                                            \
         const __nv_bfloat16* shared,                                                            \
@@ -567,7 +567,7 @@ __device__ __forceinline__ void gated_residual_norm_chunked_impl(
             rows, columns, eps);                                                                \
     }
 
-#define EVOSERVE_DEFINE_GRN_CHUNKED(NAME, BRANCH, SHARED, WARPS, CHUNKS)                        \
+#define HLSE_DEFINE_GRN_CHUNKED(NAME, BRANCH, SHARED, WARPS, CHUNKS)                        \
     extern "C" __global__ void __launch_bounds__((WARPS) * 32) NAME(                            \
         const __nv_bfloat16* branch,                                                            \
         const __nv_bfloat16* shared,                                                            \
@@ -585,18 +585,18 @@ __device__ __forceinline__ void gated_residual_norm_chunked_impl(
             rows, columns, eps);                                                                \
     }
 
-EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_plain_w8_bf16, false, false, 8)
-EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_plain_w16_bf16, false, false, 16)
-EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_plain_w32_bf16, false, false, 32)
-EVOSERVE_DEFINE_GRN_CHUNKED(evoserve_gated_residual_norm_plain_w16c2_bf16, false, false, 16, 2)
-EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_branch_w8_bf16, true, false, 8)
-EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_branch_w16_bf16, true, false, 16)
-EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_branch_w32_bf16, true, false, 32)
-EVOSERVE_DEFINE_GRN_CHUNKED(evoserve_gated_residual_norm_branch_w16c2_bf16, true, false, 16, 2)
-EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_shared_w8_bf16, true, true, 8)
-EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_shared_w16_bf16, true, true, 16)
-EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_shared_w32_bf16, true, true, 32)
-EVOSERVE_DEFINE_GRN_CHUNKED(evoserve_gated_residual_norm_shared_w16c2_bf16, true, true, 16, 2)
+HLSE_DEFINE_GRN(hlse_gated_residual_norm_plain_w8_bf16, false, false, 8)
+HLSE_DEFINE_GRN(hlse_gated_residual_norm_plain_w16_bf16, false, false, 16)
+HLSE_DEFINE_GRN(hlse_gated_residual_norm_plain_w32_bf16, false, false, 32)
+HLSE_DEFINE_GRN_CHUNKED(hlse_gated_residual_norm_plain_w16c2_bf16, false, false, 16, 2)
+HLSE_DEFINE_GRN(hlse_gated_residual_norm_branch_w8_bf16, true, false, 8)
+HLSE_DEFINE_GRN(hlse_gated_residual_norm_branch_w16_bf16, true, false, 16)
+HLSE_DEFINE_GRN(hlse_gated_residual_norm_branch_w32_bf16, true, false, 32)
+HLSE_DEFINE_GRN_CHUNKED(hlse_gated_residual_norm_branch_w16c2_bf16, true, false, 16, 2)
+HLSE_DEFINE_GRN(hlse_gated_residual_norm_shared_w8_bf16, true, true, 8)
+HLSE_DEFINE_GRN(hlse_gated_residual_norm_shared_w16_bf16, true, true, 16)
+HLSE_DEFINE_GRN(hlse_gated_residual_norm_shared_w32_bf16, true, true, 32)
+HLSE_DEFINE_GRN_CHUNKED(hlse_gated_residual_norm_shared_w16c2_bf16, true, true, 16, 2)
 
-#undef EVOSERVE_DEFINE_GRN
-#undef EVOSERVE_DEFINE_GRN_CHUNKED
+#undef HLSE_DEFINE_GRN
+#undef HLSE_DEFINE_GRN_CHUNKED

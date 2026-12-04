@@ -5,10 +5,10 @@ mod candidates;
 mod reindex;
 mod sources;
 
-use evoserve::compute::{self, Arg, Grid, Value};
-use evoserve::kernel::{Kernel, Op, listed};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Result, register};
+use hlse::compute::{self, Arg, Grid, Value};
+use hlse::kernel::{Kernel, Op, listed};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Result, register};
 
 pub use blkmax::*;
 pub use candidates::*;

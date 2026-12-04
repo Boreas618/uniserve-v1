@@ -220,14 +220,14 @@ pub(crate) fn tensor_region(byte: u8) -> Region {
 
 /// `region` at the Storage Server of another host listening at `endpoint`, over NIXL.
 pub(crate) fn remote_region(endpoint: &str, region: Region) -> Region {
-    remote_region_over(endpoint, region, evoserve::kv::Transport::Nixl)
+    remote_region_over(endpoint, region, hlse::kv::Transport::Nixl)
 }
 
 /// `region` at the Storage Server of another host listening at `endpoint`, over `transport`.
 pub(crate) fn remote_region_over(
     endpoint: &str,
     region: Region,
-    transport: evoserve::kv::Transport,
+    transport: hlse::kv::Transport,
 ) -> Region {
     Region::Remote {
         endpoint: endpoint.into(),

@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [[bin]]
-name = "evoserve-download"
+name = "hlse-download"
 path = "src/main.rs"
 
 [dependencies]

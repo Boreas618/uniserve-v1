@@ -3,7 +3,7 @@
 # dependencies (README.md, Architecture). It reads each crate's dependency graph with
 # `cargo tree --offline` and fails when
 #
-#   - the default `evoserve-core` reaches `serde` or depends on another workspace crate;
+#   - the default `hlse-core` reaches `serde` or depends on another workspace crate;
 #   - `daemon` reaches the engine, the numerical crates, media, `wasmtime` or a protocol crate;
 #   - `engine` reaches `daemon`;
 #   - `storage-server` reaches `daemon`, `engine`, `tensor` or `nn`;
@@ -49,8 +49,8 @@ violation() {
 
 # Each graph is read whole before any is interpreted; `grep` reads a here-string, so a match
 # never closes a pipe on cargo.
-core=$(tree evoserve-core --no-default-features -e normal)
-core_direct=$(tree evoserve-core --no-default-features -e normal --depth 1)
+core=$(tree hlse-core --no-default-features -e normal)
+core_direct=$(tree hlse-core --no-default-features -e normal --depth 1)
 daemon=$(tree daemon -e normal)
 engine=$(tree engine -e normal)
 storage=$(tree storage-server -e normal)
@@ -60,10 +60,10 @@ nn_direct=$(tree nn -e normal --depth 1)
 # The core: no serde in its default build and no edge to another workspace crate, whose lines
 # name a path under the workspace root.
 if grep -qw serde <<<"$core"; then
-    violation "default evoserve-core dependency tree contains serde"
+    violation "default hlse-core dependency tree contains serde"
 fi
 if direct "$core_direct" | grep -Fq "($root/"; then
-    violation "evoserve-core depends on another workspace crate"
+    violation "hlse-core depends on another workspace crate"
 fi
 
 # The daemon executes no package code and holds no numerical or protocol crate.

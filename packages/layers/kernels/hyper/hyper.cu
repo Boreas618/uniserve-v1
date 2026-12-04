@@ -183,7 +183,7 @@ __device__ __forceinline__ void add_broadcast_impl(
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_combine_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_hyper_combine_bf16(
     const __nv_bfloat16* streams,
     const __nv_bfloat16* output,
     const __nv_bfloat16* logits,
@@ -194,7 +194,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_combine_bf16(
   combine_impl<__nv_bfloat16>(streams, output, logits, out, tokens, count, hidden);
 }
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_combine_f32(
+extern "C" __global__ void __launch_bounds__(256) hlse_hyper_combine_f32(
     const float* streams,
     const float* output,
     const float* logits,
@@ -205,7 +205,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_combine_f32(
   combine_impl<float>(streams, output, logits, out, tokens, count, hidden);
 }
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_low_act_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_hyper_low_act_bf16(
     const __nv_bfloat16* both,
     __nv_bfloat16* __restrict__ low_out,
     __nv_bfloat16* __restrict__ logits_out,
@@ -216,7 +216,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_low_act_bf16(
   low_act_impl<__nv_bfloat16>(both, low_out, logits_out, tokens, rank, count, injects);
 }
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_low_act_f32(
+extern "C" __global__ void __launch_bounds__(256) hlse_hyper_low_act_f32(
     const float* both,
     float* __restrict__ low_out,
     float* __restrict__ logits_out,
@@ -227,7 +227,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_low_act_f32(
   low_act_impl<float>(both, low_out, logits_out, tokens, rank, count, injects);
 }
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_mix_gate_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_hyper_mix_gate_bf16(
     const __nv_bfloat16* normed,
     const __nv_bfloat16* gate,
     __nv_bfloat16* __restrict__ mixed_out,
@@ -237,7 +237,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_mix_gate_bf16(
   mix_gate_impl<__nv_bfloat16>(normed, gate, mixed_out, tokens, count, hidden);
 }
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_mix_gate_f32(
+extern "C" __global__ void __launch_bounds__(256) hlse_hyper_mix_gate_f32(
     const float* normed,
     const float* gate,
     float* __restrict__ mixed_out,
@@ -247,7 +247,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_mix_gate_f32(
   mix_gate_impl<float>(normed, gate, mixed_out, tokens, count, hidden);
 }
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_add_broadcast_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_hyper_add_broadcast_bf16(
     const __nv_bfloat16* streams,
     const __nv_bfloat16* addend,
     __nv_bfloat16* __restrict__ out,
@@ -257,7 +257,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_add_broadcast_b
   add_broadcast_impl<__nv_bfloat16>(streams, addend, out, tokens, count, hidden);
 }
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_add_broadcast_f32(
+extern "C" __global__ void __launch_bounds__(256) hlse_hyper_add_broadcast_f32(
     const float* streams,
     const float* addend,
     float* __restrict__ out,

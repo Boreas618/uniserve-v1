@@ -32,9 +32,9 @@ serving main process promotes the standby in place of a relaunch, and the
 request continues on it.
 
 Which main process serves before and after a kill is what the leader states
-of the replica each second (:func:`evoserve_testing.admin.replica`): the
-serving process's launch generation (``evoserve_replica_generation``) and
-the parked standby's (``evoserve_replica_standby_generation``), which a
+of the replica each second (:func:`hlse_testing.admin.replica`): the
+serving process's launch generation (``hlse_replica_generation``) and
+the parked standby's (``hlse_replica_standby_generation``), which a
 promotion makes the serving one; the ``process`` events name the process of
 each launch generation. Each test's deployment runs a Storage Server of its
 own.
@@ -58,10 +58,10 @@ from typing import Any
 
 import httpx
 import pytest
-from evoserve_testing import admin, chat, client
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.packages import LOCK, Config, merged, package_dir
+from hlse_testing import admin, chat, client
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
+from hlse_testing.packages import LOCK, Config, merged, package_dir
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 
@@ -240,9 +240,9 @@ def _left(server: Any) -> tuple[float, float]:
     """What replica 0's GPU quota leaves, and what the process storage of
     its engine reserves there, in bytes.
     """  # noqa: D205
-    (limit,) = admin.gauge(server, "evoserve_gpu_quota_bytes")
+    (limit,) = admin.gauge(server, "hlse_gpu_quota_bytes")
     reserved = admin.gauge(
-        server, "evoserve_gpu_reserved_bytes", gpu=limit.labels["gpu"]
+        server, "hlse_gpu_reserved_bytes", gpu=limit.labels["gpu"]
     )
     process = sum(
         sample.value
@@ -257,7 +257,7 @@ def test_a_lost_engine_whose_cache_filled_its_quota_is_relaunched(
 ):
     dependencies = {
         "mock": {"path": str(package_dir(repository, "mock"))},
-        "evoserve": {"path": str(package_dir(repository, "evoserve"))},
+        "hlse": {"path": str(package_dir(repository, "hlse"))},
     }
     with deployments.serve(
         FILLED,

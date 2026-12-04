@@ -69,11 +69,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import admin, chat, packages, updates
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.packages import Config, merged
-from evoserve_testing.servers import Server
+from hlse_testing import admin, chat, packages, updates
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
+from hlse_testing.packages import Config, merged
+from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -190,8 +190,8 @@ def chunked(chunk: int) -> str:
 #: near two.
 DEFECTIVE = """use chunked_rms_norm::ChunkedAddRmsNorm;
 use layers::ops::{AddRmsNorm, AddRmsNormArgs};
-use evoserve::Result;
-use evoserve::kernel::Kernel;
+use hlse::Result;
+use hlse::kernel::Kernel;
 
 struct InvertedWeight;
 
@@ -210,7 +210,7 @@ impl Kernel<AddRmsNorm> for InvertedWeight {
 
 fn main() {
     qwen3::register();
-    evoserve::register::kernel::<AddRmsNorm>("", InvertedWeight);
+    hlse::register::kernel::<AddRmsNorm>("", InvertedWeight);
 }
 """
 
@@ -287,8 +287,8 @@ DEFECTS = [("StaleRead", 1024), ("SignBit", 1024), ("TailPastRow", 2048)]
 #: unreduced one.
 DEFECTIVE_REDUCED = """use chunked_rms_norm::ChunkedAllReduceAddRmsNorm;
 use layers::ops::{AllReduceAddRmsNorm, AllReduceAddRmsNormArgs};
-use evoserve::Result;
-use evoserve::kernel::Kernel;
+use hlse::Result;
+use hlse::kernel::Kernel;
 
 struct InvertedWeight;
 
@@ -307,7 +307,7 @@ impl Kernel<AllReduceAddRmsNorm> for InvertedWeight {
 
 fn main() {
     qwen3::register();
-    evoserve::register::kernel::<AllReduceAddRmsNorm>("", InvertedWeight);
+    hlse::register::kernel::<AllReduceAddRmsNorm>("", InvertedWeight);
 }
 """
 

@@ -20,7 +20,7 @@
 //! and label are one text.
 
 use chat::{ToolCallFormat, output::CONTROL};
-use evoserve::processor::{Messages, Piece, Prompt, Refusal};
+use hlse::processor::{Messages, Piece, Prompt, Refusal};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 

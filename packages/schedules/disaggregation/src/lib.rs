@@ -23,11 +23,11 @@
 
 use std::cmp::Reverse;
 
-use evoserve::decision::Candidates;
-use evoserve::register;
-use evoserve::request::Request;
-use evoserve::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
-use evoserve::time::Instant;
+use hlse::decision::Candidates;
+use hlse::register;
+use hlse::request::Request;
+use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
+use hlse::time::Instant;
 
 /// The time constant of the demand's moving average, in seconds.
 const SMOOTHING: f64 = 1.0;
@@ -167,8 +167,8 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::schedule::BlockId;
-    use evoserve_testing::{Base, Record, budget};
+    use hlse::schedule::BlockId;
+    use hlse_testing::{Base, Record, budget};
 
     use super::*;
 

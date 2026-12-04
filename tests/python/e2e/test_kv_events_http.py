@@ -31,9 +31,9 @@ from typing import Any
 import msgpack
 import pytest
 import zmq
-from evoserve_testing import chat, packages
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments, free_port
+from hlse_testing import chat, packages
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments, free_port
 from zmq.utils.monitor import recv_monitor_message
 
 pytestmark = [
@@ -144,7 +144,7 @@ def test_the_scheduler_publishes_and_replays_its_pages_as_sglang_does(
             config,
             name="kv-events",
             dependencies={
-                "evoserve": {"path": str(repository / "sdk" / "evoserve")},
+                "hlse": {"path": str(repository / "sdk" / "hlse")},
                 "qwen3": {
                     "path": str(packages.package_dir(repository, "qwen3"))
                 },

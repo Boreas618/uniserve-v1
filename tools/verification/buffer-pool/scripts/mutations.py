@@ -197,7 +197,7 @@ MUTATIONS = {
 
 
 def run_tests():
-    command = ["cargo", "test", "-p", "evoserve-core", "--lib", "buffer_pool"]
+    command = ["cargo", "test", "-p", "hlse-core", "--lib", "buffer_pool"]
     result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
     output = result.stdout + result.stderr
     compiled = "could not compile" not in output

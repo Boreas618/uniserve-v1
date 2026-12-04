@@ -10,11 +10,11 @@
 //! otherwise as one greedy step and one reduction a depth. Every other step is a Triton program
 //! of `dspark.py`.
 
-use evoserve::compute::{self, Arg, Grid, Source, Value, collective};
-use evoserve::kernel::{Kernel, Op, call};
-use evoserve::mesh::Axis;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, kernel_file, register};
+use hlse::compute::{self, Arg, Grid, Source, Value, collective};
+use hlse::kernel::{Kernel, Op, call};
+use hlse::mesh::Axis;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, kernel_file, register};
 use layers::ops::{
     BlockSlots, BlockSlotsArgs, DraftBlock, DraftBlockArgs, Gemm, GemmArgs, IndexSelect,
     IndexSelectArgs, MarkovArgmax, MarkovArgmaxArgs, MarkovChain, MarkovChainArgs, MarkovCorrect,
@@ -296,7 +296,7 @@ impl Kernel<MarkovArgmax> for MarkovGreedy {
         if parts > 1 {
             let mut partial = Tensor::temporary(&[rows, parts, 2], DType::I32);
             compute::launch(
-                &kernel("evoserve_markov_local_argmax_part", true)?,
+                &kernel("hlse_markov_local_argmax_part", true)?,
                 Grid {
                     blocks: [rows, parts, 1],
                 },
@@ -313,13 +313,13 @@ impl Kernel<MarkovArgmax> for MarkovGreedy {
                 ],
             )?;
             return compute::launch(
-                &kernel("evoserve_markov_reduce_parts", false)?,
+                &kernel("hlse_markov_reduce_parts", false)?,
                 Grid::linear(rows),
                 &mut [Arg::Read(&partial), Arg::Write(a.best), Arg::from(parts)],
             );
         }
         compute::launch(
-            &kernel("evoserve_markov_local_argmax", true)?,
+            &kernel("hlse_markov_local_argmax", true)?,
             Grid::linear(rows),
             &mut [
                 Arg::Read(a.base),

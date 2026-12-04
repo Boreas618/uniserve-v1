@@ -155,7 +155,7 @@ version = "2.0.0"
 dependencies = [
  "actson",
  "base64",
- "evoserve",
+ "hlse",
  "indexmap 2.14.0",
  "jsonschema",
  "minijinja",
@@ -184,7 +184,7 @@ dependencies = [
 name = "chunk"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -333,49 +333,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
-name = "evoserve"
-version = "2.0.0"
-dependencies = [
- "evoserve-core",
- "evoserve-identity",
- "evoserve-macros",
- "float8",
- "getrandom",
- "half",
- "postcard",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "evoserve-core"
-version = "2.0.0"
-dependencies = [
- "verus_builtin",
- "verus_builtin_macros",
- "vstd",
-]
-
-[[package]]
-name = "evoserve-identity"
-version = "2.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "sha2",
- "syn",
-]
-
-[[package]]
-name = "evoserve-macros"
-version = "2.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
-]
-
-[[package]]
 name = "fancy-regex"
 version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -517,6 +474,49 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hlse"
+version = "2.0.0"
+dependencies = [
+ "float8",
+ "getrandom",
+ "half",
+ "hlse-core",
+ "hlse-identity",
+ "hlse-macros",
+ "postcard",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "hlse-core"
+version = "2.0.0"
+dependencies = [
+ "verus_builtin",
+ "verus_builtin_macros",
+ "vstd",
+]
+
+[[package]]
+name = "hlse-identity"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "sha2",
+ "syn",
+]
+
+[[package]]
+name = "hlse-macros"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -645,7 +645,7 @@ dependencies = [
 name = "layers"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "serde",
  "serde_json",
 ]
@@ -715,7 +715,7 @@ dependencies = [
 name = "minimax-h3"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
  "qwen3-vl",
  "serde",
@@ -727,7 +727,7 @@ dependencies = [
 name = "minimax-h3-fasth3-dp8-text-tp4x2"
 version = "0.1.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "minimax-h3",
 ]
 
@@ -735,7 +735,7 @@ dependencies = [
 name = "minimax-h3-fasth3-dp8-text-tp8"
 version = "0.1.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "minimax-h3",
 ]
 
@@ -743,7 +743,7 @@ dependencies = [
 name = "minimax-h3-fasth3-dp8-text-tp8-host-weights"
 version = "0.1.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "minimax-h3",
 ]
 
@@ -751,7 +751,7 @@ dependencies = [
 name = "minimax-h3-fasth3-ulysses4x2"
 version = "0.1.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "minimax-h3",
 ]
 
@@ -759,7 +759,7 @@ dependencies = [
 name = "minimax-h3-fasth3-ulysses4x2-two-host"
 version = "0.1.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "minimax-h3",
 ]
 
@@ -767,7 +767,7 @@ dependencies = [
 name = "minimax-h3-gather8"
 version = "0.1.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "minimax-h3",
 ]
 
@@ -775,7 +775,7 @@ dependencies = [
 name = "minimax-h3-ulysses4"
 version = "0.1.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "minimax-h3",
 ]
 
@@ -783,7 +783,7 @@ dependencies = [
 name = "minimax-h3-ulysses4-reference"
 version = "0.1.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "minimax-h3",
 ]
 
@@ -791,7 +791,7 @@ dependencies = [
 name = "minimax-h3-ulysses8"
 version = "0.1.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "minimax-h3",
 ]
 
@@ -799,7 +799,7 @@ dependencies = [
 name = "minimax-h3-ulysses8-reference"
 version = "0.1.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "minimax-h3",
 ]
 
@@ -807,7 +807,7 @@ dependencies = [
 name = "minimax-h3-ulysses8-reference-two-host"
 version = "0.1.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "minimax-h3",
 ]
 
@@ -815,7 +815,7 @@ dependencies = [
 name = "minimax-h3-ulysses8-two-host"
 version = "0.1.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "minimax-h3",
 ]
 
@@ -991,7 +991,7 @@ name = "qwen3-moe-tp4"
 version = "0.1.0"
 dependencies = [
  "chunk",
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -999,7 +999,7 @@ name = "qwen3-vl"
 version = "2.0.0"
 dependencies = [
  "chat",
- "evoserve",
+ "hlse",
  "layers",
  "serde",
  "serde_json",

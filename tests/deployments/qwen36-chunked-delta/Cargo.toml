@@ -9,7 +9,7 @@ description = "The hybrid Qwen3.6 model package with its gated delta layers' pro
 [dependencies]
 chunked-gated-delta = { path = "../../../tests/packages/chunked-gated-delta" }
 qwen36 = { path = "../../../packages/models/qwen36" }
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

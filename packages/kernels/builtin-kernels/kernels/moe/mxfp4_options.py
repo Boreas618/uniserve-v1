@@ -4,7 +4,7 @@ Both products are trtllm-gen's routed block-scaled batched GEMMs of MXFP4
 weights (E2M1 codes, UE8M0 scales of 32 elements in 128x4 tiles,
 `MatrixLayout::MajorK`, `useShuffledMatrix = true`) and MXFP8 activations (E4M3
 codes, UE8M0 scales of 32), compiled against the pinned `trtllm-gen-bmm`
-artifact by `evoserve_compile.trtllm.build_routed_gemm`. Their build modules
+artifact by `hlse_compile.trtllm.build_routed_gemm`. Their build modules
 (`mxfp4_up_build.py`, `mxfp4_down_build.py`) select the library's kernels with
 :func:`up` and :func:`down`, which agree on the layout of the activated rows'
 block scales the first product writes and the second reads.

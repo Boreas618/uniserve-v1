@@ -28,8 +28,8 @@ pub mod plane;
 pub mod wire;
 pub mod worker;
 
-use evoserve::handler::{Handler, Output};
-use evoserve::request::{Action, Generate, Prompt, ReplyTo, Request, SamplingParams, TokenBound};
+use hlse::handler::{Handler, Output};
+use hlse::request::{Action, Generate, Prompt, ReplyTo, Request, SamplingParams, TokenBound};
 use serde_json::json;
 
 pub use plane::{Incoming, decode_request_frame, encode_ack, encode_two_part, parse_two_part};
@@ -46,7 +46,7 @@ const ACKNOWLEDGED: &[u8] = b"acknowledged";
 pub struct DynamoHandler;
 
 impl Handler for DynamoHandler {
-    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         let Some((consumed, frame)) = plane::decode_request_frame(bytes)? else {
             return Ok(None);
         };
@@ -165,14 +165,14 @@ impl Handler for DynamoHandler {
         Ok(Some((consumed, req)))
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> evoserve::handler::Response {
+    fn respond(&self, request: &Request, outputs: &[Output]) -> hlse::handler::Response {
         if let Some(Action::Reply(bytes)) = request.action() {
-            return evoserve::handler::Response::finished(bytes.clone());
+            return hlse::handler::Response::finished(bytes.clone());
         }
         // The first response, on the request-plane connection, acknowledges the frame (`0u32`);
         // every later one goes to the response stream.
         if outputs.is_empty() {
-            return evoserve::handler::Response::more(plane::encode_ack(None))
+            return hlse::handler::Response::more(plane::encode_ack(None))
                 .keeping(ACKNOWLEDGED.to_vec());
         }
         // A request the base refused before computing it is answered once, on the request-plane
@@ -185,7 +185,7 @@ impl Handler for DynamoHandler {
                     _ => None,
                 })
                 .unwrap_or("the request was refused");
-            return evoserve::handler::Response::finished(plane::encode_ack(Some(message)));
+            return hlse::handler::Response::finished(plane::encode_ack(Some(message)));
         }
         let mut wire_bytes = Vec::new();
         let mut finished = false;
@@ -232,16 +232,16 @@ impl Handler for DynamoHandler {
             }
         }
         if finished {
-            evoserve::handler::Response::finished(wire_bytes)
+            hlse::handler::Response::finished(wire_bytes)
         } else {
-            evoserve::handler::Response::more(wire_bytes).keeping(ACKNOWLEDGED.to_vec())
+            hlse::handler::Response::more(wire_bytes).keeping(ACKNOWLEDGED.to_vec())
         }
     }
 }
 
 /// Registers the request plane's handler at `/dynamo`.
 pub fn register() {
-    evoserve::register::handler("/dynamo", DynamoHandler);
+    hlse::register::handler("/dynamo", DynamoHandler);
 }
 
 /// Registers the request plane and the deployment's Dynamo worker of `settings`, which keeps the
@@ -250,9 +250,9 @@ pub fn register() {
 pub fn register_with(settings: Settings) {
     register();
     if settings.events.is_some() {
-        evoserve::register::probe("dynamo.events", events::EventPlane::new(settings.clone()));
+        hlse::register::probe("dynamo.events", events::EventPlane::new(settings.clone()));
     }
-    evoserve::register::controller(worker::CONTROLLER, Worker::new(settings));
+    hlse::register::controller(worker::CONTROLLER, Worker::new(settings));
 }
 
 #[cfg(test)]
@@ -331,13 +331,13 @@ mod tests {
                     reason: "stop".to_owned(),
                     stop: None,
                     tool_calls: 0,
-                    usage: evoserve::handler::Usage {
+                    usage: hlse::handler::Usage {
                         prompt_tokens: 3,
                         completion_tokens: 1,
                         cached_tokens: 0,
                     },
                 },
-                Output::Done(evoserve::handler::Usage {
+                Output::Done(hlse::handler::Usage {
                     prompt_tokens: 3,
                     completion_tokens: 1,
                     cached_tokens: 0,
@@ -387,7 +387,7 @@ mod tests {
 
         let refused = DynamoHandler.respond(
             &request,
-            &[Output::Failed(evoserve::handler::Failure {
+            &[Output::Failed(hlse::handler::Failure {
                 status: 400,
                 code: "invalid_request".to_owned(),
                 message: "the prompt exceeds the context".to_owned(),

@@ -31,7 +31,7 @@ use ::storage::protocol::{
     ErrorKind, Event, Hello, Key, Location, PeerSecret, Proof, Refusal, Response, RetainedWeights,
     Retainer, Role, TensorListing, WeightsManifest,
 };
-use evoserve_core::device_storage::TensorAccess;
+use hlse_core::device_storage::TensorAccess;
 
 use super::ledger::{Meta, sharing_of};
 use super::{Handling, Server, invalid, resource};

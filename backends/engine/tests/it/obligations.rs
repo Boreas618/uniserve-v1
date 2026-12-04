@@ -312,7 +312,7 @@ fn imported(id: u64, owner: u64, slot: u32, pages: &[u32]) -> Hand {
             owner: OwnerId(9),
         },
         push: false,
-        transport: storage::runtime::transport_code(evoserve::kv::Transport::Nixl),
+        transport: storage::runtime::transport_code(hlse::kv::Transport::Nixl),
         trace: 0,
     };
     let filled = Completion::Imported {

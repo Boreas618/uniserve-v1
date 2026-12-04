@@ -59,7 +59,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use ::storage::protocol::Item;
-use evoserve::kv::Transport;
+use hlse::kv::Transport;
 use platform::{DeviceId, HostRegistration, PeerMapping, PrimaryContext};
 
 use super::storage::{HostMap, Mapping};
@@ -178,7 +178,7 @@ impl Contexts {
         let (releases, released) = mpsc::channel::<Vec<Hold>>();
         // The thread ends when the contexts, and with them the queue's sender, drop.
         let release_thread = std::thread::Builder::new()
-            .name("evoserve-transfer-release".into())
+            .name("hlse-transfer-release".into())
             .spawn(move || {
                 for holds in released {
                     drop(holds);
@@ -214,7 +214,7 @@ impl Contexts {
         let reap_state = Arc::clone(&reaper);
         let reap_slots = slots.clone();
         let reaper_thread = match std::thread::Builder::new()
-            .name("evoserve-transfer-reap".into())
+            .name("hlse-transfer-reap".into())
             .spawn(move || reap_idle(&reap_state, &reap_slots))
         {
             Ok(handle) => handle,

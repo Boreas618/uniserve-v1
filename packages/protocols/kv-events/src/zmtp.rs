@@ -8,7 +8,7 @@
 //! which skips the peer's greeting and its commands. A PUB sends every message to every peer;
 //! a ZMQ SUB peer keeps only those its subscription prefixes, as libzmq's does on receipt.
 
-use evoserve::base;
+use hlse::base;
 
 /// Bytes of a ZMTP 3.0 greeting.
 const GREETING: usize = 64;
@@ -156,7 +156,7 @@ fn handshake(socket_type: &str) -> Vec<u8> {
 
 /// Logs `message` as a warning of the KV event publisher.
 fn warn(message: &str) {
-    base::log(evoserve::abi::Level::Warn, message);
+    base::log(hlse::abi::Level::Warn, message);
 }
 
 /// A listener handle that listens again once the base no longer serves it (its listener lost

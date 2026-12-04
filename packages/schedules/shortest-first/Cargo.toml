@@ -7,11 +7,11 @@ publish = false
 description = "Admission and order as a schedule package: waiting requests admitted shortest pending first, while a group's free positions hold them."
 
 [dependencies]
-evoserve.workspace = true
+hlse.workspace = true
 
 [dev-dependencies]
 # The base the unit tests serve the schedule's calls from.
-evoserve-testing.workspace = true
+hlse-testing.workspace = true
 
 [lints]
 workspace = true

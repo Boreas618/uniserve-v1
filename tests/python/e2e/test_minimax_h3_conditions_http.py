@@ -29,10 +29,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import assets, media, packages
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.packages import Config, merged
-from evoserve_testing.servers import Server
+from hlse_testing import assets, media, packages
+from hlse_testing.deployments import Deployments
+from hlse_testing.packages import Config, merged
+from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,

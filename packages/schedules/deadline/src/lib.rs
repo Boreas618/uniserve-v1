@@ -14,7 +14,7 @@
 //! request's pending tokens in chunks of `chunked_prefill_size`, each chunk at the step time the
 //! base measured for the smallest prefill shape that holds it, or at the per-token time of the
 //! largest measured one for a chunk beyond every one. The prefill shapes are the budget's buckets
-//! of no capability flag ([`Bucket::flags`](evoserve::schedule::Bucket::flags) `0`) with a
+//! of no capability flag ([`Bucket::flags`](hlse::schedule::Bucket::flags) `0`) with a
 //! measured step time, as the last `pick` read them; until one is measured, the estimate is zero
 //! and the wait alone counts.
 //!
@@ -24,11 +24,11 @@
 use std::collections::BTreeMap;
 
 use arrival::Arrival;
-use evoserve::decision::{Candidates, Pick};
-use evoserve::register;
-use evoserve::request::Request;
-use evoserve::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
-use evoserve::time::{Duration, Instant};
+use hlse::decision::{Candidates, Pick};
+use hlse::register;
+use hlse::request::Request;
+use hlse::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
+use hlse::time::{Duration, Instant};
 
 /// The built-in schedule, with the waiting requests past their deadline rejected.
 #[derive(Debug, Default)]
@@ -148,8 +148,8 @@ pub fn register(deadlines: impl IntoIterator<Item = (i32, Duration)>) {
 mod tests {
     use std::borrow::Cow;
 
-    use evoserve::schedule::Bucket;
-    use evoserve_testing::{Base, Record, budget};
+    use hlse::schedule::Bucket;
+    use hlse_testing::{Base, Record, budget};
 
     use super::*;
 

@@ -1,21 +1,21 @@
-//! The tensor operations of the layer library over [`evoserve::tensor::Tensor`] ([`TensorExt`]).
+//! The tensor operations of the layer library over [`hlse::tensor::Tensor`] ([`TensorExt`]).
 //!
 //! Zero-copy view operations (`reshape`, `narrow`, `transpose`, `permute`, `broadcast_as`,
 //! `view_as`, `flatten_from`) live directly on [`Tensor`] via the device backend's strided view
 //! interface. Every operation that computes is one call of a tensor primitive
-//! (`evoserve::primitives`) into a tensor it allocates: an elementwise function reads its operands
+//! (`hlse::primitives`) into a tensor it allocates: an elementwise function reads its operands
 //! as broadcast views (NumPy's rule), a reduction folds an axis, a gather or scatter indexes one,
 //! and a copy moves elements. A product is the one operator of its own ([`Matmul`]).
 
-use evoserve::kernel::call;
-use evoserve::primitives::{
+use hlse::kernel::call;
+use hlse::primitives::{
     Arange, ArangeArgs, Binary, Cast, CastArgs, Conv, ConvArgs, CopyStrided, CopyStridedArgs,
     ElementwiseBinary, ElementwiseBinaryArgs, ElementwiseUnary, ElementwiseUnaryArgs,
     ElementwiseWhere, ElementwiseWhereArgs, Fill, FillArgs, Index, IndexArgs, Indexing,
     ProductPrecision, Reduce, ReduceArgs, Reduction, Unary,
 };
-use evoserve::tensor::{DType, Element, Tensor};
-use evoserve::{Error, Result, base};
+use hlse::tensor::{DType, Element, Tensor};
+use hlse::{Error, Result, base};
 
 operator! {
     /// `out = lhs @ rhs`.

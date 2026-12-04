@@ -1,5 +1,5 @@
 //! C ABI header generation and layout-assertion verification for the shared headers read by
-//! compiled kernel modules (`evoserve_abi.h`, `evoserve_load.h`, `evoserve_expert_exchange.h`).
+//! compiled kernel modules (`hlse_abi.h`, `hlse_load.h`, `hlse_expert_exchange.h`).
 
 #![cfg(test)]
 
@@ -12,23 +12,23 @@ use expect_test::{ExpectFile, expect_file};
 use ops::abi::Layout;
 use ops::{kernel, moe};
 
-/// The committed header `$name` inside `backends/compile/python/kernels/src/evoserve_kernels/include/`.
+/// The committed header `$name` inside `backends/compile/python/kernels/src/hlse_kernels/include/`.
 macro_rules! committed {
     ($name:literal) => {
         expect_file![concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../compile/python/kernels/src/evoserve_kernels/include/",
+            "/../compile/python/kernels/src/hlse_kernels/include/",
             $name
         )]
     };
 }
 
 /// The header every operator header includes: the element-type numbering and the error buffer.
-const SHARED: &str = "evoserve_abi.h";
+const SHARED: &str = "hlse_abi.h";
 
 /// The C name of the error buffer's size ([`ops::abi::MESSAGE`]), which every call structure's
 /// `error` field is declared with.
-const MESSAGE: (&str, &str) = ("MESSAGE", "EVOSERVE_MESSAGE");
+const MESSAGE: (&str, &str) = ("MESSAGE", "HLSE_MESSAGE");
 
 /// A structure a header declares: its C name, and its size and field offsets as Rust lays it out.
 struct Structure {
@@ -124,7 +124,7 @@ impl Header {
     fn banner(&self) -> String {
         let contents = if self.shared {
             "An enumerator is its enumeration's name and its variant in capitals, the variant being \
-             the value's spelling in a kernel key: `bf16` is `EVOSERVE_DTYPE_BF16`."
+             the value's spelling in a kernel key: `bf16` is `HLSE_DTYPE_BF16`."
         } else {
             "The assertions at the end state the size and every field offset of each structure as \
              Rust lays it out."
@@ -198,29 +198,29 @@ fn comment(text: &str) -> String {
 fn headers() -> Vec<Header> {
     vec![
         Header::shared(
-            committed!("evoserve_abi.h"),
+            committed!("hlse_abi.h"),
             "What every operator header shares: the element types' numbers and the error buffer",
         )
-        .item("ElementType", "evoserve_dtype")
+        .item("ElementType", "hlse_dtype")
         .item(MESSAGE.0, MESSAGE.1),
         Header::new(
-            committed!("evoserve_load.h"),
+            committed!("hlse_load.h"),
             "src/kernel.rs",
             "The call structure of a native module's load entry, which hands it the directory of \
              its files",
         )
-        .structure::<kernel::LoadCall>("evoserve_load_call"),
+        .structure::<kernel::LoadCall>("hlse_load_call"),
         Header::new(
-            committed!("evoserve_expert_exchange.h"),
+            committed!("hlse_expert_exchange.h"),
             "src/moe/exchange/mod.rs",
             "The structures of the expert exchange's transports: the launch, the transport's \
              lifecycle and views, and the group channel they are passed",
         )
-        .structure::<moe::exchange::Call>("evoserve_exchange_call")
-        .structure::<moe::exchange::HostGroup>("EvoserveGroup")
-        .structure::<moe::exchange::Lifecycle>("evoserve_exchange_lifecycle")
-        .structure::<moe::exchange::Info>("evoserve_exchange_info")
-        .item("Mode", "evoserve_exchange"),
+        .structure::<moe::exchange::Call>("hlse_exchange_call")
+        .structure::<moe::exchange::HostGroup>("HlseGroup")
+        .structure::<moe::exchange::Lifecycle>("hlse_exchange_lifecycle")
+        .structure::<moe::exchange::Info>("hlse_exchange_info")
+        .item("Mode", "hlse_exchange"),
     ]
 }
 

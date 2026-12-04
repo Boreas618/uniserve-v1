@@ -7,8 +7,8 @@
 //! video diffusion trajectories), and content-keyed contexts all use the same [`ContextLayout`]
 //! representation.
 
-use evoserve::context::Shard;
-use evoserve_core::contexts::{ContextDecl, Kind};
+use hlse::context::Shard;
+use hlse_core::contexts::{ContextDecl, Kind};
 use proto::config::ContextKind;
 use tensor::DType;
 
@@ -70,28 +70,28 @@ pub struct ContextLayout {
     /// by its declaration alone (`crate::memory::pool::layout`).
     pub fields: Vec<Vec<StateField>>,
     /// The positions one entry of each field stands for, in the fields' order
-    /// (`evoserve::context::Context::every`): one for a field kept at every position, and for
+    /// (`hlse::context::Context::every`): one for a field kept at every position, and for
     /// every field of an overwritten context.
     pub strides: Vec<u32>,
     /// How each field is split over the tensor-parallel group, in the fields' order
-    /// (`evoserve::context::Context::shard`); `None` for a field the model states no split of,
+    /// (`hlse::context::Context::shard`); `None` for a field the model states no split of,
     /// which moves only between replicas of one layout.
     pub shards: Vec<Option<Shard>>,
     /// True when this appended context carries ephemeral step rows rather than pool blocks.
     pub ephemeral: bool,
     /// The positions past a step's last one a step writes of this appended context of
-    /// attention planes (`evoserve::context::Context::ahead`); zero otherwise.
+    /// attention planes (`hlse::context::Context::ahead`); zero otherwise.
     pub ahead: u32,
     /// The input positions after a position its entry depends on, for an appended context of
-    /// attention planes whose model declares it (`evoserve::context::Context::after`); zero
+    /// attention planes whose model declares it (`hlse::context::Context::after`); zero
     /// otherwise.
     pub after: u32,
     /// Whether the fields hold the model's own encoding in their declared element types
-    /// (`evoserve::context::Context::encoded`): the arena stores them in those types, not in the
+    /// (`hlse::context::Context::encoded`): the arena stores them in those types, not in the
     /// deployment's cache element type (`crate::memory::pool::layout`).
     pub encoded: bool,
     /// Whether this appended context is the model's draft cache
-    /// (`evoserve::context::Context::draft`), which only its drafter writes.
+    /// (`hlse::context::Context::draft`), which only its drafter writes.
     pub draft: bool,
 }
 
@@ -218,7 +218,7 @@ impl ContextLayout {
     }
 
     /// This appended context, its fields holding the model's own encoding in their declared
-    /// element types when `encoded` (`evoserve::context::Context::encoded`).
+    /// element types when `encoded` (`hlse::context::Context::encoded`).
     #[must_use]
     pub fn encoded(mut self, encoded: bool) -> Self {
         self.encoded = encoded;
@@ -226,7 +226,7 @@ impl ContextLayout {
     }
 
     /// This appended context, the model's draft cache when `draft`
-    /// (`evoserve::context::Context::draft`).
+    /// (`hlse::context::Context::draft`).
     #[must_use]
     pub fn draft(mut self, draft: bool) -> Self {
         self.draft = draft;

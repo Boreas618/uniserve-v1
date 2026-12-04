@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """TLC -> Rust: behaviours of the models drive the shipped `Scheduler` and `Executor`.
 
-- `model/Scheduler.tla` (`MC_Core`, `MC_Window`) against `evoserve_core::scheduler::Scheduler`:
+- `model/Scheduler.tla` (`MC_Core`, `MC_Window`) against `hlse_core::scheduler::Scheduler`:
   each step of a TLC behaviour (`tlc_sim.simulate`) is read as the input it takes (`as_inputs`:
   the action's parameters follow from the states before and after it, since TLC names only the
   action), fed to the shipped scheduler, and the state it reaches is compared with the model's
   (`known`, `pending`, `group`, `inflight`, `idle`, `queue`, `step`, `refused`, and `Ready`),
   item for item with its outputs; in every state reached, `Scheduler::accepts` is compared with
   the decision's judgment of the whole step (R4, `core_rs.incremental`).
-- `model/KvExecutor.tla` (`MC_Executor`) against `evoserve_core::scheduler::Executor`.
+- `model/KvExecutor.tla` (`MC_Executor`) against `hlse_core::scheduler::Executor`.
 
 Usage:
     tlc_drive.py [--seed S] [--deps-dir DIR] [scheduler|executor|all]

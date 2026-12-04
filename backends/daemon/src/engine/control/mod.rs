@@ -3,7 +3,7 @@
 //! The leader daemon starts each engine process as a child of a node's
 //! supervision, through the process interface like any process of the
 //! deployment: [`EngineControl`] connects to the daemon's process socket and
-//! asks it to spawn `evoserve engine` on the node, which connects back to the
+//! asks it to spawn `hlse engine` on the node, which connects back to the
 //! daemon's request socket and says hello. The daemon responds with the
 //! engine's specification and waits until the engine reports that it serves;
 //! the engine's process lives for as long as its control connection does.

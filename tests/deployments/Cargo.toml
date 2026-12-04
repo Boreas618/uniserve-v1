@@ -1,5 +1,5 @@
 # Standalone workspace for test deployment fixtures, excluded from the main
-# EvoServe workspace so test-only shells do not pollute the root member graph.
+# HLSE workspace so test-only shells do not pollute the root member graph.
 
 [workspace]
 resolver = "3"
@@ -43,7 +43,7 @@ rust-version = "1.96"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-evoserve = { path = "../../sdk/evoserve" }
+hlse = { path = "../../sdk/hlse" }
 layers = { path = "../../packages/layers" }
 qwen3 = { path = "../../packages/models/qwen3" }
 qwen36 = { path = "../../packages/models/qwen36" }

@@ -351,13 +351,10 @@ mod kernel_tests {
             "{refused}"
         );
         let missing = kernel
-            .load_directory(
-                "evoserve_no_such_load_entry",
-                std::path::Path::new("/module"),
-            )
+            .load_directory("hlse_no_such_load_entry", std::path::Path::new("/module"))
             .unwrap_err();
         assert!(
-            missing.to_string().contains("evoserve_no_such_load_entry"),
+            missing.to_string().contains("hlse_no_such_load_entry"),
             "{missing}"
         );
     }
@@ -376,7 +373,7 @@ mod native_positional_tests {
     #[test]
     fn native_so_launches_via_unified_positional_arguments() {
         let dir = std::env::temp_dir().join(format!(
-            "evoserve_native_positional_test_{}",
+            "hlse_native_positional_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -394,7 +391,7 @@ typedef struct {
     char error[128];
 } TestCall;
 
-int32_t evoserve_launch(TestCall* call, void* stream) {
+int32_t hlse_launch(TestCall* call, void* stream) {
     (void)stream;
     if (call->fail != 0) {
         strncpy(call->error, "intentional native failure", sizeof(call->error) - 1);
@@ -427,7 +424,7 @@ int32_t evoserve_launch(TestCall* call, void* stream) {
 
         let metadata: NativeMetadata = serde_json::from_str(
             r#"{
-                "name": "evoserve_launch",
+                "name": "hlse_launch",
                 "signature": {
                     "out": "*fp32",
                     "count": "u32",
@@ -440,7 +437,7 @@ int32_t evoserve_launch(TestCall* call, void* stream) {
         .expect("parse metadata");
 
         let library = platform::NativeLibrary::open(&so_path).expect("open native so");
-        let image = Image::load_native_with_metadata(library, "evoserve_launch", Some(metadata))
+        let image = Image::load_native_with_metadata(library, "hlse_launch", Some(metadata))
             .expect("load native so");
         let mut output = [0.0f32; 4];
         // The host array the native entry writes, as a view of no lease: no capture reads it.
@@ -481,8 +478,8 @@ int32_t evoserve_launch(TestCall* call, void* stream) {
         // 3. Missing metadata must return an explicit Metadata error rather than blindly casting
         // raw 8-byte words into a C struct (UB).
         let library_no_meta = platform::NativeLibrary::open(&so_path).expect("reopen native so");
-        let image_no_meta = Image::load_native(library_no_meta, "evoserve_launch")
-            .expect("load native without meta");
+        let image_no_meta =
+            Image::load_native(library_no_meta, "hlse_launch").expect("load native without meta");
         let no_meta_err = image_no_meta
             .native_positional(&args, None)
             .expect_err("missing metadata must be refused");
@@ -494,13 +491,13 @@ int32_t evoserve_launch(TestCall* call, void* stream) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Verifies inline `"char[512]"` error buffers (such as `evoserve_moe_sort_call`), fixed
-    /// signed fields (`"i64=-1"`), and lossless `f32 -> f64` widening (`evoserve_dense_attention_call`).
+    /// Verifies inline `"char[512]"` error buffers (such as `hlse_moe_sort_call`), fixed
+    /// signed fields (`"i64=-1"`), and lossless `f32 -> f64` widening (`hlse_dense_attention_call`).
     #[test]
     fn native_metadata_packs_inline_error_fixed_fields_and_f32_to_f64() {
         let moe_sort_meta: NativeMetadata = serde_json::from_str(
             r#"{
-                "name": "evoserve_launch",
+                "name": "hlse_launch",
                 "signature": {
                     "ids": "*i32",
                     "scales": "*u8",
@@ -569,7 +566,7 @@ int32_t evoserve_launch(TestCall* call, void* stream) {
 
         let dense_meta: NativeMetadata = serde_json::from_str(
             r#"{
-                "name": "evoserve_launch",
+                "name": "hlse_launch",
                 "signature": {
                     "out": "*u8",
                     "scale": "fp64",

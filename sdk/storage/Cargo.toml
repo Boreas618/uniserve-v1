@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 # The Storage Server's protocol and its client. It links no CUDA and depends only
-# on Layer 1 (`evoserve-core`) and sibling SDK crates (`service`, `evoserve`):
+# on Layer 1 (`hlse-core`) and sibling SDK crates (`service`, `hlse`):
 # the Storage Server outlives builds of every other process, which speak to it
 # through this crate.
 [dependencies]
@@ -18,9 +18,9 @@ rmp-serde.workspace = true
 # Safe Linux syscalls for shared-memory queue pairs, eventfd doorbells, socket keepalive/shutdown,
 # and the monotonic clock (`runtime::monotonic_nanos`).
 rustix = { workspace = true, features = ["event", "fs", "mm", "net", "time"] }
-# The KV policy's handoff, path and log level the protocol carries (`evoserve::kv`, `evoserve::objects`).
-evoserve.workspace = true
-evoserve-core = { workspace = true, features = ["serde"] }
+# The KV policy's handoff, path and log level the protocol carries (`hlse::kv`, `hlse::objects`).
+hlse.workspace = true
+hlse-core = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
@@ -40,7 +40,7 @@ tempfile.workspace = true
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hlse_slice, values("device"))'] }
 
 [lints.clippy]
 clone_on_ref_ptr = "warn"

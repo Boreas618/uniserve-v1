@@ -21,7 +21,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "chunk"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -93,49 +93,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
-name = "evoserve"
-version = "2.0.0"
-dependencies = [
- "evoserve-core",
- "evoserve-identity",
- "evoserve-macros",
- "float8",
- "getrandom",
- "half",
- "postcard",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "evoserve-core"
-version = "2.0.0"
-dependencies = [
- "verus_builtin",
- "verus_builtin_macros",
- "vstd",
-]
-
-[[package]]
-name = "evoserve-identity"
-version = "2.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "sha2",
- "syn",
-]
-
-[[package]]
-name = "evoserve-macros"
-version = "2.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
-]
-
-[[package]]
 name = "float8"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -184,6 +141,49 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
+name = "hlse"
+version = "2.0.0"
+dependencies = [
+ "float8",
+ "getrandom",
+ "half",
+ "hlse-core",
+ "hlse-identity",
+ "hlse-macros",
+ "postcard",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "hlse-core"
+version = "2.0.0"
+dependencies = [
+ "verus_builtin",
+ "verus_builtin_macros",
+ "vstd",
+]
+
+[[package]]
+name = "hlse-identity"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "sha2",
+ "syn",
+]
+
+[[package]]
+name = "hlse-macros"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -215,7 +215,7 @@ checksum = "6b947ae49db0d222b1dbc6b113ce7248a3fc3a6ca21b696717bfc000ba4484d8"
 name = "pd-schedule"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -314,7 +314,7 @@ name = "shape"
 version = "0.1.0"
 dependencies = [
  "chunk",
- "evoserve",
+ "hlse",
  "pd-schedule",
 ]
 

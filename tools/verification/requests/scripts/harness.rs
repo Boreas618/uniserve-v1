@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
-use evoserve_core::machine::{Machine, drain};
-use evoserve_core::requests::{Input, Output, RecordState, Requests, Stop, Token};
+use hlse_core::machine::{Machine, drain};
+use hlse_core::requests::{Input, Output, RecordState, Requests, Stop, Token};
 
 fn fail(prop: &str, msg: &str) -> ! {
     println!("VIOLATED:{prop}: {msg}");

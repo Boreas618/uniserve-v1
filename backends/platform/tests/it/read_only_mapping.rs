@@ -24,12 +24,12 @@ const KERNELS: &[u8] = include_bytes!("fixtures/kernels.ptx");
 #[test]
 #[ignore = "child helper invoked by writing_a_read_only_shared_block_faults_and_keeps_bytes"]
 fn fault_writer_child() {
-    let Ok(raw_fd_str) = std::env::var("EVOSERVE_FAULT_WRITER_FD") else {
+    let Ok(raw_fd_str) = std::env::var("HLSE_FAULT_WRITER_FD") else {
         return;
     };
     let raw_fd: i32 = raw_fd_str.parse().expect("valid inherited fd");
-    let bytes: usize = std::env::var("EVOSERVE_FAULT_WRITER_BYTES")
-        .expect("EVOSERVE_FAULT_WRITER_BYTES")
+    let bytes: usize = std::env::var("HLSE_FAULT_WRITER_BYTES")
+        .expect("HLSE_FAULT_WRITER_BYTES")
         .parse()
         .expect("valid byte length");
 
@@ -116,8 +116,8 @@ fn writing_a_read_only_shared_block_faults_and_keeps_bytes() {
             "--ignored",
             "--nocapture",
         ])
-        .env("EVOSERVE_FAULT_WRITER_FD", child_fd.to_string())
-        .env("EVOSERVE_FAULT_WRITER_BYTES", granularity.to_string())
+        .env("HLSE_FAULT_WRITER_FD", child_fd.to_string())
+        .env("HLSE_FAULT_WRITER_BYTES", granularity.to_string())
         .status()
         .expect("spawn the fault writer child");
     // SAFETY: parent closes its duplicated copy after child exits.

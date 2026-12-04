@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
-from evoserve_testing import retire
+from hlse_testing import retire
 
 pytestmark = pytest.mark.unit
 
@@ -66,7 +66,7 @@ def claims(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """The node's registration file, in the case's directory, with the
     waits for the kernel's release bounded for a case.
     """  # noqa: D205
-    path = tmp_path / "evoserve-gpus"
+    path = tmp_path / "hlse-gpus"
     monkeypatch.setattr(retire, "CLAIMS", path)
     monkeypatch.setattr(retire, "KILLED_S", 5.0)
     return path

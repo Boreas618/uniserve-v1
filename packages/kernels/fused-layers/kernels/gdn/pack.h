@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The call structure of the gated delta + routed experts layer's pack module entry
-// (`evoserve_launch` of `pack.cu`), which writes one layer's packed weights (`weights.cuh`) from
+// (`hlse_launch` of `pack.cu`), which writes one layer's packed weights (`weights.cuh`) from
 // the rank's checkpoint shards once, at the model's open.
 //
 // The package launches the module positionally (`src/gdn.rs`): the compile base packs the
@@ -14,9 +14,9 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
-struct evoserve_gdn_pack_call {
+struct hlse_gdn_pack_call {
   /// Each hyper-connection's down projection with its combine-logit rows under it
   /// `[324][10240]` bf16, its up projection `[10240][320]` bf16 and its norm gain `[10240]` f32.
   const void *attn_down;
@@ -54,14 +54,14 @@ struct evoserve_gdn_pack_call {
   void *packed;
   int64_t packed_bytes;
   /// NUL-terminated refusal message on a nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
-static_assert(offsetof(evoserve_gdn_pack_call, attn_down) == 0, "the package's packing of evoserve_gdn_pack_call");
-static_assert(offsetof(evoserve_gdn_pack_call, in_proj) == 48, "the package's packing of evoserve_gdn_pack_call");
-static_assert(offsetof(evoserve_gdn_pack_call, router) == 96, "the package's packing of evoserve_gdn_pack_call");
-static_assert(offsetof(evoserve_gdn_pack_call, up_gate) == 112, "the package's packing of evoserve_gdn_pack_call");
-static_assert(offsetof(evoserve_gdn_pack_call, packed) == 176, "the package's packing of evoserve_gdn_pack_call");
-static_assert(offsetof(evoserve_gdn_pack_call, packed_bytes) == 184, "the package's packing of evoserve_gdn_pack_call");
-static_assert(offsetof(evoserve_gdn_pack_call, error) == 192, "the package's packing of evoserve_gdn_pack_call");
-static_assert(sizeof(evoserve_gdn_pack_call) == 704, "the package's packing of evoserve_gdn_pack_call");
+static_assert(offsetof(hlse_gdn_pack_call, attn_down) == 0, "the package's packing of hlse_gdn_pack_call");
+static_assert(offsetof(hlse_gdn_pack_call, in_proj) == 48, "the package's packing of hlse_gdn_pack_call");
+static_assert(offsetof(hlse_gdn_pack_call, router) == 96, "the package's packing of hlse_gdn_pack_call");
+static_assert(offsetof(hlse_gdn_pack_call, up_gate) == 112, "the package's packing of hlse_gdn_pack_call");
+static_assert(offsetof(hlse_gdn_pack_call, packed) == 176, "the package's packing of hlse_gdn_pack_call");
+static_assert(offsetof(hlse_gdn_pack_call, packed_bytes) == 184, "the package's packing of hlse_gdn_pack_call");
+static_assert(offsetof(hlse_gdn_pack_call, error) == 192, "the package's packing of hlse_gdn_pack_call");
+static_assert(sizeof(hlse_gdn_pack_call) == 704, "the package's packing of hlse_gdn_pack_call");

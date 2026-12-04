@@ -266,7 +266,7 @@ pub struct Config {
     pub package: Option<proto::config::Package>,
     /// The built-in packages the engines serve beside the deployment's
     /// (`proto::config::EngineConfig::builtins`), set by the base when it reads the package and
-    /// never stated: `packages/builtins` of the EvoServe source tree the executable was built
+    /// never stated: `packages/builtins` of the HLSE source tree the executable was built
     /// from, and the digest of its source. Another digest, an edit of a built-in model, layer or
     /// kernel, is a kernel generation, as another digest of the deployment's package is. None
     /// for a configuration no package was read for: its engines run the built-in packages their
@@ -316,7 +316,7 @@ pub struct Config {
     pub worker_groups: Option<Vec<proto::config::WorkerGroupConfig>>,
     /// The deployment's nodes, the leader first, each by its address: a DNS name or an IP
     /// literal that every other node resolves to reach it, which also names the node in the
-    /// deployment (the ranks a layout places on it, `engine_host`). Each node runs `evoserve
+    /// deployment (the ranks a layout places on it, `engine_host`). Each node runs `hlse
     /// serve` with the same package, finds itself as the entry that resolves to an address of
     /// its own, or as the entry it is started as (`--node`) ([`node`]), and joins the leader at
     /// `admin_config.join` of the first entry. Empty, the deployment is one node on whichever
@@ -560,7 +560,7 @@ pub struct UpdateConfig {
     /// take while the previous epoch serves the rest beside them, in `[0, 1]`: `1` routes every
     /// new request to the targets once they serve, and the previous epoch drains; below it the
     /// previous epoch serves on into the trial, until a steer of the update makes the share
-    /// whole or the update commits (`evoserve_core::updater::EpochPlan::share`). A generation's
+    /// whole or the update commits (`hlse_core::updater::EpochPlan::share`). A generation's
     /// update moves every request at once and refuses a share below `1`.
     pub share: f64,
     /// A directory the leader's daemon records its trace of convergence in: every input its
@@ -602,7 +602,7 @@ impl Default for UpdateConfig {
     }
 }
 
-/// The chat options the epoch's processors read (`evoserve::checkpoint::Checkpoint::chat`):
+/// The chat options the epoch's processors read (`hlse::checkpoint::Checkpoint::chat`):
 /// `chat_config` with its template as its text, read here from a template file, so every engine
 /// of the epoch renders the template the leader read, wherever it runs, and no engine reads a
 /// file of the configuration.
@@ -610,8 +610,8 @@ impl Default for UpdateConfig {
 /// # Errors
 ///
 /// A template file that does not read.
-fn chat(config: &ChatConfig) -> anyhow::Result<evoserve::processor::ChatOptions> {
-    use evoserve::processor::{ChatOptions, ContentFormat};
+fn chat(config: &ChatConfig) -> anyhow::Result<hlse::processor::ChatOptions> {
+    use hlse::processor::{ChatOptions, ContentFormat};
 
     let template = match &config.template {
         None => None,
@@ -636,8 +636,8 @@ fn chat(config: &ChatConfig) -> anyhow::Result<evoserve::processor::ChatOptions>
             ChatTemplateContentFormat::Preserve => ContentFormat::Preserve,
         }),
         reasoning_parser: match config.reasoning_parser {
-            ReasoningParser::Auto => evoserve::processor::ReasoningParser::Auto,
-            ReasoningParser::None => evoserve::processor::ReasoningParser::None,
+            ReasoningParser::Auto => hlse::processor::ReasoningParser::Auto,
+            ReasoningParser::None => hlse::processor::ReasoningParser::None,
         },
     })
 }
@@ -806,7 +806,7 @@ pub fn served_model_name(config: &Config) -> &str {
 pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
     anyhow::ensure!(
         states_model(config),
-        "the package names no model: set `model` or `model_dir` in its `[package.metadata.evoserve]`"
+        "the package names no model: set `model` or `model_dir` in its `[package.metadata.hlse]`"
     );
     // Every scheduler binds the KV events' endpoints offset by its number from the first's.
     let events = &config.kv_events_config;
@@ -990,7 +990,7 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
 }
 
 /// This node's place in the deployment: the entry of `hosts` it was started as (`stated`,
-/// `evoserve serve --node`), else the one entry that resolves to an address of this host
+/// `hlse serve --node`), else the one entry that resolves to an address of this host
 /// ([`node::find`]); for a deployment that lists no hosts, the one node on this host.
 ///
 /// # Errors

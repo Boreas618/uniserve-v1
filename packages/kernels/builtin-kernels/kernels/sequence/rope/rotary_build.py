@@ -1,11 +1,11 @@
 """Build module for native 1-D PDL CUDA rotary factor tables."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 KERNELS = {
-    "evoserve_rotary_1d_f32_i32": "*i32",
-    "evoserve_rotary_1d_f32_i64": "*i64",
-    "evoserve_rotary_1d_f32_u32": "*u32",
+    "hlse_rotary_1d_f32_i32": "*i32",
+    "hlse_rotary_1d_f32_i64": "*i64",
+    "hlse_rotary_1d_f32_u32": "*u32",
 }
 
 

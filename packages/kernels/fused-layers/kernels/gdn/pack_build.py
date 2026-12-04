@@ -7,9 +7,9 @@ checkpoint shards. The module takes no constant.
 
 import json
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
-#: The fields of ``evoserve_gdn_pack_call`` (``pack.h``) in order.
+#: The fields of ``hlse_gdn_pack_call`` (``pack.h``) in order.
 SIGNATURE = {
     "attn_down": "*bf16",
     "attn_up": "*bf16",
@@ -46,7 +46,7 @@ def compile(request):
     )
     cuda.native(request, [unit])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": SIGNATURE,
         "error_bytes": 512,
     }

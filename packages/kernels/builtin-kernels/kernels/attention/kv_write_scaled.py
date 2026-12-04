@@ -25,7 +25,7 @@ so a slot written twice holds the later row.
 
 import triton
 import triton.language as tl
-from evoserve_kernels import dependent_launch
+from hlse_kernels import dependent_launch
 
 #: The largest finite E4M3 magnitude, the divisor of a page's scale.
 E4M3_MAX = tl.constexpr(448.0)

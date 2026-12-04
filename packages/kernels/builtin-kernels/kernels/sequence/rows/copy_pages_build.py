@@ -1,6 +1,6 @@
 """Build module for vectorized CUDA recurrent-state page copies."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 SIGNATURE = {
     "arena": "*u8",

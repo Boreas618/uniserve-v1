@@ -1,19 +1,19 @@
-//! `evoserve sysroot`: the directory of the sources the executable serves with, which
-//! `EVOSERVE_SYSROOT` names over the executable's own (`compile::sysroot`).
+//! `hlse sysroot`: the directory of the sources the executable serves with, which
+//! `HLSE_SYSROOT` names over the executable's own (`compile::sysroot`).
 
 use std::path::Path;
 use std::process::{Command, Output};
 
-/// `evoserve sysroot` run with `EVOSERVE_SYSROOT` set to `named`.
+/// `hlse sysroot` run with `HLSE_SYSROOT` set to `named`.
 fn sysroot(named: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_evoserve"))
+    Command::new(env!("CARGO_BIN_EXE_hlse"))
         .arg("sysroot")
-        .env("EVOSERVE_SYSROOT", named)
+        .env("HLSE_SYSROOT", named)
         .output()
         .unwrap()
 }
 
-/// A directory `EVOSERVE_SYSROOT` names that holds the built-in packages is the sysroot, printed
+/// A directory `HLSE_SYSROOT` names that holds the built-in packages is the sysroot, printed
 /// alone on standard output, whatever the executable's own would be.
 #[test]
 fn the_variable_names_the_sysroot() {
@@ -30,7 +30,7 @@ fn the_variable_names_the_sysroot() {
     );
 }
 
-/// A directory `EVOSERVE_SYSROOT` names that holds no built-in packages is refused, naming the
+/// A directory `HLSE_SYSROOT` names that holds no built-in packages is refused, naming the
 /// variable and the file it lacks, rather than passed over for another sysroot.
 #[test]
 fn a_named_directory_without_built_in_packages_is_refused() {
@@ -39,6 +39,6 @@ fn a_named_directory_without_built_in_packages_is_refused() {
     let refused = sysroot(named.path());
     assert!(!refused.status.success());
     let message = String::from_utf8_lossy(&refused.stderr);
-    assert!(message.contains("EVOSERVE_SYSROOT"), "{message}");
+    assert!(message.contains("HLSE_SYSROOT"), "{message}");
     assert!(message.contains("packages/builtins/Cargo.toml"), "{message}");
 }

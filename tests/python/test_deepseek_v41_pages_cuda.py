@@ -5,7 +5,7 @@ runs twice over the same logical rows, once over contiguous ``[pages, PAGE,
 width]`` planes and once over views of an arena whose pages hold every plane
 of a block at scattered indices (the page stride the alignment's, not ``PAGE
 · width``), and computes the same bytes in both. A program is built as its
-package's build module states it (the module's ``evoserve_compile.cuda``
+package's build module states it (the module's ``hlse_compile.cuda``
 calls are recorded and compiled here by nvcc) and launched with the module's
 warps and shared memory.
 """
@@ -20,8 +20,8 @@ import types
 from pathlib import Path
 
 import pytest
-from evoserve_testing.devices import check_cuda as _checked
-from evoserve_testing.packages import load_module
+from hlse_testing.devices import check_cuda as _checked
+from hlse_testing.packages import load_module
 
 torch = pytest.importorskip("torch")
 
@@ -89,7 +89,7 @@ class Program:
             recorded["unit"], recorded["kernel"] = unit, kernel
 
         cuda = types.SimpleNamespace(Unit=Unit, Kernel=Kernel, cubin=cubin)
-        package = types.ModuleType("evoserve_compile")
+        package = types.ModuleType("hlse_compile")
         package.cuda = cuda
         request = types.SimpleNamespace(
             fields=fields,
@@ -97,16 +97,16 @@ class Program:
             package=KERNELS,
             target=types.SimpleNamespace(tensor_memory=True, name="sm_100a"),
         )
-        saved = sys.modules.get("evoserve_compile")
-        sys.modules["evoserve_compile"] = package
+        saved = sys.modules.get("hlse_compile")
+        sys.modules["hlse_compile"] = package
         try:
             module = load_module(build, KERNELS / f"{build}.py")
             module.compile(request)
         finally:
             if saved is None:
-                del sys.modules["evoserve_compile"]
+                del sys.modules["hlse_compile"]
             else:
-                sys.modules["evoserve_compile"] = saved
+                sys.modules["hlse_compile"] = saved
 
         unit, kernel = recorded["unit"], recorded["kernel"]
         major, minor = torch.cuda.get_device_capability()

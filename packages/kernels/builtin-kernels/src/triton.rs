@@ -1,10 +1,10 @@
 //! Shared Triton/CUDA source descriptors, type helpers, strided traversal helpers, and shape
-//! arithmetic for built-in kernels compiled into `evoserve-builtins`.
+//! arithmetic for built-in kernels compiled into `hlse-builtins`.
 
-use evoserve::compute::{Arg, Constant, File, Grid, Source, Started, Value};
-use evoserve::primitives::{CopyStrided, CopyStridedArgs, Fill, FillArgs};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, abi, compute, kernel};
+use hlse::compute::{Arg, Constant, File, Grid, Source, Started, Value};
+use hlse::primitives::{CopyStrided, CopyStridedArgs, Fill, FillArgs};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, abi, compute, kernel};
 use layers::ops::activation;
 
 pub(crate) const I32_ARG: Value = Value::Type {
@@ -127,7 +127,7 @@ pub(crate) fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
-/// Native C ABI element-type code matching `ops::abi::ElementType` (`evoserve_abi.h`).
+/// Native C ABI element-type code matching `ops::abi::ElementType` (`hlse_abi.h`).
 pub(crate) const fn native_dtype_code(dtype: DType) -> usize {
     match dtype {
         DType::U8 => 0,
@@ -266,9 +266,9 @@ pub(crate) fn row_stride(tensor: &Tensor) -> usize {
 /// same positional `compute::launch` interface as Triton cubins.
 pub(crate) const GEMM_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "linear/gemm/build.py"),
-        evoserve::kernel_file!("gemm.cpp", "linear/gemm/gemm.cpp"),
-        evoserve::kernel_file!("gemm.h", "linear/gemm/gemm.h"),
+        hlse::kernel_file!("build.py", "linear/gemm/build.py"),
+        hlse::kernel_file!("gemm.cpp", "linear/gemm/gemm.cpp"),
+        hlse::kernel_file!("gemm.h", "linear/gemm/gemm.h"),
     ],
     module: "build",
 };
@@ -279,11 +279,11 @@ pub(crate) const GEMM_SOURCE: Source = Source::Cuda {
 /// activation + down projection on the forward's branch stream.
 pub(crate) const ACT_LINEAR_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "linear/gemm/act_linear_build.py"),
-        evoserve::kernel_file!("act_linear.cu", "linear/gemm/act_linear.cu"),
-        evoserve::kernel_file!("act_linear.h", "linear/gemm/act_linear.h"),
-        evoserve::kernel_file!("gemm.cpp", "linear/gemm/gemm.cpp"),
-        evoserve::kernel_file!("gemm.h", "linear/gemm/gemm.h"),
+        hlse::kernel_file!("build.py", "linear/gemm/act_linear_build.py"),
+        hlse::kernel_file!("act_linear.cu", "linear/gemm/act_linear.cu"),
+        hlse::kernel_file!("act_linear.h", "linear/gemm/act_linear.h"),
+        hlse::kernel_file!("gemm.cpp", "linear/gemm/gemm.cpp"),
+        hlse::kernel_file!("gemm.h", "linear/gemm/gemm.h"),
     ],
     module: "build",
 };
@@ -298,8 +298,8 @@ pub(crate) const CUBLAS_WORKSPACE: usize = 32 << 20;
 /// Blackwell PDL-enabled small-M BF16 GEMV and warp-MMA GEMM (`small_bf16.cu`).
 pub(crate) const SMALL_BF16_GEMM_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "linear/gemm/small_bf16_build.py"),
-        evoserve::kernel_file!("small_bf16.cu", "linear/gemm/small_bf16.cu"),
+        hlse::kernel_file!("build.py", "linear/gemm/small_bf16_build.py"),
+        hlse::kernel_file!("small_bf16.cu", "linear/gemm/small_bf16.cu"),
     ],
     module: "build",
 };
@@ -362,27 +362,27 @@ pub(crate) fn launch_gemm(
                 (
                     1usize,
                     match m {
-                        1 => "evoserve_gemv_bf16_m1_r1",
-                        4 => "evoserve_gemv_bf16_m4_r1",
-                        _ => "evoserve_gemv_bf16_m8_r1",
+                        1 => "hlse_gemv_bf16_m1_r1",
+                        4 => "hlse_gemv_bf16_m4_r1",
+                        _ => "hlse_gemv_bf16_m8_r1",
                     },
                 )
             } else if k >= 512 {
                 (
                     2usize,
                     match m {
-                        1 => "evoserve_gemv_bf16_m1_r2",
-                        4 => "evoserve_gemv_bf16_m4_r2",
-                        _ => "evoserve_gemv_bf16_m8_r2",
+                        1 => "hlse_gemv_bf16_m1_r2",
+                        4 => "hlse_gemv_bf16_m4_r2",
+                        _ => "hlse_gemv_bf16_m8_r2",
                     },
                 )
             } else {
                 (
                     4usize,
                     match m {
-                        1 => "evoserve_gemv_bf16_m1_r4",
-                        4 => "evoserve_gemv_bf16_m4_r4",
-                        _ => "evoserve_gemv_bf16_m8_r4",
+                        1 => "hlse_gemv_bf16_m1_r4",
+                        4 => "hlse_gemv_bf16_m4_r4",
+                        _ => "hlse_gemv_bf16_m8_r4",
                     },
                 )
             };
@@ -411,9 +411,9 @@ pub(crate) fn launch_gemm(
         // (speculative verify) execute the exact same kernel and reduction order.
         if k >= 512 && k.is_multiple_of(64) && weight_elems <= 16_777_216 {
             let kernel = if n <= 2048 && k >= 1024 {
-                "evoserve_gemm_bf16_m8_kw16"
+                "hlse_gemm_bf16_m8_kw16"
             } else {
-                "evoserve_gemm_bf16_m8_kw8"
+                "hlse_gemm_bf16_m8_kw8"
             };
             let program =
                 compute::module(SMALL_BF16_GEMM_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
@@ -440,15 +440,15 @@ pub(crate) fn launch_gemm(
     let w_ty = cublas_type(weight.dtype())?;
     let out_ty = cublas_type(out.dtype())?;
     let constants: [Constant; 6] = [
-        ("EVOSERVE_INPUT_TYPE", Value::Text(in_ty)),
-        ("EVOSERVE_WEIGHT_TYPE", Value::Text(w_ty)),
+        ("HLSE_INPUT_TYPE", Value::Text(in_ty)),
+        ("HLSE_WEIGHT_TYPE", Value::Text(w_ty)),
         (
-            "EVOSERVE_ACCUMULATE_TYPE",
+            "HLSE_ACCUMULATE_TYPE",
             Value::Text("CUBLAS_COMPUTE_32F"),
         ),
-        ("EVOSERVE_OUTPUT_TYPE", Value::Text(out_ty)),
-        ("EVOSERVE_KXN", Value::Bool(kxn)),
-        ("EVOSERVE_BIAS", Value::Bool(bias.is_some())),
+        ("HLSE_OUTPUT_TYPE", Value::Text(out_ty)),
+        ("HLSE_KXN", Value::Bool(kxn)),
+        ("HLSE_BIAS", Value::Bool(bias.is_some())),
     ];
     let program = compute::module(GEMM_SOURCE, &constants)?;
 
@@ -511,8 +511,8 @@ fn act_linear_relu2_call<'a>(
     let w_stride = row_stride(weight);
     let out_stride = row_stride(out);
     let constants: [Constant; 2] = [
-        ("EVOSERVE_PRE_INPUT_F32", Value::Bool(pre_f32)),
-        ("EVOSERVE_KXN", Value::Bool(kxn)),
+        ("HLSE_PRE_INPUT_F32", Value::Bool(pre_f32)),
+        ("HLSE_KXN", Value::Bool(kxn)),
     ];
     let program = compute::module(ACT_LINEAR_SOURCE, &constants)?;
     let args = vec![
@@ -579,7 +579,7 @@ pub(crate) fn start_act_linear_relu2<'a>(
 
 /// Embedded `scaled_add.py` Triton kernel (`target <- beta * target + alpha * source` in FP32).
 pub(crate) const SCALED_ADD_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "scaled_add.py",
         "element/residual/scaled_add.py"
     )],
@@ -590,7 +590,7 @@ pub(crate) const SCALED_ADD_SOURCE: Source = Source::Triton {
 /// Embedded `scaled_add.py`'s Euler step (`out <- sample + velocity * (sigma - sigma_next)` in
 /// FP32, the two levels read on the device).
 pub(crate) const EULER_STEP_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "scaled_add.py",
         "element/residual/scaled_add.py"
     )],
@@ -599,7 +599,7 @@ pub(crate) const EULER_STEP_SOURCE: Source = Source::Triton {
 };
 
 /// Shared rotary-factor Triton source files (`_rotary_factors_kernel` and `_rotary_factors_sectioned_kernel`).
-pub(crate) const ROTARY_FACTORS_FILES: &[File] = &[evoserve::kernel_file!(
+pub(crate) const ROTARY_FACTORS_FILES: &[File] = &[hlse::kernel_file!(
     "rotary_factors.py",
     "sequence/rope/rotary_factors.py"
 )];

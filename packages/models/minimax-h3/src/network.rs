@@ -37,9 +37,9 @@
 //!   stage, the next stage's input and, from the last stage, every stage's rows, from which each
 //!   reads the velocities.
 
-use evoserve::compute::collective::Work;
-use evoserve::mesh::Projection;
-use evoserve::primitives::Unary;
+use hlse::compute::collective::Work;
+use hlse::mesh::Projection;
+use hlse::primitives::Unary;
 use layers::nn::{
     AdaLnBlock, AdaLnOut, DenseAttention, FeedForward, Linear, RmsNorm, Rotary, Tiles,
     TimestepEmbedding, VsaAttention,

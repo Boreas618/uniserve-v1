@@ -8,7 +8,7 @@
 //! step (a decode, a verification) continues from its slot's progress on the device, which
 //! computes its tokens, positions and cache slots; what the host states of it is where it expects
 //! the row to start. A row that samples names its logits row, and states whether the tokens it
-//! commits count toward its penalties. The device commits each row (`evoserve::progress::Commit`):
+//! commits count toward its penalties. The device commits each row (`hlse::progress::Commit`):
 //! no batch states how a slot's progress advances.
 
 use std::borrow::Cow;

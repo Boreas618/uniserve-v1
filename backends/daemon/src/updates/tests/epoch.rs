@@ -1,5 +1,5 @@
 use super::*;
-use evoserve_core::updater::WHOLE;
+use hlse_core::updater::WHOLE;
 
 /// An epoch update that moves a deployment entirely from `HOST` to a disjoint `OTHER` host
 /// spawns the target on `OTHER` carrying `weight_peers`, claims storage on both hosts, promotes
@@ -914,14 +914,14 @@ fn steps(step_us: u64, batches: u64) -> SchedulerStats {
 /// decided it, whatever the target computes after the decision.
 #[test]
 fn a_trial_publishes_its_readings_from_the_switchs_end_and_the_status_keeps_them() {
-    use evoserve::controller::{TRIAL_KEPT_STEP_SECONDS, TRIAL_STEP_SECONDS};
+    use hlse::controller::{TRIAL_KEPT_STEP_SECONDS, TRIAL_STEP_SECONDS};
 
     let test_opts = |side: Option<&str>| {
         let mut extra = std::collections::BTreeMap::new();
         if let Some(s) = side {
             extra.insert("trial.side".to_owned(), s.to_owned());
         }
-        evoserve::options::Options {
+        hlse::options::Options {
             model: "model".to_owned(),
             max_model_len: 1024,
             max_num_batched_tokens: 1024,

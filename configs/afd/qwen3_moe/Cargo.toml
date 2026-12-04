@@ -11,22 +11,22 @@ edition = "2024"
 publish = false
 
 # The deployment's options.
-[package.metadata.evoserve]
+[package.metadata.hlse]
 model = "Qwen/Qwen3-30B-A3B"
 hosts = ["host-0", "host-1"]
 
-[package.metadata.evoserve.moe_config]
+[package.metadata.hlse.moe_config]
 expert_parallel = true
 
-[[package.metadata.evoserve.worker_groups]]
+[[package.metadata.hlse.worker_groups]]
 id = "attention"
 ranks = ["host-0/cuda:0-1"]
 queue_depth = 2
 
-[package.metadata.evoserve.worker_groups.blocks.model]
+[package.metadata.hlse.worker_groups.blocks.model]
 tensor_parallel_size = 2
 
-[[package.metadata.evoserve.worker_groups]]
+[[package.metadata.hlse.worker_groups]]
 id = "experts"
 role = "experts"
 ranks = ["host-1/cuda:0-1"]

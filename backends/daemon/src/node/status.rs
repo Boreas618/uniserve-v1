@@ -225,23 +225,23 @@ fn states(leader: &Leader) -> Vec<(ServingState, Option<String>)> {
 
 /// The gauges a sample states of the deployment's replicas and epochs, every time.
 const DEPLOYMENT_GAUGES: [&str; 7] = [
-    "evoserve_requests_held",
-    "evoserve_requests_in_flight",
-    "evoserve_replica_epoch",
-    "evoserve_replica_state",
-    "evoserve_replica_generation",
-    "evoserve_replica_standby_generation",
-    "evoserve_epoch_state",
+    "hlse_requests_held",
+    "hlse_requests_in_flight",
+    "hlse_replica_epoch",
+    "hlse_replica_state",
+    "hlse_replica_generation",
+    "hlse_replica_standby_generation",
+    "hlse_epoch_state",
 ];
 
 /// The gauges a sample states of the nodes' storage, when the nodes' reports were read.
 const STORAGE_GAUGES: [&str; 6] = [
-    "evoserve_gpu_total_bytes",
-    "evoserve_gpu_quota_bytes",
-    "evoserve_gpu_reserved_bytes",
-    "evoserve_host_available_bytes",
-    "evoserve_host_reserve_bytes",
-    "evoserve_host_unallocated_bytes",
+    "hlse_gpu_total_bytes",
+    "hlse_gpu_quota_bytes",
+    "hlse_gpu_reserved_bytes",
+    "hlse_host_available_bytes",
+    "hlse_host_reserve_bytes",
+    "hlse_host_unallocated_bytes",
 ];
 
 /// Writes one reading of every gauge of `leader` into `recorder`.
@@ -249,7 +249,7 @@ const STORAGE_GAUGES: [&str; 6] = [
 /// A sample states each gauge it reads whole, as a Prometheus collector does at a scrape: every
 /// series that stands now, and none that ended. A series of such a gauge the sample did not write
 /// (a state a replica left, a generation no engine serves under, a released reservation) is
-/// marked stale, so that a state-set gauge such as `evoserve_replica_state` has exactly one state
+/// marked stale, so that a state-set gauge such as `hlse_replica_state` has exactly one state
 /// at `1` per replica.
 fn sample(leader: &Leader, recorder: &Recorder) {
     let revision = recorder.revision();
@@ -268,26 +268,26 @@ fn sample(leader: &Leader, recorder: &Recorder) {
     };
 
     set(
-        "evoserve_requests_held",
+        "hlse_requests_held",
         &Labels::new(),
         leader.held() as f64,
     );
     for (ordinal, replica) in leader.replicas().iter().enumerate() {
         let status = replica.status();
         let at: Labels = [("replica".to_owned(), ordinal.to_string())].into();
-        set("evoserve_requests_in_flight", &at, status.in_flight as f64);
-        set("evoserve_replica_epoch", &at, status.epoch as f64);
+        set("hlse_requests_in_flight", &at, status.in_flight as f64);
+        set("hlse_replica_epoch", &at, status.epoch as f64);
         let mut state = at.clone();
         state.insert("state".to_owned(), status.engine.name().to_owned());
-        set("evoserve_replica_state", &state, 1.0);
+        set("hlse_replica_state", &state, 1.0);
         if let Some(generation) = status.generation {
-            set("evoserve_replica_generation", &at, generation as f64);
+            set("hlse_replica_generation", &at, generation as f64);
         }
         for (member, generation) in status.standby.iter().enumerate() {
             let mut labels = at.clone();
             labels.insert("member".to_owned(), member.to_string());
             set(
-                "evoserve_replica_standby_generation",
+                "hlse_replica_standby_generation",
                 &labels,
                 *generation as f64,
             );
@@ -299,7 +299,7 @@ fn sample(leader: &Leader, recorder: &Recorder) {
             ("state".to_owned(), name_of(&epoch.status)),
         ]
         .into();
-        set("evoserve_epoch_state", &labels, 1.0);
+        set("hlse_epoch_state", &labels, 1.0);
     }
     ended(&DEPLOYMENT_GAUGES);
 
@@ -340,9 +340,9 @@ fn storage(node: &NodeUsage, set: &impl Fn(&str, &Labels, f64)) {
             "deployment".to_owned(),
             quota.deployment.clone().unwrap_or_default(),
         );
-        set("evoserve_gpu_total_bytes", &gpu, quota.total as f64);
+        set("hlse_gpu_total_bytes", &gpu, quota.total as f64);
         if let Some(limit) = quota.limit {
-            set("evoserve_gpu_quota_bytes", &gpu, limit as f64);
+            set("hlse_gpu_quota_bytes", &gpu, limit as f64);
         }
         let mut reserved: BTreeMap<Labels, u64> = BTreeMap::new();
         for reservation in &quota.reservations {
@@ -368,14 +368,14 @@ fn storage(node: &NodeUsage, set: &impl Fn(&str, &Labels, f64)) {
             *reserved.entry(labels).or_default() += reservation.bytes;
         }
         for (labels, bytes) in &reserved {
-            set("evoserve_gpu_reserved_bytes", labels, *bytes as f64);
+            set("hlse_gpu_reserved_bytes", labels, *bytes as f64);
         }
     }
     let host_storage = &node.host_storage;
     for (name, bytes) in [
-        ("evoserve_host_available_bytes", host_storage.available),
-        ("evoserve_host_reserve_bytes", host_storage.reserve),
-        ("evoserve_host_unallocated_bytes", host_storage.unallocated),
+        ("hlse_host_available_bytes", host_storage.available),
+        ("hlse_host_reserve_bytes", host_storage.reserve),
+        ("hlse_host_unallocated_bytes", host_storage.unallocated),
     ] {
         set(name, &host, bytes as f64);
     }
@@ -421,7 +421,7 @@ mod tests {
         let span = Duration::from_secs(60);
         assert_eq!(
             stats
-                .series("evoserve_replica_state")
+                .series("hlse_replica_state")
                 .label("replica", "0")
                 .label("state", "serving")
                 .window(span)
@@ -429,12 +429,12 @@ mod tests {
             Some(1.0)
         );
         assert_eq!(
-            stats.series("evoserve_requests_held").window(span).last(),
+            stats.series("hlse_requests_held").window(span).last(),
             Some(0.0)
         );
         assert_eq!(
             stats
-                .series("evoserve_requests_in_flight")
+                .series("hlse_requests_in_flight")
                 .label("replica", "0")
                 .window(span)
                 .last(),
@@ -442,13 +442,13 @@ mod tests {
         );
     }
 
-    /// The states of each replica's `evoserve_replica_state` series `/metrics` states now.
+    /// The states of each replica's `hlse_replica_state` series `/metrics` states now.
     fn exposed_states(recorder: &Recorder) -> Vec<(String, String, f64)> {
         let rows: Vec<serde_json::Value> =
             serde_json::from_slice(&recorder.store().prometheus_snapshot_json()).unwrap();
         let mut states: Vec<(String, String, f64)> = rows
             .iter()
-            .filter(|row| row["name"] == "evoserve_replica_state")
+            .filter(|row| row["name"] == "hlse_replica_state")
             .map(|row| {
                 let label = |key: &str| row["labels"][key].as_str().unwrap().to_owned();
                 (
@@ -462,7 +462,7 @@ mod tests {
         states
     }
 
-    /// `evoserve_replica_state` is a state set: once a replica's engine left a state, `/metrics`
+    /// `hlse_replica_state` is a state set: once a replica's engine left a state, `/metrics`
     /// states only the one it is in, at `1`, and no other replica's state changes. The state it
     /// left stays in the gauge's history.
     #[tokio::test]
@@ -505,7 +505,7 @@ mod tests {
         let history = recorder
             .store()
             .stats()
-            .series("evoserve_replica_state")
+            .series("hlse_replica_state")
             .label("replica", "1")
             .label("state", "serving")
             .window(Duration::from_secs(60))
@@ -575,20 +575,20 @@ mod tests {
         written.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let scope = worker.to_string();
         let expected = [
-            ("evoserve_gpu_total_bytes", "", "", "", 100.0),
-            ("evoserve_gpu_quota_bytes", "", "", "", 80.0),
+            ("hlse_gpu_total_bytes", "", "", "", 100.0),
+            ("hlse_gpu_quota_bytes", "", "", "", 80.0),
             (
-                "evoserve_gpu_reserved_bytes",
+                "hlse_gpu_reserved_bytes",
                 "process",
                 scope.as_str(),
                 "2",
                 3.0,
             ),
-            ("evoserve_gpu_reserved_bytes", "weights", "", "1,2", 15.0),
-            ("evoserve_gpu_reserved_bytes", "weights", "", "2", 7.0),
-            ("evoserve_host_available_bytes", "", "", "", 1000.0),
-            ("evoserve_host_reserve_bytes", "", "", "", 100.0),
-            ("evoserve_host_unallocated_bytes", "", "", "", 50.0),
+            ("hlse_gpu_reserved_bytes", "weights", "", "1,2", 15.0),
+            ("hlse_gpu_reserved_bytes", "weights", "", "2", 7.0),
+            ("hlse_host_available_bytes", "", "", "", 1000.0),
+            ("hlse_host_reserve_bytes", "", "", "", 100.0),
+            ("hlse_host_unallocated_bytes", "", "", "", 50.0),
         ]
         .map(|(name, item, scope, epochs, value)| {
             (

@@ -3,14 +3,14 @@
 // PDL-enabled CUDA kernels for hash-based n-gram embeddings and PLE layers
 // (`layers::nn::ngram`):
 //
-// - `evoserve_ngram_context`: builds each token's `[tokens, width + 1]` U32 n-gram context
+// - `hlse_ngram_context`: builds each token's `[tokens, width + 1]` U32 n-gram context
 //   from the step's token ids, per-entry preceding history, and step columns.
-// - `evoserve_ngram_embed_{bf16,f32}`: hashes each token's n-gram context (stopping at EOS),
+// - `hlse_ngram_embed_{bf16,f32}`: hashes each token's n-gram context (stopping at EOS),
 //   gathers this rank's owned E4M3 table rows, decodes via the exact E4M3 LUT, scales, and
 //   zeros unowned rows for sharded all-reduce.
-// - `evoserve_ple_gate_pre_conv_{bf16,f32}`: fuses per-stream zero-centred RMSNorm of keys
+// - `hlse_ple_gate_pre_conv_{bf16,f32}`: fuses per-stream zero-centred RMSNorm of keys
 //   and streams, signed-sqrt agreement gating against value, and pre-convolution RMSNorm.
-// - `evoserve_ple_post_conv_add_{bf16,f32}`: fuses SiLU of the convolved output, addition
+// - `hlse_ple_post_conv_add_{bf16,f32}`: fuses SiLU of the convolved output, addition
 //   with the gated value, and optional residual addition into the streams.
 //
 // Step-produced inputs carry no `__restrict__` and are read only after `griddepcontrol.wait`.
@@ -20,7 +20,7 @@
 
 #include <cmath>
 #include <cstdint>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 namespace {
 
@@ -83,12 +83,12 @@ __device__ __forceinline__ void ngram_embed_impl(
     int32_t sharded) {
   // The n-gram tables and their scale, model parameters no kernel of a step writes:
   // read before the wait.
-  EVOSERVE_PDL_CONSTANT(multipliers);
-  EVOSERVE_PDL_CONSTANT(vocab_sizes);
-  EVOSERVE_PDL_CONSTANT(offsets);
-  EVOSERVE_PDL_CONSTANT(table);
-  EVOSERVE_PDL_CONSTANT(lut);
-  EVOSERVE_PDL_CONSTANT(weight_scale);
+  HLSE_PDL_CONSTANT(multipliers);
+  HLSE_PDL_CONSTANT(vocab_sizes);
+  HLSE_PDL_CONSTANT(offsets);
+  HLSE_PDL_CONSTANT(table);
+  HLSE_PDL_CONSTANT(lut);
+  HLSE_PDL_CONSTANT(weight_scale);
   const int32_t t = static_cast<int32_t>(blockIdx.x);
   const int32_t h = static_cast<int32_t>(blockIdx.y);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -170,9 +170,9 @@ __device__ __forceinline__ void ple_gate_pre_conv_impl(
     int32_t hidden,
     float eps) {
   // The RMSNorm gains, model parameters no kernel of a step writes.
-  EVOSERVE_PDL_CONSTANT(norm_key);
-  EVOSERVE_PDL_CONSTANT(norm_query);
-  EVOSERVE_PDL_CONSTANT(norm_conv);
+  HLSE_PDL_CONSTANT(norm_key);
+  HLSE_PDL_CONSTANT(norm_query);
+  HLSE_PDL_CONSTANT(norm_conv);
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   const int32_t total_blocks = tokens * count;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -283,7 +283,7 @@ __device__ __forceinline__ void ple_post_conv_add_impl(
 }  // namespace
 
 // Grid: `(ceil(tokens / 128), 1, 1)`, Block: `(128, 1, 1)` (4 warps).
-extern "C" __global__ void __launch_bounds__(128) evoserve_ngram_context(
+extern "C" __global__ void __launch_bounds__(128) hlse_ngram_context(
     const uint32_t* ids,
     const uint32_t* before,
     const uint32_t* entry,
@@ -321,7 +321,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_ngram_context(
 }
 
 // Grid: `(tokens, heads, 1)`, Block: `(128, 1, 1)` (4 warps).
-extern "C" __global__ void __launch_bounds__(128) evoserve_ngram_embed_bf16(
+extern "C" __global__ void __launch_bounds__(128) hlse_ngram_embed_bf16(
     const uint32_t* context,
     const int64_t* multipliers,
     const int64_t* vocab_sizes,
@@ -345,7 +345,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_ngram_embed_bf16(
 }
 
 // Grid: `(tokens, heads, 1)`, Block: `(128, 1, 1)` (4 warps).
-extern "C" __global__ void __launch_bounds__(128) evoserve_ngram_embed_f32(
+extern "C" __global__ void __launch_bounds__(128) hlse_ngram_embed_f32(
     const uint32_t* context,
     const int64_t* multipliers,
     const int64_t* vocab_sizes,
@@ -369,7 +369,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_ngram_embed_f32(
 }
 
 // Grid: `(tokens * count, 1, 1)`, Block: `(256, 1, 1)` (8 warps).
-extern "C" __global__ void __launch_bounds__(256) evoserve_ple_gate_pre_conv_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_ple_gate_pre_conv_bf16(
     const __nv_bfloat16* projected,
     const __nv_bfloat16* streams,
     const __nv_bfloat16* norm_key,
@@ -387,7 +387,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ple_gate_pre_conv_bf1
 }
 
 // Grid: `(tokens * count, 1, 1)`, Block: `(256, 1, 1)` (8 warps).
-extern "C" __global__ void __launch_bounds__(256) evoserve_ple_gate_pre_conv_f32(
+extern "C" __global__ void __launch_bounds__(256) hlse_ple_gate_pre_conv_f32(
     const float* projected,
     const float* streams,
     const float* norm_key,
@@ -405,7 +405,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ple_gate_pre_conv_f32
 }
 
 // Grid: `(ceil(elements / 256), 1, 1)`, Block: `(256, 1, 1)` (8 warps).
-extern "C" __global__ void __launch_bounds__(256) evoserve_ple_post_conv_add_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_ple_post_conv_add_bf16(
     const __nv_bfloat16* gated,
     const __nv_bfloat16* convolved,
     const __nv_bfloat16* streams,
@@ -416,7 +416,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ple_post_conv_add_bf1
 }
 
 // Grid: `(ceil(elements / 256), 1, 1)`, Block: `(256, 1, 1)` (8 warps).
-extern "C" __global__ void __launch_bounds__(256) evoserve_ple_post_conv_add_f32(
+extern "C" __global__ void __launch_bounds__(256) hlse_ple_post_conv_add_f32(
     const float* gated,
     const float* convolved,
     const float* streams,

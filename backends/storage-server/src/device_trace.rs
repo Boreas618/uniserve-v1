@@ -1,5 +1,5 @@
 //! The check of an engine's memory trace (`platform::trace`) against the device interface's
-//! machine, `evoserve_core::device::DeviceModel` (`tools/verification/device`).
+//! machine, `hlse_core::device::DeviceModel` (`tools/verification/device`).
 //!
 //! A trace states what one process did with the device: uses of named ranges on streams, points
 //! recorded and observed, waits, reports, leases and mappings. The check replays it record by
@@ -29,8 +29,8 @@ use std::fmt::{self, Write as _};
 use std::io::Write;
 use std::path::Path;
 
-use evoserve_core::device::{DeviceInput, DeviceModel, DeviceOutput, Item, Rule};
-use evoserve_core::machine::Machine;
+use hlse_core::device::{DeviceInput, DeviceModel, DeviceOutput, Item, Rule};
+use hlse_core::machine::Machine;
 
 /// One record of a memory trace, by its kind and fields (`platform::trace`).
 #[derive(Clone, Debug)]

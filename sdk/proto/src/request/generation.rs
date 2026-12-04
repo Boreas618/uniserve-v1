@@ -473,7 +473,7 @@ pub struct GenerationRequest {
     pub generated_token_ids: Vec<u32>,
     /// The LoRA adapter the request computes with: the slot of the
     /// worker's adapter pool the daemon loaded it into, or 0 for the base
-    /// model alone (`evoserve.adapters`).
+    /// model alone (`hlse.adapters`).
     #[serde(default)]
     pub adapter: u32,
     /// The request transfers once its first token is sampled: the prefill replica that serves

@@ -1,6 +1,6 @@
 //! Content-addressed retention of GPU-derived weights computed during `Model::open`.
 //!
-//! `evoserve::Tensor::new` declares a model-lifetime weight computed on the device during
+//! `hlse::Tensor::new` declares a model-lifetime weight computed on the device during
 //! `Model::open` (for example fused-layer packed matrices, padded projections, or scale vectors).
 //! Rather than allocating unretained process-private memory for each tensor as it is declared,
 //! [`DerivedGraph`] records writes to open-time tensors lazily along with the cryptographic
@@ -806,7 +806,7 @@ impl DerivedGraph {
             .ok_or_else(|| format!("buffer {buf_id} missing from its write group"))?;
 
         let mut hasher = Sha256::new();
-        hasher.update(b"evoserve::derived_out::v1\0");
+        hasher.update(b"hlse::derived_out::v1\0");
         hasher.update(group_digest);
         hasher.update((member_index as u64).to_le_bytes());
         Ok(hasher.finalize().into())
@@ -840,7 +840,7 @@ impl DerivedGraph {
         };
 
         let mut hasher = Sha256::new();
-        hasher.update(b"evoserve::derived::v1\0");
+        hasher.update(b"hlse::derived::v1\0");
         hasher.update((group.members.len() as u64).to_le_bytes());
         for &m in &group.members {
             let buf = &self.buffers[m];
@@ -1034,7 +1034,7 @@ impl DerivedGraph {
 /// Cryptographic origin digest of a checkpoint weight loaded under `key`.
 pub(super) fn weight_origin(key: &WeightKey) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"evoserve::origin::weight\0");
+    hasher.update(b"hlse::origin::weight\0");
     hasher.update(key.to_string().as_bytes());
     hasher.finalize().into()
 }
@@ -1043,7 +1043,7 @@ pub(super) fn weight_origin(key: &WeightKey) -> [u8; 32] {
 /// published constant).
 pub(super) fn bytes_origin(tag: &[u8], dtype: DType, shape: &[usize], bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"evoserve::origin::bytes\0");
+    hasher.update(b"hlse::origin::bytes\0");
     hasher.update(tag);
     hasher.update(b"\0");
     hash_str(&mut hasher, ops::abi::name(dtype));

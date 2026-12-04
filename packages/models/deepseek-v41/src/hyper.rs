@@ -13,7 +13,7 @@
 //! Shares [`HyperStreams`] and [`SinkhornConfig`] with [`layers::nn`] while dispatching
 //! DeepSeek-V4.1's custom Blackwell `sm_100a` fused Sinkhorn/RMSNorm/MXFP8 kernels.
 
-use evoserve::compute::Started;
+use hlse::compute::Started;
 use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig};
 use layers::ops::{AllReduce, AllReduceArgs};
 use layers::prelude::*;

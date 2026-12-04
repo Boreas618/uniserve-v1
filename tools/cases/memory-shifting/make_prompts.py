@@ -1,7 +1,7 @@
 """Writes the chat rows of the memory-shifting comparison from its traces.
 
 Each trace row (`artifacts/memory-design/make_trace.py`: `arrival`, `prompt`,
-`output`, both in tokens) becomes one `evoserve-eval` JSON Lines row whose
+`output`, both in tokens) becomes one `hlse-eval` JSON Lines row whose
 single user message renders, through the checkpoint's chat template with its
 generation prompt and no template arguments, to exactly `prompt` tokens, and
 whose `output_len` is `output` (the request's `max_completion_tokens`).
@@ -24,7 +24,7 @@ SHA-256 of every trace and output file.
 Usage (an interpreter with `transformers`, such as the SGLang reference
 environment):
 
-    python make_prompts.py --model "$EVOSERVE_MODELS_DIR/Qwen3.6-35B-A3B" \
+    python make_prompts.py --model "$HLSE_MODELS_DIR/Qwen3.6-35B-A3B" \
         --out-dir artifacts/memory-design/e2e/prompts \
         artifacts/memory-design/shifting.jsonl ...
 """

@@ -24,8 +24,8 @@
 
 use std::ops::Range;
 
-use evoserve::checkpoint::Selection;
-use evoserve::compute::{self, Arg, Grid, Source, Value, collective};
+use hlse::checkpoint::Selection;
+use hlse::compute::{self, Arg, Grid, Source, Value, collective};
 use layers::nn::RmsNorm;
 use layers::prelude::*;
 use layers::quantization::{Quantization, Scheme};
@@ -59,8 +59,8 @@ const SENTINEL_FILL: collective::Fill = collective::Fill::Bits32(0x8000_8000);
 
 const ROUTE_LIN_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "route_lin_build.py"),
-        evoserve::kernel_file!("route_lin.cu", "route_lin.cu"),
+        hlse::kernel_file!("build.py", "route_lin_build.py"),
+        hlse::kernel_file!("route_lin.cu", "route_lin.cu"),
     ],
     module: "build",
 };
@@ -143,7 +143,7 @@ impl RouteLin {
         let mut w_rlin = Tensor::new(&[RLIN_ROWS, RLIN_K], DType::Bf16);
         let fold = compute::module(
             ROUTE_LIN_SOURCE,
-            &[("KERNEL", Value::Text("evoserve_fold_route_lin_bf16"))],
+            &[("KERNEL", Value::Text("hlse_fold_route_lin_bf16"))],
         )?;
         compute::launch(
             &fold,
@@ -197,19 +197,19 @@ impl RouteLin {
         const PASS: usize = 64;
         let (publish_kernel, publish_grid, passes) = if tokens <= 16 {
             (
-                "evoserve_oproj_rlin_publish_bf16",
+                "hlse_oproj_rlin_publish_bf16",
                 Grid::linear(256 + 33 + 128),
                 None,
             )
         } else if tokens <= 32 {
             (
-                "evoserve_oproj_rlin_publish_32_bf16",
+                "hlse_oproj_rlin_publish_32_bf16",
                 Grid::linear(17 + 64 + 128),
                 None,
             )
         } else {
             (
-                "evoserve_oproj_rlin_publish_64_bf16",
+                "hlse_oproj_rlin_publish_64_bf16",
                 Grid::linear(17 + 64 + 128),
                 Some(tokens.div_ceil(PASS)),
             )
@@ -266,7 +266,7 @@ impl RouteLin {
         let mut combined = Tensor::temporary(&[tokens, COMBINED_COLS], DType::Bf16);
         let ar_norm = compute::module(
             ROUTE_LIN_SOURCE,
-            &[("KERNEL", Value::Text("evoserve_lamport_ar_norm_rlin_bf16"))],
+            &[("KERNEL", Value::Text("hlse_lamport_ar_norm_rlin_bf16"))],
         )?;
         collective::launch(
             Axis::Tensor,

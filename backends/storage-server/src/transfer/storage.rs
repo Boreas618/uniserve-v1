@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ::storage::protocol::LinkEnd;
-use evoserve::kv::Transport;
+use hlse::kv::Transport;
 use platform::{DeviceId, PeerMapping, Protection, ShareableHandle};
 
 use super::devices::Gpus;

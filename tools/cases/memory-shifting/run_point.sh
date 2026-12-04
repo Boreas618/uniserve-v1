@@ -17,15 +17,15 @@ port=18796
 
 # The cases' configuration (../scripts/env.sh), which the profile's server reads.
 source "$REPO/tools/cases/scripts/env.sh"
-export EVOSERVE_CASES_WORK
-out=$EVOSERVE_ARTIFACTS_DIR/memory-design/e2e/sglang/$trace
+export HLSE_CASES_WORK
+out=$HLSE_ARTIFACTS_DIR/memory-design/e2e/sglang/$trace
 
 if [ -e "$out" ]; then
   echo "run_point.sh: $out exists; move it out of the canonical path first" >&2
   exit 1
 fi
 
-# The host's measurement lock (EVOSERVE_MEASURE_LOCK), held until the script ends; a caller
+# The host's measurement lock (HLSE_MEASURE_LOCK), held until the script ends; a caller
 # that holds it already (`flock -x LOCK run_point.sh ...`) passes its descriptor, and the
 # evaluator takes it through the descriptor it inherits.
 source "$REPO/tools/cases/scripts/measure_lock.sh"
@@ -51,7 +51,7 @@ host_state() {
   free -g
   nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv
   nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv
-  ps -eo pid,etimes,cmd | grep -E 'evoserve-eval|sglang|vllm' | grep -v grep
+  ps -eo pid,etimes,cmd | grep -E 'hlse-eval|sglang|vllm' | grep -v grep
 }
 host_state > "$out/host-start.txt" 2>&1
 
@@ -61,7 +61,7 @@ sampler=$!
 
 cd "$REPO"
 timeout --signal=TERM --kill-after=120 "$limit" \
-  target/release/evoserve-eval run --config "$HERE/profiles.toml" "$point" \
+  target/release/hlse-eval run --config "$HERE/profiles.toml" "$point" \
   --output-root "$out" --launch-timeout-s 1800 > "$out/harness.log" 2>&1
 status=$?
 echo "exit status $status" >> "$out/harness.log"

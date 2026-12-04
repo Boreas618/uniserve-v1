@@ -1,6 +1,6 @@
 --------------------------- MODULE ConnectionsTrace --------------------------
 (***************************************************************************)
-(* A run of `evoserve-core`'s `Connections` machine checked as one         *)
+(* A run of `hlse-core`'s `Connections` machine checked as one         *)
 (* behaviour of `Connections` (`model/Connections.tla`) from its initial   *)
 (* state.                                                                  *)
 (*                                                                         *)

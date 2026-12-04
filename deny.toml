@@ -1,12 +1,12 @@
 # cargo-deny's policy of the workspace: the dependency rule of the base's layers (`just rules`)
-# and the licenses, advisories, sources and duplicates of the crates EvoServe's distribution is
+# and the licenses, advisories, sources and duplicates of the crates HLSE's distribution is
 # built from (`just licenses`, docs/licenses.md).
 #
 # The graph is the workspace's without development dependencies, which build tests and no
 # distributed program. The features are the command line's: `just rules` checks the layer rule
 # with every feature, and `just licenses` checks this file's license policy with the workspace's
 # default features, under which no crate enables the media crate's `ffmpeg` feature. The media
-# component, `evoserve-media`, is built with that feature, links FFmpeg and libx264 and is a
+# component, `hlse-media`, is built with that feature, links FFmpeg and libx264 and is a
 # GPL-3.0-or-later work of its own; its crates are held to `backends/media/deny.toml`.
 [graph]
 exclude-dev = true
@@ -36,10 +36,10 @@ deny = [
   { crate = "wasmtime", wrappers = ["registry", "testkit"] },
 ]
 
-# The licenses of the Apache-2.0 base: the `evoserve` and `evoserve-download` executables, the
-# `evoserve-eval` and `evoserve-profile` tools, and the packages a deployment builds from the
+# The licenses of the Apache-2.0 base: the `hlse` and `hlse-download` executables, the
+# `hlse-eval` and `hlse-profile` tools, and the packages a deployment builds from the
 # installed sysroot. Every crate's license expression must be satisfiable by these licenses
-# alone, each permissive or, for MPL-2.0, a file-level copyleft whose files EvoServe neither
+# alone, each permissive or, for MPL-2.0, a file-level copyleft whose files HLSE neither
 # modifies nor copies. No GPL, AGPL or LGPL license is allowed: Cargo links a crate statically, so
 # a crate under one of them would place the program built from it under that license. A crate that
 # offers one of them only as an alternative (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is taken

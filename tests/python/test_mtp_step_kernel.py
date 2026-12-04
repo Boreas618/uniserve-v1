@@ -10,7 +10,7 @@ written only at a position the row writes (its queries; a strided row's
 padding writes nothing) and, in a verification, only where the position
 stands. The chain of drafts continues from the row's last standing position
 and writes the positions after it, which the context declares ahead of the
-step's commit. ``evoserve_mtp_prepare`` is compiled by nvcc from the
+step's commit. ``hlse_mtp_prepare`` is compiled by nvcc from the
 package's source as its build states it (C++20, four warps) and held to
 these rules.
 """
@@ -22,7 +22,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from evoserve_testing.devices import check_cuda as checked
+from hlse_testing.devices import check_cuda as checked
 
 torch = pytest.importorskip("torch")
 
@@ -63,7 +63,7 @@ DRAFTS = 3
 
 @pytest.fixture(scope="module")
 def prepare(tmp_path_factory):
-    """``evoserve_mtp_prepare``, loaded from a cubin of the package's source."""
+    """``hlse_mtp_prepare``, loaded from a cubin of the package's source."""
     from cuda.bindings import driver
     from torch.utils.cpp_extension import CUDA_HOME
 
@@ -87,9 +87,7 @@ def prepare(tmp_path_factory):
     # first allocation on the device.
     torch.zeros(1, device="cuda")
     module = checked(driver.cuModuleLoadData(cubin.read_bytes()))
-    function = checked(
-        driver.cuModuleGetFunction(module, b"evoserve_mtp_prepare")
-    )
+    function = checked(driver.cuModuleGetFunction(module, b"hlse_mtp_prepare"))
     yield function
     checked(driver.cuModuleUnload(module))
 

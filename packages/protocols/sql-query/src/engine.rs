@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::parser::{BinaryOp, Expr, SelectItem, SelectStmt, Statement, UnaryOp, parse};
 
 /// The observation store's rows a statement reads, as the base lends them.
-pub use evoserve::observation::{EventRow, Histogram, StatRow};
+pub use hlse::observation::{EventRow, Histogram, StatRow};
 
 /// Snapshot of both observation tables.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -305,10 +305,10 @@ impl<'de> serde::de::Visitor<'de> for RowSchema {
     }
 }
 
-/// The base's clock now (`evoserve::time::Instant::now`), nanoseconds since the UNIX epoch as an
+/// The base's clock now (`hlse::time::Instant::now`), nanoseconds since the UNIX epoch as an
 /// exact `i64`: the instant a query's `now()` reads.
 fn now_nanos() -> i64 {
-    i64::try_from(evoserve::time::Instant::now().as_nanos()).unwrap_or(i64::MAX)
+    i64::try_from(hlse::time::Instant::now().as_nanos()).unwrap_or(i64::MAX)
 }
 
 /// Executes a read-only SQL query over `snapshot` and returns JSON row objects.

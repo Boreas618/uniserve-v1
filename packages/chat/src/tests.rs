@@ -3,7 +3,7 @@
 //! in the model's formats.
 
 use serde_json::{Value, json};
-use evoserve::processor::{
+use hlse::processor::{
     ChatOptions, Completion, ContentFormat, Messages, Piece, Prompt, ReasoningParser,
 };
 

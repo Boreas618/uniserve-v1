@@ -27,7 +27,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use evoserve_core::device_storage::{Close, Kill};
+use hlse_core::device_storage::{Close, Kill};
 use platform::{DeviceUuid, Nvml};
 use rustix::event::{PollFd, PollFlags, poll};
 
@@ -464,8 +464,8 @@ mod tests {
     /// The fence a new claim of a deployment asks of a ledger for the process the previous
     /// claim launched, as the server receives it.
     fn fence_of_a_writer() -> Kill {
-        use evoserve_core::Machine as _;
-        use evoserve_core::device_storage::{DeviceStorage, Input, Output, ProcIdentity};
+        use hlse_core::Machine as _;
+        use hlse_core::device_storage::{DeviceStorage, Input, Output, ProcIdentity};
 
         let mut ledger = DeviceStorage::new(vec![0]);
         let claim = |head| Input::Claim {
@@ -498,7 +498,7 @@ mod tests {
         });
         ledger.take(Input::HeadDisconnect { head: 1 });
         ledger.take(claim(2));
-        evoserve_core::machine::drain(&mut ledger)
+        hlse_core::machine::drain(&mut ledger)
             .into_iter()
             .find_map(|output| match output {
                 Output::Kill(kill) => Some(kill),

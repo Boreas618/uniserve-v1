@@ -2,7 +2,7 @@
 //
 // The `dense_attention` operator's FP32 kernel: the FP32 attention of the audio
 // encoder and the VSA compression branch, cuBLASLt SGEMM and a softmax kernel. A
-// native module whose entry `evoserve_launch` runs one call — packed sequences, no
+// native module whose entry `hlse_launch` runs one call — packed sequences, no
 // cache, no page table.
 //
 // One query tile is three launches for every head at once:
@@ -45,9 +45,9 @@
 //
 // # The constants
 //
-// Two of the call's values are compiled in. The mask (`EVOSERVE_MASK`, a
-// `evoserve_mask` enumerator): a causal module refuses a dense call and the other way
-// round. And the sequence layout (`EVOSERVE_SEQUENCES`): a call without `[batch + 1]`
+// Two of the call's values are compiled in. The mask (`HLSE_MASK`, a
+// `hlse_mask` enumerator): a causal module refuses a dense call and the other way
+// round. And the sequence layout (`HLSE_SEQUENCES`): a call without `[batch + 1]`
 // offsets attends one sequence — `[0, q_tokens)` against `[0, kv_tokens)` — so a
 // module built for it reads no table and never branches on a null pointer, and the
 // scheduled batch form never sees a call without one. The history window is not
@@ -73,20 +73,20 @@
 
 // The two compiled-in values, which the build module defines (`build.py`):
 //
-// - `EVOSERVE_MASK`: the call's mask as a `evoserve_mask` enumerator, the
+// - `HLSE_MASK`: the call's mask as a `hlse_mask` enumerator, the
 //   dense mask, every key of the sequence visible, or the causal mask.
-// - `EVOSERVE_SEQUENCES`: 1 when the launch carries `[batch + 1]` sequence offsets;
+// - `HLSE_SEQUENCES`: 1 when the launch carries `[batch + 1]` sequence offsets;
 //   0 when it carries none, and the module attends one sequence — `[0, q_tokens)`
 //   against `[0, kv_tokens)`. The two are separate compilations, so this module
 //   never branches on a missing table and never reads a null pointer.
-#if !defined(EVOSERVE_MASK) || !defined(EVOSERVE_SEQUENCES)
-#error "the build module defines EVOSERVE_MASK and EVOSERVE_SEQUENCES"
+#if !defined(HLSE_MASK) || !defined(HLSE_SEQUENCES)
+#error "the build module defines HLSE_MASK and HLSE_SEQUENCES"
 #endif
 
 namespace {
 
 /// Whether the module compiles the causal mask.
-constexpr bool kCausal = EVOSERVE_MASK == EVOSERVE_MASK_CAUSAL;
+constexpr bool kCausal = HLSE_MASK == HLSE_MASK_CAUSAL;
 
 /// The granularity of a query tile's rows. A tile is the unit the score product is
 /// computed for, so its rows are also the scratch's: `rows * keys` floats per head.
@@ -108,7 +108,7 @@ constexpr size_t kWorkspaceCap = 64u * 1024u * 1024u;
 
 /// Writes this entry's message into the call structure and returns the failure
 /// code the operator reports.
-int32_t fail(evoserve_dense_attention_call* call, const char* format, ...) {
+int32_t fail(hlse_dense_attention_call* call, const char* format, ...) {
   va_list arguments;
   va_start(arguments, format);
   std::vsnprintf(reinterpret_cast<char*>(call->error), sizeof(call->error), format,
@@ -416,7 +416,7 @@ __device__ float reduce_sum(float value, float* shared) {
 /// zeroed, so the following product over all of the call's keys reads nothing of
 /// another sequence.
 ///
-/// `kOffsets` is `EVOSERVE_SEQUENCES`: a module compiled for the launch
+/// `kOffsets` is `HLSE_SEQUENCES`: a module compiled for the launch
 /// that carries no table reads its one row range from the call's extents instead.
 template <bool kOffsets>
 __global__ void mask_softmax_kernel(float* tile, int64_t columns, int64_t head_stride,
@@ -485,7 +485,7 @@ __global__ void mask_softmax_kernel(float* tile, int64_t columns, int64_t head_s
 /// One dense attention call. Returns 0 when the attention ran, and 1 with this
 /// entry's message in `call->error` otherwise: a module reports through the call
 /// structure it was given.
-extern "C" int32_t evoserve_launch(evoserve_dense_attention_call* call, void* stream) {
+extern "C" int32_t hlse_launch(hlse_dense_attention_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -496,7 +496,7 @@ extern "C" int32_t evoserve_launch(evoserve_dense_attention_call* call, void* st
       call->value == nullptr) {
     return fail(call, "the call leaves one of its buffers null");
   }
-#if EVOSERVE_SEQUENCES == 1
+#if HLSE_SEQUENCES == 1
   if (call->cu_seq_lens_q == nullptr || call->cu_seq_lens_k == nullptr) {
     return fail(call, "this module reads the call's sequence offsets, which are null");
   }
@@ -713,7 +713,7 @@ extern "C" int32_t evoserve_launch(evoserve_dense_attention_call* call, void* st
         return fail(call, "the score product of tile %lld: %s",
                     static_cast<long long>(at), cublas_status(status));
       }
-      mask_softmax_kernel<EVOSERVE_SEQUENCES == 1>
+      mask_softmax_kernel<HLSE_SEQUENCES == 1>
           <<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(heads)), kThreads, 0,
              queue>>>(weights, call->kv_tokens, rows * call->kv_tokens, call->cu_seq_lens_q,
                       call->cu_seq_lens_k, static_cast<int>(call->batch), first_row,

@@ -23,13 +23,13 @@
 #include <cstdio>
 #include <mutex>
 
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
-#ifndef EVOSERVE_MARKOV_ROUNDED
-#define EVOSERVE_MARKOV_ROUNDED 0
+#ifndef HLSE_MARKOV_ROUNDED
+#define HLSE_MARKOV_ROUNDED 0
 #endif
 
-typedef struct evoserve_dspark_markov_call {
+typedef struct hlse_dspark_markov_call {
   const void* markov_embed_ptr;
   const void* prev_ids_ptr;
   const void* markov_weight_ptr;
@@ -45,12 +45,12 @@ typedef struct evoserve_dspark_markov_call {
   int64_t vocab;
   int64_t parts;
   char error[512];
-} evoserve_dspark_markov_call;
+} hlse_dspark_markov_call;
 
-static_assert(sizeof(evoserve_dspark_markov_call) == 624,
-              "evoserve_dspark_markov_call size must match markov_argmax_sm100_build.py");
-static_assert(offsetof(evoserve_dspark_markov_call, error) == 112,
-              "evoserve_dspark_markov_call::error offset must match metadata.json");
+static_assert(sizeof(hlse_dspark_markov_call) == 624,
+              "hlse_dspark_markov_call size must match markov_argmax_sm100_build.py");
+static_assert(offsetof(hlse_dspark_markov_call, error) == 112,
+              "hlse_dspark_markov_call::error offset must match metadata.json");
 
 namespace {
 
@@ -280,7 +280,7 @@ dspark_markov_tma_kernel(
     int64_t parts) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   // The Markov embedding table, a model parameter, read through the non-coherent path.
-  EVOSERVE_PDL_CONSTANT(markov_embed_ptr);
+  HLSE_PDL_CONSTANT(markov_embed_ptr);
   static_assert(BM == 8 || BM == 16 || BM == 32 || BM == 64, "BM must be 8, 16, 32, or 64");
   static constexpr int kThreads = SINGLE_TILE ? 160 : 192;
   static constexpr int STAGES = 4;
@@ -517,7 +517,7 @@ dspark_markov_tma_kernel(
         uint32_t bi[8];
 #pragma unroll
         for (int m = 0; m < 8; ++m) {
-#if EVOSERVE_MARKOV_ROUNDED
+#if HLSE_MARKOV_ROUNDED
           const float sum = __bfloat162float(__float2bfloat16_rn(
               __bfloat162float(__float2bfloat16_rn(b[m])) +
               __bfloat162float(__float2bfloat16_rn(v[m]))));
@@ -741,7 +741,7 @@ __global__ void __launch_bounds__(128) dspark_markov_reduce_parts_kernel(
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 
-int32_t fail_markov(evoserve_dspark_markov_call* call, const char* msg) {
+int32_t fail_markov(hlse_dspark_markov_call* call, const char* msg) {
   std::snprintf(call->error, sizeof(call->error), "%s", msg);
   return 1;
 }
@@ -750,7 +750,7 @@ template <int BM, bool SINGLE_TILE>
 cudaError_t launch_markov_bm(
     DeviceState& state,
     int kid,
-    const evoserve_dspark_markov_call* call,
+    const hlse_dspark_markov_call* call,
     const CUtensorMap& w_tmap,
     cudaStream_t stream) {
   constexpr size_t kSmem = markov_smem_bytes<BM>();
@@ -795,7 +795,7 @@ cudaError_t launch_markov_bm(
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_dspark_markov_call* call, void* raw_stream) {
+extern "C" int32_t hlse_launch(hlse_dspark_markov_call* call, void* raw_stream) {
   if (call == nullptr) {
     return 1;
   }

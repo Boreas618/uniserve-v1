@@ -103,7 +103,7 @@ fn a_media_request_comes_back_from_its_message_unchanged() {
         request_id: RequestId(12),
         trace: 5,
         priority: -1,
-        media: evoserve::request::Media {
+        media: hlse::request::Media {
             width: 1344,
             height: 768,
             frames: 22,
@@ -112,7 +112,7 @@ fn a_media_request_comes_back_from_its_message_unchanged() {
             steps: 8,
             units: 1,
             prompt: vec![9, 8, 7],
-            ..evoserve::request::Media::default()
+            ..hlse::request::Media::default()
         },
         cache: CachePolicy {
             isolation_key: Some(4),

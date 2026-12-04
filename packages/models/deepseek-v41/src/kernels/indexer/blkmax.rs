@@ -1,9 +1,9 @@
 //! Block-max full-sequence sparse indexer scoring and candidate-block selection kernels.
 
-use evoserve::compute::{self, Arg, Grid, Value};
-use evoserve::kernel::{Kernel, Op, listed};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Result, register};
+use hlse::compute::{self, Arg, Grid, Value};
+use hlse::kernel::{Kernel, Op, listed};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Result, register};
 
 use super::sources::{INDEX_SCORE_SM100, RADIX_TOPK_CUDA};
 use crate::kernels::device_sms;

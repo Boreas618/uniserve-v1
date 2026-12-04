@@ -14,7 +14,7 @@
 //   block selector started beside the forward behind main-stream `lamport_all_gather_i32`.
 //
 // Every op launches on the stream it is given: the forward's stream, or the forward's branch
-// stream where the model starts it beside the forward (`evoserve::compute::start`) and waits for
+// stream where the model starts it beside the forward (`hlse::compute::start`) and waits for
 // it before reading its output (`Started::wait`). The module keeps no stream or event.
 //
 // Zero TMEM (`tcgen05`) instructions exist in this module, guaranteeing 0 concurrent TMEM
@@ -29,9 +29,9 @@
 #include <cstdint>
 
 #include "overlap_launch.cuh"
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
-typedef struct evoserve_attn_overlap_call {
+typedef struct hlse_attn_overlap_call {
   const void* p0;
   const void* p1;
   const void* p2;
@@ -59,12 +59,12 @@ typedef struct evoserve_attn_overlap_call {
   float f3;
   int64_t op;
   char error[512];
-} evoserve_attn_overlap_call;
+} hlse_attn_overlap_call;
 
-static_assert(sizeof(evoserve_attn_overlap_call) == 704,
-              "evoserve_attn_overlap_call size must match attn_overlap_sm100_build.py");
-static_assert(offsetof(evoserve_attn_overlap_call, error) == 192,
-              "evoserve_attn_overlap_call::error offset must match metadata.json");
+static_assert(sizeof(hlse_attn_overlap_call) == 704,
+              "hlse_attn_overlap_call size must match attn_overlap_sm100_build.py");
+static_assert(offsetof(hlse_attn_overlap_call, error) == 192,
+              "hlse_attn_overlap_call::error offset must match metadata.json");
 
 namespace {
 
@@ -184,8 +184,8 @@ __global__ void __launch_bounds__(256, 4) indexer_weights_proj_sm100(
     int64_t depth) {
   // Model parameters and the launch scalars that address them, read before the dependency wait:
   // no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(w_ptr);
-  EVOSERVE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(w_ptr);
+  HLSE_PDL_CONSTANT(depth);
   constexpr int kWarps = 8;
   const int tid = threadIdx.x;
   const int k_warp = tid >> 5;
@@ -419,10 +419,10 @@ __global__ void __launch_bounds__(256) compress_aux_sm100(
     float low,
     float high) {
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(norm_ptr);
-  EVOSERVE_PDL_CONSTANT(wk_ptr);
-  EVOSERVE_PDL_CONSTANT(k_norm_ptr);
-  EVOSERVE_PDL_CONSTANT(freq_ptr);
+  HLSE_PDL_CONSTANT(norm_ptr);
+  HLSE_PDL_CONSTANT(wk_ptr);
+  HLSE_PDL_CONSTANT(k_norm_ptr);
+  HLSE_PDL_CONSTANT(freq_ptr);
   const int32_t tok_i32 = static_cast<int32_t>(blockIdx.x);
   const int64_t tok = tok_i32;
   const int tid = threadIdx.x;
@@ -1824,7 +1824,7 @@ __global__ void __launch_bounds__(512, 2) select_candidate_blocks_blkmax_aux_sm1
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_attn_overlap_call* call, void* raw_stream) {
+extern "C" int32_t hlse_launch(hlse_attn_overlap_call* call, void* raw_stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -1842,21 +1842,21 @@ extern "C" int32_t evoserve_launch(evoserve_attn_overlap_call* call, void* raw_s
     if (rows <= 0 || cols <= 0) {
       status = cudaSuccess;
     } else if ((cols & 7) != 0 || (depth & 31) != 0 || depth <= 0) {
-      return evoserve_overlap::fail(
+      return hlse_overlap::fail(
           call->error, sizeof(call->error),
           "attn_overlap_sm100: op=0 requires cols%8==0 and depth%32==0");
     } else if (call->p0 == nullptr || call->p1 == nullptr || call->out0 == nullptr) {
-      return evoserve_overlap::fail(call->error, sizeof(call->error),
+      return hlse_overlap::fail(call->error, sizeof(call->error),
                                     "attn_overlap_sm100: null pointer for op=0");
     } else if ((reinterpret_cast<uintptr_t>(call->p0) & 15u) != 0 ||
                (reinterpret_cast<uintptr_t>(call->p1) & 15u) != 0 ||
                (reinterpret_cast<uintptr_t>(call->out0) & 3u) != 0) {
-      return evoserve_overlap::fail(call->error, sizeof(call->error),
+      return hlse_overlap::fail(call->error, sizeof(call->error),
                                     "attn_overlap_sm100: unaligned pointer for op=0");
     } else {
       const dim3 grid(static_cast<unsigned>(cols >> 3),
                       static_cast<unsigned>((rows + 15) >> 4), 1);
-      status = evoserve_overlap::launch_pdl(
+      status = hlse_overlap::launch_pdl(
           indexer_weights_proj_sm100, grid, 256, 0, target_stream,
           static_cast<const __nv_bfloat16*>(call->p0),
           static_cast<const __nv_bfloat16*>(call->p1),
@@ -1877,7 +1877,7 @@ extern "C" int32_t evoserve_launch(evoserve_attn_overlap_call* call, void* raw_s
           call->p3 == nullptr || call->p4 == nullptr || call->p5 == nullptr ||
           call->p6 == nullptr || call->p7 == nullptr || call->p8 == nullptr ||
           call->p9 == nullptr || call->p10 == nullptr || call->out0 == nullptr) {
-        return evoserve_overlap::fail(call->error, sizeof(call->error),
+        return hlse_overlap::fail(call->error, sizeof(call->error),
                                       "attn_overlap_sm100: null pointer for op=1");
       }
       const bool ratio2 = (mode & 1) != 0;
@@ -1886,7 +1886,7 @@ extern "C" int32_t evoserve_launch(evoserve_attn_overlap_call* call, void* raw_s
                                    : compress_aux_sm100<2, 1024, false>)
                            : (yarn ? compress_aux_sm100<1, 512, true>
                                    : compress_aux_sm100<1, 512, false>);
-      status = evoserve_overlap::launch_pdl(
+      status = hlse_overlap::launch_pdl(
           kernel, dim3(static_cast<unsigned>(tokens), 1, 1), 256, 0, target_stream,
           static_cast<const float*>(call->p0),
           static_cast<const __nv_bfloat16*>(call->p1),
@@ -1913,18 +1913,18 @@ extern "C" int32_t evoserve_launch(evoserve_attn_overlap_call* call, void* raw_s
     const int64_t topk = call->i6;
     if (q_count > 0) {
       if ((ratio != 1 && ratio != 2) || topk != 512) {
-        return evoserve_overlap::fail(
+        return hlse_overlap::fail(
             call->error, sizeof(call->error),
             "attn_overlap_sm100: op=2 requires ratio in {1,2} and topk==512");
       }
       if (call->p0 == nullptr || call->p1 == nullptr || call->p2 == nullptr ||
           call->p3 == nullptr || call->out0 == nullptr) {
-        return evoserve_overlap::fail(call->error, sizeof(call->error),
+        return hlse_overlap::fail(call->error, sizeof(call->error),
                                       "attn_overlap_sm100: null pointer for op=2");
       }
       auto kernel = (ratio == 2) ? select_topk_full_blkmax_aux_sm100<2, 512>
                                  : select_topk_full_blkmax_aux_sm100<1, 512>;
-      status = evoserve_overlap::launch_pdl(
+      status = hlse_overlap::launch_pdl(
           kernel, dim3(static_cast<unsigned>(q_count), 1, 1), 512, 0, target_stream,
           static_cast<const uint32_t*>(call->p0),
           static_cast<const uint32_t*>(call->p1),
@@ -1943,18 +1943,18 @@ extern "C" int32_t evoserve_launch(evoserve_attn_overlap_call* call, void* raw_s
     const int64_t topk_blocks = call->i6;
     if (q_count > 0) {
       if ((ratio != 1 && ratio != 2) || topk != 512 || cblock != 8 || topk_blocks != 2048) {
-        return evoserve_overlap::fail(
+        return hlse_overlap::fail(
             call->error, sizeof(call->error),
             "attn_overlap_sm100: op=3 requires ratio in {1,2}, topk==512, cblock==8, blocks==2048");
       }
       if (call->p0 == nullptr || call->p1 == nullptr || call->p2 == nullptr ||
           call->p3 == nullptr || call->out0 == nullptr) {
-        return evoserve_overlap::fail(call->error, sizeof(call->error),
+        return hlse_overlap::fail(call->error, sizeof(call->error),
                                       "attn_overlap_sm100: null pointer for op=3");
       }
       auto kernel = (ratio == 2) ? select_topk_candidates_reg512_aux_sm100<2, 512, 8, 2048>
                                  : select_topk_candidates_reg512_aux_sm100<1, 512, 8, 2048>;
-      status = evoserve_overlap::launch_pdl(
+      status = hlse_overlap::launch_pdl(
           kernel, dim3(static_cast<unsigned>(q_count), 1, 1), 512, 0, target_stream,
           static_cast<const uint32_t*>(call->p0),
           static_cast<const int32_t*>(call->p1),
@@ -1974,18 +1974,18 @@ extern "C" int32_t evoserve_launch(evoserve_attn_overlap_call* call, void* raw_s
     const int64_t topk_blocks = call->i7;
     if (q_count > 0) {
       if ((ratio != 1 && ratio != 2) || cblock != 8 || topk_blocks != 2048) {
-        return evoserve_overlap::fail(
+        return hlse_overlap::fail(
             call->error, sizeof(call->error),
             "attn_overlap_sm100: op=4 requires ratio in {1,2}, cblock==8, topk_blocks==2048");
       }
       if (call->p0 == nullptr || call->p1 == nullptr || call->p2 == nullptr ||
           call->out0 == nullptr) {
-        return evoserve_overlap::fail(call->error, sizeof(call->error),
+        return hlse_overlap::fail(call->error, sizeof(call->error),
                                       "attn_overlap_sm100: null pointer for op=4");
       }
       auto kernel = (ratio == 2) ? select_candidate_blocks_blkmax_aux_sm100<2, 8, 2048>
                                  : select_candidate_blocks_blkmax_aux_sm100<1, 8, 2048>;
-      status = evoserve_overlap::launch_pdl(
+      status = hlse_overlap::launch_pdl(
           kernel, dim3(static_cast<unsigned>(q_count), 1, 1), 512, 0, target_stream,
           static_cast<const uint32_t*>(call->p0),
           static_cast<const int32_t*>(call->p1),
@@ -1994,12 +1994,12 @@ extern "C" int32_t evoserve_launch(evoserve_attn_overlap_call* call, void* raw_s
           q_offset, out_offset, capacity, max_blocks);
     }
   } else {
-    return evoserve_overlap::fail(call->error, sizeof(call->error),
+    return hlse_overlap::fail(call->error, sizeof(call->error),
                                   "attn_overlap_sm100: op must be 0..4");
   }
 
   if (status != cudaSuccess) {
-    return evoserve_overlap::fail(call->error, sizeof(call->error), cudaGetErrorString(status));
+    return hlse_overlap::fail(call->error, sizeof(call->error), cudaGetErrorString(status));
   }
   return 0;
 }

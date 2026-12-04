@@ -18,7 +18,7 @@ address, so the programs of one launch never write the same element.
 
 import triton
 import triton.language as tl
-from evoserve_kernels import dependent_launch, strided
+from hlse_kernels import dependent_launch, strided
 
 
 @triton.jit

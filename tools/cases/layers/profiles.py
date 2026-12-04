@@ -1,10 +1,10 @@
-"""Writes profiles.toml: case 3's points for `evoserve-eval run`.
+"""Writes profiles.toml: case 3's points for `hlse-eval run`.
 
 The protocol is artifacts/cases/layers/protocol.md.
 
 `python3 profiles.py <tree>` writes the profile beside this script for the
 export of the tree under test at <tree>, whose copy of tools/cases/layers the
-paths name (serve.sh runs that tree's `evoserve`). Points:
+paths name (serve.sh runs that tree's `hlse`). Points:
 
 - `layers`: the protocol's one continuous run: the load of fixed-512.jsonl as a
   closed loop of 32 streams; the first change at t = 120 s, each change 60 s
@@ -67,7 +67,7 @@ SLICE = [
 def changes(point: str, layers, tree: Path, through: bool) -> list[str]:
     serve = f"{tree}/tools/cases/layers/serve.sh"
     packages = f"{tree}/tools/cases/layers/packages"
-    raised = f"{tree}/target/raised/release/evoserve"
+    raised = f"{tree}/target/raised/release/hlse"
     out: list[str] = []
     previous = None
 
@@ -113,14 +113,14 @@ def changes(point: str, layers, tree: Path, through: bool) -> list[str]:
             rollback = [
                 "env",
                 "ROLLBACK_AFTER_S=30",
-                f"EVOSERVE_BIN={raised}",
+                f"HLSE_BIN={raised}",
                 serve,
                 "serve",
                 f"{packages}/{package}",
             ]
             commit = [
                 "env",
-                f"EVOSERVE_BIN={raised}",
+                f"HLSE_BIN={raised}",
                 serve,
                 "serve",
                 f"{packages}/{package}",
@@ -207,7 +207,7 @@ def main() -> None:
         f'"{tree}/tools/cases/layers/packages/00-start"]',
         "",
         "[servers.layers.environment]",
-        f'EVOSERVE_TREE = "{tree}"',
+        f'HLSE_TREE = "{tree}"',
         "",
     ]
     lines += benchmark("slice", SLICE, tree)

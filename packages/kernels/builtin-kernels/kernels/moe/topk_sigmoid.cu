@@ -16,8 +16,8 @@
 //   `topk_softmax` does.
 //
 // Launches synchronize nothing, so CUDA graphs capture them. The module is a cubin whose
-// constants define the expert count (`EVOSERVE_EXPERTS`), the top-k width (`EVOSERVE_TOP`) and
-// the warps of a block (`EVOSERVE_WARPS`).
+// constants define the expert count (`HLSE_EXPERTS`), the top-k width (`HLSE_TOP`) and
+// the warps of a block (`HLSE_WARPS`).
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -25,19 +25,19 @@
 
 #include <climits>
 #include <cstdint>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
-#if !defined(EVOSERVE_EXPERTS) || !defined(EVOSERVE_TOP) || !defined(EVOSERVE_WARPS)
-#error "the kernel's constants define EVOSERVE_EXPERTS, EVOSERVE_TOP and EVOSERVE_WARPS"
+#if !defined(HLSE_EXPERTS) || !defined(HLSE_TOP) || !defined(HLSE_WARPS)
+#error "the kernel's constants define HLSE_EXPERTS, HLSE_TOP and HLSE_WARPS"
 #endif
 
 namespace {
 
 constexpr int kWarp = 32;
-constexpr int kWarpsPerBlock = EVOSERVE_WARPS;
+constexpr int kWarpsPerBlock = HLSE_WARPS;
 
 /// The scores a lane traverses: the expert count in whole warps.
-constexpr int kIterations = (EVOSERVE_EXPERTS + kWarp - 1) / kWarp;
+constexpr int kIterations = (HLSE_EXPERTS + kWarp - 1) / kWarp;
 
 // Storage kinds of the scores.
 constexpr int kFloat = 0;
@@ -71,15 +71,15 @@ __device__ __forceinline__ uint32_t f32_to_ordered_u32(float v) {
 // `ptxas` emits coherent loads strictly after `griddepcontrol.wait`. `bias` is a static model
 // parameter prefetched via `__ldg` before the wait.
 extern "C" __global__ void __launch_bounds__(kWarpsPerBlock * kWarp)
-evoserve_topk_sigmoid(const void* scores, int score_kind, int64_t row_stride, int rows,
+hlse_topk_sigmoid(const void* scores, int score_kind, int64_t row_stride, int rows,
                       int experts, int top, int renormalize, float scale, int rounded,
                       const float* __restrict__ bias, int32_t* ids, float* weights,
                       const int32_t* map, const int32_t* live, unsigned long long* load) {
   // The selection bias, a model parameter no kernel of a step writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(bias);
+  HLSE_PDL_CONSTANT(bias);
   // The iteration count is compiled in: a call of another expert count or a wider top-k would
   // reduce over part of the row or past the picks, so it traps rather than routing wrongly.
-  if (experts != EVOSERVE_EXPERTS || top > EVOSERVE_TOP) {
+  if (experts != HLSE_EXPERTS || top > HLSE_TOP) {
     __trap();
   }
 
@@ -87,7 +87,7 @@ evoserve_topk_sigmoid(const void* scores, int score_kind, int64_t row_stride, in
   const int lane = threadIdx.x % kWarp;
 
   const bool fast_f32_256 =
-      (EVOSERVE_EXPERTS == 256) && (score_kind == kFloat) && ((row_stride & 3) == 0) &&
+      (HLSE_EXPERTS == 256) && (score_kind == kFloat) && ((row_stride & 3) == 0) &&
       ((reinterpret_cast<uintptr_t>(scores) & 15u) == 0u) &&
       ((reinterpret_cast<uintptr_t>(bias) & 15u) == 0u);
 
@@ -104,7 +104,7 @@ evoserve_topk_sigmoid(const void* scores, int score_kind, int64_t row_stride, in
 #pragma unroll
     for (int it = 0; it < kIterations; ++it) {
       const int expert = lane + it * kWarp;
-      b_vec[it] = expert < EVOSERVE_EXPERTS ? __ldg(bias + expert) : 0.0f;
+      b_vec[it] = expert < HLSE_EXPERTS ? __ldg(bias + expert) : 0.0f;
     }
   }
 
@@ -138,7 +138,7 @@ evoserve_topk_sigmoid(const void* scores, int score_kind, int64_t row_stride, in
       }
 
 #pragma unroll
-      for (int j = 0; j < EVOSERVE_TOP; ++j) {
+      for (int j = 0; j < HLSE_TOP; ++j) {
         if (j >= top) {
           continue;
         }

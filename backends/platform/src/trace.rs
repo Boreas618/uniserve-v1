@@ -1,7 +1,7 @@
 //! The memory trace: the device operations of a traced run, in the terms of the device
-//! interface's model (`tools/verification/device`, `evoserve_core::device::DeviceModel`).
+//! interface's model (`tools/verification/device`, `hlse_core::device::DeviceModel`).
 //!
-//! A run is traced when the process starts with `EVOSERVE_MEMORY_TRACE` naming a directory:
+//! A run is traced when the process starts with `HLSE_MEMORY_TRACE` naming a directory:
 //! the process appends one line per operation to `memory-<pid>-<start>.trace` there, through a
 //! writer of its own that every thread shares, so the file's order is an order of the operations
 //! every thread made. A process without the variable writes nothing and pays one load of a
@@ -50,13 +50,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::lock;
 
 /// The variable that names the directory a traced process writes its trace into.
-pub const DIRECTORY: &str = "EVOSERVE_MEMORY_TRACE";
+pub const DIRECTORY: &str = "HLSE_MEMORY_TRACE";
 
 /// The variable that limits a trace to the record kinds it names, comma-separated (all when
 /// unset): a diagnostic run that must disturb the process as little as possible keeps only the
 /// layout records (`arena,spare,capture,captured,view`). A trace so limited is no run
 /// `device-verify` can check.
-pub const RECORDS: &str = "EVOSERVE_MEMORY_TRACE_RECORDS";
+pub const RECORDS: &str = "HLSE_MEMORY_TRACE_RECORDS";
 
 /// A named range of memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -204,7 +204,7 @@ fn is_model_kind(kind: &str) -> bool {
     )
 }
 
-/// Whether this process writes a memory trace file (`EVOSERVE_MEMORY_TRACE`).
+/// Whether this process writes a memory trace file (`HLSE_MEMORY_TRACE`).
 pub fn enabled() -> bool {
     process().file_enabled
 }

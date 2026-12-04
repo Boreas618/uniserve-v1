@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use evoserve::mesh::Split;
+use hlse::mesh::Split;
 use nn::WeightLoader;
 use nn::weights::{Layout, PartBlock, WeightKey, WeightSource};
 use tensor::{DType, Shape, Tensor};
@@ -129,7 +129,7 @@ impl Files {
             // The drafter's component exists only as the deployment composes it: a model that
             // reads one of a deployment that states none, from a checkpoint that does not hold
             // the file either, is told which options state it.
-            if component == evoserve::checkpoint::DRAFTER && !self.root.join(path).is_file() {
+            if component == hlse::checkpoint::DRAFTER && !self.root.join(path).is_file() {
                 return Err(format!(
                     "reading {name}: the deployment states no drafter checkpoint \
                      (`speculative_config.model` or `speculative_config.model_dir`)"
@@ -205,8 +205,8 @@ pub(super) fn extents(checkpoint: &nn::Checkpoint, name: &str) -> Option<(Vec<us
 /// starts with, every part's name then naming a tensor of that component.
 pub(super) fn staged<'a>(
     checkpoint: &'a nn::Checkpoint,
-    parts: &[evoserve::base::Part],
-) -> Result<(&'a nn::Checkpoint, Vec<evoserve::base::Part>), String> {
+    parts: &[hlse::base::Part],
+) -> Result<(&'a nn::Checkpoint, Vec<hlse::base::Part>), String> {
     let (first, _) = parts.first().ok_or("a read of no parts")?;
     if holds_own(checkpoint, first) {
         return Ok((checkpoint, parts.to_vec()));
@@ -299,7 +299,7 @@ pub(super) fn shard(
     name: &str,
     dims: &[usize],
     (axis, split): (u32, Split),
-) -> Result<evoserve::base::Part, String> {
+) -> Result<hlse::base::Part, String> {
     let extent = dims
         .get(axis as usize)
         .ok_or_else(|| format!("a part of axis {axis} of `{name}`, of extents {dims:?}"))?;
@@ -353,7 +353,7 @@ pub(super) fn read_shard(
 /// and arranged in `layout`.
 pub(super) fn read_select(
     loader: &WeightLoader<'_>,
-    parts: &[evoserve::base::Part],
+    parts: &[hlse::base::Part],
     pinned: Option<DType>,
     (shape, layout): (&[usize], Layout),
 ) -> Result<(Tensor, WeightKey), String> {
@@ -500,7 +500,7 @@ type StoredBlocks = Vec<(String, PartBlock)>;
 /// No parts, a tensor `dims` knows nothing of, a part [`selected`] refuses, or parts whose
 /// axes after the first differ.
 pub(super) fn concatenated(
-    parts: &[evoserve::base::Part],
+    parts: &[hlse::base::Part],
     dims: impl Fn(&str) -> Option<Vec<usize>>,
 ) -> Result<(Vec<usize>, StoredBlocks), String> {
     let mut extents: Option<Vec<usize>> = None;

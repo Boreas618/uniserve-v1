@@ -71,11 +71,11 @@ from typing import Any
 
 import httpx
 import pytest
-from evoserve_testing import admin, chat, packages
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.packages import merged
-from evoserve_testing.servers import Server
+from hlse_testing import admin, chat, packages
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
+from hlse_testing.packages import merged
+from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -101,7 +101,7 @@ def crate(repository: Path, name: str) -> dict[str, Any]:
     main = repository / "tests" / "deployments" / name / "src" / "main.rs"
     return {
         "dependencies": {
-            "evoserve": {"path": str(repository / "sdk" / "evoserve")},
+            "hlse": {"path": str(repository / "sdk" / "hlse")},
             name: {"path": str(packages.package_dir(repository, name))},
         },
         "main": main.read_text(),
@@ -399,7 +399,7 @@ def test_deadline_rejects_a_waiting_request_past_its_deadline(
 
 def decoded_during_prefill(server: Server, records: int) -> dict[str, Any]:
     """How many tokens a decoding request generated while a prompt of
-    `records` records (:func:`evoserve_testing.chat.long_prompt`) waited for
+    `records` records (:func:`hlse_testing.chat.long_prompt`) waited for
     its first token, and the prompt's length in tokens.
     """  # noqa: D205
     decoding = Stream(
@@ -517,7 +517,7 @@ def two_replicas() -> dict[str, Any]:
     }
 
 
-ADMITTED = "evoserve_scheduler_admitted_requests_total"
+ADMITTED = "hlse_scheduler_admitted_requests_total"
 
 
 @pytest.mark.gpus(2)
@@ -557,7 +557,7 @@ def test_cache_aware_routes_a_repeated_prompt_to_the_replica_that_holds_it(
     assert all(tokens > 0 for tokens in cached), cached
 
 
-IMPORTS = "evoserve_request_imports_total"
+IMPORTS = "hlse_request_imports_total"
 
 
 @pytest.mark.gpus(2)
@@ -625,7 +625,7 @@ def test_pd_schedule_and_chunk_read_the_deployments_latencies(
         config,
         name=name,
         dependencies={
-            "evoserve": {"path": str(repository / "sdk" / "evoserve")},
+            "hlse": {"path": str(repository / "sdk" / "hlse")},
             name: {"path": str(packages.package_dir(repository, name))},
             "chunk": {"path": str(packages.package_dir(repository, "chunk"))},
         },
@@ -685,8 +685,8 @@ def test_speculation_grants_drafts_by_their_measured_acceptance(
         checkpoint="qwen3.6",
         speculative_config={"num_draft_tokens": drafts},
     )
-    rows = "evoserve_spec_verify_rows_total"
-    carried = "evoserve_spec_verify_draft_tokens_total"
+    rows = "hlse_spec_verify_rows_total"
+    carried = "hlse_spec_verify_draft_tokens_total"
     with deployments.serve(
         config, name="speculation", **crate(repository, "speculation")
     ) as server:
@@ -716,7 +716,7 @@ def test_speculation_grants_drafts_by_their_measured_acceptance(
     assert 1.0 < per_row <= drafts, per_row
 
 
-PREEMPTED = "evoserve_scheduler_preempted_requests_total"
+PREEMPTED = "hlse_scheduler_preempted_requests_total"
 
 
 #: The tokens each request of the reclaim case generates.
@@ -824,10 +824,10 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
 EXCESS_MAIN = """
 use std::num::NonZeroU32;
 
-use evoserve::decision::{Candidates, Pick};
-use evoserve::register;
-use evoserve::request::Request;
-use evoserve::schedule::{
+use hlse::decision::{Candidates, Pick};
+use hlse::register;
+use hlse::request::Request;
+use hlse::schedule::{
     Batch, Block, Budget, Group, Schedule, Shortage, Victim,
 };
 
@@ -909,7 +909,7 @@ REFUSED_PROMPTS = [
 ]
 
 #: The scheduler's count of answers the interface refused.
-REFUSALS = "evoserve_schedule_refusals_total"
+REFUSALS = "hlse_schedule_refusals_total"
 
 #: A refusal as the scheduler states its fault, its tokens, request and
 #: pending tokens captured, and the stall that follows.
@@ -939,7 +939,7 @@ def test_a_schedule_whose_answers_are_refused_gives_way_to_the_built_in_one(
     # The deployment starts on the built-in schedule, registered by its
     # module, which the update replaces.
     dependencies = {
-        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
+        "hlse": {"path": str(repository / "sdk" / "hlse")},
         "arrival": {
             "path": str(repository / "packages" / "schedules" / "arrival")
         },
@@ -1022,10 +1022,10 @@ def test_a_schedule_whose_answers_are_refused_gives_way_to_the_built_in_one(
 #: count of steps starts over.
 TRAP_MAIN = """
 use arrival::Arrival;
-use evoserve::decision::{Candidates, Pick};
-use evoserve::register;
-use evoserve::request::Request;
-use evoserve::schedule::{
+use hlse::decision::{Candidates, Pick};
+use hlse::register;
+use hlse::request::Request;
+use hlse::schedule::{
     Batch, Block, Budget, Group, Schedule, Shortage, Victim,
 };
 
@@ -1089,8 +1089,8 @@ TRAP_OUTPUT_TOKENS = 48
 
 #: The counters of a request's contexts computed again: the positions a
 #: resumed request reached and the positions it computed again.
-RESUMED = "evoserve_request_resumed_tokens_total"
-RECOMPUTED = "evoserve_request_recomputed_tokens_total"
+RESUMED = "hlse_request_resumed_tokens_total"
+RECOMPUTED = "hlse_request_recomputed_tokens_total"
 
 
 def test_a_schedule_that_traps_is_served_again_and_its_requests_go_on(
@@ -1105,7 +1105,7 @@ def test_a_schedule_that_traps_is_served_again_and_its_requests_go_on(
     near-tie otherwise, and no engine promises batch invariance.
     """  # noqa: D205
     dependencies = {
-        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
+        "hlse": {"path": str(repository / "sdk" / "hlse")},
         "arrival": {
             "path": str(repository / "packages" / "schedules" / "arrival")
         },

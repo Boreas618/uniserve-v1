@@ -15,8 +15,8 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use evoserve_core::machine::Machine;
-use evoserve_core::updater::{
+use hlse_core::machine::Machine;
+use hlse_core::updater::{
     ActiveModel, Claim, Command, ContinuationModel, CopySource, EngineCommand, EngineEvent,
     EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure, FailureKind, Input, KeepPrevious,
     KeepWeights, Node, Output, Program, ProgramModel, Publish, Relaunch, Restart, Revoke,

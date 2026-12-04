@@ -212,7 +212,7 @@ fn asserted_size(header: &str) -> Option<usize> {
 /// Scans every `.rs` file in `packages/kernels/builtin-kernels/src/` to verify:
 /// 1. Every `Source::Triton` references an existing `.py` file containing `def <kernel>(`.
 /// 2. Every `Source::Cuda` and `Source::CuteDsl` references existing files and its `build.py`
-///    either compiles a cubin (`cuda.cubin(`) or writes valid `metadata.json` (`evoserve_launch`)
+///    either compiles a cubin (`cuda.cubin(`) or writes valid `metadata.json` (`hlse_launch`)
 ///    whose struct size matches the generated C ABI header.
 /// 3. No `*_SOURCE` constant is dead/unused.
 #[test]
@@ -388,8 +388,8 @@ fn every_builtin_source_has_valid_triton_kernel_or_cuda_metadata() {
                         } else {
                             assert!(
                                 build_py.contains("metadata.json")
-                                    && build_py.contains("\"name\": \"evoserve_launch\""),
-                                "native build {} must write metadata.json with entry `evoserve_launch`",
+                                    && build_py.contains("\"name\": \"hlse_launch\""),
+                                "native build {} must write metadata.json with entry `hlse_launch`",
                                 build_py_path.display()
                             );
                             let (fields, size, error_len) =
@@ -407,7 +407,7 @@ fn every_builtin_source_has_valid_triton_kernel_or_cuda_metadata() {
                             assert_eq!(
                                 error_len,
                                 Some(512),
-                                "native metadata in {} must reserve EVOSERVE_MESSAGE (512) error bytes",
+                                "native metadata in {} must reserve HLSE_MESSAGE (512) error bytes",
                                 build_py_path.display()
                             );
                         }

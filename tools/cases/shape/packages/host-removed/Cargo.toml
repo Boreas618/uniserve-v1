@@ -8,9 +8,9 @@ publish = false
 [dependencies]
 chunk = { path = "../../../../../packages/controllers/chunk" }
 pd-schedule = { path = "../../../../../packages/schedules/pd-schedule" }
-evoserve = { path = "../../../../../sdk/evoserve" }
+hlse = { path = "../../../../../sdk/hlse" }
 
-[package.metadata.evoserve]
+[package.metadata.hlse]
 model = "Qwen/Qwen3.6-35B-A3B@345d467b117d1fd5eda9b879a5988de9ae5f47a7"
 served_model_name = "Qwen3.6-35B-A3B"
 max_model_len = 16384
@@ -19,17 +19,17 @@ max_running_requests = 256
 hosts = ["{primary_host}"]
 data_parallel_size = 4
 
-[package.metadata.evoserve.admin_config]
+[package.metadata.hlse.admin_config]
 host = "127.0.0.1"
 port = 18792
 join = 29711
 
-[package.metadata.evoserve.kv_cache_config]
+[package.metadata.hlse.kv_cache_config]
 # A decode group that queues a handoff's import past the lease would compute the prompt
 # again; vLLM's NIXL connector waits 480 s for a decode instance to read a prefill's blocks.
 lease = "300s"
 
-[package.metadata.evoserve.storage_config]
+[package.metadata.hlse.storage_config]
 # Each host's own calibration, measured there by tools/cases/shape/serve.sh.
 transfer_calibration = "{cases_state}/shape/transfer-calibration.json"
 # Every input of each host's buffer pool, replayed with its check after the run
@@ -38,32 +38,32 @@ transfer_calibration = "{cases_state}/shape/transfer-calibration.json"
 # and moves the runs before to the shared file system.
 buffer_pool_trace = "{cases_state}/shape/trace"
 
-[[package.metadata.evoserve.worker_groups]]
+[[package.metadata.hlse.worker_groups]]
 id = "model-0"
 ranks = ["{primary_host}/cuda:0"]
 queue_depth = 2
 
-[package.metadata.evoserve.worker_groups.blocks.model]
+[package.metadata.hlse.worker_groups.blocks.model]
 
-[[package.metadata.evoserve.worker_groups]]
+[[package.metadata.hlse.worker_groups]]
 id = "model-1"
 ranks = ["{primary_host}/cuda:1"]
 queue_depth = 2
 
-[package.metadata.evoserve.worker_groups.blocks.model]
+[package.metadata.hlse.worker_groups.blocks.model]
 
-[[package.metadata.evoserve.worker_groups]]
+[[package.metadata.hlse.worker_groups]]
 id = "model-2"
 ranks = ["{primary_host}/cuda:2"]
 queue_depth = 2
 
-[package.metadata.evoserve.worker_groups.blocks.model]
+[package.metadata.hlse.worker_groups.blocks.model]
 
-[[package.metadata.evoserve.worker_groups]]
+[[package.metadata.hlse.worker_groups]]
 id = "model-3"
 ranks = ["{primary_host}/cuda:3"]
 queue_depth = 2
 
-[package.metadata.evoserve.worker_groups.blocks.model]
+[package.metadata.hlse.worker_groups.blocks.model]
 
 [workspace]

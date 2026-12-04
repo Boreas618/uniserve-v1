@@ -16,10 +16,10 @@
 
 use std::cmp::Reverse;
 
-use evoserve::decision::Candidates;
-use evoserve::register;
-use evoserve::request::Request;
-use evoserve::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
+use hlse::decision::Candidates;
+use hlse::register;
+use hlse::request::Request;
+use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 
 /// Decodes first, prefill in chunks of `chunked_prefill_size` in what they leave.
 pub struct ChunkedPrefill;
@@ -72,9 +72,9 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::schedule::BlockId;
-    use evoserve::time::Instant;
-    use evoserve_testing::{Base, Record, budget};
+    use hlse::schedule::BlockId;
+    use hlse::time::Instant;
+    use hlse_testing::{Base, Record, budget};
 
     use super::*;
 

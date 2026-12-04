@@ -6,7 +6,7 @@ commit c77ff2e.
 
 import json
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -21,9 +21,9 @@ def compile(request):
         standard="c++20",
     )
     cuda.native(request, [unit])
-    # The call structure `evoserve_reindex_select_call`, in field order.
+    # The call structure `hlse_reindex_select_call`, in field order.
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "q_codes": "*u8",
             "q_scales": "*u8",

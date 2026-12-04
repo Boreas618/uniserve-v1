@@ -1,9 +1,9 @@
 """Shared TLA+ trace-alignment rendering, export, and TLC runner.
 
-Used by the `evoserve-core` trace-alignment scripts
+Used by the `hlse-core` trace-alignment scripts
 (`connections`, `requests`, `registry`, `context-layer`) to serialize TLA+
 values, generate `TraceRun.tla` and `TraceRun.cfg`, export fresh JSONL runs
-from `evoserve-core`, run TLC, classify positive/negative verdicts, and write
+from `hlse-core`, run TLC, classify positive/negative verdicts, and write
 `summary.json`.
 """
 
@@ -122,7 +122,7 @@ def export_traces(
     subdir: str,
     test_name: str,
 ) -> Path:
-    """Export fresh JSONL traces from `evoserve-core` into `trace_root`."""
+    """Export fresh JSONL traces from `hlse-core` into `trace_root`."""
     target = trace_root / subdir
     if target.is_dir():
         for stale in target.glob("*.jsonl"):
@@ -133,12 +133,12 @@ def export_traces(
     env.setdefault(
         "CARGO_TARGET_DIR", str(repo_root / "target" / "trace-align")
     )
-    env["EVOSERVE_TRACE_OUT"] = str(trace_root)
+    env["HLSE_TRACE_OUT"] = str(trace_root)
     cmd = [
         "cargo",
         "test",
         "-p",
-        "evoserve-core",
+        "hlse-core",
         "--test",
         "trace_alignment",
         test_name,
@@ -334,7 +334,7 @@ def run_cli(
     parser.add_argument(
         "--export",
         action="store_true",
-        help="Export fresh traces from evoserve-core first",
+        help="Export fresh traces from hlse-core first",
     )
     args = parser.parse_args()
 

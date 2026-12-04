@@ -1,7 +1,7 @@
 //! The values of a time series and their readings over a window, as the daemon's observation
 //! store keeps them (the `stats` table) and an engine keeps the deployment's series the daemon
 //! hands it (`request::wire::Series`): one implementation of the readings a program, the admin
-//! API and a package (`evoserve::stats::Window`) read.
+//! API and a package (`hlse::stats::Window`) read.
 
 use std::collections::BTreeMap;
 use std::fmt;

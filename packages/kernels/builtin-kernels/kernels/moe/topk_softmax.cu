@@ -4,7 +4,7 @@
 // optional renormalization.
 //
 // The operator `topk_softmax` documents the arithmetic, and the numbers are the
-// ones EvoServe's tensor composition defined. One warp owns one token and
+// ones HLSE's tensor composition defined. One warp owns one token and
 // reproduces that composition's FP32 arithmetic order:
 //
 // - softmax as PyTorch's warp softmax evaluates a row: lane l holds scores
@@ -25,12 +25,12 @@
 // Launches synchronize nothing, so CUDA graphs capture them.
 //
 // The module is a cubin: the kernel's constants define the expert count
-// (`EVOSERVE_EXPERTS`) and top-k width (`EVOSERVE_TOP`), from which the kernel
+// (`HLSE_EXPERTS`) and top-k width (`HLSE_TOP`), from which the kernel
 // derives the scores' per-lane iteration count (the expert count in whole
 // warps) and the butterfly width (the top-k width rounded up to a power of
-// two), and the warps of a block (`EVOSERVE_WARPS`), so the kernel reads its
+// two), and the warps of a block (`HLSE_WARPS`), so the kernel reads its
 // arguments in the launch's order and nothing else. A block of
-// `EVOSERVE_WARPS` warps routes as many tokens, which is the grid the launch
+// `HLSE_WARPS` warps routes as many tokens, which is the grid the launch
 // computes.
 
 #include <cuda_bf16.h>
@@ -41,14 +41,14 @@
 #include <climits>
 #include <cstdint>
 
-#if !defined(EVOSERVE_EXPERTS) || !defined(EVOSERVE_TOP) || !defined(EVOSERVE_WARPS)
-#error "the kernel's constants define EVOSERVE_EXPERTS, EVOSERVE_TOP and EVOSERVE_WARPS"
+#if !defined(HLSE_EXPERTS) || !defined(HLSE_TOP) || !defined(HLSE_WARPS)
+#error "the kernel's constants define HLSE_EXPERTS, HLSE_TOP and HLSE_WARPS"
 #endif
 
 namespace {
 
 constexpr int kWarp = 32;
-constexpr int kWarpsPerBlock = EVOSERVE_WARPS;
+constexpr int kWarpsPerBlock = HLSE_WARPS;
 
 /// The smallest power of two at or above `top`: the width of the butterfly
 /// that sums `top` picks.
@@ -59,15 +59,15 @@ constexpr int butterfly(int top) {
 }
 
 /// The scores a lane traverses: the expert count in whole warps.
-constexpr int kIterations = (EVOSERVE_EXPERTS + kWarp - 1) / kWarp;
-constexpr int kTop = butterfly(EVOSERVE_TOP);
+constexpr int kIterations = (HLSE_EXPERTS + kWarp - 1) / kWarp;
+constexpr int kTop = butterfly(HLSE_TOP);
 
 /// The 512-byte warp reads (32 lanes x 16 bytes) of a row's scores that the
 /// vectorized paths take: one for 256 experts, two for 512, and none for any
 /// other expert count, whose rows are read lane by lane.
-constexpr int kVecChunks = (EVOSERVE_EXPERTS == 256 && kIterations == 8)
+constexpr int kVecChunks = (HLSE_EXPERTS == 256 && kIterations == 8)
                                ? 1
-                               : ((EVOSERVE_EXPERTS == 512 && kIterations == 16) ? 2 : 0);
+                               : ((HLSE_EXPERTS == 512 && kIterations == 16) ? 2 : 0);
 
 /// The extent of a vectorized path's register array of `count` entries. The
 /// kernel is no template, so `if constexpr` discards neither of its branches:
@@ -123,7 +123,7 @@ __device__ __forceinline__ float ordered_u32_to_f32(uint32_t ord) {
 // the top-k width, the renormalize flag, the two outputs, the logical-to-physical
 // expert map (null for none), the count of live token rows (null: every row is
 // live) and the expert load the live rows' routes add into (null for none).
-extern "C" __global__ void evoserve_topk_softmax(const void* scores, int score_kind,
+extern "C" __global__ void hlse_topk_softmax(const void* scores, int score_kind,
                                                  int64_t row_stride, int rows, int experts,
                                                  int top, int renormalize, int32_t* ids,
                                                  float* weights, const int32_t* map,
@@ -135,7 +135,7 @@ extern "C" __global__ void evoserve_topk_softmax(const void* scores, int score_k
   // valid-looking ids; a wider top-k would read past the pick arrays. A cubin
   // has no error channel, so a mismatch traps and fails the launch loudly
   // rather than routing wrongly for the rest of the process's life.
-  if (experts != EVOSERVE_EXPERTS || top > EVOSERVE_TOP) {
+  if (experts != HLSE_EXPERTS || top > HLSE_TOP) {
     __trap();
   }
 

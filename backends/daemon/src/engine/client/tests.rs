@@ -1061,7 +1061,7 @@ fn an_engine_report_without_its_limits_capacity_or_whole_seeds_is_refused() {
 
 /// A media request of two image keyframes, which states no container of its own.
 fn keyframed() -> Request {
-    use evoserve::request::{Condition, Decode, Media, Role};
+    use hlse::request::{Condition, Decode, Media, Role};
 
     let condition = |role| Condition {
         role,

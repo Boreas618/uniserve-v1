@@ -2,8 +2,8 @@
 
 Qwen3.6-35B-A3B, whose vision tower is the Qwen3-VL tower
 (``packages/models/qwen3-vl``), serves chat requests with images on a host where
-the media component (``evoserve-media``, GPL-3.0-or-later) cannot be found: the
-deployment names it by ``EVOSERVE_MEDIA_BIN`` at a path that holds nothing,
+the media component (``hlse-media``, GPL-3.0-or-later) cannot be found: the
+deployment names it by ``HLSE_MEDIA_BIN`` at a path that holds nothing,
 which no other installation stands in for (docs/configuration.md, Media
 component), so any call that needed the component would fail the request. The
 engine probes and decodes each image in its own process (docs/configuration.md,
@@ -26,9 +26,9 @@ from typing import Any
 import httpx
 import numpy as np
 import pytest
-from evoserve_testing import chat
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
+from hlse_testing import chat
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
 from PIL import Image, ImageDraw
 
 pytestmark = [
@@ -116,9 +116,9 @@ def test_a_chat_deployment_reads_images_without_the_media_component(
     bmp = _encoded(picture, "BMP")
 
     # The component's path names nothing, so no installation of it is found.
-    absent = deployments.directory / "absent" / "evoserve-media"
+    absent = deployments.directory / "absent" / "hlse-media"
     with deployments.serve(
-        OPTIONS, name="images", variables={"EVOSERVE_MEDIA_BIN": str(absent)}
+        OPTIONS, name="images", variables={"HLSE_MEDIA_BIN": str(absent)}
     ) as server:
         responses = {
             name: chat.complete(server.base_url, _request(media_type, encoded))
@@ -168,4 +168,4 @@ def test_a_chat_deployment_reads_images_without_the_media_component(
         assert response.status_code == 400, response.text
         message = response.json()["error"]["message"]
         assert stated in message, message
-        assert "evoserve-media" not in message, message
+        assert "hlse-media" not in message, message

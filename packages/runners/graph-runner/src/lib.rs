@@ -1,7 +1,7 @@
 //! The built-in runner: what a deployment that registers no runner of its own is served by.
 //!
 //! [`BuiltInRunner::buckets`] plans the runners' shared bucket ladder
-//! ([`evoserve::runner::plan_buckets`]: the decode, verification and prefill sizes and the
+//! ([`hlse::runner::plan_buckets`]: the decode, verification and prefill sizes and the
 //! expert-parallel capacity classes, under `cuda_graph_config` and `moe_config.beside_rows`), the
 //! ladder every runner of the SDK plans, so an eager runner launches each step at the shape a
 //! graph of this runner replays. Every planned shape is captured once during `warm_up`, and each
@@ -14,17 +14,17 @@
 //! A member of an expert union exchanges every expert layer's routes with the other members. The
 //! runner cuts an expert-union decode or verification shape of at least [`SPLIT_ROWS`] rows (the
 //! package's parameter, [`register_split`]) into two microbatches
-//! (`evoserve::schedule::Bucket::microbatches`), which the base runs interleaved so that one
+//! (`hlse::schedule::Bucket::microbatches`), which the base runs interleaved so that one
 //! part's exchange overlaps the other's computation; every other shape runs whole. A small batch
 //! is not cut: halving it leaves too little computation to hide an exchange behind, and each
 //! part's kernels run at half the rows. The default is the threshold of vLLM's dual-batch overlap
 //! for a batch of decodes (`dbo_decode_token_threshold`, 32).
 
-use evoserve::Result;
-use evoserve::model::Batch;
-use evoserve::register;
-use evoserve::runner::{GraphRunner, Runner, options, plan_buckets};
-use evoserve::schedule::{Bucket, Budget};
+use hlse::Result;
+use hlse::model::Batch;
+use hlse::register;
+use hlse::runner::{GraphRunner, Runner, options, plan_buckets};
+use hlse::schedule::{Bucket, Budget};
 
 /// The fewest rows of an expert-union decode or verification shape the built-in runner cuts into
 /// two microbatches when the deployment registers it without a parameter ([`register`]): none

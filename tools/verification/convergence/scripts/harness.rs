@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use evoserve_core::machine::Machine;
-use evoserve_core::updater::{
+use hlse_core::machine::Machine;
+use hlse_core::updater::{
     EngineCommand, EngineEvent, EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure,
     FailureKind, Input, KeepPrevious, Node, Output, Scope, Stage, TargetLaunch, UpdateForm,
     UpdateSpec, Updater,
@@ -908,7 +908,7 @@ impl EpochEnv {
                 recompute: false,
                 drain_ms: 1000,
                 complete: false,
-                share: evoserve_core::updater::WHOLE,
+                share: hlse_core::updater::WHOLE,
                 relaunch: false,
                 target_layouts: vec!["B".to_owned()],
                 bystanders,
@@ -1717,7 +1717,7 @@ fn check_unproven_scenarios() {
                 recompute: false,
                 drain_ms: 1000,
                 complete: false,
-                share: evoserve_core::updater::WHOLE,
+                share: hlse_core::updater::WHOLE,
                 relaunch: false,
                 target_layouts: vec!["B".to_owned()],
                 bystanders: Vec::new(),

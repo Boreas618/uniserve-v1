@@ -3,14 +3,14 @@
 //! `Requests`, and `Contexts`, and the alignment of `Requests`, `Contexts` and `Scheduler`
 //! composed as `Serving` under a mixed serving load.
 //!
-//! Each machine's scenarios drive the real `evoserve-core` state machines across every
+//! Each machine's scenarios drive the real `hlse-core` state machines across every
 //! model action, boundary refusal, fault/recovery/rollback/unregister/exec/engine-loss/
 //! multi-group-move/window/snapshot path, verify Rust-side invariants and deterministic
 //! replay, and export both positive traces and tampered negative traces when
-//! `EVOSERVE_TRACE_OUT` is set for step-by-step TLC checking against `Registry.tla`,
+//! `HLSE_TRACE_OUT` is set for step-by-step TLC checking against `Registry.tla`,
 //! `Connections.tla`, `Requests.tla`, and `Contexts.tla`.
 
-// This test is the machines' harness, not a machine: it reads `EVOSERVE_TRACE_OUT` and writes the
+// This test is the machines' harness, not a machine: it reads `HLSE_TRACE_OUT` and writes the
 // traces it exports to files, which the core's own code may not do (`core/clippy.toml`).
 #![allow(
     clippy::disallowed_methods,
@@ -22,26 +22,26 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use evoserve_core::connections::{
+use hlse_core::connections::{
     ConnId, ConnState, Connections, Input as ConnInput, ListenerId, Output as ConnOutput, recorded,
 };
-use evoserve_core::contexts::{
+use hlse_core::contexts::{
     BlockKey, Cell, ContextDecl, Contexts, Input as CtxInput, KeyForm, Kind as CtxKind,
     Output as CtxOutput, RequestState,
 };
-use evoserve_core::fault::Fault;
-use evoserve_core::handles::{Access, Extent, Handle, Handles};
-use evoserve_core::harness::{self, Mutation};
-use evoserve_core::key::Key;
-use evoserve_core::ledger::Term;
-use evoserve_core::machine::{Machine, drain};
-use evoserve_core::registry::{Binding, Registry};
-use evoserve_core::requests::{
+use hlse_core::fault::Fault;
+use hlse_core::handles::{Access, Extent, Handle, Handles};
+use hlse_core::harness::{self, Mutation};
+use hlse_core::key::Key;
+use hlse_core::ledger::Term;
+use hlse_core::machine::{Machine, drain};
+use hlse_core::registry::{Binding, Registry};
+use hlse_core::requests::{
     Input as ReqInput, Output as ReqOutput, RankId, RecordState, Requests, Stop,
 };
 
 // ---------------------------------------------------------------------------
-// Dependency-free JSON encoder (evoserve-core has zero external dependencies).
+// Dependency-free JSON encoder (hlse-core has zero external dependencies).
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
@@ -146,7 +146,7 @@ impl Json {
 }
 
 fn write_jsonl(machine: &str, scenario: &str, lines: &[Json]) {
-    let Ok(root) = env::var("EVOSERVE_TRACE_OUT") else {
+    let Ok(root) = env::var("HLSE_TRACE_OUT") else {
         return;
     };
     let dir = PathBuf::from(root).join(machine);
@@ -180,7 +180,7 @@ fn mark_negative(mut lines: Vec<Json>, scenario: &str, reason: &str) -> Vec<Json
 }
 
 fn assert_dir_exists_if_exported(machine: &str) {
-    if let Ok(root) = env::var("EVOSERVE_TRACE_OUT") {
+    if let Ok(root) = env::var("HLSE_TRACE_OUT") {
         let dir = Path::new(&root).join(machine);
         assert!(dir.is_dir(), "expected trace directory {}", dir.display());
     }
@@ -360,7 +360,7 @@ fn registry_stacks(reg: &Registry<String>, paths: &[&str]) -> BTreeMap<String, V
     stacks
 }
 
-/// Coordinates real `evoserve_core::{Registry, Binding, Handles}` instances and emits
+/// Coordinates real `hlse_core::{Registry, Binding, Handles}` instances and emits
 /// step-by-step JSONL trace records matching `RegistryTrace.tla`.
 struct RegistryDriver {
     cfg: RegConfig,
@@ -1387,7 +1387,7 @@ fn export_registry_traces() {
 }
 
 // ===========================================================================
-// 2. CONNECTIONS (evoserve_core::Connections)
+// 2. CONNECTIONS (hlse_core::Connections)
 // ===========================================================================
 
 struct ConnectionsDriver {
@@ -2325,7 +2325,7 @@ fn export_connections_traces() {
 }
 
 // ===========================================================================
-// 3. REQUESTS (evoserve_core::Requests)
+// 3. REQUESTS (hlse_core::Requests)
 // ===========================================================================
 
 /// The stop facts of a record as `Requests.tla` states them (`StopRecs`).
@@ -3428,7 +3428,7 @@ fn export_requests_traces() {
 }
 
 // ===========================================================================
-// 4. CONTEXTS (evoserve_core::Contexts)
+// 4. CONTEXTS (hlse_core::Contexts)
 // ===========================================================================
 
 /// The model's sampler, `TNextToken` of `context-layer/scripts/trace.py`:
@@ -4924,8 +4924,8 @@ impl Choices {
 /// reclaimed), checking every machine's invariant and the agreements between them after every
 /// input, and returns the outputs, rendered, in order.
 fn serve_mixed_load(seed: u64) -> Vec<String> {
-    use evoserve_core::scheduler::Budget;
-    use evoserve_core::serving::{
+    use hlse_core::scheduler::Budget;
+    use hlse_core::serving::{
         Arrival, Input as ServInput, Output as ServOutput, RowOutcome, Serving,
     };
     use std::collections::VecDeque;
@@ -4944,7 +4944,7 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
     let mut choices = Choices(seed);
     let mut log = Vec::new();
     let mut inputs: VecDeque<ServInput> = VecDeque::new();
-    let mut launched: VecDeque<evoserve_core::serving::Launch> = VecDeque::new();
+    let mut launched: VecDeque<hlse_core::serving::Launch> = VecDeque::new();
     let mut next_id = 1_u64;
     let mut published = 0_usize;
 

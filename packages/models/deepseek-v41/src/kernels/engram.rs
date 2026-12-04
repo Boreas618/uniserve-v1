@@ -1,11 +1,11 @@
 //! Engram n-gram hashing, MXFP8 table lookup, side-stream prefetch + NVSwitch mailbox exchange,
 //! and signed-sqrt stream gating kernels.
 
-use evoserve::compute::{self, Arg, Grid, Source, Started, Value, collective};
-use evoserve::kernel::Kernel;
-use evoserve::mesh::Axis;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, register};
+use hlse::compute::{self, Arg, Grid, Source, Started, Value, collective};
+use hlse::kernel::Kernel;
+use hlse::mesh::Axis;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, register};
 
 use super::{HC_ROPE_QUANT_SM100, Param, is_sm100, launch, request_lanes, warps};
 
@@ -13,9 +13,9 @@ use super::{HC_ROPE_QUANT_SM100, Param, is_sm100, launch, request_lanes, warps};
 /// with NVSwitch tagged mailbox publish, and fused PDL mailbox-collect + signed-sqrt gate.
 const ENGRAM_OVERLAP_SM100: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("engram_overlap_build.py", "engram_overlap_build.py"),
-        evoserve::kernel_file!("engram_overlap_sm100.cu", "engram_overlap_sm100.cu"),
-        evoserve::kernel_file!("engram_hash.cuh", "engram_hash.cuh"),
+        hlse::kernel_file!("engram_overlap_build.py", "engram_overlap_build.py"),
+        hlse::kernel_file!("engram_overlap_sm100.cu", "engram_overlap_sm100.cu"),
+        hlse::kernel_file!("engram_hash.cuh", "engram_hash.cuh"),
     ],
     module: "engram_overlap_build",
 };

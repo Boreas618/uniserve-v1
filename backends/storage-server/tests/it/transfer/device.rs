@@ -224,7 +224,7 @@ fn a_server_naming_no_calibration_writes_the_host_record_on_idle_gpus_alone() {
     use storage_server::transfer::calibration::FORMAT;
 
     let directory = tempfile::tempdir().unwrap();
-    let record = directory.path().join("evoserve/transfer-calibration.json");
+    let record = directory.path().join("hlse/transfer-calibration.json");
     let settings = ::storage::Settings::default();
     assert_eq!(settings.server.transfer_calibration, None);
     let [device] = gpus::<1>();

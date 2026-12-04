@@ -2,7 +2,7 @@
 //! schedulers and a student's contract state. The family's fixed rules (its output clock, frame
 //! rule and latent compression) are the request module's ([`crate::request`]).
 
-use evoserve::prelude::*;
+use hlse::prelude::*;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 

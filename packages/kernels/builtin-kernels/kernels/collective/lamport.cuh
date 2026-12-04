@@ -18,7 +18,7 @@
 
 #include <cstdint>
 
-namespace evoserve::lamport {
+namespace hlse::lamport {
 
 // A key no `pack_argmax_key` returns: the largest ordered float (`+inf`, `0xFF800000`) keeps the
 // high 32 bits of every key strictly below `0xFFFFFFFF`.
@@ -140,4 +140,4 @@ __device__ __forceinline__ uint64_t poll_max(const uint64_t* lane0, int64_t lane
   return best;
 }
 
-}  // namespace evoserve::lamport
+}  // namespace hlse::lamport

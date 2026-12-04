@@ -1258,7 +1258,7 @@ impl Node {
         // refused.
         let mut refused: std::collections::HashMap<
             String,
-            (Option<u64>, evoserve::options::Options),
+            (Option<u64>, hlse::options::Options),
         > = std::collections::HashMap::new();
         loop {
             let proposal = tokio::select! {
@@ -1343,8 +1343,8 @@ impl Node {
     async fn submit_tuned(
         &self,
         controller: &str,
-        read: &evoserve::options::Options,
-        proposed: &evoserve::options::Options,
+        read: &hlse::options::Options,
+        proposed: &hlse::options::Options,
     ) -> Result<(), ()> {
         let next = (|| -> Result<(u64, Package)> {
             let current = self

@@ -8,11 +8,11 @@
 //!   `Arrival` is.
 
 use arrival::Arrival;
-use evoserve::decision::{Candidates, Pick};
-use evoserve::register;
-use evoserve::request::Request;
-use evoserve::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 use hierarchical::{DECODE, Division, Hierarchical, PREFILL};
+use hlse::decision::{Candidates, Pick};
+use hlse::register;
+use hlse::request::Request;
+use hlse::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 
 /// The request whose decision makes the decode child trap.
 const MARKED: u64 = 999;

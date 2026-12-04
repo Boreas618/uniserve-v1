@@ -2,7 +2,7 @@
 //
 // One gated delta + routed experts layer of a four-way tensor split as a chain of small kernels
 // linked by programmatic dependent launch: each kernel stages its weights before it waits for its
-// predecessor. The module's entry (`evoserve_launch`) launches the chain on the stream it is given;
+// predecessor. The module's entry (`hlse_launch`) launches the chain on the stream it is given;
 // its call structure is `gdn_layer.h`'s, the packed weights `weights.cuh`'s.
 #include "common.cuh"
 #include "gdn_layer.h"
@@ -41,7 +41,7 @@ constexpr int COMBINE_THREADS = 320;
 template <int G, bool First>
 __global__ void __launch_bounds__(COMBINE_THREADS, 2) k_combine(const __grid_constant__ CombineP p) {
 #if GDN_TARGET
-  EVOSERVE_PDL_CONSTANT(p, normw);  // a weight, read before the wait
+  HLSE_PDL_CONSTANT(p, normw);  // a weight, read before the wait
   extern __shared__ __align__(128) uint4 xbuf[];
   __shared__ float wsum[COMBINE_THREADS / 32][2];
   const int v = threadIdx.x, lane = v & 31, warp = v >> 5;
@@ -250,7 +250,7 @@ __device__ __forceinline__ int tile_rows(int rows, int tile) { return min(128, r
 
 __global__ void __launch_bounds__(G_THREADS, 1) k_gemm(const __grid_constant__ GemmP p) {
 #if GDN_TARGET
-  EVOSERVE_PDL_CONSTANT(p, A);  // a weight, read before the wait
+  HLSE_PDL_CONSTANT(p, A);  // a weight, read before the wait
   extern __shared__ __align__(128) uint8_t sm[];
   uint64_t* full = reinterpret_cast<uint64_t*>(sm);
   uint64_t* empty = full + G_NSLOT;
@@ -749,7 +749,7 @@ constexpr int UP_FR = 5;   // fused: items of the M operand a thread works out (
 template <bool Fuse>
 __device__ __forceinline__ void k_up_body(const UpP& p) {
 #if GDN_TARGET
-  EVOSERVE_PDL_CONSTANT(p, W);  // a weight, read before the wait
+  HLSE_PDL_CONSTANT(p, W);  // a weight, read before the wait
   extern __shared__ __align__(128) uint8_t sm[];
   uint64_t* full = reinterpret_cast<uint64_t*>(sm);        // [UP_MAXSLOT]
   uint64_t* empty = full + UP_MAXSLOT;                       // [UP_MAXSLOT]
@@ -1134,7 +1134,7 @@ __device__ __forceinline__ float gdn_reduce_f1(const GdnP& p, int tok, int g, in
 template <bool WriteMatrices>
 __global__ void __launch_bounds__(GD_THREADS, WriteMatrices ? 1 : 2) k_gdn(const __grid_constant__ GdnP p) {
 #if GDN_TARGET
-  EVOSERVE_PDL_CONSTANT(p, gnorm);  // a weight, read before the wait
+  HLSE_PDL_CONSTANT(p, gnorm);  // a weight, read before the wait
   extern __shared__ __align__(128) uint8_t gsm[];
   __shared__ uint64_t bar0;   // state (64 KB), conv window (2.3 KB), taps (6 KB)
   uint8_t* sst = gsm;
@@ -1903,7 +1903,7 @@ __device__ __forceinline__ void route_quant_block(const uint4 v0, const uint4 v1
 template <bool FuseSh>
 __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __grid_constant__ RouteP p) {
 #if GDN_TARGET
-  EVOSERVE_PDL_CONSTANT(p, scales);  // a weight, read before the wait
+  HLSE_PDL_CONSTANT(p, scales);  // a weight, read before the wait
   __shared__ float rbuf[7 * 128];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   trace_start(p.tr);
@@ -2656,7 +2656,7 @@ constexpr int CHAIN_SMEM_MAX = 192 * 1024, CHAIN_SMEM_DEF = 92 * 1024, UP_SMEM_M
 constexpr int64_t AR_BYTES = 2 * 4 * (int64_t)AR_SLOT;
 
 // A refusal: the message into the call's error buffer, a nonzero status.
-int32_t refuse(evoserve_gdn_layer_call* call, const char* message) {
+int32_t refuse(hlse_gdn_layer_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
 }
@@ -2710,7 +2710,7 @@ cudaError_t set_attributes() {
 int pow2_cols(int n) { int c = 32; while (c < n) c *= 2; return c; }
 
 struct Runner {
-  evoserve_gdn_layer_call* call;
+  hlse_gdn_layer_call* call;
   cudaStream_t s;
   const uint8_t* W;      // packed weights (weights.cuh)
   uint8_t* scr;          // main-chain scratch (common.cuh's kL)
@@ -3078,7 +3078,7 @@ struct Runner {
   }
 };
 
-int32_t run(evoserve_gdn_layer_call* call, cudaStream_t stream) {
+int32_t run(hlse_gdn_layer_call* call, cudaStream_t stream) {
   if (call->tokens < 1 || call->tokens > T_MAX) return refuse(call, "the layer chain takes 1 to 256 tokens a step");
   if (call->span < 1 || call->span > SPAN_MAX || call->requests * call->span != call->tokens)
     return refuse(call, "the layer chain takes requests of 1 to 4 positions each, every request the same");
@@ -3135,7 +3135,7 @@ int32_t run(evoserve_gdn_layer_call* call, cudaStream_t stream) {
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_gdn_layer_call* call, void* stream) {
+extern "C" int32_t hlse_launch(hlse_gdn_layer_call* call, void* stream) {
   if (call == nullptr) return 1;
   try {
     return run(call, static_cast<cudaStream_t>(stream));

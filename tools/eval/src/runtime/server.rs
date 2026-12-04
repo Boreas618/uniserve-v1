@@ -267,9 +267,7 @@ impl Deployment {
     ) -> Result<Self> {
         // A short directory under the system's temporary directory keeps the
         // services' Unix socket paths within the kernel's limit.
-        let runtime = tempfile::Builder::new()
-            .prefix("evoserve-eval-")
-            .tempdir()?;
+        let runtime = tempfile::Builder::new().prefix("hlse-eval-").tempdir()?;
         let mut deployment = Self {
             processes: processes
                 .into_iter()
@@ -397,7 +395,7 @@ impl Deployment {
         let runtime = self
             .runtime
             .as_ref()
-            .map(|runtime| runtime.path().join("evoserve"));
+            .map(|runtime| runtime.path().join("hlse"));
         deployment_pids(&roots, runtime.as_deref())
     }
 
@@ -412,7 +410,7 @@ impl Deployment {
         let runtime = self
             .runtime
             .as_ref()
-            .map(|runtime| runtime.path().join("evoserve"));
+            .map(|runtime| runtime.path().join("hlse"));
         move || deployment_pids(&roots, runtime.as_deref())
     }
 
@@ -430,7 +428,7 @@ impl Deployment {
         let Some(runtime) = self.runtime.take() else {
             return Ok(());
         };
-        let services = runtime.path().join("evoserve");
+        let services = runtime.path().join("hlse");
         let stopped = stop_services(&services);
         if let Some(first) = self.processes.first()
             && let Ok(entries) = std::fs::read_dir(&services)
@@ -456,7 +454,7 @@ impl Deployment {
                 let kept = first.log.with_file_name(format!("{stem}.{name}"));
                 if let Err(error) = std::fs::copy(&log, &kept) {
                     eprintln!(
-                        "evoserve-eval: keeping {} as {}: {error}",
+                        "hlse-eval: keeping {} as {}: {error}",
                         log.display(),
                         kept.display()
                     );

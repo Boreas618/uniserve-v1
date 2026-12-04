@@ -19,7 +19,7 @@ Covers all 17 hazards (18 rows) listed in `tools/verification/convergence/script
     - `MC_Revisions  StartNewest`       -> `ServesCurrent`
 
   Convergence engine/storage/daemon environment hazards (coupled with the real
-  compiled `evoserve_core::updater::Updater` + verbatim shipped guard verification
+  compiled `hlse_core::updater::Updater` + verbatim shipped guard verification
   in `backends/engine/src/`, `backends/daemon/src/`, `core/src/buffer_pool/`):
     - `MC_Generation PerRankSwitch`     -> `OneGeneration`
     - `MC_Generation RollbackPerRank`   -> `NoNewAfterRollback|OneGeneration`
@@ -650,7 +650,7 @@ def run_case(
                                 f"Mutation mismatch in temp {rel}: expected {mut.count}, found {cur.count(mut.old)}"
                             )
                         target_file.write_text(cur.replace(mut.old, mut.new, mut.count))
-                    core_rlib = tmp_path / "libevoserve_core.rlib"
+                    core_rlib = tmp_path / "libhlse_core.rlib"
                     res_lib = shared_hazards.compile_core_rlib(src_dir, core_rlib, deps_tuple)
                     if res_lib.returncode != 0:
                         return (
@@ -725,7 +725,7 @@ def main() -> int:
         base_path = Path(base_tmp)
         base_src = base_path / "src"
         shared_hazards.copy_core_subset(("updater",), base_src)
-        base_rlib = base_path / "libevoserve_core.rlib"
+        base_rlib = base_path / "libhlse_core.rlib"
         res_base_lib = shared_hazards.compile_core_rlib(base_src, base_rlib, deps_tuple)
         if res_base_lib.returncode != 0:
             print(

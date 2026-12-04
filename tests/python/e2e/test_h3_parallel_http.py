@@ -12,11 +12,11 @@ from typing import Any
 
 import httpx
 import pytest
-from evoserve_testing import admin, assets, client, media, packages
-from evoserve_testing.deployments import Deployments, two_hosts
-from evoserve_testing.packages import merged
-from evoserve_testing.remote import RemoteHost
-from evoserve_testing.servers import Server
+from hlse_testing import admin, assets, client, media, packages
+from hlse_testing.deployments import Deployments, two_hosts
+from hlse_testing.packages import merged
+from hlse_testing.remote import RemoteHost
+from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -286,7 +286,7 @@ def _disconnect(server: Server, payload: dict) -> None:
     while the engine generates it, as a client that goes away does.
 
     The engine announces no admission of a request, so the deployment's
-    in-flight count (``evoserve_requests_in_flight``) is read until it holds the
+    in-flight count (``hlse_requests_in_flight``) is read until it holds the
     request; the connection then closes before any response arrives.
     """  # noqa: D205
     address = urllib.parse.urlsplit(server.base_url)
@@ -302,9 +302,7 @@ def _disconnect(server: Server, payload: dict) -> None:
             lambda: (
                 sum(
                     sample.value
-                    for sample in admin.gauge(
-                        server, "evoserve_requests_in_flight"
-                    )
+                    for sample in admin.gauge(server, "hlse_requests_in_flight")
                 )
                 > 0
             ),

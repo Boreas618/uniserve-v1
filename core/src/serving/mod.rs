@@ -120,14 +120,14 @@
 //! A backend that forges the pool's answer to a reservation does not compile:
 //!
 //! ```compile_fail,E0451
-//! use evoserve_core::serving::Grown;
+//! use hlse_core::serving::Grown;
 //! let forged = Grown { request: 1, slot: 0, through: 4, placed: true };
 //! ```
 //!
 //! Nor does one that answers a question twice:
 //!
 //! ```compile_fail,E0382
-//! fn twice(next: evoserve_core::serving::Next) {
+//! fn twice(next: hlse_core::serving::Next) {
 //!     let _ = next.answer(None);
 //!     let _ = next.answer(None);
 //! }

@@ -6,7 +6,7 @@ version = 4
 name = "accept"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -39,7 +39,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "agreement"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -162,8 +162,8 @@ dependencies = [
 name = "arrival"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
  "serde",
 ]
 
@@ -248,8 +248,8 @@ dependencies = [
 name = "bands"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]
@@ -361,7 +361,7 @@ dependencies = [
 name = "builtin-kernels"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
 ]
 
@@ -422,8 +422,8 @@ checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
 name = "cache-aware"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]
@@ -499,8 +499,8 @@ dependencies = [
  "actson",
  "base64 0.22.1",
  "criterion",
- "evoserve",
  "expect-test",
+ "hlse",
  "indexmap 2.14.0",
  "itertools 0.14.0",
  "jsonschema",
@@ -530,15 +530,15 @@ dependencies = [
 name = "chunk"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]
 name = "chunked-gated-delta"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
 ]
 
@@ -546,15 +546,15 @@ dependencies = [
 name = "chunked-prefill"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]
 name = "chunked-rms-norm"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
 ]
 
@@ -677,8 +677,8 @@ name = "compile"
 version = "2.0.0"
 dependencies = [
  "anyhow",
- "evoserve",
  "getrandom 0.3.4",
+ "hlse",
  "ignore",
  "libc",
  "proto",
@@ -1043,9 +1043,9 @@ dependencies = [
  "bytes",
  "compile",
  "download",
- "evoserve",
- "evoserve-core",
  "futures",
+ "hlse",
+ "hlse-core",
  "humantime",
  "libc",
  "prost",
@@ -1157,8 +1157,8 @@ name = "deadline"
 version = "2.0.0"
 dependencies = [
  "arrival",
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]
@@ -1166,7 +1166,7 @@ name = "deepseek-v41"
 version = "2.0.0"
 dependencies = [
  "chat",
- "evoserve",
+ "hlse",
  "layers",
  "serde",
  "serde_json",
@@ -1248,8 +1248,8 @@ dependencies = [
 name = "disaggregation"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]
@@ -1325,8 +1325,8 @@ name = "dynamo"
 version = "2.0.0"
 dependencies = [
  "base64 0.22.1",
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
  "kv-events",
  "rmp-serde",
  "serde",
@@ -1388,9 +1388,9 @@ dependencies = [
  "clap",
  "compile",
  "crossbeam-channel",
- "evoserve",
- "evoserve-core",
  "half",
+ "hlse",
+ "hlse-core",
  "image",
  "indexmap 2.14.0",
  "libc",
@@ -1447,7 +1447,7 @@ name = "ergo"
 version = "2.0.0"
 dependencies = [
  "chat",
- "evoserve",
+ "hlse",
  "layers",
  "serde",
  "serde_json",
@@ -1508,109 +1508,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "evoserve"
-version = "2.0.0"
-dependencies = [
- "evoserve-core",
- "evoserve-identity",
- "evoserve-macros",
- "float8",
- "getrandom 0.3.4",
- "half",
- "postcard",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "evoserve-builtins"
-version = "2.0.0"
-dependencies = [
- "accept",
- "arrival",
- "builtin-kernels",
- "dynamo",
- "evoserve",
- "fused-layers",
- "graph-runner",
- "host-tier",
- "http-api",
- "kv-events",
- "openai",
- "qwen3",
- "qwen36",
- "qwen4-exp",
- "request-probes",
- "slab 2.0.0",
- "sql-query",
- "step-probes",
- "telemetry",
- "trial",
-]
-
-[[package]]
-name = "evoserve-cli"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "clap",
- "compile",
- "daemon",
- "engine",
- "mimalloc",
- "procfs",
- "proto",
- "rustix",
- "serde",
- "serde_json",
- "service",
- "storage",
- "storage-server",
- "tempfile",
- "testkit",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "evoserve-core"
-version = "2.0.0"
-dependencies = [
- "evoserve-core",
- "serde",
- "verus_builtin",
- "verus_builtin_macros",
- "vstd",
-]
-
-[[package]]
-name = "evoserve-identity"
-version = "2.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "sha2",
- "syn 2.0.118",
-]
-
-[[package]]
-name = "evoserve-macros"
-version = "2.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.118",
-]
-
-[[package]]
-name = "evoserve-testing"
-version = "2.0.0"
-dependencies = [
- "evoserve",
-]
-
-[[package]]
 name = "expect-test"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1624,7 +1521,7 @@ dependencies = [
 name = "f16-weights"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
 ]
 
@@ -1750,7 +1647,7 @@ dependencies = [
 name = "fused-layers"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
 ]
 
@@ -2056,7 +1953,7 @@ dependencies = [
 name = "graph-runner"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -2186,15 +2083,118 @@ dependencies = [
 name = "hierarchical"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "serde",
+]
+
+[[package]]
+name = "hlse"
+version = "2.0.0"
+dependencies = [
+ "float8",
+ "getrandom 0.3.4",
+ "half",
+ "hlse-core",
+ "hlse-identity",
+ "hlse-macros",
+ "postcard",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "hlse-builtins"
+version = "2.0.0"
+dependencies = [
+ "accept",
+ "arrival",
+ "builtin-kernels",
+ "dynamo",
+ "fused-layers",
+ "graph-runner",
+ "hlse",
+ "host-tier",
+ "http-api",
+ "kv-events",
+ "openai",
+ "qwen3",
+ "qwen36",
+ "qwen4-exp",
+ "request-probes",
+ "slab 2.0.0",
+ "sql-query",
+ "step-probes",
+ "telemetry",
+ "trial",
+]
+
+[[package]]
+name = "hlse-cli"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "compile",
+ "daemon",
+ "engine",
+ "mimalloc",
+ "procfs",
+ "proto",
+ "rustix",
+ "serde",
+ "serde_json",
+ "service",
+ "storage",
+ "storage-server",
+ "tempfile",
+ "testkit",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "hlse-core"
+version = "2.0.0"
+dependencies = [
+ "hlse-core",
+ "serde",
+ "verus_builtin",
+ "verus_builtin_macros",
+ "vstd",
+]
+
+[[package]]
+name = "hlse-identity"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "sha2",
+ "syn 2.0.118",
+]
+
+[[package]]
+name = "hlse-macros"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
+name = "hlse-testing"
+version = "2.0.0"
+dependencies = [
+ "hlse",
 ]
 
 [[package]]
 name = "host-tier"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -2211,8 +2211,8 @@ dependencies = [
 name = "http-api"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-core",
+ "hlse",
+ "hlse-core",
  "openai",
  "serde_json",
 ]
@@ -2673,7 +2673,7 @@ dependencies = [
 name = "kv-events"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "rmp",
  "serde",
  "serde_json",
@@ -2684,7 +2684,7 @@ dependencies = [
 name = "latency"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "request-probes",
  "step-probes",
 ]
@@ -2693,7 +2693,7 @@ dependencies = [
 name = "layers"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "serde",
  "serde_json",
 ]
@@ -2702,8 +2702,8 @@ dependencies = [
 name = "layout"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]
@@ -3056,8 +3056,8 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 name = "minimax-h3"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
  "layers",
  "qwen3-vl",
  "serde",
@@ -3090,7 +3090,7 @@ dependencies = [
 name = "mock"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
 ]
 
@@ -3163,8 +3163,8 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 name = "nn"
 version = "2.0.0"
 dependencies = [
- "evoserve",
  "half",
+ "hlse",
  "nn-testing",
  "ops",
  "proto",
@@ -3394,7 +3394,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 name = "openai"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "serde",
  "serde_json",
 ]
@@ -3405,9 +3405,9 @@ version = "2.0.0"
 dependencies = [
  "cbindgen",
  "compile",
- "evoserve",
  "expect-test",
  "half",
+ "hlse",
  "ops-derive",
  "platform",
  "proto",
@@ -3453,7 +3453,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 name = "ownership-defects"
 version = "2.0.0"
 dependencies = [
- "evoserve-core",
+ "hlse-core",
 ]
 
 [[package]]
@@ -3521,8 +3521,8 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 name = "pd-schedule"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]
@@ -3559,7 +3559,7 @@ name = "platform"
 version = "2.0.0"
 dependencies = [
  "bindgen",
- "evoserve-core",
+ "hlse-core",
  "libc",
  "libloading",
  "object",
@@ -3656,8 +3656,8 @@ dependencies = [
 name = "prefill-share"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]
@@ -3674,8 +3674,8 @@ dependencies = [
 name = "priority"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]
@@ -3793,7 +3793,7 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "bitflags",
- "evoserve",
+ "hlse",
  "humantime",
  "prost",
  "prost-build",
@@ -3975,7 +3975,7 @@ name = "qwen3"
 version = "2.0.0"
 dependencies = [
  "chat",
- "evoserve",
+ "hlse",
  "layers",
  "serde",
 ]
@@ -3985,7 +3985,7 @@ name = "qwen3-vl"
 version = "2.0.0"
 dependencies = [
  "chat",
- "evoserve",
+ "hlse",
  "layers",
  "serde",
  "serde_json",
@@ -3996,7 +3996,7 @@ dependencies = [
 name = "qwen36"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
  "qwen3-vl",
  "serde",
@@ -4006,7 +4006,7 @@ dependencies = [
 name = "qwen4-exp"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
  "qwen3-vl",
  "serde",
@@ -4103,8 +4103,8 @@ checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
 name = "reclaim"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]
@@ -4214,8 +4214,8 @@ version = "2.0.0"
 dependencies = [
  "agreement",
  "compile",
- "evoserve",
- "evoserve-core",
+ "hlse",
+ "hlse-core",
  "latency",
  "postcard",
  "rayon",
@@ -4238,15 +4238,15 @@ name = "registry-composition"
 version = "2.0.0"
 dependencies = [
  "arrival",
- "evoserve",
  "hierarchical",
+ "hlse",
 ]
 
 [[package]]
 name = "registry-deployment"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
  "serde_json",
 ]
@@ -4255,7 +4255,7 @@ dependencies = [
 name = "request-probes"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -4694,8 +4694,8 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 name = "shortest-first"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]
@@ -4724,8 +4724,8 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 name = "slab"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]
@@ -4779,8 +4779,8 @@ dependencies = [
 name = "speculation"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]
@@ -4814,9 +4814,9 @@ dependencies = [
 name = "sql-query"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
  "form_urlencoded",
+ "hlse",
+ "hlse-testing",
  "serde",
  "serde_json",
 ]
@@ -4849,7 +4849,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 name = "step-probes"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -4858,8 +4858,8 @@ version = "2.0.0"
 dependencies = [
  "bitflags",
  "crossbeam-utils",
- "evoserve",
- "evoserve-core",
+ "hlse",
+ "hlse-core",
  "rmp-serde",
  "rustix",
  "serde",
@@ -4879,8 +4879,8 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "clap",
- "evoserve",
- "evoserve-core",
+ "hlse",
+ "hlse-core",
  "libc",
  "libloading",
  "mooncake_store",
@@ -5042,8 +5042,8 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 name = "telemetry"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
  "serde",
  "serde_json",
 ]
@@ -5098,9 +5098,9 @@ dependencies = [
  "compile",
  "crossbeam-channel",
  "engine",
- "evoserve",
- "evoserve-core",
- "evoserve-testing",
+ "hlse",
+ "hlse-core",
+ "hlse-testing",
  "media",
  "nn",
  "nn-testing",
@@ -5126,7 +5126,7 @@ dependencies = [
 name = "testkit-deployment"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -5549,8 +5549,8 @@ dependencies = [
 name = "trial"
 version = "2.0.0"
 dependencies = [
- "evoserve",
- "evoserve-testing",
+ "hlse",
+ "hlse-testing",
 ]
 
 [[package]]

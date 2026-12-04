@@ -16,9 +16,9 @@
 //! operation for operation, in `f64` where they compute in Python floats, so that every rounding
 //! lands on the same side.
 
-use evoserve::checkpoint::Checkpoint;
-use evoserve::processor::{Input, Refusal};
-use evoserve::{Error, Result as SdkResult};
+use hlse::checkpoint::Checkpoint;
+use hlse::processor::{Input, Refusal};
+use hlse::{Error, Result as SdkResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -390,7 +390,7 @@ impl ImageRules {
     }
 
     /// Sizes each image input by its displayed dimensions, which the base's media backend
-    /// probes from the client's bytes (`evoserve::media::probe`): the rows its block takes
+    /// probes from the client's bytes (`hlse::media::probe`): the rows its block takes
     /// ([`Input::tokens`]) and the positions the text after it skips ([`Input::positions`]).
     /// The bytes stay the client's; the model's `encode` resizes and patches the frame the base
     /// decodes from them.
@@ -402,7 +402,7 @@ impl ImageRules {
     pub fn size(&self, inputs: &mut [Input]) -> Result<(), Refusal> {
         for input in inputs {
             let refused = |message: String| Refusal::of("messages", message);
-            let probed = evoserve::media::probe("image", &input.bytes)
+            let probed = hlse::media::probe("image", &input.bytes)
                 .map_err(|error| refused(format!("an image cannot be read: {error}")))?;
             let (width, height) = probed_size(&probed).map_err(refused)?;
             let block = self
@@ -454,8 +454,8 @@ fn probed_size(probed: &[u8]) -> Result<(u32, u32), String> {
 pub fn render(
     chat: &chat::Chat,
     images: Option<&ImageRules>,
-    messages: &evoserve::processor::Messages,
-) -> Result<evoserve::processor::Prompt, Refusal> {
+    messages: &hlse::processor::Messages,
+) -> Result<hlse::processor::Prompt, Refusal> {
     let mut prompt = chat.render(messages)?;
     if !prompt.inputs.is_empty() {
         let images = images
@@ -487,7 +487,7 @@ pub struct QwenProcessor<M> {
     model: std::marker::PhantomData<fn() -> M>,
 }
 
-impl<M: Modalities + 'static> evoserve::processor::Processor for QwenProcessor<M> {
+impl<M: Modalities + 'static> hlse::processor::Processor for QwenProcessor<M> {
     /// # Errors
     ///
     /// A chat template the chat renderer refuses, and for a model that encodes images, a
@@ -520,12 +520,12 @@ impl<M: Modalities + 'static> evoserve::processor::Processor for QwenProcessor<M
 
     fn render(
         &self,
-        messages: &evoserve::processor::Messages,
-    ) -> Result<evoserve::processor::Prompt, Refusal> {
+        messages: &hlse::processor::Messages,
+    ) -> Result<hlse::processor::Prompt, Refusal> {
         render(&self.chat, self.images.as_ref(), messages)
     }
 
-    fn parse(&self, completion: &evoserve::processor::Completion) -> SdkResult<Vec<u8>> {
+    fn parse(&self, completion: &hlse::processor::Completion) -> SdkResult<Vec<u8>> {
         self.chat.parse(completion)
     }
 
@@ -818,7 +818,7 @@ mod tests {
     /// it states the size of the image whose bytes are `width:height`, and refuses any other.
     struct Probe;
 
-    impl evoserve::objects::MediaObject for Probe {
+    impl hlse::objects::MediaObject for Probe {
         fn decode_image(&self, _bytes: &[u8]) -> SdkResult<(u32, u32, Vec<u8>)> {
             Err(Error::new("a processor probes images, it decodes none"))
         }
@@ -901,7 +901,7 @@ mod tests {
     /// Serves the base's `Media` object to a package's call on the test thread.
     struct Media;
 
-    impl evoserve::base::test_objects::Dispatcher for Media {
+    impl hlse::base::test_objects::Dispatcher for Media {
         fn call(
             &mut self,
             _handle: u32,
@@ -909,10 +909,10 @@ mod tests {
             method: u32,
             input: &[u8],
         ) -> SdkResult<Vec<u8>> {
-            use evoserve::interface::Interface;
+            use hlse::interface::Interface;
             assert_eq!(interface, "Media");
-            let mut probe: Box<dyn evoserve::objects::MediaObject> = Box::new(Probe);
-            <dyn evoserve::objects::MediaObject as Interface>::dispatch(&mut *probe, method, input)
+            let mut probe: Box<dyn hlse::objects::MediaObject> = Box::new(Probe);
+            <dyn hlse::objects::MediaObject as Interface>::dispatch(&mut *probe, method, input)
         }
 
         fn startup(&mut self, interface: &str) -> SdkResult<u32> {
@@ -944,13 +944,13 @@ mod tests {
             formats,
             Some(TEMPLATE.to_owned()),
             None,
-            evoserve::processor::ChatOptions::default(),
+            hlse::processor::ChatOptions::default(),
         )
         .expect("a template")
     }
 
     /// A user message of `parts`, each an image of the base64 `bytes` or a text.
-    fn conversation(parts: &[(&str, &str)]) -> evoserve::processor::Messages {
+    fn conversation(parts: &[(&str, &str)]) -> hlse::processor::Messages {
         let content: Vec<serde_json::Value> = parts
             .iter()
             .map(|(kind, value)| match *kind {
@@ -960,18 +960,17 @@ mod tests {
             })
             .collect();
         let messages = serde_json::json!({"messages": [{"role": "user", "content": content}]});
-        evoserve::processor::Messages::new(messages.to_string().into_bytes())
+        hlse::processor::Messages::new(messages.to_string().into_bytes())
     }
 
     /// `messages` rendered with the base's media object on the test thread.
     fn rendered(
         images: Option<&ImageRules>,
-        messages: &evoserve::processor::Messages,
-    ) -> Result<evoserve::processor::Prompt, Refusal> {
+        messages: &hlse::processor::Messages,
+    ) -> Result<hlse::processor::Prompt, Refusal> {
         let chat = chat();
-        let (_, prompt) = evoserve::base::test_objects::scope(Box::new(Media), || {
-            render(&chat, images, messages)
-        });
+        let (_, prompt) =
+            hlse::base::test_objects::scope(Box::new(Media), || render(&chat, images, messages));
         prompt
     }
 
@@ -999,7 +998,7 @@ mod tests {
             prompt.pieces,
             // The template's text, one piece; its last newline is dropped, as Jinja drops it by
             // default.
-            [evoserve::processor::Piece::Markup(format!(
+            [hlse::processor::Piece::Markup(format!(
                 "<|im_start|>user\n{markup}and{markup}what differs?<|im_end|>\n<|im_start|>assistant"
             ))]
         );
@@ -1084,7 +1083,7 @@ mod tests {
         image: Option<&'static str>,
     }
 
-    impl evoserve::objects::CheckpointObject for Files {
+    impl hlse::objects::CheckpointObject for Files {
         fn file(&self, name: &str) -> SdkResult<Vec<u8>> {
             match (name, self.image) {
                 ("chat_template.jinja", _) => Ok(TEMPLATE.as_bytes().to_vec()),
@@ -1101,24 +1100,24 @@ mod tests {
             &self,
             _name: &str,
             _axis: u32,
-            _split: evoserve::mesh::Split,
+            _split: hlse::mesh::Split,
             _dtype: u32,
-            _layout: evoserve::checkpoint::Layout,
+            _layout: hlse::checkpoint::Layout,
         ) -> SdkResult<u32> {
             Err(Error::new("a processor reads no tensor"))
         }
 
         fn select(
             &self,
-            _parts: &[evoserve::abi::Part],
+            _parts: &[hlse::abi::Part],
             _shape: &[u64],
             _dtype: u32,
-            _layout: evoserve::checkpoint::Layout,
+            _layout: hlse::checkpoint::Layout,
         ) -> SdkResult<u32> {
             Err(Error::new("a processor reads no tensor"))
         }
 
-        fn mesh(&self, _block: &str) -> SdkResult<evoserve::mesh::DeviceMesh> {
+        fn mesh(&self, _block: &str) -> SdkResult<hlse::mesh::DeviceMesh> {
             Err(Error::new("a processor is placed in no block"))
         }
 
@@ -1130,12 +1129,12 @@ mod tests {
             0
         }
 
-        fn acceptance(&self) -> evoserve::progress::Acceptance {
-            evoserve::progress::Acceptance::default()
+        fn acceptance(&self) -> hlse::progress::Acceptance {
+            hlse::progress::Acceptance::default()
         }
 
-        fn chat(&self) -> SdkResult<evoserve::processor::ChatOptions> {
-            Ok(evoserve::processor::ChatOptions::default())
+        fn chat(&self) -> SdkResult<hlse::processor::ChatOptions> {
+            Ok(hlse::processor::ChatOptions::default())
         }
     }
 
@@ -1143,7 +1142,7 @@ mod tests {
     /// 7, and the media probe.
     struct Lent(Files);
 
-    impl evoserve::base::test_objects::Dispatcher for Lent {
+    impl hlse::base::test_objects::Dispatcher for Lent {
         fn call(
             &mut self,
             handle: u32,
@@ -1151,8 +1150,8 @@ mod tests {
             method: u32,
             input: &[u8],
         ) -> SdkResult<Vec<u8>> {
-            use evoserve::interface::Interface;
-            use evoserve::objects::CheckpointObject;
+            use hlse::interface::Interface;
+            use hlse::objects::CheckpointObject;
 
             match interface {
                 "Checkpoint" => {
@@ -1191,13 +1190,13 @@ mod tests {
     /// what it renders of `messages`.
     fn processed<M: Modalities + 'static>(
         image: Option<&'static str>,
-        messages: &evoserve::processor::Messages,
-    ) -> SdkResult<Result<evoserve::processor::Prompt, Refusal>> {
-        use evoserve::processor::Processor;
+        messages: &hlse::processor::Messages,
+    ) -> SdkResult<Result<hlse::processor::Prompt, Refusal>> {
+        use hlse::processor::Processor;
 
         let (_, processed) =
-            evoserve::base::test_objects::scope(Box::new(Lent(Files { image })), || {
-                evoserve::checkpoint::lend_checkpoint(7, |checkpoint| {
+            hlse::base::test_objects::scope(Box::new(Lent(Files { image })), || {
+                hlse::checkpoint::lend_checkpoint(7, |checkpoint| {
                     let processor = QwenProcessor::<M>::open(checkpoint)?;
                     Ok(processor.render(messages))
                 })

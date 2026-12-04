@@ -1,8 +1,8 @@
 #!/bin/bash
 # Prepares the tree under test of the case studies: `tree.sh [COMMIT]` (default HEAD) exports the
-# commit to $EVOSERVE_CASES_WORK/trees/<sha>/, builds its `evoserve` (target/release/evoserve), builds
+# commit to $HLSE_CASES_WORK/trees/<sha>/, builds its `hlse` (target/release/hlse), builds
 # the executable of case 3's change 12 (the same commit with the storage protocol's newest version
-# raised by one, target/raised/release/evoserve, from the copy <sha>-raised/), and writes the
+# raised by one, target/raised/release/hlse, from the copy <sha>-raised/), and writes the
 # packages and profiles of cases 3, 4 and 5 inside the export (each case's packages.py and
 # profiles.py, whose paths name the export). Prints the export's path on its last line.
 #
@@ -11,8 +11,8 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 export PATH
-REPO=$EVOSERVE_ROOT
-CASES=$EVOSERVE_CASES_WORK
+REPO=$HLSE_ROOT
+CASES=$HLSE_CASES_WORK
 export CARGO_BUILD_JOBS=48 MAX_JOBS=16 TMPDIR=$CASES/tmp/tree-$(hostname)
 mkdir -p "$TMPDIR"
 
@@ -21,7 +21,7 @@ tree=$CASES/trees/$sha
 raised=$CASES/trees/$sha-raised
 
 # The export: the commit's files only, so uncommitted edits of the shared checkout stay out.
-if [ ! -x "$tree/target/release/evoserve" ]; then
+if [ ! -x "$tree/target/release/hlse" ]; then
   rm -rf "$tree" "$raised"
   mkdir -p "$tree"
   git -C "$REPO" archive "$sha" | tar -x -C "$tree"
@@ -35,11 +35,11 @@ if [ ! -x "$tree/target/release/evoserve" ]; then
   sed -i "s/$version/\1\2, $((newest + 1)))/" "$protocol"
 
   # The two builds run one after the other: each takes about 60 GB of host memory at -j 48.
-  (cd "$tree" && CARGO_TARGET_DIR=$tree/target cargo build --release -p evoserve-cli -p eval > build.log 2>&1)
-  (cd "$raised" && CARGO_TARGET_DIR=$tree/target/raised cargo build --release -p evoserve-cli > build.log 2>&1)
-  # Keep the cases runner's shared evoserve-eval binary in sync with the tree under test.
+  (cd "$tree" && CARGO_TARGET_DIR=$tree/target cargo build --release -p hlse-cli -p eval > build.log 2>&1)
+  (cd "$raised" && CARGO_TARGET_DIR=$tree/target/raised cargo build --release -p hlse-cli > build.log 2>&1)
+  # Keep the cases runner's shared hlse-eval binary in sync with the tree under test.
   mkdir -p "$CASES/cargo/release"
-  cp -f "$tree/target/release/evoserve-eval" "$CASES/cargo/release/evoserve-eval"
+  cp -f "$tree/target/release/hlse-eval" "$CASES/cargo/release/hlse-eval"
 fi
 
 # The packages and profiles of all five cases, inside the export.

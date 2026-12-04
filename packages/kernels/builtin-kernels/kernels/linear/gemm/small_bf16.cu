@@ -20,7 +20,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 namespace {
 
@@ -196,7 +196,7 @@ __device__ __forceinline__ void gemv_bf16_impl(
     int64_t out_stride,
     float alpha) {
     // The weight, a model parameter no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(weight);
+    HLSE_PDL_CONSTANT(weight);
     static_assert(kM == 0 || kM == 1 || kM == 4, "kM must be 0, 1, or 4");
     static_assert(
         kRowsPerCta == 1 || kRowsPerCta == 2 || kRowsPerCta == 4,
@@ -429,7 +429,7 @@ __device__ __forceinline__ void gemm_lowm8_bf16_impl(
     int64_t out_stride,
     float alpha) {
     // The weight, a model parameter no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(weight);
+    HLSE_PDL_CONSTANT(weight);
     if (m <= 0 || n <= 0 || k <= 0) {
         return;
     }
@@ -579,19 +579,19 @@ __device__ __forceinline__ void gemm_lowm8_bf16_impl(
             input, weight, out, m, n, k, in_stride, w_stride, out_stride, alpha);               \
     }
 
-DEFINE_GEMV_KERNEL(evoserve_gemv_bf16_m1_r1, 1, 1)
-DEFINE_GEMV_KERNEL(evoserve_gemv_bf16_m1_r2, 1, 2)
-DEFINE_GEMV_KERNEL(evoserve_gemv_bf16_m1_r4, 1, 4)
-DEFINE_GEMV_KERNEL(evoserve_gemv_bf16_m4_r1, 4, 1)
-DEFINE_GEMV_KERNEL(evoserve_gemv_bf16_m4_r2, 4, 2)
-DEFINE_GEMV_KERNEL(evoserve_gemv_bf16_m4_r4, 4, 4)
-DEFINE_GEMV_KERNEL(evoserve_gemv_bf16_m8_r1, 0, 1)
-DEFINE_GEMV_KERNEL(evoserve_gemv_bf16_m8_r2, 0, 2)
-DEFINE_GEMV_KERNEL(evoserve_gemv_bf16_m8_r4, 0, 4)
+DEFINE_GEMV_KERNEL(hlse_gemv_bf16_m1_r1, 1, 1)
+DEFINE_GEMV_KERNEL(hlse_gemv_bf16_m1_r2, 1, 2)
+DEFINE_GEMV_KERNEL(hlse_gemv_bf16_m1_r4, 1, 4)
+DEFINE_GEMV_KERNEL(hlse_gemv_bf16_m4_r1, 4, 1)
+DEFINE_GEMV_KERNEL(hlse_gemv_bf16_m4_r2, 4, 2)
+DEFINE_GEMV_KERNEL(hlse_gemv_bf16_m4_r4, 4, 4)
+DEFINE_GEMV_KERNEL(hlse_gemv_bf16_m8_r1, 0, 1)
+DEFINE_GEMV_KERNEL(hlse_gemv_bf16_m8_r2, 0, 2)
+DEFINE_GEMV_KERNEL(hlse_gemv_bf16_m8_r4, 0, 4)
 
 #undef DEFINE_GEMV_KERNEL
 
-extern "C" __global__ void __launch_bounds__(256, 4) evoserve_gemm_bf16_m8_kw8(
+extern "C" __global__ void __launch_bounds__(256, 4) hlse_gemm_bf16_m8_kw8(
     const __nv_bfloat16* input,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ out,
@@ -605,7 +605,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) evoserve_gemm_bf16_m8_kw8(
     gemm_lowm8_bf16_impl<8>(input, weight, out, m, n, k, in_stride, w_stride, out_stride, alpha);
 }
 
-extern "C" __global__ void __launch_bounds__(512, 2) evoserve_gemm_bf16_m8_kw16(
+extern "C" __global__ void __launch_bounds__(512, 2) hlse_gemm_bf16_m8_kw16(
     const __nv_bfloat16* input,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ out,

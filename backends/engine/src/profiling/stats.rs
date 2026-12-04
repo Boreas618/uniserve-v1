@@ -1,5 +1,5 @@
 //! What every package of the engine process reads and writes of the deployment's metrics
-//! (`evoserve::stats`): the deployment's time series, which the leader daemon hands the process
+//! (`hlse::stats`): the deployment's time series, which the leader daemon hands the process
 //! ([`feed`]), and the metrics its packages write, which leave with the next statistics of a
 //! scheduler ([`take`]) for the daemon's observation store.
 //!
@@ -196,14 +196,14 @@ const DROPS_LOGGED: Duration = Duration::from_secs(10);
 /// The probe spans the process dropped: step spans beyond the probe thread's step lane
 /// (`crate::probes`), and spans closed before a probe runtime loaded.
 pub(crate) static SPANS_DROPPED: Dropped = Dropped::new(
-    "evoserve_probe_spans_dropped_total",
+    "hlse_probe_spans_dropped_total",
     "the probe thread is behind: probe spans were dropped",
 );
 
 /// The metric values the process dropped: values written beyond [`WRITTEN`] while no report
 /// took them.
 pub(crate) static VALUES_DROPPED: Dropped = Dropped::new(
-    "evoserve_metric_values_dropped_total",
+    "hlse_metric_values_dropped_total",
     "no report took the packages' metrics: metric values were dropped",
 );
 

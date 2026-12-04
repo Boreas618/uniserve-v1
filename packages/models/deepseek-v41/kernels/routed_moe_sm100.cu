@@ -5,10 +5,10 @@
 // rows, `routed_route_wide.cu` above), GEMM1 (`routed_gemm1.cu`) and the pipelined GEMM2 at 96
 // registers (`routed_gemm2_pipe.cu`), launched back to back on one stream with programmatic
 // dependent launch, as upstream's `RoutedExpertGemm.__call__` launches them. The tensor maps are
-// those of `routed_expert_gemm.py` bound to EvoServe's weight layouts (each kernel's header
+// those of `routed_expert_gemm.py` bound to HLSE's weight layouts (each kernel's header
 // states its layout).
 //
-// Operands (`evoserve_routed_experts_call`):
+// Operands (`hlse_routed_experts_call`):
 // - `codes` `[tokens, 5120]` FP8 E4M3 and `scales` `[tokens, 160]` UE8M0: the MXFP8 input.
 // - `routes` `[tokens, 2 * top]` I32: each token's experts, then its weights' FP32 bits.
 // - `w13` `[held, 1152, 2560]` FP4 (w1 rows, then w3 rows) and `w13_scales` `[held, 9, 40, 512]`
@@ -33,7 +33,7 @@
 #include <cstring>
 #include <mutex>
 
-typedef struct evoserve_routed_experts_call {
+typedef struct hlse_routed_experts_call {
   const void* codes_ptr;
   const void* scales_ptr;
   const void* routes_ptr;
@@ -52,12 +52,12 @@ typedef struct evoserve_routed_experts_call {
   int64_t first;
   int64_t limit_bits;  // the SwiGLU limit's FP32 bits
   char error[512];
-} evoserve_routed_experts_call;
+} hlse_routed_experts_call;
 
-static_assert(sizeof(evoserve_routed_experts_call) == 648,
-              "evoserve_routed_experts_call size must match routed_moe_build.py");
-static_assert(offsetof(evoserve_routed_experts_call, error) == 136,
-              "evoserve_routed_experts_call::error offset must match metadata.json");
+static_assert(sizeof(hlse_routed_experts_call) == 648,
+              "hlse_routed_experts_call size must match routed_moe_build.py");
+static_assert(offsetof(hlse_routed_experts_call, error) == 136,
+              "hlse_routed_experts_call::error offset must match metadata.json");
 
 // The kernels, defined in their own translation units (their parameter types as they declare
 // them: CUtensorMap by value, byte pointers as `uint8_t`).
@@ -94,7 +94,7 @@ constexpr size_t kGemm1Smem = 216832;
 constexpr size_t kGemm2Smem = 182912;
 constexpr int kMaxDevices = 16;
 
-int32_t fail(evoserve_routed_experts_call* call, const char* message) {
+int32_t fail(hlse_routed_experts_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "routed_experts: %s", message);
   return 1;
 }
@@ -174,7 +174,7 @@ bool encode(
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_routed_experts_call* call, void* raw_stream) {
+extern "C" int32_t hlse_launch(hlse_routed_experts_call* call, void* raw_stream) {
   if (call == nullptr) {
     return 1;
   }

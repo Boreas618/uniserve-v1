@@ -47,11 +47,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import admin, chat, client, handoffs, packages
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.packages import merged
-from evoserve_testing.servers import Server
+from hlse_testing import admin, chat, client, handoffs, packages
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
+from hlse_testing.packages import merged
+from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -96,8 +96,8 @@ SPLIT_MAIN = (
 SPECULATIVE = {"speculative_config": {"num_draft_tokens": 3}}
 
 # The verifications that carried drafts, and the drafts they accepted.
-VERIFICATIONS = "evoserve_spec_verify_rows_total"
-ACCEPTED = "evoserve_spec_verify_accepted_tokens_total"
+VERIFICATIONS = "hlse_spec_verify_rows_total"
+ACCEPTED = "hlse_spec_verify_accepted_tokens_total"
 
 # The lines the engine writes when a rank serves the deployment's model
 # package, and when the package trapped and was loaded again
@@ -219,7 +219,7 @@ def _accepted(server: Server) -> float:
     the interval since the last, and no event announces a report: the case
     waits for a report that counts a verification that carried drafts, and
     then reads the count until it stopped moving
-    (:func:`evoserve_testing.admin.settled`), since that first report can
+    (:func:`hlse_testing.admin.settled`), since that first report can
     hold the first steps alone.
     """  # noqa: D205
     server.wait_until(

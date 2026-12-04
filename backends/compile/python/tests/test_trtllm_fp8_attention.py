@@ -3,7 +3,7 @@
 Compiles ``packages/kernels/builtin-kernels/kernels/attention/trtllm`` for
 ``(Q=BF16, KV=E4M3, O=BF16)`` decode (both causal and sliding-window), writes
 keys and values through ``kv_write`` with ``UNIT_FP8=True`` into an
-arena-strided paged pool, and checks ``evoserve_launch`` against exact FP32
+arena-strided paged pool, and checks ``hlse_launch`` against exact FP32
 attention over the dequantized FP8 cache for single-token decode and 9-token
 speculative verification.
 """
@@ -42,9 +42,9 @@ ATTENTION_DIR = (
 )
 TRTLLM_DIR = ATTENTION_DIR / "trtllm"
 
-EVOSERVE_DTYPE_BF16 = 4
-EVOSERVE_DTYPE_F8E4M3 = 6
-EVOSERVE_PHASE_DECODE = 1
+HLSE_DTYPE_BF16 = 4
+HLSE_DTYPE_F8E4M3 = 6
+HLSE_PHASE_DECODE = 1
 NO_PAGE = 0xFFFFFFFF
 
 
@@ -70,8 +70,8 @@ def _compile_trtllm_module(
     fields: dict[str, object],
     key: str,
 ):
-    from evoserve_compile import request as request_module
-    from evoserve_compile import toolchain as toolchain_module
+    from hlse_compile import request as request_module
+    from hlse_compile import toolchain as toolchain_module
 
     package = root / key / "package"
     output = root / key / "module"
@@ -100,7 +100,7 @@ def _compile_trtllm_module(
     while True:
         pathlib.Path(request["misses"]).write_text("")
         done = subprocess.run(
-            [sys.executable, "-m", "evoserve_compile", "compile"],
+            [sys.executable, "-m", "hlse_compile", "compile"],
             input=json.dumps(request),
             cwd=package,
             env=env,
@@ -118,7 +118,7 @@ def _compile_trtllm_module(
         for line in sorted(misses):
             miss = json.loads(line)
             subprocess.run(
-                [sys.executable, "-m", "evoserve_compile", "provision"]
+                [sys.executable, "-m", "hlse_compile", "provision"]
                 + [miss["pin"], "--cache", request["cache"]]
                 + [f"--file={name}" for name in miss["files"]],
                 env=env,
@@ -142,10 +142,10 @@ def _compile_trtllm_module(
         str(output / "module.so"), mode=os.RTLD_LAZY | os.RTLD_LOCAL
     )
     loaded = _LoadCall(str(output).encode())
-    status = lib.evoserve_load(ctypes.byref(loaded), None)
+    status = lib.hlse_load(ctypes.byref(loaded), None)
     assert status == 0, loaded.error.decode()
-    lib.evoserve_launch.restype = ctypes.c_int32
-    lib.evoserve_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.hlse_launch.restype = ctypes.c_int32
+    lib.hlse_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     return lib, call_type
 
 
@@ -164,9 +164,7 @@ def kv_write_mod() -> ModuleType:
 def trtllm_modules(tmp_path_factory: pytest.TempPathFactory):
     root = tmp_path_factory.mktemp("trtllm_fp8")
     cache = pathlib.Path(
-        os.environ.get(
-            "EVOSERVE_TEST_PIN_CACHE", "/root/.cache/evoserve/sources"
-        )
+        os.environ.get("HLSE_TEST_PIN_CACHE", "/root/.cache/hlse/sources")
     )
     cache.mkdir(parents=True, exist_ok=True)
     causal = _compile_trtllm_module(
@@ -394,13 +392,13 @@ def test_trtllm_bf16q_unit_fp8kv_matches_reference(
         window - 1 if window > 0 else -1,
         1,
         workspace.numel(),
-        EVOSERVE_DTYPE_BF16,
-        EVOSERVE_DTYPE_F8E4M3,
-        EVOSERVE_DTYPE_BF16,
-        EVOSERVE_PHASE_DECODE,
+        HLSE_DTYPE_BF16,
+        HLSE_DTYPE_F8E4M3,
+        HLSE_DTYPE_BF16,
+        HLSE_PHASE_DECODE,
     )
     stream = torch.cuda.current_stream().cuda_stream
-    status = lib.evoserve_launch(ctypes.byref(call), stream)
+    status = lib.hlse_launch(ctypes.byref(call), stream)
     assert status == 0, call.error.decode()
     torch.cuda.synchronize()
 

@@ -141,7 +141,7 @@ pub enum Error {
     ReclaimThreadExited,
 
     /// A device operation violated a rule of the verified device interface
-    /// (`evoserve_core::device::DeviceModel`, `crate::ledger`).
+    /// (`hlse_core::device::DeviceModel`, `crate::ledger`).
     #[error("device ledger refused {0}")]
     Ledger(#[from] crate::ledger::Refusal),
 }

@@ -1,24 +1,21 @@
 //! Token history, top-k, and scatter built-in kernels.
 
-use evoserve::compute::{Arg, Constant, Grid, Source, Value};
-use evoserve::kernel::Kernel;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, compute, register};
+use hlse::compute::{Arg, Constant, Grid, Source, Value};
+use hlse::kernel::Kernel;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, compute, register};
 use layers::ops::{IndexPut, IndexPutArgs, TopK, TopKArgs};
 
 use crate::triton::{I32_ARG, I32_PTR_UNALIGNED, I64_ARG, U32_ARG, ptr_unaligned};
 
 const TOP_K_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
-        "top_k.py",
-        "linear/sampler/top_k.py"
-    )],
+    files: &[hlse::kernel_file!("top_k.py", "linear/sampler/top_k.py")],
     module: "top_k",
     kernel: "_top_k_kernel",
 };
 
 const ROWS_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!("rows.py", "sequence/rows/rows.py")],
+    files: &[hlse::kernel_file!("rows.py", "sequence/rows/rows.py")],
     module: "rows",
     kernel: "_rows_kernel",
 };

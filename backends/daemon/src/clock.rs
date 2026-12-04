@@ -1,5 +1,5 @@
 //! The wall clock the daemon states times on: nanoseconds since the Unix epoch, the clock of
-//! `evoserve::time::Instant`, of the observation store's rows, of the events lent to controllers
+//! `hlse::time::Instant`, of the observation store's rows, of the events lent to controllers
 //! and of the arrivals an exec hands its successor.
 
 use std::time::SystemTime;

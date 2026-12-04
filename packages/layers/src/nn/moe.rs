@@ -6,11 +6,11 @@
 //! representation it stores them in ([`Stacks`], `Held::modules`) for the experts
 //! [`Routing::held`] names.
 
-use evoserve::Result;
-use evoserve::compute::{self, collective};
-use evoserve::kernel::call;
-use evoserve::mesh::{Axis, DeviceMesh};
-use evoserve::tensor::{DType, Tensor};
+use hlse::Result;
+use hlse::compute::{self, collective};
+use hlse::kernel::call;
+use hlse::mesh::{Axis, DeviceMesh};
+use hlse::tensor::{DType, Tensor};
 
 use super::experts::{Held, Nvfp4Stacks, Routes, Stacks};
 use super::layers::{Linear, Mlp, Partial, RowLinear};
@@ -47,7 +47,7 @@ impl Routing {
     /// experts.
     pub fn held(&self, mesh: &DeviceMesh, width: usize) -> Result<Held> {
         let order =
-            evoserve::base::routed(&self.block, self.experts, self.top, width, self.hidden)?;
+            hlse::base::routed(&self.block, self.experts, self.top, width, self.hidden)?;
         let window = mesh.experts.range(self.experts);
         if order.is_empty() {
             return Ok(Held {
@@ -62,7 +62,7 @@ impl Routing {
             match slots.get_mut(*expert as usize) {
                 Some(entry) if *entry == u32::MAX => *entry = slot as u32,
                 _ => {
-                    return Err(evoserve::Error::new(format!(
+                    return Err(hlse::Error::new(format!(
                         "the order of {} is no permutation of its {} experts",
                         self.block, self.experts
                     )));
@@ -70,7 +70,7 @@ impl Routing {
             }
         }
         if order.len() != self.experts {
-            return Err(evoserve::Error::new(format!(
+            return Err(hlse::Error::new(format!(
                 "the order of {} names {} of its {} experts",
                 self.block,
                 order.len(),
@@ -185,7 +185,7 @@ impl Moe {
     /// outputs are partial sums no norm can be applied to.
     pub fn normed(mut self, norm: Tensor, eps: f32, mesh: &DeviceMesh) -> Result<Self> {
         if mesh.expert_tensor().parts > 1 {
-            return Err(evoserve::Error::new(format!(
+            return Err(hlse::Error::new(format!(
                 "the experts of {} normalize each route's output, which needs every expert whole \
                  on its rank, and this rank holds 1/{} of each one's width: state \
                  moe_config.expert_parallel",

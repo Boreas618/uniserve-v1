@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 
 use ::storage::protocol::{ContextBytes, EndBandwidth, Link, LinkEnd};
 use anyhow::Context as _;
-use evoserve::kv::Transport;
+use hlse::kv::Transport;
 use platform::{
     DeviceAllocation, DevicePtr, DeviceRange, Event, EventFlags, HostRegistration, Issued, Lease,
     Nvml, PeerMapping, PrimaryContext, ShareableHandle, Stream,
@@ -930,7 +930,7 @@ fn source_gpu_index(numa_nodes: &[Option<u32>], destination_index: usize) -> usi
 /// A memfd of `bytes`, its pages preferring `numa_node`.
 fn host_buffer(numa_node: Option<u32>, bytes: usize) -> Result<OwnedFd, Error> {
     let descriptor = rustix::fs::memfd_create(
-        c"evoserve-transfer-calibration",
+        c"hlse-transfer-calibration",
         rustix::fs::MemfdFlags::CLOEXEC,
     )
     .map_err(std::io::Error::from)?;

@@ -1,6 +1,6 @@
 """Build module for Qwen3.6's fused `out_proj` + `route_lin` kernels."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 _PUBLISH_SIG = {
     "z_r": "*bf16",
@@ -19,7 +19,7 @@ _PUBLISH_SIG = {
 _PUBLISH_64_SIG = {**_PUBLISH_SIG, "first_token": "i32"}
 
 KERNELS = {
-    "evoserve_fold_route_lin_bf16": (
+    "hlse_fold_route_lin_bf16": (
         8,
         False,
         {
@@ -30,22 +30,22 @@ KERNELS = {
             "h0_slice_offset": "i32",
         },
     ),
-    "evoserve_oproj_rlin_publish_bf16": (
+    "hlse_oproj_rlin_publish_bf16": (
         8,
         True,
         _PUBLISH_SIG,
     ),
-    "evoserve_oproj_rlin_publish_32_bf16": (
+    "hlse_oproj_rlin_publish_32_bf16": (
         8,
         True,
         _PUBLISH_SIG,
     ),
-    "evoserve_oproj_rlin_publish_64_bf16": (
+    "hlse_oproj_rlin_publish_64_bf16": (
         8,
         True,
         _PUBLISH_64_SIG,
     ),
-    "evoserve_lamport_ar_norm_rlin_bf16": (
+    "hlse_lamport_ar_norm_rlin_bf16": (
         12,
         True,
         {

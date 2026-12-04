@@ -2,7 +2,7 @@
 //!
 //! A package's kernel sources are the files of its `kernels` directory: data of the package that
 //! the base reads and compiles, never code of its module. A kernel's `launch` names each file of
-//! its source by its package and its path there (`evoserve::kernel_file!`), and the base computes
+//! its source by its package and its path there (`hlse::kernel_file!`), and the base computes
 //! the module's key from the digests of the files named ([`compile::Key::of`]), so no source text
 //! crosses into a module or out of it, and nothing is hashed per launch. A generation holds the
 //! sources it compiles from ([`crate::Generation::with_sources`]): a generation of other sources
@@ -646,7 +646,7 @@ impl Generation {
     }
 
     /// The key of the module `message` names, the bytes a package's kernel sent for it
-    /// (`evoserve::base::module`), as [`Self::named_key`] computes it of the source and constants
+    /// (`hlse::base::module`), as [`Self::named_key`] computes it of the source and constants
     /// `decode` reads of the message; with them.
     ///
     /// A kernel sends the same message at every launch, and the key is a function of the message,

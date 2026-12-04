@@ -141,7 +141,7 @@ fn a_report_replaces_what_its_node_reported_before() {
 
 /// The object key the Mooncake connector writes page `byte`'s part of heads `heads` under.
 fn object(byte: u8, heads: &str) -> String {
-    format!("evoserve_{}_{}_{heads}", key(byte).hex(), key(0xee).hex())
+    format!("hlse_{}_{}_{heads}", key(byte).hex(), key(0xee).hex())
 }
 
 /// A batch of `events` (`stored` or `removed`, object key) as Mooncake's master packs it

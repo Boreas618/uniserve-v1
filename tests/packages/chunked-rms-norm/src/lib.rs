@@ -14,11 +14,11 @@
 //! reducing its sum along the call's axis with the communicator's all-reduce and normalizing the
 //! stream with the chunked program.
 
-use evoserve::compute::{self, Arg, Constant, Grid, Source, Value, collective};
-use evoserve::kernel::Kernel;
-use evoserve::mesh::Axis;
-use evoserve::tensor::DType;
-use evoserve::{Error, Result, register};
+use hlse::compute::{self, Arg, Constant, Grid, Source, Value, collective};
+use hlse::kernel::Kernel;
+use hlse::mesh::Axis;
+use hlse::tensor::DType;
+use hlse::{Error, Result, register};
 use layers::ops::{
     AddRmsNorm, AddRmsNormArgs, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, RmsNorm,
     RmsNormArgs,
@@ -26,14 +26,14 @@ use layers::ops::{
 
 /// The kernel's source: the Triton function `add_rms_norm` of the module `add_rms_norm`.
 const SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!("add_rms_norm.py", "add_rms_norm.py")],
+    files: &[hlse::kernel_file!("add_rms_norm.py", "add_rms_norm.py")],
     module: "add_rms_norm",
     kernel: "add_rms_norm",
 };
 
 /// The norm's source: the Triton function `rms_norm` of the module `rms_norm`.
 const NORM_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!("rms_norm.py", "rms_norm.py")],
+    files: &[hlse::kernel_file!("rms_norm.py", "rms_norm.py")],
     module: "rms_norm",
     kernel: "rms_norm",
 };
@@ -262,7 +262,7 @@ impl Kernel<AllReduceAddRmsNorm> for ChunkedAllReduceAddRmsNorm {
 }
 
 /// Whether `tensor`'s elements are packed in row-major order from its start.
-fn row_major(tensor: &evoserve::tensor::Tensor) -> bool {
+fn row_major(tensor: &hlse::tensor::Tensor) -> bool {
     let shape = tensor.shape();
     let mut expected = vec![1; shape.len()];
     for axis in (0..shape.len().saturating_sub(1)).rev() {

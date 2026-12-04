@@ -1,9 +1,9 @@
-# The compile environment: the compilers of EvoServe's kernel sources.
+# The compile environment: the compilers of HLSE's kernel sources.
 #
 # Python appears in the system in one place: here, as the compiler of Triton,
 # CuTe DSL and CUDA kernel sources. The environment locks the compiler
 # distributions and the external packages the kernel sources import, and
-# installs the `evoserve-compile` program, through which the compile cache
+# installs the `hlse-compile` program, through which the compile cache
 # (`backends/compile`) reads its toolchain description and runs every compile
 # job.
 #
@@ -13,9 +13,9 @@
 # meets `requires-python`. The compile cache runs it the first time a compile
 # job needs the environment of its source tree.
 [project]
-name = "evoserve-compile"
+name = "hlse-compile"
 version = "2.0.0"
-description = "The compilers of EvoServe's kernel sources"
+description = "The compilers of HLSE's kernel sources"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     # Triton compiles a kernel package to a cubin and its metadata JSON
@@ -38,14 +38,14 @@ dependencies = [
     # The built-in kernel package's shared sources, which its kernel sources
     # import as they import Triton; the toolchain description digests them
     # into every module's key.
-    "evoserve-kernels",
+    "hlse-kernels",
 ]
 
 [tool.uv.sources]
-evoserve-kernels = { path = "kernels", editable = true }
+hlse-kernels = { path = "kernels", editable = true }
 
 [project.scripts]
-evoserve-compile = "evoserve_compile.__main__:main"
+hlse-compile = "hlse_compile.__main__:main"
 
 # The package's own tests (`tests/`), run in this environment:
 #   uv run --locked --project backends/compile/python --group test \
@@ -64,12 +64,12 @@ requires = ["uv_build>=0.12,<0.13"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = "evoserve_compile"
+module-name = "hlse_compile"
 module-root = "src"
 
 [tool.uv]
 # The environment holds the compilers and the packages a kernel source imports,
-# and one package of our own: `evoserve_compile`, the toolchain description,
+# and one package of our own: `hlse_compile`, the toolchain description,
 # the compile request, the Triton, CuTe DSL and CUDA compile drivers, the
 # pinned third-party sources (`fetch`, one data file each under `pins/`) and
 # the trtllm-gen build. Each source's build module states what is particular to

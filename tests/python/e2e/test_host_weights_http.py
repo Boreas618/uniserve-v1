@@ -8,7 +8,7 @@ device slots ahead of its use (``docs/configuration.md``, the block table),
 so it computes with the same bytes in the same kernels: each prompt's greedy
 response, and the most likely tokens ranked at every position, are held to
 the first deployment's by vLLM's near-tie rule. Its weights take less of
-the GPU's quota (``evoserve_gpu_reserved_bytes`` of the ``weights`` item)
+the GPU's quota (``hlse_gpu_reserved_bytes`` of the ``weights`` item)
 by at least the bytes of those matrices, as the checkpoint's headers state
 them, and by no more than each matrix rounded up to the device's allocation
 granularity. Both deployments' responses are written to the case's
@@ -23,10 +23,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import admin, chat, client
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.servers import Server
+from hlse_testing import admin, chat, client
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
+from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -115,7 +115,7 @@ def _responses(base_url: str) -> tuple[list[Any], dict[str, Any]]:
 
 def _weights_bytes(server: Server) -> int:
     """The bytes the GPU's quota reserves for the deployment's weights."""
-    samples = admin.gauge(server, "evoserve_gpu_reserved_bytes", item="weights")
+    samples = admin.gauge(server, "hlse_gpu_reserved_bytes", item="weights")
     assert samples, "the deployment reports no reservation of its weights"
     return sum(int(sample.value) for sample in samples)
 

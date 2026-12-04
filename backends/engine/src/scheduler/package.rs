@@ -1,9 +1,9 @@
 //! The schedule a scheduler calls: the implementation of
-//! `evoserve::schedule::Schedule` registered at `"schedule"`, found through a
+//! `hlse::schedule::Schedule` registered at `"schedule"`, found through a
 //! [`registry::Registry`] of the built-in package `arrival` and the deployment's module, which
 //! covers it at the same key when it registers a schedule of its own.
 //!
-//! Every step the scheduler lends the schedule decisions (`evoserve::decision`), each through the
+//! Every step the scheduler lends the schedule decisions (`hlse::decision`), each through the
 //! stub the interface macro generates ([`Stub`]), which is the base's only implementation of
 //! the schedule: `reject` is lent the waiting requests whose admission has not started, and the
 //! ones it picks end with `RejectionKind::Rejected`; `pick` is then lent the step's requests (the
@@ -40,7 +40,7 @@
 //! that holds a share of the mount point while it runs, within the share of the registration's own
 //! mount point its registry lends ([`Registry::lease`]), and a switch, a rollback, a commit and a
 //! recovery each need the whole: the permission map refuses a replacement while a decision is in
-//! progress (`evoserve_core::ledger::theorems::theorem_composition_in_time`). A call that ends
+//! progress (`hlse_core::ledger::theorems::theorem_composition_in_time`). A call that ends
 //! without an answer makes the mount point fall back, to the side a trial kept when there is one.
 //! A switch hands the serving schedule's soft state to the one that replaces it
 //! (`Schedule::save`, `Schedule::restore`); a side that ends holds nothing in its name.
@@ -50,13 +50,13 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use evoserve::decision::Brand;
-use evoserve::interface::Stub;
-use evoserve::model::Forward;
-use evoserve::objects::{ClockObject, QueueObject, RequestStoreObject};
-use evoserve::options::Options;
-use evoserve::request::Request as View;
-use evoserve::schedule::{Block, Bucket, Budget, Group, Schedule as _, Shortage};
+use hlse::decision::Brand;
+use hlse::interface::Stub;
+use hlse::model::Forward;
+use hlse::objects::{ClockObject, QueueObject, RequestStoreObject};
+use hlse::options::Options;
+use hlse::request::Request as View;
+use hlse::schedule::{Block, Bucket, Budget, Group, Schedule as _, Shortage};
 use registry::{Access, Binding, Module, MountTable, Objects, Registry};
 use service::lock;
 
@@ -87,8 +87,8 @@ pub use super::types::Fault;
 /// A value the stub refuses of a schedule's answer (a position of no candidate or named twice, a
 /// reply that does not decode) is outside the interface: the schedule's fault, refused as an
 /// illegal value is.
-impl From<evoserve::Error> for Fault {
-    fn from(error: evoserve::Error) -> Self {
+impl From<hlse::Error> for Fault {
+    fn from(error: hlse::Error) -> Self {
         Self::Illegal(error.to_string())
     }
 }
@@ -96,7 +96,7 @@ impl From<evoserve::Error> for Fault {
 /// A step's answer: each batch's group and work by the positions their candidates were lent at.
 pub(super) type Answered = Vec<(usize, Vec<(usize, NonZeroU32)>)>;
 
-/// The fields of a request record a schedule reads (`evoserve::base::RequestField`, in its
+/// The fields of a request record a schedule reads (`hlse::base::RequestField`, in its
 /// order): priority, arrival, last output, generated tokens, pending tokens, the positions
 /// whose results landed and those its steps on the device may commit, and whether its admission
 /// is under way.
@@ -456,7 +456,7 @@ impl Schedule {
     /// After a fault of the serving schedule:
     /// - On trial: roll back to the kept schedule.
     /// - Committed: call `Registry::unregister("Schedule", "schedule")` so what the faulted
-    ///   implementation covered (typically `evoserve-builtins` `arrival`) takes over immediately
+    ///   implementation covered (typically `hlse-builtins` `arrival`) takes over immediately
     ///   without failing any in-flight request. If nothing remained underneath, reload a fresh
     ///   registry instance.
     ///
@@ -608,7 +608,7 @@ impl Schedule {
     /// the share, and the mount point falls back.
     fn decide<R>(
         &mut self,
-        decide: impl FnOnce(&mut Stub<'_, dyn evoserve::schedule::Schedule, Fault>) -> R,
+        decide: impl FnOnce(&mut Stub<'_, dyn hlse::schedule::Schedule, Fault>) -> R,
     ) -> Result<R, Fault> {
         self.calls += 1;
 
@@ -640,7 +640,7 @@ impl Schedule {
         &mut self,
         decision: Decision,
         candidates: usize,
-        decide: impl FnOnce(&mut Stub<'_, dyn evoserve::schedule::Schedule, Fault>) -> R,
+        decide: impl FnOnce(&mut Stub<'_, dyn hlse::schedule::Schedule, Fault>) -> R,
     ) -> Result<R, Fault> {
         let started = Instant::now();
         let budgets = (candidates as u64).div_ceil(FETCH_SIZE).max(1);
@@ -724,8 +724,8 @@ impl Schedule {
                 victims
                     .into_iter()
                     .map(|victim| match victim {
-                        evoserve::schedule::Victim::Request(request) => Ok(brand.integer(request)),
-                        evoserve::schedule::Victim::Block(block) => Err(brand.integer(block)),
+                        hlse::schedule::Victim::Request(request) => Ok(brand.integer(request)),
+                        hlse::schedule::Victim::Block(block) => Err(brand.integer(block)),
                     })
                     .collect()
             })
@@ -738,7 +738,7 @@ impl Schedule {
 /// [`Fault::Package`], each value outside the interface a [`Fault::Illegal`].
 fn called<R>(
     registry: &mut Registry,
-    decide: impl FnOnce(&mut Stub<'_, dyn evoserve::schedule::Schedule, Fault>) -> R,
+    decide: impl FnOnce(&mut Stub<'_, dyn hlse::schedule::Schedule, Fault>) -> R,
 ) -> Result<R, Fault> {
     let mut call = |method: u32, input: &[u8]| {
         registry
@@ -755,7 +755,7 @@ fn called<R>(
 
 /// The permission map refused a change of the binding's mount point, or a share of it: a
 /// decision holds a share of it, or nothing is mounted there.
-fn refused(refusal: evoserve_core::ledger::Error) -> Fault {
+fn refused(refusal: hlse_core::ledger::Error) -> Fault {
     Fault::Package(registry::Error::Ended(format!(
         "the schedule's mount point refused: {refusal:?}"
     )))
@@ -903,7 +903,7 @@ impl Scheduler {
     pub(super) fn inputs(&self) -> Inputs {
         let mut inputs = Inputs {
             now: Some(registry::clock::now()),
-            options: evoserve::abi::encode(&self.options()).unwrap_or_default(),
+            options: hlse::abi::encode(&self.options()).unwrap_or_default(),
             ..Inputs::default()
         };
         for (id, entry) in &self.cache {
@@ -998,7 +998,7 @@ impl Scheduler {
         if measured == 0 || output.calls.is_empty() {
             return;
         }
-        let call = evoserve::model::Forward::named(
+        let call = hlse::model::Forward::named(
             batch.function.as_ref().to_owned(),
             batch.columns.tokens() as u32,
         );
@@ -1055,7 +1055,7 @@ impl Scheduler {
         }
     }
 
-    /// The options a schedule reads (`evoserve::options::Options`), as this scheduler holds them.
+    /// The options a schedule reads (`hlse::options::Options`), as this scheduler holds them.
     fn options(&self) -> Options {
         let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
         Options {
@@ -1091,9 +1091,9 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::request::RequestId as ViewId;
-    use evoserve::schedule::BlockId;
-    use evoserve::time::Instant as At;
+    use hlse::request::RequestId as ViewId;
+    use hlse::schedule::BlockId;
+    use hlse::time::Instant as At;
 
     use super::*;
 
@@ -1178,13 +1178,13 @@ mod tests {
     /// model computes it. The serving epoch's checkpoint holds no drafter, over which the model
     /// does not draft, and the scheduler would ask it for a decode of one token.
     #[test]
-    #[ignore = "reads EVOSERVE_ERGO_CHECKPOINT and EVOSERVE_ERGO_DRAFTER_CHECKPOINT and builds \
+    #[ignore = "reads HLSE_ERGO_CHECKPOINT and HLSE_ERGO_DRAFTER_CHECKPOINT and builds \
                 the package tests/deployments/ergo for wasm32"]
     fn a_generation_of_another_drafter_is_asked_of_its_checkpoints_model() {
         const DRAFTS: u32 = 8;
 
-        let ergo = checkpoint_dir_env("EVOSERVE_ERGO_CHECKPOINT");
-        let drafter_path = checkpoint_dir_env("EVOSERVE_ERGO_DRAFTER_CHECKPOINT");
+        let ergo = checkpoint_dir_env("HLSE_ERGO_CHECKPOINT");
+        let drafter_path = checkpoint_dir_env("HLSE_ERGO_DRAFTER_CHECKPOINT");
         let builtins = registry::tree_builtins().expect("the built-in packages build");
         let deployment = proto::config::Package {
             directory: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

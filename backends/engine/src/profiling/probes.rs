@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, TrySendError};
-use evoserve::probe::Function;
+use hlse::probe::Function;
 use proto::config::Package;
 use registry::{Budget, Closed, Module, Probes, Runtime, Sample};
 use service::lock;
@@ -353,10 +353,10 @@ pub(crate) const BLOCK_EVENT: &str = "kv.block_event";
 /// The functions of the host/package interfaces that the engine observes directly by clock, and
 /// the base's own events.
 fn interface_functions() -> Vec<Function> {
-    use evoserve::handler::Handler;
-    use evoserve::register::Architecture;
-    use evoserve::runner::Runner;
-    use evoserve::schedule::Schedule;
+    use hlse::handler::Handler;
+    use hlse::register::Architecture;
+    use hlse::runner::Runner;
+    use hlse::schedule::Schedule;
 
     registry::interface_functions::<dyn Schedule>()
         .chain(registry::interface_functions::<dyn Runner>())
@@ -487,7 +487,7 @@ mod tests {
         let names = builtins.functions().expect("builtins lists its functions");
         assert!(
             !names.is_empty(),
-            "evoserve-builtins should expose named model functions"
+            "hlse-builtins should expose named model functions"
         );
 
         let known: BTreeSet<String> = functions(builtins, None)

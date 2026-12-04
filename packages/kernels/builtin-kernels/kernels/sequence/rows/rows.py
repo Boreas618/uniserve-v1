@@ -34,7 +34,7 @@ touches no arithmetic at all.
 
 import triton
 import triton.language as tl
-from evoserve_kernels import dependent_launch
+from hlse_kernels import dependent_launch
 
 
 @triton.jit

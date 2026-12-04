@@ -5,7 +5,7 @@ Generates genuine TLC `-simulate` behaviours across all 8 `KvCore.tla` configs
 (`MC_Core`, `MC_Copies`, `MC_Handoff`, `MC_Trial`, `MC_Tiers`, `MC_Resize`,
 `MC_Loss`, `MC_Cross`), compiles a Rust driver directly against the shipped
 Verus-verified `core/src/buffer_pool/` (WITHOUT `serde`), feeds every
-TLC action step-by-step into `evoserve_core::buffer_pool::BufferPool`, and at
+TLC action step-by-step into `hlse_core::buffer_pool::BufferPool`, and at
 every settled step/burst asserts:
 
   1. Item-for-item identical outputs: every `Completion` (`next_completion()`),
@@ -538,7 +538,7 @@ def simulate_config(cfg: str, num: int, depth: int, seed: int) -> list[list[dict
 
 
 # ---------------------------------------------------------------------------
-# Rust replay driver (`evoserve_core::buffer_pool::BufferPool`)
+# Rust replay driver (`hlse_core::buffer_pool::BufferPool`)
 # ---------------------------------------------------------------------------
 
 BUFFER_POOL_DRIVER_RS = (
@@ -550,15 +550,15 @@ def compile_driver(
     deps_tuple: tuple[Path, Path, Path, Path],
     tmp_path: Path,
 ) -> Path:
-    """Compile minimal `evoserve_core` (`--cfg feature="verification"`, NO `serde`) + driver binary."""
+    """Compile minimal `hlse_core` (`--cfg feature="verification"`, NO `serde`) + driver binary."""
     src_dir = tmp_path / "src"
     shared_hazards.copy_core_subset(("buffer_pool",), src_dir, BUFFER_POOL_DRIVER_RS)
-    core_rlib = tmp_path / "libevoserve_core.rlib"
+    core_rlib = tmp_path / "libhlse_core.rlib"
     res_lib = shared_hazards.compile_core_rlib(
         src_dir, core_rlib, deps_tuple, verification=True
     )
     if res_lib.returncode != 0:
-        raise RuntimeError(f"failed to compile evoserve_core for buffer-pool:\n{res_lib.stderr}")
+        raise RuntimeError(f"failed to compile hlse_core for buffer-pool:\n{res_lib.stderr}")
 
     drv_rs = tmp_path / "driver.rs"
     drv_rs.write_text(BUFFER_POOL_DRIVER_RS)

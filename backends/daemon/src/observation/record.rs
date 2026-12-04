@@ -225,12 +225,7 @@ impl Recorder {
         self.inner.revision.store(revision, Ordering::Relaxed);
         for replica in 0..replicas {
             let labels = [("replica".to_owned(), replica.to_string())].into();
-            self.set(
-                "evoserve_replica_revision",
-                &labels,
-                revision,
-                revision as f64,
-            );
+            self.set("hlse_replica_revision", &labels, revision, revision as f64);
         }
     }
 
@@ -271,20 +266,20 @@ impl Recorder {
 
         for (name, value) in [
             (
-                "evoserve_scheduler_running_requests",
+                "hlse_scheduler_running_requests",
                 stats.num_running_reqs as f64,
             ),
             (
-                "evoserve_scheduler_waiting_requests",
+                "hlse_scheduler_waiting_requests",
                 stats.num_waiting_reqs as f64,
             ),
-            ("evoserve_kv_cache_usage_ratio", stats.prefix_cache_usage),
+            ("hlse_kv_cache_usage_ratio", stats.prefix_cache_usage),
             (
-                "evoserve_scheduler_queue_wait_max_seconds",
+                "hlse_scheduler_queue_wait_max_seconds",
                 seconds(stats.max_queue_wait_us),
             ),
             (
-                "evoserve_scheduler_queued_prompt_tokens",
+                "hlse_scheduler_queued_prompt_tokens",
                 stats.queued_tokens as f64,
             ),
         ] {
@@ -294,19 +289,19 @@ impl Recorder {
             let mut labels = labels.clone();
             labels.insert("tier".to_owned(), tier.to_owned());
             self.set(
-                "evoserve_kv_cache_used_pages",
+                "hlse_kv_cache_used_pages",
                 &labels,
                 revision,
                 pages.used as f64,
             );
             self.set(
-                "evoserve_kv_cache_pages",
+                "hlse_kv_cache_pages",
                 &labels,
                 revision,
                 pages.capacity as f64,
             );
             self.set(
-                "evoserve_kv_cache_reclaimable_pages",
+                "hlse_kv_cache_reclaimable_pages",
                 &labels,
                 revision,
                 pages.reclaimable as f64,
@@ -316,87 +311,78 @@ impl Recorder {
         let cache = &stats.prefix_cache_stats;
         for (name, delta) in [
             (
-                "evoserve_scheduler_admitted_requests_total",
+                "hlse_scheduler_admitted_requests_total",
                 stats.num_admitted_reqs as f64,
             ),
             (
-                "evoserve_scheduler_queue_wait_seconds_total",
+                "hlse_scheduler_queue_wait_seconds_total",
                 seconds(stats.queue_wait_us_total),
             ),
             (
-                "evoserve_prefix_cache_queried_tokens_total",
+                "hlse_prefix_cache_queried_tokens_total",
                 cache.base.queries as f64,
             ),
+            ("hlse_prefix_cache_hit_tokens_total", cache.base.hits as f64),
             (
-                "evoserve_prefix_cache_hit_tokens_total",
-                cache.base.hits as f64,
-            ),
-            (
-                "evoserve_prefix_cache_host_hit_tokens_total",
+                "hlse_prefix_cache_host_hit_tokens_total",
                 cache.host_hits as f64,
             ),
-            ("evoserve_request_imports_total", stats.imports as f64),
+            ("hlse_request_imports_total", stats.imports as f64),
             (
-                "evoserve_request_import_failures_total",
+                "hlse_request_import_failures_total",
                 stats.failed_imports as f64,
             ),
             (
-                "evoserve_request_imported_blocks_total",
+                "hlse_request_imported_blocks_total",
                 stats.imported_blocks as f64,
             ),
             (
-                "evoserve_request_resumed_tokens_total",
+                "hlse_request_resumed_tokens_total",
                 stats.resumed_tokens as f64,
             ),
             (
-                "evoserve_request_recomputed_tokens_total",
+                "hlse_request_recomputed_tokens_total",
                 stats.recomputed_tokens as f64,
             ),
             (
-                "evoserve_schedule_refusals_total",
+                "hlse_schedule_refusals_total",
                 stats.schedule_refusals as f64,
             ),
             (
-                "evoserve_scheduler_calls_without_blocks_total",
+                "hlse_scheduler_calls_without_blocks_total",
                 stats.calls_without_blocks as f64,
             ),
             (
-                "evoserve_scheduler_preempted_requests_total",
+                "hlse_scheduler_preempted_requests_total",
                 stats.preempted_requests as f64,
             ),
             (
-                "evoserve_kv_cache_evicted_blocks_total",
+                "hlse_kv_cache_evicted_blocks_total",
                 stats.evicted_blocks as f64,
             ),
             (
-                "evoserve_scheduler_given_up_draft_blocks_total",
+                "hlse_scheduler_given_up_draft_blocks_total",
                 stats.given_up_draft_blocks as f64,
             ),
             (
-                "evoserve_batch_exec_seconds_total",
+                "hlse_batch_exec_seconds_total",
                 seconds(stats.worker_exec_us),
             ),
             (
-                "evoserve_batch_roundtrip_seconds_total",
+                "hlse_batch_roundtrip_seconds_total",
                 seconds(stats.batch_roundtrip_us),
             ),
-            ("evoserve_batches_total", stats.batch_count as f64),
-            ("evoserve_batch_tokens_total", stats.batch_tokens as f64),
-            (
-                "evoserve_numerical_faults_total",
-                stats.numerical_faults as f64,
-            ),
+            ("hlse_batches_total", stats.batch_count as f64),
+            ("hlse_batch_tokens_total", stats.batch_tokens as f64),
+            ("hlse_numerical_faults_total", stats.numerical_faults as f64),
         ] {
             self.add(name, &labels, revision, delta);
         }
 
         for (name, batches) in [
+            ("hlse_scheduler_batches_in_flight", stats.batches_in_flight),
             (
-                "evoserve_scheduler_batches_in_flight",
-                stats.batches_in_flight,
-            ),
-            (
-                "evoserve_scheduler_peak_batches_in_flight",
+                "hlse_scheduler_peak_batches_in_flight",
                 stats.peak_batches_in_flight,
             ),
         ] {
@@ -415,28 +401,28 @@ impl Recorder {
         at.insert("domain".to_owned(), domain.domain.clone());
 
         self.set(
-            "evoserve_scheduler_domain_active_credits",
+            "hlse_scheduler_domain_active_credits",
             &at,
             revision,
             domain.active_credits as f64,
         );
         self.set(
-            "evoserve_scheduler_domain_peak_credits",
+            "hlse_scheduler_domain_peak_credits",
             &at,
             revision,
             domain.peak_credits as f64,
         );
         for (name, delta) in [
             (
-                "evoserve_scheduler_domain_backpressure_total",
+                "hlse_scheduler_domain_backpressure_total",
                 domain.backpressure_events,
             ),
             (
-                "evoserve_scheduler_domain_reclaimed_credits_total",
+                "hlse_scheduler_domain_reclaimed_credits_total",
                 domain.reclaimed_credits,
             ),
             (
-                "evoserve_scheduler_domain_completed_batches_total",
+                "hlse_scheduler_domain_completed_batches_total",
                 domain.completed_batches,
             ),
         ] {
@@ -450,7 +436,7 @@ impl Recorder {
         ] {
             let labels = with(&at, "status", status);
             self.add(
-                "evoserve_scheduler_domain_calls_total",
+                "hlse_scheduler_domain_calls_total",
                 &labels,
                 revision,
                 calls as f64,
@@ -464,7 +450,7 @@ impl Recorder {
         ] {
             let labels = with(&at, "phase", phase);
             self.add(
-                "evoserve_scheduler_domain_seconds_total",
+                "hlse_scheduler_domain_seconds_total",
                 &labels,
                 revision,
                 us as f64 * 1e-6,
@@ -477,75 +463,66 @@ impl Recorder {
 
         for (name, delta) in [
             (
-                "evoserve_attention_launches_total",
+                "hlse_attention_launches_total",
                 worker.attention_launches as f64,
             ),
+            ("hlse_attention_seconds_total", seconds(worker.attention_us)),
             (
-                "evoserve_attention_seconds_total",
-                seconds(worker.attention_us),
-            ),
-            (
-                "evoserve_graph_captures_total",
+                "hlse_graph_captures_total",
                 worker.cuda_graph_captures as f64,
             ),
+            ("hlse_graph_replays_total", worker.cuda_graph_replays as f64),
+            ("hlse_graph_misses_total", worker.cuda_graph_misses as f64),
             (
-                "evoserve_graph_replays_total",
-                worker.cuda_graph_replays as f64,
-            ),
-            (
-                "evoserve_graph_misses_total",
-                worker.cuda_graph_misses as f64,
-            ),
-            (
-                "evoserve_graph_fallbacks_total",
+                "hlse_graph_fallbacks_total",
                 worker.cuda_graph_fallbacks as f64,
             ),
             (
-                "evoserve_graph_unpadded_tokens_total",
+                "hlse_graph_unpadded_tokens_total",
                 worker.cuda_graph_unpadded_tokens as f64,
             ),
             (
-                "evoserve_graph_padded_tokens_total",
+                "hlse_graph_padded_tokens_total",
                 worker.cuda_graph_padded_tokens as f64,
             ),
             (
-                "evoserve_decode_token_relay_hits_total",
+                "hlse_decode_token_relay_hits_total",
                 worker.text_decode_token_relay_hits as f64,
             ),
             (
-                "evoserve_decode_token_relay_misses_total",
+                "hlse_decode_token_relay_misses_total",
                 worker.text_decode_token_relay_misses as f64,
             ),
             (
-                "evoserve_decode_position_relay_hits_total",
+                "hlse_decode_position_relay_hits_total",
                 worker.text_decode_position_relay_hits as f64,
             ),
             (
-                "evoserve_decode_position_relay_misses_total",
+                "hlse_decode_position_relay_misses_total",
                 worker.text_decode_position_relay_misses as f64,
             ),
             (
-                "evoserve_spec_verify_rows_total",
+                "hlse_spec_verify_rows_total",
                 worker.spec_verify_rows as f64,
             ),
             (
-                "evoserve_spec_verify_draft_tokens_total",
+                "hlse_spec_verify_draft_tokens_total",
                 worker.spec_verify_draft_tokens as f64,
             ),
             (
-                "evoserve_spec_verify_accepted_tokens_total",
+                "hlse_spec_verify_accepted_tokens_total",
                 worker.spec_verify_accepted_tokens as f64,
             ),
             (
-                "evoserve_spec_verify_rejected_tokens_total",
+                "hlse_spec_verify_rejected_tokens_total",
                 worker.spec_verify_rejected_tokens as f64,
             ),
             (
-                "evoserve_spec_verify_committed_tokens_total",
+                "hlse_spec_verify_committed_tokens_total",
                 worker.spec_verify_committed_tokens as f64,
             ),
             (
-                "evoserve_module_crossings_total",
+                "hlse_module_crossings_total",
                 worker.module_crossings as f64,
             ),
         ] {
@@ -553,7 +530,7 @@ impl Recorder {
         }
         if worker.spec_verify_rows > 0 {
             self.set(
-                "evoserve_spec_decode_accepted_length",
+                "hlse_spec_decode_accepted_length",
                 labels,
                 revision,
                 worker.spec_verify_committed_tokens as f64 / worker.spec_verify_rows as f64,
@@ -561,33 +538,28 @@ impl Recorder {
         }
 
         let keyed = [
-            ("evoserve_forwards_total", "mode", &worker.mode_counts, 1.0),
+            ("hlse_forwards_total", "mode", &worker.mode_counts, 1.0),
             (
-                "evoserve_forward_tokens_total",
+                "hlse_forward_tokens_total",
                 "mode",
                 &worker.mode_tokens,
                 1.0,
             ),
+            ("hlse_forward_seconds_total", "mode", &worker.mode_us, 1e-6),
             (
-                "evoserve_forward_seconds_total",
-                "mode",
-                &worker.mode_us,
-                1e-6,
-            ),
-            (
-                "evoserve_graph_dispatches_total",
+                "hlse_graph_dispatches_total",
                 "mode",
                 &worker.cuda_graph_runtime_mode_counts,
                 1.0,
             ),
             (
-                "evoserve_attention_backend_launches_total",
+                "hlse_attention_backend_launches_total",
                 "backend",
                 &worker.attention_backend_counts,
                 1.0,
             ),
             (
-                "evoserve_spec_verify_path_rows_total",
+                "hlse_spec_verify_path_rows_total",
                 "path",
                 &worker.spec_verify_path_counts,
                 1.0,
@@ -606,17 +578,12 @@ impl Recorder {
         for (time, &us) in &worker.stream_us {
             let mut at = with(labels, "stream", &time.stream);
             at.insert("state".to_owned(), time.state.clone());
-            self.add("evoserve_stream_seconds_total", &at, revision, seconds(us));
+            self.add("hlse_stream_seconds_total", &at, revision, seconds(us));
         }
         for (launch, &count) in &worker.kernel_launches {
             let mut at = with(labels, "op", &launch.operator);
             at.insert("kernel".to_owned(), launch.kernel.clone());
-            self.add(
-                "evoserve_kernel_launches_total",
-                &at,
-                revision,
-                count as f64,
-            );
+            self.add("hlse_kernel_launches_total", &at, revision, count as f64);
         }
         if !worker.expert_tokens.is_empty() {
             let mut batch: Vec<(Labels, f64)> = Vec::new();
@@ -630,24 +597,23 @@ impl Recorder {
                 }
             }
             if !batch.is_empty() {
-                if let Err(error) = self.store().record_counters_batch(
-                    "evoserve_expert_tokens_total",
-                    revision,
-                    &batch,
-                ) {
+                if let Err(error) =
+                    self.store()
+                        .record_counters_batch("hlse_expert_tokens_total", revision, &batch)
+                {
                     tracing::warn!(
-                        metric = "evoserve_expert_tokens_total",
+                        metric = "hlse_expert_tokens_total",
                         %error,
                         "a batch of expert token observations was refused"
                     );
                 }
-                self.note("evoserve_expert_tokens_total", labels);
+                self.note("hlse_expert_tokens_total", labels);
             }
         }
         for (call, &count) in &worker.blocking_calls {
             let mut at = with(labels, "thread", &call.thread);
             at.insert("call".to_owned(), call.call.clone());
-            self.add("evoserve_blocking_calls_total", &at, revision, count as f64);
+            self.add("hlse_blocking_calls_total", &at, revision, count as f64);
         }
     }
 
@@ -659,7 +625,7 @@ impl Recorder {
     pub(crate) fn routing_refusals(&self, replica: u32, refusals: u64) {
         let labels: Labels = [("replica".to_owned(), replica.to_string())].into();
         self.add(
-            "evoserve_schedule_refusals_total",
+            "hlse_schedule_refusals_total",
             &labels,
             self.revision(),
             refusals as f64,
@@ -667,19 +633,19 @@ impl Recorder {
     }
 
     /// Adds the requests that ended on an update's trial since its previous reading, and those
-    /// of them that failed, to the trial's counters (`evoserve::controller::TRIAL_REQUESTS_ENDED`,
+    /// of them that failed, to the trial's counters (`hlse::controller::TRIAL_REQUESTS_ENDED`,
     /// `TRIAL_REQUESTS_FAILED`), which the trial controller reads over the trial.
     pub(crate) fn trial_requests(&self, ended: u64, failed: u64) {
         let revision = self.revision();
         let labels = Labels::new();
         self.add(
-            evoserve::controller::TRIAL_REQUESTS_ENDED,
+            hlse::controller::TRIAL_REQUESTS_ENDED,
             &labels,
             revision,
             ended as f64,
         );
         self.add(
-            evoserve::controller::TRIAL_REQUESTS_FAILED,
+            hlse::controller::TRIAL_REQUESTS_FAILED,
             &labels,
             revision,
             failed as f64,
@@ -688,12 +654,12 @@ impl Recorder {
 
     /// Records one statistics report of a scheduler of an update's target on trial, serving
     /// replica `replica`: its average step and, when its interval is known, its throughput
-    /// (`evoserve::controller::TRIAL_STEP_SECONDS`, `TRIAL_TOKENS_PER_SECOND`), each observed
+    /// (`hlse::controller::TRIAL_STEP_SECONDS`, `TRIAL_TOKENS_PER_SECOND`), each observed
     /// beside the replica's `kept` rates before the switch when it has them
     /// (`TRIAL_KEPT_STEP_SECONDS`, `TRIAL_KEPT_TOKENS_PER_SECOND`), so that any window of the
     /// series pairs the target's readings with the baselines of the same replicas.
     pub(crate) fn trial_report(&self, replica: u32, target: Rates, kept: Option<Rates>) {
-        use evoserve::controller::{
+        use hlse::controller::{
             TRIAL_KEPT_STEP_SECONDS, TRIAL_KEPT_TOKENS_PER_SECOND, TRIAL_STEP_SECONDS,
             TRIAL_TOKENS_PER_SECOND,
         };
@@ -726,14 +692,14 @@ impl Recorder {
             ]
             .into();
             self.set(
-                "evoserve_memory_budget_bytes",
+                "hlse_memory_budget_bytes",
                 &labels,
                 revision,
                 device.budget as f64,
             );
             for pool in &device.pools {
                 self.set(
-                    "evoserve_memory_mapped_bytes",
+                    "hlse_memory_mapped_bytes",
                     &with(&labels, "pool", &pool.pool),
                     revision,
                     pool.mapped as f64,
@@ -743,8 +709,8 @@ impl Recorder {
     }
 
     /// Records where each rank of replica `replica`'s main process took its weights from since
-    /// it started: `evoserve_weights_checkpoint_bytes`, the bytes its loads read from the
-    /// checkpoint, and `evoserve_weights_derived_bytes`, the bytes the Storage Server derived on
+    /// it started: `hlse_weights_checkpoint_bytes`, the bytes its loads read from the
+    /// checkpoint, and `hlse_weights_derived_bytes`, the bytes the Storage Server derived on
     /// its GPU from copies the host's GPUs retain, each labelled by replica, rank and device.
     pub(crate) fn weights(&self, replica: u32, ranks: &[WeightLoad]) {
         let revision = self.revision();
@@ -756,13 +722,13 @@ impl Recorder {
             ]
             .into();
             self.set(
-                "evoserve_weights_checkpoint_bytes",
+                "hlse_weights_checkpoint_bytes",
                 &labels,
                 revision,
                 rank.checkpoint_bytes as f64,
             );
             self.set(
-                "evoserve_weights_derived_bytes",
+                "hlse_weights_derived_bytes",
                 &labels,
                 revision,
                 rank.derived_bytes as f64,
@@ -820,7 +786,7 @@ fn seconds_between(from: SystemTime, to: SystemTime) -> f64 {
 }
 
 /// One engine request of a compute response (a choice of it), recorded once when it ends: its
-/// `request` event and its count in `evoserve_requests_total` under its finish reason
+/// `request` event and its count in `hlse_requests_total` under its finish reason
 /// (`docs/admin.md`, Observation). The daemon reads every event of the request as its response is
 /// formatted ([`Request::observe`]); what it measures is on its own wall clock, from the
 /// response's arrival.
@@ -916,7 +882,7 @@ impl Request {
         self.recorded = true;
     }
 
-    /// Writes the request's `request` event and counts it in `evoserve_requests_total`, once;
+    /// Writes the request's `request` event and counts it in `hlse_requests_total`, once;
     /// `usage` is a finished request's prompt and output tokens.
     fn record(&mut self, reason: &'static str, usage: Option<(usize, usize)>) {
         if std::mem::replace(&mut self.recorded, true) {
@@ -930,7 +896,7 @@ impl Request {
             labels.insert("scheduler".to_owned(), scheduler.to_string());
         }
         recorder.add(
-            "evoserve_requests_total",
+            "hlse_requests_total",
             &with(&labels, "finish_reason", reason),
             revision,
             1.0,
@@ -1104,7 +1070,7 @@ mod tests {
         let stats = recorder.store().stats();
         let span = Duration::from_secs(60);
         let admitted = stats
-            .series("evoserve_scheduler_admitted_requests_total")
+            .series("hlse_scheduler_admitted_requests_total")
             .label("replica", "1")
             .label("scheduler", "0")
             .revision(3)
@@ -1113,13 +1079,13 @@ mod tests {
         assert_eq!(admitted, Some(7.0));
 
         let running = stats
-            .series("evoserve_scheduler_running_requests")
+            .series("hlse_scheduler_running_requests")
             .window(span)
             .last();
         assert_eq!(running, Some(6.0));
 
         let moved = stats
-            .series("evoserve_request_imports_total")
+            .series("hlse_request_imports_total")
             .window(span)
             .sum();
         assert_eq!(moved, None);
@@ -1168,7 +1134,7 @@ mod tests {
         let view = recorder.store().stats();
         let span = Duration::from_secs(60);
         assert_eq!(
-            view.series("evoserve_scheduler_domain_calls_total")
+            view.series("hlse_scheduler_domain_calls_total")
                 .label("domain", "decode")
                 .label("status", "launched")
                 .window(span)
@@ -1176,7 +1142,7 @@ mod tests {
             Some(3.0)
         );
         assert_eq!(
-            view.series("evoserve_scheduler_domain_seconds_total")
+            view.series("hlse_scheduler_domain_seconds_total")
                 .label("phase", "device")
                 .window(span)
                 .sum(),
@@ -1192,7 +1158,7 @@ mod tests {
             Some(2.0)
         );
         assert_eq!(
-            view.series("evoserve_kernel_launches_total")
+            view.series("hlse_kernel_launches_total")
                 .label("op", "gemm")
                 .label("kernel", "m128_n256")
                 .window(span)
@@ -1200,7 +1166,7 @@ mod tests {
             Some(96.0)
         );
         let experts = view
-            .series("evoserve_expert_tokens_total")
+            .series("hlse_expert_tokens_total")
             .label("layer", "layers.3.mlp.experts")
             .by(span, "expert");
         assert_eq!(experts["0"].sum(), Some(5.0));
@@ -1218,7 +1184,7 @@ mod tests {
         let span = Duration::from_secs(60);
         for replica in ["0", "1"] {
             assert_eq!(
-                view.series("evoserve_replica_revision")
+                view.series("hlse_replica_revision")
                     .label("replica", replica)
                     .window(span)
                     .last(),

@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::str::FromStr;
 
-use evoserve_core::device_storage::{
+use hlse_core::device_storage::{
     Allocate, Close, DeploymentId, Derive, DeviceStorage, GetMode, Input, Kill, LocationId, Move, Open,
     Output, ProcId, ProcIdentity, Put, SessionId, StorageId, TensorAccess,
 };
-use evoserve_core::key::Key;
-use evoserve_core::machine::{Machine, drain};
+use hlse_core::key::Key;
+use hlse_core::machine::{Machine, drain};
 
 /// The outputs that await an answer, by what they name.
 #[derive(Default)]

@@ -70,7 +70,7 @@ def dependencies(packages: list[str]) -> list[str]:
     if not packages:
         return []
     lines = [f'{p} = {{ path = "{ROOT}/{PACKAGE_DIRS[p]}" }}' for p in packages]
-    return lines + [f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}']
+    return lines + [f'hlse = {{ path = "{ROOT}/sdk/hlse" }}']
 
 
 def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
@@ -86,39 +86,39 @@ def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
         "[dependencies]",
         *dependencies(packages or []),
         "",
-        "[package.metadata.evoserve]",
+        "[package.metadata.hlse]",
         f'model_dir = "{MODELS_DIR / "Qwen3.6-35B-A3B"}"',
         'served_model_name = "Qwen3.6-35B-A3B"',
         "max_model_len = 16384",
         "mem_fraction_static = 0.85",
         "",
-        "[package.metadata.evoserve.admin_config]",
+        "[package.metadata.hlse.admin_config]",
         'host = "127.0.0.1"',
         "port = 18795",
         "",
-        "[package.metadata.evoserve.storage_config]",
+        "[package.metadata.hlse.storage_config]",
         f'buffer_pool_trace = "{env.cases_state()}/bespoke/trace"',
     ]
     if c["draft"]:
         lines += [
             "",
-            "[package.metadata.evoserve.speculative_config]",
+            "[package.metadata.hlse.speculative_config]",
             f"num_draft_tokens = {c['draft']}",
         ]
     if c["experts"]:
         lines += [
             "",
-            "[package.metadata.evoserve.moe_config]",
+            "[package.metadata.hlse.moe_config]",
             "expert_parallel = true",
         ]
     lines += [
         "",
-        "[[package.metadata.evoserve.worker_groups]]",
+        "[[package.metadata.hlse.worker_groups]]",
         'id = "model"',
         f'ranks = ["{c["ranks"]}"]',
         "queue_depth = 2",
     ]
-    lines += ["", "[package.metadata.evoserve.worker_groups.blocks.model]"]
+    lines += ["", "[package.metadata.hlse.worker_groups.blocks.model]"]
     if c["tp"] > 1:
         lines.append(f"tensor_parallel_size = {c['tp']}")
     lines += ["", "[workspace]", ""]
@@ -128,13 +128,13 @@ def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
 def with_dsv41_env(options: str) -> str:
     """Injects env-resolved `model_dir`, calibration, and trace storage."""
     model_dir = os.environ.get(
-        "EVOSERVE_DEEPSEEK_V41_CHECKPOINT",
+        "HLSE_DEEPSEEK_V41_CHECKPOINT",
         str(MODELS_DIR / "DeepSeek-V4.1-Flash-1017"),
     )
     if "model_dir" not in options:
         options = options.replace(
-            "[package.metadata.evoserve]\n",
-            f'[package.metadata.evoserve]\nmodel_dir = "{model_dir}"\n',
+            "[package.metadata.hlse]\n",
+            f'[package.metadata.hlse]\nmodel_dir = "{model_dir}"\n',
             1,
         )
     calibration = (
@@ -159,7 +159,7 @@ def dsv41() -> None:
     """Writes Engine (c)'s deployments (`dsv41-tp4` and `dsv41-probes`)."""
     source = HERE.parents[2] / "tests" / "deployments" / "deepseek-v41"
     toml = (source / "Cargo.toml").read_text()
-    options = with_dsv41_env(toml[toml.index("[package.metadata.evoserve]") :])
+    options = with_dsv41_env(toml[toml.index("[package.metadata.hlse]") :])
     src_main = (source / "src" / "main.rs").read_text()
 
     variants = [
@@ -174,7 +174,7 @@ def dsv41() -> None:
         deps = [
             "deepseek-v41 = "
             f'{{ path = "{ROOT}/{PACKAGE_DIRS["deepseek-v41"]}" }}',
-            f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}',
+            f'hlse = {{ path = "{ROOT}/sdk/hlse" }}',
         ]
         if with_probes:
             deps.insert(
@@ -232,7 +232,7 @@ def video() -> None:
     """Writes engine (b)'s deployments from the tree's ulysses4 layout."""
     source = HERE.parents[2] / "configs" / "minimax_h3" / "ulysses4"
     toml = (source / "Cargo.toml").read_text()
-    groups = toml[toml.index("[[package.metadata.evoserve.worker_groups]]") :]
+    groups = toml[toml.index("[[package.metadata.hlse.worker_groups]]") :]
     for name, c in VIDEO.items():
         directory = PACKAGES / name
         if directory.exists():
@@ -252,9 +252,9 @@ def video() -> None:
                 "[dependencies]",
                 "minimax-h3 = "
                 f'{{ path = "{ROOT}/{PACKAGE_DIRS["minimax-h3"]}" }}',
-                f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}',
+                f'hlse = {{ path = "{ROOT}/sdk/hlse" }}',
                 "",
-                "[package.metadata.evoserve]",
+                "[package.metadata.hlse]",
                 f'model_dir = "{c["model"]}"',
                 f'served_model_name = "{c["served"]}"',
                 "max_running_requests = 1",
@@ -262,7 +262,7 @@ def video() -> None:
                 "mem_fraction_static = 0.9",
                 c["video"],
                 "",
-                "[package.metadata.evoserve.admin_config]",
+                "[package.metadata.hlse.admin_config]",
                 'host = "127.0.0.1"',
                 "port = 18795",
                 "",

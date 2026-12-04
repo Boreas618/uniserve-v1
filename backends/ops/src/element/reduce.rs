@@ -26,7 +26,7 @@
 
 use tensor::DType;
 
-use evoserve::primitives::Reduction;
+use hlse::primitives::Reduction;
 
 use crate::Op;
 use crate::Operand;

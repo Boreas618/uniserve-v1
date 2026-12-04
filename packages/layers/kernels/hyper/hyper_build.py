@@ -1,6 +1,6 @@
 """Build module of the gated hyper-connection PDL CUDA kernels."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -11,8 +11,8 @@ def compile(request):
     )
     ptr = "*bf16" if kernel_name.endswith("_bf16") else "*fp32"
     if kernel_name in (
-        "evoserve_hyper_combine_bf16",
-        "evoserve_hyper_combine_f32",
+        "hlse_hyper_combine_bf16",
+        "hlse_hyper_combine_f32",
     ):
         signature = {
             "streams": ptr,
@@ -24,8 +24,8 @@ def compile(request):
             "hidden": "i32",
         }
     elif kernel_name in (
-        "evoserve_hyper_low_act_bf16",
-        "evoserve_hyper_low_act_f32",
+        "hlse_hyper_low_act_bf16",
+        "hlse_hyper_low_act_f32",
     ):
         signature = {
             "both": ptr,
@@ -37,8 +37,8 @@ def compile(request):
             "injects": "i32",
         }
     elif kernel_name in (
-        "evoserve_hyper_mix_gate_bf16",
-        "evoserve_hyper_mix_gate_f32",
+        "hlse_hyper_mix_gate_bf16",
+        "hlse_hyper_mix_gate_f32",
     ):
         signature = {
             "normed": ptr,
@@ -49,8 +49,8 @@ def compile(request):
             "hidden": "i32",
         }
     elif kernel_name in (
-        "evoserve_hyper_add_broadcast_bf16",
-        "evoserve_hyper_add_broadcast_f32",
+        "hlse_hyper_add_broadcast_bf16",
+        "hlse_hyper_add_broadcast_f32",
     ):
         signature = {
             "streams": ptr,

@@ -9,7 +9,7 @@
 //! calls do in the model's instance. A kernel edited in a package is therefore a change of module,
 //! which a generation takes, whichever side of the module boundary calls it. The kernels of the
 //! base's own accounts (a step's inputs, its commit, the entries and recurrent states a commit
-//! moves: `evoserve::kernel::RESERVED`) are the built-in kernel library's alone, since they are lent
+//! moves: `hlse::kernel::RESERVED`) are the built-in kernel library's alone, since they are lent
 //! every request slot's progress and the whole arena writable: the registry refuses any other
 //! registration at their paths.
 //!

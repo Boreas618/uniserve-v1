@@ -4,7 +4,7 @@
 // All rights reserved.
 //
 // Adapted from sgl-nvidia-mega deepseek_v41/sm103/moe/src/route.cu@c77ff2e:
-// the ids are read from EvoServe's routes with a row stride (routed_route.cuh).
+// the ids are read from HLSE's routes with a row stride (routed_route.cuh).
 //
 // Route kernel of the DeepSeek-V4.1 low-batch routed-expert GEMMs
 // (routed_expert_gemm.py): builds the routing record (route.cuh) from

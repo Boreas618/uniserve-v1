@@ -8,7 +8,7 @@ description = "A deployment whose schedule is the package `priority`, which the 
 
 [dependencies]
 priority = { path = "../../../packages/schedules/priority" }
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

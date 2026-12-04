@@ -1,11 +1,11 @@
-//! End-to-end verification: raw connection bytes managed by `evoserve_core::connections::Connections`
-//! flow through the engine-hosted wasm32 `Handler` (`evoserve-builtins`: `http-api`, `openai`,
+//! End-to-end verification: raw connection bytes managed by `hlse_core::connections::Connections`
+//! flow through the engine-hosted wasm32 `Handler` (`hlse-builtins`: `http-api`, `openai`,
 //! `sql-query`, `telemetry`) with zero HTTP crate or wasm runtime in the daemon.
 
 use engine::handlers::{AcceptedFrame, HandlerContext, HandlerHost};
-use evoserve::handler::{Output, Usage};
-use evoserve_core::Machine as _;
-use evoserve_core::connections::{Connections, Input as ConnInput, recorded};
+use hlse::handler::{Output, Usage};
+use hlse_core::Machine as _;
+use hlse_core::connections::{Connections, Input as ConnInput, recorded};
 
 fn feed(conns: &mut Connections, input: ConnInput) {
     conns.take(input);
@@ -37,7 +37,7 @@ fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connecti
             ..HandlerContext::default()
         },
     )
-    .expect("instantiate HandlerHost over evoserve-builtins");
+    .expect("instantiate HandlerHost over hlse-builtins");
 
     // 1. Accept connection & deliver partial HTTP request -> NeedMore (0 bytes consumed).
     feed(&mut conns, ConnInput::Take { listener: 0 });

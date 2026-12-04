@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
-use evoserve_core::updater as core;
+use hlse_core::updater as core;
 use proto::admin::{ManagedProcess, ProcessState};
 use proto::process::{self, Command, Report, Request, Spawn};
 use serde::{Deserialize, Serialize};

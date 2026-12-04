@@ -26,7 +26,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 // Keep static weight loads pinned above `griddepcontrol.wait` (`ACQBULK`): without a
 // never-taken trap depending on the loaded value and a non-null weight pointer, `ptxas` may sink
@@ -195,7 +195,7 @@ __device__ __forceinline__ void routes_up_gate(
     int32_t first_expert,
     int32_t held_experts) {
     // The expert weight stacks, model parameters no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(up_gate);
+    HLSE_PDL_CONSTANT(up_gate);
     const int32_t route = blockIdx.y;
     const int32_t total_routes = tokens * top;
     if (route >= total_routes) {
@@ -427,7 +427,7 @@ __device__ __forceinline__ void routes_down(
     // their writes visible. `gated`, `ids` and `weights` are produced in the step, so every global
     // read follows it. The expert weight stack `down`, a model parameter no kernel of a step
     // writes, is the one pointer the kernel may read before the wait.
-    EVOSERVE_PDL_CONSTANT(down);
+    HLSE_PDL_CONSTANT(down);
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -552,7 +552,7 @@ __device__ __forceinline__ void routes_down(
 
 // The per-route products' entries, one for each element type of the stacks and activations.
 
-#define EVOSERVE_ROUTES_UP_GATE(name, T)                                                        \
+#define HLSE_ROUTES_UP_GATE(name, T)                                                        \
     extern "C" __global__ void __launch_bounds__(256, 4) name(                                \
         const T* hidden, const T* __restrict__ up_gate, const uint32_t* ids,                  \
         T* __restrict__ gated, int32_t tokens, int32_t top,                                   \
@@ -562,7 +562,7 @@ __device__ __forceinline__ void routes_down(
                           intermediate, first_expert, held_experts);                          \
     }
 
-#define EVOSERVE_ROUTES_DOWN(name, T)                                                           \
+#define HLSE_ROUTES_DOWN(name, T)                                                           \
     extern "C" __global__ void __launch_bounds__(256, 4) name(                                \
         const T* gated, const T* __restrict__ down, const uint32_t* ids,                      \
         const float* weights,                                                                 \
@@ -572,10 +572,10 @@ __device__ __forceinline__ void routes_down(
                        intermediate, first_expert, held_experts);                             \
     }
 
-EVOSERVE_ROUTES_UP_GATE(evoserve_routes_up_gate_bf16, __nv_bfloat16)
-EVOSERVE_ROUTES_UP_GATE(evoserve_routes_up_gate_f16, __half)
-EVOSERVE_ROUTES_DOWN(evoserve_routes_down_bf16, __nv_bfloat16)
-EVOSERVE_ROUTES_DOWN(evoserve_routes_down_f16, __half)
+HLSE_ROUTES_UP_GATE(hlse_routes_up_gate_bf16, __nv_bfloat16)
+HLSE_ROUTES_UP_GATE(hlse_routes_up_gate_f16, __half)
+HLSE_ROUTES_DOWN(hlse_routes_down_bf16, __nv_bfloat16)
+HLSE_ROUTES_DOWN(hlse_routes_down_f16, __half)
 
 __device__ __forceinline__ float silu_f32_r(float x) {
     return x / (1.0f + __expf(-x));
@@ -610,7 +610,7 @@ __device__ __forceinline__ uint4 silu_mul_u4_r(uint4 gv, uint4 uv) {
 ///
 /// Grid `(ceil(hidden / 16), tokens)`, 256 threads. Dynamic shared memory:
 /// `(top * intermediate + shared_k) * 2 + top * 8 + 4` bytes (rounded up to 16 bytes).
-extern "C" __global__ void __launch_bounds__(256, 4) evoserve_routes_down_shared_bf16(
+extern "C" __global__ void __launch_bounds__(256, 4) hlse_routes_down_shared_bf16(
     const __nv_bfloat16* gated,
     const __nv_bfloat16* __restrict__ down,
     const uint32_t* ids,
@@ -631,8 +631,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) evoserve_routes_down_shared
     int64_t shared_up_stride,
     int64_t router_gate_stride) {
     // The expert weight stacks, model parameters no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(down);
-    EVOSERVE_PDL_CONSTANT(shared_down);
+    HLSE_PDL_CONSTANT(down);
+    HLSE_PDL_CONSTANT(shared_down);
     const int32_t token = blockIdx.y;
     if (token >= tokens) {
         return;

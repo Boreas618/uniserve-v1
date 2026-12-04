@@ -1,6 +1,6 @@
 //! Measures a serving system through its public HTTP interface: one measurement
 //! point per run, written to a bundle, and the checks of bundles against their
-//! controls. The `evoserve-eval` executable is its
+//! controls. The `hlse-eval` executable is its
 //! command line.
 
 #![recursion_limit = "256"]

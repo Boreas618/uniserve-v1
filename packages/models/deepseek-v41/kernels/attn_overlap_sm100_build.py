@@ -2,7 +2,7 @@
 
 import json
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -18,7 +18,7 @@ def compile(request):
     )
     cuda.native(request, [unit])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "p0": "*u8",
             "p1": "*u8",

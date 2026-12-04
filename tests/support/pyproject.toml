@@ -1,4 +1,4 @@
-# The support package of EvoServe's Python tests: a pytest plugin and the
+# The support package of HLSE's Python tests: a pytest plugin and the
 # helpers the tests share.
 #
 # pytest loads the plugin through its `pytest11` entry point in every session
@@ -8,12 +8,12 @@
 # fixtures are the plugin's, and a stand-in program a test starts is a module
 # of this package run with `python -m`.
 [project]
-name = "evoserve-testing"
+name = "hlse-testing"
 version = "2.0.0"
-description = "The pytest plugin and helpers of EvoServe's Python tests"
+description = "The pytest plugin and helpers of HLSE's Python tests"
 requires-python = ">=3.12"
 dependencies = [
-    # The decoding of the MP4s the video cases receive (`evoserve_testing.media`),
+    # The decoding of the MP4s the video cases receive (`hlse_testing.media`),
     # and the arrays their frames and samples are compared as.
     "av>=14",
     "httpx",
@@ -28,12 +28,12 @@ dependencies = [
 ]
 
 [project.entry-points.pytest11]
-evoserve = "evoserve_testing.plugin"
+hlse = "hlse_testing.plugin"
 
 [build-system]
 requires = ["uv_build>=0.12,<0.13"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = "evoserve_testing"
+module-name = "hlse_testing"
 module-root = "src"

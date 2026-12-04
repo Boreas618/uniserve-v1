@@ -2,7 +2,7 @@
 
 import json
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -17,11 +17,11 @@ def compile(request):
     definitions = {}
     if "layers" in request.fields:
         definitions = {
-            "EVOSERVE_ENGRAM_HASH": 1,
-            "EVOSERVE_LAYERS": int(request.field("layers")),
-            "EVOSERVE_NGRAM": int(request.field("ngram")),
-            "EVOSERVE_HEADS": int(request.field("heads")),
-            "EVOSERVE_PER_TOKEN_HISTORY": (
+            "HLSE_ENGRAM_HASH": 1,
+            "HLSE_LAYERS": int(request.field("layers")),
+            "HLSE_NGRAM": int(request.field("ngram")),
+            "HLSE_HEADS": int(request.field("heads")),
+            "HLSE_PER_TOKEN_HISTORY": (
                 1 if bool(request.field("per_token_history")) else 0
             ),
         }
@@ -32,7 +32,7 @@ def compile(request):
     )
     cuda.native(request, [unit], libraries=["cuda"])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "hashes_ptr": "*u8",
             "table0_ptr": "*u8",

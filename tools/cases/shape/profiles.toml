@@ -1,7 +1,7 @@
-# Case 2's EvoServe points under its protocol 2, on the leader's GPUs 0 to 3 and the follower's GPUs 0
+# Case 2's HLSE points under its protocol 2, on the leader's GPUs 0 to 3 and the follower's GPUs 0
 # and 1. Each server is tools/cases/shape/serve.sh of the export of the tree under test
-# (EVOSERVE_TREE) serving one package of its packages/; a change is the next package, applied by
-# running serve.sh serve <package> beside it. EVOSERVE_TREE and EVOSERVE_ARTIFACTS_DIR, the prompts'
+# (HLSE_TREE) serving one package of its packages/; a change is the next package, applied by
+# running serve.sh serve <package> beside it. HLSE_TREE and HLSE_ARTIFACTS_DIR, the prompts'
 # root, are the host inventory's, expanded when the evaluator runs.
 root = "."
 
@@ -9,58 +9,58 @@ root = "."
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/host-removed"]
+command = ["${HLSE_TREE}/tools/cases/shape/serve.sh", "serve", "${HLSE_TREE}/tools/cases/shape/packages/host-removed"]
 
 [servers.shape-pd]
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/tp1dp6"]
+command = ["${HLSE_TREE}/tools/cases/shape/serve.sh", "serve", "${HLSE_TREE}/tools/cases/shape/packages/tp1dp6"]
 
 [servers.shape-1p5d]
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/1p5d"]
+command = ["${HLSE_TREE}/tools/cases/shape/serve.sh", "serve", "${HLSE_TREE}/tools/cases/shape/packages/1p5d"]
 
 [servers.shape-2p4d]
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/2p4d"]
+command = ["${HLSE_TREE}/tools/cases/shape/serve.sh", "serve", "${HLSE_TREE}/tools/cases/shape/packages/2p4d"]
 
 [servers.shape-3p3d]
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/3p3d"]
+command = ["${HLSE_TREE}/tools/cases/shape/serve.sh", "serve", "${HLSE_TREE}/tools/cases/shape/packages/3p3d"]
 
 [servers.shape-4p2d]
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/4p2d"]
+command = ["${HLSE_TREE}/tools/cases/shape/serve.sh", "serve", "${HLSE_TREE}/tools/cases/shape/packages/4p2d"]
 
 [servers.shape-5p1d]
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/5p1d"]
+command = ["${HLSE_TREE}/tools/cases/shape/serve.sh", "serve", "${HLSE_TREE}/tools/cases/shape/packages/5p1d"]
 
 [servers.shape-dep6]
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/dep6"]
+command = ["${HLSE_TREE}/tools/cases/shape/serve.sh", "serve", "${HLSE_TREE}/tools/cases/shape/packages/dep6"]
 
-[benchmarks.evoserve-pd]
+[benchmarks.hlse-pd]
 server = "shape-pd"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.evoserve-pd.load]
+[benchmarks.hlse-pd.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -69,51 +69,51 @@ seed = 42
 duration_s = 1200.0
 request_timeout_s = 3600.0
 
-[[benchmarks.evoserve-pd.load.mix]]
+[[benchmarks.hlse-pd.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-pd.load.mix]]
+[[benchmarks.hlse-pd.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.evoserve-pd.load.mix]]
+[[benchmarks.hlse-pd.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-pd.load.mix]]
+[[benchmarks.hlse-pd.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.evoserve-pd.sampling]
+[benchmarks.hlse-pd.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.evoserve-pd.sampling.extra_body]
+[benchmarks.hlse-pd.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.evoserve-pd.metrics]
+[benchmarks.hlse-pd.metrics]
 output_throughput = "higher"
 
-[benchmarks.evoserve-1p5d]
+[benchmarks.hlse-1p5d]
 server = "shape-1p5d"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.evoserve-1p5d.load]
+[benchmarks.hlse-1p5d.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -122,51 +122,51 @@ seed = 42
 duration_s = 1200.0
 request_timeout_s = 3600.0
 
-[[benchmarks.evoserve-1p5d.load.mix]]
+[[benchmarks.hlse-1p5d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-1p5d.load.mix]]
+[[benchmarks.hlse-1p5d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.evoserve-1p5d.load.mix]]
+[[benchmarks.hlse-1p5d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-1p5d.load.mix]]
+[[benchmarks.hlse-1p5d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.evoserve-1p5d.sampling]
+[benchmarks.hlse-1p5d.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.evoserve-1p5d.sampling.extra_body]
+[benchmarks.hlse-1p5d.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.evoserve-1p5d.metrics]
+[benchmarks.hlse-1p5d.metrics]
 output_throughput = "higher"
 
-[benchmarks.evoserve-2p4d]
+[benchmarks.hlse-2p4d]
 server = "shape-2p4d"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.evoserve-2p4d.load]
+[benchmarks.hlse-2p4d.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -175,51 +175,51 @@ seed = 42
 duration_s = 1200.0
 request_timeout_s = 3600.0
 
-[[benchmarks.evoserve-2p4d.load.mix]]
+[[benchmarks.hlse-2p4d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-2p4d.load.mix]]
+[[benchmarks.hlse-2p4d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.evoserve-2p4d.load.mix]]
+[[benchmarks.hlse-2p4d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-2p4d.load.mix]]
+[[benchmarks.hlse-2p4d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.evoserve-2p4d.sampling]
+[benchmarks.hlse-2p4d.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.evoserve-2p4d.sampling.extra_body]
+[benchmarks.hlse-2p4d.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.evoserve-2p4d.metrics]
+[benchmarks.hlse-2p4d.metrics]
 output_throughput = "higher"
 
-[benchmarks.evoserve-3p3d]
+[benchmarks.hlse-3p3d]
 server = "shape-3p3d"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.evoserve-3p3d.load]
+[benchmarks.hlse-3p3d.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -228,51 +228,51 @@ seed = 42
 duration_s = 1200.0
 request_timeout_s = 3600.0
 
-[[benchmarks.evoserve-3p3d.load.mix]]
+[[benchmarks.hlse-3p3d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-3p3d.load.mix]]
+[[benchmarks.hlse-3p3d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.evoserve-3p3d.load.mix]]
+[[benchmarks.hlse-3p3d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-3p3d.load.mix]]
+[[benchmarks.hlse-3p3d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.evoserve-3p3d.sampling]
+[benchmarks.hlse-3p3d.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.evoserve-3p3d.sampling.extra_body]
+[benchmarks.hlse-3p3d.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.evoserve-3p3d.metrics]
+[benchmarks.hlse-3p3d.metrics]
 output_throughput = "higher"
 
-[benchmarks.evoserve-4p2d]
+[benchmarks.hlse-4p2d]
 server = "shape-4p2d"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.evoserve-4p2d.load]
+[benchmarks.hlse-4p2d.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -281,51 +281,51 @@ seed = 42
 duration_s = 1200.0
 request_timeout_s = 3600.0
 
-[[benchmarks.evoserve-4p2d.load.mix]]
+[[benchmarks.hlse-4p2d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-4p2d.load.mix]]
+[[benchmarks.hlse-4p2d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.evoserve-4p2d.load.mix]]
+[[benchmarks.hlse-4p2d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-4p2d.load.mix]]
+[[benchmarks.hlse-4p2d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.evoserve-4p2d.sampling]
+[benchmarks.hlse-4p2d.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.evoserve-4p2d.sampling.extra_body]
+[benchmarks.hlse-4p2d.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.evoserve-4p2d.metrics]
+[benchmarks.hlse-4p2d.metrics]
 output_throughput = "higher"
 
-[benchmarks.evoserve-5p1d]
+[benchmarks.hlse-5p1d]
 server = "shape-5p1d"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.evoserve-5p1d.load]
+[benchmarks.hlse-5p1d.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -334,51 +334,51 @@ seed = 42
 duration_s = 1200.0
 request_timeout_s = 3600.0
 
-[[benchmarks.evoserve-5p1d.load.mix]]
+[[benchmarks.hlse-5p1d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-5p1d.load.mix]]
+[[benchmarks.hlse-5p1d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.evoserve-5p1d.load.mix]]
+[[benchmarks.hlse-5p1d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-5p1d.load.mix]]
+[[benchmarks.hlse-5p1d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.evoserve-5p1d.sampling]
+[benchmarks.hlse-5p1d.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.evoserve-5p1d.sampling.extra_body]
+[benchmarks.hlse-5p1d.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.evoserve-5p1d.metrics]
+[benchmarks.hlse-5p1d.metrics]
 output_throughput = "higher"
 
-[benchmarks.evoserve-layout]
+[benchmarks.hlse-layout]
 server = "shape-pd"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.evoserve-layout.load]
+[benchmarks.hlse-layout.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -388,74 +388,74 @@ duration_s = 1200.0
 request_timeout_s = 3600.0
 settle_s = 300.0
 
-[[benchmarks.evoserve-layout.load.mix]]
+[[benchmarks.hlse-layout.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-layout.load.mix]]
+[[benchmarks.hlse-layout.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.evoserve-layout.load.mix]]
+[[benchmarks.hlse-layout.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-layout.load.mix]]
+[[benchmarks.hlse-layout.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.evoserve-layout.sampling]
+[benchmarks.hlse-layout.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.evoserve-layout.sampling.extra_body]
+[benchmarks.hlse-layout.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.evoserve-layout.metrics]
+[benchmarks.hlse-layout.metrics]
 output_throughput = "higher"
 
-[[benchmarks.evoserve-layout.changes]]
+[[benchmarks.hlse-layout.changes]]
 name = "tp2dp3"
 at_s = 300.0
-package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tp2dp3"
+package = "${HLSE_TREE}/tools/cases/shape/packages/tp2dp3"
 
-[[benchmarks.evoserve-layout.changes]]
+[[benchmarks.hlse-layout.changes]]
 name = "tep4-tp2"
 after = "tp2dp3"
 delay_s = 300.0
-package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tep4-tp2"
+package = "${HLSE_TREE}/tools/cases/shape/packages/tep4-tp2"
 
-[[benchmarks.evoserve-layout.changes]]
+[[benchmarks.hlse-layout.changes]]
 name = "dep6"
 after = "tep4-tp2"
 delay_s = 300.0
-package = "${EVOSERVE_TREE}/tools/cases/shape/packages/dep6"
+package = "${HLSE_TREE}/tools/cases/shape/packages/dep6"
 
-[[benchmarks.evoserve-layout.changes]]
+[[benchmarks.hlse-layout.changes]]
 name = "tp1dp6"
 after = "dep6"
 delay_s = 300.0
-package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tp1dp6"
+package = "${HLSE_TREE}/tools/cases/shape/packages/tp1dp6"
 
-[benchmarks.evoserve-devices]
+[benchmarks.hlse-devices]
 server = "shape-pd"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.evoserve-devices.load]
+[benchmarks.hlse-devices.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -465,72 +465,72 @@ duration_s = 1200.0
 request_timeout_s = 3600.0
 settle_s = 300.0
 
-[[benchmarks.evoserve-devices.load.mix]]
+[[benchmarks.hlse-devices.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-devices.load.mix]]
+[[benchmarks.hlse-devices.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.evoserve-devices.load.mix]]
+[[benchmarks.hlse-devices.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.evoserve-devices.load.mix]]
+[[benchmarks.hlse-devices.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.evoserve-devices.sampling]
+[benchmarks.hlse-devices.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.evoserve-devices.sampling.extra_body]
+[benchmarks.hlse-devices.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.evoserve-devices.metrics]
+[benchmarks.hlse-devices.metrics]
 output_throughput = "higher"
 
-[[benchmarks.evoserve-devices.changes]]
+[[benchmarks.hlse-devices.changes]]
 name = "gpu-removed"
 at_s = 300.0
-package = "${EVOSERVE_TREE}/tools/cases/shape/packages/gpu-removed"
+package = "${HLSE_TREE}/tools/cases/shape/packages/gpu-removed"
 
-[[benchmarks.evoserve-devices.changes]]
+[[benchmarks.hlse-devices.changes]]
 name = "gpu-added"
 after = "gpu-removed"
 delay_s = 300.0
-package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tp1dp6"
+package = "${HLSE_TREE}/tools/cases/shape/packages/tp1dp6"
 
-[[benchmarks.evoserve-devices.changes]]
+[[benchmarks.hlse-devices.changes]]
 name = "host-removed"
 after = "gpu-added"
 delay_s = 300.0
-package = "${EVOSERVE_TREE}/tools/cases/shape/packages/host-removed"
+package = "${HLSE_TREE}/tools/cases/shape/packages/host-removed"
 
-[[benchmarks.evoserve-devices.changes]]
+[[benchmarks.hlse-devices.changes]]
 name = "host-added"
 after = "host-removed"
 delay_s = 300.0
-package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tp1dp6"
+package = "${HLSE_TREE}/tools/cases/shape/packages/tp1dp6"
 
 [benchmarks.slice-one-host]
 server = "shape-one-host"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 [benchmarks.slice-one-host.load]
 num_prompts = 256
@@ -583,7 +583,7 @@ server = "shape-pd"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 [benchmarks.slice-pd.load]
 num_prompts = 256
@@ -636,7 +636,7 @@ server = "shape-pd"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 [benchmarks.slice-changes.load]
 num_prompts = 256
@@ -688,34 +688,34 @@ output_throughput = "higher"
 [[benchmarks.slice-changes.changes]]
 name = "tp2dp3"
 at_s = 60.0
-package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tp2dp3"
+package = "${HLSE_TREE}/tools/cases/shape/packages/tp2dp3"
 
 [[benchmarks.slice-changes.changes]]
 name = "tep4-tp2"
 after = "tp2dp3"
 delay_s = 30.0
-package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tep4-tp2"
+package = "${HLSE_TREE}/tools/cases/shape/packages/tep4-tp2"
 
 [[benchmarks.slice-changes.changes]]
 name = "dep6"
 after = "tep4-tp2"
 delay_s = 30.0
-package = "${EVOSERVE_TREE}/tools/cases/shape/packages/dep6"
+package = "${HLSE_TREE}/tools/cases/shape/packages/dep6"
 
 [[benchmarks.slice-changes.changes]]
 name = "gpu-removed"
 after = "dep6"
 delay_s = 30.0
-package = "${EVOSERVE_TREE}/tools/cases/shape/packages/gpu-removed"
+package = "${HLSE_TREE}/tools/cases/shape/packages/gpu-removed"
 
 [[benchmarks.slice-changes.changes]]
 name = "host-removed"
 after = "gpu-removed"
 delay_s = 30.0
-package = "${EVOSERVE_TREE}/tools/cases/shape/packages/host-removed"
+package = "${HLSE_TREE}/tools/cases/shape/packages/host-removed"
 
 [[benchmarks.slice-changes.changes]]
 name = "tp1dp6"
 after = "host-removed"
 delay_s = 30.0
-package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tp1dp6"
+package = "${HLSE_TREE}/tools/cases/shape/packages/tp1dp6"

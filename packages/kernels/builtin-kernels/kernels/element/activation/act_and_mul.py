@@ -12,7 +12,7 @@ checks and its torch types stay with the operator's Rust side.
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
-from evoserve_kernels import dependent_launch
+from hlse_kernels import dependent_launch
 
 #: sqrt(8 / pi) and sqrt(1 / 2): constants of the two GELU forms.
 _SQRT_8_OVER_PI = tl.constexpr(1.5957691216057308)

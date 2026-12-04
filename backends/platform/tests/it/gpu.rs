@@ -3465,19 +3465,19 @@ fn fabric_communicator_carves_multicast_and_peer_buffers() {
 #[test]
 #[ignore = "child helper invoked by fabric_communicator_works_across_processes"]
 fn fabric_communicator_child_worker() {
-    let rank: i32 = std::env::var("EVOSERVE_FABRIC_TEST_RANK")
-        .expect("missing EVOSERVE_FABRIC_TEST_RANK")
+    let rank: i32 = std::env::var("HLSE_FABRIC_TEST_RANK")
+        .expect("missing HLSE_FABRIC_TEST_RANK")
         .parse()
         .unwrap();
-    let size: i32 = std::env::var("EVOSERVE_FABRIC_TEST_SIZE")
-        .expect("missing EVOSERVE_FABRIC_TEST_SIZE")
+    let size: i32 = std::env::var("HLSE_FABRIC_TEST_SIZE")
+        .expect("missing HLSE_FABRIC_TEST_SIZE")
         .parse()
         .unwrap();
-    let dev: i32 = std::env::var("EVOSERVE_FABRIC_TEST_DEV")
-        .expect("missing EVOSERVE_FABRIC_TEST_DEV")
+    let dev: i32 = std::env::var("HLSE_FABRIC_TEST_DEV")
+        .expect("missing HLSE_FABRIC_TEST_DEV")
         .parse()
         .unwrap();
-    let id = if let Ok(path) = std::env::var("EVOSERVE_FABRIC_TEST_ID_FILE") {
+    let id = if let Ok(path) = std::env::var("HLSE_FABRIC_TEST_ID_FILE") {
         if rank == 0 {
             let id = UniqueId::new().unwrap();
             let hex: String = id.0.iter().map(|b| format!("{b:02x}")).collect();
@@ -3507,8 +3507,7 @@ fn fabric_communicator_child_worker() {
             UniqueId(raw)
         }
     } else {
-        let hex =
-            std::env::var("EVOSERVE_FABRIC_TEST_ID").expect("missing EVOSERVE_FABRIC_TEST_ID");
+        let hex = std::env::var("HLSE_FABRIC_TEST_ID").expect("missing HLSE_FABRIC_TEST_ID");
         let mut raw = [0_u8; 128];
         for (i, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let s = std::str::from_utf8(chunk).unwrap();
@@ -3534,10 +3533,10 @@ fn fabric_communicator_works_across_processes() {
             "--ignored",
             "--nocapture",
         ])
-        .env("EVOSERVE_FABRIC_TEST_ID", &hex)
-        .env("EVOSERVE_FABRIC_TEST_RANK", "1")
-        .env("EVOSERVE_FABRIC_TEST_SIZE", "2")
-        .env("EVOSERVE_FABRIC_TEST_DEV", "1")
+        .env("HLSE_FABRIC_TEST_ID", &hex)
+        .env("HLSE_FABRIC_TEST_RANK", "1")
+        .env("HLSE_FABRIC_TEST_SIZE", "2")
+        .env("HLSE_FABRIC_TEST_DEV", "1")
         .spawn()
         .unwrap();
     let parent_res = verify_fabric_rank(0, 0, 2, id);
@@ -3570,10 +3569,10 @@ fn fabric_communicator_mixes_local_and_remote_ranks() {
             "--ignored",
             "--nocapture",
         ])
-        .env("EVOSERVE_FABRIC_TEST_ID", &hex)
-        .env("EVOSERVE_FABRIC_TEST_RANK", "2")
-        .env("EVOSERVE_FABRIC_TEST_SIZE", "3")
-        .env("EVOSERVE_FABRIC_TEST_DEV", "2")
+        .env("HLSE_FABRIC_TEST_ID", &hex)
+        .env("HLSE_FABRIC_TEST_RANK", "2")
+        .env("HLSE_FABRIC_TEST_SIZE", "3")
+        .env("HLSE_FABRIC_TEST_DEV", "2")
         .spawn()
         .unwrap();
     let t0 = thread::spawn(move || verify_fabric_rank(0, 0, 3, id));

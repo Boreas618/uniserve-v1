@@ -12,8 +12,8 @@ publish = false
 [dependencies]
 # The errors of reading a package's source (`package`), each with the file it concerns.
 anyhow.workspace = true
-# The directories that hold no package source (`evoserve::compute::UNSOURCED`, `package`).
-evoserve.workspace = true
+# The directories that hold no package source (`hlse::compute::UNSOURCED`, `package`).
+hlse.workspace = true
 # The sealing key's randomness (`seal`).
 getrandom.workspace = true
 # The ignore files that leave files out of a package's source (`package`).
@@ -32,7 +32,7 @@ sha2.workspace = true
 thiserror.workspace = true
 # A save of the package index that fails, which only costs the next process a read (`package`).
 tracing.workspace = true
-# The GPU targets' description, `python/src/evoserve_compile/targets.toml`.
+# The GPU targets' description, `python/src/hlse_compile/targets.toml`.
 toml.workspace = true
 
 # Whether the executable serves the checkout it was compiled in as its sysroot (`sysroot`): a
@@ -49,7 +49,7 @@ tempfile.workspace = true
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hlse_slice, values("device"))'] }
 
 [lints.clippy]
 clone_on_ref_ptr = "warn"

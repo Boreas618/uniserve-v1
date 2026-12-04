@@ -31,7 +31,7 @@
 //!   Servers for a task send their notices the same way ([`Notifier`]).
 //!
 //! Each turn, for each deployment, the pool and its turn backend run as a machine and
-//! its backend (`evoserve_core::machine::run`): the backend reads each group's `completed`
+//! its backend (`hlse_core::machine::run`): the backend reads each group's `completed`
 //! register and gives the pool its value; takes the requests of each submission queue in order
 //! (a record that cannot be read is responded to `Refused { cause: Request }` where its number
 //! can be read, and dropped otherwise), each request that gives up blocks followed by a
@@ -43,7 +43,7 @@
 //!
 //! A block whose last reference a request drops (a `Detach`, a `Release` or an `Evict` of a block
 //! no batch reads any more) gives its pages to the ledger of its arena, which returns their bytes
-//! at its next `Advance` (`evoserve_core::buffer_pool`). That `Advance` is a word the pool holds,
+//! at its next `Advance` (`hlse_core::buffer_pool`). That `Advance` is a word the pool holds,
 //! given again right after the request: a group whose last batch completed before the request
 //! moves its word no more, and what follows the request would otherwise find the bytes held
 //! until a batch completes: the next request of an arena one request fills waits for a batch

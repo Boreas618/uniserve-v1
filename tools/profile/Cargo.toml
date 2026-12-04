@@ -10,7 +10,7 @@ publish = false
 path = "src/lib.rs"
 
 [[bin]]
-name = "evoserve-profile"
+name = "hlse-profile"
 path = "src/main.rs"
 
 [dependencies]

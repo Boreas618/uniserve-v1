@@ -190,7 +190,7 @@ fn loaded_from(
         checkpoint,
         root,
         split,
-        &evoserve::progress::Acceptance::default(),
+        &hlse::progress::Acceptance::default(),
     )
 }
 
@@ -200,7 +200,7 @@ fn loaded_accepting(
     checkpoint: nn::Checkpoint,
     root: Option<&str>,
     split: &TextSplit,
-    acceptance: &evoserve::progress::Acceptance,
+    acceptance: &hlse::progress::Acceptance,
 ) -> nn::Result<Model> {
     let checkpoint = Arc::new(checkpoint);
     let store = MetaWeights::new();
@@ -552,7 +552,7 @@ fn the_qwen3_package_profiles_every_rank_of_every_split() {
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3-30B-A3B and builds a package for wasm32"]
 fn the_qwen3_package_replicates_key_value_heads_over_a_larger_split() {
-    use evoserve::context::Slice;
+    use hlse::context::Slice;
 
     let shapes: [Shape; 4] = [
         ("tensor split of 8", tensor_rank, 8),
@@ -880,8 +880,8 @@ fn the_qwen36_mtp_package_drafts() {
 }
 
 /// The checkpoint the deployment `tests/deployments/<root>` serves: resolved from
-/// `EVOSERVE_<ROOT>_CHECKPOINT` when set, otherwise from the manifest's
-/// `[package.metadata.evoserve] model_dir`, as a transformers checkpoint, with the drafter it
+/// `HLSE_<ROOT>_CHECKPOINT` when set, otherwise from the manifest's
+/// `[package.metadata.hlse] model_dir`, as a transformers checkpoint, with the drafter it
 /// states as a checkpoint of its own (`speculative_config.model_dir`) composed as its `drafter`
 /// component, as a rank opens them.
 fn deployment_checkpoint(root: &str) -> nn::Checkpoint {
@@ -903,9 +903,9 @@ fn deployment_checkpoint_with(root: &str, drafter: Option<&Path>) -> nn::Checkpo
     let options = table
         .get("package")
         .and_then(|package| package.get("metadata"))
-        .and_then(|metadata| metadata.get("evoserve"));
+        .and_then(|metadata| metadata.get("hlse"));
     let env_key = format!(
-        "EVOSERVE_{}_CHECKPOINT",
+        "HLSE_{}_CHECKPOINT",
         root.to_ascii_uppercase().replace('-', "_")
     );
     let directory = std::env::var(&env_key)
@@ -1073,7 +1073,7 @@ const ERGO_DRAFTS: u32 = 8;
 fn ergo_drafting(
     split: &TextSplit,
     drafts: u32,
-    acceptance: &evoserve::progress::Acceptance,
+    acceptance: &hlse::progress::Acceptance,
 ) -> nn::Result<Model> {
     let split = TextSplit {
         drafter: drafts > 0,
@@ -1152,7 +1152,7 @@ fn assert_verification_profiles(what: &str, model: &Model, axes: &[Split], draft
 #[ignore = "reads the checkpoints the deployment tests/deployments/ergo and its drafter name and \
             builds a package for wasm32"]
 fn the_ergo_package_drafts_with_its_dspark_drafter_on_one_rank_and_every_rank_of_its_split() {
-    use evoserve::progress::{Acceptance, Drafting, Rule};
+    use hlse::progress::{Acceptance, Drafting, Rule};
 
     let sampled = Acceptance {
         rule: Rule::Block,
@@ -1213,7 +1213,7 @@ fn the_ergo_package_drafts_with_its_dspark_drafter_on_one_rank_and_every_rank_of
 #[ignore = "reads the checkpoints the deployment tests/deployments/ergo and its drafter name and \
             builds a package for wasm32"]
 fn the_ergo_package_lays_out_its_draft_cache_whatever_the_drafts() {
-    use evoserve::progress::{Acceptance, Drafting, Rule};
+    use hlse::progress::{Acceptance, Drafting, Rule};
 
     let acceptance = Acceptance {
         rule: Rule::Block,

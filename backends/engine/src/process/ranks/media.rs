@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
-use evoserve::request::Media;
+use hlse::request::Media;
 
 use super::model::ModelRunner;
 use crate::batch::StepMode;
@@ -37,7 +37,7 @@ pub(crate) use crate::batch::Placement;
 /// and a block of units dealt over its ranks. A function belongs to one block; one that two
 /// model-parallel blocks name runs on the ranks of both.
 fn function_placements(
-    declared: &[evoserve::model::Block],
+    declared: &[hlse::model::Block],
     stated: &BTreeMap<String, proto::config::BlockConfig>,
 ) -> (Vec<String>, BTreeMap<String, Placement>) {
     let mut functions: Vec<String> = Vec::new();
@@ -47,12 +47,12 @@ fn function_placements(
             stated
                 .get(&block.name)
                 .map(|config| match (&block.partition, config.distribution) {
-                    (evoserve::model::Partition::Units, _) | (_, Some(_)) => Placement::Dealt {
+                    (hlse::model::Partition::Units, _) | (_, Some(_)) => Placement::Dealt {
                         block: block.name.clone(),
                         ranks: config.ranks.clone(),
                         per_rank: config.rank_units(),
                     },
-                    (evoserve::model::Partition::Mesh(_), None) => {
+                    (hlse::model::Partition::Mesh(_), None) => {
                         let mut ranks = config.ranks.clone();
                         ranks.sort_unstable();
                         Placement::Every(ranks)
@@ -291,7 +291,7 @@ pub(crate) fn media_region(peaks: &super::memory::Peaks, slots: u32) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::request::Media;
+    use hlse::request::Media;
 
     use super::{Placement, capacity_records, media_peaks, media_region};
     use crate::memory::division;

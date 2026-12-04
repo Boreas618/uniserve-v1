@@ -3,7 +3,7 @@
 // All rights reserved.
 //
 // Adapted from sgl-nvidia-mega deepseek_v41/sm103/moe/src/route_wide.cu@c77ff2e:
-// the ids are read from EvoServe's routes with a row stride, and a padded row's
+// the ids are read from HLSE's routes with a row stride, and a padded row's
 // record word holds the slot (row * top_k + k), as routed_route.cuh states; the
 // balanced-dealing mode is not part of this copy.
 //

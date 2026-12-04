@@ -6,7 +6,7 @@
 //!   lending of the step's tensors (live rows, expert load, sampling record, token history).
 //! - [`ShapeHost`] (`device = "meta"`): wraps strided [`MetaTensor`] views, makes `Module::launch`
 //!   and `Graph::replay` no-ops, and discovers model context/vocab/expert structure by running
-//!   `evoserve-builtins` wasm kernels directly with zero hardcoded operator switches in
+//!   `hlse-builtins` wasm kernels directly with zero hardcoded operator switches in
 //!   `backends/`.
 
 mod backends;
@@ -18,9 +18,9 @@ mod shape;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 
-use evoserve::abi;
-use evoserve::mesh::{Axis, DeviceMesh, Split};
-use evoserve::progress::Acceptance;
+use hlse::abi;
+use hlse::mesh::{Axis, DeviceMesh, Split};
+use hlse::progress::Acceptance;
 use nn::family::ExpertOrder;
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
 use registry::{Access, Argument, Extent, Handle, Handles, Koid, ObjectEntry, Objects, Term, koid};
@@ -189,14 +189,14 @@ pub(super) fn take_slot(
 /// A serving model instance that an update's prepared model runs its compared reference kernels
 /// in.
 pub(crate) trait Replaced: Send + Sync {
-    /// Whether the replaced model's registry (its deployment module or `evoserve-builtins`)
+    /// Whether the replaced model's registry (its deployment module or `hlse-builtins`)
     /// registers a kernel covering `key`.
     fn has_reference(&self, key: &str) -> bool;
 
     /// Runs the kernel `key` resolved by the replaced model's registry over `arguments`, lending
     /// tensor slots from `tensors` and advancing `launched`; returns `Ok(Some("module"))` when
     /// served by the replaced deployment module, `Ok(Some("base"))` when served by
-    /// `evoserve-builtins`, or `Ok(None)` when no covering kernel is registered.
+    /// `hlse-builtins`, or `Ok(None)` when no covering kernel is registered.
     ///
     /// The kernel reads what the caller's forward lent for its step (`step`: the batch, the
     /// pages, the expert exchange and the overwritten contexts) through the replaced model's own
@@ -228,18 +228,18 @@ pub(crate) struct LentStep {
 }
 
 /// The tensor library's element type of a package's element type.
-pub(crate) fn element(dtype: evoserve::tensor::DType) -> DType {
+pub(crate) fn element(dtype: hlse::tensor::DType) -> DType {
     match dtype {
-        evoserve::tensor::DType::Bf16 => DType::BF16,
-        evoserve::tensor::DType::F16 => DType::F16,
-        evoserve::tensor::DType::F32 => DType::F32,
-        evoserve::tensor::DType::Fp8 => DType::F8E4M3,
-        evoserve::tensor::DType::I32 => DType::I32,
-        evoserve::tensor::DType::I64 => DType::I64,
-        evoserve::tensor::DType::U32 => DType::U32,
-        evoserve::tensor::DType::U8 => DType::U8,
-        evoserve::tensor::DType::I16 => DType::I16,
-        evoserve::tensor::DType::F64 => DType::F64,
+        hlse::tensor::DType::Bf16 => DType::BF16,
+        hlse::tensor::DType::F16 => DType::F16,
+        hlse::tensor::DType::F32 => DType::F32,
+        hlse::tensor::DType::Fp8 => DType::F8E4M3,
+        hlse::tensor::DType::I32 => DType::I32,
+        hlse::tensor::DType::I64 => DType::I64,
+        hlse::tensor::DType::U32 => DType::U32,
+        hlse::tensor::DType::U8 => DType::U8,
+        hlse::tensor::DType::I16 => DType::I16,
+        hlse::tensor::DType::F64 => DType::F64,
     }
 }
 
@@ -251,7 +251,7 @@ pub(crate) fn dtype(code: u32) -> Result<DType, String> {
 }
 
 /// The fields each layer of `context` keeps, as the model declared them.
-pub(crate) fn declared_fields(context: &evoserve::context::Context) -> Vec<StateField> {
+pub(crate) fn declared_fields(context: &hlse::context::Context) -> Vec<StateField> {
     context
         .fields()
         .iter()
@@ -266,16 +266,16 @@ pub(crate) fn declared_fields(context: &evoserve::context::Context) -> Vec<State
 /// The boundary code of an element type.
 pub(crate) fn code(dtype: DType) -> Result<u32, String> {
     let named = match dtype {
-        DType::BF16 => evoserve::tensor::DType::Bf16,
-        DType::F16 => evoserve::tensor::DType::F16,
-        DType::F32 => evoserve::tensor::DType::F32,
-        DType::F8E4M3 => evoserve::tensor::DType::Fp8,
-        DType::I32 => evoserve::tensor::DType::I32,
-        DType::I64 => evoserve::tensor::DType::I64,
-        DType::U32 => evoserve::tensor::DType::U32,
-        DType::U8 => evoserve::tensor::DType::U8,
-        DType::I16 => evoserve::tensor::DType::I16,
-        DType::F64 => evoserve::tensor::DType::F64,
+        DType::BF16 => hlse::tensor::DType::Bf16,
+        DType::F16 => hlse::tensor::DType::F16,
+        DType::F32 => hlse::tensor::DType::F32,
+        DType::F8E4M3 => hlse::tensor::DType::Fp8,
+        DType::I32 => hlse::tensor::DType::I32,
+        DType::I64 => hlse::tensor::DType::I64,
+        DType::U32 => hlse::tensor::DType::U32,
+        DType::U8 => hlse::tensor::DType::U8,
+        DType::I16 => hlse::tensor::DType::I16,
+        DType::F64 => hlse::tensor::DType::F64,
         other => {
             return Err(format!(
                 "{other:?} has no element type at the module boundary"
@@ -302,7 +302,7 @@ pub(super) enum StoredRead {
     /// The part `split` of axis `axis` of a tensor.
     Shard(String, u32, Split),
     /// The selected entries of tensors, concatenated along their first axis.
-    Select(Vec<evoserve::base::Part>),
+    Select(Vec<hlse::base::Part>),
 }
 
 impl StoredRead {
@@ -321,13 +321,13 @@ impl StoredRead {
     pub(super) fn key(
         &self,
         pinned: Option<DType>,
-        layout: evoserve::checkpoint::Layout,
+        layout: hlse::checkpoint::Layout,
     ) -> String {
         let mut key = self.name();
         if let Some(dtype) = pinned {
             key = format!("{key} as {dtype:?}");
         }
-        if layout != evoserve::checkpoint::Layout::ROW_MAJOR {
+        if layout != hlse::checkpoint::Layout::ROW_MAJOR {
             key = format!("{key} in {layout:?}");
         }
         key
@@ -390,7 +390,7 @@ pub(super) fn opened_key(name: &str, axis: u32, split: Split) -> String {
 }
 
 /// The name `open` keeps a read of parts of the checkpoint's tensors under.
-pub(super) fn selected_key(parts: &[evoserve::base::Part]) -> String {
+pub(super) fn selected_key(parts: &[hlse::base::Part]) -> String {
     format!("{parts:?}")
 }
 
@@ -404,7 +404,7 @@ pub(super) struct Read {
     pub(super) acceptance: Acceptance,
 }
 
-/// A context lending's tensors in the order `evoserve::context` reads them, each read-only or
+/// A context lending's tensors in the order `hlse::context` reads them, each read-only or
 /// writable: what both hosts lend a kernel, the rank its bound tensors and the meta host tensors
 /// of their shapes, so the two cannot disagree on what a kernel may write.
 pub(crate) struct Lending<const N: usize> {
@@ -427,7 +427,7 @@ impl<const N: usize> Lending<N> {
     }
 }
 
-/// `evoserve::context::Pages`: the field's entries, its block scales and written flags
+/// `hlse::context::Pages`: the field's entries, its block scales and written flags
 /// (writable), the rows' tables, lengths, span offsets and query counts and the tokens' slots
 /// (read-only), the kernel workspace (writable), and the writable bits of the rows' tables
 /// (read-only), by which a kernel that places a token itself writes only a block the step
@@ -454,7 +454,7 @@ pub(crate) const PAGES: Lending<10> = Lending {
     ],
 };
 
-/// `evoserve::context::Field`: the requests' span offsets, lengths, pages, checkpoints and
+/// `hlse::context::Field`: the requests' span offsets, lengths, pages, checkpoints and
 /// checkpoint pages (read-only), the field's view of the device arena (writable), the page after
 /// each token and the requests' query counts (read-only).
 ///
@@ -497,7 +497,7 @@ pub(crate) struct Overwritten {
 pub(super) struct Record {
     pub(crate) extra: HashMap<String, String>,
     /// The record of a media request (`Request::media`); `None` for a token request.
-    pub(crate) media: Option<Arc<evoserve::request::Media>>,
+    pub(crate) media: Option<Arc<hlse::request::Media>>,
     pub(crate) generated: u64,
     pub(crate) pending: u64,
     pub(crate) prompt: u64,
@@ -1049,7 +1049,7 @@ impl TensorHost {
 
     /// The arena viewed as one axis of `dtype` elements, `[bytes / element_size]`: what a
     /// recurrent kernel addresses by the page columns' byte offsets
-    /// (`evoserve::context::Field::arena`), the view the forward in progress was lent.
+    /// (`hlse::context::Field::arena`), the view the forward in progress was lent.
     ///
     /// # Errors
     ///
@@ -1063,7 +1063,7 @@ impl TensorHost {
         view.typed(dtype).map_err(|error| error.to_string())
     }
 
-    /// Lends the step's sampling record (`evoserve::sampling::Sampling`), each field read-only but
+    /// Lends the step's sampling record (`hlse::sampling::Sampling`), each field read-only but
     /// the validity a sampled step writes, handle 0 for a field the step lends none of; `None`
     /// outside a step that lends one.
     pub(super) fn sampling(&mut self, handles: &mut Handles<ObjectEntry>) -> Option<Vec<u32>> {
@@ -1145,7 +1145,7 @@ impl TensorHost {
         &mut self,
         read: &StoredRead,
         (shape, dtype): (Option<&[usize]>, DType),
-        layout: evoserve::checkpoint::Layout,
+        layout: hlse::checkpoint::Layout,
     ) -> Result<(Tensor, Option<[u8; 32]>), String> {
         let (dims, stored) = self.read_extents(read)?;
         let floating = |dtype: DType| matches!(dtype, DType::BF16 | DType::F16 | DType::F32);
@@ -1404,11 +1404,11 @@ impl TensorHost {
 
     /// Begins a call of one media request, whose record is `record`: what the call's request
     /// view reads (`Request::media`, `Request::computed`). Returns the view the call lends.
-    pub(crate) fn begin_media_call(&mut self, record: Record) -> [evoserve::request::Request; 1] {
+    pub(crate) fn begin_media_call(&mut self, record: Record) -> [hlse::request::Request; 1] {
         self.launched = 0;
         self.requests = vec![record];
-        [evoserve::request::Request::new(
-            evoserve::request::RequestId(0),
+        [hlse::request::Request::new(
+            hlse::request::RequestId(0),
             None,
         )]
     }
@@ -1424,7 +1424,7 @@ impl TensorHost {
         backings: &[crate::memory::context::ContextLayout],
         payload: &Tensor,
         fields: &[(String, Tensor)],
-    ) -> (Vec<(String, u32, u32)>, [evoserve::request::Request; 1]) {
+    ) -> (Vec<(String, u32, u32)>, [hlse::request::Request; 1]) {
         self.launched = 0;
         let contexts = backings
             .iter()
@@ -1453,8 +1453,8 @@ impl TensorHost {
         self.requests = vec![Record::default()];
         (
             contexts,
-            [evoserve::request::Request::new(
-                evoserve::request::RequestId(0),
+            [hlse::request::Request::new(
+                hlse::request::RequestId(0),
                 None,
             )],
         )

@@ -47,7 +47,7 @@
 #include <exception>
 
 #include "all_reduce_add_rms_norm.h"
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 // GPU-wide + NVSwitch single-packet barrier.
 // Every CTA calls once its prior writes are complete; the final arriving CTA on
@@ -319,7 +319,7 @@ __device__ __forceinline__ void clear_lamport_peers(
 // residual` in FP32, and finishes with a 1-barrier RMSNorm. Eliminates the local staging copy,
 // GPU-wide arrival barrier, NVSwitch flag round-trip, and second `multimem.ld_reduce` round-trip.
 template <int NRanks>
-__global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_bf16(
+__global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_lamport_narrow_bf16(
     const void* src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
@@ -337,7 +337,7 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_b
     int32_t arrival_stride,
     int32_t skip_publish) {
     // The norm weight, a model parameter: read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight_ptr);
+    HLSE_PDL_CONSTANT(weight_ptr);
     constexpr int64_t kSlotBytes = 8LL * 1024LL * 1024LL;
     constexpr int64_t kLaneU4 = (kSlotBytes / NRanks) >> 4;
 
@@ -599,12 +599,12 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_b
 // e.g. BS=64 / 256 tokens at TP4):
 //
 // Shares the exact same 3-ring `[32 MiB, 56 MiB)` (3 x 8 MiB) Lamport buffers and `lstate` layout
-// as `evoserve_ar_add_rms_norm_lamport_narrow_bf16`. Prefetches the norm weight before
+// as `hlse_ar_add_rms_norm_lamport_narrow_bf16`. Prefetches the norm weight before
 // `griddepcontrol.wait`, keeps both `x_self` rows in registers (eliminating the second
 // `src_u4` read), advances `lstate` inside the NVSwitch flight window, and fuses both rows'
 // RMSNorm reductions into a single `__syncthreads()` (`smem[2][8]`).
 template <int NRanks>
-__global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow2_bf16(
+__global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_lamport_multirow2_bf16(
     const void* src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
@@ -622,7 +622,7 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
     int32_t arrival_stride,
     int32_t skip_publish) {
     // The norm weight, a model parameter: read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight_ptr);
+    HLSE_PDL_CONSTANT(weight_ptr);
     constexpr int64_t kSlotBytes = 8LL * 1024LL * 1024LL;
     constexpr int64_t kLaneU4 = (kSlotBytes / NRanks) >> 4;
 
@@ -1000,7 +1000,7 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
 // and polls/normalizes 2 rows per iteration with double-buffered `smem[2][2][8]` (1 barrier per
 // 2 rows, zero inter-iteration barrier for 4-row BS=128).
 template <int NRanks>
-__global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow_pipe2_bf16(
+__global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_lamport_multirow_pipe2_bf16(
     const void* src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
@@ -1018,7 +1018,7 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
     int32_t arrival_stride,
     int32_t skip_publish) {
     // The norm weight, a model parameter: read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight_ptr);
+    HLSE_PDL_CONSTANT(weight_ptr);
     constexpr int64_t kSlotBytes = 8LL * 1024LL * 1024LL;
     constexpr int64_t kLaneU4 = (kSlotBytes / NRanks) >> 4;
 
@@ -1322,7 +1322,7 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
 // ~10K registers/SM (~15% of the SM register file), preserving full Blackwell PDL overlap with
 // adjacent `o_proj`/`down_proj` and `qkv_proj`/`gate_up_proj` GEMMs across BS=1..128.
 // Launched with `gridDim.x` the entry's CTA count, as every kernel of the module.
-extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_oneshot_narrow_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_oneshot_narrow_bf16(
     const void* src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
@@ -1341,7 +1341,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_onesh
     int32_t centred,
     int32_t arrival_stride) {
     // The norm weight, a model parameter: read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight_ptr);
+    HLSE_PDL_CONSTANT(weight_ptr);
     const int bid = blockIdx.x;
     const int tid = threadIdx.x;
     const int stride = gridDim.x * 256;
@@ -1540,7 +1540,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_onesh
 
 // General wide 1-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm (`bytes <= 2 MiB`,
 // `2048 < hidden <= 8192`, `hidden % 8 == 0`).
-extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_oneshot_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_oneshot_bf16(
     const void* src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
@@ -1559,7 +1559,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_onesh
     int32_t centred,
     int32_t arrival_stride) {
     // The norm weight, a model parameter: read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight_ptr);
+    HLSE_PDL_CONSTANT(weight_ptr);
     const int bid = blockIdx.x;
     const int tid = threadIdx.x;
     const int stride = gridDim.x * 256;
@@ -1680,7 +1680,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_onesh
 // Fused 2-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm (`2 MiB < bytes <= 24 MiB`,
 // `hidden <= 2048`, `hidden % 8 == 0`): dedicated warp-per-row prefill kernel (8 warps/CTA =
 // 1,024 independent warps, zero CTA barriers during normalization, ~22K regs/SM).
-extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twoshot_warp_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_twoshot_warp_bf16(
     const void* src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
@@ -1697,7 +1697,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twosh
     float eps,
     int32_t centred) {
     // The norm weight, a model parameter: read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight_ptr);
+    HLSE_PDL_CONSTANT(weight_ptr);
     const int bid = blockIdx.x;
     const int tid = threadIdx.x;
     const int stride = gridDim.x * 256;
@@ -1832,7 +1832,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twosh
 
 // General wide 2-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm (`2 MiB < bytes <= 24 MiB`,
 // `2048 < hidden <= 8192`, chunked by whole rows by the caller when payloads exceed 24 MiB).
-extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twoshot_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_twoshot_bf16(
     const void* src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
@@ -1849,7 +1849,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twosh
     float eps,
     int32_t centred) {
     // The norm weight, a model parameter: read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight_ptr);
+    HLSE_PDL_CONSTANT(weight_ptr);
     const int bid = blockIdx.x;
     const int tid = threadIdx.x;
     const int stride = gridDim.x * 256;
@@ -2094,7 +2094,7 @@ __device__ __forceinline__ void clear_lamport_peers_w32(
 // (`2048 < hidden <= 8192`, `rows <= grid`, `NRanks * bytes <= 8 MiB`).
 // 1024 threads/CTA (1 uint4/thread, 0 dynamic SMEM -> full PDL co-residency, 0 spills).
 template <int NRanks>
-__global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_lamport_wide_bf16(
+__global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_add_rms_norm_lamport_wide_bf16(
     const void* src_ptr,
     void* residual_ptr,
     const void* __restrict__ weight_ptr,
@@ -2112,7 +2112,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_lamp
     int32_t arrival_stride,
     int32_t skip_publish) {
     // The norm weight, a model parameter: read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight_ptr);
+    HLSE_PDL_CONSTANT(weight_ptr);
     constexpr int64_t kSlotBytes = 8LL * 1024LL * 1024LL;
     constexpr int64_t kLaneU4 = (kSlotBytes / NRanks) >> 4;
 
@@ -2354,7 +2354,7 @@ __device__ __forceinline__ void twoshot_reduce_broadcast_w32(
 // `act <= 48` active CTAs, `act`-subset Barrier 2, and single-barrier 32-warp shuffle RMSNorm.
 // Preserves `gridDim.x = ctas()` (`arrival_stride = 128`) compatibility with persisted `state2`
 // across zero-restart `effect generation` hot-updates.
-__global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_twoshot_wide_bf16(
+__global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_add_rms_norm_twoshot_wide_bf16(
     const void* src_ptr,
     void* residual_ptr,
     const void* __restrict__ weight_ptr,
@@ -2373,7 +2373,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_twos
     int32_t centred,
     int32_t act) {
     // The norm weight, a model parameter: read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight_ptr);
+    HLSE_PDL_CONSTANT(weight_ptr);
     const int32_t bid = static_cast<int32_t>(blockIdx.x);
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t row_u4 = static_cast<int32_t>(hidden >> 3);
@@ -2706,7 +2706,7 @@ __device__ __forceinline__ float arn_block_reduce_sum(float val, float* slot, in
 }
 
 template <int NRanks, int kBlockThreads>
-__global__ void __launch_bounds__(kBlockThreads, 1) evoserve_ar_add_rms_norm_bt_twoshot_bf16(
+__global__ void __launch_bounds__(kBlockThreads, 1) hlse_ar_add_rms_norm_bt_twoshot_bf16(
     const void* src_ptr,
     void* residual_ptr,
     const void* __restrict__ weight_ptr,
@@ -2724,7 +2724,7 @@ __global__ void __launch_bounds__(kBlockThreads, 1) evoserve_ar_add_rms_norm_bt_
     int32_t split_shift,
     int32_t chunk_shift) {
     // The norm weight, a model parameter: read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight_ptr);
+    HLSE_PDL_CONSTANT(weight_ptr);
     constexpr int kRankShift = (NRanks == 2) ? 1 : (NRanks == 4) ? 2 : 3;
     constexpr int64_t kBtInLaneU4 = (kArnBtInBytes / NRanks) >> 4;
     constexpr int kWarps = kBlockThreads / 32;
@@ -2926,7 +2926,7 @@ constexpr int64_t kNarrowHidden = 2048;
 // The most CTAs a launch takes, at most one a multiprocessor.
 constexpr int kMaxCtas = 128;
 
-int32_t refuse(evoserve_all_reduce_add_rms_norm_call* call, const char* message) {
+int32_t refuse(hlse_all_reduce_add_rms_norm_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
 }
@@ -2996,7 +2996,7 @@ cudaError_t launch_pdl(void (*kernel)(Args...), int grid, cudaStream_t stream, A
   return launch_pdl_block(kernel, grid, kThreads, stream, args...);
 }
 
-int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream) {
+int32_t launch(hlse_all_reduce_add_rms_norm_call* call, cudaStream_t stream) {
   if (call->rows <= 0) {
     return 0;
   }
@@ -3052,21 +3052,21 @@ int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
     auto* lstate = reinterpret_cast<uint64_t*>(local + kLamportLocalOffset);
     auto kernel = pipe2_loop
                       ? (call->ranks == 2
-                             ? evoserve_ar_add_rms_norm_lamport_multirow_pipe2_bf16<2>
+                             ? hlse_ar_add_rms_norm_lamport_multirow_pipe2_bf16<2>
                              : (call->ranks == 4
-                                    ? evoserve_ar_add_rms_norm_lamport_multirow_pipe2_bf16<4>
-                                    : evoserve_ar_add_rms_norm_lamport_multirow_pipe2_bf16<8>))
+                                    ? hlse_ar_add_rms_norm_lamport_multirow_pipe2_bf16<4>
+                                    : hlse_ar_add_rms_norm_lamport_multirow_pipe2_bf16<8>))
                       : (multirow
                              ? (call->ranks == 2
-                                    ? evoserve_ar_add_rms_norm_lamport_multirow2_bf16<2>
+                                    ? hlse_ar_add_rms_norm_lamport_multirow2_bf16<2>
                                     : (call->ranks == 4
-                                           ? evoserve_ar_add_rms_norm_lamport_multirow2_bf16<4>
-                                           : evoserve_ar_add_rms_norm_lamport_multirow2_bf16<8>))
+                                           ? hlse_ar_add_rms_norm_lamport_multirow2_bf16<4>
+                                           : hlse_ar_add_rms_norm_lamport_multirow2_bf16<8>))
                              : (call->ranks == 2
-                                    ? evoserve_ar_add_rms_norm_lamport_narrow_bf16<2>
+                                    ? hlse_ar_add_rms_norm_lamport_narrow_bf16<2>
                                     : (call->ranks == 4
-                                           ? evoserve_ar_add_rms_norm_lamport_narrow_bf16<4>
-                                           : evoserve_ar_add_rms_norm_lamport_narrow_bf16<8>)));
+                                           ? hlse_ar_add_rms_norm_lamport_narrow_bf16<4>
+                                           : hlse_ar_add_rms_norm_lamport_narrow_bf16<8>)));
     cudaError_t status = launch_pdl(
         kernel, lamport_grid, stream, static_cast<const void*>(call->x), call->residual,
         static_cast<const void*>(call->weight), call->out, uc_lamport, mc_lamport, mc_init_flag,
@@ -3089,9 +3089,9 @@ int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
     auto* uc_init_flag = reinterpret_cast<uint64_t*>(uc + kFlagOffset + kLamportInitFlagOffset);
     auto* lstate = reinterpret_cast<uint64_t*>(local + kLamportLocalOffset);
     auto kernel = call->ranks == 2
-                      ? evoserve_ar_add_rms_norm_lamport_wide_bf16<2>
-                      : (call->ranks == 4 ? evoserve_ar_add_rms_norm_lamport_wide_bf16<4>
-                                          : evoserve_ar_add_rms_norm_lamport_wide_bf16<8>);
+                      ? hlse_ar_add_rms_norm_lamport_wide_bf16<2>
+                      : (call->ranks == 4 ? hlse_ar_add_rms_norm_lamport_wide_bf16<4>
+                                          : hlse_ar_add_rms_norm_lamport_wide_bf16<8>);
     cudaError_t status = launch_pdl_block(
         kernel, lamport_grid, kWideThreads, stream, static_cast<const void*>(call->x),
         call->residual, static_cast<const void*>(call->weight), call->out, uc_lamport, mc_lamport,
@@ -3140,9 +3140,9 @@ int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
       cudaError_t status;
       if (narrow) {
         auto kernel = call->ranks == 2
-                          ? evoserve_ar_add_rms_norm_bt_twoshot_bf16<2, 256>
-                          : (call->ranks == 4 ? evoserve_ar_add_rms_norm_bt_twoshot_bf16<4, 256>
-                                              : evoserve_ar_add_rms_norm_bt_twoshot_bf16<8, 256>);
+                          ? hlse_ar_add_rms_norm_bt_twoshot_bf16<2, 256>
+                          : (call->ranks == 4 ? hlse_ar_add_rms_norm_bt_twoshot_bf16<4, 256>
+                                              : hlse_ar_add_rms_norm_bt_twoshot_bf16<8, 256>);
         status = launch_pdl_block(
             kernel, bt_grid, 256u, stream, static_cast<const void*>(call->x), call->residual,
             static_cast<const void*>(call->weight), call->out, call->bt_unicast, call->bt_multicast,
@@ -3150,10 +3150,10 @@ int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
             call->rank, call->rows, call->hidden, eps, centred, split_shift, chunk_shift);
       } else {
         auto kernel = call->ranks == 2
-                          ? evoserve_ar_add_rms_norm_bt_twoshot_bf16<2, kWideThreads>
+                          ? hlse_ar_add_rms_norm_bt_twoshot_bf16<2, kWideThreads>
                           : (call->ranks == 4
-                                 ? evoserve_ar_add_rms_norm_bt_twoshot_bf16<4, kWideThreads>
-                                 : evoserve_ar_add_rms_norm_bt_twoshot_bf16<8, kWideThreads>);
+                                 ? hlse_ar_add_rms_norm_bt_twoshot_bf16<4, kWideThreads>
+                                 : hlse_ar_add_rms_norm_bt_twoshot_bf16<8, kWideThreads>);
         status = launch_pdl_block(
             kernel, bt_grid, kWideThreads, stream, static_cast<const void*>(call->x),
             call->residual, static_cast<const void*>(call->weight), call->out, call->bt_unicast,
@@ -3174,8 +3174,8 @@ int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
     // scheduling and atomic contention on small decode/verify batches while
     // keeping `state_ptr[16]` aligned to `seq * grid`.
     const int oneshot_grid = call->rows < grid ? static_cast<int>(call->rows) : grid;
-    auto kernel = call->hidden <= kNarrowHidden ? evoserve_ar_add_rms_norm_oneshot_narrow_bf16
-                                                : evoserve_ar_add_rms_norm_oneshot_bf16;
+    auto kernel = call->hidden <= kNarrowHidden ? hlse_ar_add_rms_norm_oneshot_narrow_bf16
+                                                : hlse_ar_add_rms_norm_oneshot_bf16;
     cudaError_t status = launch_pdl(
         kernel, oneshot_grid, stream, static_cast<const void*>(call->x), call->residual,
         static_cast<const void*>(call->weight), call->out, static_cast<void*>(uc),
@@ -3211,7 +3211,7 @@ int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
         }
       }
       status = launch_pdl_block(
-          evoserve_ar_add_rms_norm_twoshot_wide_bf16, grid, kWideThreads, stream,
+          hlse_ar_add_rms_norm_twoshot_wide_bf16, grid, kWideThreads, stream,
           static_cast<const void*>(static_cast<const char*>(call->x) + offset),
           static_cast<void*>(static_cast<char*>(call->residual) + offset),
           static_cast<const void*>(call->weight),
@@ -3221,8 +3221,8 @@ int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
           reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(uc_flag) + kTwoShotFlagOffset),
           state2, r_base, r_end, call->ranks, rows, call->hidden, eps, centred, act);
     } else {
-      auto kernel = rows >= 2 * grid ? evoserve_ar_add_rms_norm_twoshot_warp_bf16
-                                     : evoserve_ar_add_rms_norm_twoshot_bf16;
+      auto kernel = rows >= 2 * grid ? hlse_ar_add_rms_norm_twoshot_warp_bf16
+                                     : hlse_ar_add_rms_norm_twoshot_bf16;
       status = launch_pdl(
           kernel, grid, stream, static_cast<const void*>(static_cast<const char*>(call->x) + offset),
           static_cast<void*>(static_cast<char*>(call->residual) + offset),
@@ -3243,7 +3243,7 @@ int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
 }  // namespace
 
 /// The module's entry: the launch, and an exception turned into a message.
-extern "C" int32_t evoserve_launch(evoserve_all_reduce_add_rms_norm_call* call, void* stream) {
+extern "C" int32_t hlse_launch(hlse_all_reduce_add_rms_norm_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

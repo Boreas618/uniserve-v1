@@ -1,4 +1,4 @@
-//! SGLang KV events [`Probe`](evoserve::probe::Probe) package.
+//! SGLang KV events [`Probe`](hlse::probe::Probe) package.
 //!
 //! Each scheduler that states its pages' changes (`kv.block_event`, while the deployment states
 //! `kv_events_config.endpoint`) is one SGLang publisher: its [`Tracker`] chains the pages'
@@ -8,15 +8,15 @@
 //! scheduler's endpoint for subscribers to dial or dials a subscriber that binds, as SGLang
 //! decides ([`zmtp::Pub`]). The publisher keeps the last batches (`buffer_steps`) for its replay
 //! ROUTER socket, whose requests it answers at each flush ([`replay`]). The sockets are the
-//! base's connections and listeners (`evoserve::base::listen`, `connect`), on the leader's
+//! base's connections and listeners (`hlse::base::listen`, `connect`), on the leader's
 //! node.
 
 pub mod zmtp;
 
 use std::collections::{HashMap, VecDeque};
 
-pub use evoserve::kv::Medium;
-use evoserve::probe::{Function, Probe, Span};
+pub use hlse::kv::Medium;
+use hlse::probe::{Function, Probe, Span};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
@@ -568,7 +568,7 @@ impl Probe for KvEventsProbe {
 
 /// Registers the built-in KV events probe.
 pub fn register() {
-    evoserve::register::probe("kv-events", KvEventsProbe::new());
+    hlse::register::probe("kv-events", KvEventsProbe::new());
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 # The repository's checks and test suites. cargo is rustup's, at the release
 # `rust-toolchain.toml` pins; every Python command runs in the repository's
-# environment, which installs the `evoserve` executable the tests run. Serving
-# is `evoserve serve <package>`, a policy package directory (docs/configuration.md).
+# environment, which installs the `hlse` executable the tests run. Serving
+# is `hlse serve <package>`, a policy package directory (docs/configuration.md).
 
 # A recipe's arguments reach its command as the shell's positional arguments,
 # so `"$@"` passes each one as it was given, a marker expression's spaces
@@ -46,12 +46,12 @@ bench-build *cargo:
 rules:
     python3 -I tools/ownership/rules.py
     cargo deny --all-features check bans
-    cargo clippy -p evoserve-core --lib --no-deps -- -D warnings
+    cargo clippy -p hlse-core --lib --no-deps -- -D warnings
 
 # The release's third-party licenses (docs/licenses.md): the base's license policy of `deny.toml`
-# over the workspace's default features, which every program of the `evoserve` distribution, the
+# over the workspace's default features, which every program of the `hlse` distribution, the
 # tools and the sysroot's packages are built with; the media component's policy
-# (`backends/media/deny.toml`) over `evoserve-media` as its package builds it; the advisories and
+# (`backends/media/deny.toml`) over `hlse-media` as its package builds it; the advisories and
 # sources of every crate with every feature; and the inventory of `docs/licenses/` against the
 # locks. cargo-deny fetches the RustSec advisory database, and the inventory reads the Python
 # wheels' metadata from the package index; it runs in the repository's environment, for
@@ -100,16 +100,16 @@ test-python-gpu *pytest:
     {{ uv_run }} pytest -n auto --dist loadgroup --basetemp "{{ e2e }}/pytest" \
         --junitxml "{{ e2e }}/junit.xml" -m "e2e and gpu" "$@"
 
-# Every deployment runs `evoserve` under memcheck (tests/python/sanitizer/evoserve),
+# Every deployment runs `hlse` under memcheck (tests/python/sanitizer/hlse),
 # its engines included, with more of each device left free
 # (tests/python/sanitizer/options.toml) and every wait stretched (docs/testing.md).
 [doc("The missing-state tests (GPU) under compute-sanitizer's memcheck; arguments go to pytest")]
 test-python-sanitizer *pytest:
-    {{ just_executable() }} e2e="{{ e2e }}" test-python-gpu --evoserve tests/python/sanitizer/evoserve --time-scale 20 \
+    {{ just_executable() }} e2e="{{ e2e }}" test-python-gpu --hlse tests/python/sanitizer/hlse --time-scale 20 \
         --serve-config tests/python/sanitizer/options.toml \
         -m "e2e and gpu and missing_state" "$@"
 
-[doc("Verify the shipped evoserve-core crate in place with Verus (zero escapes, default-off serde)")]
+[doc("Verify the shipped hlse-core crate in place with Verus (zero escapes, default-off serde)")]
 verus-core *verus:
     tools/verification/scripts/verus_core.sh "$@"
 

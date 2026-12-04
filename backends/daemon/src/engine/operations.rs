@@ -313,10 +313,10 @@ impl EngineClient {
     /// ```
     pub async fn take_program(
         &self,
-        program: evoserve_core::updater::Program,
+        program: hlse_core::updater::Program,
         taken: Program,
         bound: std::time::Duration,
-    ) -> (evoserve_core::updater::Program, Result<EngineReply, String>) {
+    ) -> (hlse_core::updater::Program, Result<EngineReply, String>) {
         let reply = match tokio::time::timeout(bound, self.apply_program(taken)).await {
             Ok(reply) => reply,
             Err(_) => Err(format!(

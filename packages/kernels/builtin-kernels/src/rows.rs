@@ -1,12 +1,12 @@
 //! The copies of an overwritten context's pages inside the device arena
-//! (`evoserve::context::CopyPages`): one native CUDA launch copies the pages of every layer field
+//! (`hlse::context::CopyPages`): one native CUDA launch copies the pages of every layer field
 //! in vectorized 256-bit (sm_100+) or 128-bit streaming transfers.
 
-use evoserve::compute::{self, Arg, Grid, Source};
-use evoserve::context::{CopyPages, CopyPagesArgs};
-use evoserve::kernel::Kernel;
-use evoserve::tensor::DType;
-use evoserve::{Error, Result, kernel_file, register};
+use hlse::compute::{self, Arg, Grid, Source};
+use hlse::context::{CopyPages, CopyPagesArgs};
+use hlse::kernel::Kernel;
+use hlse::tensor::DType;
+use hlse::{Error, Result, kernel_file, register};
 
 use crate::triton::contiguous_strides;
 

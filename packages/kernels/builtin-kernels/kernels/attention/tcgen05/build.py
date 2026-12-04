@@ -2,8 +2,8 @@
 
 One set of constants -> one module: FastVideo's block-sparse attention forward
 pass for data-center Blackwell, the `fastvideo` pin of
-:mod:`evoserve_compile.fetch`, launched by this source's unit `attention.cu`
-and linked into a shared object exporting ``evoserve_launch``.
+:mod:`hlse_compile.fetch`, launched by this source's unit `attention.cu`
+and linked into a shared object exporting ``hlse_launch``.
 
 The pinned kernel visits a pair of adjacent query tiles per work item and reads
 the partner tile's selection count and writes its normalizer unconditionally,
@@ -24,8 +24,8 @@ request.
 
 import json
 
-from evoserve_compile import cuda, fetch
-from evoserve_compile.request import Request
+from hlse_compile import cuda, fetch
+from hlse_compile.request import Request
 
 #: The source's unit: the operator's entry and the kernel's launch.
 SOURCE = "attention.cu"
@@ -63,7 +63,7 @@ def compile(request: Request) -> None:
         # The kernel's tensor maps are encoded through the driver API.
         cuda.native(request, [unit], libraries=["cuda"])
         metadata = {
-            "name": "evoserve_launch",
+            "name": "hlse_launch",
             "signature": {
                 "query": "*u8",
                 "key": "*u8",

@@ -8,8 +8,8 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use evoserve_core::Machine;
-use evoserve_core::machine::{Backend, run};
+use hlse_core::Machine;
+use hlse_core::machine::{Backend, run};
 use serde::{Deserialize, Serialize};
 use storage::protocol::{BufferPoolListing, ErrorKind, Holding, Key, Lent, RetainedWeights, Segment};
 use storage::runtime::{
@@ -129,7 +129,7 @@ pub(super) struct Deployment {
     /// The questions and moves the pool asked its queue pairs' allocators and no reply consumed.
     outstanding: Outstanding,
     /// The values the pool's ledgers refused of the allocators, and the replies that named
-    /// nothing held (`evoserve_allocator_refusals_total`).
+    /// nothing held (`hlse_allocator_refusals_total`).
     refused: u64,
     /// What the pool's inputs cost the thread since the account last reported.
     ledger: Ledger,

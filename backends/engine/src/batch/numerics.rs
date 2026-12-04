@@ -32,7 +32,7 @@ impl Numerics {
     /// packages', and `deployment`, the deployment's root package's (`None` for a deployment
     /// that computes with the built-in packages alone).
     pub fn of(build: &Build, builtins: Computed<'_>, deployment: Option<Computed<'_>>) -> Self {
-        let mut digest = Digest::new(b"evoserve-numerics");
+        let mut digest = Digest::new(b"hlse-numerics");
         digest.text(&build.toolchain);
         digest.text(&build.target);
         digest.text(&build.device);
@@ -73,7 +73,7 @@ impl Numerics {
             return kept;
         }
 
-        let mut digest = Digest::new(b"evoserve-numerics-trial");
+        let mut digest = Digest::new(b"hlse-numerics-trial");
         digest.bytes(&kept.0.0);
         digest.bytes(&next.0.0);
         Self(digest.key())

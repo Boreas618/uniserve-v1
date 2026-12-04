@@ -1,9 +1,9 @@
 //! The band allocator through its interface, over a test base that states the arena and the
 //! pages it holds.
 
-use evoserve::allocator::{Allocator, Arena, Demand, Location, Medium, Move, Page};
-use evoserve::request::{Request, RequestId};
-use evoserve_testing::Base;
+use hlse::allocator::{Allocator, Arena, Demand, Location, Medium, Move, Page};
+use hlse::request::{Request, RequestId};
+use hlse_testing::Base;
 
 use super::Bands;
 

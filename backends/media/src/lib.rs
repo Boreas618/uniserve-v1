@@ -38,11 +38,11 @@
 //!
 //! Encoding, muxing and the libav* reading calls go through one C shim over
 //! the FFmpeg 8.1 headers (`src/ffi/shim.c`) when the `ffmpeg` feature is
-//! enabled (used by the standalone `evoserve-media` binary and FFmpeg tests).
+//! enabled (used by the standalone `hlse-media` binary and FFmpeg tests).
 //! Without the `ffmpeg` feature (the default for library consumers such as
 //! `engine` and `eval`), the crate links zero FFmpeg libraries: host resampling
 //! runs in-process while FFmpeg-backed operations (audio and video probing and
-//! reading, encoding and muxing) delegate to a supervised `evoserve-media`
+//! reading, encoding and muxing) delegate to a supervised `hlse-media`
 //! child process over [`subprocess`] (`service::Connection` + `SCM_RIGHTS`
 //! `memfd`). Images are probed and decoded in the calling process in every
 //! build, by the `image` crate's Rust decoders, so a host without the media

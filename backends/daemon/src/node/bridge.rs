@@ -14,7 +14,7 @@
 use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
-use evoserve_core::connections::ConnId;
+use hlse_core::connections::ConnId;
 use tokio::time::error::Elapsed;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -843,7 +843,7 @@ const RETRY_AFTER: u64 = 1;
 /// arrived the bytes stay unread.
 pub(super) fn service_unavailable(
     connections: &std::sync::Weak<ConnectionManager>,
-    conn_id: evoserve_core::connections::ConnId,
+    conn_id: hlse_core::connections::ConnId,
     bytes: &[u8],
 ) -> ByteDecision {
     let Some(head) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {

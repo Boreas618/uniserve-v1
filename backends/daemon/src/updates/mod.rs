@@ -1,6 +1,6 @@
 //! The deployment's updates: moving it to another set of modules as a trial.
 //!
-//! All state transitions execute in [`evoserve_core::updater::Updater`]. This module is the thin
+//! All state transitions execute in [`hlse_core::updater::Updater`]. This module is the thin
 //! daemon backend over that machine: it owns the engine supervision client ([`Processes`]), the
 //! monotonic clock, the effects whose requests are at the nodes ([`effects`]), the tokio
 //! notification channels (`transitions`, `rooms`, `watch`), the active trial's measurement
@@ -19,8 +19,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use evoserve_core::Machine as _;
-use evoserve_core::updater as core;
+use hlse_core::Machine as _;
+use hlse_core::updater as core;
 use proto::admin::{Failure, Phase, StepTime, Unavailable, UpdateReport};
 use proto::process::{self, report};
 use serde_json::{Value, json};
@@ -131,7 +131,7 @@ pub(crate) fn spawn_advancer(
     awake: std::sync::mpsc::Receiver<()>,
 ) -> anyhow::Result<()> {
     std::thread::Builder::new()
-        .name("evoserve-updater".into())
+        .name("hlse-updater".into())
         .spawn(move || {
             loop {
                 let woken = match updater.next_deadline() {
@@ -154,7 +154,7 @@ pub(crate) fn spawn_advancer(
     Ok(())
 }
 
-/// The daemon's updater: the backend of [`evoserve_core::updater::Updater`]. It carries out each
+/// The daemon's updater: the backend of [`hlse_core::updater::Updater`]. It carries out each
 /// output and gives the machine each one's end, and holds the machine's lock only while the
 /// machine takes an input and gives its outputs: every node's reply is awaited outside it.
 pub(crate) struct Updater {

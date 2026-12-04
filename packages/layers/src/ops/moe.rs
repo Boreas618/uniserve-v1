@@ -8,9 +8,9 @@
 //! each chosen expert to the slot the deployment's expert order puts it in, and a rank holds
 //! the slots `first .. first + held`.
 
-use evoserve::checkpoint::{Layout, Rows, Tiles};
-use evoserve::kernel::{Arg, Op, listed};
-use evoserve::tensor::Tensor;
+use hlse::checkpoint::{Layout, Rows, Tiles};
+use hlse::kernel::{Arg, Op, listed};
+use hlse::tensor::Tensor;
 
 /// Each token's `top` experts and their weights, by slot:
 ///
@@ -52,7 +52,7 @@ impl Op for TopkSoftmax {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<TopkSoftmaxArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<TopkSoftmaxArgs<'a>> {
         let [scores, top, renormalize, slots, block, ids, weights] = listed(Self::NAME, arguments)?;
         Ok(TopkSoftmaxArgs {
             scores: scores.read()?,
@@ -115,7 +115,7 @@ impl Op for TopkSigmoid {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<TopkSigmoidArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<TopkSigmoidArgs<'a>> {
         let [
             scores,
             bias,
@@ -173,7 +173,7 @@ impl FusedMoe {
     /// The layout the operator reads a BF16 block's `up_gate` stack in: trtllm-gen's
     /// `BlockMajorK` arrangement of a gated first product, whose kernels compute the products
     /// of every batch, each expert's `2 · width` rows padded to whole 128-row tiles (each half
-    /// to a multiple of 64 rows, [`evoserve::checkpoint::Padding`]).
+    /// to a multiple of 64 rows, [`hlse::checkpoint::Padding`]).
     pub const UP_GATE: Layout =
         Layout::new(Rows::Shuffled { gated: true }, Tiles::BlockMajorK).padded(128, 1);
 
@@ -219,7 +219,7 @@ impl Op for FusedMoe {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<FusedMoeArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<FusedMoeArgs<'a>> {
         let [
             hidden,
             up_gate,
@@ -310,7 +310,7 @@ impl Op for SparseExperts {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<SparseExpertsArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<SparseExpertsArgs<'a>> {
         let [
             hidden,
             scores,
@@ -380,7 +380,7 @@ impl Op for SharedExpertAdd {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<SharedExpertAddArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<SharedExpertAddArgs<'a>> {
         let [gate, up, router_gate, weight, target] = listed(Self::NAME, arguments)?;
         Ok(SharedExpertAddArgs {
             gate: gate.read()?,
@@ -413,7 +413,7 @@ impl Op for SigmoidGatedAdd {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<SigmoidGatedAddArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<SigmoidGatedAddArgs<'a>> {
         let [update, gate, target] = listed(Self::NAME, arguments)?;
         Ok(SigmoidGatedAddArgs {
             update: update.read()?,

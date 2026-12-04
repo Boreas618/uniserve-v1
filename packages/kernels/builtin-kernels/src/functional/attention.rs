@@ -1,9 +1,9 @@
 //! Dense attention (FP32 / FA4) and Video Sparse Attention (VSA) kernels.
 
-use evoserve::compute::{Arg, Constant, Grid, Source, Value};
-use evoserve::kernel::Kernel;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, base, compute, register};
+use hlse::compute::{Arg, Constant, Grid, Source, Value};
+use hlse::kernel::Kernel;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, base, compute, register};
 use layers::ops::{
     DenseAttention, DenseAttentionArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs,
     SparseAttention, SparseAttentionArgs, VsaAddGatedTiles, VsaAddGatedTilesArgs,
@@ -19,30 +19,30 @@ use crate::triton::{
 
 const DENSE_ATTENTION_F32_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "attention/f32/build.py"),
-        evoserve::kernel_file!("dense.cu", "attention/f32/dense.cu"),
-        evoserve::kernel_file!("dense_attention.h", "attention/dense_attention.h"),
+        hlse::kernel_file!("build.py", "attention/f32/build.py"),
+        hlse::kernel_file!("dense.cu", "attention/f32/dense.cu"),
+        hlse::kernel_file!("dense_attention.h", "attention/dense_attention.h"),
     ],
     module: "build",
 };
 
 const DENSE_ATTENTION_FA4_SOURCE: Source = Source::CuteDsl {
     files: &[
-        evoserve::kernel_file!("build.py", "attention/fa4/build.py"),
-        evoserve::kernel_file!("fa4.py", "attention/fa4/fa4.py"),
-        evoserve::kernel_file!("entry.cpp", "attention/fa4/entry.cpp"),
-        evoserve::kernel_file!("forward.toml", "attention/fa4/forward.toml"),
-        evoserve::kernel_file!("dense_attention.h", "attention/dense_attention.h"),
+        hlse::kernel_file!("build.py", "attention/fa4/build.py"),
+        hlse::kernel_file!("fa4.py", "attention/fa4/fa4.py"),
+        hlse::kernel_file!("entry.cpp", "attention/fa4/entry.cpp"),
+        hlse::kernel_file!("forward.toml", "attention/fa4/forward.toml"),
+        hlse::kernel_file!("dense_attention.h", "attention/dense_attention.h"),
     ],
     module: "build",
 };
 
 const SPARSE_ATTENTION_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "attention/tcgen05/build.py"),
-        evoserve::kernel_file!("attention.cu", "attention/tcgen05/attention.cu"),
-        evoserve::kernel_file!("sparse_attention.h", "attention/tcgen05/sparse_attention.h"),
-        evoserve::kernel_file!(
+        hlse::kernel_file!("build.py", "attention/tcgen05/build.py"),
+        hlse::kernel_file!("attention.cu", "attention/tcgen05/attention.cu"),
+        hlse::kernel_file!("sparse_attention.h", "attention/tcgen05/sparse_attention.h"),
+        hlse::kernel_file!(
             "unpaired-tile.patch",
             "attention/tcgen05/unpaired-tile.patch"
         ),
@@ -51,7 +51,7 @@ const SPARSE_ATTENTION_SOURCE: Source = Source::Cuda {
 };
 
 const VSA_PREPARE_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "vsa_prepare_tiles.py",
         "sequence/vsa/vsa_prepare_tiles.py"
     )],
@@ -60,7 +60,7 @@ const VSA_PREPARE_SOURCE: Source = Source::Triton {
 };
 
 const VSA_SCORES_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "vsa_scores.py",
         "sequence/vsa/vsa_scores.py"
     )],
@@ -69,7 +69,7 @@ const VSA_SCORES_SOURCE: Source = Source::Triton {
 };
 
 const VSA_SELECT_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "vsa_select_tiles.py",
         "sequence/vsa/vsa_select_tiles.py"
     )],
@@ -78,7 +78,7 @@ const VSA_SELECT_SOURCE: Source = Source::Triton {
 };
 
 const VSA_ZERO_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "vsa_zero_padding.py",
         "sequence/vsa/vsa_zero_padding.py"
     )],
@@ -87,7 +87,7 @@ const VSA_ZERO_SOURCE: Source = Source::Triton {
 };
 
 const VSA_COMPRESS_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "vsa_compress_pooled.py",
         "sequence/vsa/vsa_compress_pooled.py"
     )],
@@ -96,7 +96,7 @@ const VSA_COMPRESS_SOURCE: Source = Source::Triton {
 };
 
 const VSA_ADD_GATED_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "vsa_add_gated_tiles.py",
         "sequence/vsa/vsa_add_gated_tiles.py"
     )],
@@ -105,7 +105,7 @@ const VSA_ADD_GATED_SOURCE: Source = Source::Triton {
 };
 
 const VSA_COMPOSE_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "vsa_compose_gated_rows.py",
         "sequence/vsa/vsa_compose_gated_rows.py"
     )],

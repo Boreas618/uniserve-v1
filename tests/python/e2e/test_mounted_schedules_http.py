@@ -40,11 +40,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import admin, chat, packages
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.packages import merged
-from evoserve_testing.servers import Server
+from hlse_testing import admin, chat, packages
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
+from hlse_testing.packages import merged
+from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -78,7 +78,7 @@ MAX_TOKENS = 64
 
 #: The counter of the requests each replica's scheduler imported from
 #: another replica: a handoff's.
-IMPORTS = "evoserve_request_imports_total"
+IMPORTS = "hlse_request_imports_total"
 
 #: The two replicas, by the ``replica`` label of their rows.
 REPLICAS = ("0", "1")
@@ -277,7 +277,7 @@ fn main() {
 
 
 def interrupted_on_trial(server: Server) -> dict[str, Any]:
-    """Run ``evoserve serve`` on `server`'s package, as the operator updates
+    """Run ``hlse serve`` on `server`'s package, as the operator updates
     the deployment, and interrupt it once the update stands its trial, which
     rolls it back: the update's ``rolled_back`` report, with the command's
     exit status.

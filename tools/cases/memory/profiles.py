@@ -1,4 +1,4 @@
-"""Writes profiles.toml: case 5's points for `evoserve-eval run`.
+"""Writes profiles.toml: case 5's points for `hlse-eval run`.
 
 The protocol is artifacts/cases/memory/protocol.md. `python3 profiles.py <tree>`
 writes the profile beside this script for the export of the tree under test at
@@ -107,7 +107,7 @@ def server(name: str, tree: Path) -> list[str]:
         f'command = ["{case}/serve.sh", "serve", "{case}/packages/{name}"]',
         "",
         f"[servers.{name}.environment]",
-        f'EVOSERVE_TREE = "{tree}"',
+        f'HLSE_TREE = "{tree}"',
         "",
     ]
 

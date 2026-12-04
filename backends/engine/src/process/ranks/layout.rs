@@ -82,7 +82,7 @@ pub(super) fn units_region(
     (layout, unit): (&CacheLayout, u64),
     config: &proto::config::EngineConfig,
 ) -> String {
-    let mut digest = storage::key::Digest::new(b"evoserve.arena-region");
+    let mut digest = storage::key::Digest::new(b"hlse.arena-region");
     digest.text(&config.layout().identity());
     layout.digest(&mut digest);
     digest.number(unit);
@@ -467,7 +467,7 @@ pub(super) fn host_kv(
     let ranks = u32::try_from(tensor).context("a worker group wider than a session states")?;
     let (_, encoding) = cache.class_digests(class, ranks);
 
-    let mut digest = storage::key::Digest::new(b"evoserve.host-kv");
+    let mut digest = storage::key::Digest::new(b"hlse.host-kv");
     digest.bytes(&encoding);
     for (bytes, align) in layout.pages() {
         digest.numbers(&[bytes, align]);

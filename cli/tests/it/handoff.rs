@@ -1,4 +1,4 @@
-//! A daemon's hot restart (`evoserve serve --exec FD`): the next image that cannot go on with the
+//! A daemon's hot restart (`hlse serve --exec FD`): the next image that cannot go on with the
 //! handoff its previous image wrote hands it back to that image, refused, and the previous image
 //! goes on with it.
 
@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 #[test]
 fn a_handoff_the_next_image_cannot_read_is_handed_back_to_the_previous_image() {
     let runtime = tempfile::tempdir().unwrap();
-    let previous = OwnedFd::from(std::fs::File::open(env!("CARGO_BIN_EXE_evoserve")).unwrap());
+    let previous = OwnedFd::from(std::fs::File::open(env!("CARGO_BIN_EXE_hlse")).unwrap());
     let written = serde_json::json!({
         "format": 1,
         "replicas": "no list of replicas",
@@ -29,7 +29,7 @@ fn a_handoff_the_next_image_cannot_read_is_handed_back_to_the_previous_image() {
         .unwrap();
     handoff.rewind().unwrap();
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_evoserve"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hlse"));
     command
         .args(["serve", "--exec", &handoff.as_raw_fd().to_string()])
         .env("XDG_RUNTIME_DIR", runtime.path())
@@ -67,7 +67,7 @@ fn an_image_asked_to_read_a_handoff_it_cannot_read_states_that_it_refuses_it() {
         "descriptors": [],
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_evoserve"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hlse"))
         .args(["serve", "--read-handoff"])
         .env("XDG_RUNTIME_DIR", runtime.path())
         .env("XDG_STATE_HOME", runtime.path())

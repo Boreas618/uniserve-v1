@@ -12,7 +12,7 @@
 //!
 //! Register this standalone probe package in a deployment's `main` via [`register`].
 
-use evoserve::prelude::*;
+use hlse::prelude::*;
 
 /// The built-in `latency` probe ([`request_probes::Latency`]), registered here at its key.
 pub use request_probes::Latency;

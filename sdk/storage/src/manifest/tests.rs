@@ -1874,7 +1874,7 @@ fn peer_weight_manifests_bind_remote_chunks_and_plan_over_stated_cross_host_link
                     key: chunk.key,
                     at: Some(Location::Device { gpu: gpu(0) }),
                 }),
-                transport: evoserve::kv::Transport::Nixl,
+                transport: hlse::kv::Transport::Nixl,
             }
         );
     }

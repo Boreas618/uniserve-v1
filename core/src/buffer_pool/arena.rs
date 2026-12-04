@@ -3,7 +3,7 @@
 //!
 //! An **arena** is memory mapped once (a GPU's, or a scheduler's share of a host's); a **page** is
 //! what a kernel reads from one starting address; a **move** copies a page elsewhere and repoints
-//! it (`evoserve::allocator`). The `Allocator` package chooses offsets and moves and holds no
+//! it (`hlse::allocator`). The `Allocator` package chooses offsets and moves and holds no
 //! memory. [`Arenas`] is the machine that holds the arenas of one owner, the queue pair whose
 //! allocator answers for them: per arena, every held range ([`Held`]) as one of
 //!
@@ -58,28 +58,28 @@
 //! A backend that places a page itself does not compile:
 //!
 //! ```compile_fail,E0451
-//! use evoserve_core::buffer_pool::arena::Place;
+//! use hlse_core::buffer_pool::arena::Place;
 //! let forged = Place { block: 1, pages: Vec::new() };
 //! ```
 //!
 //! Nor does one that answers in place of the allocator, or reports a move it was not handed:
 //!
 //! ```compile_fail,E0451
-//! use evoserve_core::buffer_pool::arena::{Answered, Input};
+//! use hlse_core::buffer_pool::arena::{Answered, Input};
 //! let forged = Input::Answered(Answered { id: 0, offsets: vec![Some(0)] });
 //! ```
 //!
 //! ```compile_fail,E0451
-//! use evoserve_core::buffer_pool::arena::{Finished, Input};
+//! use hlse_core::buffer_pool::arena::{Finished, Input};
 //! let forged = Input::Finished(Finished { id: 0, ok: true, after: Vec::new() });
 //! ```
 //!
 //! Nor one that answers a question twice:
 //!
 //! ```compile_fail,E0382
-//! use evoserve_core::Machine;
-//! use evoserve_core::buffer_pool::arena::{Arenas, Demand, Input, Output};
-//! use evoserve_core::storage::{GroupId, Medium, OwnerId};
+//! use hlse_core::Machine;
+//! use hlse_core::buffer_pool::arena::{Arenas, Demand, Input, Output};
+//! use hlse_core::storage::{GroupId, Medium, OwnerId};
 //!
 //! let mut arenas = Arenas::new((1, 0), &vec![(0, Medium::Device, 1 << 20)]).unwrap();
 //! let demand = Demand {
@@ -95,9 +95,9 @@
 //! Nor one that carries a placement out twice:
 //!
 //! ```compile_fail,E0382
-//! use evoserve_core::Machine;
-//! use evoserve_core::buffer_pool::arena::{Arenas, Demand, Input, Output, Place};
-//! use evoserve_core::storage::{GroupId, Medium, OwnerId};
+//! use hlse_core::Machine;
+//! use hlse_core::buffer_pool::arena::{Arenas, Demand, Input, Output, Place};
+//! use hlse_core::storage::{GroupId, Medium, OwnerId};
 //!
 //! fn write_tables(_: Place) {}
 //!
@@ -122,9 +122,9 @@
 //!
 //! ```
 //! use std::collections::VecDeque;
-//! use evoserve_core::buffer_pool::arena::{Arenas, Demand, Input, Output, Page};
-//! use evoserve_core::machine::{Backend, run};
-//! use evoserve_core::storage::{GroupId, Medium, OwnerId};
+//! use hlse_core::buffer_pool::arena::{Arenas, Demand, Input, Output, Page};
+//! use hlse_core::machine::{Backend, run};
+//! use hlse_core::storage::{GroupId, Medium, OwnerId};
 //!
 //! /// A backend whose allocator places pages one after another, and whose workers write each
 //! /// placement into the tables.
@@ -1059,7 +1059,7 @@ pub struct Shortage {
 }
 
 /// Values the ledger refused in one step: offsets and moves that break its invariants, and
-/// answers or reports of nothing it asked for (`evoserve_allocator_refusals_total`).
+/// answers or reports of nothing it asked for (`hlse_allocator_refusals_total`).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Refused {
     count: u64,

@@ -1,4 +1,4 @@
-//! The built-in endpoints of the OpenAI API, each a [`Handler`](evoserve::handler::Handler) at
+//! The built-in endpoints of the OpenAI API, each a [`Handler`](hlse::handler::Handler) at
 //! its path.
 //!
 //! The base keeps the connections, HTTP and the request records; these handlers are the API's
@@ -32,9 +32,9 @@ pub use videos::{Capabilities, Videos};
 
 /// Registers every endpoint at its path.
 pub fn register() {
-    evoserve::register::handler("/v1/chat/completions", ChatCompletions);
-    evoserve::register::handler("/v1/completions", Completions);
-    evoserve::register::handler("/v1/models", Models);
-    evoserve::register::handler("/v1/videos", Videos);
-    evoserve::register::handler("/v1/capabilities", Capabilities);
+    hlse::register::handler("/v1/chat/completions", ChatCompletions);
+    hlse::register::handler("/v1/completions", Completions);
+    hlse::register::handler("/v1/models", Models);
+    hlse::register::handler("/v1/videos", Videos);
+    hlse::register::handler("/v1/capabilities", Capabilities);
 }

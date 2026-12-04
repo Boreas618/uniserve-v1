@@ -26,7 +26,7 @@
 //! A backend that reclaims storage the updater did not ask to reclaim does not compile:
 //!
 //! ```compile_fail,E0451
-//! use evoserve_core::updater::Claim;
+//! use hlse_core::updater::Claim;
 //! let forged = Claim {
 //!     ticket: 1,
 //!     host: "host-0".to_owned(),
@@ -40,7 +40,7 @@
 //! Nor does one that has a replica's engine take a program the updater did not ask it to take:
 //!
 //! ```compile_fail,E0451
-//! use evoserve_core::updater::Program;
+//! use hlse_core::updater::Program;
 //! let forged = Program {
 //!     ticket: 1,
 //!     host: "host-0".to_owned(),
@@ -77,15 +77,15 @@
 //! A backend that reports an end the updater did not ask about does not compile either:
 //!
 //! ```compile_fail,E0451
-//! use evoserve_core::updater::{Done, Effect, Outcome};
+//! use hlse_core::updater::{Done, Effect, Outcome};
 //! let forged = Done { ticket: 1, effect: Effect::Stop { launch: 4 }, outcome: Outcome::Done };
 //! ```
 //!
 //! Nor does one that reports the end of one stop twice:
 //!
 //! ```compile_fail,E0382
-//! use evoserve_core::Machine;
-//! use evoserve_core::updater::{Stop, Updater};
+//! use hlse_core::Machine;
+//! use hlse_core::updater::{Stop, Updater};
 //!
 //! fn reaped(updater: &mut Updater, stop: Stop) {
 //!     updater.take(stop.exited(1));
@@ -99,8 +99,8 @@
 //!
 //! ```
 //! use std::collections::VecDeque;
-//! use evoserve_core::machine::{Backend, run};
-//! use evoserve_core::updater::{
+//! use hlse_core::machine::{Backend, run};
+//! use hlse_core::updater::{
 //!     EngineCommand, EngineEvent, EngineReport, Input, Node, Output, Stage, UpdateForm,
 //!     UpdateSpec, Updater,
 //! };

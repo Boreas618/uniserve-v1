@@ -1,13 +1,13 @@
-//! Storage-server adapter over [`evoserve_core::buffer_pool`].
+//! Storage-server adapter over [`hlse_core::buffer_pool`].
 //!
-//! The pure `BufferPool` state machine lives in `evoserve-core`. This
+//! The pure `BufferPool` state machine lives in `hlse-core`. This
 //! module re-exports it, supplies [`limits`] from [`storage::ServerSettings`], records traces to
 //! disk ([`trace`]), and adapts the verification CLI ([`replay`], [`plane`], [`enumeration`]) onto
-//! the shared [`evoserve_core::harness`].
+//! the shared [`hlse_core::harness`].
 
 pub(crate) mod serde_image {
-    use evoserve_core::buffer_pool::image::PoolImage;
-    use evoserve_core::buffer_pool::{BufferPool, Output};
+    use hlse_core::buffer_pool::image::PoolImage;
+    use hlse_core::buffer_pool::{BufferPool, Output};
     use serde::de::Error as _;
     use serde::ser::Error as _;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -67,7 +67,7 @@ use std::time::Duration;
 
 use storage::ServerSettings;
 
-pub use evoserve_core::buffer_pool::{
+pub use hlse_core::buffer_pool::{
     Allocate, BufferPool, Class, ClientId, FORMATS, ImportWork, Input, LentBlocks, Memories,
     Migrate, Move, NamedPage, Output, QueueId, Revoke, SpanEvent, Validity,
 };
@@ -89,7 +89,7 @@ pub fn limits(settings: &ServerSettings) -> (u64, u64) {
 #[cfg(test)]
 mod image_tests {
     use super::*;
-    use evoserve_core::Machine;
+    use hlse_core::Machine;
     use storage::runtime::{
         Completion, Context, GroupId, Lender, Medium, Open, OwnerId, Region, Request, RequestId,
         TransportCode, VERSIONS,

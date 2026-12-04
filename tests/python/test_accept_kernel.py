@@ -1,7 +1,7 @@
 """The speculative acceptance kernel on a GPU (``packages/kernels/accept``).
 
 The kernel decides which proposed tokens of each verification stand
-(``evoserve::progress::AcceptArgs``), over a chain or a tree of proposals, by
+(``hlse::progress::AcceptArgs``), over a chain or a tree of proposals, by
 its rule: the standard rule accepts a proposal its parent's choice equals, or,
 given the drafter's distributions, accepts it by speculative sampling; the
 synthetic rule, vLLM 0.34.0's ``"synthetic"`` method, accepts the proposal at
@@ -32,8 +32,8 @@ from types import ModuleType
 from typing import Any
 
 import pytest
-from evoserve_testing.devices import check_cuda as _checked
-from evoserve_testing.kernels import chi_square_z, u32
+from hlse_testing.devices import check_cuda as _checked
+from hlse_testing.kernels import chi_square_z, u32
 
 torch = pytest.importorskip("torch")
 
@@ -87,7 +87,7 @@ def kernel() -> ModuleType:
 def commit_kernels(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[dict[str, Any]]:
-    """The compiled ``evoserve_commit`` and ``evoserve_commit_distributions``
+    """The compiled ``hlse_commit`` and ``hlse_commit_distributions``
     CUDA functions on the active GPU.
     """  # noqa: D205
     from cuda.bindings import driver
@@ -116,13 +116,9 @@ def commit_kernels(
     mod = _checked(driver.cuModuleLoad(str(cubin).encode()))
     try:
         yield {
-            "commit": _checked(
-                driver.cuModuleGetFunction(mod, b"evoserve_commit")
-            ),
+            "commit": _checked(driver.cuModuleGetFunction(mod, b"hlse_commit")),
             "distributions": _checked(
-                driver.cuModuleGetFunction(
-                    mod, b"evoserve_commit_distributions"
-                )
+                driver.cuModuleGetFunction(mod, b"hlse_commit_distributions")
             ),
         }
     finally:

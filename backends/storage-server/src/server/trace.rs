@@ -3,7 +3,7 @@
 //! regions, disconnects, the Transfer Server's tasks, an exec, the server's stop), each with the
 //! server's state after it: the ledger's image, what its numbers stand for, and the Transfer
 //! Server's tasks. A run's ledger
-//! inputs replay on a machine of their own (`evoserve_core::machine::replay`), and every state
+//! inputs replay on a machine of their own (`hlse_core::machine::replay`), and every state
 //! is one the ledger's invariant holds of.
 //!
 //! Full JSON trace recording is compiled only when the `verification` feature is enabled; in
@@ -87,7 +87,7 @@ mod recording {
     use ::storage::protocol::Role;
     use serde_json::{Value, json};
 
-    use evoserve_core::device_storage::Image;
+    use hlse_core::device_storage::Image;
 
     use super::super::ledger::Input;
     use super::super::{Handling, Server};

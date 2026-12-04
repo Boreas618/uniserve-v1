@@ -33,10 +33,10 @@ use crate::subprocess::SupervisedClient;
 
 /// The main process's media runner: encoders, muxers and readers.
 ///
-/// When built with the `ffmpeg` feature (inside `evoserve-media`), it holds the
+/// When built with the `ffmpeg` feature (inside `hlse-media`), it holds the
 /// request MP4 assemblies in-process against the linked FFmpeg libraries. Without
 /// the `ffmpeg` feature, it delegates FFmpeg codec and mux calls to a resident
-/// supervised `evoserve-media` subprocess over `service::Connection` + `memfd`.
+/// supervised `hlse-media` subprocess over `service::Connection` + `memfd`.
 /// Every method blocks for its work's duration and is safe to call from several
 /// blocking-pool threads at once; calls for one request are the caller's to
 /// serialize.
@@ -54,7 +54,7 @@ impl MediaRunner {
         Self::default()
     }
 
-    /// Creates a runner backed by an explicit `evoserve-media` executable path.
+    /// Creates a runner backed by an explicit `hlse-media` executable path.
     #[cfg(not(feature = "ffmpeg"))]
     pub fn with_executable(executable: impl Into<PathBuf>) -> Self {
         Self {

@@ -1,6 +1,6 @@
 """Build module for Blackwell sm_100a tcgen05 128K Indexer cubins."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -27,7 +27,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++17",
-            definitions={**base_defs, "EVOSERVE_KERNEL_INDEX_SCORE_FULL": 1},
+            definitions={**base_defs, "HLSE_KERNEL_INDEX_SCORE_FULL": 1},
         )
         signature = {
             "q_codes_ptr": "*fp8e4nv",
@@ -74,8 +74,8 @@ def compile(request):
             standard="c++17",
             definitions={
                 **base_defs,
-                "EVOSERVE_KERNEL_INDEX_SCORE_FULL": 1,
-                "EVOSERVE_EMIT_BLKMAX": 1,
+                "HLSE_KERNEL_INDEX_SCORE_FULL": 1,
+                "HLSE_EMIT_BLKMAX": 1,
             },
         )
         signature = {
@@ -129,8 +129,8 @@ def compile(request):
             standard="c++17",
             definitions={
                 **base_defs,
-                "EVOSERVE_KERNEL_INDEX_SCORE_FULL_MC": 1,
-                "EVOSERVE_CONS_WARPS": cons_warps,
+                "HLSE_KERNEL_INDEX_SCORE_FULL_MC": 1,
+                "HLSE_CONS_WARPS": cons_warps,
             },
         )
         signature = {
@@ -182,7 +182,7 @@ def compile(request):
             standard="c++17",
             definitions={
                 **base_defs,
-                "EVOSERVE_KERNEL_INDEX_SCORE_CAND": 1,
+                "HLSE_KERNEL_INDEX_SCORE_CAND": 1,
             },
         )
         signature = {
@@ -227,7 +227,7 @@ def compile(request):
             standard="c++17",
             definitions={
                 **base_defs,
-                "EVOSERVE_KERNEL_INDEX_SCORE_CAND_G4": 1,
+                "HLSE_KERNEL_INDEX_SCORE_CAND_G4": 1,
             },
         )
         signature = {
@@ -276,7 +276,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++17",
-            definitions={"EVOSERVE_KERNEL_SLICE_SWIZZLED_SCALES": 1},
+            definitions={"HLSE_KERNEL_SLICE_SWIZZLED_SCALES": 1},
         )
         signature = {
             "src": "*u8",

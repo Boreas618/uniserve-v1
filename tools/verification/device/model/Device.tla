@@ -1,6 +1,6 @@
 ------------------------------- MODULE Device -------------------------------
 (***************************************************************************)
-(* The device interface between EvoServe's verified core and its backends *)
+(* The device interface between HLSE's verified core and its backends *)
 (* as an abstract machine.                                                 *)
 (*                                                                         *)
 (* Every device operation is a *use* of one named range on one stream,     *)

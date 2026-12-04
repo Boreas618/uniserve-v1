@@ -38,7 +38,7 @@ units in the last place of its result whatever the argument.
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
-from evoserve_kernels import dependent_launch, strided
+from hlse_kernels import dependent_launch, strided
 
 #: ``sqrt(8 / pi)`` and ``sqrt(1 / 2)``: the two GELU forms' constants,
 #: instantiated so a kernel may read them.

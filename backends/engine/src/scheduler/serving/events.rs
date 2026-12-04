@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use evoserve_core::serving::{End, Input, RowOutcome};
+use hlse_core::serving::{End, Input, RowOutcome};
 use proto::request::{
     Event, FinishReason, PositionLogprobs, RejectionKind, RequestId, StopReason,
 };

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of `all_reduce_add_rms_norm`'s module entry (`evoserve_launch`).
+// The call structure of `all_reduce_add_rms_norm`'s module entry (`hlse_launch`).
 //
 // The package launches the module positionally (`core.rs`): the compile base packs the launch's
 // arguments into this structure by the signature the module's `metadata.json` states
@@ -13,9 +13,9 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
-struct evoserve_all_reduce_add_rms_norm_call {
+struct hlse_all_reduce_add_rms_norm_call {
   /// `[rows, hidden]` BF16: this rank's addend of the sum.
   const void *x;
   /// `[rows, hidden]` BF16: the residual stream, which gains the sum.
@@ -52,17 +52,17 @@ struct evoserve_all_reduce_add_rms_norm_call {
   int64_t bt_region_bytes;
   int64_t bt_local_bytes;
   /// NUL-terminated refusal message on a nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
-static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, x) == 0, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
-static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, local) == 48, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
-static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, hidden) == 96, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
-static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, eps) == 104, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
-static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, centred) == 112, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
-static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, skip_publish) == 120, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
-static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, bt_unicast) == 128, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
-static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, bt_peers) == 144, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
-static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, bt_local_bytes) == 168, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
-static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, error) == 176, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
-static_assert(sizeof(evoserve_all_reduce_add_rms_norm_call) == 688, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
+static_assert(offsetof(hlse_all_reduce_add_rms_norm_call, x) == 0, "the package's packing of hlse_all_reduce_add_rms_norm_call");
+static_assert(offsetof(hlse_all_reduce_add_rms_norm_call, local) == 48, "the package's packing of hlse_all_reduce_add_rms_norm_call");
+static_assert(offsetof(hlse_all_reduce_add_rms_norm_call, hidden) == 96, "the package's packing of hlse_all_reduce_add_rms_norm_call");
+static_assert(offsetof(hlse_all_reduce_add_rms_norm_call, eps) == 104, "the package's packing of hlse_all_reduce_add_rms_norm_call");
+static_assert(offsetof(hlse_all_reduce_add_rms_norm_call, centred) == 112, "the package's packing of hlse_all_reduce_add_rms_norm_call");
+static_assert(offsetof(hlse_all_reduce_add_rms_norm_call, skip_publish) == 120, "the package's packing of hlse_all_reduce_add_rms_norm_call");
+static_assert(offsetof(hlse_all_reduce_add_rms_norm_call, bt_unicast) == 128, "the package's packing of hlse_all_reduce_add_rms_norm_call");
+static_assert(offsetof(hlse_all_reduce_add_rms_norm_call, bt_peers) == 144, "the package's packing of hlse_all_reduce_add_rms_norm_call");
+static_assert(offsetof(hlse_all_reduce_add_rms_norm_call, bt_local_bytes) == 168, "the package's packing of hlse_all_reduce_add_rms_norm_call");
+static_assert(offsetof(hlse_all_reduce_add_rms_norm_call, error) == 176, "the package's packing of hlse_all_reduce_add_rms_norm_call");
+static_assert(sizeof(hlse_all_reduce_add_rms_norm_call) == 688, "the package's packing of hlse_all_reduce_add_rms_norm_call");

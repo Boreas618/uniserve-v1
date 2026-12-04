@@ -5,23 +5,23 @@
 //
 // Adapted from sgl-nvidia-mega deepseek_v41/sm103/moe/src/gemm2_pipe.cu@c77ff2e,
 // built as upstream's register pool (slot gemm2_reg_pool: __maxnreg__(96) in
-// place of __launch_bounds__(512, 1)), for EvoServe's weights and routes; the
+// place of __launch_bounds__(512, 1)), for HLSE's weights and routes; the
 // pipeline, tiling, warp roles, prelude and launch shape are upstream's.
-// EvoServe's ABI:
-//   * A: EvoServe's w2 [E, 5120, 288 B] (576-wide rows, natural row order). K
+// HLSE's ABI:
+//   * A: HLSE's w2 [E, 5120, 288 B] (576-wide rows, natural row order). K
 //     [0, 512) loads through a 2-D map {512, E * 5120} (row stride 288 B), one
 //     128-K chunk per load; K [512, 640) through a 2-D map at byte 256 of each
 //     row, {128, E * 5120 - 1}, whose upper 64 values are the next row's first
 //     ones and meet the intermediate's zero padding (columns 576..639, GEMM1).
 //     The tensor's last row lies past that map, so the tile holding it loads
 //     the map's 127 rows and its loader writes the last row's 64 values itself.
-//   * SFA: EvoServe's raw w2 scales [E, 5120, 18] (UE8M0, row order). An idle
+//   * SFA: HLSE's raw w2 scales [E, 5120, 18] (UE8M0, row order). An idle
 //     warp of upstream's (the scale role) stages each K stage's 128x4 atoms
 //     from them in shared memory (padding blocks 18 and 19 with 127) and
 //     arrives on the stage's full barrier with the two loaders.
 //   * Y: each valid row's product, rounded to BF16 as upstream rounds it, times
 //     the route's weight (FlashInfer's finalize term), stored as FP32 into
-//     route row `slot` (the record's slot word) of EvoServe's [tokens * top_k,
+//     route row `slot` (the record's slot word) of HLSE's [tokens * top_k,
 //     5120] rows; natural row order, so a lane's four rows are hidden0 + 8 i.
 //
 // DeepSeek-V4.1 low-batch routed-expert GEMM2, reference-pipeline build with the
@@ -66,7 +66,7 @@ static_assert(sizeof(CUtensorMap) == 128, "CUtensorMap CUDA ABI must be 128 byte
 static_assert(alignof(kxTensorMap) >= alignof(CUtensorMap), "kxTensorMap alignment must cover the CUtensorMap CUDA ABI");
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 #define kx_INF CUDART_INF_F
 #define TMEM_NCOLS 76
@@ -503,15 +503,15 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
     // Model parameters, which no kernel of a step writes: the A loader and the scale role
     // read them through the non-coherent path.
-    EVOSERVE_PDL_CONSTANT(A_weights);
-    EVOSERVE_PDL_CONSTANT(SFA);
+    HLSE_PDL_CONSTANT(A_weights);
+    HLSE_PDL_CONSTANT(SFA);
     // The route record (the route kernel's) and the router's routes are complete before this
     // kernel starts: GEMM1, launched directly before it, releases its dependents only after its
     // own wait, which the route kernel's completion satisfies. The prelude reads the record's
     // first tile before the wait, and the epilogue reads the route weights through the
     // non-coherent path.
-    EVOSERVE_PDL_UPSTREAM(dsv41_routed_expert_gemm1, route);
-    EVOSERVE_PDL_UPSTREAM(dsv41_routed_expert_gemm1, routes);
+    HLSE_PDL_UPSTREAM(dsv41_routed_expert_gemm1, route);
+    HLSE_PDL_UPSTREAM(dsv41_routed_expert_gemm1, routes);
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
     const int lane = tid % 32;
@@ -771,7 +771,7 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
     if (warp == 4 || warp == 5 || warp == 6 || warp == 7 || warp == 9 || warp == 10 || warp == 13) {
         // idle — no tasks assigned
     }
-    // ---- Role: scale (EvoServe's raw w2 scales to the 128x4 atoms of each K stage) ----
+    // ---- Role: scale (HLSE's raw w2 scales to the 128x4 atoms of each K stage) ----
     // Row r of a tile (r = lane + 32 q) has 18 scale bytes at SFA + (w_row + r) * 18; atom c
     // (128-K chunk c) holds its bytes 4c..4c+3 as one word at line r % 32, word r / 32. A stage's
     // atoms are written after its k_done (the MMA that last read them retired) and published to

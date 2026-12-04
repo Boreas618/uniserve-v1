@@ -1,10 +1,10 @@
-//! The one logging convention of every `evoserve` process: process-wide tracing configuration and
+//! The one logging convention of every `hlse` process: process-wide tracing configuration and
 //! compact terminal log formatting.
 //!
 //! Every command calls [`init`] once with its process label and its [`Levels`], before it starts
 //! threads or a Tokio runtime (a deployment's server after it detached). Each event is written as
 //! one line of the form `(<process> pid=<pid>) <LEVEL> <MM-DD HH:MM:SS> [<file>:<line>]
-//! <fields>`, where the process is the label (`Daemon` for `evoserve serve`, `Engine` for an
+//! <fields>`, where the process is the label (`Daemon` for `hlse serve`, `Engine` for an
 //! engine process, `StorageServer` and the Storage Server's helpers for a
 //! deployment's servers), with the active spans, if any, written as `outer{..}:inner{..}: ` before the fields.
 //!
@@ -123,7 +123,7 @@ static INSTALLED: OnceLock<Levels> = OnceLock::new();
 /// Installation failure, for example because a global subscriber is already set, is reported on
 /// stderr and is not fatal; panics then keep the default report on stderr.
 pub fn init(process: &str, levels: &Levels, output: Output) {
-    let formatter = EvoserveEventFormatter::new(process);
+    let formatter = HlseEventFormatter::new(process);
     let writer = match NonBlocking::start(output) {
         Some(lines) => BoxMakeWriter::new(move || Line::of(lines)),
         // A process that cannot start the writer's thread writes each line itself.
@@ -341,11 +341,11 @@ pub fn timed<T>(name: &str, work: impl FnOnce() -> T) -> T {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct EvoserveLocalTimer {
+struct HlseLocalTimer {
     local_offset: UtcOffset,
 }
 
-impl Default for EvoserveLocalTimer {
+impl Default for HlseLocalTimer {
     /// Captures the local UTC offset once, falling back to UTC when it cannot
     /// be determined. The timer keeps this offset, so a later offset change
     /// such as a DST transition is not reflected in timestamps.
@@ -355,7 +355,7 @@ impl Default for EvoserveLocalTimer {
     }
 }
 
-impl FormatTime for EvoserveLocalTimer {
+impl FormatTime for HlseLocalTimer {
     /// Writes the current time in the captured local offset as
     /// `MM-DD HH:MM:SS`.
     fn format_time(&self, w: &mut Writer<'_>) -> fmt::Result {
@@ -366,18 +366,18 @@ impl FormatTime for EvoserveLocalTimer {
 }
 
 #[derive(Debug, Clone)]
-struct EvoserveEventFormatter {
+struct HlseEventFormatter {
     prefix: String,
-    timer: EvoserveLocalTimer,
+    timer: HlseLocalTimer,
 }
 
-impl EvoserveEventFormatter {
+impl HlseEventFormatter {
     /// Creates the formatter of `label`'s process, fixing the process prefix
     /// and the timer's local offset at construction.
     fn new(label: &str) -> Self {
         Self {
             prefix: format!("({label} pid={})", process::id()),
-            timer: EvoserveLocalTimer::default(),
+            timer: HlseLocalTimer::default(),
         }
     }
 
@@ -481,7 +481,7 @@ impl EvoserveEventFormatter {
     }
 }
 
-impl<S, N> FormatEvent<S, N> for EvoserveEventFormatter
+impl<S, N> FormatEvent<S, N> for HlseEventFormatter
 where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
     N: for<'writer> FormatFields<'writer> + 'static,

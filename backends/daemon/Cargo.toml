@@ -7,7 +7,7 @@ publish = false
 
 # The state-holding OS/supervision process of one node: process
 # supervision, Storage Server claims, OS client connections + shared-memory buffers backed by
-# `evoserve-core::Connections`, update state machine, and the in-memory observation time-series
+# `hlse-core::Connections`, update state machine, and the in-memory observation time-series
 # store. Zero HTTP frameworks, SQL engines, media codecs, Hub clients, ZMQ sockets, or wasm
 # runtimes live in this crate.
 [dependencies]
@@ -35,22 +35,22 @@ tokio = { workspace = true, features = ["io-util"] }
 tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
-evoserve.workspace = true
-evoserve-core = { workspace = true, features = ["serde"] }
+hlse.workspace = true
+hlse-core = { workspace = true, features = ["serde"] }
 uuid.workspace = true
 
 [dev-dependencies]
 # The tests read packages as a daemon of a development build does: with the checkout they are
 # compiled in as the sysroot (`compile::sysroot`), whose built-in packages they are served with.
 compile = { workspace = true, features = ["live-source"] }
-# The checkpoint resolution service `evoserve-download` runs, which the leader's resolution tests
+# The checkpoint resolution service `hlse-download` runs, which the leader's resolution tests
 # resolve through over a socketpair, as the leader does through the child.
 download.workspace = true
 tempfile.workspace = true
 # Only `testkit::process` (fake process-link engine/node) — no engine/media/wasmtime fakes.
 testkit = { workspace = true, default-features = false }
 tokio = { workspace = true, features = ["test-util"] }
-evoserve-core = { workspace = true, features = ["verification"] }
+hlse-core = { workspace = true, features = ["verification"] }
 
 # Helper binaries of the integration tests (`tests/it`), which reach them through
 # `CARGO_BIN_EXE_<name>`.
@@ -71,7 +71,7 @@ doc = false
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hlse_slice, values("device"))'] }
 
 [lints.clippy]
 clone_on_ref_ptr = "warn"

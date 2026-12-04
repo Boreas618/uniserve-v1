@@ -1,6 +1,6 @@
 """Case 2's static-split table: goodput per point and mix interval.
 
-Goodput and throughput from `evoserve-eval check-case` (run with --ttft-ms 2000
+Goodput and throughput from `hlse-eval check-case` (run with --ttft-ms 2000
 --tpot-ms 50), and per mix the split of the highest goodput. Usage:
 report_shape.py BUNDLE... > splits.md
 """

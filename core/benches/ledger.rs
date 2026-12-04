@@ -6,7 +6,7 @@
 //! ledger at the end of each such input), and one shortage episode of `moves` moves whose sources
 //! are retired under stamps not yet reached, as the steps that read them are still in flight.
 //!
-//! Run with `cargo bench -p evoserve-core --bench ledger [-- <held> <moves>]`; each line is the
+//! Run with `cargo bench -p hlse-core --bench ledger [-- <held> <moves>]`; each line is the
 //! mean and the maximum time of one input kind, in microseconds.
 
 // The benchmark times the machine's inputs with the host's clock, which the machine itself never
@@ -19,9 +19,9 @@
 
 use std::time::{Duration, Instant};
 
-use evoserve_core::Machine;
-use evoserve_core::buffer_pool::arena::{Arenas, Demand, Input, Output, Page, Stamp};
-use evoserve_core::storage::{GroupId, Location, Medium, OwnerId};
+use hlse_core::Machine;
+use hlse_core::buffer_pool::arena::{Arenas, Demand, Input, Output, Page, Stamp};
+use hlse_core::storage::{GroupId, Location, Medium, OwnerId};
 
 const OWNER: (u32, u16) = (1, 0);
 const GROUP: GroupId = GroupId(0);
@@ -151,7 +151,7 @@ impl Bench {
     }
 }
 
-fn allocate(outputs: Vec<Output>) -> Option<evoserve_core::buffer_pool::arena::Allocate> {
+fn allocate(outputs: Vec<Output>) -> Option<hlse_core::buffer_pool::arena::Allocate> {
     outputs.into_iter().find_map(|o| match o {
         Output::Allocate(q) => Some(q),
         _ => None,

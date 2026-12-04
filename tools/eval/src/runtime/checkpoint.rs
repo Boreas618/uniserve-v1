@@ -6,9 +6,9 @@
 //! the checkpoint's directory as the deployment resolved it, read once the
 //! deployment serves, and their digest.
 //!
-//! The checkpoint is the one the server's EvoServe command states: `serve
+//! The checkpoint is the one the server's HLSE command states: `serve
 //! <package>` reads `model` or `model_dir` from the package's `Cargo.toml`
-//! (`[package.metadata.evoserve]`), and `serve --config FILE`, the command of a
+//! (`[package.metadata.hlse]`), and `serve --config FILE`, the command of a
 //! tree that predates packages, from the file's top level. `model_dir` and a
 //! `model` that names a directory are read in place; any other `model` is a
 //! Hugging Face locator (`<owner>/<name>[@<revision>][/<folder>]`), resolved as
@@ -92,15 +92,10 @@ fn locator(launch: &Launch) -> Result<(String, String)> {
         let options = parsed
             .get("package")
             .and_then(|package| package.get("metadata"))
-            .and_then(|metadata| metadata.get("evoserve"))
+            .and_then(|metadata| metadata.get("hlse"))
             .and_then(toml::Value::as_table)
             .cloned()
-            .with_context(|| {
-                format!(
-                    "{} states no [package.metadata.evoserve]",
-                    manifest.display()
-                )
-            })?;
+            .with_context(|| format!("{} states no [package.metadata.hlse]", manifest.display()))?;
         (named, options)
     } else {
         let text = std::fs::read_to_string(&named)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check `evoserve-core` `Requests` traces against `Requests.tla`.
+"""Check `hlse-core` `Requests` traces against `Requests.tla`.
 
 Verifies JSONL runs via `model/RequestsTrace.tla` and TLC.
 

@@ -146,7 +146,7 @@ impl Blocks {
 
     /// Field `name` of every page of the view layer `layer` addresses, `[indices, page / every,
     /// ..extents]` in the element type the arena stores it in, its pages at the stride of the
-    /// class's alignment (`evoserve::context::Pages::blocks`), with the written flag of each of
+    /// class's alignment (`hlse::context::Pages::blocks`), with the written flag of each of
     /// those pages and the field's scale of each when it is stored in E4M3, `[indices]` each:
     /// the layer's table picks its own pages of them.
     ///

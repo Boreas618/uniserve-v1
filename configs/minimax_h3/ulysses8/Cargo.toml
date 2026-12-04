@@ -7,30 +7,30 @@ edition = "2024"
 publish = false
 
 # The packages the deployment is composed of: the interface crate and the MiniMax-H3 package,
-# whose model and pipeline serve the checkpoint (`src/main.rs`), each a directory of the EvoServe
+# whose model and pipeline serve the checkpoint (`src/main.rs`), each a directory of the HLSE
 # repository.
 [dependencies]
-evoserve = { path = "../../../sdk/evoserve" }
+hlse = { path = "../../../sdk/hlse" }
 minimax-h3 = { path = "../../../packages/models/minimax-h3" }
 
 # The deployment's options.
-[package.metadata.evoserve]
+[package.metadata.hlse]
 model = "FastVideo/FastVideo-FastH3-8-Step-V2"
 served_model_name = "FastH3"
 
-[[package.metadata.evoserve.worker_groups]]
+[[package.metadata.hlse.worker_groups]]
 id = "model"
 ranks = ["cuda:0-7"]
 queue_depth = 6
 
-[package.metadata.evoserve.worker_groups.blocks.transformer]
+[package.metadata.hlse.worker_groups.blocks.transformer]
 sequence_parallel = { kind = "ulysses", ulysses_degree = 8, projection = "exchange" }
 
-[package.metadata.evoserve.worker_groups.blocks.text_encoder]
+[package.metadata.hlse.worker_groups.blocks.text_encoder]
 tensor_parallel_size = 8
 
-[package.metadata.evoserve.worker_groups.blocks.video_decoder]
+[package.metadata.hlse.worker_groups.blocks.video_decoder]
 distribution = "temporal_units"
 
-[package.metadata.evoserve.worker_groups.blocks.audio_decoder]
+[package.metadata.hlse.worker_groups.blocks.audio_decoder]
 distribution = "temporal_units"

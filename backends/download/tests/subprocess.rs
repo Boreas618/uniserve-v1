@@ -1,4 +1,4 @@
-//! The `evoserve-download` helper spoken to through [`service::download::Client`], the client its
+//! The `hlse-download` helper spoken to through [`service::download::Client`], the client its
 //! supervisor (the daemon) uses: one helper serves every call of a client over its socketpair,
 //! states why it ended in its exit reason, and ends when its lifeline closes.
 
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use service::download::{Client, LIFELINE_OPTION, Lookup, Request, Response};
 
 fn download_bin() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_evoserve-download"))
+    Path::new(env!("CARGO_BIN_EXE_hlse-download"))
 }
 
 /// One helper resolves a local directory, a cached Hub snapshot, and a cache miss, refuses an
@@ -34,7 +34,7 @@ fn one_helper_serves_every_lookup_of_its_client_and_closes_cleanly() {
     command
         .env("HF_HUB_CACHE", cache.path())
         .env("HF_HUB_OFFLINE", "1");
-    let mut client = Client::spawn(command).expect("spawn evoserve-download");
+    let mut client = Client::spawn(command).expect("spawn hlse-download");
     let pid = client.pid();
     client.ping().expect("ping");
 
@@ -83,7 +83,7 @@ fn subprocess_records_exit_reason_on_bad_startup_arguments() {
         .stderr(Stdio::null());
     service::exit_reason::inherit(&mut command, &reason);
 
-    let status = command.status().expect("run evoserve-download");
+    let status = command.status().expect("run hlse-download");
     assert!(!status.success());
     let recorded = service::exit_reason::read(&reason);
     assert!(
@@ -125,7 +125,7 @@ fn subprocess_exits_when_lifeline_write_end_closes() {
         }
         assert!(
             Instant::now() < deadline,
-            "evoserve-download did not exit after lifeline closed"
+            "hlse-download did not exit after lifeline closed"
         );
         std::thread::sleep(Duration::from_millis(10));
     }

@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ::storage::protocol::{ErrorKind, Item, Quota, Reservation, STAGING_BYTES, Scope, Segment};
-use evoserve_core::device_storage::{
+use hlse_core::device_storage::{
     DeploymentId, ItemId, LocationId, Refusal, ScopeId, StorageHolder, StorageState, TensorAccess,
 };
 

@@ -1,13 +1,13 @@
 //! Where a process keeps its runtime files: the user's runtime directory and the instance
 //! directories in it.
 //!
-//! Every runtime file of EvoServe lives under `$XDG_RUNTIME_DIR/evoserve` ([`RuntimeDirectory`]),
+//! Every runtime file of HLSE lives under `$XDG_RUNTIME_DIR/hlse` ([`RuntimeDirectory`]),
 //! a directory only its user enters (mode 0700). The XDG Base Directory specification makes the
 //! runtime directory the place for a user's sockets and other non-essential runtime files, owned
 //! by the user, mode 0700, and removed at the user's logout. A process run without one, such as
 //! one started outside a login session, falls back, as the specification directs, to a directory
 //! of the same capabilities with a warning: the session directory `/run/user/<uid>` when the
-//! system has one for the user, else `evoserve-<uid>` in the system's temporary directory, which
+//! system has one for the user, else `hlse-<uid>` in the system's temporary directory, which
 //! the user alone owns and enters (`fallback`). Every process of the user without the variable
 //! finds the same directory, so its services and their clients meet there.
 //!
@@ -29,20 +29,20 @@ const XDG_RUNTIME_DIR: &str = "XDG_RUNTIME_DIR";
 /// Where the login sessions of a system keep each user's runtime directory, `<uid>` inside it.
 const SESSION_RUNTIME: &str = "/run/user";
 
-/// The name of EvoServe's directory inside the user's runtime directory.
-const EVOSERVE: &str = "evoserve";
+/// The name of HLSE's directory inside the user's runtime directory.
+const HLSE: &str = "hlse";
 
-/// The mode of every directory EvoServe creates for its runtime files: its owner alone.
+/// The mode of every directory HLSE creates for its runtime files: its owner alone.
 const PRIVATE: u32 = 0o700;
 
-/// EvoServe's directory inside the user's runtime directory: `$XDG_RUNTIME_DIR/evoserve`, mode
+/// HLSE's directory inside the user's runtime directory: `$XDG_RUNTIME_DIR/hlse`, mode
 /// 0700.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct RuntimeDirectory(PathBuf);
 
 impl RuntimeDirectory {
-    /// The calling user's: `evoserve` inside the directory `XDG_RUNTIME_DIR` names, or, when it
+    /// The calling user's: `hlse` inside the directory `XDG_RUNTIME_DIR` names, or, when it
     /// names no absolute directory, inside the user's fallback runtime directory (`fallback`),
     /// with a warning.
     ///
@@ -63,7 +63,7 @@ impl RuntimeDirectory {
                 WARNED.call_once(|| {
                     tracing::warn!(
                         runtime = %runtime.display(),
-                        "{XDG_RUNTIME_DIR} names no absolute directory, so EvoServe keeps its \
+                        "{XDG_RUNTIME_DIR} names no absolute directory, so HLSE keeps its \
                          sockets in this runtime directory of the user's instead"
                     );
                 });
@@ -73,13 +73,13 @@ impl RuntimeDirectory {
         Self::within(&runtime)
     }
 
-    /// EvoServe's directory inside the runtime directory `runtime`, created with mode 0700 when
+    /// HLSE's directory inside the runtime directory `runtime`, created with mode 0700 when
     /// absent.
     ///
     /// # Errors
     ///
     /// `NotFound` when `runtime` is not an existing directory: the runtime directory is the
-    /// session's, and EvoServe never creates it. Otherwise what creating or restricting the
+    /// session's, and HLSE never creates it. Otherwise what creating or restricting the
     /// directory fails with.
     pub fn within(runtime: &Path) -> io::Result<Self> {
         if !runtime.is_dir() {
@@ -88,7 +88,7 @@ impl RuntimeDirectory {
                 format!("the runtime directory {} does not exist", runtime.display()),
             ));
         }
-        let directory = runtime.join(EVOSERVE);
+        let directory = runtime.join(HLSE);
         create_private(&directory)?;
         Ok(Self(directory))
     }
@@ -185,7 +185,7 @@ impl Drop for Instance {
 
 /// The runtime directory of the user `uid` when no `XDG_RUNTIME_DIR` names one: `<uid>` in the
 /// session runtime directories `sessions` (`/run/user`) when it is a directory the user owns and
-/// alone enters, else `evoserve-<uid>` in the temporary directory `temporary`, created with mode
+/// alone enters, else `hlse-<uid>` in the temporary directory `temporary`, created with mode
 /// 0700 when absent. A directory shared by the system's users may hold an entry of that name
 /// that another user made, so an existing one is used only when it is a directory, not a symbolic
 /// link, that the user owns and alone enters.
@@ -200,7 +200,7 @@ fn fallback(sessions: &Path, temporary: &Path, uid: u32) -> io::Result<PathBuf> 
         return Ok(session);
     }
 
-    let directory = temporary.join(format!("{EVOSERVE}-{uid}"));
+    let directory = temporary.join(format!("{HLSE}-{uid}"));
     match std::fs::DirBuilder::new().mode(PRIVATE).create(&directory) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -264,7 +264,7 @@ mod tests {
         std::fs::create_dir_all(&temporary).unwrap();
 
         let created = fallback(&sessions, &temporary, uid).unwrap();
-        assert_eq!(created, temporary.join(format!("evoserve-{uid}")));
+        assert_eq!(created, temporary.join(format!("hlse-{uid}")));
         assert_eq!(std::fs::metadata(&created).unwrap().mode() & 0o777, PRIVATE);
         assert_eq!(fallback(&sessions, &temporary, uid).unwrap(), created);
 
@@ -286,16 +286,16 @@ mod tests {
         let sessions = root.path().join("run-user");
 
         let open = root.path().join("open");
-        std::fs::create_dir_all(open.join(format!("evoserve-{uid}"))).unwrap();
+        std::fs::create_dir_all(open.join(format!("hlse-{uid}"))).unwrap();
         std::fs::set_permissions(
-            open.join(format!("evoserve-{uid}")),
+            open.join(format!("hlse-{uid}")),
             std::fs::Permissions::from_mode(0o755),
         )
         .unwrap();
         let refused = fallback(&sessions, &open, uid).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(
-            std::fs::metadata(open.join(format!("evoserve-{uid}")))
+            std::fs::metadata(open.join(format!("hlse-{uid}")))
                 .unwrap()
                 .mode()
                 & 0o777,
@@ -310,7 +310,7 @@ mod tests {
             .create(&target)
             .unwrap();
         std::fs::create_dir_all(&linked).unwrap();
-        std::os::unix::fs::symlink(&target, linked.join(format!("evoserve-{uid}"))).unwrap();
+        std::os::unix::fs::symlink(&target, linked.join(format!("hlse-{uid}"))).unwrap();
         let refused = fallback(&sessions, &linked, uid).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
     }

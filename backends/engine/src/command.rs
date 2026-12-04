@@ -1,7 +1,7 @@
-//! The `engine` command of the `evoserve` executable: a node's main process for one epoch.
+//! The `engine` command of the `hlse` executable: a node's main process for one epoch.
 //!
 //! A node's daemon starts every engine process from its own image (`/proc/self/exe`), as
-//! `evoserve engine --launch FD ... --lifeline FD`: the launch is an inherited descriptor of a
+//! `hlse engine --launch FD ... --lifeline FD`: the launch is an inherited descriptor of a
 //! sealed file holding the process's [`proto::config::EngineArgs`] (`proto::LAUNCH_OPTION`), and
 //! the lifeline the read end of a pipe whose write end the daemon holds
 //! (`proto::LIFELINE_OPTION`). The process serves until its daemon commands it down, the epoch
@@ -10,10 +10,10 @@
 //! supplies [`proto::ENGINE_RUNTIME_ENV`] in the spawned child environment before execution.
 //!
 //! The engine names no concrete model and holds no hardcoded family list:
-//! checkpoints resolve dynamically from `evoserve-builtins` and the deployment module.
+//! checkpoints resolve dynamically from `hlse-builtins` and the deployment module.
 //!
 //! An engine starts its resident shadow sandbox from the same image, as
-//! `evoserve engine --shadow-worker FD --shadow-ipc FD --lifeline FD` (`crate::process::shadow`):
+//! `hlse engine --shadow-worker FD --shadow-ipc FD --lifeline FD` (`crate::process::shadow`):
 //! the spec descriptor holds the sandbox's launch, the IPC descriptor is its end of a socket pair
 //! with the engine, and the lifeline the read end of a pipe whose write end the engine holds.
 

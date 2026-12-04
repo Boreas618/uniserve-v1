@@ -31,7 +31,7 @@ use crate::test_support::Engines;
 use crate::updates::Updater;
 use crate::updates::observe::Trial;
 use crate::updates::update::{EpochSwitch, Node, Recovery, Update};
-use evoserve_core::updater::WHOLE;
+use hlse_core::updater::WHOLE;
 
 const SERVING: u64 = 1;
 const TARGET: u64 = 2;
@@ -272,11 +272,11 @@ struct Deployment {
     engines: Engines,
     trace: Arc<Trace>,
     /// The targets' asks for room, which the leader answers by consuming them.
-    asks: tokio::sync::mpsc::UnboundedReceiver<evoserve_core::updater::Room>,
+    asks: tokio::sync::mpsc::UnboundedReceiver<hlse_core::updater::Room>,
     /// The asks taken that no input answered yet.
-    unanswered: Vec<evoserve_core::updater::Room>,
+    unanswered: Vec<hlse_core::updater::Room>,
     /// The recovery's starts taken that no input reported yet.
-    restarts: Vec<evoserve_core::updater::Restart>,
+    restarts: Vec<hlse_core::updater::Restart>,
 }
 
 fn scopes(rank: u32) -> Vec<process::Scope> {
@@ -504,7 +504,7 @@ impl Deployment {
                 ));
             }
             Input::BeginTrial => {
-                let opts = evoserve::options::Options {
+                let opts = hlse::options::Options {
                     model: "model".to_owned(),
                     max_model_len: 1024,
                     max_num_batched_tokens: 1024,
@@ -833,10 +833,10 @@ fn daemon_of(record: &Value) -> Option<Value> {
 }
 
 /// Enumerates `configuration` breadth first through the shared core verification harness
-/// (`evoserve_core::harness::enumerate`), handing every transition to `write`; returns the states
+/// (`hlse_core::harness::enumerate`), handing every transition to `write`; returns the states
 /// and transitions reached.
 fn enumerate(configuration: &Configuration, write: &mut dyn FnMut(&Value)) -> (usize, usize) {
-    use evoserve_core::{Machine, harness};
+    use hlse_core::{Machine, harness};
 
     struct EnumMachine<'a> {
         configuration: &'a Configuration,

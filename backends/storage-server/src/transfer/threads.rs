@@ -67,7 +67,7 @@ use std::time::{Duration, Instant};
 use ::storage::protocol::{
     FabricExport, Link, LinkBandwidth, LinkEnd, Priority, TaskFailure, TaskStatus, Throttle,
 };
-use evoserve::kv::Transport;
+use hlse::kv::Transport;
 use platform::{Behind, DeviceId, DevicePtr, DeviceRange, Pitched, PitchedBatch, Stream};
 
 use super::calibration::{Calibration, Cost, RemotePath, Sizing};
@@ -921,7 +921,7 @@ impl CopyThreads {
         let network = Arc::clone(&self.network);
         let contexts = Arc::clone(&self.contexts);
         let spawned = std::thread::Builder::new()
-            .name("evoserve-transfer-thread".into())
+            .name("hlse-transfer-thread".into())
             .spawn(move || {
                 let cost = match shared.cost(&thread) {
                     Ok(cost) => cost,

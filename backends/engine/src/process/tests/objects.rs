@@ -4,8 +4,8 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use evoserve::interface::Interface;
-use evoserve::objects::{ClockObject, ConnectionObject, SeriesObject, StatsObject};
+use hlse::interface::Interface;
+use hlse::objects::{ClockObject, ConnectionObject, SeriesObject, StatsObject};
 use proto::request::wire;
 use registry::{Handle, Objects};
 use serde::Serialize;
@@ -48,13 +48,13 @@ fn call<T: DeserializeOwned>(
     method: u32,
     input: &impl Serialize,
 ) -> T {
-    let input = evoserve::abi::encode(input).expect("the input encodes");
+    let input = hlse::abi::encode(input).expect("the input encodes");
     let reply = objects
         .dispatch_object(handle, interface, method, &input)
         .unwrap_or_else(|fault| panic!("{interface}.{method} faults: {fault}"))
         .unwrap_or_else(|error| panic!("{interface}.{method} fails: {error}"));
-    // A reply is the method's `Result<T, String>` (`evoserve::interface::output`).
-    evoserve::abi::decode::<Result<T, String>>(&reply)
+    // A reply is the method's `Result<T, String>` (`hlse::interface::output`).
+    hlse::abi::decode::<Result<T, String>>(&reply)
         .expect("the reply decodes")
         .unwrap_or_else(|error| panic!("{interface}.{method} answers an error: {error}"))
 }
@@ -66,7 +66,7 @@ fn service(objects: &Objects, interface: &str) -> Handle {
         .unwrap_or_else(|| panic!("the host lends no {interface}"))
 }
 
-/// Every host lends the base's clock (`evoserve::time::Instant::now`): nanoseconds since the UNIX
+/// Every host lends the base's clock (`hlse::time::Instant::now`): nanoseconds since the UNIX
 /// epoch, so that any two hosts' readings, and the wall clock read beside them, differ by no more
 /// than the time the readings took.
 #[test]
@@ -100,7 +100,7 @@ fn every_host_lends_the_one_clock() {
     }
 }
 
-/// Every host lends outbound connections (`evoserve::base::connect`): a package of any interface
+/// Every host lends outbound connections (`hlse::base::connect`): a package of any interface
 /// dials through the same service, which the process's link to its daemon carries.
 #[test]
 fn every_host_lends_outbound_connections() {
@@ -156,7 +156,7 @@ fn every_host_reads_the_deployments_series_over_its_window() {
         let stats = service(&objects, STATS);
         let tokens: Handle = call(&mut objects, stats, STATS, 0, &(TOKENS,));
 
-        // `Series::sum` is method 2 (`evoserve::objects::SeriesObject`).
+        // `Series::sum` is method 2 (`hlse::objects::SeriesObject`).
         let sums = [5, 10, 60]
             .map(|seconds| call::<f64>(&mut objects, tokens, SERIES, 2, &(window(seconds),)));
         assert_eq!(sums, [7.0, 17.0, 117.0], "the {host} host's sums");

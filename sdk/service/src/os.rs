@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn sealed_memfd_preserves_contents_and_refuses_writes() {
-        let fd = sealed_memfd(c"evoserve-test-sealed", b"hello-seal").expect("sealed memfd");
+        let fd = sealed_memfd(c"hlse-test-sealed", b"hello-seal").expect("sealed memfd");
         let mut file = File::from(fd);
         let mut contents = Vec::new();
         file.read_to_end(&mut contents).expect("read sealed memfd");

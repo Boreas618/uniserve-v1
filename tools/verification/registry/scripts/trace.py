@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check `evoserve-core` Registry traces against `Registry.tla`.
+"""Check `hlse-core` Registry traces against `Registry.tla`.
 
 Verifies JSONL runs via `model/RegistryTrace.tla` and TLC.
 
@@ -7,7 +7,7 @@ Usage:
     trace.py [TRACE_OR_DIR] [--work DIR] [--tlc TLC_SH] [--export]
 
 When invoked with `--export` (or with no positional argument), exports fresh
-traces from `cargo test -p evoserve-core --test trace_alignment` into
+traces from `cargo test -p hlse-core --test trace_alignment` into
 `artifacts/verification/registry/trace-alignment/exported/` and checks every
 positive and negative trace. Exits 0 iff every positive trace is accepted by
 TLC and every negative trace is rejected.

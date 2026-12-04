@@ -14,7 +14,7 @@
 //! `(streams', output₂, logits₂)`: the streams the routed block read and its output and combine
 //! logits, pending on them as [`crate::nn::HyperConnection::forward`] leaves a block's. The
 //! recurrent state is the layer's overwritten context ([`super::WINDOW`], [`super::MATRICES`]),
-//! read and written through `evoserve::context::field` as [`super::GatedDelta`] does. Both sums
+//! read and written through `hlse::context::field` as [`super::GatedDelta`] does. Both sums
 //! over the axis are part of the operator. [`GatedDeltaMoePack`] writes, once at a model's open,
 //! the rank's packed weights from its checkpoint shards; their layout is the kernel package's,
 //! and the step reads them whole.

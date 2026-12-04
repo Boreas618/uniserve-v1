@@ -1,4 +1,4 @@
-EvoServe
+HLSE
 Copyright 2026 Hao AI Lab
 
 This product is licensed under the Apache License, Version 2.0 (LICENSE).
@@ -46,7 +46,7 @@ are built with or install, and their licenses, are listed in docs/licenses.md.
 
 The source tree contains no FFmpeg or libx264 source, and this product's
 distribution contains no media component and links no FFmpeg or libx264
-library. The media component, `evoserve-media`, is a separate, optional
+library. The media component, `hlse-media`, is a separate, optional
 component distributed as its own package (backends/media/package): it links
 an FFmpeg configured with `--enable-gpl --enable-version3 --enable-libx264`
 and libx264, so as a whole it is covered by the GNU General Public License,

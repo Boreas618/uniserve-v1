@@ -5,7 +5,7 @@
 //! scale) by the block-scaled weight via MXFP8 tensor-core products; a BF16 map delegates to the
 //! base's cuBLASLt `Gemm` operator with FP32 accumulation.
 
-use evoserve::compute::collective;
+use hlse::compute::collective;
 use layers::ops::{
     AllReduceArgmax, AllReduceArgmaxArgs, Gemm, GemmArgs, IndexSelect, IndexSelectArgs, Mxfp8Gemm,
     Mxfp8GemmArgs, VocabUnpad, VocabUnpadArgs,
@@ -42,7 +42,7 @@ pub fn quantize_swizzled(x: &Tensor) -> Result<(Tensor, Tensor)> {
     let use_swz = rows > 16
         && width.is_multiple_of(32)
         && x.dtype() == DType::Bf16
-        && evoserve::compute::properties().is_ok_and(|p| p.capability >= (10, 0));
+        && hlse::compute::properties().is_ok_and(|p| p.capability >= (10, 0));
     let mut scales = if use_swz {
         Tensor::temporary(
             &[rows.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
@@ -164,7 +164,7 @@ impl BlockScaled {
             // `swizzle_a_scale` launches per step while preserving 2D scales for `rows <= 16`.
             let swizzle_scales = rows > 16
                 && self.features().is_multiple_of(32)
-                && evoserve::compute::properties().is_ok_and(|p| p.capability >= (10, 0));
+                && hlse::compute::properties().is_ok_and(|p| p.capability >= (10, 0));
             let mut out_scales = if swizzle_scales {
                 Tensor::temporary(
                     &[rows.next_multiple_of(128) * (self.features() / 32).next_multiple_of(4)],
@@ -341,7 +341,7 @@ impl BlockScaled {
         // keeping `rows <= 64` for narrow deep shapes (`indexer.wk`) and reserving 2SM cuBLASLt
         // `Mxfp8Gemm` for prefill.
         let max_block_linear_rows =
-            if evoserve::compute::properties().is_ok_and(|p| p.capability >= (10, 0)) {
+            if hlse::compute::properties().is_ok_and(|p| p.capability >= (10, 0)) {
                 let shallow = depth <= 2048;
                 let wide_deep = self.features() >= 1024 && depth.is_multiple_of(512);
                 if shallow || wide_deep {

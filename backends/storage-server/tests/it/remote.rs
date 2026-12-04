@@ -426,7 +426,7 @@ mod device {
                     offset: 0,
                     bytes,
                 }],
-                evoserve::kv::Transport::Nixl,
+                hlse::kv::Transport::Nixl,
                 false,
             )
             .unwrap();
@@ -501,7 +501,7 @@ mod device {
                     offset: 0,
                     bytes: granularity as u64,
                 }],
-                evoserve::kv::Transport::Nixl,
+                hlse::kv::Transport::Nixl,
                 false,
             )
             .unwrap();
@@ -1384,7 +1384,7 @@ mod device {
     #[ignore = "requires two CUDA devices, a usable RDMA port and Mooncake Transfer Engine"]
     fn spans_over_the_transfer_engine_read_and_write_another_host_s_device_storage() {
         use crate::transfer::remote_region_over;
-        use evoserve::kv::Transport;
+        use hlse::kv::Transport;
 
         const BYTES: usize = 64 << 20;
         const ROWS: usize = 64;

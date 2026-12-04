@@ -16,7 +16,7 @@ is (spec + proof) / (exec + proof,exec).
 each as non-test code lines (comments and blank lines excluded): the core,
 split by mode; the backend crates (the workspace members whose manifests do not
 take the workspace lint `unsafe_code = "forbid"`); the code that generates the
-WebAssembly proxies (`sdk/evoserve/macros`); wasmtime (every crate of the
+WebAssembly proxies (`sdk/hlse/macros`); wasmtime (every crate of the
 bytecodealliance/wasmtime project in `registry`'s dependency closure, from the
 cargo registry); and the GPU kernel sources (`packages/**/kernels/`,
 `backends/compile/python/{kernels,include}`). Untrusted parts are counted the
@@ -472,7 +472,7 @@ def kernel_sources() -> list[Path]:
 
 def parts(line_count: Path) -> dict[str, object]:
     members = workspace_members()
-    macros = ROOT / "sdk" / "evoserve" / "macros"
+    macros = ROOT / "sdk" / "hlse" / "macros"
     kernels = kernel_sources()
     kernel_rust = {p for p in kernels if p.suffix == ".rs"}
 
@@ -511,7 +511,7 @@ def parts(line_count: Path) -> dict[str, object]:
     own = {
         "core (verified, inside verus!)": verified,
         "core (outside verus!)": core["total"]["unverified"],
-        "generated proxies (sdk/evoserve/macros)": proxies,
+        "generated proxies (sdk/hlse/macros)": proxies,
         "backend crates": sum(backends.values()),
         "GPU kernel sources": kernel_lines,
         "plugins (packages/, without kernel sources)": plugins,
@@ -521,7 +521,7 @@ def parts(line_count: Path) -> dict[str, object]:
     trusted = (
         "core (verified, inside verus!)",
         "core (outside verus!)",
-        "generated proxies (sdk/evoserve/macros)",
+        "generated proxies (sdk/hlse/macros)",
         "backend crates",
         "GPU kernel sources",
     )

@@ -1,6 +1,6 @@
 """Build module of the MTP drafting chain's PDL CUDA prepare/pack kernels."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -9,7 +9,7 @@ def compile(request):
         source=request.package / "mtp_step.cu",
         standard="c++20",
     )
-    if kernel_name == "evoserve_mtp_prepare":
+    if kernel_name == "hlse_mtp_prepare":
         signature = {
             "positions": "*i32",
             "offsets": "*u32",
@@ -40,7 +40,7 @@ def compile(request):
             "logits_count": "i32",
         }
         warps = 4
-    elif kernel_name == "evoserve_mtp_pack_proposal":
+    elif kernel_name == "hlse_mtp_pack_proposal":
         signature = {
             "d0": "*u32",
             "d1": "*u32",

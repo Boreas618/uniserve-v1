@@ -8,7 +8,7 @@ description = "A kernel package: the gated delta rule's prompt steps as a Triton
 
 [dependencies]
 layers.workspace = true
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

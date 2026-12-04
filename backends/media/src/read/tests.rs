@@ -4,7 +4,7 @@
 //! they implement is tested against checked-in fixtures in `tests/image.rs`
 //! and `tests/read.rs`. Images decode in-process in every build; tests that
 //! decode audio or video run in the `ffmpeg` build, which decodes them
-//! in-process (as the `evoserve-media` child does), while without it the
+//! in-process (as the `hlse-media` child does), while without it the
 //! readers hand them to the child.
 
 #[cfg(feature = "ffmpeg")]

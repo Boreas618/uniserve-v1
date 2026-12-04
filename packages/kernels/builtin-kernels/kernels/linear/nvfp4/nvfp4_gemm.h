@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of `nvfp4_gemm`'s module entry (`evoserve_launch`).
+// The call structure of `nvfp4_gemm`'s module entry (`hlse_launch`).
 //
 // The package launches the module positionally (`quantized.rs`): the compile base packs the
 // launch's arguments into this structure by the signature the module's `metadata.json` states
@@ -12,10 +12,10 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
-/// The call structure passed to `entry.cpp`'s `evoserve_launch`.
-struct EvoserveNvfp4GemmCall {
+/// The call structure passed to `entry.cpp`'s `hlse_launch`.
+struct HlseNvfp4GemmCall {
   /// `[rows, k / 2]` packed E2M1 codes of the activation, two a byte, the even element low.
   const void *x_values;
   /// The activation's E4M3 block scales in the 128x4 swizzle, `[rows, k / 16]` padded.
@@ -39,19 +39,19 @@ struct EvoserveNvfp4GemmCall {
   /// The contraction: the module's compiled `k`.
   int64_t k;
   /// The entry's message on a nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
-static_assert(sizeof(EvoserveNvfp4GemmCall) == 600, "the package's packing of EvoserveNvfp4GemmCall");
-static_assert(offsetof(EvoserveNvfp4GemmCall, x_values) == 0, "the package's packing of EvoserveNvfp4GemmCall");
-static_assert(offsetof(EvoserveNvfp4GemmCall, x_scales) == 8, "the package's packing of EvoserveNvfp4GemmCall");
-static_assert(offsetof(EvoserveNvfp4GemmCall, x_scale) == 16, "the package's packing of EvoserveNvfp4GemmCall");
-static_assert(offsetof(EvoserveNvfp4GemmCall, values) == 24, "the package's packing of EvoserveNvfp4GemmCall");
-static_assert(offsetof(EvoserveNvfp4GemmCall, scales) == 32, "the package's packing of EvoserveNvfp4GemmCall");
-static_assert(offsetof(EvoserveNvfp4GemmCall, scale) == 40, "the package's packing of EvoserveNvfp4GemmCall");
-static_assert(offsetof(EvoserveNvfp4GemmCall, bias) == 48, "the package's packing of EvoserveNvfp4GemmCall");
-static_assert(offsetof(EvoserveNvfp4GemmCall, out) == 56, "the package's packing of EvoserveNvfp4GemmCall");
-static_assert(offsetof(EvoserveNvfp4GemmCall, rows) == 64, "the package's packing of EvoserveNvfp4GemmCall");
-static_assert(offsetof(EvoserveNvfp4GemmCall, n) == 72, "the package's packing of EvoserveNvfp4GemmCall");
-static_assert(offsetof(EvoserveNvfp4GemmCall, k) == 80, "the package's packing of EvoserveNvfp4GemmCall");
-static_assert(offsetof(EvoserveNvfp4GemmCall, error) == 88, "the package's packing of EvoserveNvfp4GemmCall");
+static_assert(sizeof(HlseNvfp4GemmCall) == 600, "the package's packing of HlseNvfp4GemmCall");
+static_assert(offsetof(HlseNvfp4GemmCall, x_values) == 0, "the package's packing of HlseNvfp4GemmCall");
+static_assert(offsetof(HlseNvfp4GemmCall, x_scales) == 8, "the package's packing of HlseNvfp4GemmCall");
+static_assert(offsetof(HlseNvfp4GemmCall, x_scale) == 16, "the package's packing of HlseNvfp4GemmCall");
+static_assert(offsetof(HlseNvfp4GemmCall, values) == 24, "the package's packing of HlseNvfp4GemmCall");
+static_assert(offsetof(HlseNvfp4GemmCall, scales) == 32, "the package's packing of HlseNvfp4GemmCall");
+static_assert(offsetof(HlseNvfp4GemmCall, scale) == 40, "the package's packing of HlseNvfp4GemmCall");
+static_assert(offsetof(HlseNvfp4GemmCall, bias) == 48, "the package's packing of HlseNvfp4GemmCall");
+static_assert(offsetof(HlseNvfp4GemmCall, out) == 56, "the package's packing of HlseNvfp4GemmCall");
+static_assert(offsetof(HlseNvfp4GemmCall, rows) == 64, "the package's packing of HlseNvfp4GemmCall");
+static_assert(offsetof(HlseNvfp4GemmCall, n) == 72, "the package's packing of HlseNvfp4GemmCall");
+static_assert(offsetof(HlseNvfp4GemmCall, k) == 80, "the package's packing of HlseNvfp4GemmCall");
+static_assert(offsetof(HlseNvfp4GemmCall, error) == 88, "the package's packing of HlseNvfp4GemmCall");

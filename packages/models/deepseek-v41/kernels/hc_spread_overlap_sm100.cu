@@ -2,7 +2,7 @@
 //
 // DeepSeek-V4.1's hyper-connection spread beside the main stream: the width-split exact-FP32 mix
 // projection and the Sinkhorn weights it feeds. The model starts phase 0 beside the forward
-// (`evoserve::compute::start`), so a decode's spread runs on the forward's branch stream and
+// (`hlse::compute::start`), so a decode's spread runs on the forward's branch stream and
 // overlaps the attention or MoE block that does not read it; phase 2 computes the weights on the
 // forward's stream.
 
@@ -15,7 +15,7 @@
 #include <mutex>
 
 #include "overlap_launch.cuh"
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 
 
@@ -47,7 +47,7 @@
 
 
 
-typedef struct evoserve_hc_spread_overlap_call {
+typedef struct hlse_hc_spread_overlap_call {
   const void* x;
   const void* weight;
   const void* scale;
@@ -63,10 +63,10 @@ typedef struct evoserve_hc_spread_overlap_call {
   float eps;
   int64_t phase;
   char error[512];
-} evoserve_hc_spread_overlap_call;
+} hlse_hc_spread_overlap_call;
 
-static_assert(sizeof(evoserve_hc_spread_overlap_call) == 616,
-              "evoserve_hc_spread_overlap_call size must match hc_spread_overlap_build.py");
+static_assert(sizeof(hlse_hc_spread_overlap_call) == 616,
+              "hlse_hc_spread_overlap_call size must match hc_spread_overlap_build.py");
 
 namespace {
 
@@ -470,9 +470,9 @@ extern "C" __global__ void __launch_bounds__(kMixThreads, 3) hc_mix_bt4_sm100(
     int64_t chunk) {
   // Model parameters and the launch scalars that address them, read before the dependency wait:
   // no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(fn_ptr);
-  EVOSERVE_PDL_CONSTANT(width);
-  EVOSERVE_PDL_CONSTANT(chunk);
+  HLSE_PDL_CONSTANT(fn_ptr);
+  HLSE_PDL_CONSTANT(width);
+  HLSE_PDL_CONSTANT(chunk);
   hc_mix_body<4, 3, 1, 2>(x_ptr, fn_ptr, partial_ptr, tokens, width, chunk);
 }
 
@@ -485,9 +485,9 @@ extern "C" __global__ void __launch_bounds__(kMixThreads, 3) hc_mix_bt8_sm100(
     int64_t chunk) {
   // Model parameters and the launch scalars that address them, read before the dependency wait:
   // no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(fn_ptr);
-  EVOSERVE_PDL_CONSTANT(width);
-  EVOSERVE_PDL_CONSTANT(chunk);
+  HLSE_PDL_CONSTANT(fn_ptr);
+  HLSE_PDL_CONSTANT(width);
+  HLSE_PDL_CONSTANT(chunk);
   hc_mix_body<8, 3, 1, 1>(x_ptr, fn_ptr, partial_ptr, tokens, width, chunk);
 }
 
@@ -502,9 +502,9 @@ extern "C" __global__ void __launch_bounds__(kMix16Threads, 1) hc_mix_bt16_sm100
     int64_t chunk) {
   // Model parameters and the launch scalars that address them, read before the dependency wait:
   // no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(fn_ptr);
-  EVOSERVE_PDL_CONSTANT(width);
-  EVOSERVE_PDL_CONSTANT(chunk);
+  HLSE_PDL_CONSTANT(fn_ptr);
+  HLSE_PDL_CONSTANT(width);
+  HLSE_PDL_CONSTANT(chunk);
   hc_mix_body<16, 4, kMix16TokenGroups, 2>(x_ptr, fn_ptr, partial_ptr, tokens, width, chunk);
 }
 
@@ -585,8 +585,8 @@ extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_sm100(
     float norm_eps,
     float eps) {
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(scale_ptr);
-  EVOSERVE_PDL_CONSTANT(base_ptr);
+  HLSE_PDL_CONSTANT(scale_ptr);
+  HLSE_PDL_CONSTANT(base_ptr);
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -647,8 +647,8 @@ extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_warp_sm100(
     float norm_eps,
     float eps) {
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(scale_ptr);
-  EVOSERVE_PDL_CONSTANT(base_ptr);
+  HLSE_PDL_CONSTANT(scale_ptr);
+  HLSE_PDL_CONSTANT(base_ptr);
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -753,7 +753,7 @@ cudaError_t ensure_max_shared_carveout(int device) {
   return cudaSuccess;
 }
 
-cudaError_t launch_mix(evoserve_hc_spread_overlap_call* call, cudaStream_t stream) {
+cudaError_t launch_mix(hlse_hc_spread_overlap_call* call, cudaStream_t stream) {
   const int tokens = static_cast<int>(call->tokens);
   const int bt = select_block_tokens(tokens);
   const int tiles = (tokens + bt - 1) / bt;
@@ -761,7 +761,7 @@ cudaError_t launch_mix(evoserve_hc_spread_overlap_call* call, cudaStream_t strea
   const dim3 grid(static_cast<unsigned>(tiles), static_cast<unsigned>(runs), 1);
   const int threads = (bt == 16) ? kMix16Threads : kMixThreads;
   auto kernel = (bt == 4) ? hc_mix_bt4_sm100 : ((bt == 8) ? hc_mix_bt8_sm100 : hc_mix_bt16_sm100);
-  return evoserve_overlap::launch_pdl(
+  return hlse_overlap::launch_pdl(
       kernel,
       grid,
       threads,
@@ -775,12 +775,12 @@ cudaError_t launch_mix(evoserve_hc_spread_overlap_call* call, cudaStream_t strea
       call->chunk);
 }
 
-cudaError_t launch_weights(evoserve_hc_spread_overlap_call* call, cudaStream_t stream) {
+cudaError_t launch_weights(hlse_hc_spread_overlap_call* call, cudaStream_t stream) {
   const int tokens = static_cast<int>(call->tokens);
   const int runs = static_cast<int>(call->runs);
   if (runs <= 16 || tokens > 16) {
     const int blocks = (tokens + 7) / 8;
-    return evoserve_overlap::launch_pdl(
+    return hlse_overlap::launch_pdl(
         hc_mix_weights_warp_sm100,
         dim3(static_cast<unsigned>(blocks), 1, 1),
         256,
@@ -797,7 +797,7 @@ cudaError_t launch_weights(evoserve_hc_spread_overlap_call* call, cudaStream_t s
         call->norm_eps,
         call->eps);
   }
-  return evoserve_overlap::launch_pdl(
+  return hlse_overlap::launch_pdl(
       hc_mix_weights_sm100,
       dim3(static_cast<unsigned>(tokens), 1, 1),
       256,
@@ -817,7 +817,7 @@ cudaError_t launch_weights(evoserve_hc_spread_overlap_call* call, cudaStream_t s
 
 }
 
-extern "C" int32_t evoserve_launch(evoserve_hc_spread_overlap_call* call, void* raw_stream) {
+extern "C" int32_t hlse_launch(hlse_hc_spread_overlap_call* call, void* raw_stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -825,8 +825,8 @@ extern "C" int32_t evoserve_launch(evoserve_hc_spread_overlap_call* call, void* 
 
   cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
-  if (!evoserve_overlap::device_of(&device)) {
-    return evoserve_overlap::fail(call->error, sizeof(call->error),
+  if (!hlse_overlap::device_of(&device)) {
+    return hlse_overlap::fail(call->error, sizeof(call->error),
                                   "hc_spread_overlap cannot read the device");
   }
 
@@ -835,7 +835,7 @@ extern "C" int32_t evoserve_launch(evoserve_hc_spread_overlap_call* call, void* 
     // waits for it before it reads the weights (`Started::wait`).
     const cudaError_t carve_err = ensure_max_shared_carveout(device);
     if (carve_err != cudaSuccess) {
-      return evoserve_overlap::fail(call->error, sizeof(call->error),
+      return hlse_overlap::fail(call->error, sizeof(call->error),
                                     cudaGetErrorString(carve_err));
     }
     cudaError_t status = launch_mix(call, stream);
@@ -843,7 +843,7 @@ extern "C" int32_t evoserve_launch(evoserve_hc_spread_overlap_call* call, void* 
       status = launch_weights(call, stream);
     }
     if (status != cudaSuccess) {
-      return evoserve_overlap::fail(call->error, sizeof(call->error), cudaGetErrorString(status));
+      return hlse_overlap::fail(call->error, sizeof(call->error), cudaGetErrorString(status));
     }
     return 0;
   }
@@ -851,16 +851,16 @@ extern "C" int32_t evoserve_launch(evoserve_hc_spread_overlap_call* call, void* 
   if (call->phase == 2) {
     const cudaError_t carve_err = ensure_max_shared_carveout(device);
     if (carve_err != cudaSuccess) {
-      return evoserve_overlap::fail(call->error, sizeof(call->error),
+      return hlse_overlap::fail(call->error, sizeof(call->error),
                                     cudaGetErrorString(carve_err));
     }
     const cudaError_t status = launch_weights(call, stream);
     return status == cudaSuccess
                ? 0
-               : evoserve_overlap::fail(call->error, sizeof(call->error),
+               : hlse_overlap::fail(call->error, sizeof(call->error),
                                         cudaGetErrorString(status));
   }
 
-  return evoserve_overlap::fail(call->error, sizeof(call->error),
+  return hlse_overlap::fail(call->error, sizeof(call->error),
                                 "hc_spread_overlap takes phase 0 or 2");
 }

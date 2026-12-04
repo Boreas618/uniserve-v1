@@ -49,7 +49,7 @@ pub struct Bucket {
     /// exchanges, not for the largest prefill any rank could send.
     pub capacity: u32,
     /// The parts a step of this bucket is cut into and run interleaved
-    /// (`evoserve::schedule::Bucket::microbatches`), `1` for a step run whole. A bucket of more
+    /// (`hlse::schedule::Bucket::microbatches`), `1` for a step run whole. A bucket of more
     /// is a progress bucket whose rows each part takes a consecutive run of
     /// (`crate::runner::step::parts`), or an expert join, whose forward runs once a part.
     pub microbatches: u32,
@@ -99,7 +99,7 @@ impl Bucket {
 
     /// The tokens each row of a progress bucket takes, its rows laid out at this stride (row `r`
     /// from token `r · stride`); zero for a packed bucket, whose rows' spans are packed
-    /// (`evoserve::schedule::Bucket::stride`).
+    /// (`hlse::schedule::Bucket::stride`).
     pub fn stride(&self) -> u32 {
         match self.mode.progress {
             true => self.tokens / self.rows.max(1),
@@ -212,8 +212,8 @@ impl fmt::Display for Bucket {
 /// part of a shape whose rows do not continue from device progress (a prefill packs its rows'
 /// tokens at offsets only the device knows, so no part boundary falls on a fixed token), or more
 /// parts than rows.
-fn check_microbatches(shape: &evoserve::schedule::Bucket) -> Result<()> {
-    use evoserve::schedule::Bucket as Planned;
+fn check_microbatches(shape: &hlse::schedule::Bucket) -> Result<()> {
+    use hlse::schedule::Bucket as Planned;
 
     let progress = shape.flags & Planned::PROGRESS != 0;
     let fits = match shape.microbatches {
@@ -251,11 +251,8 @@ impl Buckets {
 
     /// Expands shapes planned by `Runner::buckets` into engine execution buckets (with the
     /// required `StepMode` variants per shape, preserving expert capacity classes).
-    pub(crate) fn from_planned(
-        shapes: &[evoserve::schedule::Bucket],
-        sampled: bool,
-    ) -> Result<Self> {
-        use evoserve::schedule::Bucket as Planned;
+    pub(crate) fn from_planned(shapes: &[hlse::schedule::Bucket], sampled: bool) -> Result<Self> {
+        use hlse::schedule::Bucket as Planned;
 
         let mut buckets = Vec::new();
         for shape in shapes {
@@ -459,18 +456,14 @@ impl Bucket {
 mod tests {
     use super::*;
 
-    fn planned_shape(
-        function: &'static str,
-        requests: u32,
-        tokens: u32,
-    ) -> evoserve::schedule::Bucket {
-        use evoserve::schedule::Bucket as Planned;
+    fn planned_shape(function: &'static str, requests: u32, tokens: u32) -> hlse::schedule::Bucket {
+        use hlse::schedule::Bucket as Planned;
         let flags = match function {
             "decode" | "chain" => Planned::PROGRESS,
             "expert_join" => Planned::JOIN,
             _ => 0,
         };
-        evoserve::schedule::Bucket {
+        hlse::schedule::Bucket {
             function: function.into(),
             tokens,
             requests,
@@ -674,7 +667,7 @@ mod tests {
             (builtins, None),
             &["decode", "prefill"],
             (256, 1_000_000),
-            &evoserve::runner::RunnerOptions::default(),
+            &hlse::runner::RunnerOptions::default(),
             true,
         )
         .expect("the built-in runner plans default sizes");

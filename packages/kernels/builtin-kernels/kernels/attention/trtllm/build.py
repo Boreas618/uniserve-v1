@@ -8,13 +8,13 @@ cache compiles it by calling :func:`compile` with the compile request.
 
 Steps:
 1. stage the pinned `trtllm-gen-fmha` library's generated
-   `flashInferMetaInfo.h` (`evoserve_compile.trtllm.stage`, which verifies
+   `flashInferMetaInfo.h` (`hlse_compile.trtllm.stage`, which verifies
    every file against the pin);
 2. read the library's kernel table and select the kernels the module's calls
-   can run (:func:`options`, `evoserve_compile.trtllm.select`);
+   can run (:func:`options`, `hlse_compile.trtllm.select`);
 3. publish those cubins beside the module, under `cubins/`;
 4. compile the entry unit and the FMHA launch code against the staged header,
-   and link `module.so` (`evoserve_compile.trtllm.build`);
+   and link `module.so` (`hlse_compile.trtllm.build`);
 5. write `metadata.json`, the positional signature by which the compile base
    packs a launch's arguments into the entry's call structure
    (`paged_attention.h`, whose assertions hold the two to one layout).
@@ -30,8 +30,8 @@ import hashlib
 import json
 from typing import Any
 
-from evoserve_compile import cuda, trtllm
-from evoserve_compile.request import Request
+from hlse_compile import cuda, trtllm
+from hlse_compile.request import Request
 
 #: The library's generated kernel table.
 TABLE = "include/flashInferMetaInfo.h"
@@ -126,7 +126,7 @@ def compile(request: Request) -> None:
     """Compile the request's constants into ``module.so`` with its cubins.
 
     The library is the build's input, not the module: it is staged into the
-    build's scratch (`evoserve_compile.cuda.scratch`), compiled against, and
+    build's scratch (`hlse_compile.cuda.scratch`), compiled against, and
     never enters the directory a runner is passed.
     """
     library = trtllm.FMHA.library
@@ -157,11 +157,11 @@ def compile(request: Request) -> None:
             definitions={"TLLM_GEN_FMHA_METAINFO_HASH": f'"{table_hash}"'},
         )
 
-    # The fields of `evoserve_paged_attention_call` in declaration order: a
+    # The fields of `hlse_paged_attention_call` in declaration order: a
     # launch passes one argument a field, and the error buffer trails the
     # fields.
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "out": "*u8",
             "query": "*u8",

@@ -1,6 +1,6 @@
 """Build module of the n-gram and PLE PDL CUDA kernels."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -9,7 +9,7 @@ def compile(request):
         source=request.package / "ple.cu",
         standard="c++20",
     )
-    if kernel_name == "evoserve_ngram_context":
+    if kernel_name == "hlse_ngram_context":
         signature = {
             "ids": "*u32",
             "before": "*u32",
@@ -21,8 +21,8 @@ def compile(request):
         }
         warps = 4
     elif kernel_name in (
-        "evoserve_ngram_embed_bf16",
-        "evoserve_ngram_embed_f32",
+        "hlse_ngram_embed_bf16",
+        "hlse_ngram_embed_f32",
     ):
         ptr = "*bf16" if kernel_name.endswith("_bf16") else "*fp32"
         signature = {
@@ -46,8 +46,8 @@ def compile(request):
         }
         warps = 4
     elif kernel_name in (
-        "evoserve_ple_gate_pre_conv_bf16",
-        "evoserve_ple_gate_pre_conv_f32",
+        "hlse_ple_gate_pre_conv_bf16",
+        "hlse_ple_gate_pre_conv_f32",
     ):
         ptr = "*bf16" if kernel_name.endswith("_bf16") else "*fp32"
         signature = {
@@ -65,8 +65,8 @@ def compile(request):
         }
         warps = 8
     elif kernel_name in (
-        "evoserve_ple_post_conv_add_bf16",
-        "evoserve_ple_post_conv_add_f32",
+        "hlse_ple_post_conv_add_bf16",
+        "hlse_ple_post_conv_add_f32",
     ):
         ptr = "*bf16" if kernel_name.endswith("_bf16") else "*fp32"
         signature = {

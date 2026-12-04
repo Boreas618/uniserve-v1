@@ -3,7 +3,7 @@
 //!
 //! `accept` reads what the response needs of the request (its model, `echo`, `logprobs`, the
 //! response fields it asks for) and translates OpenAI's completion schema into the base's typed
-//! generation ([`Generate`](evoserve::request::Generate)): the base tokenizes a text prompt
+//! generation ([`Generate`](hlse::request::Generate)): the base tokenizes a text prompt
 //! without a chat template, takes a prompt of token identifiers as it is, and computes it as any
 //! chat request. `respond` writes the outputs:
 //! each step's as one `text_completion` chunk, or every output at once as one `text_completion`
@@ -24,10 +24,10 @@
 //! candidates (the token itself first), with each token's offset among the listed tokens' texts;
 //! an echoed prompt's first position, which nothing precedes, lists no log probability.
 
-use evoserve::handler::{
+use hlse::handler::{
     Echo, Failure, Handler, Logprob, Output, Response, Stop, Usage, generation_config, http, models,
 };
-use evoserve::request::Request;
+use hlse::request::Request;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
@@ -267,7 +267,7 @@ impl Completions {
 }
 
 impl Handler for Completions {
-    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         accept_http_bytes(bytes, |http| self.accept_http(http))
     }
 

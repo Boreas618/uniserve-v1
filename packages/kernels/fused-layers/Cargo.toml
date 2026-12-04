@@ -8,7 +8,7 @@ description = "A kernel package of whole decoder-layer steps as native CUDA modu
 
 [dependencies]
 layers.workspace = true
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

@@ -111,7 +111,7 @@ fn a_failing_source_names_its_log() {
     assert_eq!(jobs.cache().find(&key), None);
 }
 
-/// A root populated ahead of serving (for example by running `evoserve serve` with that directory
+/// A root populated ahead of serving (for example by running `hlse serve` with that directory
 /// as `compile_config.writable_root`) is a read-only root of a host without a compile environment:
 /// the host computes its keys against the toolchain identity the root records, finds every module
 /// the root holds before its own writable root, and compiles nothing into that root.

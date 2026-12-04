@@ -7,7 +7,7 @@ publish = false
 description = "The storage tier of host memory: shared blocks the devices gave up, kept by their key in the instance's memory."
 
 [dependencies]
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

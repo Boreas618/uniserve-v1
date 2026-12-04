@@ -22,9 +22,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import client, handoffs
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.packages import merged
+from hlse_testing import client, handoffs
+from hlse_testing.deployments import Deployments
+from hlse_testing.packages import merged
 
 # The module's cases share three GPUs: the undivided reference serves on the
 # first, and the replicas of one and two tensor-parallel ranks on all three.

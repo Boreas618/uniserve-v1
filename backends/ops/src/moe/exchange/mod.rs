@@ -21,7 +21,7 @@
 //! Each is a native module, because the transport's workspace and its handshake are its host
 //! code: the module holds the transport's lifecycle (`create`, `step`, `info`, `release`,
 //! `footprint`) beside its launch entry, all over the structures declared here
-//! (`evoserve_expert_exchange.h`).
+//! (`hlse_expert_exchange.h`).
 //!
 //! # Who owns the transport
 //!
@@ -65,7 +65,7 @@ use crate::{Error, LaunchGrid, Result};
 
 /// Which direction of the exchange one launch performs.
 ///
-/// The call carries its number (`evoserve_exchange` in `evoserve_expert_exchange.h`).
+/// The call carries its number (`hlse_exchange` in `hlse_expert_exchange.h`).
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Mode {
@@ -131,9 +131,9 @@ pub struct ExchangeArgs {
     pub dtype: DType,
 }
 
-/// One launch of the exchange, declared to the modules as `evoserve_exchange_call`.
+/// One launch of the exchange, declared to the modules as `hlse_exchange_call`.
 ///
-/// The structures of `expert_exchange` are generated into `evoserve_expert_exchange.h` with their
+/// The structures of `expert_exchange` are generated into `hlse_expert_exchange.h` with their
 /// layouts asserted ([`abi`]); every kernel includes that one header, so the worker drives any
 /// kernel's transport through the same entries. Dispatch sends this rank's rows and leaves what the rank
 /// received in the transport's views. Combine returns the rows the rank's experts computed, which
@@ -173,7 +173,7 @@ impl NativeCall for Call {
 }
 
 /// The worker's host channel to the group, as a module sees it, declared to the modules as
-/// `EvoserveGroup`.
+/// `HlseGroup`.
 ///
 /// One instance per rank and group, built by the worker and alive for the transport's whole life.
 /// A module may cache neither the pointer nor a copy of what it points at, and must never free
@@ -346,7 +346,7 @@ impl TransportShape {
 }
 
 /// The transport's lifecycle call, as the executor drives it, declared to the modules as
-/// `evoserve_exchange_lifecycle`.
+/// `hlse_exchange_lifecycle`.
 #[repr(C)]
 #[derive(abi::Layout)]
 pub struct Lifecycle {
@@ -372,7 +372,7 @@ pub struct Lifecycle {
 }
 
 /// The views a transport holds, asked for once per transport and again after a restore, whose
-/// addresses it must agree with; declared to the modules as `evoserve_exchange_info`.
+/// addresses it must agree with; declared to the modules as `hlse_exchange_info`.
 #[repr(C)]
 #[derive(abi::Layout)]
 pub struct Info {
@@ -490,10 +490,10 @@ impl Transport {
         // its type names and the stream, as every native entry does (`kernel`).
         let (create, step, info, release) = unsafe {
             (
-                kernel.native_symbol::<LifecycleEntry>("evoserve_expert_exchange_create")?,
-                kernel.native_symbol::<LifecycleEntry>("evoserve_expert_exchange_step")?,
-                kernel.native_symbol::<InfoEntry>("evoserve_expert_exchange_info")?,
-                kernel.native_symbol::<LifecycleEntry>("evoserve_expert_exchange_release")?,
+                kernel.native_symbol::<LifecycleEntry>("hlse_expert_exchange_create")?,
+                kernel.native_symbol::<LifecycleEntry>("hlse_expert_exchange_step")?,
+                kernel.native_symbol::<InfoEntry>("hlse_expert_exchange_info")?,
+                kernel.native_symbol::<LifecycleEntry>("hlse_expert_exchange_release")?,
             )
         };
         let group_ptr = group.as_ptr();
@@ -576,16 +576,15 @@ impl Transport {
     /// negative statement.
     pub fn footprint(kernel: &Image, shape: &TransportShape) -> Result<u64> {
         // SAFETY: the symbol is the module's entry of the signature the header declares for it.
-        let footprint = unsafe {
-            kernel.native_symbol::<FootprintEntry>("evoserve_expert_exchange_footprint")?
-        };
+        let footprint =
+            unsafe { kernel.native_symbol::<FootprintEntry>("hlse_expert_exchange_footprint")? };
         let mut call = shape.lifecycle(std::ptr::null())?;
         let mut bytes = 0_i64;
         // SAFETY: `call` has the layout the header declares, and the entry writes one `i64`.
         let status = unsafe { footprint(&mut call, &mut bytes) };
         check(status, "footprint", &call.error)?;
         u64::try_from(bytes).map_err(|_| Error::Native {
-            entry: "evoserve_expert_exchange_footprint".to_owned(),
+            entry: "hlse_expert_exchange_footprint".to_owned(),
             status,
             message: Some(format!("the module stated {bytes} bytes")),
         })
@@ -666,7 +665,7 @@ fn check(status: i32, entry: &str, error: &[c_char; MESSAGE]) -> Result<()> {
         return Ok(());
     }
     Err(Error::Native {
-        entry: format!("evoserve_expert_exchange_{entry}"),
+        entry: format!("hlse_expert_exchange_{entry}"),
         status,
         message: abi::message(error).map(str::to_owned),
     })

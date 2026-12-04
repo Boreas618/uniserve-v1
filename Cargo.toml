@@ -1,10 +1,10 @@
-# EvoServe virtual workspace.
+# HLSE virtual workspace.
 #
 # The repository is organized into three strict runtime layers plus cross-layer
 # contracts, CLI entrypoint, tools, and tests:
-#   cli/       User-facing `evoserve` CLI (`evoserve-cli`)
-#   core/      Layer 1: Verus-verified pure state machines (`evoserve-core`)
-#   sdk/       Cross-layer contracts and wire interfaces (`evoserve`, `proto`, `service`, `storage`)
+#   cli/       User-facing `hlse` CLI (`hlse-cli`)
+#   core/      Layer 1: Verus-verified pure state machines (`hlse-core`)
+#   sdk/       Cross-layer contracts and wire interfaces (`hlse`, `proto`, `service`, `storage`)
 #   backends/  Layer 2: Native runtime, execution, storage, kernel, and helper backends
 #   packages/  Layer 3: Sandboxed WebAssembly packages grouped by capability domain
 #   tools/     Evaluation, profiling, formal verification, and case studies
@@ -20,9 +20,9 @@ members = [
     "core",
 
     # Cross-layer SDK & wire contracts
-    "sdk/evoserve",
-    "sdk/evoserve/macros",
-    "sdk/evoserve/identity",
+    "sdk/hlse",
+    "sdk/hlse/macros",
+    "sdk/hlse/identity",
     "sdk/proto",
     "sdk/proto/derive",
     "sdk/service",
@@ -92,7 +92,7 @@ members = [
     "tests/crates/testkit",
     "tests/crates/testkit/tests/deployment",
     "tests/crates/nn-testing",
-    "tests/crates/evoserve-testing",
+    "tests/crates/hlse-testing",
     "tests/ownership",
     "tests/packages/chunked-gated-delta",
     "tests/packages/chunked-rms-norm",
@@ -117,12 +117,12 @@ readme = "README.md"
 
 [workspace.dependencies]
 # ---- Layer 1: verified core ----
-evoserve-core = { path = "core" }
+hlse-core = { path = "core" }
 
 # ---- Cross-layer SDK ----
-evoserve = { path = "sdk/evoserve" }
-evoserve-macros = { path = "sdk/evoserve/macros" }
-evoserve-identity = { path = "sdk/evoserve/identity" }
+hlse = { path = "sdk/hlse" }
+hlse-macros = { path = "sdk/hlse/macros" }
+hlse-identity = { path = "sdk/hlse/identity" }
 proto = { path = "sdk/proto" }
 proto-derive = { path = "sdk/proto/derive" }
 service = { path = "sdk/service" }
@@ -173,7 +173,7 @@ agreement = { path = "packages/controllers/agreement" }
 # ---- Test support & test packages ----
 testkit = { path = "tests/crates/testkit" }
 nn-testing = { path = "tests/crates/nn-testing" }
-evoserve-testing = { path = "tests/crates/evoserve-testing" }
+hlse-testing = { path = "tests/crates/hlse-testing" }
 mock = { path = "tests/packages/mock" }
 
 # ---- Third-party dependencies ----
@@ -294,8 +294,8 @@ undocumented_unsafe_blocks = "deny"
 unsafe_code = "forbid"
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
-# A module's device slice is built with `--cfg evoserve_slice="device"` (`registry::Module::build`).
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
+# A module's device slice is built with `--cfg hlse_slice="device"` (`registry::Module::build`).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hlse_slice, values("device"))'] }
 
 # The layer rules of the base, which `just rules` checks (`tools/ownership/rules.py`). Every crate
 # of the served system other than a backend forbids `unsafe` (the `unsafe_code` lint above),
@@ -309,8 +309,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("de
 # candidates must not. The entries are Clippy's: every package's `clippy.toml` states them as they
 # are here (`python3 -I tools/ownership/rules.py --write` generates it).
 disallowed-methods = [
-    { path = "std::time::Instant::now", reason = "only a backend reads the clock; a package reads the base's, `evoserve::time::Instant`" },
-    { path = "std::time::SystemTime::now", reason = "only a backend reads the clock; a package reads the base's, `evoserve::time::Instant`" },
+    { path = "std::time::Instant::now", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },
+    { path = "std::time::SystemTime::now", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },
     { path = "std::fs::read", reason = "only a backend opens a file" },
     { path = "std::fs::read_to_string", reason = "only a backend opens a file" },
     { path = "std::fs::write", reason = "only a backend opens a file" },
@@ -325,8 +325,8 @@ disallowed-methods = [
     { path = "std::any::type_name_of_val", reason = "generic code does not tell its type parameters apart" },
 ]
 disallowed-types = [
-    { path = "std::time::Instant", reason = "only a backend reads the clock; a package reads the base's, `evoserve::time::Instant`" },
-    { path = "std::time::SystemTime", reason = "only a backend reads the clock; a package reads the base's, `evoserve::time::Instant`" },
+    { path = "std::time::Instant", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },
+    { path = "std::time::SystemTime", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },
     { path = "std::fs::File", reason = "only a backend opens a file" },
     { path = "std::fs::OpenOptions", reason = "only a backend opens a file" },
     { path = "std::net::TcpStream", reason = "only a backend opens a socket" },
@@ -341,10 +341,10 @@ disallowed-types = [
 # Every workspace member's class, by what the crate is for.
 [workspace.metadata.rules.classes]
 # The verified ledger: the authoritative record of every resource, which performs nothing.
-ledger = ["evoserve-core"]
+ledger = ["hlse-core"]
 # The interface packages are written against and the wire formats between processes, with their
 # derive macros.
-interface = ["evoserve", "evoserve-macros", "evoserve-identity", "proto", "proto-derive"]
+interface = ["hlse", "hlse-macros", "hlse-identity", "proto", "proto-derive"]
 # The crates whose job is performing outputs: the device boundary (`platform`), the module runtime
 # (`registry`), the Storage Server and its client's transfers (`storage-server`, `storage`), the
 # descriptors, sockets, signals, memory files and mappings every process uses (`service`), and
@@ -364,10 +364,10 @@ backend = [
 numerics = ["tensor", "ops", "ops-derive", "nn"]
 # The `main` of each process and its glue. The engine and the daemon are wiring once the parts of
 # them that perform outputs are backends of their own.
-wiring = ["evoserve-cli", "engine", "daemon"]
+wiring = ["hlse-cli", "engine", "daemon"]
 # Packages and deployment packages, which the base compiles from source and loads as modules.
 plugin = [
-    "evoserve-builtins",
+    "hlse-builtins",
     "layers",
     "bands",
     "slab",
@@ -422,7 +422,7 @@ plugin = [
 # do, and measuring is reading the clock and starting processes.
 tool = ["eval", "profile"]
 # The test harnesses and fixtures, linked only into tests.
-test = ["testkit", "nn-testing", "evoserve-testing", "ownership-defects"]
+test = ["testkit", "nn-testing", "hlse-testing", "ownership-defects"]
 
 # The crates that break a rule today, and what keeps each from it. A crate that comes to hold a
 # rule leaves its list in the same change; a crate that breaks a rule it is not listed for fails
@@ -432,7 +432,7 @@ crates = ["engine", "daemon"]
 reason = "performs outputs itself: the engine allocates, copies and launches on devices and maps host memory, the daemon supervises processes, passes descriptors and executes its next image; each is wiring once those parts are backends"
 
 [[workspace.metadata.rules.pending.unsafe]]
-crates = ["evoserve"]
+crates = ["hlse"]
 reason = "the guest half of the module boundary: the imports and exports of `abi.rs`, `base.rs` and `entropy.rs`, the trap-safe per-instance dispatch table in `wire/interface.rs`, and the remaining raw handle bridges in `kernel.rs` and `runtime/processor.rs`"
 
 [[workspace.metadata.rules.pending.unsafe]]
@@ -456,7 +456,7 @@ crates = ["engine", "daemon"]
 reason = "performs outputs itself, until those parts are backends"
 
 [[workspace.metadata.rules.pending.disallowed]]
-crates = ["evoserve-cli"]
+crates = ["hlse-cli"]
 reason = "connects to the daemon's command socket (`serve.rs`, `stats.rs`)"
 
 [[workspace.metadata.rules.pending.disallowed]]

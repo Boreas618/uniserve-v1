@@ -43,7 +43,7 @@ use serde_json::Value;
 pub const CHAT_COMPLETIONS: &str = "/v1/chat/completions";
 /// The image-generation endpoint of the OpenAI images API.
 pub const IMAGES_GENERATIONS: &str = "/v1/images/generations";
-/// EvoServe's synchronous video endpoint, which responses with the MP4.
+/// HLSE's synchronous video endpoint, which responses with the MP4.
 pub const VIDEOS_SYNC: &str = "/v1/videos/sync";
 
 /// What a point requests and how it validates it.
@@ -62,7 +62,7 @@ pub enum TaskName {
     I2t,
     /// A streamed response that interleaves text and images.
     Interleave,
-    /// A video with its soundtrack, from EvoServe's `/v1/videos` body.
+    /// A video with its soundtrack, from HLSE's `/v1/videos` body.
     Video,
 }
 
@@ -871,9 +871,9 @@ impl Image {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VideoBackend {
-    /// EvoServe's `/v1/videos` body, sent as is.
+    /// HLSE's `/v1/videos` body, sent as is.
     #[default]
-    Evoserve,
+    Hlse,
     /// vLLM-Omni's multipart form with its `extra_params` field.
     VllmOmni,
     /// SGLang's native JSON request.
@@ -886,10 +886,10 @@ impl VideoBackend {
     /// The schedule fields the backend receives. A baseline runs whatever
     /// schedule it is sent, so a point measuring one states each of these;
     /// FastVideo takes the sigma point count alone, its shifts coming from the
-    /// checkpoint; EvoServe's checkpoint fixes its schedule.
+    /// checkpoint; HLSE's checkpoint fixes its schedule.
     fn schedule_fields(self) -> &'static [&'static str] {
         match self {
-            Self::Evoserve => &[],
+            Self::Hlse => &[],
             Self::Sglang | Self::VllmOmni => &VIDEO_SCHEDULE_FIELDS,
             Self::Fastvideo => &["num_inference_steps"],
         }
@@ -899,7 +899,7 @@ impl VideoBackend {
     /// instead of the size and frame count.
     fn target_fields(self) -> &'static [&'static str] {
         match self {
-            Self::Evoserve => &[],
+            Self::Hlse => &[],
             Self::Sglang | Self::VllmOmni => &["aspect_ratio", "duration_seconds"],
             Self::Fastvideo => &["duration_seconds"],
         }
@@ -922,7 +922,7 @@ impl VideoBackend {
                 "flow_shift",
                 "audio_flow_shift",
             ]),
-            Self::Evoserve | Self::Fastvideo => None,
+            Self::Hlse | Self::Fastvideo => None,
         }
     }
 }
@@ -984,7 +984,7 @@ impl Default for Video {
             flow_shift: None,
             audio_flow_shift: None,
             prompt_tokens: 1000,
-            backend: VideoBackend::Evoserve,
+            backend: VideoBackend::Hlse,
             poll_interval_s: 0.1,
             media_dir: None,
             reference_root: None,

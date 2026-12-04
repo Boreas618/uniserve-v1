@@ -9,21 +9,21 @@
 
 use std::ops::Range;
 
-use evoserve::checkpoint::{Selection, Weights};
-use evoserve::compute::{self, Arg, Grid, Source, Value};
-use evoserve::context::Context;
-use evoserve::kernel::call;
-use evoserve::mesh::{Axis, Parallel, Split};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, base};
+use hlse::checkpoint::{Selection, Weights};
+use hlse::compute::{self, Arg, Grid, Source, Value};
+use hlse::context::Context;
+use hlse::kernel::call;
+use hlse::mesh::{Axis, Parallel, Split};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, base};
 
 use super::layers::Linear;
 use crate::ops::{CausalConv1d, CausalConv1dArgs, TensorExt, concat};
 
 const PLE_CUDA: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("ple_build.py", "ngram/ple_build.py"),
-        evoserve::kernel_file!("ple.cu", "ngram/ple.cu"),
+        hlse::kernel_file!("ple_build.py", "ngram/ple_build.py"),
+        hlse::kernel_file!("ple.cu", "ngram/ple.cu"),
     ],
     module: "ple_build",
 };
@@ -55,10 +55,7 @@ pub fn ngram_context(
     let index = index.contiguous()?;
     let mut out = Tensor::temporary(&[tokens, width + 1], DType::U32);
     if tokens > 0 {
-        let module = compute::module(
-            PLE_CUDA,
-            &[("KERNEL", Value::Text("evoserve_ngram_context"))],
-        )?;
+        let module = compute::module(PLE_CUDA, &[("KERNEL", Value::Text("hlse_ngram_context"))])?;
         compute::launch(
             &module,
             Grid::linear(tokens.div_ceil(128)),
@@ -284,7 +281,7 @@ impl NgramEmbedding {
 
     /// Table row indices `[tokens, heads]` I64 for `context` (`[tokens, ngram_size]` U32).
     pub fn ids(&self, context: &Tensor) -> Result<Tensor> {
-        use evoserve::primitives::Binary::{Add, BitwiseXor, Eq, Lt, Mul, Remainder};
+        use hlse::primitives::Binary::{Add, BitwiseXor, Eq, Lt, Mul, Remainder};
 
         let (tokens, order) = (context.len(), context.width());
         let wide = context.to_dtype(DType::I64)?;
@@ -327,8 +324,8 @@ impl NgramEmbedding {
         let rows = self.ngram_embedding.len() as i64;
         let dtype = self.weight_scale.dtype();
         let kernel = match dtype {
-            DType::Bf16 => "evoserve_ngram_embed_bf16",
-            DType::F32 => "evoserve_ngram_embed_f32",
+            DType::Bf16 => "hlse_ngram_embed_bf16",
+            DType::F32 => "hlse_ngram_embed_f32",
             other => {
                 return Err(Error::new(format!(
                     "ngram_embedding: unsupported scale dtype {other:?}, BF16 or FP32 expected"
@@ -469,14 +466,8 @@ impl PleLayer {
         let width = count * hidden;
         let dtype = streams.dtype();
         let (gate_kernel, post_kernel) = match dtype {
-            DType::Bf16 => (
-                "evoserve_ple_gate_pre_conv_bf16",
-                "evoserve_ple_post_conv_add_bf16",
-            ),
-            DType::F32 => (
-                "evoserve_ple_gate_pre_conv_f32",
-                "evoserve_ple_post_conv_add_f32",
-            ),
+            DType::Bf16 => ("hlse_ple_gate_pre_conv_bf16", "hlse_ple_post_conv_add_bf16"),
+            DType::F32 => ("hlse_ple_gate_pre_conv_f32", "hlse_ple_post_conv_add_f32"),
             other => {
                 return Err(Error::new(format!(
                     "ple_layer: unsupported stream dtype {other:?}, BF16 or FP32 expected"

@@ -44,7 +44,7 @@ impl Reporter {
     pub(crate) fn start() -> io::Result<Self> {
         let (sender, batches) = mpsc::channel::<Batch>();
         std::thread::Builder::new()
-            .name("evoserve-directory-reports".into())
+            .name("hlse-directory-reports".into())
             .spawn(move || send_reports(&batches))?;
         Ok(Self { sender })
     }

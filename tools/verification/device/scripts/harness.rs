@@ -1,11 +1,11 @@
-//! Standalone Rust safety harness for `evoserve_core::device::DeviceModel`.
+//! Standalone Rust safety harness for `hlse_core::device::DeviceModel`.
 //!
 //! Driven by `tools/verification/device/scripts/rust_hazards.py` against both the unmutated
 //! shipped `core/src/device.rs` (every check must pass, exiting 0) and single-guard mutations
 //! (the targeted guard's violation prints `VIOLATED:<PropertyName>` and exits non-zero).
 
-use evoserve_core::device::{DeviceInput, DeviceModel, DeviceOutput, Rule};
-use evoserve_core::machine::Machine;
+use hlse_core::device::{DeviceInput, DeviceModel, DeviceOutput, Rule};
+use hlse_core::machine::Machine;
 
 fn drain_outputs(model: &mut DeviceModel) -> Vec<DeviceOutput> {
     let mut out = Vec::new();

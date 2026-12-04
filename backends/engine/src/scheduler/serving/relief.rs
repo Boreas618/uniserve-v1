@@ -3,9 +3,9 @@
 
 use std::collections::HashMap;
 
-use evoserve::request::{Request as View, RequestId as ViewId};
-use evoserve::schedule::{Block, BlockId, Shortage};
-use evoserve_core::serving::Input;
+use hlse::request::{Request as View, RequestId as ViewId};
+use hlse::schedule::{Block, BlockId, Shortage};
+use hlse_core::serving::Input;
 use proto::request::{FinishReason, RequestId};
 use storage::runtime::{self, OwnerId};
 
@@ -322,10 +322,10 @@ impl Scheduler {
             let needed = usize::try_from(bytes.div_ceil(each.max(1))).unwrap_or(usize::MAX);
             let window = needed.saturating_mul(2).max(RELIEF_WINDOW);
             let oldest = self.blocks.oldest_unheld(class, window, |key| {
-                contexts.holder_count(index, &evoserve_core::key::Key(key.0))
+                contexts.holder_count(index, &hlse_core::key::Key(key.0))
             });
             blocks.extend(oldest.into_iter().map(|(id, released)| {
-                let at = evoserve::time::Instant::from_nanos(registry::clock::at(released));
+                let at = hlse::time::Instant::from_nanos(registry::clock::at(released));
                 let lent = Block::new(
                     BlockId(id as u64),
                     0,
@@ -678,7 +678,7 @@ impl Scheduler {
         let mut unheld: Vec<usize> = Vec::new();
         for class in classes {
             let oldest = self.blocks.oldest_unheld(class, usize::MAX, |key| {
-                contexts.holder_count(index, &evoserve_core::key::Key(key.0))
+                contexts.holder_count(index, &hlse_core::key::Key(key.0))
             });
             unheld.extend(oldest.into_iter().map(|(block, _)| block));
         }

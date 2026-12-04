@@ -12,12 +12,12 @@
 
 namespace {
 
-namespace routed = evoserve::trtllm::routed;
+namespace routed = hlse::trtllm::routed;
 
 struct SecondMatrixNvfp4 {
   using Runner = tensorrt_llm::kernels::trtllmgen_moe::Gemm2::Runner;
-  using Call = evoserve_route_gemm_nvfp4_call;
-  static constexpr int64_t kOutput = EVOSERVE_DTYPE_BF16;
+  using Call = hlse_route_gemm_nvfp4_call;
+  static constexpr int64_t kOutput = HLSE_DTYPE_BF16;
 
   static Runner& runner() {
     static Runner one(
@@ -58,6 +58,6 @@ struct SecondMatrixNvfp4 {
 
 }  // namespace
 
-extern "C" int evoserve_launch(evoserve_route_gemm_nvfp4_call* call, void* stream) {
+extern "C" int hlse_launch(hlse_route_gemm_nvfp4_call* call, void* stream) {
   return routed::entry<SecondMatrixNvfp4>(call, stream);
 }

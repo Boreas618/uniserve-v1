@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-use evoserve::allocator::{self, Allocator, Demand, Location, Move, Page};
+use hlse::allocator::{self, Allocator, Demand, Location, Move, Page};
 
 /// Bytes of a slab: the driver's allocation granularity on Hopper and Blackwell, so a slab is
 /// also the quantum the arena grows and shrinks by when the device's quota changes.

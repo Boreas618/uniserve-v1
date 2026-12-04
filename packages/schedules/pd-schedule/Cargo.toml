@@ -7,11 +7,11 @@ publish = false
 description = "Prefill and decode disaggregation whose ratio follows the measured time to first token and time per output token, the verification length from the drafter's survival, and the order in a shortage."
 
 [dependencies]
-evoserve.workspace = true
+hlse.workspace = true
 
 [dev-dependencies]
 # The base the unit tests answer the schedule's calls from.
-evoserve-testing.workspace = true
+hlse-testing.workspace = true
 
 [lints]
 workspace = true

@@ -278,6 +278,44 @@ wheels = [
 ]
 
 [[package]]
+name = "hlse-compile"
+version = "2.0.0"
+source = { editable = "." }
+dependencies = [
+    { name = "flash-attn-4", extra = ["cu13"] },
+    { name = "flashinfer-python" },
+    { name = "hlse-kernels" },
+    { name = "nvidia-cutlass-dsl", extra = ["cu13"] },
+    { name = "patch-ng" },
+    { name = "triton" },
+    { name = "urllib3" },
+]
+
+[package.dev-dependencies]
+test = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "flash-attn-4", extras = ["cu13"], specifier = "==4.0.0b30" },
+    { name = "flashinfer-python", specifier = "==0.7.3" },
+    { name = "hlse-kernels", editable = "kernels" },
+    { name = "nvidia-cutlass-dsl", extras = ["cu13"], specifier = "==4.8.0" },
+    { name = "patch-ng", specifier = "==1.19.1" },
+    { name = "triton", specifier = "==3.7.1" },
+    { name = "urllib3", specifier = "==2.8.0" },
+]
+
+[package.metadata.requires-dev]
+test = [{ name = "pytest", specifier = "==9.1.1" }]
+
+[[package]]
+name = "hlse-kernels"
+version = "2.0.0"
+source = { editable = "kernels" }
+
+[[package]]
 name = "idna"
 version = "3.20"
 source = { registry = "https://pypi.org/simple" }
@@ -877,44 +915,6 @@ sdist = { url = "https://files.pythonhosted.org/packages/f6/cc/6253133b5bb138fc3
 wheels = [
     { url = "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl", hash = "sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8", size = 45571, upload-time = "2026-07-02T08:40:04.659Z" },
 ]
-
-[[package]]
-name = "evoserve-compile"
-version = "2.0.0"
-source = { editable = "." }
-dependencies = [
-    { name = "flash-attn-4", extra = ["cu13"] },
-    { name = "flashinfer-python" },
-    { name = "nvidia-cutlass-dsl", extra = ["cu13"] },
-    { name = "patch-ng" },
-    { name = "triton" },
-    { name = "evoserve-kernels" },
-    { name = "urllib3" },
-]
-
-[package.dev-dependencies]
-test = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "flash-attn-4", extras = ["cu13"], specifier = "==4.0.0b30" },
-    { name = "flashinfer-python", specifier = "==0.7.3" },
-    { name = "nvidia-cutlass-dsl", extras = ["cu13"], specifier = "==4.8.0" },
-    { name = "patch-ng", specifier = "==1.19.1" },
-    { name = "triton", specifier = "==3.7.1" },
-    { name = "evoserve-kernels", editable = "kernels" },
-    { name = "urllib3", specifier = "==2.8.0" },
-]
-
-[package.metadata.requires-dev]
-test = [{ name = "pytest", specifier = "==9.1.1" }]
-
-[[package]]
-name = "evoserve-kernels"
-version = "2.0.0"
-source = { editable = "kernels" }
 
 [[package]]
 name = "urllib3"

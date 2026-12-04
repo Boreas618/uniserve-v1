@@ -31,7 +31,7 @@ use ::storage::protocol::{
     Refusal, Request, Response, Role, ServerMessage, StorageRecord, TaskStatus, Usage, VERSIONS,
     Welcome,
 };
-use evoserve_core::device_storage::{ProcIdentity, Refusal as LedgerRefusal};
+use hlse_core::device_storage::{ProcIdentity, Refusal as LedgerRefusal};
 use service::{Connection, Endpoint};
 
 use crate::ClientId;
@@ -1498,7 +1498,7 @@ impl Server {
         self.fit_host_tiers(total);
         self.admit_host(total)?;
         let (descriptor, _) =
-            memory::shared_memory("evoserve-host-region", total, numa_node, false)
+            memory::shared_memory("hlse-host-region", total, numa_node, false)
                 .map_err(resource)?;
         let storage = self.next_part;
         self.next_part += 1;

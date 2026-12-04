@@ -35,7 +35,7 @@
 #include <exception>
 
 #include "lm_head_argmax.h"
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 namespace {
 
@@ -360,7 +360,7 @@ __device__ __forceinline__ void compute_cta_best(
 }
 
 // Single-rank cooperative PDL `lm_head` + argmax (`ranks == 1`, `1 <= rows <= 8`).
-__global__ void __launch_bounds__(kLocalThreads, 3) evoserve_lm_head_argmax_local_kernel(
+__global__ void __launch_bounds__(kLocalThreads, 3) hlse_lm_head_argmax_local_kernel(
     const __nv_bfloat16* x,
     const __nv_bfloat16* __restrict__ weight,
     uint64_t* __restrict__ cta_keys,
@@ -371,7 +371,7 @@ __global__ void __launch_bounds__(kLocalThreads, 3) evoserve_lm_head_argmax_loca
     uint32_t rank_base,
     uint32_t vocab) {
   // The LM head weight, a model parameter: its first tile is read before the dependency wait.
-  EVOSERVE_PDL_CONSTANT(weight);
+  HLSE_PDL_CONSTANT(weight);
   __shared__ uint64_t warp_keys[kLocalWarps][8];
   uint64_t cta_best = 0ULL;
   compute_cta_best<kLocalWarps, 1>(
@@ -424,7 +424,7 @@ __global__ void __launch_bounds__(kLocalThreads, 3) evoserve_lm_head_argmax_loca
 // Non-cooperative: safe for any grid size (`grid = ceil(total_tiles / 2)` gives 1 tile/warp
 // and dynamic work balancing across all SMs).
 template <int NRanks>
-__global__ void __launch_bounds__(kLamportThreads, 4) evoserve_lm_head_argmax_lamport_kernel(
+__global__ void __launch_bounds__(kLamportThreads, 4) hlse_lm_head_argmax_lamport_kernel(
     const __nv_bfloat16* x,
     const __nv_bfloat16* __restrict__ weight,
     uint32_t* __restrict__ out_tok,
@@ -440,7 +440,7 @@ __global__ void __launch_bounds__(kLamportThreads, 4) evoserve_lm_head_argmax_la
     uint32_t rank_base,
     uint32_t vocab) {
   // The LM head weight, a model parameter: its first tile is read before the dependency wait.
-  EVOSERVE_PDL_CONSTANT(weight);
+  HLSE_PDL_CONSTANT(weight);
   constexpr int64_t kSlotKeys = static_cast<int64_t>(kLamportSlotBytes / sizeof(uint64_t));
   constexpr int64_t kLaneKeys = kSlotKeys / NRanks;
 
@@ -613,7 +613,7 @@ __global__ void __launch_bounds__(kLamportThreads, 4) evoserve_lm_head_argmax_la
 #endif
 }
 
-int refuse(evoserve_lm_head_argmax_call* call, const char* message) {
+int refuse(hlse_lm_head_argmax_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
 }
@@ -662,8 +662,8 @@ int cooperative_local_grid(KernelFn kernel, int valid_cols) {
 }
 
 // Launches the single-rank kernel cooperatively on `grid` CTAs (`cooperative_local_grid`).
-cudaError_t launch_local(const evoserve_lm_head_argmax_call* call, int grid, cudaStream_t stream) {
-  auto kernel = evoserve_lm_head_argmax_local_kernel;
+cudaError_t launch_local(const hlse_lm_head_argmax_call* call, int grid, cudaStream_t stream) {
+  auto kernel = hlse_lm_head_argmax_local_kernel;
   cudaLaunchAttribute attrs[2]{};
   attrs[0].id = cudaLaunchAttributeCooperative;
   attrs[0].val.cooperative = 1;
@@ -693,8 +693,8 @@ cudaError_t launch_local(const evoserve_lm_head_argmax_call* call, int grid, cud
 }
 
 template <int NRanks>
-cudaError_t launch_lamport(const evoserve_lm_head_argmax_call* call, cudaStream_t stream) {
-  auto kernel = evoserve_lm_head_argmax_lamport_kernel<NRanks>;
+cudaError_t launch_lamport(const hlse_lm_head_argmax_call* call, cudaStream_t stream) {
+  auto kernel = hlse_lm_head_argmax_lamport_kernel<NRanks>;
   const int total_tiles = static_cast<int>((call->valid_cols + 15) >> 4);
   int grid = (total_tiles + kLamportWarps - 1) / kLamportWarps;
   if (grid > kMaxLamportCtas) {
@@ -738,7 +738,7 @@ cudaError_t launch_lamport(const evoserve_lm_head_argmax_call* call, cudaStream_
       static_cast<uint32_t>(call->vocab));
 }
 
-int launch_impl(evoserve_lm_head_argmax_call* call, void* stream) {
+int launch_impl(hlse_lm_head_argmax_call* call, void* stream) {
   call->error[0] = '\0';
   if (call->rows <= 0) {
     return 0;
@@ -768,7 +768,7 @@ int launch_impl(evoserve_lm_head_argmax_call* call, void* stream) {
       return refuse(call, "lm_head_argmax requires cta_keys for single-rank launch");
     }
     const int grid = cooperative_local_grid(
-        evoserve_lm_head_argmax_local_kernel, static_cast<int>(call->valid_cols));
+        hlse_lm_head_argmax_local_kernel, static_cast<int>(call->valid_cols));
     if (grid <= 0) {
       return refuse(call,
                     "lm_head_argmax cannot read the device's multiprocessor count or the local "
@@ -808,7 +808,7 @@ int launch_impl(evoserve_lm_head_argmax_call* call, void* stream) {
 
 }  // namespace
 
-extern "C" int evoserve_launch(evoserve_lm_head_argmax_call* call, void* stream) {
+extern "C" int hlse_launch(hlse_lm_head_argmax_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

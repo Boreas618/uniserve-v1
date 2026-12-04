@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use evoserve_core::Machine;
-use evoserve_core::buffer_pool::{BufferPool, Class, Output};
-use evoserve_core::key::Key;
-use evoserve_core::storage::{
+use hlse_core::Machine;
+use hlse_core::buffer_pool::{BufferPool, Class, Output};
+use hlse_core::key::Key;
+use hlse_core::storage::{
     Cause, Completion, Context, GroupId, Lender, Medium, Open, OwnerId, Region as OpenRegion,
     Request, RequestId, TransportCode, VERSIONS,
 };
@@ -126,7 +126,7 @@ impl Rig {
             regions,
             classes: vec![kv_class(host)],
             trajectory: 0,
-            groups: vec![evoserve_core::storage::Group {
+            groups: vec![hlse_core::storage::Group {
                 id: GroupId(0),
                 memory: "m0".to_owned(),
                 slots: 1,
@@ -667,7 +667,7 @@ fn main() {
             classes: vec![kv_class(None)],
             trajectory: 0,
             groups: vec![
-                evoserve_core::storage::Group {
+                hlse_core::storage::Group {
                     id: GroupId(0),
                     memory: "ga".to_owned(),
                     slots: 1,
@@ -675,7 +675,7 @@ fn main() {
                     receives: Vec::new(),
                     parts: vec![vec![("host".to_owned(), 0)]],
                 },
-                evoserve_core::storage::Group {
+                hlse_core::storage::Group {
                     id: GroupId(1),
                     memory: "gb".to_owned(),
                     slots: 2,

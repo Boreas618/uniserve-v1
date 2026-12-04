@@ -6,7 +6,7 @@ visible only after the dependent's ``griddepcontrol.wait``. Qwen3.6's MTP hands
 the stage cache slots that a kernel of the same step writes a few launches
 earlier, so the stage must read them only after its wait.
 
-The check runs ``evoserve_rope_kv_stage_256_bf16`` at Qwen3.6-35B-A3B's
+The check runs ``hlse_rope_kv_stage_256_bf16`` at Qwen3.6-35B-A3B's
 tensor-parallel-4 shape (4 query heads and 1 KV head of 256 dims a rank, 32
 rotary pairs, pages of 64 positions) behind a predecessor that releases its
 dependents first and writes the slots only after a delay, over a slot buffer

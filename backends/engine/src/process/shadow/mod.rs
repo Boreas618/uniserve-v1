@@ -4,7 +4,7 @@
 //! An engine whose ranks all lie on its host starts the sandbox once its own start ended, and
 //! ends that start only once the sandbox holds its baseline ([`ShadowSandbox::spawn`],
 //! [`ShadowSandbox::baseline_ready`]), so a deployment that converged to the engine serves with
-//! no sandbox setup or baseline suite left to compute beside its requests: the same executable, as `evoserve engine --shadow-worker`, which
+//! no sandbox setup or baseline suite left to compute beside its requests: the same executable, as `hlse engine --shadow-worker`, which
 //! loads every rank of the engine through the engine's own start ([`super::ranks::load_ranks`]
 //! onto `Backing::Shadow`, then [`super::ranks::open_shadow_ranks`]), so its communicators, their
 //! symmetric buffers, its expert union and its content context are the engine's, whatever the
@@ -1150,7 +1150,7 @@ fn spawn_child(
 
 /// A sealed anonymous memory file holding `bytes`, positioned at its start.
 fn sealed_file(bytes: &[u8]) -> Result<OwnedFd> {
-    service::sealed_memfd(c"evoserve-shadow-spec", bytes).context("creating sealed shadow spec")
+    service::sealed_memfd(c"hlse-shadow-spec", bytes).context("creating sealed shadow spec")
 }
 
 /// Writes `value` as one frame: its length, four bytes little-endian, then its MessagePack.

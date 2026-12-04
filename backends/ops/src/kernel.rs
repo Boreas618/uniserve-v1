@@ -72,7 +72,7 @@ pub trait NativeCall: crate::abi::Fields {
 
 /// The call of a native module's load entry ([`crate::LOAD_ENTRY`]): the directory of the module's
 /// files, for a module that reads files published beside its library (the cubins a trtllm-gen
-/// module launches). Declared to the packages as `evoserve_load_call` (`evoserve_load.h`,
+/// module launches). Declared to the packages as `hlse_load_call` (`hlse_load.h`,
 /// generated with its layout asserted: [`crate::abi`]).
 #[repr(C)]
 #[derive(crate::abi::Layout)]
@@ -781,7 +781,7 @@ pub(crate) type PackedNativeCall = (Vec<u8>, Option<(usize, usize)>);
 /// structure through the exact same `launch` call a cubin uses.
 #[derive(Clone, PartialEq, Eq, Debug, serde::Deserialize)]
 pub struct NativeMetadata {
-    /// The C entry symbol name (typically `"evoserve_launch"`).
+    /// The C entry symbol name (typically `"hlse_launch"`).
     pub name: String,
     /// Fields of the C call structure in declaration order.
     #[serde(deserialize_with = "ordered_parameters")]
@@ -810,9 +810,9 @@ impl NativeMetadata {
     /// cannot be represented by positional scalar arguments alone:
     /// - `"char[N]"` reserves `N` zero-initialized bytes inline (alignment 1) and records the
     ///   error buffer span when the field is named `"error"` (for structures with fields trailing
-    ///   `error`, such as `evoserve_moe_sort_call`).
+    ///   `error`, such as `hlse_moe_sort_call`).
     /// - `"<type>=<literal>"` writes a fixed scalar value of `<type>` (for signed sentinel fields
-    ///   such as `window_left: i64=-1` in `evoserve_dense_attention_call`).
+    ///   such as `window_left: i64=-1` in `hlse_dense_attention_call`).
     pub(crate) fn pack_positional(
         &self,
         arguments: &[crate::compute::Arg<'_>],
@@ -934,7 +934,7 @@ impl NativeMetadata {
                 // forge arbitrary device addresses.
                 (Reads::Address { .. }, Value::Integer(0)) => Some(0),
                 // WASM launches pass `f32` scalars; widening `f32` into `double` (`fp64`) fields
-                // such as `evoserve_dense_attention_call::scale` is lossless.
+                // such as `hlse_dense_attention_call::scale` is lossless.
                 (Reads::F64, Value::F32(v)) => Some(f64::from(v).to_bits()),
                 _ => reads.encode(value),
             };

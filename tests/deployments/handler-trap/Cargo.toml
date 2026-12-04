@@ -7,7 +7,7 @@ publish = false
 description = "A deployment whose chat endpoint traps on a request that names `trap` and asks for more bytes of every other: a request the built-in endpoint accepts is one the deployment's no longer serves."
 
 [dependencies]
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

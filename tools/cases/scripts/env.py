@@ -16,42 +16,38 @@ import os
 import socket
 from pathlib import Path
 
-#: The repository: `EVOSERVE_ROOT`, else the checkout holding this file.
-ROOT = Path(
-    os.environ.get("EVOSERVE_ROOT", Path(__file__).resolve().parents[3])
-)
+#: The repository: `HLSE_ROOT`, else the checkout holding this file.
+ROOT = Path(os.environ.get("HLSE_ROOT", Path(__file__).resolve().parents[3]))
 
 
 def artifacts_dir() -> Path:
-    """Where results and run records go (`EVOSERVE_ARTIFACTS_DIR`)."""
-    return Path(os.environ.get("EVOSERVE_ARTIFACTS_DIR", ROOT / "artifacts"))
+    """Where results and run records go (`HLSE_ARTIFACTS_DIR`)."""
+    return Path(os.environ.get("HLSE_ARTIFACTS_DIR", ROOT / "artifacts"))
 
 
 def cases_work() -> Path:
-    """The shared work tree (`EVOSERVE_CASES_WORK`).
+    """The shared work tree (`HLSE_CASES_WORK`).
 
     It holds the tree exports, environments, caches and logs.
     """
-    return Path(os.environ.get("EVOSERVE_CASES_WORK", ROOT / "target/cases"))
+    return Path(os.environ.get("HLSE_CASES_WORK", ROOT / "target/cases"))
 
 
 def cases_state() -> Path:
     """Host-local state at the same path on every host.
 
-    `EVOSERVE_CASES_STATE` holds buffer-pool traces, transfer calibrations and
+    `HLSE_CASES_STATE` holds buffer-pool traces, transfer calibrations and
     compiled modules.
     """
-    return Path(
-        os.environ.get("EVOSERVE_CASES_STATE", "/var/tmp/evoserve-cases")
-    )
+    return Path(os.environ.get("HLSE_CASES_STATE", "/var/tmp/hlse-cases"))
 
 
 def tools_path() -> str:
     """The `PATH` of a launched process.
 
-    It is `EVOSERVE_TOOLS_BIN`, when set, before this process's own `PATH`.
+    It is `HLSE_TOOLS_BIN`, when set, before this process's own `PATH`.
     """
-    prefix = os.environ.get("EVOSERVE_TOOLS_BIN", "")
+    prefix = os.environ.get("HLSE_TOOLS_BIN", "")
     path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
     return f"{prefix}:{path}" if prefix else path
 
@@ -67,15 +63,15 @@ def hf_hub_cache() -> Path:
 
 
 def models_dir() -> Path:
-    """The directory of the local checkpoints (`EVOSERVE_MODELS_DIR`).
+    """The directory of the local checkpoints (`HLSE_MODELS_DIR`).
 
     Raises:
         SystemExit: when the variable is unset.
     """
-    value = os.environ.get("EVOSERVE_MODELS_DIR")
+    value = os.environ.get("HLSE_MODELS_DIR")
     if not value:
         raise SystemExit(
-            "set EVOSERVE_MODELS_DIR to the directory of the local checkpoints"
+            "set HLSE_MODELS_DIR to the directory of the local checkpoints"
         )
     return Path(value)
 
@@ -83,20 +79,19 @@ def models_dir() -> Path:
 def hosts() -> tuple[str, str]:
     """The primary and secondary host of a two-host case.
 
-    `EVOSERVE_HOSTS` names them as `<primary>,<secondary>`.
+    `HLSE_HOSTS` names them as `<primary>,<secondary>`.
 
     Raises:
         SystemExit: when the variable does not name two hosts.
     """
     names = [
         name.strip()
-        for name in os.environ.get("EVOSERVE_HOSTS", "").split(",")
+        for name in os.environ.get("HLSE_HOSTS", "").split(",")
         if name.strip()
     ]
     if len(names) != 2:
         raise SystemExit(
-            "set EVOSERVE_HOSTS to the two hosts of the case, "
-            "<primary>,<secondary>"
+            "set HLSE_HOSTS to the two hosts of the case, <primary>,<secondary>"
         )
     return names[0], names[1]
 

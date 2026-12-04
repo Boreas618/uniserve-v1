@@ -34,7 +34,7 @@ verus! {
 
 /// The chain value of the empty prefix of a request of isolation key `salt`.
 pub open spec fn spec_chain_root(salt: Seq<u8>) -> Seq<u8> {
-    spec_sha256(spec_len_prefixed(b"evoserve-context-chain"@) + spec_len_prefixed(salt))
+    spec_sha256(spec_len_prefixed(b"hlse-context-chain"@) + spec_len_prefixed(salt))
 }
 
 /// The two words of `x`: its low and high 32 bits.
@@ -107,7 +107,7 @@ pub open spec fn spec_form_tag(form: KeyForm) -> u64 {
 pub open spec fn spec_final(ver: nat, ctx: nat, form: KeyForm, chain: Seq<u8>, tail: Seq<Token>) -> Seq<u8> {
     let x = spec_sha256(spec_page_key_input(chain, 0, 1, tail));
     spec_sha256(
-        spec_len_prefixed(b"evoserve-context-key"@)
+        spec_len_prefixed(b"hlse-context-key"@)
             + spec_u64_to_le_bytes(ver as u64)
             + spec_u64_to_le_bytes(ctx as u64)
             + spec_u64_to_le_bytes(spec_form_tag(form))
@@ -221,7 +221,7 @@ pub(crate) fn chain_root(salt: &[u8]) -> (res: Key)
     ensures
         res.0@ == spec_chain_root(salt@),
 {
-    let mut digest = Digest::new(b"evoserve-context-chain");
+    let mut digest = Digest::new(b"hlse-context-chain");
     digest.bytes(salt);
     digest.key()
 }
@@ -383,7 +383,7 @@ pub(crate) fn final_digest(ver: usize, ctx: usize, form: KeyForm, chain: &Key, t
         KeyForm::Snapshot => 2,
         KeyForm::Tail => 3,
     };
-    let mut digest = Digest::new(b"evoserve-context-key");
+    let mut digest = Digest::new(b"hlse-context-key");
     digest.number(ver as u64);
     digest.number(ctx as u64);
     digest.number(tag);

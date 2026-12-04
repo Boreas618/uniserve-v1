@@ -3,7 +3,7 @@
 //!
 //! A DSpark drafter runs inside its target's forward, after the target chose (or, in a
 //! verification, committed) its tokens, and proposes the drafts the request's next step verifies
-//! (`evoserve::model::Proposal`). It drafts one block a row of the step: the anchor (the token the
+//! (`hlse::model::Proposal`). It drafts one block a row of the step: the anchor (the token the
 //! step committed last) and `width − 1` mask tokens, at the positions after the row's last
 //! standing one. Its decoder layers turn the block into one hidden state a depth, which the
 //! target's head projects to each depth's **base logits**; the Markov head ([`Markov`]) then
@@ -38,9 +38,9 @@
 
 use std::ops::Range;
 
-use evoserve::checkpoint::Selection;
-use evoserve::model::Proposal;
-use evoserve::progress::Drafting;
+use hlse::checkpoint::Selection;
+use hlse::model::Proposal;
+use hlse::progress::Drafting;
 use serde::Deserialize;
 
 use super::layers::{
@@ -965,7 +965,7 @@ impl Drafter {
         positions: &Tensor,
         queries: &Tensor,
     ) -> Result<Tensor> {
-        let pages = evoserve::context::pages(context.split().1, layer, KEYS)?;
+        let pages = hlse::context::pages(context.split().1, layer, KEYS)?;
         let mut slots = Tensor::temporary(&positions.shape(), DType::U32);
         call::<BlockSlots>(BlockSlotsArgs {
             tables: &pages.tables,

@@ -17,8 +17,8 @@ import json
 import pathlib
 
 import pytest
-from evoserve_compile import request as request_module
-from evoserve_compile import toolchain as toolchain_module
+from hlse_compile import request as request_module
+from hlse_compile import toolchain as toolchain_module
 
 #: The toolchain description a compile job is given.
 TOOLCHAIN = toolchain_module.describe()
@@ -97,5 +97,5 @@ def test_the_softmax_router_builds_for_every_models_routing_width(
     output = compile_router(tmp_path, experts, top, warps)
 
     metadata = json.loads((output / "metadata.json").read_text())
-    assert metadata["name"] == "evoserve_topk_softmax"
+    assert metadata["name"] == "hlse_topk_softmax"
     assert (output / "module.cubin").stat().st_size > 0

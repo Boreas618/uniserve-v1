@@ -4,7 +4,7 @@
 //! call (and CUDA graph) as the target backbone; this module supplies what one pass computes:
 //! `norm(layer(fc(cat(norm_e(embed(ids)), norm_h(hidden)))))` over the `mtp` KV cache.
 
-use evoserve::compute::{self, Arg, Grid, Source, Value};
+use hlse::compute::{self, Arg, Grid, Source, Value};
 use layers::nn::{Embedding, Head, Linear, MtpChain, MtpStep, Partial, Pass, RmsNorm};
 use layers::ops::{Cat, CatArgs};
 use layers::prelude::*;
@@ -16,8 +16,8 @@ use crate::rope::Rope;
 
 const DUAL_NORM_CAT: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "dual_norm_cat_build.py"),
-        evoserve::kernel_file!("dual_norm_cat.cu", "dual_norm_cat.cu"),
+        hlse::kernel_file!("build.py", "dual_norm_cat_build.py"),
+        hlse::kernel_file!("dual_norm_cat.cu", "dual_norm_cat.cu"),
     ],
     module: "build",
 };
@@ -117,7 +117,7 @@ impl Mtp {
             if tokens > 0 {
                 let program = compute::module(
                     DUAL_NORM_CAT,
-                    &[("KERNEL", Value::Text("evoserve_embed_dual_rms_norm_cat_bf16"))],
+                    &[("KERNEL", Value::Text("hlse_embed_dual_rms_norm_cat_bf16"))],
                 )?;
                 compute::launch(
                     &program,
@@ -149,7 +149,7 @@ impl Mtp {
                 if tokens > 0 {
                     let program = compute::module(
                         DUAL_NORM_CAT,
-                        &[("KERNEL", Value::Text("evoserve_dual_rms_norm_cat_bf16"))],
+                        &[("KERNEL", Value::Text("hlse_dual_rms_norm_cat_bf16"))],
                     )?;
                     compute::launch(
                         &program,

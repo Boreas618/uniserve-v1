@@ -160,7 +160,7 @@ def test_verus_core_fails_before_the_proof_when_cargo_fails(
     )
 
     assert result.returncode != 0
-    assert "cannot read the dependency graph of evoserve-core" in result.stderr
+    assert "cannot read the dependency graph of hlse-core" in result.stderr
     assert not ran.exists()
 
 

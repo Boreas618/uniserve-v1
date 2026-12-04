@@ -1,10 +1,10 @@
-"""Samples a serving EvoServe deployment and its host once a second.
+"""Samples a serving HLSE deployment and its host once a second.
 
 `python3 sample_deployment.py URL MARKER OUT` appends one JSON line per second
 to `OUT` until it receives SIGTERM or SIGINT:
 
 - `t`: the sample's Unix time, in seconds;
-- `m`: every `evoserve_` sample of the deployment's Prometheus exposition at
+- `m`: every `hlse_` sample of the deployment's Prometheus exposition at
   `URL` (its `/metrics`), keyed by the sample's name and labels as the
   exposition writes them, histogram buckets left out; absent when the scrape
   failed (the deployment not up yet, or gone);
@@ -33,7 +33,7 @@ INTERVAL_S = 1.0
 
 
 def metrics(url: str) -> dict[str, float] | None:
-    """The `evoserve_` samples of the exposition at `url`, or `None`."""
+    """The `hlse_` samples of the exposition at `url`, or `None`."""
     try:
         with urllib.request.urlopen(url, timeout=5) as response:
             text = response.read().decode()
@@ -41,7 +41,7 @@ def metrics(url: str) -> dict[str, float] | None:
         return None
     values: dict[str, float] = {}
     for line in text.splitlines():
-        if not line.startswith("evoserve_"):
+        if not line.startswith("hlse_"):
             continue
         key, _, value = line.rpartition(" ")
         if key.split("{", 1)[0].endswith("_bucket"):

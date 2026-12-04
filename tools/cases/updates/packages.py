@@ -18,36 +18,36 @@ from pathlib import Path
 #: The deployment's name: every package of an update names the same one.
 NAME = "hot-updates"
 
-#: The pinned checkpoint of the end-to-end tests (evoserve_testing.assets).
+#: The pinned checkpoint of the end-to-end tests (hlse_testing.assets).
 MODEL = "Qwen/Qwen3.6-35B-A3B@345d467b117d1fd5eda9b879a5988de9ae5f47a7"
 
 #: The client API's port, which every package states alike: a change of
 #: `admin_config` would execute the daemon again.
 PORT = 18797
 
-#: `[package.metadata.evoserve]` of every package, as TOML lines.
+#: `[package.metadata.hlse]` of every package, as TOML lines.
 OPTIONS = f"""\
 model = "{MODEL}"
 served_model_name = "Qwen3.6-35B-A3B"
 max_model_len = 4096
 max_running_requests = 64
 
-[package.metadata.evoserve.cuda_graph_config]
+[package.metadata.hlse.cuda_graph_config]
 prefill_token_sizes = [1024]
 decode_batch_sizes = [1, 2, 4, 8, 16, 32, 64]
 
-[package.metadata.evoserve.kv_cache_config]
+[package.metadata.hlse.kv_cache_config]
 host_gib = 16
 
-[package.metadata.evoserve.update_config]
+[package.metadata.hlse.update_config]
 trial = "60s"
 
-[package.metadata.evoserve.compile_config.peak_memory]
+[package.metadata.hlse.compile_config.peak_memory]
 triton = "8GiB"
 cute_dsl = "10GiB"
 cuda = "8GiB"
 
-[package.metadata.evoserve.admin_config]
+[package.metadata.hlse.admin_config]
 port = {PORT}
 """
 
@@ -65,7 +65,7 @@ def manifest(tree: Path) -> str:
     dependencies are path crates of `tree`.
     """  # noqa: D205
     crates = {
-        "evoserve": tree / "sdk" / "evoserve",
+        "hlse": tree / "sdk" / "hlse",
         "arrival": tree / "packages" / "schedules" / "arrival",
         "priority": tree / "packages" / "schedules" / "priority",
         "chunked-rms-norm": tree / "tests" / "packages" / "chunked-rms-norm",
@@ -80,7 +80,7 @@ def manifest(tree: Path) -> str:
         'edition = "2024"\n'
         "publish = false\n"
         "\n"
-        "[package.metadata.evoserve]\n"
+        "[package.metadata.hlse]\n"
         f"{OPTIONS}"
         "\n"
         "[dependencies]\n"

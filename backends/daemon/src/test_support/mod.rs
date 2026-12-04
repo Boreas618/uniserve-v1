@@ -98,7 +98,7 @@ pub(crate) fn unsupervised(engine: u64) -> EngineProcess {
         engine,
         processes: ProcessSocket::new(
             service::Endpoint::unix(std::path::Path::new(
-                "/nonexistent/evoserve-test/processes.sock",
+                "/nonexistent/hlse-test/processes.sock",
             )),
             "test".to_owned(),
         ),
@@ -669,12 +669,12 @@ pub(crate) fn scripted_client_with(
                         kind: Some(wire::engine_command::Kind::TuneControllers(tune)),
                     })) => {
                         let proposed = (!tune.events.is_empty()).then(|| {
-                            let mut options: evoserve::options::Options =
-                                evoserve::abi::decode(&tune.options)
+                            let mut options: hlse::options::Options =
+                                hlse::abi::decode(&tune.options)
                                     .expect("the daemon lends options that decode");
                             options.max_running_requests +=
                                 u32::try_from(tune.events.len()).unwrap_or(u32::MAX);
-                            evoserve::abi::encode(&options).expect("the options encode")
+                            hlse::abi::encode(&options).expect("the options encode")
                         });
                         let period =
                             u64::try_from(controller_period.as_nanos()).unwrap_or(u64::MAX);

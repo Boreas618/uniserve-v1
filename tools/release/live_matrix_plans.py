@@ -6,7 +6,7 @@ import dataclasses
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from evoserve_testing.packages import merged
+from hlse_testing.packages import merged
 
 
 @dataclasses.dataclass(frozen=True)
@@ -206,7 +206,7 @@ class Plan:
 
 
 #: The checkpoints, pinned as the end-to-end cases pin them
-#: (``tests/support/src/evoserve_testing/assets.py``).
+#: (``tests/support/src/hlse_testing/assets.py``).
 QWEN3_DENSE = "Qwen/Qwen3-32B@9216db5781bf21249d130ec9da846c4624c16137"
 QWEN3_MOE = "Qwen/Qwen3-30B-A3B@ad44e777bcd18fa416d9da3bd8f70d33ebb85d39"
 QWEN36 = "Qwen/Qwen3.6-35B-A3B@345d467b117d1fd5eda9b879a5988de9ae5f47a7"

@@ -22,7 +22,7 @@ engine-fakes = [
     "dep:service",
     "dep:storage",
     "dep:storage-server",
-    "dep:evoserve",
+    "dep:hlse",
     "dep:ops",
     "dep:platform",
     "dep:registry",
@@ -51,8 +51,8 @@ media = { workspace = true, optional = true }
 service = { workspace = true, optional = true }
 storage = { workspace = true, optional = true }
 storage-server = { workspace = true, optional = true }
-# The video pipeline and KV handoff vocabulary (`evoserve::video`, `evoserve::kv`).
-evoserve = { workspace = true, optional = true }
+# The video pipeline and KV handoff vocabulary (`hlse::video`, `hlse::kv`).
+hlse = { workspace = true, optional = true }
 # The kernel a test's generation holds and never launches (`serving::unlaunched_kernel`).
 ops = { workspace = true, optional = true }
 platform = { workspace = true, optional = true }
@@ -79,11 +79,11 @@ arc-swap.workspace = true
 bands.workspace = true
 # The buffer pool whose arena ledger checks the replayed allocators' every answer, and the device
 # storage ledger the Storage Server serves from, timed from outside it.
-evoserve-core.workspace = true
+hlse-core.workspace = true
 sha2.workspace = true
 slab.workspace = true
-evoserve.workspace = true
-evoserve-testing.workspace = true
+hlse.workspace = true
+hlse-testing.workspace = true
 nn.workspace = true
 # The scheduler's records in a case's output, filtered by `RUST_LOG`: its step trace.
 tracing-subscriber.workspace = true

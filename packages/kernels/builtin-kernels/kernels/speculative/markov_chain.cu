@@ -43,11 +43,11 @@
 
 #include "lamport.cuh"
 #include "markov_chain.h"
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 namespace {
 
-namespace lamport = evoserve::lamport;
+namespace lamport = hlse::lamport;
 
 constexpr int kWarps = 8;
 constexpr int kThreads = kWarps * 32;
@@ -199,7 +199,7 @@ __device__ __forceinline__ uint64_t umax(uint64_t a, uint64_t b) { return a > b 
 // Grid: (ctas, 1, 1), Block: (256, 1, 1), one CTA a multiprocessor. `NT` is the request tiles
 // of 8 (`rows <= 8 · NT`).
 template <int NT, int NRanks, bool Rounded>
-__global__ void __launch_bounds__(kThreads, 1) evoserve_markov_chain_kernel(
+__global__ void __launch_bounds__(kThreads, 1) hlse_markov_chain_kernel(
     const __nv_bfloat16* __restrict__ embed,
     const uint32_t* anchors,
     const __nv_bfloat16* __restrict__ head,
@@ -219,8 +219,8 @@ __global__ void __launch_bounds__(kThreads, 1) evoserve_markov_chain_kernel(
     int32_t vocab) {
   // The embedding and the head are model parameters, which no kernel of a step writes: the head is
   // read before the wait and both through the read-only path.
-  EVOSERVE_PDL_CONSTANT(embed);
-  EVOSERVE_PDL_CONSTANT(head);
+  HLSE_PDL_CONSTANT(embed);
+  HLSE_PDL_CONSTANT(head);
   extern __shared__ __align__(16) uint8_t smem_raw[];
   auto& s = *reinterpret_cast<Smem<NT>*>(smem_raw);
 
@@ -453,7 +453,7 @@ __global__ void __launch_bounds__(kThreads, 1) evoserve_markov_chain_kernel(
 #endif
 }
 
-int refuse(evoserve_markov_chain_call* call, const char* message) {
+int refuse(hlse_markov_chain_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
 }
@@ -475,8 +475,8 @@ int multiprocessors() {
 }
 
 template <int NT, int NRanks, bool Rounded>
-cudaError_t launch_typed(const evoserve_markov_chain_call* call, int ctas, cudaStream_t stream) {
-  auto kernel = evoserve_markov_chain_kernel<NT, NRanks, Rounded>;
+cudaError_t launch_typed(const hlse_markov_chain_call* call, int ctas, cudaStream_t stream) {
+  auto kernel = hlse_markov_chain_kernel<NT, NRanks, Rounded>;
   const size_t smem = sizeof(Smem<NT>);
   cudaError_t err = cudaFuncSetAttribute(
       reinterpret_cast<const void*>(kernel), cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -521,7 +521,7 @@ cudaError_t launch_typed(const evoserve_markov_chain_call* call, int ctas, cudaS
 }
 
 template <int NT, bool Rounded>
-cudaError_t launch_ranks(const evoserve_markov_chain_call* call, int ctas, cudaStream_t stream) {
+cudaError_t launch_ranks(const hlse_markov_chain_call* call, int ctas, cudaStream_t stream) {
   switch (call->ranks) {
     case 2:
       return launch_typed<NT, 2, Rounded>(call, ctas, stream);
@@ -533,7 +533,7 @@ cudaError_t launch_ranks(const evoserve_markov_chain_call* call, int ctas, cudaS
 }
 
 template <bool Rounded>
-cudaError_t launch_rows(const evoserve_markov_chain_call* call, int ctas, cudaStream_t stream) {
+cudaError_t launch_rows(const hlse_markov_chain_call* call, int ctas, cudaStream_t stream) {
   if (call->rows <= 8) {
     return launch_ranks<1, Rounded>(call, ctas, stream);
   }
@@ -546,7 +546,7 @@ cudaError_t launch_rows(const evoserve_markov_chain_call* call, int ctas, cudaSt
   return launch_ranks<8, Rounded>(call, ctas, stream);
 }
 
-int launch_impl(evoserve_markov_chain_call* call, void* stream) {
+int launch_impl(hlse_markov_chain_call* call, void* stream) {
   call->error[0] = '\0';
   if (call->rows <= 0 || call->depths <= 0) {
     return 0;
@@ -594,7 +594,7 @@ int launch_impl(evoserve_markov_chain_call* call, void* stream) {
 
 }  // namespace
 
-extern "C" int evoserve_launch(evoserve_markov_chain_call* call, void* stream) {
+extern "C" int hlse_launch(hlse_markov_chain_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

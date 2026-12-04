@@ -53,7 +53,7 @@
 //! allocator was asked, and a reply that names no held token cannot become an input:
 //!
 //! ```compile_fail,E0451
-//! use evoserve_core::buffer_pool::{Reply, Input};
+//! use hlse_core::buffer_pool::{Reply, Input};
 //! let forged = Input::Reply(Reply { owner: (1, 0), input: todo!(), vacated: Vec::new() });
 //! ```
 

@@ -84,7 +84,7 @@ fn post_chat(
     body: &Value,
 ) -> (
     String,
-    evoserve::request::Request,
+    hlse::request::Request,
     Result<LoweredChatRequest, Failure>,
 ) {
     let body = body.to_string();
@@ -98,7 +98,7 @@ fn post_chat(
     else {
         panic!("expected a Compute frame for /v1/chat/completions");
     };
-    let Some(evoserve::request::Action::Generate(generate)) = request.action() else {
+    let Some(hlse::request::Action::Generate(generate)) = request.action() else {
         panic!("expected Action::Generate");
     };
     let lowered = engine

@@ -36,7 +36,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Instant;
 
-use evoserve::request::Media;
+use hlse::request::Media;
 use proto::request::{
     ArtifactEvent, CachePolicy, Event, FinishReason, GenerationRequest, MediaKind, MediaRequest,
     MultimodalInputs, RejectionKind, RequestId, SamplingParams,
@@ -47,7 +47,7 @@ use super::Scheduler;
 use super::entry::{Entry, MediaWork};
 use crate::batch::{Batch, BatchId, CallOutput, Columns, Extent, Shape, StepMode};
 use crate::package::Waiting;
-use evoserve_core::serving::{LaunchRow, RequestView};
+use hlse_core::serving::{LaunchRow, RequestView};
 
 /// The record of `request` as the machine and the rest of the driver read a request: a
 /// generation of nothing whose prompt is the request's calls, `calls`, which reads no cached

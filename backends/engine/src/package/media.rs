@@ -5,7 +5,7 @@
 //! and decodes the frame of an image a model's content function encodes
 //! (`runner::step::content`). Images are probed and decoded in this process
 //! (`media::probe::probe_image`, `media::read::read_image`), so image inputs need no media
-//! component; audio and video calls run in the `evoserve-media` child.
+//! component; audio and video calls run in the `hlse-media` child.
 //!
 //! The extents a package passes are its own, so every result is sized with checked arithmetic
 //! and refused before the host does the work when it exceeds [`PACKAGE_BYTES`], the most a
@@ -26,8 +26,8 @@ use media::probe::{decoded_track, probe_container, probe_image, readable};
 use media::read::{AudioTransform, ImageTransform, VideoClip, read_audio, read_image, read_video};
 use media::resample::lanczos_resize;
 use serde_json::json;
-use evoserve::objects::MediaObject;
-use evoserve::{Error, Result};
+use hlse::objects::MediaObject;
+use hlse::{Error, Result};
 use service::span::{self, Stage};
 
 /// The bound the deployment puts on media probes (`media_config.probe_timeout`,
@@ -403,7 +403,7 @@ impl MediaObject for HostMedia {
 }
 
 /// What the base decodes of a media request's condition for a buffer that states `decoding`
-/// (`evoserve::model::Decoding`): the condition `conditions[index]` of the request's record decoded
+/// (`hlse::model::Decoding`): the condition `conditions[index]` of the request's record decoded
 /// from its container `container` as its `Decode` states, and the buffer's element type and
 /// extents. The bytes lie in the buffer's row-major order, little-endian.
 ///
@@ -418,13 +418,13 @@ impl MediaObject for HostMedia {
 /// A condition the record does not hold, a decoding the condition has none of (the soundtrack of an
 /// image), or a container the media child cannot decode as the record states.
 pub(crate) fn condition_decoding(
-    conditions: &[evoserve::request::Condition],
-    decoding: evoserve::model::Decoding,
+    conditions: &[hlse::request::Condition],
+    decoding: hlse::model::Decoding,
     container: &std::fs::File,
     bytes: &[u8],
-) -> Result<(Vec<u8>, evoserve::tensor::DType, Vec<usize>)> {
-    use evoserve::model::Decoding;
-    use evoserve::request::Decode;
+) -> Result<(Vec<u8>, hlse::tensor::DType, Vec<usize>)> {
+    use hlse::model::Decoding;
+    use hlse::request::Decode;
 
     let (Decoding::Pixels(index) | Decoding::Samples(index)) = decoding;
     let condition = conditions.get(index as usize).ok_or_else(|| {
@@ -450,7 +450,7 @@ pub(crate) fn condition_decoding(
             read_image(bytes, &transform, &mut out).map_err(failed)?;
             Ok((
                 out,
-                evoserve::tensor::DType::U8,
+                hlse::tensor::DType::U8,
                 vec![1, height as usize, width as usize, 3],
             ))
         }
@@ -477,7 +477,7 @@ pub(crate) fn condition_decoding(
             read_video(container, &clip, &mut out).map_err(failed)?;
             Ok((
                 out,
-                evoserve::tensor::DType::U8,
+                hlse::tensor::DType::U8,
                 vec![*frames as usize, *height as usize, *width as usize, 3],
             ))
         }
@@ -504,7 +504,7 @@ pub(crate) fn condition_decoding(
                 .collect();
             Ok((
                 out,
-                evoserve::tensor::DType::F32,
+                hlse::tensor::DType::F32,
                 vec![2, transform.samples],
             ))
         }

@@ -20,13 +20,13 @@ use std::num::NonZeroU32;
 
 use layers::ops::{Add, AddArgs, Cat, CatArgs};
 use layers::prelude::*;
-use evoserve::compute::Arg;
-use evoserve::controller::{self, Controller};
-use evoserve::options::Options;
-use evoserve::time::{Duration, secs};
-use evoserve::decision::{Candidates, Pick};
-use evoserve::request::Request;
-use evoserve::schedule::{self, Block, Budget, Group, Schedule, Shortage, Victim};
+use hlse::compute::Arg;
+use hlse::controller::{self, Controller};
+use hlse::options::Options;
+use hlse::time::{Duration, secs};
+use hlse::decision::{Candidates, Pick};
+use hlse::request::Request;
+use hlse::schedule::{self, Block, Budget, Group, Schedule, Shortage, Victim};
 
 /// `out = 2 x`, by one of two kernels.
 struct Double;
@@ -54,7 +54,7 @@ impl Op for Double {
 
     /// `fast` is read by the key alone, which the base resolved before.
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<DoubleArgs<'a>> {
-        let [x, out] = evoserve::kernel::listed(Self::NAME, arguments)?;
+        let [x, out] = hlse::kernel::listed(Self::NAME, arguments)?;
         Ok(DoubleArgs {
             x: x.read()?,
             out: out.write()?,
@@ -140,15 +140,15 @@ impl Model for Toy {
             },
             "write_weight" => {
                 // Attempt to write a read-only weight handle via `all_reduce`.
-                evoserve::base::all_reduce(
-                    evoserve::mesh::Axis::Tensor,
+                hlse::base::all_reduce(
+                    hlse::mesh::Axis::Tensor,
                     self.weight.handle(),
                 )?;
                 unreachable!("writing a weight must fault at the handle boundary");
             }
             "write_past" => {
                 let (past, _) = batch.contexts.kv.split();
-                evoserve::base::copy(past.handle(), batch.ids.handle())?;
+                hlse::base::copy(past.handle(), batch.ids.handle())?;
                 unreachable!("writing past must fault at the handle boundary");
             }
             "register_late" => {
@@ -157,11 +157,11 @@ impl Model for Toy {
             }
             // One call of the base's media service, then the forward as usual.
             "media_once" => {
-                let _ = evoserve::media::probe("image", &[]);
+                let _ = hlse::media::probe("image", &[]);
             }
             // Calls of the base's media service for as long as the call is let run.
             "media_spin" => loop {
-                let _ = evoserve::media::probe("image", &[]);
+                let _ = hlse::media::probe("image", &[]);
             },
             _ => {}
         }
@@ -211,7 +211,7 @@ impl Schedule for Fifo {
         let (_, waiting) = requests.partition(|request| request.group().is_some());
         // Trigger a forbidden kernel launch inside `Schedule::pick` when request 999 is queued.
         if waiting.iter().any(|request| request.id().0 == 999) {
-            let _ = evoserve::base::launch(1, [1, 1, 1], &[]);
+            let _ = hlse::base::launch(1, [1, 1, 1], &[]);
             return Vec::new();
         }
         let Some((group, _)) = groups.split().into_iter().next() else {

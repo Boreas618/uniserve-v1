@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bidirectional TLC -> Rust cross-check driver for `evoserve-core` machines.
+"""Bidirectional TLC -> Rust cross-check driver for `hlse-core` machines.
 
 Generates genuine TLA+ behaviours via `tlc_sim.py` (`tla2tools.jar -simulate`),
 compiles a Rust driver directly against the shipped `core/src/` modules,
@@ -91,7 +91,7 @@ def compile_driver(
 ) -> Path:
     src_dir = tmp_path / "src"
     rust_hazards.copy_core_subset(spec.roots, src_dir, spec.driver_rs)
-    core_rlib = tmp_path / "libevoserve_core.rlib"
+    core_rlib = tmp_path / "libhlse_core.rlib"
     res_lib = rust_hazards.compile_core_rlib(
         src_dir, core_rlib, deps_tuple, verification=True
     )

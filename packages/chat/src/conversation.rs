@@ -10,7 +10,7 @@
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use evoserve::processor::{Messages, Refusal};
+use hlse::processor::{Messages, Refusal};
 
 /// One chat request to render into its prompt (`render`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -129,7 +129,7 @@ pub struct FunctionCall {
     pub arguments: Option<String>,
 }
 
-pub use evoserve::processor::ContentFormat;
+pub use hlse::processor::ContentFormat;
 
 /// How a prompt ends after the conversation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -54,7 +54,7 @@ __device__ __forceinline__ void rotary_1d_f32_impl(
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(128) evoserve_rotary_1d_f32_i32(
+extern "C" __global__ void __launch_bounds__(128) hlse_rotary_1d_f32_i32(
     const int32_t* positions,
     const float* frequencies,
     float* __restrict__ cosine,
@@ -65,7 +65,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_rotary_1d_f32_i32(
   rotary_1d_f32_impl<int32_t>(positions, frequencies, cosine, sine, total, columns, scale);
 }
 
-extern "C" __global__ void __launch_bounds__(128) evoserve_rotary_1d_f32_i64(
+extern "C" __global__ void __launch_bounds__(128) hlse_rotary_1d_f32_i64(
     const int64_t* positions,
     const float* frequencies,
     float* __restrict__ cosine,
@@ -76,7 +76,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_rotary_1d_f32_i64(
   rotary_1d_f32_impl<int64_t>(positions, frequencies, cosine, sine, total, columns, scale);
 }
 
-extern "C" __global__ void __launch_bounds__(128) evoserve_rotary_1d_f32_u32(
+extern "C" __global__ void __launch_bounds__(128) hlse_rotary_1d_f32_u32(
     const uint32_t* positions,
     const float* frequencies,
     float* __restrict__ cosine,

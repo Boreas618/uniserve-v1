@@ -24,7 +24,7 @@ namespace qsa {
 __global__ void combine_norm_vector_kernel(const bf16* hidden, const bf16* block,
     const bf16* inj, const bf16* weight, bf16* next, bf16* norm, int inj_stride, int tokens) {
     // Model parameters read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight);
+    HLSE_PDL_CONSTANT(weight);
     constexpr int Threads = 128, Tiles = H / (Threads * 4);
     int row = blockIdx.x / HC, part = blockIdx.x % HC;
     // Preload immutable `weight` (`hc_norm`) while the predecessor finishes on the stream.
@@ -102,7 +102,7 @@ constexpr int HC_UP_WSMEM_BYTES = 40960 + 32 * (HR / 2 + 4) * int(sizeof(unsigne
 __global__ __launch_bounds__(128) void hc_up_mix_wsmem_kernel(
     const bf16* low, const uint4* up_weight, const bf16* norm, bf16* out, int rows) {
     // Model parameters read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(up_weight);
+    HLSE_PDL_CONSTANT(up_weight);
     constexpr int BN_GROUPS = 4;
     constexpr int BN = BN_GROUPS * 8;
     constexpr int LOW_STRIDE = HR / 2 + 4;  // 164 u32s = 656 B (16B aligned + avoids bank conflicts)
@@ -478,7 +478,7 @@ template<int K_SPLITS, int RowsPerZ>
 __global__ __launch_bounds__(256, 2) void hc_down_splitk_kernel(
     const bf16* x, const bf16* weight, float* partial, int rows) {
     // Model parameters read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight);
+    HLSE_PDL_CONSTANT(weight);
     constexpr int HC_K = HC * H;                 // 10240
     constexpr int K_PER_CTA = HC_K / K_SPLITS;   // 1024
     constexpr int K_PER_WARP = K_PER_CTA / 8;    // 128 BF16 = 8 k-tiles of 16
@@ -617,8 +617,8 @@ __global__ __launch_bounds__(128, 4) void hc_fused_four_kernel(
     bf16* next, bf16* norm_out, int inj_stride, int tokens,
     const bf16* down_w, const uint4* up_w, bf16* low, bf16* injection, bf16* mixed) {
     // Model parameters read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(norm_w);
-    EVOSERVE_PDL_CONSTANT(down_w);
+    HLSE_PDL_CONSTANT(norm_w);
+    HLSE_PDL_CONSTANT(down_w);
     struct alignas(32) u64x4 { uint64_t a, b, c, d; };
     cudaTriggerProgrammaticLaunchCompletion();
     auto grid = cooperative_groups::this_grid();

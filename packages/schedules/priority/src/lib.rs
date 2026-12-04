@@ -20,11 +20,11 @@
 use std::cmp::Reverse;
 use std::num::NonZeroU32;
 
-use evoserve::decision::{Candidates, Pick};
-use evoserve::register;
-use evoserve::request::Request;
-use evoserve::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
-use evoserve::time::Instant;
+use hlse::decision::{Candidates, Pick};
+use hlse::register;
+use hlse::request::Request;
+use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
+use hlse::time::Instant;
 
 /// Priority, then least service, then arrival.
 pub struct Priority;
@@ -121,8 +121,8 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::schedule::BlockId;
-    use evoserve_testing::{Base, Record, budget};
+    use hlse::schedule::BlockId;
+    use hlse_testing::{Base, Record, budget};
 
     use super::*;
 

@@ -2,8 +2,8 @@
 
 The tracked packages under packages/ name their two hosts and the host-local
 state directory by the placeholders `{primary_host}`, `{secondary_host}` and
-`{cases_state}`; this script replaces them with `EVOSERVE_HOSTS` and
-`EVOSERVE_CASES_STATE` (../scripts/env.py) in the copy it runs in, the export
+`{cases_state}`; this script replaces them with `HLSE_HOSTS` and
+`HLSE_CASES_STATE` (../scripts/env.py) in the copy it runs in, the export
 of the tree under test (`scripts/tree.sh` runs it there). Running it again on
 a rendered copy changes nothing.
 

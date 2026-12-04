@@ -31,7 +31,7 @@
 //! ranks share (`layers::nn::kv_split`). The indexer is replicated: every rank selects the same
 //! tokens.
 
-use evoserve::context::{self, CopyPages, CopyPagesArgs};
+use hlse::context::{self, CopyPages, CopyPagesArgs};
 use layers::nn::{
     Columns, Linear, Partial, Rotary, RowLinear, centred_rms_norm as norm, int, kv_split,
 };
@@ -316,7 +316,7 @@ impl Attention {
         (kv, ring, layer): (&mut Context, &mut Context, usize),
         placement: Placement<'_>,
     ) -> Result<Tensor> {
-        use evoserve::primitives::Binary::{
+        use hlse::primitives::Binary::{
             Add, Div, Eq, Ge, Gt, Lt, Maximum, Minimum, Mul, Remainder, Sub,
         };
 
@@ -661,7 +661,7 @@ impl Attention {
         (raw, own): (&Tensor, &Tensor),
         columns: &Columns,
     ) -> Result<()> {
-        use evoserve::primitives::Binary::{Add, Div, Ge, Maximum, Mul, Remainder, Sub};
+        use hlse::primitives::Binary::{Add, Div, Ge, Maximum, Mul, Remainder, Sub};
 
         let tokens = raw.len();
         if tokens == 0 {

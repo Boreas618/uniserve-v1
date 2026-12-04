@@ -182,8 +182,7 @@ mod tests {
             .find(|node| allowed[*node as usize / 64] & 1 << (node % 64) != 0)
             .unwrap();
         let bytes = 4 << 20;
-        let (descriptor, _) =
-            shared_memory("evoserve-host-memory", bytes, Some(node), false).unwrap();
+        let (descriptor, _) = shared_memory("hlse-host-memory", bytes, Some(node), false).unwrap();
 
         // A process's first touch allocates the pages, wherever it runs.
         // SAFETY: a new shared mapping of the memfd, unmapped below.
@@ -223,7 +222,7 @@ mod tests {
         use rustix::mm::ProtFlags;
 
         let bytes = 4 << 20;
-        let (published, _) = shared_memory("evoserve-published", bytes, None, true).unwrap();
+        let (published, _) = shared_memory("hlse-published", bytes, None, true).unwrap();
         let length = bytes as usize;
         assert!(maps(&published, length, ProtFlags::READ | ProtFlags::WRITE));
         seal_read_only(&published).unwrap();
@@ -234,7 +233,7 @@ mod tests {
         ));
         assert!(maps(&published, length, ProtFlags::READ));
 
-        let (mutable, _) = shared_memory("evoserve-mutable", bytes, None, false).unwrap();
+        let (mutable, _) = shared_memory("hlse-mutable", bytes, None, false).unwrap();
         assert!(seal_read_only(&mutable).is_err());
         assert!(maps(&mutable, length, ProtFlags::READ | ProtFlags::WRITE));
     }

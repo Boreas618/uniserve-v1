@@ -5,7 +5,7 @@
 //! context group draws its pages from the same unified unit pool.
 
 use serde::{Deserialize, Serialize};
-use evoserve_core::contexts::Kind;
+use hlse_core::contexts::Kind;
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Kind", rename_all = "snake_case")]
@@ -26,7 +26,7 @@ pub struct ContextPolicy {
     pub by_content: bool,
     /// The input positions after a position its entry depends on beside every input up to it,
     /// as a drafter's entry embeds the token after its position
-    /// (`evoserve::context::Context::after`): the key of a block `k` of `B` positions covers the
+    /// (`hlse::context::Context::after`): the key of a block `k` of `B` positions covers the
     /// prefix through `k · B + after`. Zero for an entry of the inputs up to its position.
     #[serde(default)]
     pub after: u32,

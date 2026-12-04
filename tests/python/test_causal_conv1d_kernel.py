@@ -4,7 +4,7 @@ The kernels are ``packages/kernels/builtin-kernels``' ``recurrent`` sources:
 the Triton program (``causal_conv1d.py``) and the CUDA programs
 (``causal_conv1d_cuda.cu``). A request's window, its last inputs of every
 channel, is a page of the device arena named by its byte offset
-(``evoserve::context::Field``): the kernels read and write exactly the pages a
+(``hlse::context::Field``): the kernels read and write exactly the pages a
 step's columns name, wherever they lie, and leave every other byte of the
 arena as it was.
 
@@ -24,8 +24,8 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from evoserve_testing.devices import check_cuda as _checked
-from evoserve_testing.packages import load_module
+from hlse_testing.devices import check_cuda as _checked
+from hlse_testing.packages import load_module
 
 torch = pytest.importorskip("torch")
 
@@ -54,7 +54,7 @@ CUDA_SOURCE = KERNELS / "causal_conv1d_cuda.cu"
 #: number of alignment units.
 CHANNELS = 320
 
-#: The alignment of every page in the arena (`evoserve::context::PAGE_ALIGN`).
+#: The alignment of every page in the arena (`hlse::context::PAGE_ALIGN`).
 PAGE_ALIGN = 256
 
 #: A page column's entry that names no page: `u64::MAX`, which an int64
@@ -344,10 +344,10 @@ def cuda_programs(tmp_path_factory):
 
         cubin = directory / f"conv_{width}_{dilation}.cubin"
         definitions = {
-            "EVOSERVE_DTYPE": 1,
-            "EVOSERVE_WIDTH": width,
-            "EVOSERVE_DILATION": dilation,
-            "EVOSERVE_ACTIVATION": 1,
+            "HLSE_DTYPE": 1,
+            "HLSE_WIDTH": width,
+            "HLSE_DILATION": dilation,
+            "HLSE_ACTIVATION": 1,
         }
         nvcc = Path(CUDA_HOME) / "bin" / "nvcc"
         subprocess.run(

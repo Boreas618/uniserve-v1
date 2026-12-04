@@ -6,8 +6,8 @@
 //! in the package registry (`packages/builtin-kernels`, `packages/mock`, `packages/accept`), never
 //! a hardcoded engine sampler.
 
-use evoserve::sampling::ban_words;
-use evoserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE, TOP_K};
+use hlse::sampling::ban_words;
+use hlse::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE, TOP_K};
 use nn::NO_SLOT;
 
 use super::{ValidationError, ValidationResult};

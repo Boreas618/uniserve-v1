@@ -1,5 +1,5 @@
 //! `logprobs`: the scores of one token per row under the row's raw logits, and each row's most
-//! likely candidates (`evoserve::sampling::Logprobs`, whose kernel a package registers).
+//! likely candidates (`hlse::sampling::Logprobs`, whose kernel a package registers).
 //!
 //! A step's sampled tokens are scored by its `sample` operator's kernel over the sampling record
 //! the step lends; the base calls this operator for the tokens a prompt's positions are scored

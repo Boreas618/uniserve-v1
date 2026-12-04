@@ -4,13 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The defects of the ownership design's defect experiment, each written against EvoServe's interfaces: compile-fail doctests where the rules make a defect unwritable, tests of the ledger's refusal where it compiles, and the classification the experiment's harness reports."
+description = "The defects of the ownership design's defect experiment, each written against HLSE's interfaces: compile-fail doctests where the rules make a defect unwritable, tests of the ledger's refusal where it compiles, and the classification the experiment's harness reports."
 
 # The core is taken without its `verification` feature, as a backend takes it: the trace
 # constructors of `connections::recorded` exist only in verification builds, so a defect written
 # here can obtain a permit only from the machine.
 [dependencies]
-evoserve-core.workspace = true
+hlse-core.workspace = true
 
 [lints]
 workspace = true

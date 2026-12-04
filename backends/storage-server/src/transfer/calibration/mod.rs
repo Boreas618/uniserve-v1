@@ -231,7 +231,7 @@ impl Calibration {
     ) -> Result<Self, crate::Error> {
         let Some(path) = path else {
             let output = std::env::temp_dir().join(format!(
-                "evoserve-transfer-calibration-{}.json",
+                "hlse-transfer-calibration-{}.json",
                 std::process::id()
             ));
             let flags = Self::flags(None, required);
@@ -284,8 +284,8 @@ impl Calibration {
     }
 
     /// Where the host's own record lies for this process's user and the GPUs it sees: in
-    /// `$XDG_STATE_HOME`, else in `~/.local/state`, `evoserve/transfer-calibration.json` when
-    /// `CUDA_VISIBLE_DEVICES` is unset, else `evoserve/transfer-calibration-<devices>.json`;
+    /// `$XDG_STATE_HOME`, else in `~/.local/state`, `hlse/transfer-calibration.json` when
+    /// `CUDA_VISIBLE_DEVICES` is unset, else `hlse/transfer-calibration-<devices>.json`;
     /// `None` when neither state variable names a directory ([`Calibration::host_record_in`]).
     pub fn host_record() -> Option<std::path::PathBuf> {
         Self::host_record_in(
@@ -329,7 +329,7 @@ impl Calibration {
             }
             None => "transfer-calibration.json".to_owned(),
         };
-        Some(base.join("evoserve").join(name))
+        Some(base.join("hlse").join(name))
     }
 
     /// Measure the host into the record at `path` with `program`'s calibration step, holding an
@@ -857,11 +857,11 @@ mod tests {
         };
         assert_eq!(
             record(Some("/state"), Some("/home/user"), None),
-            Some("/state/evoserve/transfer-calibration.json".into())
+            Some("/state/hlse/transfer-calibration.json".into())
         );
         assert_eq!(
             record(Some(""), Some("/home/user"), Some("0,1,2,3")),
-            Some("/home/user/.local/state/evoserve/transfer-calibration-0_1_2_3.json".into())
+            Some("/home/user/.local/state/hlse/transfer-calibration-0_1_2_3.json".into())
         );
         assert_ne!(
             record(None, Some("/home/user"), Some("0,1,2,3")),
@@ -869,7 +869,7 @@ mod tests {
         );
         assert_eq!(
             record(None, Some("/h"), Some("GPU-5e2f a/b")),
-            Some("/h/.local/state/evoserve/transfer-calibration-GPU-5e2f_a_b.json".into())
+            Some("/h/.local/state/hlse/transfer-calibration-GPU-5e2f_a_b.json".into())
         );
         assert_eq!(record(None, None, Some("0")), None);
     }

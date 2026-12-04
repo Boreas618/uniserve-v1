@@ -1,5 +1,5 @@
 # A package runs in its module's instance and reaches the world only
-# through the base: it reads the clock as `evoserve::time::Instant`, opens
+# through the base: it reads the clock as `hlse::time::Instant`, opens
 # no file or socket, and starts no process or thread; and its generic code
 # does not tell its type parameters apart, so it answers a decision lent to
 # it from the candidates' views alone. Clippy reads only the nearest
@@ -8,8 +8,8 @@
 # from them (`python3 -I tools/ownership/rules.py --write`; `just rules`
 # checks).
 disallowed-methods = [
-  { path = "std::time::Instant::now", reason = "only a backend reads the clock; a package reads the base's, `evoserve::time::Instant`" },
-  { path = "std::time::SystemTime::now", reason = "only a backend reads the clock; a package reads the base's, `evoserve::time::Instant`" },
+  { path = "std::time::Instant::now", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },
+  { path = "std::time::SystemTime::now", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },
   { path = "std::fs::read", reason = "only a backend opens a file" },
   { path = "std::fs::read_to_string", reason = "only a backend opens a file" },
   { path = "std::fs::write", reason = "only a backend opens a file" },
@@ -24,8 +24,8 @@ disallowed-methods = [
   { path = "std::any::type_name_of_val", reason = "generic code does not tell its type parameters apart" },
 ]
 disallowed-types = [
-  { path = "std::time::Instant", reason = "only a backend reads the clock; a package reads the base's, `evoserve::time::Instant`" },
-  { path = "std::time::SystemTime", reason = "only a backend reads the clock; a package reads the base's, `evoserve::time::Instant`" },
+  { path = "std::time::Instant", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },
+  { path = "std::time::SystemTime", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },
   { path = "std::fs::File", reason = "only a backend opens a file" },
   { path = "std::fs::OpenOptions", reason = "only a backend opens a file" },
   { path = "std::net::TcpStream", reason = "only a backend opens a socket" },

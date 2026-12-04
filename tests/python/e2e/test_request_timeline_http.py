@@ -21,9 +21,9 @@ read back from the observation store by SQL:
 from __future__ import annotations
 
 import pytest
-from evoserve_testing import admin, chat
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
+from hlse_testing import admin, chat
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 

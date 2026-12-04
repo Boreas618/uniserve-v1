@@ -1,7 +1,7 @@
 """The build module of `frame_moments`' native kernel.
 
 ``moments.cu`` is compiled against ATen's headers into ``module.so``, whose
-entry ``evoserve_launch`` runs one call. The unit reuses ATen's Welford
+entry ``hlse_launch`` runs one call. The unit reuses ATen's Welford
 operator and block reduction from the headers the compile environment's locked
 torch distribution installs (``torch/include``), header only: the module links
 nothing of torch. Host code is compiled without contraction, so its
@@ -11,8 +11,8 @@ and the epsilon travel in the call.
 
 import json
 
-from evoserve_compile import cuda, fetch
-from evoserve_compile.request import Request
+from hlse_compile import cuda, fetch
+from hlse_compile.request import Request
 
 #: The module's one translation unit.
 SOURCE = "moments.cu"
@@ -28,7 +28,7 @@ def compile(request: Request) -> None:
     )
     cuda.native(request, [unit])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "values": "*fp32",
             "values_batch": "i64",

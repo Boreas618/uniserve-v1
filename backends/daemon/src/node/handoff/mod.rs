@@ -35,10 +35,10 @@ pub(crate) use super::handover::{
 use super::handover::{HandoverJob, adopted_epoch, resolved_adopted_processes};
 use super::handover::{ReplicaHandoff, adopt_replicas, read_config, replica_options};
 
-/// The option of `evoserve serve` that names the handoff's descriptor in the next image.
+/// The option of `hlse serve` that names the handoff's descriptor in the next image.
 pub const OPTION: &str = "exec";
 
-/// The option of `evoserve serve` under which an image reads a handoff from its standard input
+/// The option of `hlse serve` under which an image reads a handoff from its standard input
 /// as the next image would and exits, successfully when it would go on with it ([`reads`]):
 /// how an exec learns that an image it may not be newer than reads what it writes
 /// ([`Reading::Confirmed`]).
@@ -155,7 +155,7 @@ pub(crate) struct StreamHandoff {
 /// Environment variable carrying the monotonic nanosecond timestamp right before `fexecve`, so
 /// the next image logs the exact kernel `fexecve` + startup latency (`exec_to_resume_ms`) without
 /// altering the serialized [`Handoff`] format.
-const EXEC_MONO_NS_ENV: &str = "EVOSERVE_EXEC_MONO_NS";
+const EXEC_MONO_NS_ENV: &str = "HLSE_EXEC_MONO_NS";
 
 fn monotonic_ns() -> u64 {
     let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
@@ -533,7 +533,7 @@ fn take(taken: &mut [Option<OwnedFd>], index: usize) -> anyhow::Result<OwnedFd> 
 /// served.
 ///
 /// The target's `sysroot` states the sysroot the next image serves with, as its environment's
-/// `EVOSERVE_SYSROOT` names it ([`Named`]): the command's for a submission, the image's own for an
+/// `HLSE_SYSROOT` names it ([`Named`]): the command's for a submission, the image's own for an
 /// exec of an image again; `None` keeps this image's environment. An image its `reading` asks to
 /// confirm that it reads the handoff and that does not is not executed ([`Reading::Confirmed`]):
 /// this image executes itself again with the handoff, refused, and goes on serving.
@@ -1164,7 +1164,7 @@ fn exec_bytes(
     let mut arguments = vec![
         std::env::args_os()
             .next()
-            .unwrap_or_else(|| "evoserve".into()),
+            .unwrap_or_else(|| "hlse".into()),
     ];
     arguments.extend(service::logging::arguments().into_iter().map(Into::into));
     arguments.extend(
@@ -1216,7 +1216,7 @@ fn confirm(encoded: &[u8], image: &OwnedFd, sysroot: Option<&Named>) -> anyhow::
     let program = format!("/proc/self/fd/{}", image.as_raw_fd());
     let name = std::env::args_os()
         .next()
-        .unwrap_or_else(|| "evoserve".into());
+        .unwrap_or_else(|| "hlse".into());
     let variables = environment(std::env::vars_os(), sysroot);
     let variables = variables.iter().filter_map(|pair| {
         let bytes = pair.as_bytes();
@@ -1282,7 +1282,7 @@ fn confirm(encoded: &[u8], image: &OwnedFd, sysroot: Option<&Named>) -> anyhow::
 }
 
 /// The environment the next image runs in, each variable as `NAME=value`: this image's
-/// `variables` but the exec's own time stamp, with `EVOSERVE_SYSROOT` as `sysroot` states it (set
+/// `variables` but the exec's own time stamp, with `HLSE_SYSROOT` as `sysroot` states it (set
 /// to its directory, or removed so the image serves its own sysroot); `None` keeps it as it is.
 fn environment(
     variables: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,

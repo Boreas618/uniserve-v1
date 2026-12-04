@@ -1,4 +1,4 @@
-//! `evoserve-eval compare` over its public command line: a GSM8K candidate held
+//! `hlse-eval compare` over its public command line: a GSM8K candidate held
 //! to its reference only when both runs recorded the identity of the checkpoint
 //! they served and it is the same.
 
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 /// `correct` correct answers, whose launch recorded `checkpoint`.
 fn bundle(directory: &Path, correct: u64, checkpoint: Option<Value>) {
     std::fs::create_dir_all(directory).expect("the bundle's directory");
-    let mut launch = json!({"command": ["evoserve", "serve", "cell"]});
+    let mut launch = json!({"command": ["hlse", "serve", "cell"]});
     if let Some(checkpoint) = checkpoint {
         launch["checkpoint"] = checkpoint;
     }
@@ -47,7 +47,7 @@ fn identity(sha256: &str) -> Value {
 
 /// The comparison's exit status and its standard error.
 fn compare(reference: &Path, candidate: &Path) -> (Option<i32>, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_evoserve-eval"))
+    let output = Command::new(env!("CARGO_BIN_EXE_hlse-eval"))
         .arg("compare")
         .arg(reference)
         .arg(candidate)

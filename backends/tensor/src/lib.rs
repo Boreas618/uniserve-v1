@@ -1,4 +1,4 @@
-//! Tensors for EvoServe: n-dimensional arrays of one element type on a device, their views and
+//! Tensors for HLSE: n-dimensional arrays of one element type on a device, their views and
 //! the operations on them.
 //!
 //! ```rust

@@ -9,7 +9,7 @@
 //! sampled from the condition's moments under a fixed seed, rounded through FP16 as the
 //! reference does, and normalized by the latent space's statistics.
 
-use evoserve::primitives::{ProductPrecision, Unary};
+use hlse::primitives::{ProductPrecision, Unary};
 use layers::ops::{
     CausalPad, CausalPadArgs, FrameNormPad, FrameNormPadArgs, PhiloxNormalLike,
     PhiloxNormalLikeArgs, StitchTiles, StitchTilesArgs, Window, conv, made, padding,

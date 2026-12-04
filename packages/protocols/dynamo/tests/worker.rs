@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use dynamo::{Settings, Worker};
-use evoserve::controller::{Controller, Event, Trial, TrialPhase};
-use evoserve::handler::http;
-use evoserve::time::Instant;
-use evoserve_testing::Base;
+use hlse::controller::{Controller, Event, Trial, TrialPhase};
+use hlse::handler::http;
+use hlse::time::Instant;
+use hlse_testing::Base;
 use serde_json::{Value, json};
 
 const ETCD: &str = "etcd:2379";
@@ -216,7 +216,7 @@ fn the_card_states_no_bound_for_a_count_the_options_leave_unset() {
     let mut base = base(&cluster);
     let mut worker = worker();
     // The options read an unset count as 0.
-    let options = evoserve::options::Options {
+    let options = hlse::options::Options {
         max_num_batched_tokens: 0,
         ..base.options_mut().clone()
     };
@@ -332,7 +332,7 @@ fn the_planners_decode_workers_become_the_replicas_and_are_acknowledged_once_the
     assert_eq!(proposed.data_parallel_size, 4);
     assert_eq!(
         proposed,
-        evoserve::options::Options {
+        hlse::options::Options {
             data_parallel_size: 4,
             ..options.clone()
         }
@@ -432,7 +432,7 @@ fn the_card_states_the_ranks_the_deployment_serves_once_they_change() {
     assert_eq!(ranks(&cluster), (json!(1), Some(id as i64)));
 
     // On an update's trial, whose options may roll back, the card stays.
-    let scaled = evoserve::options::Options {
+    let scaled = hlse::options::Options {
         data_parallel_size: 2,
         ..options.clone()
     };

@@ -1,6 +1,6 @@
 """Build module for DeepSeek-V4.1 `sm_100a` HC, RoPE, and quant cubins."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -17,7 +17,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"EVOSERVE_KERNEL_HC_MIX_TCGEN05": 1},
+            definitions={"HLSE_KERNEL_HC_MIX_TCGEN05": 1},
         )
         signature = {
             "x_ptr": "*bf16",
@@ -44,9 +44,9 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_KERNEL_HC_REDUCE_NORM_QUANT": 1,
-                "EVOSERVE_SWIZZLE_SCALES": swizzle_scales,
-                "EVOSERVE_SKIP_X_OUT": skip_x_out,
+                "HLSE_KERNEL_HC_REDUCE_NORM_QUANT": 1,
+                "HLSE_SWIZZLE_SCALES": swizzle_scales,
+                "HLSE_SKIP_X_OUT": skip_x_out,
             },
         )
         signature = {
@@ -70,7 +70,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"EVOSERVE_KERNEL_HC_POST_F32": 1},
+            definitions={"HLSE_KERNEL_HC_POST_F32": 1},
         )
         signature = {
             "f_ptr": "*fp32",
@@ -88,7 +88,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"EVOSERVE_KERNEL_HC_POST_BF16": 1},
+            definitions={"HLSE_KERNEL_HC_POST_BF16": 1},
         )
         signature = {
             "f_ptr": "*bf16",
@@ -111,9 +111,9 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT": 1,
-                "EVOSERVE_SWIZZLE_SCALES": swizzle_scales,
-                "EVOSERVE_SKIP_X_OUT": skip_x_out,
+                "HLSE_KERNEL_HC_POST_REDUCE_NORM_QUANT": 1,
+                "HLSE_SWIZZLE_SCALES": swizzle_scales,
+                "HLSE_SKIP_X_OUT": skip_x_out,
             },
         )
         signature = {
@@ -143,9 +143,9 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT_STREAM": 1,
-                "EVOSERVE_SWIZZLE_SCALES": swizzle_scales,
-                "EVOSERVE_SKIP_X_OUT": skip_x_out,
+                "HLSE_KERNEL_HC_POST_REDUCE_NORM_QUANT_STREAM": 1,
+                "HLSE_SWIZZLE_SCALES": swizzle_scales,
+                "HLSE_SKIP_X_OUT": skip_x_out,
             },
         )
         signature = {
@@ -175,11 +175,11 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_KERNEL_ROPE_HEADS": 1,
-                "EVOSERVE_DIM": dim,
-                "EVOSERVE_ROPE": rope,
-                "EVOSERVE_INVERSE": inverse,
-                "EVOSERVE_YARN": yarn,
+                "HLSE_KERNEL_ROPE_HEADS": 1,
+                "HLSE_DIM": dim,
+                "HLSE_ROPE": rope,
+                "HLSE_INVERSE": inverse,
+                "HLSE_YARN": yarn,
             },
         )
         signature = {
@@ -204,8 +204,8 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_KERNEL_ROPE_HEADS_INV_QUANT": 1,
-                "EVOSERVE_YARN": yarn,
+                "HLSE_KERNEL_ROPE_HEADS_INV_QUANT": 1,
+                "HLSE_YARN": yarn,
             },
         )
         signature = {
@@ -234,8 +234,8 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_KERNEL_QUANTIZE": 1,
-                "EVOSERVE_SWIZZLE_SCALES": swizzle_scales,
+                "HLSE_KERNEL_QUANTIZE": 1,
+                "HLSE_SWIZZLE_SCALES": swizzle_scales,
             },
         )
         signature = {
@@ -260,10 +260,10 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_KERNEL_SPLIT_Q_KV_NORM_COMMIT": 1,
-                "EVOSERVE_YARN": yarn,
-                "EVOSERVE_RATIO": ratio,
-                "EVOSERVE_SWIZZLE_SCALES": swizzle_scales,
+                "HLSE_KERNEL_SPLIT_Q_KV_NORM_COMMIT": 1,
+                "HLSE_YARN": yarn,
+                "HLSE_RATIO": ratio,
+                "HLSE_SWIZZLE_SCALES": swizzle_scales,
             },
         )
         signature = {
@@ -301,8 +301,8 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_KERNEL_ROPE_HEADS_INDEX": 1,
-                "EVOSERVE_YARN": yarn,
+                "HLSE_KERNEL_ROPE_HEADS_INDEX": 1,
+                "HLSE_YARN": yarn,
             },
         )
         signature = {
@@ -331,8 +331,8 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_KERNEL_SWIGLU_QUANT": 1,
-                "EVOSERVE_SWIZZLE_SCALES": swizzle_scales,
+                "HLSE_KERNEL_SWIGLU_QUANT": 1,
+                "HLSE_SWIZZLE_SCALES": swizzle_scales,
             },
         )
         signature = {
@@ -357,11 +357,11 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_KERNEL_ENGRAM_HASH": 1,
-                "EVOSERVE_LAYERS": layers,
-                "EVOSERVE_NGRAM": ngram,
-                "EVOSERVE_HEADS": heads,
-                "EVOSERVE_PER_TOKEN_HISTORY": per_token,
+                "HLSE_KERNEL_ENGRAM_HASH": 1,
+                "HLSE_LAYERS": layers,
+                "HLSE_NGRAM": ngram,
+                "HLSE_HEADS": heads,
+                "HLSE_PER_TOKEN_HISTORY": per_token,
             },
         )
         signature = {
@@ -393,10 +393,10 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_KERNEL_ENGRAM_LOOKUP": 1,
-                "EVOSERVE_LAYERS": layers,
-                "EVOSERVE_COLS": cols,
-                "EVOSERVE_DIM": dim,
+                "HLSE_KERNEL_ENGRAM_LOOKUP": 1,
+                "HLSE_LAYERS": layers,
+                "HLSE_COLS": cols,
+                "HLSE_DIM": dim,
             },
         )
         signature = {
@@ -421,8 +421,8 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_KERNEL_ENGRAM_GATE": 1,
-                "EVOSERVE_HC": hc,
+                "HLSE_KERNEL_ENGRAM_GATE": 1,
+                "HLSE_HC": hc,
             },
         )
         signature = {
@@ -449,9 +449,9 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_KERNEL_SPLIT_Q_KV_NORM": 1,
-                "EVOSERVE_YARN": yarn,
-                "EVOSERVE_SWIZZLE_SCALES": swizzle_scales,
+                "HLSE_KERNEL_SPLIT_Q_KV_NORM": 1,
+                "HLSE_YARN": yarn,
+                "HLSE_SWIZZLE_SCALES": swizzle_scales,
             },
         )
         signature = {
@@ -484,10 +484,10 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_KERNEL_COMPRESS": 1,
-                "EVOSERVE_RATIO": ratio,
-                "EVOSERVE_PROJ": proj,
-                "EVOSERVE_YARN": yarn,
+                "HLSE_KERNEL_COMPRESS": 1,
+                "HLSE_RATIO": ratio,
+                "HLSE_PROJ": proj,
+                "HLSE_YARN": yarn,
             },
         )
         signature = {
@@ -527,7 +527,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"EVOSERVE_KERNEL_HC_EMBED": 1},
+            definitions={"HLSE_KERNEL_HC_EMBED": 1},
         )
         signature = {
             "ids_ptr": "*u32",

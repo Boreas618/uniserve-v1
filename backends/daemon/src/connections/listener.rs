@@ -294,7 +294,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_socket_file_its_owner_left_is_replaced() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("evoserve.sock");
+        let path = directory.path().join("hlse.sock");
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         assert!(path.exists());
 
@@ -306,7 +306,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn dropping_a_unix_listener_removes_its_socket_file() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("evoserve.sock");
+        let path = directory.path().join("hlse.sock");
         let mode = uds(&path);
 
         let listener = Listener::bind(&mode).await.unwrap();
@@ -382,7 +382,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn an_adopted_socket_stays_owned_by_the_next_image() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("evoserve.sock");
+        let path = directory.path().join("hlse.sock");
         let mut previous = Listener::bind(&uds(&path)).await.unwrap();
 
         let (handoff, descriptors) = previous.hand_over().unwrap();

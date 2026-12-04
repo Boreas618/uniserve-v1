@@ -2,7 +2,7 @@
 
 Resolves `rustc`, `cargo`, `verus`, `TLA_TOOLS` and the `java` that runs the
 TLA+ tools from environment variables, `PATH`, or
-`${EVOSERVE_TOOLS_DIR:-<repo>/../tools}`, in the order `scripts/env.sh`
+`${HLSE_TOOLS_DIR:-<repo>/../tools}`, in the order `scripts/env.sh`
 resolves them for the shell scripts.
 """
 
@@ -70,7 +70,7 @@ def find_rustc() -> str:
 
 
 def _tools_base(repo: Path = REPO) -> Path:
-    explicit = os.environ.get("EVOSERVE_TOOLS_DIR")
+    explicit = os.environ.get("HLSE_TOOLS_DIR")
     if explicit:
         return Path(explicit)
     return repo.parent / "tools"

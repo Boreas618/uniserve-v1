@@ -4,8 +4,8 @@
 # group (the oldest engine whose environment names the case's state directory). Prints its pid.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../scripts/env.sh"
-REPO=$EVOSERVE_ROOT
-CASES_WORK=$EVOSERVE_CASES_WORK
+REPO=$HLSE_ROOT
+CASES_WORK=$HLSE_CASES_WORK
 WORK=$CASES_WORK/layers
 for pid in $(pgrep -o -f '^/proc/self/exe engine ' ; pgrep -f '^/proc/self/exe engine ' | sort -n); do
   if grep -qaF "$WORK/state" /proc/$pid/environ 2>/dev/null; then

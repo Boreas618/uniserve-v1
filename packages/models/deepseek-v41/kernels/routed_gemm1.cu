@@ -4,9 +4,9 @@
 // All rights reserved.
 //
 // Adapted from sgl-nvidia-mega deepseek_v41/sm103/moe/src/gemm1.cu@c77ff2e for
-// EvoServe's weights and routes; the pipeline, tiling, warp roles, epilogue
-// numerics and launch shape are upstream's. EvoServe's ABI:
-//   * A: EvoServe's w13 [E, 1152, 2560 B] (w1 rows 0..575, w3 rows 576..1151,
+// HLSE's weights and routes; the pipeline, tiling, warp roles, epilogue
+// numerics and launch shape are upstream's. HLSE's ABI:
+//   * A: HLSE's w13 [E, 1152, 2560 B] (w1 rows 0..575, w3 rows 576..1151,
 //     natural row order) through a 5-D map {5120, E * 576, 2, 2, 4} with byte
 //     strides {5120, 576 * 2560, 2560, 16 * 2560} and box {128, 8, 2, 2, 4}:
 //     one load lands one 128-K chunk of the 128-row tile of output columns
@@ -14,7 +14,7 @@
 //     rows have, lane 32 w + 16 p + 8 h + j holding column 16 w + 2 j + p of
 //     w1 (h = 0) or w3 (h = 1). Upstream's lanes hold w3 at h = 0, so the
 //     epilogue reads the two the other way round.
-//   * SFA: EvoServe's packed slabs [E, 9, 40, 512] (per 64 output columns the
+//   * SFA: HLSE's packed slabs [E, 9, 40, 512] (per 64 output columns the
 //     64 w1 rows then the 64 w3 rows, 128x4 UE8M0 atoms per 128-K chunk), read
 //     as upstream reads its own (9 row tiles per expert instead of 10); the SFA
 //     copy warp reorders each atom's rows to the A tile's order in shared
@@ -73,7 +73,7 @@ static_assert(alignof(kxTensorMap) >= alignof(CUtensorMap),
               "kxTensorMap alignment must cover the CUtensorMap CUDA ABI");
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 #define kx_INF CUDART_INF_F
 #define TMEM_NCOLS 88
@@ -498,7 +498,7 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
   // Every role waits on the route kernel before its work, and warp 11's weight loader releases
   // GEMM2 only after its wait, so the route record is complete when GEMM2 starts: GEMM2 reads
   // it before its own wait (routed_gemm2_pipe.cu).
-  EVOSERVE_PDL_TRIGGER_AFTER_WAIT();
+  HLSE_PDL_TRIGGER_AFTER_WAIT();
   const int tid = threadIdx.x;
   const int warp = make_warp_uniform(tid / 32);
   const int lane = tid % 32;
@@ -1728,7 +1728,7 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
         for (int _iter_k_1 = 0; _iter_k_1 < 10; _iter_k_1++) {
           mbarrier_wait(sfa_full_addr + (stage_5) * 8, _phase_sfa_full);
           mbarrier_wait(k_done_addr + (stage_5) * 8, _phase_k_done_3);
-          // EvoServe's slab row s (s < 64: w1 column s, else w3 column s - 64)
+          // HLSE's slab row s (s < 64: w1 column s, else w3 column s - 64)
           // to the A tile's row 32 w + 16 p + 8 h + j (column 16 w + 2 j + p of
           // w1 at h = 0, w3 at h = 1), in place: a row's 4 scale bytes of one
           // atom are one word, at (row % 32) * 16 + (row / 32) * 4. Lane l

@@ -243,14 +243,14 @@ def cargo_toml(name: str, what: str, s: dict) -> str:
     # A package that registers nothing has no module: it does not depend on
     # the interface crate, and the base serves what is built in.
     if s["dependencies"]:
-        lines.append(f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}')
+        lines.append(f'hlse = {{ path = "{ROOT}/sdk/hlse" }}')
     lines += [
         f'{k} = {{ path = "{v}" }}'
         for k, v in sorted(s["dependencies"].items())
     ]
     lines += [
         "",
-        "[package.metadata.evoserve]",
+        "[package.metadata.hlse]",
         f'model_dir = "{s["model_dir"]}"',
         'served_model_name = "Qwen3.6-35B-A3B"',
         "max_model_len = 16384",
@@ -258,15 +258,15 @@ def cargo_toml(name: str, what: str, s: dict) -> str:
         "hosts = [" + ", ".join(f'"{h}"' for h in s["hosts"]) + "]",
         f"data_parallel_size = {len(s['groups'])}",
         "",
-        "[package.metadata.evoserve.admin_config]",
+        "[package.metadata.hlse.admin_config]",
         'host = "127.0.0.1"',
         "port = 18793",
         "join = 29712",
         "",
-        "[package.metadata.evoserve.scheduler_config]",
+        "[package.metadata.hlse.scheduler_config]",
         f"chunked_prefill_size = {s['chunked_prefill_size']}",
         "",
-        "[package.metadata.evoserve.update_config]",
+        "[package.metadata.hlse.update_config]",
         "# A change is committed or rolled back 30 s after its switch ended:",
         "# a rollback interrupts its command then (serve.sh), and a commit is",
         "# the trial's own end, 35 s after the switch.",
@@ -276,7 +276,7 @@ def cargo_toml(name: str, what: str, s: dict) -> str:
         lines.append(f"baseline = {s['baseline']}")
     lines += [
         "",
-        "[package.metadata.evoserve.storage_config]",
+        "[package.metadata.hlse.storage_config]",
         "# Each host's own transfer calibration, measured there by serve.sh.",
         "transfer_calibration = "
         f'"{env.cases_state()}/layers/transfer-calibration.json"',
@@ -288,12 +288,12 @@ def cargo_toml(name: str, what: str, s: dict) -> str:
     for i, g in enumerate(s["groups"]):
         lines += [
             "",
-            "[[package.metadata.evoserve.worker_groups]]",
+            "[[package.metadata.hlse.worker_groups]]",
             f'id = "model-{i}"',
             f'ranks = ["{g["ranks"]}"]',
             "queue_depth = 2",
         ]
-        lines += ["", "[package.metadata.evoserve.worker_groups.blocks.model]"]
+        lines += ["", "[package.metadata.hlse.worker_groups.blocks.model]"]
         if g["tp"] > 1:
             lines.append(f"tensor_parallel_size = {g['tp']}")
     lines += ["", "[workspace]", ""]
@@ -404,7 +404,7 @@ def model_copy(name: str) -> None:
         f'layers = {{ path = "{ROOT}/packages/layers" }}\n'
         f'qwen3-vl = {{ path = "{ROOT}/packages/models/qwen3-vl" }}\n'
         'serde = { version = "1", features = ["derive"] }\n'
-        f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}\n'
+        f'hlse = {{ path = "{ROOT}/sdk/hlse" }}\n'
     )
     moe = directory / "src" / "moe.rs"
     text = moe.read_text()

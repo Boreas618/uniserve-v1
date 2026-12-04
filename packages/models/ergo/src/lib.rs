@@ -37,7 +37,7 @@ pub use config::Config;
 pub use model::{Ergo, ErgoState};
 pub use processor::ErgoProcessor;
 
-use evoserve::register;
+use hlse::register;
 
 /// The architecture the checkpoint's `config.json` names.
 pub const ARCHITECTURE: &str = "ErgoForCausalLM";

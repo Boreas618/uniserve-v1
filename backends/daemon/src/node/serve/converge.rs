@@ -449,7 +449,7 @@ impl Node {
                 };
                 record.result = Status::Converged;
                 record.seconds = Some(began.elapsed().as_secs_f64());
-                record.evoserve = crate::package::evoserve_version();
+                record.hlse = crate::package::hlse_version();
 
                 // Direct every serving engine to attach its process & request links to the new
                 // leader while our links are still open.
@@ -666,7 +666,7 @@ impl Node {
             )),
             None => {
                 // An older daemon image that predates sysroot forwarding hands off a new binary
-                // under its own `EVOSERVE_SYSROOT`. If the waiting CLI still declares another
+                // under its own `HLSE_SYSROOT`. If the waiting CLI still declares another
                 // sysroot on its command socket, re-exec once into that sysroot before reading
                 // the package or built-ins.
                 let sysroot_redirect =

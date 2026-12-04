@@ -6,7 +6,7 @@
 //! page there by byte offset (`storage::runtime::Page`), and the ranks of a group share every
 //! offset. The bytes after them are the rank's own step pages ([`super::step`]), which no request
 //! holds and the buffer pool never places: a kernel addresses both through one view of the arena
-//! (`evoserve::context::Field::arena`, `evoserve::context::Pages::blocks`).
+//! (`hlse::context::Field::arena`, `hlse::context::Pages::blocks`).
 //!
 //! On a device whose arena splits ([`super::segments`]), the region's memory is segments of whole
 //! units, each part retained at the Storage Server under the arena's name and the segment's
@@ -38,7 +38,7 @@
 //! their own, never through a table entry. Of the region, the arena holds the units of the
 //! segments it has not given back: its [`Extent`], the bytes from its start that a table entry
 //! may name. Every kernel that turns a table entry into an address checks the entry's page
-//! against it when it runs (`evoserve::progress::PrepareArgs::bound`), so an entry that names
+//! against it when it runs (`hlse::progress::PrepareArgs::bound`), so an entry that names
 //! a page the arena gave back, or one past the region, is refused by name instead of reaching
 //! unmapped addresses; it is not where the step pages or the spare segments lie, which no entry
 //! names, and a segment reserved but not mapped is outside it.
@@ -1081,7 +1081,7 @@ impl View {
     }
 
     /// The arena as `dtype` elements, `[bytes / size]`: what a recurrent kernel addresses by the
-    /// page columns' byte offsets (`evoserve::context::Field::arena`).
+    /// page columns' byte offsets (`hlse::context::Field::arena`).
     ///
     /// # Errors
     ///

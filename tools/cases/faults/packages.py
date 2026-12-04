@@ -82,23 +82,23 @@ served_model_name = "Qwen3.6-35B-A3B"
 max_model_len = 4096
 max_running_requests = 64
 
-[package.metadata.evoserve.kv_cache_config]
+[package.metadata.hlse.kv_cache_config]
 prefix_caching = false
 host_tier = false
 
-[package.metadata.evoserve.cuda_graph_config]
+[package.metadata.hlse.cuda_graph_config]
 prefill_token_sizes = [1024]
 decode_batch_sizes = [1, 2, 4, 8, 16, 32, 64]
 
-[package.metadata.evoserve.compile_config]
+[package.metadata.hlse.compile_config]
 writable_root = "{MODULES}"
 
-[package.metadata.evoserve.compile_config.peak_memory]
+[package.metadata.hlse.compile_config.peak_memory]
 triton = "8GiB"
 cute_dsl = "10GiB"
 cuda = "16GiB"
 
-[package.metadata.evoserve.admin_config]
+[package.metadata.hlse.admin_config]
 host = "127.0.0.1"
 port = {PORT}
 """
@@ -116,34 +116,34 @@ max_running_requests = 64
 data_parallel_size = 2
 hosts = ["{leader}", "{peer}"]
 
-[[package.metadata.evoserve.worker_groups]]
+[[package.metadata.hlse.worker_groups]]
 id = "model-0"
 ranks = ["cuda:0"]
 queue_depth = 2
 blocks = {{ model = {{}} }}
 
-[[package.metadata.evoserve.worker_groups]]
+[[package.metadata.hlse.worker_groups]]
 id = "model-1"
 ranks = ["{peer}/cuda:{peer_gpu}"]
 queue_depth = 2
 blocks = {{ model = {{}} }}
 
-[package.metadata.evoserve.cuda_graph_config]
+[package.metadata.hlse.cuda_graph_config]
 prefill_token_sizes = [1024]
 decode_batch_sizes = [1, 2, 4, 8, 16, 32, 64]
 
-[package.metadata.evoserve.storage_config]
+[package.metadata.hlse.storage_config]
 transfer_calibration = "{CALIBRATION}"
 
-[package.metadata.evoserve.compile_config]
+[package.metadata.hlse.compile_config]
 writable_root = "{MODULES}"
 
-[package.metadata.evoserve.compile_config.peak_memory]
+[package.metadata.hlse.compile_config.peak_memory]
 triton = "8GiB"
 cute_dsl = "10GiB"
 cuda = "16GiB"
 
-[package.metadata.evoserve.admin_config]
+[package.metadata.hlse.admin_config]
 port = {PORT}
 join = {JOIN}
 """
@@ -155,11 +155,11 @@ join = {JOIN}
 #: UNIX epoch) in its panic message, which the base logs with the fault.
 SCHEDULE = """\
 use arrival::Arrival;
-use evoserve::decision::{{Candidates, Pick}};
-use evoserve::register;
-use evoserve::request::Request;
-use evoserve::schedule::{{Batch, Block, Budget, Group, Schedule, Shortage, Victim}};
-use evoserve::time::{{Duration, Instant}};
+use hlse::decision::{{Candidates, Pick}};
+use hlse::register;
+use hlse::request::Request;
+use hlse::schedule::{{Batch, Block, Budget, Group, Schedule, Shortage, Victim}};
+use hlse::time::{{Duration, Instant}};
 
 /// Which of two otherwise equal packages this is: serving one after the other is a program.
 const VARIANT: &str = "{variant}";
@@ -261,9 +261,9 @@ FAULTS["deadline"] = FAULTS["fuel"]
 HANDLER = """\
 use std::cell::Cell;
 
-use evoserve::handler::{{Handler, Output, Response}};
-use evoserve::request::Request;
-use evoserve::time::{{Duration, Instant}};
+use hlse::handler::{{Handler, Output, Response}};
+use hlse::request::Request;
+use hlse::time::{{Duration, Instant}};
 use openai::ChatCompletions;
 
 /// Which of two otherwise equal packages this is: serving one after the other is a program.
@@ -279,7 +279,7 @@ struct Faulting {{
 }}
 
 impl Handler for Faulting {{
-    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {{
+    fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {{
         ChatCompletions.accept(bytes)
     }}
 
@@ -295,7 +295,7 @@ impl Handler for Faulting {{
 }}
 
 fn main() {{
-    evoserve::register::handler("/v1/chat/completions", Faulting::default());
+    hlse::register::handler("/v1/chat/completions", Faulting::default());
 }}
 """
 
@@ -326,7 +326,7 @@ def manifest(tree: Path, options: str, fuel: int | None) -> str:
     dependencies are path crates of `tree`.
     """  # noqa: D205
     crates = {
-        "evoserve": tree / "sdk" / "evoserve",
+        "hlse": tree / "sdk" / "hlse",
         "arrival": tree / "packages" / "schedules" / "arrival",
         "hierarchical": tree / "packages" / "schedules" / "hierarchical",
         "openai": tree / "packages" / "protocols" / "openai",
@@ -335,7 +335,7 @@ def manifest(tree: Path, options: str, fuel: int | None) -> str:
         f'{name} = {{ path = "{path}" }}' for name, path in crates.items()
     )
     scheduler = (
-        f"\n[package.metadata.evoserve.scheduler_config]\nschedule_fuel = {fuel}\n"
+        f"\n[package.metadata.hlse.scheduler_config]\nschedule_fuel = {fuel}\n"
         if fuel is not None
         else ""
     )
@@ -346,7 +346,7 @@ def manifest(tree: Path, options: str, fuel: int | None) -> str:
         'edition = "2024"\n'
         "publish = false\n"
         "\n"
-        "[package.metadata.evoserve]\n"
+        "[package.metadata.hlse]\n"
         f"{options}"
         f"{scheduler}"
         "\n"

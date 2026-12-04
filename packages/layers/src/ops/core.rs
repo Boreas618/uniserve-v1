@@ -1,8 +1,8 @@
 //! Core numerical operators for transformer and causal-LM layers.
 
-use evoserve::checkpoint::{Layout, Rows, Tiles};
-use evoserve::kernel::{Arg, Op, listed};
-use evoserve::tensor::Tensor;
+use hlse::checkpoint::{Layout, Rows, Tiles};
+use hlse::kernel::{Arg, Op, listed};
+use hlse::tensor::Tensor;
 
 /// Declares an operator whose arguments are named fields of one kind each: `read` (`&Tensor`),
 /// `write` (`&mut Tensor`), `output` (an unbound `&mut Tensor` the kernel binds), `float` (`f32`),
@@ -22,18 +22,18 @@ macro_rules! operator {
             $($(#[$field_meta])* pub $field: operator!(@type 'a, $kind),)*
         }
 
-        impl evoserve::kernel::Op for $op {
+        impl hlse::kernel::Op for $op {
             const NAME: &'static str = $name;
             type Args<'a> = $args<'a>;
 
-            fn arguments<'a>(arguments: &'a mut $args<'_>) -> Vec<evoserve::kernel::Arg<'a>> {
+            fn arguments<'a>(arguments: &'a mut $args<'_>) -> Vec<hlse::kernel::Arg<'a>> {
                 vec![$(operator!(@arg $kind, arguments.$field)),*]
             }
 
             fn from_arguments<'a>(
-                arguments: Vec<evoserve::kernel::Arg<'a>>,
-            ) -> evoserve::Result<$args<'a>> {
-                let [$($field),*] = evoserve::kernel::listed(Self::NAME, arguments)?;
+                arguments: Vec<hlse::kernel::Arg<'a>>,
+            ) -> hlse::Result<$args<'a>> {
+                let [$($field),*] = hlse::kernel::listed(Self::NAME, arguments)?;
                 Ok($args {
                     $($field: operator!(@from $kind, $field),)*
                 })
@@ -41,19 +41,19 @@ macro_rules! operator {
         }
     };
 
-    (@type $lifetime:lifetime, read) => { &$lifetime evoserve::tensor::Tensor };
-    (@type $lifetime:lifetime, write) => { &$lifetime mut evoserve::tensor::Tensor };
-    (@type $lifetime:lifetime, output) => { &$lifetime mut evoserve::tensor::Tensor };
+    (@type $lifetime:lifetime, read) => { &$lifetime hlse::tensor::Tensor };
+    (@type $lifetime:lifetime, write) => { &$lifetime mut hlse::tensor::Tensor };
+    (@type $lifetime:lifetime, output) => { &$lifetime mut hlse::tensor::Tensor };
     (@type $lifetime:lifetime, float) => { f32 };
     (@type $lifetime:lifetime, integer) => { usize };
 
     // A read may be unbound (a field the base lends none of, such as an absent bias): it crosses
     // an instance boundary as no handle and is read back as unbound.
-    (@arg read, $value:expr) => { evoserve::kernel::Arg::read_bound($value) };
-    (@arg write, $value:expr) => { evoserve::kernel::Arg::Write(&mut *$value) };
-    (@arg output, $value:expr) => { evoserve::kernel::Arg::Output(&mut *$value) };
-    (@arg float, $value:expr) => { evoserve::kernel::Arg::from($value) };
-    (@arg integer, $value:expr) => { evoserve::kernel::Arg::from($value) };
+    (@arg read, $value:expr) => { hlse::kernel::Arg::read_bound($value) };
+    (@arg write, $value:expr) => { hlse::kernel::Arg::Write(&mut *$value) };
+    (@arg output, $value:expr) => { hlse::kernel::Arg::Output(&mut *$value) };
+    (@arg float, $value:expr) => { hlse::kernel::Arg::from($value) };
+    (@arg integer, $value:expr) => { hlse::kernel::Arg::from($value) };
 
     (@from read, $value:ident) => { $value.bound()? };
     (@from write, $value:ident) => { $value.write()? };
@@ -78,7 +78,7 @@ impl Op for Add {
         vec![Arg::Read(arguments.x), Arg::Write(arguments.into)]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<AddArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<AddArgs<'a>> {
         let [x, into] = listed(Self::NAME, arguments)?;
         Ok(AddArgs {
             x: x.read()?,
@@ -108,7 +108,7 @@ impl Op for Cat {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<CatArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<CatArgs<'a>> {
         let [left, right, out] = listed(Self::NAME, arguments)?;
         Ok(CatArgs {
             left: left.read()?,
@@ -142,7 +142,7 @@ impl Op for Embedding {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<EmbeddingArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<EmbeddingArgs<'a>> {
         let [ids, table, first, out] = listed(Self::NAME, arguments)?;
         Ok(EmbeddingArgs {
             ids: ids.read()?,
@@ -182,7 +182,7 @@ impl Op for VocabEmbedding {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<VocabEmbeddingArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<VocabEmbeddingArgs<'a>> {
         let [axis, ids, table, first, vocab, out] = listed(Self::NAME, arguments)?;
         Ok(VocabEmbeddingArgs {
             axis: axis.integer()?,
@@ -195,7 +195,7 @@ impl Op for VocabEmbedding {
     }
 }
 
-pub use evoserve::primitives::{Gemm, GemmArgs, WeightOrder};
+pub use hlse::primitives::{Gemm, GemmArgs, WeightOrder};
 
 /// Block-scaled MXFP8 dense product: `out[:, g] = (codes[:, g] · a_scale) · (weight[g] ·
 /// w_scale[g])ᵀ` over `groups` channel groups, E4M3 codes with UE8M0 scales of 32 elements.
@@ -241,7 +241,7 @@ impl Op for Mxfp8Gemm {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<Mxfp8GemmArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<Mxfp8GemmArgs<'a>> {
         let [codes, a_scale, weight, w_scale, groups, out] = listed(Self::NAME, arguments)?;
         Ok(Mxfp8GemmArgs {
             codes: codes.read()?,
@@ -275,7 +275,7 @@ impl Op for IndexSelect {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<IndexSelectArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<IndexSelectArgs<'a>> {
         let [x, indices, out] = listed(Self::NAME, arguments)?;
         Ok(IndexSelectArgs {
             x: x.read()?,
@@ -307,7 +307,7 @@ impl Op for Sample {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<SampleArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<SampleArgs<'a>> {
         let [logits, sampling, tokens] = listed(Self::NAME, arguments)?;
         Ok(SampleArgs {
             logits: logits.read()?,
@@ -318,7 +318,7 @@ impl Op for Sample {
 }
 
 /// Overwrites each row's logits with the distribution [`Sample`] draws that row's token from,
-/// under the same sampling record the step lends (`evoserve::sampling::lent`).
+/// under the same sampling record the step lends (`hlse::sampling::lent`).
 ///
 /// The logits are contiguous `[rows, vocabulary]` F32. Row `r` becomes the probability of each
 /// token: a token of the row's kept set (its shaping, then top-k, nucleus and min-p, ties at the
@@ -347,7 +347,7 @@ impl Op for Distribution {
         vec![Arg::Write(arguments.logits)]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<DistributionArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<DistributionArgs<'a>> {
         let [logits] = listed(Self::NAME, arguments)?;
         Ok(DistributionArgs {
             logits: logits.write()?,
@@ -415,7 +415,7 @@ impl Op for AddRmsNorm {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<AddRmsNormArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<AddRmsNormArgs<'a>> {
         let [x, residual, weight, eps, centred, out] = listed(Self::NAME, arguments)?;
         Ok(AddRmsNormArgs {
             x: x.read()?,
@@ -444,7 +444,7 @@ impl Op for AllReduce {
         vec![Arg::from(arguments.axis), Arg::Write(arguments.x)]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<AllReduceArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<AllReduceArgs<'a>> {
         let [axis, x] = listed(Self::NAME, arguments)?;
         Ok(AllReduceArgs {
             axis: axis.integer()?,
@@ -487,7 +487,7 @@ impl Op for AllReduceAddRmsNorm {
 
     fn from_arguments<'a>(
         arguments: Vec<Arg<'a>>,
-    ) -> evoserve::Result<AllReduceAddRmsNormArgs<'a>> {
+    ) -> hlse::Result<AllReduceAddRmsNormArgs<'a>> {
         let [axis, x, residual, weight, eps, centred, out] = listed(Self::NAME, arguments)?;
         Ok(AllReduceAddRmsNormArgs {
             axis: axis.integer()?,
@@ -548,7 +548,7 @@ impl Op for AllReduceGatedResidualNorm {
 
     fn from_arguments<'a>(
         arguments: Vec<Arg<'a>>,
-    ) -> evoserve::Result<AllReduceGatedResidualNormArgs<'a>> {
+    ) -> hlse::Result<AllReduceGatedResidualNormArgs<'a>> {
         let [
             axis,
             partial,
@@ -608,7 +608,7 @@ impl Op for AllGatherRmsNorm {
 
     fn from_arguments<'a>(
         arguments: Vec<Arg<'a>>,
-    ) -> evoserve::Result<AllGatherRmsNormArgs<'a>> {
+    ) -> hlse::Result<AllGatherRmsNormArgs<'a>> {
         let [axis, x, weight, eps, centred, out] = listed(Self::NAME, arguments)?;
         Ok(AllGatherRmsNormArgs {
             axis: axis.integer()?,
@@ -646,7 +646,7 @@ impl Op for RmsNorm {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<RmsNormArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<RmsNormArgs<'a>> {
         let [x, weight, eps, centred, out] = listed(Self::NAME, arguments)?;
         Ok(RmsNormArgs {
             x: x.read()?,
@@ -679,7 +679,7 @@ impl Op for SiluAndMul {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<SiluAndMulArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<SiluAndMulArgs<'a>> {
         let [gate, up, out] = listed(Self::NAME, arguments)?;
         Ok(SiluAndMulArgs {
             gate: gate.read()?,
@@ -710,7 +710,7 @@ impl Op for InvFreq {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<InvFreqArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<InvFreqArgs<'a>> {
         let [theta, dim, out] = listed(Self::NAME, arguments)?;
         Ok(InvFreqArgs {
             theta: theta.float()?,
@@ -743,7 +743,7 @@ impl Op for Rotary {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<RotaryArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<RotaryArgs<'a>> {
         let [positions, inv_freq, cos, sin] = listed(Self::NAME, arguments)?;
         Ok(RotaryArgs {
             positions: positions.read()?,
@@ -799,7 +799,7 @@ impl Op for QkNormRope {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<QkNormRopeArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<QkNormRopeArgs<'a>> {
         let [
             query,
             key,
@@ -898,7 +898,7 @@ impl Op for PagedAttention {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<PagedAttentionArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<PagedAttentionArgs<'a>> {
         let [
             query,
             key,
@@ -985,7 +985,7 @@ impl Op for StagedAttention {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<StagedAttentionArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<StagedAttentionArgs<'a>> {
         let [
             query,
             past,
@@ -1090,7 +1090,7 @@ impl Op for RopeKvStage {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<RopeKvStageArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<RopeKvStageArgs<'a>> {
         let [
             query,
             key,
@@ -1135,7 +1135,7 @@ impl Op for RopeKvStage {
                 Arg::Integer(0) => None,
                 Arg::Write(tensor) | Arg::Output(tensor) => Some(tensor),
                 other => {
-                    return Err(evoserve::Error::new(format!(
+                    return Err(hlse::Error::new(format!(
                         "{}: expected out tensor or 0, got {other:?}",
                         Self::NAME
                     )));
@@ -1190,7 +1190,7 @@ impl Op for RopeKvWrite {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<RopeKvWriteArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<RopeKvWriteArgs<'a>> {
         let [
             kv,
             key_weights,
@@ -1253,7 +1253,7 @@ impl Op for GatedScatter {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<GatedScatterArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<GatedScatterArgs<'a>> {
         let [attended, gate, past, present, layer, queries, span, out] =
             listed(Self::NAME, arguments)?;
         Ok(GatedScatterArgs {
@@ -1345,7 +1345,7 @@ impl Op for VocabUnpad {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<VocabUnpadArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<VocabUnpadArgs<'a>> {
         let [projected, vocabulary, ranks, out] = listed(Self::NAME, arguments)?;
         Ok(VocabUnpadArgs {
             projected: projected.read()?,
@@ -1372,7 +1372,7 @@ impl Op for Contiguous {
         vec![Arg::Read(arguments.x), Arg::Output(arguments.out)]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<ContiguousArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<ContiguousArgs<'a>> {
         let [x, out] = listed(Self::NAME, arguments)?;
         Ok(ContiguousArgs {
             x: x.read()?,
@@ -1423,7 +1423,7 @@ impl Op for ActAndMul {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<ActAndMulArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<ActAndMulArgs<'a>> {
         let [gate, value, activation, stepwise, out] = listed(Self::NAME, arguments)?;
         Ok(ActAndMulArgs {
             gate: gate.read()?,
@@ -1462,7 +1462,7 @@ impl Op for GatedRmsNorm {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<GatedRmsNormArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<GatedRmsNormArgs<'a>> {
         let [x, gate, weight, eps, sigmoid, out] = listed(Self::NAME, arguments)?;
         Ok(GatedRmsNormArgs {
             x: x.read()?,
@@ -1502,7 +1502,7 @@ impl Op for ActLinear {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<ActLinearArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<ActLinearArgs<'a>> {
         let [input, weight, activation, transposed, out] = listed(Self::NAME, arguments)?;
         Ok(ActLinearArgs {
             input: input.read()?,

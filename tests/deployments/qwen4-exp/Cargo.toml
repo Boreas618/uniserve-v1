@@ -8,7 +8,7 @@ description = "A deployment of the Qwen3.8 Flash Next model package, which the e
 
 [dependencies]
 qwen4-exp = { path = "../../../packages/models/qwen4-exp" }
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

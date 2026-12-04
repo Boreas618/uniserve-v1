@@ -33,14 +33,14 @@ pub use crate::MANIFEST;
 pub const LOCKFILE: &str = "Cargo.lock";
 
 /// The key of the manifest's `[package.metadata]` that holds the deployment's options.
-pub const METADATA: &str = "evoserve";
+pub const METADATA: &str = "hlse";
 
 /// The interface crate: a package whose normal dependencies reach it, directly or through another
 /// package (a probe package's `register`, say), registers implementations of interfaces, so it
 /// has a module the engines build and load.
-pub const INTERFACE: &str = "evoserve";
+pub const INTERFACE: &str = "hlse";
 
-/// The built-in packages the engines serve (`evoserve-builtins`): `packages/builtins` of the
+/// The built-in packages the engines serve (`hlse-builtins`): `packages/builtins` of the
 /// sysroot `sysroot` (the executable's, [`crate::sysroot::locate`]), and the digest of what
 /// its module is built from, every path package it depends on, as a deployment's root package's
 /// digest covers its own ([`source`]).
@@ -262,7 +262,7 @@ fn states_dependencies(table: &toml::Table) -> bool {
 /// crate: it has no module and skips `cargo metadata` completely. Any other package, whether it
 /// names the interface crate itself or reaches it through another package (a probe package whose
 /// `main` calls a reference probe's `register`), validates and reuses the cached graph when
-/// `Cargo.lock` and every resolved `Cargo.toml` (ignoring `[package.metadata.evoserve]` on the
+/// `Cargo.lock` and every resolved `Cargo.toml` (ignoring `[package.metadata.hlse]` on the
 /// root) are unchanged, and is resolved offline otherwise, its lockfile seeded with the versions
 /// the lockfile of `sysroot` holds ([`seed_lock`]).
 fn resolve_path_graph(
@@ -925,7 +925,7 @@ fn covering(covered: &BTreeMap<String, (u64, [u8; 32])>) -> String {
 }
 
 /// The manifest `manifest` as a module's digest covers it and its module is built from it:
-/// without the deployment's options (`[package.metadata.evoserve]`), which cargo neither reads
+/// without the deployment's options (`[package.metadata.hlse]`), which cargo neither reads
 /// nor hands to a build, so a change of options alone is no change of the module and takes the
 /// effect its options state. The rest is the manifest's table as TOML, in its keys' order.
 fn bare_manifest(manifest: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -1104,14 +1104,14 @@ mod tests {
     #[test]
     fn a_package_resolves_to_the_versions_the_sysroot_holds() {
         let directory = tempfile::tempdir().unwrap();
-        let interface = checkout().join("sdk/evoserve");
+        let interface = checkout().join("sdk/hlse");
         std::fs::create_dir(directory.path().join("src")).unwrap();
         std::fs::write(directory.path().join("src/main.rs"), "fn main() {}\n").unwrap();
         std::fs::write(
             directory.path().join(MANIFEST),
             format!(
                 "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
-                 [dependencies]\nevoserve = {{ path = \"{}\" }}\nhalf = \"2\"\n\n[workspace]\n",
+                 [dependencies]\nhlse = {{ path = \"{}\" }}\nhalf = \"2\"\n\n[workspace]\n",
                 interface.display()
             ),
         )
@@ -1140,12 +1140,12 @@ mod tests {
         );
     }
 
-    /// Removing `[package.metadata.evoserve]` also removes an empty `[package.metadata]` table so
+    /// Removing `[package.metadata.hlse]` also removes an empty `[package.metadata]` table so
     /// manifests with and without metadata canonicalize identically.
     #[test]
     fn a_bare_manifest_prunes_empty_metadata() {
         let with_meta = b"[package]\nname = \"d\"\nversion = \"0.1.0\"\n\
-                          [package.metadata.evoserve]\nmodel = \"m\"\n";
+                          [package.metadata.hlse]\nmodel = \"m\"\n";
         let without_meta = b"[package]\nname = \"d\"\nversion = \"0.1.0\"\n";
         assert_eq!(
             bare_manifest(with_meta).unwrap(),

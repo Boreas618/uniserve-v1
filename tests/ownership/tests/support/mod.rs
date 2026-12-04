@@ -8,20 +8,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
-use evoserve_core::Machine;
-use evoserve_core::buffer_pool::{BufferPool, Input, Output};
-use evoserve_core::contexts::{
+use hlse_core::Machine;
+use hlse_core::buffer_pool::{BufferPool, Input, Output};
+use hlse_core::contexts::{
     ContextDecl, Contexts, Input as ContextInput, Kind, Output as ContextOutput,
 };
-use evoserve_core::fault::RequestId as ServingRequest;
-use evoserve_core::key::Key;
-use evoserve_core::machine::drain;
-use evoserve_core::requests::{Stop, Token};
-use evoserve_core::scheduler::Budget;
-use evoserve_core::serving::{
+use hlse_core::fault::RequestId as ServingRequest;
+use hlse_core::key::Key;
+use hlse_core::machine::drain;
+use hlse_core::requests::{Stop, Token};
+use hlse_core::scheduler::Budget;
+use hlse_core::serving::{
     Arrival, Input as ServingInput, Launch, Output as ServingOutput, RowOutcome, Serving,
 };
-use evoserve_core::storage::{
+use hlse_core::storage::{
     BufferPoolListing, Class, Completion, Context, Group, GroupId, Medium, Open, OwnerId, Region,
     Request, RequestId, VERSIONS,
 };

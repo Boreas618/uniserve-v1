@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use evoserve_core::connections::{
+use hlse_core::connections::{
     AcceptFlight, ConnId, ConnState, Connections, Input, ListenerId, Output, recorded,
 };
-use evoserve_core::machine::{Machine, drain};
+use hlse_core::machine::{Machine, drain};
 
 fn parse_bytes(arr: &[JVal], byte_ids: &BTreeMap<String, u8>) -> Vec<u8> {
     arr.iter()

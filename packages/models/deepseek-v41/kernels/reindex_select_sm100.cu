@@ -32,7 +32,7 @@
 // which give it the keys above the pivot and equal to it in every CTA before it, so each CTA
 // writes its selected keys at their final positions with no further exchange.
 //
-// Adapted to EvoServe's indexer: the query is MXFP8 (E4M3 codes, UE8M0 scale per 32 dims) and
+// Adapted to HLSE's indexer: the query is MXFP8 (E4M3 codes, UE8M0 scale per 32 dims) and
 // the keys MXFP4 rows of the layer's source plane (64 B codes, then 4 B of UE8M0 scales, at
 // `key_off` of a row), so the MMA is `kind::mxf8f6f4` with the keys in 16-byte containers (128 B
 // a key in shared memory, SW128) rather than upstream's packed `kind::mxf4`; the candidate blocks
@@ -58,7 +58,7 @@
 #include "overlap_launch.cuh"
 
 /// The module's call: the query row's inputs, the step's place and the source plane.
-typedef struct evoserve_reindex_select_call {
+typedef struct hlse_reindex_select_call {
   const void* q_codes;     // E4M3 [rows, 32, 128]
   const void* q_scales;    // UE8M0 [rows, 32, 4]
   const void* weights;     // BF16 [rows, 32]
@@ -81,12 +81,12 @@ typedef struct evoserve_reindex_select_call {
   int64_t topk;
   float scale;
   char error[512];
-} evoserve_reindex_select_call;
+} hlse_reindex_select_call;
 
-static_assert(offsetof(evoserve_reindex_select_call, error) == 164,
-              "evoserve_reindex_select_call::error offset must match reindex_select_sm100_build.py");
-static_assert(sizeof(evoserve_reindex_select_call) == 680,
-              "evoserve_reindex_select_call size must match reindex_select_sm100_build.py");
+static_assert(offsetof(hlse_reindex_select_call, error) == 164,
+              "hlse_reindex_select_call::error offset must match reindex_select_sm100_build.py");
+static_assert(sizeof(hlse_reindex_select_call) == 680,
+              "hlse_reindex_select_call size must match reindex_select_sm100_build.py");
 
 namespace {
 
@@ -730,7 +730,7 @@ PFN_cuTensorMapEncodeTiled_v12000 encode_tiled() {
 /// Launches the fused candidate consumer on `raw_stream`: grid (16, rows) of 16-CTA clusters
 /// with programmatic dependent launch. Rows past 8, a top-k past 2048, or a plane layout the TMA
 /// cannot address are refused with a message in `call->error`.
-extern "C" int32_t evoserve_launch(evoserve_reindex_select_call* call, void* raw_stream) {
+extern "C" int32_t hlse_launch(hlse_reindex_select_call* call, void* raw_stream) {
   if (call == nullptr) return 1;
   call->error[0] = '\0';
   char* error = call->error;
@@ -740,13 +740,13 @@ extern "C" int32_t evoserve_launch(evoserve_reindex_select_call* call, void* raw
   const int64_t rows = call->rows;
   if (rows == 0) return 0;
   if (rows < 0 || rows > static_cast<int64_t>(kMaxRows))
-    return evoserve_overlap::fail(error, bytes, "reindex_select_sm100: rows must be 1..8");
+    return hlse_overlap::fail(error, bytes, "reindex_select_sm100: rows must be 1..8");
   if (call->topk <= 0 || call->topk > static_cast<int64_t>(kMaxTopk))
-    return evoserve_overlap::fail(error, bytes, "reindex_select_sm100: topk must be 1..2048");
+    return hlse_overlap::fail(error, bytes, "reindex_select_sm100: topk must be 1..2048");
   if (call->q_codes == nullptr || call->q_scales == nullptr || call->weights == nullptr ||
       call->candidates == nullptr || call->plane == nullptr || call->tables == nullptr || call->slots == nullptr ||
       call->positions == nullptr || call->offsets == nullptr || call->out == nullptr)
-    return evoserve_overlap::fail(error, bytes, "reindex_select_sm100: null pointer");
+    return hlse_overlap::fail(error, bytes, "reindex_select_sm100: null pointer");
 
   // The keys as a [pages, 64, 128] map of 4-bit codes: rows `row_bytes` apart, pages
   // `page_bytes` apart, the key at `key_off` of a row; a load brings one block of 8 rows.
@@ -755,11 +755,11 @@ extern "C" int32_t evoserve_launch(evoserve_reindex_select_call* call, void* raw
   const uint64_t key_bytes = static_cast<uint64_t>(call->key_off) * 2;
   const uint8_t* keys = static_cast<const uint8_t*>(call->plane) + key_bytes;
   if ((reinterpret_cast<uintptr_t>(keys) & 31u) != 0 || (row_bytes & 31u) != 0 || (page_bytes & 31u) != 0)
-    return evoserve_overlap::fail(error, bytes,
+    return hlse_overlap::fail(error, bytes,
                                   "reindex_select_sm100: the index keys need 32-byte aligned rows and pages");
   const PFN_cuTensorMapEncodeTiled_v12000 encode = encode_tiled();
   if (encode == nullptr)
-    return evoserve_overlap::fail(error, bytes, "reindex_select_sm100: no cuTensorMapEncodeTiled");
+    return hlse_overlap::fail(error, bytes, "reindex_select_sm100: no cuTensorMapEncodeTiled");
   CUtensorMap k_map;
   const cuuint64_t dims[3] = {kIndex, kPage, static_cast<cuuint64_t>(call->pages)};
   const cuuint64_t strides[2] = {row_bytes, page_bytes};
@@ -768,13 +768,13 @@ extern "C" int32_t evoserve_launch(evoserve_reindex_select_call* call, void* raw
   if (encode(&k_map, CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B, 3, const_cast<uint8_t*>(keys), dims, strides, box,
              element, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
              CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-    return evoserve_overlap::fail(error, bytes, "reindex_select_sm100: cuTensorMapEncodeTiled failed");
+    return hlse_overlap::fail(error, bytes, "reindex_select_sm100: cuTensorMapEncodeTiled failed");
 
   cudaError_t status = cudaFuncSetAttribute(dsv41_reindex_select, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                             static_cast<int>(kSmemBytes));
   if (status == cudaSuccess)
     status = cudaFuncSetAttribute(dsv41_reindex_select, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
-  if (status != cudaSuccess) return evoserve_overlap::fail(error, bytes, cudaGetErrorString(status));
+  if (status != cudaSuccess) return hlse_overlap::fail(error, bytes, cudaGetErrorString(status));
 
   cudaLaunchConfig_t config = {};
   config.gridDim = dim3(kCluster, static_cast<unsigned>(rows), 1);
@@ -799,6 +799,6 @@ extern "C" int32_t evoserve_launch(evoserve_reindex_select_call* call, void* raw
       static_cast<int32_t*>(call->out), call->q_offset, call->requests, static_cast<int64_t>(row_bytes),
       static_cast<int64_t>(page_bytes), static_cast<int64_t>(key_bytes), call->pitch, call->capacity,
       static_cast<int32_t>(call->topk), call->scale);
-  if (status != cudaSuccess) return evoserve_overlap::fail(error, bytes, cudaGetErrorString(status));
+  if (status != cudaSuccess) return hlse_overlap::fail(error, bytes, cudaGetErrorString(status));
   return 0;
 }

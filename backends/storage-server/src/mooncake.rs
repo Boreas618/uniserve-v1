@@ -17,7 +17,7 @@
 //! counts only when its call succeeded. The connector never removes
 //! objects: Mooncake's master evicts them.
 //!
-//! A page's object key is `evoserve_{hex(page key)}_{hex(pool
+//! A page's object key is `hlse_{hex(page key)}_{hex(pool
 //! layout)}_{kv head offset}-{kv head count}`, one object per page per rank
 //! and representation: a page key names the logical content, which two
 //! cache dtypes store differently. It names no deployment or host, so
@@ -63,7 +63,7 @@ impl Mapping {
     /// The object key of `key`'s page in this pool.
     fn object(&self, key: &Key) -> String {
         format!(
-            "evoserve_{}_{}_{}-{}",
+            "hlse_{}_{}_{}-{}",
             key.hex(),
             self.shape.layout.hex(),
             self.shape.kv_head_offset,
@@ -177,7 +177,7 @@ pub fn run(channel: service::Connection, node: &str, settings: &Settings) -> Res
     // Declare `_cleanup` before `transfers` so Rust drops `transfers` first (draining and joining
     // the worker thread) and then unregisters and unmaps every remaining pool.
     let _cleanup = PoolCleanup(Arc::clone(&shared));
-    let transfers = Worker::spawn(&shared, "evoserve-l3-transfers")?;
+    let transfers = Worker::spawn(&shared, "hlse-l3-transfers")?;
 
     let mut reports: Vec<u64> = Vec::new();
     loop {

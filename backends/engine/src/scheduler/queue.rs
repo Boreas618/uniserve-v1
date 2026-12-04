@@ -4,7 +4,7 @@
 //! tables ([`Executor::map`]) before the scheduler applies it.
 //!
 //! It decides nothing of what a request holds: every request it writes is an effect of
-//! `evoserve_core::serving::Serving` (or the allocator's answer to the pool's question), and
+//! `hlse_core::serving::Serving` (or the allocator's answer to the pool's question), and
 //! every completion it reads goes back to the scheduler. What it keeps is the queue pair's own
 //! protocol:
 //!
@@ -1418,7 +1418,7 @@ impl Pair {
     }
 }
 
-// The fields of the records (`evoserve_core::storage`): a key, a page, a list's length, a demand.
+// The fields of the records (`hlse_core::storage`): a key, a page, a list's length, a demand.
 const KEY: usize = 32;
 const PAGE: usize = 20;
 const LIST: usize = 4;

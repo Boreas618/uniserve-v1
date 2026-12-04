@@ -53,29 +53,29 @@
 //! A backend that forges a loan does not compile:
 //!
 //! ```compile_fail,E0451
-//! use evoserve_core::ledger::{Holder, Loan, Term};
+//! use hlse_core::ledger::{Holder, Loan, Term};
 //! let forged = Loan { generation: 0, holder: Holder::Backend(0), term: Term::Completion, items: Vec::new() };
 //! ```
 //!
 //! Nor does one that reports the return of a loan it was not handed:
 //!
 //! ```compile_fail,E0451
-//! use evoserve_core::ledger::{Input, Return};
+//! use hlse_core::ledger::{Input, Return};
 //! let reported = Input::Return(Return { generation: 0 });
 //! ```
 //!
 //! Nor one that makes up evidence of a borrower's end, for instance from a timeout:
 //!
 //! ```compile_fail,E0451
-//! use evoserve_core::ledger::{Evidence, Input};
+//! use hlse_core::ledger::{Evidence, Input};
 //! let ended = Input::End(Evidence { generation: 0, status: Some(0) });
 //! ```
 //!
 //! Nor one that returns a loan twice:
 //!
 //! ```compile_fail,E0382
-//! use evoserve_core::Machine;
-//! use evoserve_core::ledger::{Access, Holder, Input, ObjectType, Ledger, Output, Term};
+//! use hlse_core::Machine;
+//! use hlse_core::ledger::{Access, Holder, Input, ObjectType, Ledger, Output, Term};
 //!
 //! let mut ledger = Ledger::new(vec![(0, 1)]);
 //! ledger.take(Input::Draw { quota: 0, resource: 1, kind: ObjectType::Page, amount: 1 });
@@ -100,10 +100,10 @@
 //!
 //! ```
 //! use std::collections::VecDeque;
-//! use evoserve_core::ledger::{
+//! use hlse_core::ledger::{
 //!     Access, Value, Carrier, Holder, Input, ObjectType, Ledger, Output, Term,
 //! };
-//! use evoserve_core::machine::{Backend, run};
+//! use hlse_core::machine::{Backend, run};
 //!
 //! struct Device {
 //!     events: VecDeque<Input>,

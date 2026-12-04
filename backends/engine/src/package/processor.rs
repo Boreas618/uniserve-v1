@@ -1,4 +1,4 @@
-//! Model package request processors (`evoserve::processor`), pooled per generation (`Modules`)
+//! Model package request processors (`hlse::processor`), pooled per generation (`Modules`)
 //! so concurrent requests run without serialization and in-flight sessions keep their arrival
 //! generation.
 
@@ -6,12 +6,12 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use evoserve::interface::Interface;
-use evoserve::objects::{CheckpointObject, MediaObject, VocabularyObject};
-use evoserve::processor::{
+use hlse::interface::Interface;
+use hlse::objects::{CheckpointObject, MediaObject, VocabularyObject};
+use hlse::processor::{
     ChatOptions, Completion, Decoded, Messages, Muxing, Prompt, Refusal, Served, Video,
 };
-use evoserve::request::Media as Record;
+use hlse::request::Media as Record;
 use registry::{
     Access, Budget, Extent, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Term,
 };
@@ -22,7 +22,7 @@ use service::lock;
 use super::host::Files;
 use super::media::HostMedia;
 
-/// Interface names and method ordinals matching `sdk/evoserve`.
+/// Interface names and method ordinals matching `sdk/hlse`.
 const PROCESSOR: &str = "Processor";
 const OPEN: u32 = 0;
 const RENDER: u32 = 1;
@@ -231,7 +231,7 @@ impl Processors {
         &self,
         modules: &Modules,
         served: &Served,
-    ) -> Result<Vec<evoserve::request::Media>, String> {
+    ) -> Result<Vec<hlse::request::Media>, String> {
         self.pool(modules)?.call(DUMMY_REQUESTS, served)
     }
 
@@ -427,7 +427,7 @@ impl Pool {
     }
 }
 
-/// The checkpoint tokenizer's vocabulary a processor reads (`evoserve::base::vocabulary_encode`):
+/// The checkpoint tokenizer's vocabulary a processor reads (`hlse::base::vocabulary_encode`):
 /// the `tokenizer.json` of the checkpoint, or of its pipeline's `tokenizer` component, or of the
 /// base release's where the checkpoint is an export that omits it. The parsed tokenizer (a
 /// tokenizer of a large vocabulary is a file of megabytes, read in a fraction of a second) is
@@ -455,11 +455,11 @@ impl VocabularyObject for Vocabulary {
         self.0.token_to_id(token)
     }
 
-    fn encode(&self, text: &str) -> evoserve::Result<Vec<u32>> {
+    fn encode(&self, text: &str) -> hlse::Result<Vec<u32>> {
         self.0
             .encode(text, false)
             .map(|encoding| encoding.get_ids().to_vec())
-            .map_err(|error| evoserve::Error::new(format!("tokenizing a prompt: {error}")))
+            .map_err(|error| hlse::Error::new(format!("tokenizing a prompt: {error}")))
     }
 }
 
@@ -503,14 +503,14 @@ impl InterfaceBackend for FileBackend {
         _handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
+    ) -> hlse::Result<Vec<u8>> {
         match method {
             0 => {
                 let (name,): (&str,) = decode_borrowed(input)?;
                 reply(self.files.read(name))
             }
             CHAT => reply::<ChatOptions>(Ok(self.chat.as_ref().clone())),
-            other => Err(evoserve::Error::new(format!(
+            other => Err(hlse::Error::new(format!(
                 "a processor's checkpoint lends its files and chat options alone, not method {other} of {}",
                 self.interface()
             ))),

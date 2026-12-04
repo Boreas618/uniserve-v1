@@ -3,7 +3,7 @@
 #
 # Resolves Verus, the TLA+ tools (TLC's `tla2tools.jar`, TLAPS and Apalache) and the `java` that
 # runs them from environment variables, `PATH`, or a tools directory beside the repository
-# (`${EVOSERVE_TOOLS_DIR:-$(dirname "$REPO_ROOT")/tools}`), and runs Verus (`verus_check`), TLAPS
+# (`${HLSE_TOOLS_DIR:-$(dirname "$REPO_ROOT")/tools}`), and runs Verus (`verus_check`), TLAPS
 # (`tlaps_prove`) and TLC (`tlc_run`, `tlc_expect`) the same way for every model.
 
 REPO_ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
@@ -36,7 +36,7 @@ resolve_verus() {
         x86_64|amd64)  verus_arch=x86 ;;
         *)             verus_arch="$arch" ;;
     esac
-    tools_base="${EVOSERVE_TOOLS_DIR:-$(dirname "$REPO_ROOT")/tools}"
+    tools_base="${HLSE_TOOLS_DIR:-$(dirname "$REPO_ROOT")/tools}"
     candidate="$tools_base/verus/verus-${verus_arch}-linux/verus"
     if [[ -x "$candidate" ]]; then
         printf '%s\n' "$candidate"
@@ -52,7 +52,7 @@ resolve_tla_tools() {
         return 0
     fi
     local tools_base candidate
-    tools_base="${EVOSERVE_TOOLS_DIR:-$(dirname "$REPO_ROOT")/tools}"
+    tools_base="${HLSE_TOOLS_DIR:-$(dirname "$REPO_ROOT")/tools}"
     candidate="$tools_base/tla"
     if [[ -d "$candidate" ]]; then
         printf '%s\n' "$candidate"

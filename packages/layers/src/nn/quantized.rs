@@ -8,11 +8,11 @@
 
 use std::ops::Range;
 
-use evoserve::checkpoint::{Layout, Selection, Weights};
-use evoserve::kernel::call;
-use evoserve::mesh::Parallel;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result};
+use hlse::checkpoint::{Layout, Selection, Weights};
+use hlse::kernel::call;
+use hlse::mesh::Parallel;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result};
 
 use crate::ops::{
     DequantGemm, DequantGemmArgs, Fp8Gemm, Fp8GemmArgs, Gemm, GemmArgs, Linear as LinearOp,

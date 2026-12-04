@@ -14,7 +14,7 @@ import json
 
 import cutlass
 import fa4
-from evoserve_compile import cute_dsl as driver
+from hlse_compile import cute_dsl as driver
 
 #: The tuning data that configures the forward pass, relative to the workspace.
 TUNING = "forward.toml"
@@ -27,10 +27,10 @@ ENTRY = "entry.cpp"
 OPERAND_ALIGN = 16
 OFFSETS_ALIGN = 4
 
-#: Positional launch ABI matching ``evoserve_dense_attention_call``
-#: (``evoserve_dense_attention.h``).
+#: Positional launch ABI matching ``hlse_dense_attention_call``
+#: (``hlse_dense_attention.h``).
 METADATA = {
-    "name": "evoserve_launch",
+    "name": "hlse_launch",
     "signature": {
         "out": "*u8",
         "query": "*u8",

@@ -13,11 +13,11 @@
 # earlier evidence is moved out of the canonical path by hand. Whatever the outcome, every
 # process of the point's deployment, on both hosts, is stopped before the script returns. A
 # remote point (`remote-*`) runs replica 1 on a free GPU of the second host (FAULTS_PEER), whose GPU
-# lock, `$EVOSERVE_GPU_LOCKS/<host>-<gpu>.lock`, it holds for the whole point. The point holds
+# lock, `$HLSE_GPU_LOCKS/<host>-<gpu>.lock`, it holds for the whole point. The point holds
 # the host's measurement
-# lock, the file EVOSERVE_MEASURE_LOCK names, for its whole run
+# lock, the file HLSE_MEASURE_LOCK names, for its whole run
 # (tools/cases/scripts/measure_lock.sh):
-#   EVOSERVE_MEASURE_LOCK=<the host's measurement lock> \
+#   HLSE_MEASURE_LOCK=<the host's measurement lock> \
 #     tools/cases/faults/run_point.sh plugin-run runs 3600
 set -uo pipefail
 
@@ -32,13 +32,13 @@ main() {
 
   # The cases' configuration (../scripts/env.sh); the profile reads these variables.
   source "$REPO/tools/cases/scripts/env.sh"
-  export PATH EVOSERVE_CASES_STATE
-  export FAULTS_WORK=${FAULTS_WORK:-$EVOSERVE_CASES_WORK/faults}
-  export FAULTS_PROMPTS=${FAULTS_PROMPTS:-$EVOSERVE_ARTIFACTS_DIR/cases/prompts/fixed-512.jsonl}
-  export FAULTS_BIN=${FAULTS_BIN:-$EVOSERVE_CASES_WORK/ownership-binaries/release}
+  export PATH HLSE_CASES_STATE
+  export FAULTS_WORK=${FAULTS_WORK:-$HLSE_CASES_WORK/faults}
+  export FAULTS_PROMPTS=${FAULTS_PROMPTS:-$HLSE_ARTIFACTS_DIR/cases/prompts/fixed-512.jsonl}
+  export FAULTS_BIN=${FAULTS_BIN:-$HLSE_CASES_WORK/ownership-binaries/release}
   export MAX_JOBS=8 CARGO_BUILD_JOBS=16
   export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
-  out=$EVOSERVE_ARTIFACTS_DIR/ownership/faults/$run
+  out=$HLSE_ARTIFACTS_DIR/ownership/faults/$run
   remote=false
   case $point in remote-*) remote=true ;; esac
 
@@ -53,7 +53,7 @@ main() {
     return 1
   fi
 
-  # The host's measurement lock (EVOSERVE_MEASURE_LOCK), held until the script ends; a caller
+  # The host's measurement lock (HLSE_MEASURE_LOCK), held until the script ends; a caller
   # that holds it already (`flock -x LOCK run_point.sh ...`) passes its descriptor, and the
   # evaluator takes it through the descriptor it inherits.
   source "$REPO/tools/cases/scripts/measure_lock.sh"
@@ -65,7 +65,7 @@ main() {
     echo "run_point.sh: ${available_gb} GB available, below the 200 GB floor" >&2
     return 1
   fi
-  mkdir -p "$EVOSERVE_CASES_STATE/compile-venv"
+  mkdir -p "$HLSE_CASES_STATE/compile-venv"
   for gpu in ${CUDA_VISIBLE_DEVICES//,/ }; do
     if [ -n "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader)" ]; then
       echo "run_point.sh: GPU $gpu is not free" >&2
@@ -85,7 +85,7 @@ main() {
   peer_args=()
   if $remote; then
     export FAULTS_PEER=${FAULTS_PEER:?set FAULTS_PEER to the second host of a remote point}
-    locks=${EVOSERVE_GPU_LOCKS:?set EVOSERVE_GPU_LOCKS to the directory of the GPU locks}
+    locks=${HLSE_GPU_LOCKS:?set HLSE_GPU_LOCKS to the directory of the GPU locks}
     export FAULTS_PEER_RUNTIME=/tmp/faults-peer-$stamp
     peer_gpu=
     for gpu in 0 1 2 3; do
@@ -106,16 +106,16 @@ main() {
     fi
     peer_args=(--peer "$FAULTS_PEER" --peer-gpu 0)
     peer_env=(env "XDG_RUNTIME_DIR=$FAULTS_PEER_RUNTIME" "XDG_STATE_HOME=$FAULTS_STATE-peer"
-      "XDG_CACHE_HOME=$EVOSERVE_CASES_STATE/cache" "CUDA_VISIBLE_DEVICES=$peer_gpu"
+      "XDG_CACHE_HOME=$HLSE_CASES_STATE/cache" "CUDA_VISIBLE_DEVICES=$peer_gpu"
       "CUDA_DEVICE_ORDER=PCI_BUS_ID" "HF_HUB_OFFLINE=1" "MAX_JOBS=8" "CARGO_BUILD_JOBS=16"
       "PATH=$PATH")
-    ssh -o BatchMode=yes "$FAULTS_PEER" mkdir -p "$EVOSERVE_CASES_STATE/compile-venv" "$FAULTS_PEER_RUNTIME" \
+    ssh -o BatchMode=yes "$FAULTS_PEER" mkdir -p "$HLSE_CASES_STATE/compile-venv" "$FAULTS_PEER_RUNTIME" \
       "$FAULTS_STATE-peer" < /dev/null
     # Each host's transfer calibration with NIXL's READs, on the GPU of the deployment there.
-    if ! "$FAULTS_BIN/evoserve" storage-server calibrate --reads \
-        --output "$EVOSERVE_CASES_STATE/calibration-faults.json" > "$out/calibration-$point.log" 2>&1 \
-      || ! ssh -o BatchMode=yes "$FAULTS_PEER" "${peer_env[@]}" "$FAULTS_BIN/evoserve" storage-server \
-        calibrate --reads --output "$EVOSERVE_CASES_STATE/calibration-faults.json" \
+    if ! "$FAULTS_BIN/hlse" storage-server calibrate --reads \
+        --output "$HLSE_CASES_STATE/calibration-faults.json" > "$out/calibration-$point.log" 2>&1 \
+      || ! ssh -o BatchMode=yes "$FAULTS_PEER" "${peer_env[@]}" "$FAULTS_BIN/hlse" storage-server \
+        calibrate --reads --output "$HLSE_CASES_STATE/calibration-faults.json" \
         > "$out/peer-calibration-$point.log" 2>&1 < /dev/null; then
       echo "run_point.sh: a transfer calibration failed: $out/*calibration-$point.log" >&2
       return 1
@@ -129,19 +129,19 @@ main() {
     date -u +%FT%TZ
     uname -n
     echo "commit $(git -C "$REPO" rev-parse HEAD) $(git -C "$REPO" status --short | wc -l) modified"
-    sha256sum "$FAULTS_BIN/evoserve" "$FAULTS_BIN/evoserve-eval"
+    sha256sum "$FAULTS_BIN/hlse" "$FAULTS_BIN/hlse-eval"
     echo "GPUs $CUDA_VISIBLE_DEVICES, state $FAULTS_STATE"
     uptime
     free -g
     nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv
     nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv
-    ps -eo pid,etimes,cmd | grep -E 'evoserve|sglang|vllm' | grep -v grep
+    ps -eo pid,etimes,cmd | grep -E 'hlse|sglang|vllm' | grep -v grep
   }
   peer_state() {
     ssh -o BatchMode=yes "$FAULTS_PEER" "date -u +%FT%TZ; uname -n; uptime; free -g; \
       nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv; \
       nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv; \
-      ps -eo pid,etimes,cmd | grep -E 'evoserve' | grep -v grep" < /dev/null
+      ps -eo pid,etimes,cmd | grep -E 'hlse' | grep -v grep" < /dev/null
   }
   host_state > "$out/host-start-$point.txt" 2>&1
   $remote && { echo "peer GPU $peer_gpu"; peer_state; } > "$out/peer-start-$point.txt" 2>&1
@@ -152,7 +152,7 @@ main() {
 
   cd "$REPO" || return 1
   timeout --signal=TERM --kill-after=120 "$limit" \
-    "$FAULTS_BIN/evoserve-eval" run --config "$HERE/profiles.toml" "$point" \
+    "$FAULTS_BIN/hlse-eval" run --config "$HERE/profiles.toml" "$point" \
     --output-root "$out" --launch-timeout-s 1800 > "$out/harness-$point.log" 2>&1 &
   harness=$!
 
@@ -165,7 +165,7 @@ main() {
       kill -0 "$harness" 2> /dev/null || break
       sleep 1
     done
-    ssh -o BatchMode=yes "$FAULTS_PEER" "${peer_env[@]}" "$FAULTS_BIN/evoserve" serve \
+    ssh -o BatchMode=yes "$FAULTS_PEER" "${peer_env[@]}" "$FAULTS_BIN/hlse" serve \
       "$FAULTS_WORK/packages/remote/base" > "$out/peer-$point.log" 2>&1 < /dev/null &
     peer=$!
     ssh -o BatchMode=yes "$FAULTS_PEER" "${peer_env[@]}" python3 \

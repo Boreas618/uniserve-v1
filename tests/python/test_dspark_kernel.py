@@ -37,8 +37,8 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from evoserve_testing.devices import check_cuda as checked
-from evoserve_testing.kernels import chi_square_z, u32
+from hlse_testing.devices import check_cuda as checked
+from hlse_testing.kernels import chi_square_z, u32
 
 torch = pytest.importorskip("torch")
 
@@ -277,7 +277,7 @@ def test_the_greedy_step_over_its_correction_is_the_argmax(
     )
     if parts == 1:
         cubin.launch(
-            "evoserve_markov_local_argmax",
+            "hlse_markov_local_argmax",
             (chain.rows, 1),
             256,
             (*common, (best.data_ptr(), ctypes.c_void_p), *shape),
@@ -287,7 +287,7 @@ def test_the_greedy_step_over_its_correction_is_the_argmax(
             (chain.rows, parts, 2), dtype=torch.int32, device="cuda"
         )
         cubin.launch(
-            "evoserve_markov_local_argmax_part",
+            "hlse_markov_local_argmax_part",
             (chain.rows, parts),
             256,
             (
@@ -298,7 +298,7 @@ def test_the_greedy_step_over_its_correction_is_the_argmax(
             ),
         )
         cubin.launch(
-            "evoserve_markov_reduce_parts",
+            "hlse_markov_reduce_parts",
             (chain.rows, 1),
             32,
             (
@@ -321,7 +321,7 @@ def test_the_greedy_step_over_its_correction_is_the_argmax(
 
 
 class Native(ctypes.Structure):
-    """``evoserve_dspark_markov_call`` of ``markov_argmax_sm100.cu``."""
+    """``hlse_dspark_markov_call`` of ``markov_argmax_sm100.cu``."""
 
     _fields_ = [
         ("markov_embed_ptr", ctypes.c_void_p),
@@ -356,8 +356,8 @@ def native(tmp_path_factory: pytest.TempPathFactory) -> ctypes.CDLL:
         libraries=("cuda",),
     )
     loaded = ctypes.CDLL(str(library))
-    loaded.evoserve_launch.restype = ctypes.c_int32
-    loaded.evoserve_launch.argtypes = [ctypes.POINTER(Native), ctypes.c_void_p]
+    loaded.hlse_launch.restype = ctypes.c_int32
+    loaded.hlse_launch.argtypes = [ctypes.POINTER(Native), ctypes.c_void_p]
     return loaded
 
 
@@ -397,7 +397,7 @@ def test_the_fused_greedy_step_is_the_argmax_of_the_corrected_logits(
             chain.vocabulary,
             parts,
         )
-        status = native.evoserve_launch(
+        status = native.hlse_launch(
             ctypes.byref(call), torch.cuda.current_stream().cuda_stream
         )
         torch.cuda.synchronize()
@@ -411,7 +411,7 @@ def test_the_fused_greedy_step_matches_bf16_rounded_step(
     dspark: ModuleType,
     rows: int,
 ) -> None:
-    """Fused sm_100a and fallback markov_argmax with EVOSERVE_MARKOV_ROUNDED=1
+    """Fused sm_100a and fallback markov_argmax with HLSE_MARKOV_ROUNDED=1
     match BF16 step rounding (bf16(bf16(base) + bf16(bias))) over Ergo's shard.
     """  # noqa: D205
     if torch.cuda.get_device_capability()[0] < 10:
@@ -455,19 +455,19 @@ def test_the_fused_greedy_step_matches_bf16_rounded_step(
     expected_vals, expected_idx = corrected[:, : chain.columns].max(dim=1)
     expected_tokens = expected_idx + chain.first
 
-    # 1. Fused Blackwell tcgen05 kernel with -DEVOSERVE_MARKOV_ROUNDED=1.
+    # 1. Fused Blackwell tcgen05 kernel with -DHLSE_MARKOV_ROUNDED=1.
     lib_path = compiled(
         SOURCES / "markov_argmax_sm100.cu",
         tmp_path_factory.mktemp(f"markov_argmax_sm100_bf16_{rows}"),
-        "-DEVOSERVE_MARKOV_ROUNDED=1",
+        "-DHLSE_MARKOV_ROUNDED=1",
         "-shared",
         "-Xcompiler",
         "-fPIC",
         libraries=("cuda",),
     )
     lib = ctypes.CDLL(str(lib_path))
-    lib.evoserve_launch.restype = ctypes.c_int32
-    lib.evoserve_launch.argtypes = [ctypes.POINTER(Native), ctypes.c_void_p]
+    lib.hlse_launch.restype = ctypes.c_int32
+    lib.hlse_launch.argtypes = [ctypes.POINTER(Native), ctypes.c_void_p]
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     parts = max(1, min(math.ceil(chain.columns / 128), 2 * sms, 512))
     partial = torch.empty((rows, parts, 2), dtype=torch.int32, device="cuda")
@@ -488,7 +488,7 @@ def test_the_fused_greedy_step_matches_bf16_rounded_step(
         chain.vocabulary,
         parts,
     )
-    status = lib.evoserve_launch(
+    status = lib.hlse_launch(
         ctypes.byref(call), torch.cuda.current_stream().cuda_stream
     )
     torch.cuda.synchronize()
@@ -506,19 +506,19 @@ def test_the_fused_greedy_step_matches_bf16_rounded_step(
     distinct = (top2[:, 0] - top2[:, 1]) > 1e-2
     assert torch.equal(got_tokens[distinct], expected_tokens[distinct])
 
-    # 2. Fallback cubin with -DEVOSERVE_MARKOV_ROUNDED=1 (check exact match).
+    # 2. Fallback cubin with -DHLSE_MARKOV_ROUNDED=1 (check exact match).
     if rows == 16:
         from cuda.bindings import driver
 
         cubin_path = compiled(
             SOURCES / "markov_argmax.cu",
             tmp_path_factory.mktemp("markov_argmax_bf16"),
-            "-DEVOSERVE_MARKOV_ROUNDED=1",
+            "-DHLSE_MARKOV_ROUNDED=1",
             "-cubin",
         )
         module = checked(driver.cuModuleLoadData(cubin_path.read_bytes()))
         fn = checked(
-            driver.cuModuleGetFunction(module, b"evoserve_markov_local_argmax")
+            driver.cuModuleGetFunction(module, b"hlse_markov_local_argmax")
         )
         correction = (
             operands["embed"][operands["prev"].to(torch.int64)].float()

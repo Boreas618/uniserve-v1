@@ -20,12 +20,12 @@
 //!   (`moe/dequant_experts.py`), which decodes each expert's weight tile by tile in registers with
 //!   the weight-only products' helpers (`linear/dequant/dequant_tile.py`) and accumulates in FP32.
 
-use evoserve::checkpoint::Layout;
-use evoserve::compute::{self, Arg, Constant, Grid, Source, Value, collective};
-use evoserve::kernel::{Kernel, call};
-use evoserve::mesh::Axis;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, register};
+use hlse::checkpoint::Layout;
+use hlse::compute::{self, Arg, Constant, Grid, Source, Value, collective};
+use hlse::kernel::{Kernel, call};
+use hlse::mesh::Axis;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, register};
 use layers::ops::{
     ActLinear, ActLinearArgs, DequantFusedMoe, DequantFusedMoeArgs, MX_BLOCK, Mxfp4FusedMoe,
     Mxfp4FusedMoeArgs, Mxfp4SparseExperts, Mxfp4SparseExpertsArgs, NVFP4_BLOCK, Nvfp4FusedMoe,
@@ -48,7 +48,7 @@ use crate::triton::{
 };
 
 const NVFP4_ALPHAS: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "nvfp4_alphas.py",
         "moe/nvfp4_alphas.py"
     )],
@@ -58,56 +58,56 @@ const NVFP4_ALPHAS: Source = Source::Triton {
 
 const NVFP4_GATE_UP: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "moe/nvfp4_gate_up_build.py"),
-        evoserve::kernel_file!("nvfp4_options.py", "moe/nvfp4_options.py"),
-        evoserve::kernel_file!("nvfp4_gate_up.cu", "moe/nvfp4_gate_up.cu"),
-        evoserve::kernel_file!("nvfp4_gate_up.h", "moe/nvfp4_gate_up.h"),
-        evoserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
+        hlse::kernel_file!("build.py", "moe/nvfp4_gate_up_build.py"),
+        hlse::kernel_file!("nvfp4_options.py", "moe/nvfp4_options.py"),
+        hlse::kernel_file!("nvfp4_gate_up.cu", "moe/nvfp4_gate_up.cu"),
+        hlse::kernel_file!("nvfp4_gate_up.h", "moe/nvfp4_gate_up.h"),
+        hlse::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
     ],
     module: "build",
 };
 
 const NVFP4_DOWN: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "moe/nvfp4_down_build.py"),
-        evoserve::kernel_file!("nvfp4_options.py", "moe/nvfp4_options.py"),
-        evoserve::kernel_file!("nvfp4_down.cu", "moe/nvfp4_down.cu"),
-        evoserve::kernel_file!("nvfp4_down.h", "moe/nvfp4_down.h"),
-        evoserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
+        hlse::kernel_file!("build.py", "moe/nvfp4_down_build.py"),
+        hlse::kernel_file!("nvfp4_options.py", "moe/nvfp4_options.py"),
+        hlse::kernel_file!("nvfp4_down.cu", "moe/nvfp4_down.cu"),
+        hlse::kernel_file!("nvfp4_down.h", "moe/nvfp4_down.h"),
+        hlse::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
     ],
     module: "build",
 };
 
 const MXFP8_ROWS: Source = Source::Triton {
-    files: &[evoserve::kernel_file!("mxfp8_rows.py", "moe/mxfp8_rows.py")],
+    files: &[hlse::kernel_file!("mxfp8_rows.py", "moe/mxfp8_rows.py")],
     module: "mxfp8_rows",
     kernel: "_mxfp8_rows_kernel",
 };
 
 const MXFP4_UP: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "moe/mxfp4_up_build.py"),
-        evoserve::kernel_file!("mxfp4_options.py", "moe/mxfp4_options.py"),
-        evoserve::kernel_file!("mxfp4_up.cu", "moe/mxfp4_up.cu"),
-        evoserve::kernel_file!("mxfp4_up.h", "moe/mxfp4_up.h"),
-        evoserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
+        hlse::kernel_file!("build.py", "moe/mxfp4_up_build.py"),
+        hlse::kernel_file!("mxfp4_options.py", "moe/mxfp4_options.py"),
+        hlse::kernel_file!("mxfp4_up.cu", "moe/mxfp4_up.cu"),
+        hlse::kernel_file!("mxfp4_up.h", "moe/mxfp4_up.h"),
+        hlse::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
     ],
     module: "build",
 };
 
 const MXFP4_DOWN: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "moe/mxfp4_down_build.py"),
-        evoserve::kernel_file!("mxfp4_options.py", "moe/mxfp4_options.py"),
-        evoserve::kernel_file!("mxfp4_down.cu", "moe/mxfp4_down.cu"),
-        evoserve::kernel_file!("mxfp4_down.h", "moe/mxfp4_down.h"),
-        evoserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
+        hlse::kernel_file!("build.py", "moe/mxfp4_down_build.py"),
+        hlse::kernel_file!("mxfp4_options.py", "moe/mxfp4_options.py"),
+        hlse::kernel_file!("mxfp4_down.cu", "moe/mxfp4_down.cu"),
+        hlse::kernel_file!("mxfp4_down.h", "moe/mxfp4_down.h"),
+        hlse::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
     ],
     module: "build",
 };
 
 const COMBINE_NORMED: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "combine_normed.py",
         "moe/combine_normed.py"
     )],
@@ -120,9 +120,9 @@ const MXFP8_BLOCKS: usize = 16;
 
 const DEQUANT_EXPERTS: Source = Source::Triton {
     files: &[
-        evoserve::kernel_file!("dequant_experts.py", "moe/dequant_experts.py"),
-        evoserve::kernel_file!("dequant_tile.py", "linear/dequant/dequant_tile.py"),
-        evoserve::kernel_file!("act_and_mul.py", "element/activation/act_and_mul.py"),
+        hlse::kernel_file!("dequant_experts.py", "moe/dequant_experts.py"),
+        hlse::kernel_file!("dequant_tile.py", "linear/dequant/dequant_tile.py"),
+        hlse::kernel_file!("act_and_mul.py", "element/activation/act_and_mul.py"),
     ],
     module: "dequant_experts",
     kernel: "_dequant_experts_kernel",
@@ -542,7 +542,7 @@ fn validate_mxfp4_stacks<'a>(
 }
 
 /// Encodes `hidden` (`[tokens, hidden]` BF16) to MXFP8 and sorts `routing` into `tile`-row tiles,
-/// using the 1-launch fused PDL `evoserve_sort_mxfp8_bf16` kernel when within its shared-memory
+/// using the 1-launch fused PDL `hlse_sort_mxfp8_bf16` kernel when within its shared-memory
 /// bounds.
 fn encode_and_sort_mxfp4(
     routing: &Routing<'_>,
@@ -773,7 +773,7 @@ impl Kernel<Mxfp4FusedMoe> for Mxfp4Experts {
 
 /// `mxfp4_sparse_experts`: overlaps the ungated shared expert's `relu2` activation + cuBLASLt
 /// down-projection on the forward's branch stream (`compute::start`) with `topk_sigmoid` +
-/// `evoserve_sort_mxfp8_bf16` (0 TMEM) on the main stream, joining strictly before `mxfp4_up` so
+/// `hlse_sort_mxfp8_bf16` (0 TMEM) on the main stream, joining strictly before `mxfp4_up` so
 /// 2-CTA `tcgen05` cluster GEMMs never run concurrently with another tensor-core kernel.
 struct Mxfp4SparseExpertsKernel;
 
@@ -1013,12 +1013,12 @@ fn mxfp4_cluster(tile: usize, can_cluster: bool) -> (usize, usize) {
     }
 }
 
-/// Maximum expanded routes and held experts served by the 1-launch fused `evoserve_sort_mxfp8_bf16`
+/// Maximum expanded routes and held experts served by the 1-launch fused `hlse_sort_mxfp8_bf16`
 /// kernel (`kChunk = 8192`, `local_experts <= 256` -> `<= 18.5 KiB` dynamic shared memory).
 const SORT_MXFP8_MAX_ROUTES: usize = 8192;
 const SORT_MXFP8_MAX_EXPERTS: usize = 256;
 
-/// Dynamic shared memory in bytes for `evoserve_sort_mxfp8_bf16`: odd-padded `32 x local_experts`
+/// Dynamic shared memory in bytes for `hlse_sort_mxfp8_bf16`: odd-padded `32 x local_experts`
 /// `uint16_t` warp counts (rounded up to an even element count for 4-byte alignment) plus two
 /// `int32_t[local_experts]` arrays (`totals` and `starts`).
 fn sort_mxfp8_shared_bytes(local_experts: usize) -> usize {
@@ -1032,7 +1032,7 @@ fn sort_mxfp8_shared_bytes(local_experts: usize) -> usize {
 }
 
 /// Fused 1-launch PDL routing sort + BF16 -> MXFP8 activation row encoder
-/// (`evoserve_sort_mxfp8_bf16`): block 0 sorts the routes while blocks `1..tokens` encode each
+/// (`hlse_sort_mxfp8_bf16`): block 0 sorts the routes while blocks `1..tokens` encode each
 /// live activation row in parallel on the SMs the single-block sort otherwise leaves idle.
 fn sort_and_mxfp8_bf16(
     routing: &Routing<'_>,
@@ -1061,7 +1061,7 @@ fn sort_and_mxfp8_bf16(
     let program = compute::module(
         SHARED_EXPERT,
         &[
-            ("KERNEL", Value::Text("evoserve_sort_mxfp8_bf16")),
+            ("KERNEL", Value::Text("hlse_sort_mxfp8_bf16")),
             ("SHARED", Value::from(shared)),
         ],
     )?;
@@ -1108,7 +1108,7 @@ fn encode_mxfp8(x: &Tensor, codes: &mut Tensor, scales: &mut Tensor) -> Result<(
         let program = compute::module(
             SHARED_EXPERT,
             &[
-                ("KERNEL", Value::Text("evoserve_mxfp8_rows_bf16")),
+                ("KERNEL", Value::Text("hlse_mxfp8_rows_bf16")),
                 ("SHARED", Value::from(0)),
             ],
         )?;
@@ -1197,11 +1197,11 @@ fn combine_normed_ar_grn(
                 })?;
             let region_bytes = bt_buffer.unicast.len();
             let kernel = if hidden <= 2048 {
-                "evoserve_combine_normed_bt_w8_bf16"
+                "hlse_combine_normed_bt_w8_bf16"
             } else if hidden <= 4096 {
-                "evoserve_combine_normed_bt_w16_bf16"
+                "hlse_combine_normed_bt_w16_bf16"
             } else {
-                "evoserve_combine_normed_bt_w16c2_bf16"
+                "hlse_combine_normed_bt_w16c2_bf16"
             };
             let program = compute::module(
                 SHARED_EXPERT,
@@ -1265,11 +1265,11 @@ fn combine_normed(
         && norm.strides() == [hidden, 1]
     {
         let kernel = if hidden <= 2048 {
-            "evoserve_combine_normed_w8_bf16"
+            "hlse_combine_normed_w8_bf16"
         } else if hidden <= 4096 {
-            "evoserve_combine_normed_w16_bf16"
+            "hlse_combine_normed_w16_bf16"
         } else {
-            "evoserve_combine_normed_w16c2_bf16"
+            "hlse_combine_normed_w16c2_bf16"
         };
         let program = compute::module(
             SHARED_EXPERT,

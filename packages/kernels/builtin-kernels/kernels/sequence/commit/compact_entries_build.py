@@ -1,12 +1,12 @@
 """Build module for native PDL CUDA `compact_entries`."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 VIEWS = 32
 
 KERNELS = {
-    "evoserve_compact_entries_u32": "*u32",
-    "evoserve_compact_entries_u8": "*u8",
+    "hlse_compact_entries_u32": "*u32",
+    "hlse_compact_entries_u8": "*u8",
 }
 
 

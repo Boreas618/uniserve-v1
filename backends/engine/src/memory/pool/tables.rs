@@ -44,7 +44,7 @@ use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::tables::Change;
 
-/// A table entry that names no page (`evoserve` kernels read `u32::MAX` as none).
+/// A table entry that names no page (`hlse` kernels read `u32::MAX` as none).
 pub(crate) const NO_PAGE: u32 = u32::MAX;
 
 /// The page-locked and device-staging bytes a rank's tables stage their writes in: a block

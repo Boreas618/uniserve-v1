@@ -1,10 +1,10 @@
-//! Core transformer and causal-LM built-in kernels compiled into `evoserve-builtins`.
+//! Core transformer and causal-LM built-in kernels compiled into `hlse-builtins`.
 
-use evoserve::compute::{Arg, Constant, File, Grid, Source, Value, collective};
-use evoserve::kernel::Kernel;
-use evoserve::mesh::Axis;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, base, compute, register};
+use hlse::compute::{Arg, Constant, File, Grid, Source, Value, collective};
+use hlse::kernel::Kernel;
+use hlse::mesh::Axis;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, base, compute, register};
 use layers::ops::{
     ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, AllGatherRmsNorm,
     AllGatherRmsNormArgs, AllReduce, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, AllReduceArgmax,
@@ -131,7 +131,7 @@ const COLLECTIVE_LAMPORT_BUFFER: Buffer = Buffer {
 };
 
 const EMBEDDING_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "embedding.py",
         "linear/embedding/embedding.py"
     )],
@@ -140,7 +140,7 @@ const EMBEDDING_SOURCE: Source = Source::Triton {
 };
 
 const RMS_NORM_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "rms_norm.py",
         "element/norm/rms_norm.py"
     )],
@@ -149,7 +149,7 @@ const RMS_NORM_SOURCE: Source = Source::Triton {
 };
 
 const ADD_RMS_NORM_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "add_rms_norm_inplace.py",
         "add_rms_norm_inplace.py"
     )],
@@ -158,7 +158,7 @@ const ADD_RMS_NORM_SOURCE: Source = Source::Triton {
 };
 
 const GATED_RESIDUAL_NORM_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "gated_residual_norm.py",
         "element/residual/gated_residual_norm.py"
     )],
@@ -167,7 +167,7 @@ const GATED_RESIDUAL_NORM_SOURCE: Source = Source::Triton {
 };
 
 const ACT_AND_MUL_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "act_and_mul.py",
         "element/activation/act_and_mul.py"
     )],
@@ -176,7 +176,7 @@ const ACT_AND_MUL_SOURCE: Source = Source::Triton {
 };
 
 const GATED_RMS_NORM_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "gated_rms_norm.py",
         "element/norm/gated_rms_norm.py"
     )],
@@ -184,7 +184,7 @@ const GATED_RMS_NORM_SOURCE: Source = Source::Triton {
     kernel: "_gated_rms_norm_kernel",
 };
 
-const QK_NORM_ROPE_FILES: &[File] = &[evoserve::kernel_file!(
+const QK_NORM_ROPE_FILES: &[File] = &[hlse::kernel_file!(
     "qk_norm_rope.py",
     "sequence/rope/qk_norm_rope.py"
 )];
@@ -210,7 +210,7 @@ const QK_NORM_SOURCE: Source = Source::Triton {
 };
 
 const LOGITS_GATHER_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "logits_gather.py",
         "linear/logits/logits_gather.py"
     )],
@@ -220,98 +220,98 @@ const LOGITS_GATHER_SOURCE: Source = Source::Triton {
 
 const VOCAB_UNPAD_CUDA_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("vocab_unpad_cuda.cu", "linear/logits/vocab_unpad_cuda.cu"),
-        evoserve::kernel_file!("vocab_unpad_build.py", "linear/logits/vocab_unpad_build.py"),
+        hlse::kernel_file!("vocab_unpad_cuda.cu", "linear/logits/vocab_unpad_cuda.cu"),
+        hlse::kernel_file!("vocab_unpad_build.py", "linear/logits/vocab_unpad_build.py"),
     ],
     module: "vocab_unpad_build",
 };
 
 const LOCAL_ARGMAX_CUDA_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("local_argmax_cuda.cu", "local_argmax_cuda.cu"),
-        evoserve::kernel_file!("local_argmax_build.py", "local_argmax_build.py"),
+        hlse::kernel_file!("local_argmax_cuda.cu", "local_argmax_cuda.cu"),
+        hlse::kernel_file!("local_argmax_build.py", "local_argmax_build.py"),
     ],
     module: "local_argmax_build",
 };
 
 const CAT_CUDA_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("cat_cuda.cu", "cat_cuda.cu"),
-        evoserve::kernel_file!("cat_build.py", "cat_build.py"),
+        hlse::kernel_file!("cat_cuda.cu", "cat_cuda.cu"),
+        hlse::kernel_file!("cat_build.py", "cat_build.py"),
     ],
     module: "cat_build",
 };
 
 pub(crate) const ROW_GATHER_CUDA_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("row_gather_cuda.cu", "row_gather_cuda.cu"),
-        evoserve::kernel_file!("row_gather_build.py", "row_gather_build.py"),
+        hlse::kernel_file!("row_gather_cuda.cu", "row_gather_cuda.cu"),
+        hlse::kernel_file!("row_gather_build.py", "row_gather_build.py"),
     ],
     module: "row_gather_build",
 };
 
 const RMS_NORM_CUDA_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("rms_norm_cuda.cu", "norm/rms_norm_cuda.cu"),
-        evoserve::kernel_file!("rms_norm_build.py", "norm/rms_norm_build.py"),
+        hlse::kernel_file!("rms_norm_cuda.cu", "norm/rms_norm_cuda.cu"),
+        hlse::kernel_file!("rms_norm_build.py", "norm/rms_norm_build.py"),
     ],
     module: "rms_norm_build",
 };
 
 const MXFP8_GEMM_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "linear/mxfp8/build.py"),
-        evoserve::kernel_file!("mxfp8_gemm.cu", "linear/mxfp8/mxfp8_gemm.cu"),
-        evoserve::kernel_file!("mxfp8_gemm.h", "linear/mxfp8/mxfp8_gemm.h"),
+        hlse::kernel_file!("build.py", "linear/mxfp8/build.py"),
+        hlse::kernel_file!("mxfp8_gemm.cu", "linear/mxfp8/mxfp8_gemm.cu"),
+        hlse::kernel_file!("mxfp8_gemm.h", "linear/mxfp8/mxfp8_gemm.h"),
     ],
     module: "build",
 };
 
 const ALL_REDUCE_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "collective/all_reduce_build.py"),
-        evoserve::kernel_file!("all_reduce.cu", "collective/all_reduce.cu"),
-        evoserve::kernel_file!("all_reduce.h", "collective/all_reduce.h"),
+        hlse::kernel_file!("build.py", "collective/all_reduce_build.py"),
+        hlse::kernel_file!("all_reduce.cu", "collective/all_reduce.cu"),
+        hlse::kernel_file!("all_reduce.h", "collective/all_reduce.h"),
     ],
     module: "build",
 };
 
 const VOCAB_EMBEDDING_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "collective/vocab_embedding_build.py"),
-        evoserve::kernel_file!("vocab_embedding.cu", "collective/vocab_embedding.cu"),
-        evoserve::kernel_file!("vocab_embedding.h", "collective/vocab_embedding.h"),
+        hlse::kernel_file!("build.py", "collective/vocab_embedding_build.py"),
+        hlse::kernel_file!("vocab_embedding.cu", "collective/vocab_embedding.cu"),
+        hlse::kernel_file!("vocab_embedding.h", "collective/vocab_embedding.h"),
     ],
     module: "build",
 };
 
 const ALL_REDUCE_ARGMAX_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "collective/all_reduce_argmax_build.py"),
-        evoserve::kernel_file!("all_reduce_argmax.cu", "collective/all_reduce_argmax.cu"),
-        evoserve::kernel_file!("all_reduce_argmax.h", "collective/all_reduce_argmax.h"),
-        evoserve::kernel_file!("lamport.cuh", "collective/lamport.cuh"),
+        hlse::kernel_file!("build.py", "collective/all_reduce_argmax_build.py"),
+        hlse::kernel_file!("all_reduce_argmax.cu", "collective/all_reduce_argmax.cu"),
+        hlse::kernel_file!("all_reduce_argmax.h", "collective/all_reduce_argmax.h"),
+        hlse::kernel_file!("lamport.cuh", "collective/lamport.cuh"),
     ],
     module: "build",
 };
 
 const LM_HEAD_ARGMAX_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "collective/lm_head_argmax_build.py"),
-        evoserve::kernel_file!("lm_head_argmax.cu", "collective/lm_head_argmax.cu"),
-        evoserve::kernel_file!("lm_head_argmax.h", "collective/lm_head_argmax.h"),
+        hlse::kernel_file!("build.py", "collective/lm_head_argmax_build.py"),
+        hlse::kernel_file!("lm_head_argmax.cu", "collective/lm_head_argmax.cu"),
+        hlse::kernel_file!("lm_head_argmax.h", "collective/lm_head_argmax.h"),
     ],
     module: "build",
 };
 
 const ALL_REDUCE_ADD_RMS_NORM_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "norm/all_reduce_add_rms_norm_build.py"),
-        evoserve::kernel_file!(
+        hlse::kernel_file!("build.py", "norm/all_reduce_add_rms_norm_build.py"),
+        hlse::kernel_file!(
             "all_reduce_add_rms_norm.cu",
             "norm/all_reduce_add_rms_norm.cu"
         ),
-        evoserve::kernel_file!(
+        hlse::kernel_file!(
             "all_reduce_add_rms_norm.h",
             "norm/all_reduce_add_rms_norm.h"
         ),
@@ -321,21 +321,21 @@ const ALL_REDUCE_ADD_RMS_NORM_SOURCE: Source = Source::Cuda {
 
 const ALL_GATHER_RMS_NORM_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "norm/all_gather_rms_norm_build.py"),
-        evoserve::kernel_file!("all_gather_rms_norm.cu", "norm/all_gather_rms_norm.cu"),
-        evoserve::kernel_file!("all_gather_rms_norm.h", "norm/all_gather_rms_norm.h"),
+        hlse::kernel_file!("build.py", "norm/all_gather_rms_norm_build.py"),
+        hlse::kernel_file!("all_gather_rms_norm.cu", "norm/all_gather_rms_norm.cu"),
+        hlse::kernel_file!("all_gather_rms_norm.h", "norm/all_gather_rms_norm.h"),
     ],
     module: "build",
 };
 
 const ALL_REDUCE_GATED_RESIDUAL_NORM_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "norm/all_reduce_gated_residual_norm_build.py"),
-        evoserve::kernel_file!(
+        hlse::kernel_file!("build.py", "norm/all_reduce_gated_residual_norm_build.py"),
+        hlse::kernel_file!(
             "all_reduce_gated_residual_norm.cu",
             "norm/all_reduce_gated_residual_norm.cu"
         ),
-        evoserve::kernel_file!(
+        hlse::kernel_file!(
             "all_reduce_gated_residual_norm.h",
             "norm/all_reduce_gated_residual_norm.h"
         ),
@@ -345,8 +345,8 @@ const ALL_REDUCE_GATED_RESIDUAL_NORM_SOURCE: Source = Source::Cuda {
 
 const ROTARY_CUDA_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("rotary_build.py", "sequence/rope/rotary_build.py"),
-        evoserve::kernel_file!("rotary_cuda.cu", "sequence/rope/rotary_cuda.cu"),
+        hlse::kernel_file!("rotary_build.py", "sequence/rope/rotary_build.py"),
+        hlse::kernel_file!("rotary_cuda.cu", "sequence/rope/rotary_cuda.cu"),
     ],
     module: "rotary_build",
 };
@@ -387,7 +387,7 @@ fn launch_act_and_mul(
         let program = compute::module(
             crate::moe::SHARED_EXPERT,
             &[
-                ("KERNEL", Value::Text("evoserve_relu2_bf16")),
+                ("KERNEL", Value::Text("hlse_relu2_bf16")),
                 ("SHARED", Value::from(0)),
             ],
         )?;
@@ -415,7 +415,7 @@ fn launch_act_and_mul(
         let program = compute::module(
             crate::moe::SHARED_EXPERT,
             &[
-                ("KERNEL", Value::Text("evoserve_silu_mul_bf16")),
+                ("KERNEL", Value::Text("hlse_silu_mul_bf16")),
                 ("SHARED", Value::from(0)),
             ],
         )?;
@@ -531,7 +531,7 @@ impl Kernel<Cat> for BuiltinCat {
             let tiles_per_row = total_vecs.div_ceil(256).max(1);
             let program = compute::module(
                 CAT_CUDA_SOURCE,
-                &[("KERNEL", Value::Text("evoserve_cat2_last_axis_u128"))],
+                &[("KERNEL", Value::Text("hlse_cat2_last_axis_u128"))],
             )?;
             return compute::launch(
                 &program,
@@ -557,31 +557,31 @@ impl Kernel<Cat> for BuiltinCat {
 
 pub(crate) fn row_gather_kernel(dtype: DType) -> Option<&'static str> {
     match dtype {
-        DType::U32 => Some("evoserve_row_gather_u32_u128"),
-        DType::I32 => Some("evoserve_row_gather_i32_u128"),
-        DType::I64 => Some("evoserve_row_gather_i64_u128"),
+        DType::U32 => Some("hlse_row_gather_u32_u128"),
+        DType::I32 => Some("hlse_row_gather_i32_u128"),
+        DType::I64 => Some("hlse_row_gather_i64_u128"),
         _ => None,
     }
 }
 
 pub(crate) fn batched_row_gather_kernel(dtype: DType) -> Option<&'static str> {
     match dtype {
-        DType::U32 => Some("evoserve_batched_row_gather_u32_u256"),
-        DType::I64 => Some("evoserve_batched_row_gather_i64_u256"),
+        DType::U32 => Some("hlse_batched_row_gather_u32_u256"),
+        DType::I64 => Some("hlse_batched_row_gather_i64_u256"),
         _ => None,
     }
 }
 
 pub(crate) fn elem_gather_kernel(index_dtype: DType, elem_size: usize) -> Option<&'static str> {
     match (index_dtype, elem_size) {
-        (DType::U32, 1) => Some("evoserve_elem_gather_u32_b1"),
-        (DType::U32, 2) => Some("evoserve_elem_gather_u32_b2"),
-        (DType::U32, 4) => Some("evoserve_elem_gather_u32_b4"),
-        (DType::U32, 8) => Some("evoserve_elem_gather_u32_b8"),
-        (DType::I64, 1) => Some("evoserve_elem_gather_i64_b1"),
-        (DType::I64, 2) => Some("evoserve_elem_gather_i64_b2"),
-        (DType::I64, 4) => Some("evoserve_elem_gather_i64_b4"),
-        (DType::I64, 8) => Some("evoserve_elem_gather_i64_b8"),
+        (DType::U32, 1) => Some("hlse_elem_gather_u32_b1"),
+        (DType::U32, 2) => Some("hlse_elem_gather_u32_b2"),
+        (DType::U32, 4) => Some("hlse_elem_gather_u32_b4"),
+        (DType::U32, 8) => Some("hlse_elem_gather_u32_b8"),
+        (DType::I64, 1) => Some("hlse_elem_gather_i64_b1"),
+        (DType::I64, 2) => Some("hlse_elem_gather_i64_b2"),
+        (DType::I64, 4) => Some("hlse_elem_gather_i64_b4"),
+        (DType::I64, 8) => Some("hlse_elem_gather_i64_b8"),
         _ => None,
     }
 }
@@ -772,8 +772,8 @@ impl Kernel<Mxfp8Gemm> for BuiltinMxfp8Gemm {
         };
 
         let constants: [Constant; 2] = [
-            ("EVOSERVE_OUTPUT_TYPE", Value::Text(out_type)),
-            ("EVOSERVE_OUTPUT_BYTES", Value::Integer(out_bytes)),
+            ("HLSE_OUTPUT_TYPE", Value::Text(out_type)),
+            ("HLSE_OUTPUT_BYTES", Value::Integer(out_bytes)),
         ];
         let a_row_stride = row_stride(a.codes);
         let out_row_stride = row_stride(a.out);
@@ -906,7 +906,7 @@ impl Kernel<RmsNorm> for BuiltinRmsNorm {
         {
             let program = compute::module(
                 RMS_NORM_CUDA_SOURCE,
-                &[("KERNEL", Value::Text("evoserve_rms_norm_bf16"))],
+                &[("KERNEL", Value::Text("hlse_rms_norm_bf16"))],
             )?;
             return compute::launch(
                 &program,
@@ -1047,18 +1047,18 @@ impl Kernel<GatedResidualNorm> for BuiltinGatedResidualNorm {
             // halves wave count and beats both `w32` and Triton.
             let wide_chunked = num_rows > 148;
             let kernel = match (branch, shared, columns, wide_chunked) {
-                (false, _, ..=2048, _) => "evoserve_gated_residual_norm_plain_w8_bf16",
-                (false, _, ..=4096, _) => "evoserve_gated_residual_norm_plain_w16_bf16",
-                (false, _, _, false) => "evoserve_gated_residual_norm_plain_w32_bf16",
-                (false, _, _, true) => "evoserve_gated_residual_norm_plain_w16c2_bf16",
-                (true, false, ..=2048, _) => "evoserve_gated_residual_norm_branch_w8_bf16",
-                (true, false, ..=4096, _) => "evoserve_gated_residual_norm_branch_w16_bf16",
-                (true, false, _, false) => "evoserve_gated_residual_norm_branch_w32_bf16",
-                (true, false, _, true) => "evoserve_gated_residual_norm_branch_w16c2_bf16",
-                (true, true, ..=2048, _) => "evoserve_gated_residual_norm_shared_w8_bf16",
-                (true, true, ..=4096, _) => "evoserve_gated_residual_norm_shared_w16_bf16",
-                (true, true, _, false) => "evoserve_gated_residual_norm_shared_w32_bf16",
-                (true, true, _, true) => "evoserve_gated_residual_norm_shared_w16c2_bf16",
+                (false, _, ..=2048, _) => "hlse_gated_residual_norm_plain_w8_bf16",
+                (false, _, ..=4096, _) => "hlse_gated_residual_norm_plain_w16_bf16",
+                (false, _, _, false) => "hlse_gated_residual_norm_plain_w32_bf16",
+                (false, _, _, true) => "hlse_gated_residual_norm_plain_w16c2_bf16",
+                (true, false, ..=2048, _) => "hlse_gated_residual_norm_branch_w8_bf16",
+                (true, false, ..=4096, _) => "hlse_gated_residual_norm_branch_w16_bf16",
+                (true, false, _, false) => "hlse_gated_residual_norm_branch_w32_bf16",
+                (true, false, _, true) => "hlse_gated_residual_norm_branch_w16c2_bf16",
+                (true, true, ..=2048, _) => "hlse_gated_residual_norm_shared_w8_bf16",
+                (true, true, ..=4096, _) => "hlse_gated_residual_norm_shared_w16_bf16",
+                (true, true, _, false) => "hlse_gated_residual_norm_shared_w32_bf16",
+                (true, true, _, true) => "hlse_gated_residual_norm_shared_w16c2_bf16",
             };
             let program = compute::module(RMS_NORM_CUDA_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
             let opt_read = |tensor, present: bool| match present {
@@ -1826,9 +1826,9 @@ impl Kernel<Rotary> for BuiltinRotary {
             return Ok(());
         }
         let cuda_kernel = match a.positions.dtype() {
-            DType::I32 => Some("evoserve_rotary_1d_f32_i32"),
-            DType::I64 => Some("evoserve_rotary_1d_f32_i64"),
-            DType::U32 => Some("evoserve_rotary_1d_f32_u32"),
+            DType::I32 => Some("hlse_rotary_1d_f32_i32"),
+            DType::I64 => Some("hlse_rotary_1d_f32_i64"),
+            DType::U32 => Some("hlse_rotary_1d_f32_u32"),
             _ => None,
         };
         if let Some(kernel) = cuda_kernel
@@ -2070,15 +2070,15 @@ impl Kernel<VocabUnpad> for BuiltinVocabUnpad {
             return Ok(());
         }
         let (kernel, tile_elems) = match (a.projected.dtype(), a.out.dtype()) {
-            (DType::Bf16, DType::F32) => ("evoserve_vocab_unpad_bf16_to_f32", 256 * 16),
-            (DType::F16, DType::F32) => ("evoserve_vocab_unpad_f16_to_f32", 256 * 16),
-            (DType::F32, DType::F32) => ("evoserve_vocab_unpad_f32_to_f32", 256 * 8),
-            (DType::Bf16, DType::Bf16) => ("evoserve_vocab_unpad_bf16_to_bf16", 256 * 16),
-            (DType::F16, DType::F16) => ("evoserve_vocab_unpad_f16_to_f16", 256 * 16),
-            (DType::F32, DType::Bf16) => ("evoserve_vocab_unpad_f32_to_bf16", 256 * 8),
-            (DType::F32, DType::F16) => ("evoserve_vocab_unpad_f32_to_f16", 256 * 8),
-            (DType::Bf16, DType::F16) => ("evoserve_vocab_unpad_bf16_to_f16", 256 * 16),
-            (DType::F16, DType::Bf16) => ("evoserve_vocab_unpad_f16_to_bf16", 256 * 16),
+            (DType::Bf16, DType::F32) => ("hlse_vocab_unpad_bf16_to_f32", 256 * 16),
+            (DType::F16, DType::F32) => ("hlse_vocab_unpad_f16_to_f32", 256 * 16),
+            (DType::F32, DType::F32) => ("hlse_vocab_unpad_f32_to_f32", 256 * 8),
+            (DType::Bf16, DType::Bf16) => ("hlse_vocab_unpad_bf16_to_bf16", 256 * 16),
+            (DType::F16, DType::F16) => ("hlse_vocab_unpad_f16_to_f16", 256 * 16),
+            (DType::F32, DType::Bf16) => ("hlse_vocab_unpad_f32_to_bf16", 256 * 8),
+            (DType::F32, DType::F16) => ("hlse_vocab_unpad_f32_to_f16", 256 * 8),
+            (DType::Bf16, DType::F16) => ("hlse_vocab_unpad_bf16_to_f16", 256 * 16),
+            (DType::F16, DType::Bf16) => ("hlse_vocab_unpad_f16_to_bf16", 256 * 16),
             (src, dst) => {
                 return Err(Error::new(format!(
                     "vocab_unpad: unsupported conversion {src:?} -> {dst:?}"
@@ -2187,9 +2187,9 @@ impl Kernel<LocalArgmax> for BuiltinLocalArgmax {
             return Ok(());
         }
         let kernel = match a.local_logits.dtype() {
-            DType::Bf16 => "evoserve_local_argmax_bf16",
-            DType::F16 => "evoserve_local_argmax_fp16",
-            DType::F32 => "evoserve_local_argmax_fp32",
+            DType::Bf16 => "hlse_local_argmax_bf16",
+            DType::F16 => "hlse_local_argmax_fp16",
+            DType::F32 => "hlse_local_argmax_fp32",
             other => {
                 return Err(Error::new(format!(
                     "local_argmax supports bf16/f16/f32 logits, got {}",
@@ -2223,7 +2223,7 @@ impl Kernel<ReduceArgmax> for BuiltinReduceArgmax {
         }
         let program = compute::module(
             LOCAL_ARGMAX_CUDA_SOURCE,
-            &[("KERNEL", Value::Text("evoserve_reduce_argmax"))],
+            &[("KERNEL", Value::Text("hlse_reduce_argmax"))],
         )?;
         compute::launch(
             &program,

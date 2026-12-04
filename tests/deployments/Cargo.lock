@@ -55,7 +55,7 @@ dependencies = [
 name = "arrival"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "serde",
 ]
 
@@ -141,7 +141,7 @@ checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 name = "cache-aware"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -166,7 +166,7 @@ version = "2.0.0"
 dependencies = [
  "actson",
  "base64",
- "evoserve",
+ "hlse",
  "indexmap 2.14.0",
  "jsonschema",
  "minijinja",
@@ -195,14 +195,14 @@ dependencies = [
 name = "chunk"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
 name = "chunked-gated-delta"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
 ]
 
@@ -210,14 +210,14 @@ dependencies = [
 name = "chunked-prefill"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
 name = "chunked-rms-norm"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
 ]
 
@@ -312,7 +312,7 @@ name = "deadline"
 version = "2.0.0"
 dependencies = [
  "arrival",
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -320,7 +320,7 @@ name = "deepseek-v41"
 version = "2.0.0"
 dependencies = [
  "chat",
- "evoserve",
+ "hlse",
  "layers",
  "serde",
  "serde_json",
@@ -331,7 +331,7 @@ name = "deepseek-v41-flash"
 version = "2.0.0"
 dependencies = [
  "deepseek-v41",
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -339,7 +339,7 @@ name = "deployment-cache-aware"
 version = "2.0.0"
 dependencies = [
  "cache-aware",
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -347,7 +347,7 @@ name = "deployment-chunked-prefill"
 version = "2.0.0"
 dependencies = [
  "chunked-prefill",
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -355,7 +355,7 @@ name = "deployment-deadline"
 version = "2.0.0"
 dependencies = [
  "deadline",
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -363,14 +363,14 @@ name = "deployment-disaggregation"
 version = "2.0.0"
 dependencies = [
  "disaggregation",
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
 name = "deployment-handler-trap"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -378,8 +378,8 @@ name = "deployment-hierarchical"
 version = "2.0.0"
 dependencies = [
  "arrival",
- "evoserve",
  "hierarchical",
+ "hlse",
  "shortest-first",
 ]
 
@@ -387,7 +387,7 @@ dependencies = [
 name = "deployment-minimax-h3"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "minimax-h3",
 ]
 
@@ -396,7 +396,7 @@ name = "deployment-pd-schedule"
 version = "2.0.0"
 dependencies = [
  "chunk",
- "evoserve",
+ "hlse",
  "pd-schedule",
 ]
 
@@ -404,7 +404,7 @@ dependencies = [
 name = "deployment-prefill-share"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "prefill-share",
 ]
 
@@ -412,7 +412,7 @@ dependencies = [
 name = "deployment-priority"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "priority",
 ]
 
@@ -420,7 +420,7 @@ dependencies = [
 name = "deployment-qwen3"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "qwen3",
 ]
 
@@ -429,7 +429,7 @@ name = "deployment-qwen3-chunked-norm"
 version = "2.0.0"
 dependencies = [
  "chunked-rms-norm",
- "evoserve",
+ "hlse",
  "qwen3",
 ]
 
@@ -437,7 +437,7 @@ dependencies = [
 name = "deployment-qwen3-echo"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "openai",
  "qwen3",
  "serde_json",
@@ -447,7 +447,7 @@ dependencies = [
 name = "deployment-qwen3-mock"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "mock",
  "qwen3",
 ]
@@ -456,7 +456,7 @@ dependencies = [
 name = "deployment-qwen3-successor"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "qwen3",
 ]
 
@@ -464,7 +464,7 @@ dependencies = [
 name = "deployment-qwen3-trap"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "qwen3",
 ]
 
@@ -472,7 +472,7 @@ dependencies = [
 name = "deployment-qwen36"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "qwen36",
 ]
 
@@ -481,7 +481,7 @@ name = "deployment-qwen36-chunked-delta"
 version = "2.0.0"
 dependencies = [
  "chunked-gated-delta",
- "evoserve",
+ "hlse",
  "qwen36",
 ]
 
@@ -489,8 +489,8 @@ dependencies = [
 name = "deployment-qwen36-f16"
 version = "2.0.0"
 dependencies = [
- "evoserve",
  "f16-weights",
+ "hlse",
  "qwen36",
 ]
 
@@ -498,7 +498,7 @@ dependencies = [
 name = "deployment-qwen36-mock"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "mock",
  "qwen36",
 ]
@@ -507,7 +507,7 @@ dependencies = [
 name = "deployment-qwen36-trap"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "qwen36",
 ]
 
@@ -515,7 +515,7 @@ dependencies = [
 name = "deployment-qwen4-exp"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "qwen4-exp",
 ]
 
@@ -523,7 +523,7 @@ dependencies = [
 name = "deployment-reclaim"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "reclaim",
 ]
 
@@ -531,7 +531,7 @@ dependencies = [
 name = "deployment-shortest-first"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "shortest-first",
 ]
 
@@ -539,7 +539,7 @@ dependencies = [
 name = "deployment-speculation"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "speculation",
 ]
 
@@ -547,14 +547,14 @@ dependencies = [
 name = "deployment-starvation"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
 name = "deployment-trial-failures"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "trial",
 ]
 
@@ -562,7 +562,7 @@ dependencies = [
 name = "deployment-trial-relaunch"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "trial",
 ]
 
@@ -590,7 +590,7 @@ dependencies = [
 name = "disaggregation"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -637,7 +637,7 @@ name = "ergo"
 version = "2.0.0"
 dependencies = [
  "chat",
- "evoserve",
+ "hlse",
  "layers",
  "serde",
  "serde_json",
@@ -648,57 +648,14 @@ name = "ergo-tep8"
 version = "2.0.0"
 dependencies = [
  "ergo",
- "evoserve",
-]
-
-[[package]]
-name = "evoserve"
-version = "2.0.0"
-dependencies = [
- "evoserve-core",
- "evoserve-identity",
- "evoserve-macros",
- "float8",
- "getrandom",
- "half",
- "postcard",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "evoserve-core"
-version = "2.0.0"
-dependencies = [
- "verus_builtin",
- "verus_builtin_macros",
- "vstd",
-]
-
-[[package]]
-name = "evoserve-identity"
-version = "2.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "sha2",
- "syn",
-]
-
-[[package]]
-name = "evoserve-macros"
-version = "2.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
+ "hlse",
 ]
 
 [[package]]
 name = "f16-weights"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
 ]
 
@@ -847,8 +804,51 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 name = "hierarchical"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "serde",
+]
+
+[[package]]
+name = "hlse"
+version = "2.0.0"
+dependencies = [
+ "float8",
+ "getrandom",
+ "half",
+ "hlse-core",
+ "hlse-identity",
+ "hlse-macros",
+ "postcard",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "hlse-core"
+version = "2.0.0"
+dependencies = [
+ "verus_builtin",
+ "verus_builtin_macros",
+ "vstd",
+]
+
+[[package]]
+name = "hlse-identity"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "sha2",
+ "syn",
+]
+
+[[package]]
+name = "hlse-macros"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]
@@ -980,7 +980,7 @@ dependencies = [
 name = "layers"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "serde",
  "serde_json",
 ]
@@ -1050,7 +1050,7 @@ dependencies = [
 name = "minimax-h3"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
  "qwen3-vl",
  "serde",
@@ -1062,7 +1062,7 @@ dependencies = [
 name = "mock"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
 ]
 
@@ -1160,7 +1160,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 name = "openai"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "serde",
  "serde_json",
 ]
@@ -1198,7 +1198,7 @@ dependencies = [
 name = "pd-schedule"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -1235,14 +1235,14 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 name = "prefill-share"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
 name = "priority"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -1268,7 +1268,7 @@ name = "qwen3"
 version = "2.0.0"
 dependencies = [
  "chat",
- "evoserve",
+ "hlse",
  "layers",
  "serde",
 ]
@@ -1278,7 +1278,7 @@ name = "qwen3-vl"
 version = "2.0.0"
 dependencies = [
  "chat",
- "evoserve",
+ "hlse",
  "layers",
  "serde",
  "serde_json",
@@ -1289,7 +1289,7 @@ dependencies = [
 name = "qwen36"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
  "qwen3-vl",
  "serde",
@@ -1299,7 +1299,7 @@ dependencies = [
 name = "qwen4-exp"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
  "layers",
  "qwen3-vl",
  "serde",
@@ -1315,7 +1315,7 @@ checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 name = "reclaim"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -1537,7 +1537,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 name = "shortest-first"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -1567,7 +1567,7 @@ dependencies = [
 name = "speculation"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]
@@ -1717,7 +1717,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 name = "trial"
 version = "2.0.0"
 dependencies = [
- "evoserve",
+ "hlse",
 ]
 
 [[package]]

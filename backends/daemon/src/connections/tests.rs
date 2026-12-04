@@ -65,7 +65,7 @@ async fn read_all(client: &mut UnixStream) -> Vec<u8> {
 }
 
 /// Loopback end-to-end test: raw HTTP/1.1 bytes arrive on a real TCP socket, cross the
-/// daemon's `ConnectionManager` and the `evoserve_core::Connections` machine, and receive a
+/// daemon's `ConnectionManager` and the `hlse_core::Connections` machine, and receive a
 /// byte-stream response without Axum or in-daemon HTTP parsing.
 #[tokio::test]
 async fn tcp_loopback_roundtrips_through_the_connections_machine() {

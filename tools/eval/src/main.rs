@@ -1,4 +1,4 @@
-//! `evoserve-eval`: measures a serving system through its public HTTP
+//! `hlse-eval`: measures a serving system through its public HTTP
 //! interface.
 //!
 //! `run` measures the points a profile (`--config`, which the caller composes at
@@ -7,7 +7,7 @@
 //! `check-faults` and `check-stop` compute the heavy cases' passes from bundles,
 //! and `check-case` the bar under every case study.
 //!
-//! `run` holds the host's measurement lock, the file `EVOSERVE_MEASURE_LOCK`
+//! `run` holds the host's measurement lock, the file `HLSE_MEASURE_LOCK`
 //! names, for the whole selection: one lock every benchmark launcher of the host
 //! takes, so no two servers or harnesses measure on it at once.
 
@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 
 #[derive(Parser)]
 #[command(
-    name = "evoserve-eval",
+    name = "hlse-eval",
     about = "Measures a serving system through its public HTTP interface"
 )]
 struct Cli {
@@ -180,14 +180,14 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("evoserve-eval: {error}");
+            eprintln!("hlse-eval: {error}");
             return ExitCode::from(1);
         }
     };
     match runtime.block_on(dispatch(cli.command)) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("evoserve-eval: {error:#}");
+            eprintln!("hlse-eval: {error:#}");
             ExitCode::from(1)
         }
     }
@@ -289,7 +289,7 @@ async fn dispatch(command: Command) -> Result<ExitCode> {
                 })
             }
             Err(error) => {
-                eprintln!("evoserve-eval compare: {error:#}");
+                eprintln!("hlse-eval compare: {error:#}");
                 Ok(ExitCode::from(1))
             }
         },
@@ -353,7 +353,7 @@ async fn dispatch(command: Command) -> Result<ExitCode> {
             let mut report = match case::case_report(&run, &options) {
                 Ok(report) => report,
                 Err(error) => {
-                    eprintln!("evoserve-eval check-case: {error:#}");
+                    eprintln!("hlse-eval check-case: {error:#}");
                     return Ok(ExitCode::from(1));
                 }
             };
@@ -427,7 +427,7 @@ fn report(
     let report = match computed {
         Ok(report) => report,
         Err(error) => {
-            eprintln!("evoserve-eval {name}: {error:#}");
+            eprintln!("hlse-eval {name}: {error:#}");
             return Ok(ExitCode::from(1));
         }
     };
@@ -444,11 +444,11 @@ fn report(
 
 /// The variable naming the host's measurement lock: the one lock every
 /// benchmark launcher of the host takes, the evaluator included.
-const MEASURE_LOCK: &str = "EVOSERVE_MEASURE_LOCK";
+const MEASURE_LOCK: &str = "HLSE_MEASURE_LOCK";
 
 /// The host's measurement lock, held while a selection runs, so no other
 /// launcher's server or harness runs on the host meanwhile: an exclusive
-/// flock(2) of the file `EVOSERVE_MEASURE_LOCK` names. A launcher that holds the
+/// flock(2) of the file `HLSE_MEASURE_LOCK` names. A launcher that holds the
 /// lock and runs the evaluator under it passes its descriptor down (as `flock
 /// FILE command` and `exec 9>FILE; flock 9` do): the lock is then taken through
 /// that inherited descriptor, whose open file already holds it. Otherwise the
@@ -667,7 +667,7 @@ async fn run(
             launch_record["checkpoint"] = match identified {
                 Ok(identity) => identity,
                 Err(error) => {
-                    eprintln!("evoserve-eval: the served checkpoint is not identified: {error:#}");
+                    eprintln!("hlse-eval: the served checkpoint is not identified: {error:#}");
                     json!({"error": format!("{error:#}")})
                 }
             };

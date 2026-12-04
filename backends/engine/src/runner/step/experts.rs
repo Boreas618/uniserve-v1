@@ -511,7 +511,7 @@ pub(crate) fn step_parts(entered: &[(u32, u32)]) -> u32 {
 }
 
 /// The package's gather of `bytes` bytes of every member, in member order
-/// (`EvoserveGroup::all_gather`).
+/// (`HlseGroup::all_gather`).
 unsafe extern "C" fn all_gather(
     handle: *mut c_void,
     mine: *const c_void,
@@ -547,7 +547,7 @@ unsafe extern "C" fn all_gather(
     0
 }
 
-/// Returns once every member has called it (`EvoserveGroup::barrier`).
+/// Returns once every member has called it (`HlseGroup::barrier`).
 unsafe extern "C" fn barrier(handle: *mut c_void) -> i32 {
     // SAFETY: `handle` is the host group the member holds for the transport's life.
     let group = unsafe { &*handle.cast::<HostGroup>() };

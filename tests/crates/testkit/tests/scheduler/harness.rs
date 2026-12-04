@@ -920,7 +920,7 @@ pub(crate) fn media_request(id: u64, steps: u32) -> proto::request::MediaRequest
         request_id: RequestId(id),
         trace: 0,
         priority: 0,
-        media: evoserve::request::Media {
+        media: hlse::request::Media {
             width: 64,
             height: 64,
             frames: 8,
@@ -929,7 +929,7 @@ pub(crate) fn media_request(id: u64, steps: u32) -> proto::request::MediaRequest
             steps,
             units: 1,
             prompt: vec![1, 2, 3],
-            ..evoserve::request::Media::default()
+            ..hlse::request::Media::default()
         },
         cache: proto::request::CachePolicy::default(),
         containers: Vec::new(),

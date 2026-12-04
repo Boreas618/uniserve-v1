@@ -19,10 +19,10 @@
 
 use std::cell::OnceCell;
 
-use evoserve::checkpoint::Selection;
-use evoserve::compute::Started;
-use evoserve::model::Proposal;
-use evoserve::progress::{Acceptance, Rule};
+use hlse::checkpoint::Selection;
+use hlse::compute::Started;
+use hlse::model::Proposal;
+use hlse::progress::{Acceptance, Rule};
 use layers::nn::dspark::Markov;
 use layers::nn::{Embedding, RmsNorm};
 use layers::ops::{KvWrite, KvWriteArgs};
@@ -165,7 +165,7 @@ impl DraftAttention {
             .forward_quantized(x_codes, x_scales, 1, DType::Bf16)?;
         let mut qr_codes = Tensor::temporary(&[tokens, self.q_lora_rank], DType::Fp8);
         let swizzle_qr_scales = tokens > 16
-            && evoserve::compute::properties()?.capability >= (10, 0)
+            && hlse::compute::properties()?.capability >= (10, 0)
             && self.q_lora_rank == 1280
             && dim == 512
             && rotation.freq.len() == 32
@@ -330,7 +330,7 @@ impl DraftBlock {
         draft_plane: &Tensor,
         rope: &Rope,
     ) -> Result<DraftOut> {
-        let sm100 = evoserve::compute::properties()?.capability >= (10, 0);
+        let sm100 = hlse::compute::properties()?.capability >= (10, 0);
         let swizzle_wq_kv =
             sm100 && h.len() > 16 && h.width().is_multiple_of(32) && self.attn.wq_kv.is_fp8();
         let mut attn_spread = streams.spread(&self.attn_connection, &h)?;
@@ -676,7 +676,7 @@ impl Dspark {
         if !self.main_proj.is_fp8()
             || self.hc_mult != 4
             || !hidden.is_multiple_of(1024)
-            || evoserve::compute::properties()?.capability < (10, 0)
+            || hlse::compute::properties()?.capability < (10, 0)
         {
             return Ok(None);
         }
@@ -792,7 +792,7 @@ impl Dspark {
         drop(key);
 
         let (_, present) = drafter.split();
-        let lent = evoserve::context::pages(present, 0, PLANE_FIELDS[0])?;
+        let lent = hlse::context::pages(present, 0, PLANE_FIELDS[0])?;
         let (mut draft_plane, draft_tables, draft_slots) = (lent.blocks, lent.tables, lent.slots);
         let page_size = draft_plane.shape()[1];
 

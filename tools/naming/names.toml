@@ -100,7 +100,7 @@ area = "tools"
 from = "tools/cases/memory-shifting/sample_metrics.py"
 to = "tools/cases/unified-memory/scrape_metrics.py"
 
-# source: 该案例比较的核心机制是 SGLang unified memory 与 EvoServe arena 的内存共享，名称点明比较对象；hybrid-kv-cache 是
+# source: 该案例比较的核心机制是 SGLang unified memory 与 HLSE arena 的内存共享，名称点明比较对象；hybrid-kv-cache 是
 # vLLM 的另一实现，非本案参照。
 [[move]]
 id = "a-tools-tools-cases-memory-shifting"
@@ -892,7 +892,7 @@ paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backen
 id = "a-ledger-access-rearrange"
 same_as = "a-ledger-input-rearrange"
 
-# The PermissionMap's type and its re-export `evoserve_core::Term`, which the registry and the
+# The PermissionMap's type and its re-export `hlse_core::Term`, which the registry and the
 # engine's package host use.
 # source: 词根已定为 Lifetime（RustBelt）。
 [[rename]]
@@ -969,7 +969,7 @@ from = "admitting"
 to = "binding"
 when = "call"
 impl = ["Request"]
-paths = ["sdk/evoserve/**", "packages/**", "tests/**"]
+paths = ["sdk/hlse/**", "packages/**", "tests/**"]
 
 # source: Linux file->private_data 是驱动在多次调用之间保存的每连接状态，与“为下一次调用保留协议状态”一致；Mach continuation
 # 指线程恢复函数，含义更宽。
@@ -980,7 +980,7 @@ from = "keeping"
 to = "with_private_data"
 when = "call"
 impl = ["Response"]
-paths = ["sdk/evoserve/**", "packages/**", "tests/**"]
+paths = ["sdk/hlse/**", "packages/**", "tests/**"]
 
 # source: 投机解码文献（Leviathan 等）统一称 acceptance rate，按深度给出即一组 rates；vLLM 的 per-position 是统计日志名而非 API。
 [[rename]]
@@ -988,7 +988,7 @@ id = "a-sdk-checkpoint-acceptance"
 area = "sdk"
 from = "checkpoint_acceptance"
 to = "checkpoint_acceptance_rates"
-paths = ["packages/models/**", "sdk/evoserve/**", "backends/engine/**"]
+paths = ["packages/models/**", "sdk/hlse/**", "backends/engine/**"]
 
 # source: vLLM v1 allocate_slots 的 num_lookahead_tokens 正是“超过已提交位置、本步写入的位置数”；lookahead_slots 是 v0
 # 旧称。
@@ -1079,10 +1079,10 @@ paths = ["**"]
 # source: SGLang 的 speculative_num_draft_tokens 是验证树中每请求的 token
 # 数且带父指针，与本定义（含根、按父链回溯）最贴合；TensorRT-LLM 的 decoding tokens 同义但不带树结构语境。
 [[rename]]
-id = "a-packages-evoserve-history"
+id = "a-packages-hlse-history"
 area = "packages"
-from = "EVOSERVE_HISTORY"
-to = "EVOSERVE_DRAFT_TOKENS"
+from = "HLSE_HISTORY"
+to = "HLSE_DRAFT_TOKENS"
 paths = ["**"]
 
 # source: 原名已遵循 TLA+ Toolbox 的 MC 模型模块约定；MCArena 是 Examples 仓库的变体。
@@ -1565,7 +1565,7 @@ when = "call"
 impl = ["Brand"]
 receivers = ["brand", "host", "guest"]
 owners = ["Brand"]
-paths = ["core/src/policy.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/src/permission_map/machine.rs", "sdk/evoserve/src/schedule.rs", "sdk/evoserve/src/wire/interface.rs", "sdk/evoserve/macros/src/lib.rs", "packages/schedules/hierarchical/**", "tests/crates/evoserve-testing/**", "backends/engine/src/scheduler/package.rs", "backends/engine/src/process/router.rs", "backends/registry/tests/**"]
+paths = ["core/src/policy.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/src/permission_map/machine.rs", "sdk/hlse/src/schedule.rs", "sdk/hlse/src/wire/interface.rs", "sdk/hlse/macros/src/lib.rs", "packages/schedules/hierarchical/**", "tests/crates/hlse-testing/**", "backends/engine/src/scheduler/package.rs", "backends/engine/src/process/router.rs", "backends/registry/tests/**"]
 
 # source: 把品牌索引转回整数正是 indexing 的 Index::integer()，unbrand 只是复合造词。
 [[rename]]
@@ -1577,7 +1577,7 @@ when = "call"
 impl = ["Brand"]
 receivers = ["brand", "host", "guest"]
 owners = ["Brand"]
-paths = ["core/src/policy.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/src/permission_map/machine.rs", "sdk/evoserve/src/schedule.rs", "sdk/evoserve/src/wire/interface.rs", "sdk/evoserve/macros/src/lib.rs", "packages/schedules/hierarchical/**", "tests/crates/evoserve-testing/**", "backends/engine/src/scheduler/package.rs", "backends/engine/src/process/router.rs", "backends/registry/tests/**"]
+paths = ["core/src/policy.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/src/permission_map/machine.rs", "sdk/hlse/src/schedule.rs", "sdk/hlse/src/wire/interface.rs", "sdk/hlse/macros/src/lib.rs", "packages/schedules/hierarchical/**", "tests/crates/hlse-testing/**", "backends/engine/src/scheduler/package.rs", "backends/engine/src/process/router.rs", "backends/registry/tests/**"]
 
 # source: 就绪请求即 Linux 可运行任务，runnable 比 ready 更准确地表示可被调度执行。
 [[rename]]
@@ -2175,7 +2175,7 @@ id = "a-b-arena-migrate"
 area = "arena"
 from = "MIGRATE"
 to = "COMPACT"
-paths = ["sdk/evoserve/**", "backends/registry/**", "backends/engine/**", "packages/allocators/**", "tests/crates/**"]
+paths = ["sdk/hlse/**", "backends/registry/**", "backends/engine/**", "packages/allocators/**", "tests/crates/**"]
 
 # source: 分配器从宿主读取内存区域与已被占用的页，恰如 Linux 页分配器从 memblock.memory/reserved 初始化，extent_hooks
 # 方向相反（分配器向提供者要内存）。
@@ -2194,7 +2194,7 @@ from = "arenas"
 to = "memory"
 when = "call"
 impl = ["AllocatorHostObject", "Memblock"]
-paths = ["sdk/evoserve/src/objects.rs", "sdk/evoserve/src/base.rs", "tests/crates/evoserve-testing/**", "tests/crates/testkit/**"]
+paths = ["sdk/hlse/src/objects.rs", "sdk/hlse/src/base.rs", "tests/crates/hlse-testing/**", "tests/crates/testkit/**"]
 
 # source: 测试基座声明一个内存区域正是 memblock_add 的语义，arenas.create 是创建分配器 arena 而非声明内存。
 [[rename]]
@@ -2204,7 +2204,7 @@ from = "arena"
 to = "memblock_add"
 when = "call"
 impl = ["Base"]
-paths = ["tests/crates/evoserve-testing/**", "packages/allocators/**", "tests/crates/testkit/tests/arena/**"]
+paths = ["tests/crates/hlse-testing/**", "packages/allocators/**", "tests/crates/testkit/tests/arena/**"]
 
 # source: 脚本把 trace 行转成评测数据集行，对应 vLLM benchmarks 的 dataset 概念；sample_requests 指随机采样，而本脚本是确定性转换。
 [[rename]]
@@ -2232,7 +2232,7 @@ paths = ["tools/cases/**"]
 id = "a-tools-provenance"
 name = "provenance"
 
-# source: 该案例比较的核心机制是 SGLang unified memory 与 EvoServe arena 的内存共享，名称点明比较对象；hybrid-kv-cache 是
+# source: 该案例比较的核心机制是 SGLang unified memory 与 HLSE arena 的内存共享，名称点明比较对象；hybrid-kv-cache 是
 # vLLM 的另一实现，非本案参照。
 [[rename]]
 id = "a-tools-tools-cases-memory-shifting"
@@ -2267,10 +2267,10 @@ paths = ["tools/cases/dual-batch-overlap/**"]
 
 # source: 目录主要保存测量状态，systemd 的 STATE_DIRECTORY 含义最接近；TMPDIR 暗示可随时丢弃。
 [[rename]]
-id = "a-tools-evoserve-microbatches-work"
+id = "a-tools-hlse-microbatches-work"
 area = "tools"
-from = "EVOSERVE_MICROBATCHES_WORK"
-to = "EVOSERVE_MICROBATCHES_STATE_DIRECTORY"
+from = "HLSE_MICROBATCHES_WORK"
+to = "HLSE_MICROBATCHES_STATE_DIRECTORY"
 paths = ["**"]
 
 # source: 以 CUDA 标准环境变量指定参与的两块 GPU 最直观；NVIDIA_VISIBLE_DEVICES 属容器工具链。
@@ -2981,7 +2981,7 @@ from = "BeyondRoom"
 to = "Later"
 paths = ["**"]
 
-# The module and its re-export `evoserve::decision` (the file moves to `core/src/policy.rs`).
+# The module and its re-export `hlse::decision` (the file moves to `core/src/policy.rs`).
 # source: 插件决定、核心执行的边界正是 Hydra 的策略/机制分离，brand 只是实现手段。
 [[rename]]
 id = "a-core-mod-decision"
@@ -3227,7 +3227,7 @@ when = "call"
 impl = ["Checkpoint"]
 receivers = ["checkpoint"]
 owners = ["Checkpoint"]
-paths = ["packages/models/**", "sdk/evoserve/**", "backends/engine/**"]
+paths = ["packages/models/**", "sdk/hlse/**", "backends/engine/**"]
 
 # source: POSIX execve 规定未设 FD_CLOEXEC 的描述符以原编号被继承，与本函数完全一致；pass_fds 来自 Python，adddup2 是 spawn
 # 的机制名。
@@ -3861,7 +3861,7 @@ from = "options"
 to = "scheduler_config"
 by = "claude"
 when = "call"
-paths = ["sdk/evoserve/src/schedule.rs"]
+paths = ["sdk/hlse/src/schedule.rs"]
 
 # source: 调度读取的服务选项即 vLLM 的 SchedulerConfig（vllm/config.py）；options 是普通英语词。
 [[rename]]
@@ -3882,7 +3882,7 @@ area = "sdk"
 from = "Answer"
 to = "Reply"
 by = "claude"
-paths = ["sdk/evoserve/**"]
+paths = ["sdk/hlse/**"]
 
 # source: 从候选表中取出该位置的 pick 并留下空位，正是 Rust std Option::take 的语义；picked 只是过去分词。
 [[rename]]
@@ -3892,7 +3892,7 @@ from = "picked"
 to = "take"
 by = "claude"
 when = "call"
-paths = ["sdk/evoserve/**"]
+paths = ["sdk/hlse/**"]
 
 # The engine interface's message (sdk/proto/src/request.proto) and every Rust
 # use of it; prost names the `FromEngine.kind` variant after the field, so the
@@ -4303,7 +4303,7 @@ replace = "child::Result::\\1"
 id = "v-lend"
 area = "vocabulary"
 paths = ["backends/registry/src/mount_table.rs"]
-pattern = "(use evoserve_core::permission_map::\\{)(?!\\s*self,)(\\s*)"
+pattern = "(use hlse_core::permission_map::\\{)(?!\\s*self,)(\\s*)"
 replace = "\\1\\2self, "
 
 [[literal]]

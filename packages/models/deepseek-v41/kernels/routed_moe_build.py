@@ -5,12 +5,12 @@ The route kernels, GEMM1 and the pipelined GEMM2 adapted from sgl-nvidia-mega
 `routed_gemm2_pipe.cu`), each its own translation unit as upstream compiles
 them, linked with their host launcher (`routed_moe_sm100.cu`, which encodes
 the tensor maps with `cuTensorMapEncodeTiled`) into one `cuda.native` module
-whose `evoserve_launch` runs the three launches.
+whose `hlse_launch` runs the three launches.
 """
 
 import json
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 SOURCES = (
     "routed_moe_sm100.cu",
@@ -39,7 +39,7 @@ def compile(request):
     ]
     cuda.native(request, units, libraries=["cuda"])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "codes_ptr": "*u8",
             "scales_ptr": "*u8",

@@ -11,7 +11,7 @@
 //! thread over two given connections and a [`Start`], the function that
 //! builds the started epoch ([`Engine`]): the process's loads
 //! ranks, a test's builds fakes. The process itself is the `engine` command of
-//! the `evoserve` executable ([`command`]), which a node's daemon starts from its
+//! the `hlse` executable ([`command`]), which a node's daemon starts from its
 //! own image.
 //!
 //! ## The modules, by the thread that runs them
@@ -56,7 +56,7 @@ pub use scheduler::Error;
 /// axis's group.
 #[derive(Clone)]
 pub(crate) struct Partitioning {
-    pub(crate) axes: Vec<evoserve::mesh::Axis>,
+    pub(crate) axes: Vec<hlse::mesh::Axis>,
     pub(crate) members: Vec<ops::Member>,
 }
 
@@ -83,7 +83,7 @@ mod sampling {
     use tensor::Tensor;
 
     /// What a step lends the `sample` operator's kernel of its rows
-    /// (`evoserve::sampling::Sampling`, in whose field order the host lends them): every row's
+    /// (`hlse::sampling::Sampling`, in whose field order the host lends them): every row's
     /// sampling parameters and the state of the slot it continues, the draws of a sampled step,
     /// the tokens each row counts besides its slot's, and the validity a sampled step writes.
     pub struct Sampling {
@@ -112,7 +112,7 @@ mod sampling {
         /// U32, and their log-probabilities and ranks, written.
         pub successors: Option<[Tensor; 3]>,
         /// A strided step's token ids, `[requests, stride]` U32, the tree whose path to each token
-        /// its penalties count (`evoserve::sampling::Sampling::inputs`); `None` for a step of
+        /// its penalties count (`hlse::sampling::Sampling::inputs`); `None` for a step of
         /// stride one or a packed step.
         pub inputs: Option<Tensor>,
         /// Each of those tokens' parent among its request's tokens, `[requests, stride]` I32;
@@ -120,7 +120,7 @@ mod sampling {
         pub parents: Option<Tensor>,
     }
 
-    /// The scores of a step's chosen tokens (`evoserve::sampling::Sampling`): `[rows]` F32
+    /// The scores of a step's chosen tokens (`hlse::sampling::Sampling`): `[rows]` F32
     /// log-probabilities and `[rows]` I32 ranks, and for a step that reports candidates each row's
     /// most likely `[rows, candidates]` F32 log-probabilities and U32 tokens, all written.
     pub struct Scores {

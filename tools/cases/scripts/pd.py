@@ -1,7 +1,7 @@
 """Case 2's baselines: a static prefill/decode split of vLLM or SGLang.
 
 The protocol is ../shape/protocol.md: six TP1 instances over the two hosts of
-EVOSERVE_HOSTS behind the system's own proxy or router.
+HLSE_HOSTS behind the system's own proxy or router.
 
 `serve STATE` starts the split of STATE/config.json (`system`, `prefill` k,
 `port` of the proxy): prefill instances on the GPUs in the order the primary

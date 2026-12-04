@@ -5,11 +5,11 @@ its dynamic shared memory, which the launch sizes from the step's shape
 (`moe.rs`).
 """
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 #: Each kernel's warps and parameter list, in its order.
 KERNELS = {
-    "evoserve_routes_up_gate_bf16": (
+    "hlse_routes_up_gate_bf16": (
         8,
         {
             "hidden": "*bf16",
@@ -24,7 +24,7 @@ KERNELS = {
             "held_experts": "i32",
         },
     ),
-    "evoserve_routes_down_bf16": (
+    "hlse_routes_down_bf16": (
         8,
         {
             "gated": "*bf16",
@@ -40,7 +40,7 @@ KERNELS = {
             "held_experts": "i32",
         },
     ),
-    "evoserve_routes_down_shared_bf16": (
+    "hlse_routes_down_shared_bf16": (
         8,
         {
             "gated": "*bf16",
@@ -69,8 +69,8 @@ KERNELS = {
 
 # The FP16 first and second products take the BF16 ones' parameters in FP16.
 for _element in ("up_gate", "down"):
-    _warps, _signature = KERNELS[f"evoserve_routes_{_element}_bf16"]
-    KERNELS[f"evoserve_routes_{_element}_f16"] = (
+    _warps, _signature = KERNELS[f"hlse_routes_{_element}_bf16"]
+    KERNELS[f"hlse_routes_{_element}_f16"] = (
         _warps,
         {
             name: "*fp16" if kind == "*bf16" else kind

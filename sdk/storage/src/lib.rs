@@ -2,7 +2,7 @@
 //! the storage whose contents outlive it.
 //!
 //! Each deployment runs one Storage Server on each of its nodes
-//! (`evoserve storage-server`, the `storage-server` crate), a server of the
+//! (`hlse storage-server`, the `storage-server` crate), a server of the
 //! deployment (`service::host`) listening on its [`socket`], started with the
 //! [`Settings`] the deployment states. It keeps the model weights, the device
 //! prefix cache, the buffer pool and the latent buffers of every worker of the

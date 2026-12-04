@@ -2,9 +2,9 @@
 //!
 //! The leader daemon never links `wasmtime`. Instead, when a compute request is lowered on an
 //! engine process during `HandleBytes`, this module lends the deployment's `Schedule::pick`
-//! (defaulting to `evoserve-builtins`'s `arrival`, or overridden by `disaggregation`,
+//! (defaulting to `hlse-builtins`'s `arrival`, or overridden by `disaggregation`,
 //! `cache-aware`, etc.) the decision of routing over the serving `(replica, scheduler)` slots
-//! passed by the daemon, through the interface's stub (`evoserve::interface::Stub`): the one
+//! passed by the daemon, through the interface's stub (`hlse::interface::Stub`): the one
 //! request and the slots, as groups, are the decision's candidates.
 //!
 //! 1. As a waiting request with its prompt pending: the group of the batch it appears in is the
@@ -44,11 +44,11 @@ use service::lock;
 use tracing::warn;
 
 use crate::scheduler::Fault;
-use evoserve::decision::Brand;
-use evoserve::interface::Stub;
-use evoserve::options::Options;
-use evoserve::request::{Request as View, RequestId as ViewId};
-use evoserve::schedule::{Budget, Group, Schedule as _};
+use hlse::decision::Brand;
+use hlse::interface::Stub;
+use hlse::options::Options;
+use hlse::request::{Request as View, RequestId as ViewId};
+use hlse::schedule::{Budget, Group, Schedule as _};
 
 /// The interface and key the schedule is registered under.
 const INTERFACE: &str = "Schedule";
@@ -78,7 +78,7 @@ impl From<&wire::ReplicaSlot> for Slot {
     }
 }
 
-/// The fields of the one request a routing decision is lent (`evoserve::request::Request`): a
+/// The fields of the one request a routing decision is lent (`hlse::request::Request`): a
 /// request that waits for its routing, which no replica has admitted, computed or emitted for.
 #[derive(Clone, Copy, Debug, Default)]
 struct Fields {
@@ -115,7 +115,7 @@ impl Host {
     }
 }
 
-impl evoserve::objects::RequestStoreObject for Host {
+impl hlse::objects::RequestStoreObject for Host {
     fn field(&self, request: u64, field: u32) -> u64 {
         let inputs = lock(&self.inputs);
         let Some(fields) = inputs.fields.get(&request) else {
@@ -149,7 +149,7 @@ impl evoserve::objects::RequestStoreObject for Host {
     }
 }
 
-impl evoserve::objects::QueueObject for Host {
+impl hlse::objects::QueueObject for Host {
     fn options(&self) -> Vec<u8> {
         lock(&self.inputs).options.clone()
     }
@@ -168,11 +168,11 @@ impl evoserve::objects::QueueObject for Host {
 /// prefix hits (`RequestStore`, `Queue`).
 pub(super) fn objects(host: &Host) -> registry::Objects {
     let mut objects = crate::stats::objects();
-    objects.register_service::<dyn evoserve::objects::QueueObject>(
+    objects.register_service::<dyn hlse::objects::QueueObject>(
         Box::new(host.clone()),
         registry::Access::Read,
     );
-    objects.register_service::<dyn evoserve::objects::RequestStoreObject>(
+    objects.register_service::<dyn hlse::objects::RequestStoreObject>(
         Box::new(host.clone()),
         registry::Access::Read,
     );
@@ -508,7 +508,7 @@ impl Router {
         // the next decision loads the registry again.
         let unprepared = |reason: String| Fault::Package(registry::Error::Load(reason));
         let mut inputs = Inputs {
-            options: evoserve::abi::encode(&options(config))
+            options: hlse::abi::encode(&options(config))
                 .map_err(|error| unprepared(format!("encoding schedule options: {error}")))?,
             hits: hits.to_vec(),
             request: id,
@@ -552,7 +552,7 @@ impl Router {
                 .lease(INTERFACE, KEY, method, input)
                 .map_err(Fault::Package)
         };
-        let mut schedule = Stub::<dyn evoserve::schedule::Schedule, Fault>::new(&mut call);
+        let mut schedule = Stub::<dyn hlse::schedule::Schedule, Fault>::new(&mut call);
         let answer = Brand::new(|brand| {
             let batches = schedule.pick(
                 brand.lease(vec![request]),
@@ -652,7 +652,7 @@ fn budget(config: &EngineConfig) -> Budget {
 }
 
 /// Whether some slot has room for a request's `prompt` tokens: its free positions hold them, as
-/// a schedule's admission reserves them (`evoserve::schedule::Packing::admit_waiting`), or it
+/// a schedule's admission reserves them (`hlse::schedule::Packing::admit_waiting`), or it
 /// states none (a slot that does not report them has room). The free positions are whole pages'
 /// ([`Slot::free`]), so they hold the prompt exactly when its pages fit in the free ones.
 fn room(slots: &[Slot], prompt: u32) -> bool {

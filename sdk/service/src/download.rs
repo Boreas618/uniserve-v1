@@ -1,4 +1,4 @@
-//! The interface of `evoserve-download`, the helper process that resolves and downloads
+//! The interface of `hlse-download`, the helper process that resolves and downloads
 //! checkpoints, and the client a supervisor speaks it with.
 //!
 //! The supervisor starts the helper with one end of a Unix `socketpair` (`--channel FD`), the read
@@ -164,7 +164,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// Starts the helper `command` names (the `evoserve-download` executable, with the
+    /// Starts the helper `command` names (the `hlse-download` executable, with the
     /// environment its Hub settings are read from) with the channel, the lifeline and the exit
     /// reason file. Its standard input and output are null and its standard error is inherited.
     ///
@@ -299,7 +299,7 @@ impl Client {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
-                        "evoserve-download sent nothing for {:?}; it was ended",
+                        "hlse-download sent nothing for {:?}; it was ended",
                         self.silence
                     ),
                 ));
@@ -314,7 +314,7 @@ impl Client {
                 self.end();
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
-                    "the call to evoserve-download was cancelled; it was ended",
+                    "the call to hlse-download was cancelled; it was ended",
                 ));
             }
         }
@@ -378,7 +378,7 @@ impl Client {
                 let [file]: [OwnedFd; 1] = descriptors.try_into().map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "evoserve-download answered FetchMedia without one memory file",
+                        "hlse-download answered FetchMedia without one memory file",
                     )
                 })?;
                 Ok(Ok((file, bytes)))
@@ -409,7 +409,7 @@ impl Client {
 
     /// `error` of `action`, with the helper's exit status and the reason it stated when it ended.
     fn transport_error(&mut self, action: &str, error: io::Error) -> io::Error {
-        let mut detail = format!("{action} on the evoserve-download channel: {error}");
+        let mut detail = format!("{action} on the hlse-download channel: {error}");
         if let Some(status) = self.child.try_wait().ok().flatten() {
             detail.push_str(&format!(" (it exited with {status})"));
         }
@@ -437,7 +437,7 @@ impl Drop for Client {
 fn unexpected(request: &str, response: &Response) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        format!("evoserve-download answered {request} with {response:?}"),
+        format!("hlse-download answered {request} with {response:?}"),
     )
 }
 
@@ -448,12 +448,12 @@ mod tests {
     use super::*;
     use crate::Cancel;
 
-    /// A stand-in for `evoserve-download` that takes its channel and never answers, recording
+    /// A stand-in for `hlse-download` that takes its channel and never answers, recording
     /// its pid.
     fn silent_helper(directory: &Path) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let script = directory.join("evoserve-download");
+        let script = directory.join("hlse-download");
         let pid = directory.join("pid");
         std::fs::write(
             &script,

@@ -21,10 +21,10 @@
 use std::cmp::Reverse;
 use std::num::NonZeroU32;
 
-use evoserve::decision::Candidates;
-use evoserve::register;
-use evoserve::request::Request;
-use evoserve::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
+use hlse::decision::Candidates;
+use hlse::register;
+use hlse::request::Request;
+use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 
 /// Each waiting request to the group with the largest hit.
 pub struct CacheAware;
@@ -103,9 +103,9 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::schedule::BlockId;
-    use evoserve::time::Instant;
-    use evoserve_testing::{Base, Record, budget};
+    use hlse::schedule::BlockId;
+    use hlse::time::Instant;
+    use hlse_testing::{Base, Record, budget};
 
     use super::*;
 

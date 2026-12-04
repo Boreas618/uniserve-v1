@@ -1,6 +1,6 @@
 //! End-to-end boundary tests for `registry`:
 //! - longest-prefix resolution, sealing after `main` (`Fault::Sealed`), and `unregister`
-//!   falling back to `evoserve-builtins`;
+//!   falling back to `hlse-builtins`;
 //! - handle-table enforcement (`NoHandle`, `WrongInterface`, `ReadOnly`, `Aliased`) on weights,
 //!   `past`, and forbidden `launch` inside `Schedule::pick`;
 //! - custom operator execution, with no host operator to fall back on;
@@ -16,22 +16,22 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use evoserve::abi::{dtype_code, dtype_of};
-use evoserve::context::Context;
-use evoserve::interface::Interface;
-use evoserve::mesh::{DeviceMesh, Split};
-use evoserve::model::Forward;
-use evoserve::objects::{
+use hlse::abi::{dtype_code, dtype_of};
+use hlse::context::Context;
+use hlse::interface::Interface;
+use hlse::mesh::{DeviceMesh, Split};
+use hlse::model::Forward;
+use hlse::objects::{
     CheckpointObject, DeviceObject, MediaObject, ModuleObject, QueueObject, RequestStoreObject,
     SpanStoreObject, StatsObject, TensorObject,
 };
-use evoserve::request::{Request, RequestId};
-use evoserve::decision::Brand;
-use evoserve::interface::Stub;
-use evoserve::schedule::{Budget as StepBudget, Group, Queue, Schedule as _};
-use evoserve::tensor::DType;
-use evoserve::tier::Key;
-use evoserve::time::Instant;
+use hlse::request::{Request, RequestId};
+use hlse::decision::Brand;
+use hlse::interface::Stub;
+use hlse::schedule::{Budget as StepBudget, Group, Queue, Schedule as _};
+use hlse::tensor::DType;
+use hlse::tier::Key;
+use hlse::time::Instant;
 use registry::{
     Access, Argument, Budget, Error, Extent, Fault, Handle, Handles, Instance, InterfaceBackend,
     Module, ObjectEntry, Objects, Registry, Span, Term, module_extra_borrows, ok_reply,
@@ -189,21 +189,21 @@ impl InterfaceBackend for TestCheckpoint {
         _handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
+    ) -> hlse::Result<Vec<u8>> {
         match method {
             // file(&self, name: &str) -> Result<Vec<u8>>
             0 => {
-                let (name,): (String,) = evoserve::abi::decode(input)?;
+                let (name,): (String,) = hlse::abi::decode(input)?;
                 match name.as_str() {
                     "config.json" => ok_reply(&self.config_json),
-                    other => Err(evoserve::Error::new(format!("no {other}"))),
+                    other => Err(hlse::Error::new(format!("no {other}"))),
                 }
             }
             // has(&self, name: &str) -> bool
             1 => ok_reply(&true),
             // tensor(&self, name: &str, axis: u32, split: Split) -> Result<u32>
             2 => {
-                let (_name, _axis, _split): (String, u32, Split) = evoserve::abi::decode(input)?;
+                let (_name, _axis, _split): (String, u32, Split) = hlse::abi::decode(input)?;
                 // Weights are adopted READ-ONLY and match Toy's declared shape `[8]` Bf16!
                 let handle = handles
                     .lend(
@@ -216,14 +216,14 @@ impl InterfaceBackend for TestCheckpoint {
                         Access::Read,
                         Term::Mount,
                     )
-                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
+                    .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                 ok_reply(&handle)
             }
             // shape(&self, name: &str) -> Option<Vec<u64>>
             3 => ok_reply(&Some(vec![8u64])),
             // format(&self) -> String
             5 => ok_reply(&self.format),
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
+            other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -256,14 +256,14 @@ impl InterfaceBackend for TestTensor {
         handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
-        let get = |handles: &Handles<ObjectEntry>, h: Handle| -> evoserve::Result<Shaped> {
+    ) -> hlse::Result<Vec<u8>> {
+        let get = |handles: &Handles<ObjectEntry>, h: Handle| -> hlse::Result<Shaped> {
             handles
                 .check(h, self.interface(), Access::Read)
                 .ok()
                 .and_then(ObjectEntry::downcast_ref::<Shaped>)
                 .cloned()
-                .ok_or_else(|| evoserve::Error::new("no tensor"))
+                .ok_or_else(|| hlse::Error::new("no tensor"))
         };
         match method {
             // shape
@@ -272,7 +272,7 @@ impl InterfaceBackend for TestTensor {
             1 => ok_reply(&get(handles, handle)?.dtype),
             // reshape
             2 => {
-                let (shape,): (Vec<u64>,) = evoserve::abi::decode(input)?;
+                let (shape,): (Vec<u64>,) = hlse::abi::decode(input)?;
                 let old = get(handles, handle)?;
                 let mut t = Shaped::contiguous(shape, old.dtype);
                 t.offset = old.offset;
@@ -287,12 +287,12 @@ impl InterfaceBackend for TestTensor {
                             info.access,
                         )
                     })
-                    .map_err(|f| evoserve::Error::new(format!("{f:?}")))?;
+                    .map_err(|f| hlse::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
             }
             // narrow(axis, start, len)
             3 => {
-                let (axis, start, len): (u32, u64, u64) = evoserve::abi::decode(input)?;
+                let (axis, start, len): (u32, u64, u64) = hlse::abi::decode(input)?;
                 let mut t = get(handles, handle)?;
                 let axis = axis as usize;
                 t.offset = t
@@ -309,7 +309,7 @@ impl InterfaceBackend for TestTensor {
                             info.access,
                         )
                     })
-                    .map_err(|f| evoserve::Error::new(format!("{f:?}")))?;
+                    .map_err(|f| hlse::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
             }
             // release
@@ -319,13 +319,13 @@ impl InterfaceBackend for TestTensor {
             }
             // copy_from(src)
             5 => {
-                let (src,): (u32,) = evoserve::abi::decode(input)?;
+                let (src,): (u32,) = hlse::abi::decode(input)?;
                 let src_bytes = get(handles, src)?.bytes;
                 let dst = handles
                     .check_mut(handle, self.interface(), Access::Write)
                     .ok()
                     .and_then(ObjectEntry::downcast_mut::<Shaped>)
-                    .ok_or_else(|| evoserve::Error::new("no dst tensor"))?;
+                    .ok_or_else(|| hlse::Error::new("no dst tensor"))?;
                 dst.bytes = src_bytes;
                 self.launched
                     .lock()
@@ -341,7 +341,7 @@ impl InterfaceBackend for TestTensor {
             14 => ok_reply(&get(handles, handle)?.offset),
             // transpose(dim0, dim1)
             15 => {
-                let (d0, d1): (u32, u32) = evoserve::abi::decode(input)?;
+                let (d0, d1): (u32, u32) = hlse::abi::decode(input)?;
                 let mut t = get(handles, handle)?;
                 t.shape.swap(d0 as usize, d1 as usize);
                 t.strides.swap(d0 as usize, d1 as usize);
@@ -355,12 +355,12 @@ impl InterfaceBackend for TestTensor {
                             info.access,
                         )
                     })
-                    .map_err(|f| evoserve::Error::new(format!("{f:?}")))?;
+                    .map_err(|f| hlse::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
             }
             // permute
             16 => {
-                let (order,): (Vec<u32>,) = evoserve::abi::decode(input)?;
+                let (order,): (Vec<u32>,) = hlse::abi::decode(input)?;
                 let old = get(handles, handle)?;
                 let shape = order.iter().map(|&i| old.shape[i as usize]).collect();
                 let strides = order.iter().map(|&i| old.strides[i as usize]).collect();
@@ -381,12 +381,12 @@ impl InterfaceBackend for TestTensor {
                             info.access,
                         )
                     })
-                    .map_err(|f| evoserve::Error::new(format!("{f:?}")))?;
+                    .map_err(|f| hlse::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
             }
             // broadcast_as
             17 => {
-                let (target,): (Vec<u64>,) = evoserve::abi::decode(input)?;
+                let (target,): (Vec<u64>,) = hlse::abi::decode(input)?;
                 let old = get(handles, handle)?;
                 let mut strides = vec![0u64; target.len()];
                 let pad = target.len().saturating_sub(old.shape.len());
@@ -412,12 +412,12 @@ impl InterfaceBackend for TestTensor {
                             info.access,
                         )
                     })
-                    .map_err(|f| evoserve::Error::new(format!("{f:?}")))?;
+                    .map_err(|f| hlse::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
             }
             // view_as(dtype)
             18 => {
-                let (new_dtype,): (u32,) = evoserve::abi::decode(input)?;
+                let (new_dtype,): (u32,) = hlse::abi::decode(input)?;
                 let mut t = get(handles, handle)?;
                 t.dtype = new_dtype;
                 let derived = handles
@@ -430,12 +430,12 @@ impl InterfaceBackend for TestTensor {
                             info.access,
                         )
                     })
-                    .map_err(|f| evoserve::Error::new(format!("{f:?}")))?;
+                    .map_err(|f| hlse::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
             }
             // read_bytes
             19 => ok_reply(&get(handles, handle)?.bytes),
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
+            other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -459,11 +459,11 @@ impl InterfaceBackend for TestDevice {
         _handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
+    ) -> hlse::Result<Vec<u8>> {
         match method {
             // tensor_temporary / tensor_new
             0 | 1 => {
-                let (shape, dtype): (Vec<u64>, u32) = evoserve::abi::decode(input)?;
+                let (shape, dtype): (Vec<u64>, u32) = hlse::abi::decode(input)?;
                 let handle = handles
                     .lend(
                         Objects::TENSOR_INTERFACE,
@@ -472,13 +472,13 @@ impl InterfaceBackend for TestDevice {
                         Access::Write,
                         Term::Mount,
                     )
-                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
+                    .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                 ok_reply(&handle)
             }
             // tensor_host(shape, dtype, bytes)
             2 => {
                 let (shape, dtype_val, bytes): (Vec<u64>, u32, Vec<u8>) =
-                    evoserve::abi::decode(input)?;
+                    hlse::abi::decode(input)?;
                 let mut t = Shaped::contiguous(shape, dtype_val);
                 t.bytes = bytes;
                 let handle = handles
@@ -489,14 +489,14 @@ impl InterfaceBackend for TestDevice {
                         Access::Write,
                         Term::Mount,
                     )
-                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
+                    .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                 ok_reply(&handle)
             }
             // compile_module(source: &[u8]) -> Result<u32>
             3 => {
-                let (bytes,): (Vec<u8>,) = evoserve::abi::decode(input)?;
+                let (bytes,): (Vec<u8>,) = hlse::abi::decode(input)?;
                 let (source, _constants): (EncodedSource, Vec<(String, EncodedConst)>) =
-                    evoserve::abi::decode(&bytes)?;
+                    hlse::abi::decode(&bytes)?;
                 let label = match source {
                     EncodedSource::Triton { module, kernel, .. } => format!("{module}:{kernel}"),
                     EncodedSource::CuteDsl { module, .. } | EncodedSource::Cuda { module, .. } => {
@@ -511,7 +511,7 @@ impl InterfaceBackend for TestDevice {
                         Access::Read,
                         Term::Mount,
                     )
-                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
+                    .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                 ok_reply(&compiled)
             }
             // expert_order
@@ -519,7 +519,7 @@ impl InterfaceBackend for TestDevice {
             // wait
             5 => ok_reply(&()),
             // properties
-            6 => ok_reply(&evoserve::compute::Properties {
+            6 => ok_reply(&hlse::compute::Properties {
                 capability: (10, 0),
                 multiprocessors: 148,
             }),
@@ -529,7 +529,7 @@ impl InterfaceBackend for TestDevice {
             9 => ok_reply(&Option::<(Vec<u32>, u64, u64)>::None),
             // sampling
             10 => ok_reply(&Option::<Vec<u32>>::None),
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
+            other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -562,7 +562,7 @@ impl InterfaceBackend for TestModule {
         handle: Handle,
         method: u32,
         _input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
+    ) -> hlse::Result<Vec<u8>> {
         match method {
             // launch(grid, arguments) -> Result<()>
             0 => {
@@ -575,7 +575,7 @@ impl InterfaceBackend for TestModule {
                 self.launched.lock().expect("log").push(label);
                 ok_reply(&())
             }
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
+            other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -603,7 +603,7 @@ struct TestQueue;
 
 impl QueueObject for TestQueue {
     fn options(&self) -> Vec<u8> {
-        evoserve::abi::encode(&evoserve::options::Options {
+        hlse::abi::encode(&hlse::options::Options {
             model: "toy".to_owned(),
             max_model_len: 4096,
             max_num_batched_tokens: 8192,
@@ -668,12 +668,12 @@ enum Failure {
     Registry(Error),
     Refused(
         #[expect(dead_code, reason = "the refusal is read in an assertion's message")]
-        evoserve::Error,
+        hlse::Error,
     ),
 }
 
-impl From<evoserve::Error> for Failure {
-    fn from(error: evoserve::Error) -> Self {
+impl From<hlse::Error> for Failure {
+    fn from(error: hlse::Error) -> Self {
         Self::Refused(error)
     }
 }
@@ -699,7 +699,7 @@ fn pick(
         buckets: Vec::new(),
     };
     let mut call = |method: u32, input: &[u8]| invoke(method, input).map_err(Failure::Registry);
-    let mut schedule = Stub::<dyn evoserve::schedule::Schedule, Failure>::new(&mut call);
+    let mut schedule = Stub::<dyn hlse::schedule::Schedule, Failure>::new(&mut call);
     let batches = Brand::new(|brand| {
         let groups = vec![Group::new(0, 1024, Vec::new())];
         let batches = schedule.pick(brand.lease(requests), brand.lease(groups), budget);
@@ -771,7 +771,7 @@ fn forward(
             )
             .expect("the instance's table has room")
     };
-    let batch: evoserve::model::BatchHandles = std::array::from_fn(|_| lend_read());
+    let batch: hlse::model::BatchHandles = std::array::from_fn(|_| lend_read());
     let past = lend_read();
     let present = registry
         .objects_for("Model", "ToyForCausalLM")
@@ -803,7 +803,7 @@ fn forward(
             0u32,
             batch,
             vec![("kv".to_owned(), past, present)],
-            Vec::<evoserve::request::Request>::new(),
+            Vec::<hlse::request::Request>::new(),
             // No media request's buffers.
             Vec::<(String, u32)>::new(),
         ),
@@ -886,7 +886,7 @@ fn an_operator_call_resolves_its_kernel_by_the_longest_prefix_without_host_opera
     let model = open(&mut registry);
 
     // `Double` is defined strictly inside `registry-deployment` (zero lines in `backends/`),
-    // and `Add`, `Cat`, `Sample`, and `Load` all execute via `evoserve-builtins` wasm kernels!
+    // and `Add`, `Cat`, `Sample`, and `Load` all execute via `hlse-builtins` wasm kernels!
     assert_eq!(
         forward(&mut registry, &launched, model, "forward").expect("the forward runs"),
         [
@@ -1023,9 +1023,9 @@ fn a_handle_lent_to_another_module_instance_names_nothing_for_this_one() {
     };
     let elsewhere = unnamed(&reads);
     let present = unnamed(&writes)[0];
-    let batch_len = evoserve::model::BatchHandles::default().len();
+    let batch_len = hlse::model::BatchHandles::default().len();
     assert!(elsewhere.len() > batch_len, "{elsewhere:?}");
-    let batch: evoserve::model::BatchHandles = std::array::from_fn(|i| elsewhere[i]);
+    let batch: hlse::model::BatchHandles = std::array::from_fn(|i| elsewhere[i]);
     type Output = (
         Option<u32>,
         Option<u32>,
@@ -1044,7 +1044,7 @@ fn a_handle_lent_to_another_module_instance_names_nothing_for_this_one() {
             0u32,
             batch,
             vec![("kv".to_owned(), elsewhere[batch_len], present)],
-            Vec::<evoserve::request::Request>::new(),
+            Vec::<hlse::request::Request>::new(),
             // No media request's buffers.
             Vec::<(String, u32)>::new(),
         ),
@@ -1185,11 +1185,11 @@ fn infinite_loop_traps_within_epoch_deadline_and_wasi_import_is_rejected() {
     let wasi_wat = format!(
         r#"
         (module
-            (@custom "evoserve_abi" "{}")
+            (@custom "hlse_abi" "{}")
             (import "wasi_snapshot_preview1" "fd_write" (func (param i32 i32 i32 i32) (result i32)))
         )
     "#,
-        evoserve::abi::IDENTITY
+        hlse::abi::IDENTITY
     );
     let wasi_bytes = wat::parse_str(&wasi_wat).expect("valid wat");
     let load_err = Module::new(&wasi_bytes).expect_err("WASI import must be rejected");
@@ -1231,18 +1231,18 @@ struct HeldMedia {
 }
 
 impl HeldMedia {
-    fn refused<T>(&self) -> evoserve::Result<T> {
+    fn refused<T>(&self) -> hlse::Result<T> {
         std::thread::sleep(self.hold);
-        Err(evoserve::Error::new("the test's media serves probes only"))
+        Err(hlse::Error::new("the test's media serves probes only"))
     }
 }
 
 impl MediaObject for HeldMedia {
-    fn decode_image(&self, _: &[u8]) -> evoserve::Result<(u32, u32, Vec<u8>)> {
+    fn decode_image(&self, _: &[u8]) -> hlse::Result<(u32, u32, Vec<u8>)> {
         self.refused()
     }
 
-    fn probe(&self, _: &str, _: &[u8]) -> evoserve::Result<Vec<u8>> {
+    fn probe(&self, _: &str, _: &[u8]) -> hlse::Result<Vec<u8>> {
         std::thread::sleep(self.hold);
         Ok(Vec::new())
     }
@@ -1253,7 +1253,7 @@ impl MediaObject for HeldMedia {
         _: (u32, u32),
         _: (u32, u32),
         _: (u32, u32, u32, u32),
-    ) -> evoserve::Result<Vec<u8>> {
+    ) -> hlse::Result<Vec<u8>> {
         self.refused()
     }
 
@@ -1265,7 +1265,7 @@ impl MediaObject for HeldMedia {
         _: u32,
         _: u32,
         _: u32,
-    ) -> evoserve::Result<Vec<u8>> {
+    ) -> hlse::Result<Vec<u8>> {
         self.refused()
     }
 
@@ -1277,19 +1277,19 @@ impl MediaObject for HeldMedia {
         _: u64,
         _: u64,
         _: u64,
-    ) -> evoserve::Result<Vec<u8>> {
+    ) -> hlse::Result<Vec<u8>> {
         self.refused()
     }
 
-    fn encode_video(&self, _: &[u8], _: u32, _: u32, _: u32, _: u32) -> evoserve::Result<Vec<u8>> {
+    fn encode_video(&self, _: &[u8], _: u32, _: u32, _: u32, _: u32) -> hlse::Result<Vec<u8>> {
         self.refused()
     }
 
-    fn encode_audio(&self, _: &[u8], _: u32) -> evoserve::Result<Vec<u8>> {
+    fn encode_audio(&self, _: &[u8], _: u32) -> hlse::Result<Vec<u8>> {
         self.refused()
     }
 
-    fn mux_mp4(&self, _: &[Vec<u8>], _: &[u8], _: u32, _: u32) -> evoserve::Result<Vec<u8>> {
+    fn mux_mp4(&self, _: &[Vec<u8>], _: &[u8], _: u32, _: u32) -> hlse::Result<Vec<u8>> {
         self.refused()
     }
 }
@@ -1351,7 +1351,7 @@ fn a_charged_service_spends_the_deadline_of_the_call_that_uses_it() {
 }
 
 #[test]
-fn deployment_covers_evoserve_builtins_and_unregister_restores_arrival() {
+fn deployment_covers_hlse_builtins_and_unregister_restores_arrival() {
     // Builtins alone serve `arrival` (reads pending = 3 from RequestStore).
     let mut builtins_only = Registry::with_builtins(
         registry::tree_builtins().expect("the built-in packages build"),
@@ -1382,7 +1382,7 @@ fn deployment_covers_evoserve_builtins_and_unregister_restores_arrival() {
     .expect("deployment schedule picks");
     assert_eq!(batches[0], [(1, 1), (2, 1)]);
 
-    // `unregister` pops deployment's `Fifo`, falling back to `evoserve-builtins` `arrival`!
+    // `unregister` pops deployment's `Fifo`, falling back to `hlse-builtins` `arrival`!
     assert!(combined.unregister("Schedule", "schedule"));
     let batches = pick(
         &mut |method, input| combined.invoke("Schedule", "schedule", method, input),
@@ -1547,7 +1547,7 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
     // 3. Accept dual registration: `mock` overrides built-in `accept` -> prefix kernel;
     //    unregistering falls back to built-in `accept`.
     launched.lock().expect("log").clear();
-    // A step of two rows of four tokens each: `evoserve::progress::Accept`'s arguments, lent to
+    // A step of two rows of four tokens each: `hlse::progress::Accept`'s arguments, lent to
     // the module instance whose kernel serves the call.
     let accept_arguments = |registry: &mut Registry| {
         let objects = registry.objects_for("Kernel", "accept");
@@ -1567,7 +1567,7 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
             Argument::Read(lend(vec![8], DType::U32, Access::Read)),
             Argument::Read(lend(vec![8], DType::I32, Access::Read)),
             Argument::Read(lend(vec![3], DType::U32, Access::Read)),
-            Argument::Integer(evoserve::progress::Rule::Standard.code() as i128),
+            Argument::Integer(hlse::progress::Rule::Standard.code() as i128),
             Argument::Read(lend(vec![3], DType::F32, Access::Read)),
             Argument::Read(lend(vec![2, 8], DType::F32, Access::Read)),
             Argument::Integer(0),
@@ -1650,7 +1650,7 @@ fn every_call_through_the_core_closes_a_span() {
 
 #[derive(Default, Clone)]
 struct ProbeState {
-    function: Arc<Mutex<Option<evoserve::probe::Function>>>,
+    function: Arc<Mutex<Option<hlse::probe::Function>>>,
     queue: Arc<Mutex<Option<Queue>>>,
     metrics: Arc<Mutex<Vec<(u32, String, f64)>>>,
 }
@@ -1663,14 +1663,14 @@ impl SpanStoreObject for ProbeState {
                 .lock()
                 .expect("fn")
                 .as_ref()
-                .and_then(|f| evoserve::abi::encode(f).ok())
+                .and_then(|f| hlse::abi::encode(f).ok())
                 .unwrap_or_default(),
             5 => self
                 .queue
                 .lock()
                 .expect("queue")
                 .as_ref()
-                .and_then(|q| evoserve::abi::encode(q).ok())
+                .and_then(|q| hlse::abi::encode(q).ok())
                 .unwrap_or_default(),
             _ => Vec::new(),
         }
@@ -1684,7 +1684,7 @@ impl StatsObject for ProbeState {
 
     fn metric(&mut self, kind: u32, message: &[u8], value: f64) {
         let (name, labels): (String, Vec<(String, String)>) =
-            evoserve::abi::decode(message).expect("metric message");
+            hlse::abi::decode(message).expect("metric message");
         let labelled = labels.iter().fold(name, |name, (key, value)| {
             format!("{name}{{{key}={value}}}")
         });
@@ -1713,9 +1713,9 @@ fn probes_attach_rewrite_and_close_spans_without_host_trait() {
     objects.register_service::<dyn StatsObject>(Box::new(state.clone()), Access::Write);
     let mut registry = Registry::new(None, Some(&module), objects, BUDGET).expect("registers");
 
-    let mut known: Vec<evoserve::probe::Function> =
-        registry::interface_functions::<dyn evoserve::schedule::Schedule>().collect();
-    known.push(evoserve::probe::Function::new(WAITING_FIRST, false));
+    let mut known: Vec<hlse::probe::Function> =
+        registry::interface_functions::<dyn hlse::schedule::Schedule>().collect();
+    known.push(hlse::probe::Function::new(WAITING_FIRST, false));
     known.push(registry::kernel_function("double"));
     let mut probes = registry::Probes::attach(&mut registry, &known);
     assert_eq!(
@@ -1737,9 +1737,9 @@ fn probes_attach_rewrite_and_close_spans_without_host_trait() {
         )
     };
     *state.function.lock().expect("fn") =
-        Some(evoserve::probe::Function::new("Schedule::pick", false));
+        Some(hlse::probe::Function::new("Schedule::pick", false));
     *state.queue.lock().expect("q") = Some(make_queue());
-    let span = evoserve::probe::Span::new(
+    let span = hlse::probe::Span::new(
         1,
         Instant::from_nanos(1_000_000),
         Instant::from_nanos(2_500_000),
@@ -1786,9 +1786,9 @@ fn probes_attach_rewrite_and_close_spans_without_host_trait() {
 #[test]
 fn a_probe_that_faults_attaching_leaves_the_others_attached() {
     let builtins = registry::tree_builtins().expect("the built-in packages build");
-    let mut functions: Vec<evoserve::probe::Function> =
-        registry::interface_functions::<dyn evoserve::handler::Handler>().collect();
-    functions.push(evoserve::probe::Function::new(
+    let mut functions: Vec<hlse::probe::Function> =
+        registry::interface_functions::<dyn hlse::handler::Handler>().collect();
+    functions.push(hlse::probe::Function::new(
         "registry_deployment::faults",
         false,
     ));

@@ -14,25 +14,25 @@
 
 #include "routed_gemm.h"
 
-#ifndef EVOSERVE_RELU2
-#error "EVOSERVE_RELU2 is not defined; the build states the activation"
+#ifndef HLSE_RELU2
+#error "HLSE_RELU2 is not defined; the build states the activation"
 #endif
 
 namespace {
 
-namespace routed = evoserve::trtllm::routed;
+namespace routed = hlse::trtllm::routed;
 
 using ActivationType = tensorrt_llm::kernels::trtllmgen_moe::MoE::ActivationType;
 
 // The epilogue the module's `activation` constant names; the cubins the build published are the
 // same activation's.
 constexpr ActivationType kActivation =
-    EVOSERVE_RELU2 ? ActivationType::Relu2 : ActivationType::Swiglu;
+    HLSE_RELU2 ? ActivationType::Relu2 : ActivationType::Swiglu;
 
 struct FirstMatrixMxfp4 {
   using Runner = tensorrt_llm::kernels::trtllmgen_moe::PermuteGemm1::Runner;
-  using Call = evoserve_gather_gemm_mxfp4_call;
-  static constexpr int64_t kOutput = EVOSERVE_DTYPE_U8;
+  using Call = hlse_gather_gemm_mxfp4_call;
+  static constexpr int64_t kOutput = HLSE_DTYPE_U8;
 
   static Runner& runner() {
     static Runner one(
@@ -79,6 +79,6 @@ struct FirstMatrixMxfp4 {
 
 }  // namespace
 
-extern "C" int evoserve_launch(evoserve_gather_gemm_mxfp4_call* call, void* stream) {
+extern "C" int hlse_launch(hlse_gather_gemm_mxfp4_call* call, void* stream) {
   return routed::entry<FirstMatrixMxfp4>(call, stream);
 }

@@ -25,10 +25,10 @@ from typing import Any, NamedTuple
 
 import httpx
 import pytest
-from evoserve_testing import admin, chat
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.servers import Server
+from hlse_testing import admin, chat
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
+from hlse_testing.servers import Server
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 
@@ -37,7 +37,7 @@ SERVED_MODEL = "qwen3"
 
 def requests_after(moment: int) -> str:
     """The statement the stream follows: the requests that ended after
-    `moment` of the daemon's clock (:func:`evoserve_testing.admin.now`).
+    `moment` of the daemon's clock (:func:`hlse_testing.admin.now`).
     """  # noqa: D205
     return (
         "SELECT kind, fields['finish_reason'] AS finish_reason FROM events "

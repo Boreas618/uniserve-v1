@@ -2,7 +2,7 @@
 
 The protocol is artifacts/cases/memory/protocol.md. Qwen3.6-35B-A3B BF16 as TP1
 groups with the host tier on and Mooncake as the remote store (its master on
-the primary host of EVOSERVE_HOSTS). Two layouts:
+the primary host of HLSE_HOSTS). Two layouts:
 
 - over two nodes, the secondary host (the leader) and the primary host, four
   groups (each node's GPUs 0 and 1), each node's peer the other node's storage
@@ -43,7 +43,7 @@ MODELS_DIR = env.models_dir()
 PRIMARY_HOST, LEADER_HOST = env.hosts()
 # The Mooncake master, which serve.sh starts on the primary host.
 MOONCAKE_ADDR = os.environ.get(
-    "EVOSERVE_MOONCAKE_MASTER_ADDR", f"{env.address(PRIMARY_HOST)}:50281"
+    "HLSE_MOONCAKE_MASTER_ADDR", f"{env.address(PRIMARY_HOST)}:50281"
 )
 
 TARGETS = (
@@ -100,7 +100,7 @@ def cargo_toml(
         "publish = false",
         "",
         "[dependencies]",
-        f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}',
+        f'hlse = {{ path = "{ROOT}/sdk/hlse" }}',
     ]
     if inner == RECLAIM:
         lines.append(f'reclaim = {{ path = "{ROOT}/packages/reclaim" }}')
@@ -112,7 +112,7 @@ def cargo_toml(
         lines.append('wrong = { path = "../../wrong" }')
     lines += [
         "",
-        "[package.metadata.evoserve]",
+        "[package.metadata.hlse]",
         f'model_dir = "{MODELS_DIR / "Qwen3.6-35B-A3B"}"',
         'served_model_name = "Qwen3.6-35B-A3B"',
         "max_model_len = 16384",
@@ -122,24 +122,24 @@ def cargo_toml(
         else f'hosts = ["{LEADER_HOST}"]',
         f"data_parallel_size = {len(groups)}",
         "",
-        "[package.metadata.evoserve.admin_config]",
+        "[package.metadata.hlse.admin_config]",
         'host = "127.0.0.1"',
         "port = 18794",
         "join = 29713",
         "",
         *(
             [
-                "[package.metadata.evoserve.update_config]",
+                "[package.metadata.hlse.update_config]",
                 f"baseline = {baseline}",
                 "",
             ]
             if baseline
             else []
         ),
-        "[package.metadata.evoserve.kv_cache_config]",
+        "[package.metadata.hlse.kv_cache_config]",
         f"mooncake = {MOONCAKE}",
         "",
-        "[package.metadata.evoserve.storage_config]",
+        "[package.metadata.hlse.storage_config]",
         "# Each host's own transfer calibration, measured there by serve.sh.",
         "transfer_calibration = "
         f'"{env.cases_state()}/memory/transfer-calibration.json"',
@@ -151,12 +151,12 @@ def cargo_toml(
     for i, ranks in enumerate(groups):
         lines += [
             "",
-            "[[package.metadata.evoserve.worker_groups]]",
+            "[[package.metadata.hlse.worker_groups]]",
             f'id = "model-{i}"',
             f'ranks = ["{ranks}"]',
             "queue_depth = 2",
             "",
-            "[package.metadata.evoserve.worker_groups.blocks.model]",
+            "[package.metadata.hlse.worker_groups.blocks.model]",
         ]
     lines += ["", "[workspace]", ""]
     return "\n".join(lines)
@@ -174,7 +174,7 @@ def main_rs(name: str, inner: str, kinds: list[str]) -> str:
     return (
         f"//! Case 5's deployment, point package {name}.\n\n"
         "fn main() {\n"
-        f"    evoserve::register::schedule({schedule});\n"
+        f"    hlse::register::schedule({schedule});\n"
         "}\n"
     )
 

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Native Blackwell/Hopper PDL CUDA kernels for `commit` (`evoserve::progress`):
+// Native Blackwell/Hopper PDL CUDA kernels for `commit` (`hlse::progress`):
 //
-// - `evoserve_commit`: one warp (32 threads) per request row, committing either a staged prompt
+// - `hlse_commit`: one warp (32 threads) per request row, committing either a staged prompt
 //   chunk or a device verification row's standing root-to-node path (compacting tree branches into
 //   `cache_from`/`cache_into`, updating slot length/future/positions/history/penalties, and
 //   setting `state_from` for multi-token recurrent state copy).
-// - `evoserve_commit_distributions`: eight warps (256 threads) per `(row, column, vocab_tile)`
-//   launched behind `evoserve_commit` on the same stream to copy each installed proposal's draft
+// - `hlse_commit_distributions`: eight warps (256 threads) per `(row, column, vocab_tile)`
+//   launched behind `hlse_commit` on the same stream to copy each installed proposal's draft
 //   distributions into its request slot.
 //
 // Every input and output is produced or mutated within the step, so all reads and writes follow
@@ -112,7 +112,7 @@ __device__ __forceinline__ void shift_history_left(
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(32) evoserve_commit(
+extern "C" __global__ void __launch_bounds__(32) hlse_commit(
     const uint32_t* rows,
     const uint32_t* sampled,
     const uint32_t* tokens,
@@ -326,7 +326,7 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_commit(
 #endif
 }
 
-extern "C" __global__ void __launch_bounds__(kDistThreads, 4) evoserve_commit_distributions(
+extern "C" __global__ void __launch_bounds__(kDistThreads, 4) hlse_commit_distributions(
     const uint32_t* rows,
     const uint32_t* sampled,
     const uint32_t* committed,
@@ -352,7 +352,7 @@ extern "C" __global__ void __launch_bounds__(kDistThreads, 4) evoserve_commit_di
   const uint32_t logits_rows = sampled[row * kSampled + 1];
   const uint32_t stated = committed[row];
 
-  // `evoserve_commit` installs a proposal for a row on a request slot that commits (no row error):
+  // `hlse_commit` installs a proposal for a row on a request slot that commits (no row error):
   // a row on the device, or a staged row that samples.
   const bool installs =
       (slot < slots) && (stated != kNone) &&

@@ -1,6 +1,6 @@
 //! A model package served on a rank: the `Model` registered for the checkpoint's architecture,
 //! opened in a unified wasm [`registry::Registry`] layering the deployment's module over
-//! `evoserve-builtins`, as the causal runner's model (`docs/architecture.md`, "Runners").
+//! `hlse-builtins`, as the causal runner's model (`docs/architecture.md`, "Runners").
 //!
 //! A registered model is opened twice:
 //!
@@ -21,7 +21,7 @@
 //! client's container into a frame and the model's function `encode` resizes, normalizes and
 //! patches it on the device and computes the rows ([`PackageModel::encode_content`]). A prefill
 //! lends the context as the rows its image tokens take and their marks, with each token's rotary
-//! coordinates as its positions (`evoserve::context`).
+//! coordinates as its positions (`hlse::context`).
 
 mod compute;
 pub(crate) mod dispatch;
@@ -36,9 +36,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use evoserve::mesh::{DeviceMesh, Split};
-use evoserve::model::Outputs;
-use evoserve::request::Request;
+use hlse::mesh::{DeviceMesh, Split};
+use hlse::model::Outputs;
+use hlse::request::Request;
 use nn::family::{ExpertOrder, ExpertShape, TextSplit, TokenHistory};
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
 use proto::checkpoint::RootFile;
@@ -70,7 +70,7 @@ const ENCODE: &str = "encode";
 /// A rank that holds every part of every tensor.
 const WHOLE: DeviceMesh = DeviceMesh::WHOLE;
 
-/// The live state inside [`Loaded`]: one unified [`Registry`] (`evoserve-builtins` + optional
+/// The live state inside [`Loaded`]: one unified [`Registry`] (`hlse-builtins` + optional
 /// deployment module), its shared [`TensorHost`], and the opened model handle.
 struct LoadedState {
     registry: Registry,
@@ -146,7 +146,7 @@ impl Replaced for Loaded {
 }
 
 /// A model as the scheduler's thread asks it what each request computes next (`Model::next`): the
-/// model registered for the checkpoint's architecture in `evoserve-builtins` or the deployment's
+/// model registered for the checkpoint's architecture in `hlse-builtins` or the deployment's
 /// module, opened over the checkpoint's extents alone, so the thread holds no weight.
 pub(crate) struct Next {
     registry: Registry,
@@ -178,7 +178,7 @@ pub(crate) struct Waiting {
     pub(crate) computed: u32,
     pub(crate) in_flight: u32,
     pub(crate) uncomputed: u32,
-    pub(crate) media: Option<Arc<evoserve::request::Media>>,
+    pub(crate) media: Option<Arc<hlse::request::Media>>,
 }
 
 impl Next {
@@ -218,8 +218,8 @@ impl Next {
             .call::<_, u64>(MODEL, &architecture, OPEN, &(checkpoint, WHOLE))
             .map_err(refused)?;
         registry.downgrade_owned(Objects::TENSOR_INTERFACE);
-        let view = Request::new(evoserve::request::RequestId(0), None);
-        let next_input = evoserve::abi::encode(&(model, view)).map_err(refused)?;
+        let view = Request::new(hlse::request::RequestId(0), None);
+        let next_input = hlse::abi::encode(&(model, view)).map_err(refused)?;
         Ok(Some(Self {
             registry,
             host,
@@ -233,14 +233,14 @@ impl Next {
     pub(crate) fn next(
         &mut self,
         waiting: Waiting,
-    ) -> nn::Result<Option<evoserve::model::Forward>> {
+    ) -> nn::Result<Option<hlse::model::Forward>> {
         lock(&self.host).begin_next(waiting);
         let raw = self
             .registry
             .invoke(MODEL, &self.architecture, NEXT, &self.next_input);
         lock(&self.host).end_next(self.registry.objects_mut().handles_mut());
         let output = raw.map_err(refused)?;
-        evoserve::abi::decode(&output).map_err(refused)
+        hlse::abi::decode(&output).map_err(refused)
     }
 
     /// The fuel the model's registry consumed since this was last asked (`Registry::take_fuel`).
@@ -345,7 +345,7 @@ pub(crate) fn config_checkpoint(root: &Path, drafter: Option<&Path>) -> nn::Resu
 }
 
 /// `checkpoint` with `drafter`, a drafter released as a checkpoint of its own, composed as its
-/// component [`evoserve::checkpoint::DRAFTER`]: the model reads the drafter's tensors under the
+/// component [`hlse::checkpoint::DRAFTER`]: the model reads the drafter's tensors under the
 /// component's name and its files below it, each from the drafter's own shards and directory,
 /// so its weights are kept under its own files (`nn::WeightKey`).
 fn compose_drafter(
@@ -353,7 +353,7 @@ fn compose_drafter(
     drafter: Option<nn::Checkpoint>,
 ) -> nn::Result<nn::Checkpoint> {
     match drafter {
-        Some(drafter) => checkpoint.with_component(evoserve::checkpoint::DRAFTER, drafter),
+        Some(drafter) => checkpoint.with_component(hlse::checkpoint::DRAFTER, drafter),
         None => Ok(checkpoint),
     }
 }
@@ -485,7 +485,7 @@ fn serves_architecture(
 }
 
 /// The blocks the model the deployment's `module` or the built-in packages' module `builtins`
-/// registers for the architecture of `checkpoint` declares (`evoserve::model::Model::blocks`):
+/// registers for the architecture of `checkpoint` declares (`hlse::model::Model::blocks`):
 /// what the rank path places a deployment's worker groups by. The model reads the checkpoint's
 /// files alone to answer; no weight is read and no rank's place is lent.
 ///
@@ -495,7 +495,7 @@ fn serves_architecture(
 pub(crate) fn blocks(
     (builtins, module): (&Module, Option<&Module>),
     checkpoint: &nn::Checkpoint,
-) -> nn::Result<Vec<evoserve::model::Block>> {
+) -> nn::Result<Vec<hlse::model::Block>> {
     let architecture = architecture(checkpoint.root())?;
     if !serves_architecture(builtins, module, &architecture)? {
         return Err(refused(format!(
@@ -541,11 +541,11 @@ type Placement<'a> = (
 /// the deployment's rule and draft sample method, and the synthetic rule's rate at each depth.
 pub(crate) fn acceptance(
     speculative: &proto::config::SpeculativeConfig,
-) -> evoserve::progress::Acceptance {
-    use evoserve::progress::{Drafting, Rule};
+) -> hlse::progress::Acceptance {
+    use hlse::progress::{Drafting, Rule};
     use proto::config::{DraftSampleMethod, RejectionSampleMethod};
 
-    evoserve::progress::Acceptance {
+    hlse::progress::Acceptance {
         rule: match speculative.rejection_sample_method {
             RejectionSampleMethod::Standard => Rule::Standard,
             RejectionSampleMethod::Synthetic => Rule::Synthetic,
@@ -580,7 +580,7 @@ pub(crate) fn load_with_format(
     loader: &WeightLoader<'_>,
     bracketed: &[String],
     load_format: &str,
-    (drafts, acceptance): (u32, &evoserve::progress::Acceptance),
+    (drafts, acceptance): (u32, &hlse::progress::Acceptance),
 ) -> nn::Result<Arc<crate::package::PackageModel>> {
     if !serves_architecture(builtins, module, architecture)? {
         return Err(refused(format!(
@@ -783,10 +783,10 @@ pub(crate) fn mesh(text_split: &TextSplit, union: bool) -> DeviceMesh {
 }
 
 /// The interface's statement of how a sequence split's members reach their heads.
-pub(crate) fn projection(projection: nn::family::Projection) -> evoserve::mesh::Projection {
+pub(crate) fn projection(projection: nn::family::Projection) -> hlse::mesh::Projection {
     match projection {
-        nn::family::Projection::Gather => evoserve::mesh::Projection::Gather,
-        nn::family::Projection::Exchange => evoserve::mesh::Projection::Exchange,
+        nn::family::Projection::Gather => hlse::mesh::Projection::Gather,
+        nn::family::Projection::Exchange => hlse::mesh::Projection::Exchange,
     }
 }
 
@@ -825,7 +825,7 @@ pub struct StepOutput {
     pub hidden: Tensor,
 }
 
-/// The tokens a step proposes for its rows' next steps (`evoserve::model::Proposal`).
+/// The tokens a step proposes for its rows' next steps (`hlse::model::Proposal`).
 pub struct Proposed {
     /// `[rows, drafts]` U32: each row's proposed tokens.
     pub tokens: Tensor,
@@ -879,7 +879,7 @@ pub struct PackageModel {
     history: Option<TokenHistory>,
     /// How the deployment's verifications accept the model's drafts, as the model opened with it
     /// (`Checkpoint::acceptance`).
-    acceptance: evoserve::progress::Acceptance,
+    acceptance: hlse::progress::Acceptance,
     /// What backs each context the model declares, by name, in its order.
     backings: Vec<ContextLayout>,
     /// The image processor of a model that encodes images (one that declares a context keyed by
@@ -905,7 +905,7 @@ pub struct MediaCall {
     pub function: String,
     /// The request's record (`Request::media`); `None` for a call no request makes
     /// (`initialize`), which is lent no request.
-    pub media: Option<Arc<evoserve::request::Media>>,
+    pub media: Option<Arc<hlse::request::Media>>,
     /// The call's index among the request's calls (`Request::computed`, whose calls are its
     /// positions).
     pub index: u32,
@@ -950,7 +950,7 @@ impl PackageModel {
     }
 
     /// `attempt` in the serving registry; when a deployment model traps, unregisters it so a
-    /// covered `evoserve-builtins` model takes over (or reloads a fresh deployment registry over
+    /// covered `hlse-builtins` model takes over (or reloads a fresh deployment registry over
     /// the cached device tensors when nothing was covered beneath), and retries when no kernel
     /// had launched yet.
     fn guarded<T>(
@@ -1002,7 +1002,7 @@ impl PackageModel {
                     handle,
                     ENCODE,
                     0u32,
-                    evoserve::model::BatchHandles::default(),
+                    hlse::model::BatchHandles::default(),
                     contexts,
                     &requests[..],
                     NO_WORKSPACE,
@@ -1028,8 +1028,8 @@ impl PackageModel {
     /// The model's refusal.
     pub fn workspace(
         &self,
-        media: &Arc<evoserve::request::Media>,
-    ) -> nn::Result<Vec<evoserve::model::Workspace>> {
+        media: &Arc<hlse::request::Media>,
+    ) -> nn::Result<Vec<hlse::model::Workspace>> {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
             let record = host::Record {
@@ -1039,7 +1039,7 @@ impl PackageModel {
             let [request] = lock(&loaded.host).begin_media_call(record);
             loaded
                 .registry
-                .call::<_, Vec<evoserve::model::Workspace>>(
+                .call::<_, Vec<hlse::model::Workspace>>(
                     MODEL,
                     &model.architecture,
                     WORKSPACE,
@@ -1051,15 +1051,15 @@ impl PackageModel {
 
     /// What the model's `next` names for the media request `media`, one call in order: its
     /// plan, whose calls are its positions, each its function and the unit it states
-    /// (`evoserve::model::Forward::unit`).
+    /// (`hlse::model::Forward::unit`).
     ///
     /// # Errors
     ///
     /// The model's refusal, or a plan longer than `u32::MAX` calls.
     pub fn plan(
         &self,
-        media: &Arc<evoserve::request::Media>,
-    ) -> nn::Result<Vec<evoserve::model::Forward>> {
+        media: &Arc<hlse::request::Media>,
+    ) -> nn::Result<Vec<hlse::model::Forward>> {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
             let mut plan = Vec::new();
@@ -1073,7 +1073,7 @@ impl PackageModel {
                 let [request] = lock(&loaded.host).begin_media_call(record);
                 let next = loaded
                     .registry
-                    .call::<_, Option<evoserve::model::Forward>>(
+                    .call::<_, Option<hlse::model::Forward>>(
                         MODEL,
                         &model.architecture,
                         NEXT,
@@ -1126,7 +1126,7 @@ impl PackageModel {
                     Some(tensor) => host.lend(handles, tensor.clone(), access),
                     None => 0,
                 };
-                let inputs: evoserve::model::BatchHandles = [
+                let inputs: hlse::model::BatchHandles = [
                     lent(&call.ids, Access::Read),
                     0,
                     0,
@@ -1330,7 +1330,7 @@ impl PackageModel {
                 Some(rows) => host.lend(handles, rows.clone(), Access::Read),
                 None => 0,
             };
-            let inputs: evoserve::model::BatchHandles = [
+            let inputs: hlse::model::BatchHandles = [
                 host.lend(handles, ids.clone(), Access::Read),
                 parents,
                 host.lend(handles, positions.clone(), Access::Read),
@@ -1470,7 +1470,7 @@ impl PackageModel {
         computed.map_err(refused).and_then(|outputs| {
             let mut host = lock(&loaded.host);
             let handles = loaded.registry.objects_mut().handles_mut();
-            let returned = outputs.last_hidden().map(evoserve::tensor::Tensor::handle);
+            let returned = outputs.last_hidden().map(hlse::tensor::Tensor::handle);
             if let Some(copied) = host.kept_rows()
                 && Some(copied) != returned
             {
@@ -1481,7 +1481,7 @@ impl PackageModel {
 
             let take = |host: &mut TensorHost,
                         handles: &mut Handles<ObjectEntry>,
-                        tensor: Option<&evoserve::tensor::Tensor>,
+                        tensor: Option<&hlse::tensor::Tensor>,
                         what| {
                 tensor
                     .ok_or_else(|| refused(format!("its {function} stated no {what}")))
@@ -1572,7 +1572,7 @@ impl PackageModel {
     /// Partitions the forwards that follow along `axes`, in the order their collectives address
     /// them (`TensorHost::position`): the axes of the block of the function they compute, which
     /// the runner binds before each forward of it; `None` for a forward of one axis.
-    pub(crate) fn partition(&self, axes: Option<Vec<evoserve::mesh::Axis>>) {
+    pub(crate) fn partition(&self, axes: Option<Vec<hlse::mesh::Axis>>) {
         let loaded = lock(&self.instance.0);
         lock(&loaded.host).partition(axes);
     }
@@ -1614,7 +1614,7 @@ impl PackageModel {
     /// Whether the model's drafter draws its drafts (`Drafting::Sampled`), each by a draw the
     /// step prepares beside the token's own (`PrepareArgs::draws`, the drafter's stage).
     pub fn draws_drafts(&self) -> bool {
-        self.acceptance.drafting == evoserve::progress::Drafting::Sampled
+        self.acceptance.drafting == hlse::progress::Drafting::Sampled
     }
 
     pub fn content_context(&self) -> Option<&ContextLayout> {

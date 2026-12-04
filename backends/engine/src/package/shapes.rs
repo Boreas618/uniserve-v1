@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use evoserve::context::Context;
-use evoserve::mesh::DeviceMesh;
-use evoserve::model::Outputs;
-use evoserve::objects::CheckpointObject;
-use evoserve::request::Request;
+use hlse::context::Context;
+use hlse::mesh::DeviceMesh;
+use hlse::model::Outputs;
+use hlse::objects::CheckpointObject;
+use hlse::request::Request;
 use nn::family::{ExpertOrder, ExpertShape, TokenHistory};
 use registry::{Access, Budget, Extent, Handle, Module, Objects, Registry, Term};
 use service::lock;
@@ -20,7 +20,7 @@ use crate::modules::kernels::StageCache;
 /// The interface a model is registered under.
 pub(super) const MODEL: &str = "Model";
 
-/// The methods of the interface `Model` in their declaration order (`evoserve::register`).
+/// The methods of the interface `Model` in their declaration order (`hlse::register`).
 pub(super) const OPEN: u32 = 0;
 pub(super) const STATE: u32 = 1;
 pub(super) const FORWARD: u32 = 3;
@@ -48,7 +48,7 @@ pub(super) fn lend_checkpoint(registry: &mut Registry, architecture: &str) -> nn
     registry
         .objects_for(MODEL, architecture)
         .lend_payload(
-            <dyn CheckpointObject as evoserve::interface::Interface>::NAME,
+            <dyn CheckpointObject as hlse::interface::Interface>::NAME,
             (),
             Extent::whole(),
             Access::Read,
@@ -74,7 +74,7 @@ pub(super) fn cached_probe(
     order: &ExpertOrder,
     load_format: &str,
     drafts: u32,
-    acceptance: &evoserve::progress::Acceptance,
+    acceptance: &hlse::progress::Acceptance,
 ) -> nn::Result<ProbedShapes> {
     let placement = service::msgpack::encode(&(mesh, blocks))
         .map_err(|error| refused(format!("encoding placement key: {error}")))?;
@@ -90,8 +90,8 @@ pub(super) fn cached_probe(
         drafts,
         acceptance_rule: acceptance.rule.code(),
         acceptance_drafting: match acceptance.drafting {
-            evoserve::progress::Drafting::Argmax => 0,
-            evoserve::progress::Drafting::Sampled => 1,
+            hlse::progress::Drafting::Argmax => 0,
+            hlse::progress::Drafting::Sampled => 1,
         },
         acceptance_bits: acceptance.rates.iter().copied().map(f32::to_bits).collect(),
     };
@@ -168,7 +168,7 @@ fn probe_shapes(
     order: &ExpertOrder,
     load_format: &str,
     drafts: u32,
-    acceptance: &evoserve::progress::Acceptance,
+    acceptance: &hlse::progress::Acceptance,
 ) -> nn::Result<ProbedShapes> {
     // The shapes are read over the checkpoint the caller opened, composed with the base it
     // continues where it is an export of one.
@@ -306,7 +306,7 @@ fn forward_one_token(
         Ok(outputs) => {
             // The hidden state is read before `compute_logits` takes it: the model's call
             // releases the handle it is lent.
-            let hidden = outputs.last_hidden().map(evoserve::tensor::Tensor::handle);
+            let hidden = outputs.last_hidden().map(hlse::tensor::Tensor::handle);
             lock(host).record_outputs(registry.objects().handles(), hidden, None);
             let logits = hidden.and_then(|hidden_h| {
                 registry
@@ -328,7 +328,7 @@ fn forward_one_token(
 /// What the base lays out for the contexts a model declares, in the order it declares them,
 /// from each declaration and from which of the model's functions borrowed an appended context's
 /// fields in a forward of one token and a draft of one token: `paged` names each appended
-/// context a kernel borrowed fields of (`evoserve::context::pages`) with the functions that did,
+/// context a kernel borrowed fields of (`hlse::context::pages`) with the functions that did,
 /// and `rows` the hidden rows the forward copied into a context, each by the context's name.
 ///
 /// - An appended context whose fields the forward's kernels borrow is kept in the pool's pages,
@@ -442,7 +442,7 @@ fn layout(
 
 /// How each field of `context` is split over the tensor-parallel group, as the model declared it
 /// (`Context::shard`), in the fields' order.
-fn shards(context: &Context) -> Vec<Option<evoserve::context::Shard>> {
+fn shards(context: &Context) -> Vec<Option<hlse::context::Shard>> {
     (0..context.fields().len())
         .map(|field| context.shard_of(field).cloned())
         .collect()
@@ -452,7 +452,7 @@ fn shards(context: &Context) -> Vec<Option<evoserve::context::Shard>> {
 /// them, each keeping the context's fields (`Context::append`). The arena lays every field out by
 /// its declaration alone, whatever their number, shapes and element types
 /// (`crate::memory::pool::layout`), and a kernel borrows each by its name
-/// (`evoserve::context::pages`), so the base reads no role into a field: an attention layer's
+/// (`hlse::context::pages`), so the base reads no role into a field: an attention layer's
 /// keys and values, an indexer's keys and a model's own encoded planes are all fields of a page.
 /// What no page can keep is refused: a context of no layer or no field, or a field whose entry
 /// holds no element.
@@ -500,7 +500,7 @@ fn overwritten(name: &str, context: &Context) -> nn::Result<Vec<Vec<StateField>>
 mod tests {
     use super::*;
 
-    use evoserve::tensor::DType as Element;
+    use hlse::tensor::DType as Element;
 
     /// The keys and values of `layers` attention layers of `kv_heads` heads of 128 BF16 elements,
     /// as a model declares their appended context.
@@ -534,8 +534,8 @@ mod tests {
         Context::overwrite(
             layers,
             &[
-                ("conv", evoserve::tensor::DType::Bf16, &[3, 64]),
-                ("recurrent", evoserve::tensor::DType::F32, &[4, 16, 16]),
+                ("conv", hlse::tensor::DType::Bf16, &[3, 64]),
+                ("recurrent", hlse::tensor::DType::F32, &[4, 16, 16]),
             ],
         )
     }
