@@ -1145,6 +1145,19 @@ fn exec_with(
     exec_bytes(&encoded, descriptors, image, sysroot)
 }
 
+/// The program name an exec of `image` gives the next image (its `argv[0]`): the path `image`
+/// was opened at, as the kernel states it for the descriptor. A process listing then names the
+/// executable that runs, not the one the process was first started from.
+///
+/// # Errors
+///
+/// The kernel states no path for the descriptor.
+fn image_name(image: &OwnedFd) -> anyhow::Result<std::ffi::OsString> {
+    let link = format!("/proc/self/fd/{}", image.as_raw_fd());
+    let path = std::fs::read_link(&link).with_context(|| format!("reading {link}"))?;
+    Ok(path.into_os_string())
+}
+
 fn exec_bytes(
     encoded: &[u8],
     descriptors: &Descriptors,
@@ -1162,11 +1175,7 @@ fn exec_bytes(
             .inherit(descriptor)
             .context("keeping a descriptor across the exec")?;
     }
-    let mut arguments = vec![
-        std::env::args_os()
-            .next()
-            .unwrap_or_else(|| "hlse".into()),
-    ];
+    let mut arguments = vec![image_name(image)?];
     arguments.extend(service::logging::arguments().into_iter().map(Into::into));
     arguments.extend(
         [
@@ -1215,9 +1224,7 @@ fn confirm(encoded: &[u8], image: &OwnedFd, sysroot: Option<&Named>) -> anyhow::
     // that path now holds another build. The kernel resolves the path before the exec closes
     // the descriptor in the child.
     let program = format!("/proc/self/fd/{}", image.as_raw_fd());
-    let name = std::env::args_os()
-        .next()
-        .unwrap_or_else(|| "hlse".into());
+    let name = image_name(image)?;
     let variables = environment(std::env::vars_os(), sysroot);
     let variables = variables.iter().filter_map(|pair| {
         let bytes = pair.as_bytes();
