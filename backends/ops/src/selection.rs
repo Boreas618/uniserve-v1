@@ -23,6 +23,9 @@
 //! another process linked first, so the first file published is the one every process reads.
 //! Every process of the host, and every later epoch of the deployment, reads the same choice, and
 //! a read-only root shipped with a release's modules carries the choices measured for them.
+//! Processes share choices only through a root they share, so the ranks of one group held by
+//! several processes, on several hosts, start only once every process proved it records in one
+//! directory (the engine's rank load).
 //!
 //! **Lifetime.** The table lives as long as the process, and its files as long as the cache: a
 //! module unloaded and loaded again finds what it chose before. Nothing in the table is removed.
@@ -126,6 +129,16 @@ pub fn set_roots((read_only, writable): (Vec<PathBuf>, PathBuf)) -> Result<()> {
         writable,
     });
     Ok(())
+}
+
+/// The roots this process reads and records choices in, as [`set_roots`] set them: the read-only
+/// roots in their order and the writable root; `None` when none were set, so choices stay in
+/// this process's memory. Processes agree a choice only through roots they share, which a rank
+/// group spanning processes checks at its start.
+pub fn roots() -> Option<(&'static [PathBuf], &'static Path)> {
+    ROOTS
+        .get()
+        .map(|roots| (roots.read_only.as_slice(), roots.writable.as_path()))
 }
 
 /// The choice recorded for `problem` of the module `module`, `None` when none is.
