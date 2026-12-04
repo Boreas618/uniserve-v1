@@ -977,8 +977,9 @@ impl Graphs {
     /// The device bytes generation `next`, of the serving modules and other kernel sources,
     /// takes beside the serving graphs until its commit ([`Graphs::retargets`]): the
     /// instantiation of each graph it copies or captures again, each at what its serving
-    /// graph's measured ([`Costs::bytes`]), and, when it captures any, a rehearsal's memory, a
-    /// region as large as the runner's.
+    /// graph's measured ([`Costs::bytes`]), as [`Graphs::update_bytes`] counts them. The buckets
+    /// it captures again rehearse in the runner's rehearsal region, which is held from the
+    /// worker's start and so is not counted.
     ///
     /// # Errors
     ///
@@ -991,26 +992,20 @@ impl Graphs {
         let state = self.state.borrow();
         let serving = state.serving.number();
 
-        let (mut graphs, mut captures) = (0, false);
+        let mut graphs = 0;
         for ((bucket, generation), graph) in &state.graphs {
             let served = served(&state.graphs, serving, bucket).map(|(newest, _)| newest);
             if served != Some(*generation) {
                 continue;
             }
+            // A graph whose kernels the generation leaves as they are is kept, not copied; every
+            // other one is copied or captured again beside the serving one.
             match retargeted_pairs(bucket, graph, next, replaced)? {
                 Some(pairs) if pairs.is_empty() => {}
-                Some(_) => graphs += graph.costs.bytes.unwrap_or(0),
-                None => {
-                    graphs += graph.costs.bytes.unwrap_or(0);
-                    captures = true;
-                }
+                _ => graphs += graph.costs.bytes.unwrap_or(0),
             }
         }
-        let rehearsal = match &self.device {
-            Some(cuda) if captures => cuda.region.bytes(),
-            _ => 0,
-        };
-        Ok(graphs + rehearsal)
+        Ok(graphs)
     }
 
     /// The device bytes one graph of these graphs' instantiations takes, at the mean of the

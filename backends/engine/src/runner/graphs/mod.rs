@@ -552,13 +552,26 @@ impl Graphs {
         let launching = cuda.launching.over(allocator)?;
         launching.set_kernels(Arc::clone(&kernels));
 
+        // The runner's rehearsal region, held from the worker's start, is the standing update
+        // room's: graphs whose region it can hold rehearse in it, so a generation of another
+        // shape allocates no rehearsal memory beside serving. Only graphs whose region outgrows
+        // it make a rehearsal region of their own, at their first rehearsal.
+        let standing = cuda
+            .rehearsal
+            .borrow()
+            .as_ref()
+            .filter(|held| held.memory.len() as u64 >= region.bytes())
+            .map(Arc::clone);
+        let device = Self::build_cuda(
+            launching,
+            cuda.stream.clone(),
+            cuda.replays_on.clone(),
+            region,
+        );
+        *device.rehearsal.borrow_mut() = standing;
+
         let graphs = Self {
-            device: Some(Self::build_cuda(
-                launching,
-                cuda.stream.clone(),
-                cuda.replays_on.clone(),
-                region,
-            )),
+            device: Some(device),
             profile: Context::meta(None),
             preparing,
             inputs,
