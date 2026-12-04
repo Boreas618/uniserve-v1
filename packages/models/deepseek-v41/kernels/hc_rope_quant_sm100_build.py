@@ -523,16 +523,18 @@ def compile(request):
         )
         return
 
-    if kernel == "hc_expand_sm100":
+    if kernel == "hc_embed_sm100":
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"EVOSERVE_KERNEL_HC_EXPAND": 1},
+            definitions={"EVOSERVE_KERNEL_HC_EMBED": 1},
         )
         signature = {
-            "x_ptr": "*bf16",
+            "ids_ptr": "*u32",
+            "table_ptr": "*bf16",
             "out_ptr": "*bf16",
             "dim": "i64",
+            "rows": "i64",
         }
         cuda.cubin(
             request, unit, cuda.Kernel(kernel, 8, signature, shared=0, pdl=True)

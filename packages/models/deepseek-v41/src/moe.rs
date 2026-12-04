@@ -30,8 +30,8 @@ use crate::kernels::{
     ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, ROUTER_PARTIALS, Route, RouteArgs,
     RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, SharedDownCombine,
     SharedDownCombineArgs, SharedOverlapArgs, SharedOverlapCombine, SharedOverlapCombineArgs,
-    SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs,
-    router_is_overlapped, router_route_align_is_overlapped, router_scratch,
+    SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs, routed_record_len,
+    router_is_overlapped, router_records, router_route_align_is_overlapped, router_scratch,
     shared_down_is_overlapped, shared_is_overlapped, start_router, start_shared_down,
     start_shared_expert, supports_routed_experts, supports_sm100_moe,
 };
@@ -482,6 +482,31 @@ impl Experts {
             }
         };
 
+        // Up to 48 tokens with the shared expert started beside the forward, the routed experts
+        // run upstream's 8-row chain ([`RoutedExperts`]), which groups the rows by expert itself
+        // from `routes`: the router then builds no `Grouping` tile layout (`phase = 6`, or no
+        // `Align` after the fallback route).
+        let routed_chain = overlap_shared
+            && x.dtype() == DType::Bf16
+            && supports_routed_experts(
+                tokens,
+                top,
+                held,
+                hidden,
+                intermediate,
+                self.up_gate.1.shape().len() == 4,
+            );
+
+        // At 1-8 tokens the router's one-cluster top-k also writes the chain's route record
+        // (`phase = 7`, upstream's gate_route slot), so the chain's GEMM1 follows the router
+        // directly. `aligned` then holds that record instead of the tile layout.
+        let record_in_router = routed_chain
+            && router_records(tokens, hidden, experts, top, held)
+            && (overlap_router || (overlap_route_align && self.gate.dtype() == DType::Bf16));
+        if record_in_router {
+            aligned = Tensor::temporary(&[routed_record_len(tokens, top, held)], DType::I32);
+        }
+
         if let (true, Some((su_w, su_s, sd_w, sd_s))) = (overlap_shared, shared_fused) {
             // Start the full non-TMEM MXFP8 shared expert (`SharedUpSwigluQuant + SharedDown ->
             // FP32 shared_out`) beside the forward; the launch holds `sh_codes`, `sh_scales` and
@@ -518,7 +543,13 @@ impl Experts {
                             first: self.held.start,
                             held,
                             scale: self.scale,
-                            phase: 2,
+                            phase: if record_in_router {
+                                7
+                            } else if routed_chain {
+                                6
+                            } else {
+                                2
+                            },
                         })?;
                         drop(logits);
                         Ok(Some(counters))
@@ -532,12 +563,14 @@ impl Experts {
                             out: routes,
                         })?;
                         drop(logits);
-                        call::<Align>(AlignArgs {
-                            routes,
-                            first: self.held.start,
-                            held,
-                            out: aligned,
-                        })?;
+                        if !routed_chain {
+                            call::<Align>(AlignArgs {
+                                routes,
+                                first: self.held.start,
+                                held,
+                                out: aligned,
+                            })?;
+                        }
                         Ok(None)
                     }
                 };
@@ -710,28 +743,19 @@ impl Experts {
             })?);
         }
 
-        // Up to 48 tokens with the shared expert started beside the forward: the routed experts
-        // in 8-row tiles ([`RoutedExperts`]: route kernel, GEMM1, GEMM2 back to back under PDL),
-        // their FP32 route rows summed onto the shared expert's output in route order. The
-        // started shared expert (and `ffn_spread`) is waited for after the chain, so nothing
-        // stands between its three launches.
-        if overlap_shared
-            && x.dtype() == DType::Bf16
-            && supports_routed_experts(
-                tokens,
-                top,
-                held,
-                hidden,
-                intermediate,
-                self.up_gate.1.shape().len() == 4,
-            )
-        {
-            drop((aligned, up_work_ctr));
+        // The routed chain ([`RoutedExperts`]: route kernel, GEMM1, GEMM2 back to back under PDL
+        // in 8-row tiles; no route kernel when the router wrote the record), its FP32 route rows
+        // summed onto the shared expert's output in route order. The started shared expert (and
+        // `ffn_spread`) is waited for after the chain, so nothing stands between its launches.
+        if routed_chain {
+            drop(up_work_ctr);
+            let unbound = Tensor::unbound();
             let mut routed = Tensor::temporary(&[tokens * top, hidden], DType::F32);
             call::<RoutedExperts>(RoutedExpertsArgs {
                 codes: x_codes,
                 scales: x_scales,
                 routes: &routes,
+                record: if record_in_router { &aligned } else { &unbound },
                 up_gate: &self.up_gate.0,
                 up_scale: &self.up_gate.1,
                 down: &self.down.0,
@@ -740,7 +764,7 @@ impl Experts {
                 limit: self.limit,
                 out: &mut routed,
             })?;
-            drop(routes);
+            drop((routes, aligned));
             if let Some(wait_spread) = before_combine.take() {
                 wait_spread()?;
             }

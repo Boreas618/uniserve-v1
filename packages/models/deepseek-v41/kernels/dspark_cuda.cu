@@ -625,23 +625,24 @@ extern "C" __global__ void __launch_bounds__(32) dsv41_dspark_pop_draft_sm100(
   DSV41_PDL_RELEASE();
 }
 
-// Grid: (tokens, 3 * (dim / 1024), 1), Block: (128, 1, 1).
-// Fused HC-4 stream mean across 3 target layers + direct per-32 MXFP8 quantization into
-// `(codes [tokens, 3 * dim], scales [tokens, 3 * dim / 32])`, eliminating the `[tokens, 15360]`
-// BF16 intermediate round-trip and standalone `quantize` launch before `main_proj`.
-extern "C" __global__ void __launch_bounds__(128) dsv41_stream_mean_cat_quant_sm100(
-    const __nv_bfloat16* __restrict__ h0_ptr,
-    const __nv_bfloat16* __restrict__ h1_ptr,
-    const __nv_bfloat16* __restrict__ h2_ptr,
+// Grid: (tokens, dim / 1024, 1), Block: (128, 1, 1).
+// HC-4 stream mean of one DSpark capture `h [tokens, 4, dim]` + direct per-32 MXFP8
+// quantization into its third `part` (0..3) of `main_proj`'s input
+// `(codes [tokens, 3 * dim], scales [tokens, 3 * dim / 32])`: columns `part * dim ..`, the
+// concatenation order of the three captures. Every 32-column scale group lies inside one third,
+// so the three launches write the same bytes as one launch over the concatenation would, and
+// each capture's launch can run as soon as that capture exists.
+extern "C" __global__ void __launch_bounds__(128) dsv41_stream_mean_quant_sm100(
+    const __nv_bfloat16* __restrict__ h_ptr,
     uint8_t* __restrict__ codes_ptr,
     uint8_t* __restrict__ scales_ptr,
-    int64_t dim) {
+    int64_t dim,
+    int64_t part) {
   const int64_t tok = blockIdx.x;
-  const int64_t blocks_per_src = (dim + 1023) >> 10;
-  const int64_t src_idx = static_cast<int64_t>(blockIdx.y) / blocks_per_src;
-  const int64_t blk = static_cast<int64_t>(blockIdx.y) - src_idx * blocks_per_src;
+  const int64_t src_idx = part;
+  const int64_t blk = static_cast<int64_t>(blockIdx.y);
   const int64_t c8 = blk * 1024 + static_cast<int64_t>(threadIdx.x) * 8;
-  const __nv_bfloat16* src = (src_idx == 0) ? h0_ptr : ((src_idx == 1) ? h1_ptr : h2_ptr);
+  const __nv_bfloat16* src = h_ptr;
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();

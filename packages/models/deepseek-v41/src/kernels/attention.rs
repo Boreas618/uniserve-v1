@@ -702,13 +702,14 @@ fn launch_attend_inv_quant(
         };
         // Fuse split-K reduction + inverse RoPE + MXFP8 quantization directly in Blackwell
         // thread-block cluster DSMEM (`num_ctas = parts`) for `heads == 16` when `parts` is
-        // `2/4` (`g4_k64` at BS=16/32/64 via TMA bulk DSMEM, `h16_8w` fallback for `parts in {2,4}`).
+        // `2/4/8` (`g4_k64` at BS=16/32/64 via TMA bulk DSMEM, `h16_8w` for `parts in {2,4,8}`).
+        // The cluster merge computes the separate reducer's arithmetic in the same order (the
+        // denominator follows the reducer's shuffle tree), so both write the same bytes; at
+        // `parts == 8` (sparse, `tokens <= 32`) it replaces the partial store, the reducer
+        // launch and its read-back.
         let cluster_reduce = heads == 16
             && ((use_g4 && matches!(parts, 2 | 4))
-                || (!use_g4
-                    && !use_lean
-                    && !use_h32
-                    && (parts == 2 || parts == 4 || (parts == 8 && tokens <= 4))));
+                || (!use_g4 && !use_lean && !use_h32 && matches!(parts, 2 | 4 | 8)));
         let grid_blocks = if use_g4 {
             let cap = if cluster_reduce {
                 (sms / parts) * parts
