@@ -317,10 +317,18 @@ mod tests {
         let _peer = TcpStream::connect(&address).await.unwrap();
         accepted(&inbound, &manager, 2, first, &shutdown).await;
 
+        // A dial the listener queued and no engine took observes the close on this test's own
+        // socket: closing a listener resets the connections still in its accept queue, whatever
+        // another socket on the host does with the port it frees.
+        let mut queued = TcpStream::connect(&address).await.unwrap();
         inbound.unlisten(2, first).unwrap();
+        let mut byte = [0; 1];
+        let read = tokio::time::timeout(Duration::from_secs(10), queued.read(&mut byte))
+            .await
+            .expect("the listener's close reaches the dial it queued");
         assert!(
-            TcpStream::connect(&address).await.is_err(),
-            "the listener closed with its last holder"
+            matches!(&read, Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset),
+            "the listener closed with its last holder: {read:?}"
         );
         shutdown.cancel();
     }
