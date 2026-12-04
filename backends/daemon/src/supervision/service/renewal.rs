@@ -8,16 +8,20 @@
 //! heartbeats go unrenewed for a third of the term ends every process it runs. So while the
 //! service thread waits for that work, it runs the work on a thread of its own and goes on with
 //! the leases alone: the leader renews every heartbeat its members send ([`renewing`]), and a
-//! member sends the heartbeats its lease asks for and takes the leader's renewals
-//! ([`beating`]). Every other frame stays received on its connection, in order, for the service
-//! loop of this image or the next ([`service::Connection::try_take`]); nothing else is served
-//! until the work ends.
+//! member sends the heartbeats its lease asks for and takes the leader's renewals and its
+//! statement of an exec ([`beating`]). The exec itself, from the leader's statement to its next
+//! image's service, renews nothing: the members hold their leases through it instead
+//! ([`crate::supervision::lease`]). Every other frame stays received on its connection, in
+//! order, for the service loop of this image or the next ([`service::Connection::try_take`]);
+//! nothing else is served until the work ends.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use proto::process::{FromMember, Heartbeat, Renewal, ToMember, from_member, to_member};
+use proto::process::{
+    FromMember, Heartbeat, LeaderExec, Renewal, ToMember, from_member, to_member,
+};
 use service::{Connection, Waker};
 
 use super::Membership;
@@ -91,14 +95,25 @@ pub(super) fn beating<T: Send>(
         if failed {
             return (Vec::new(), None);
         }
+        // The leader's renewals, and its statement of an exec, which holds the lease as the
+        // service loop holds it.
         let renewals = leader.try_take::<ToMember>(|message| {
-            matches!(message.kind, Some(to_member::Kind::Renewal(_)))
+            matches!(
+                message.kind,
+                Some(to_member::Kind::Renewal(_) | to_member::Kind::LeaderExec(_))
+            )
         });
         match renewals {
             Ok(renewals) => {
                 for renewal in renewals {
-                    if let Some(to_member::Kind::Renewal(Renewal { sequence })) = renewal.kind {
-                        lease.renewed(sequence);
+                    match renewal.kind {
+                        Some(to_member::Kind::Renewal(Renewal { sequence })) => {
+                            lease.renewed(sequence);
+                        }
+                        Some(to_member::Kind::LeaderExec(LeaderExec { deadline_ms })) => {
+                            lease.hold(monotonic_ns(), Duration::from_millis(deadline_ms));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -202,6 +217,7 @@ mod tests {
             started: Vec::new(),
             lease: Some(Duration::from_secs(30)),
             heard,
+            held: 0,
             rejoin_handover: None,
             supports_exec: true,
         }

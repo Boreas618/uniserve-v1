@@ -31,12 +31,17 @@
 (*   the lease expired: the member daemon ended the launch's processes     *)
 (*   when it went a third of the lease unrenewed, and the leader takes the *)
 (*   launch as ended only once the whole lease passed since it last heard  *)
-(*   the member, so the end it states is proven by time; before the       *)
-(*   expiry nothing of the node counts as ended. The lease's timing        *)
-(*   (bounded clock-rate drift, the processes ending within two thirds of  *)
-(*   the lease after the member's trigger) orders the member's fence       *)
-(*   before the leader's expiry; untimed, it is the guard that the lease's *)
-(*   end is taken with the processes ended (`Fenced`). Hazard              *)
+(*   the member, so the end it states is proven by time; before the expiry *)
+(*   nothing of the node counts as ended. The lease's timing (bounded      *)
+(*   clock-rate drift, the processes ending within two thirds of the lease *)
+(*   after the member's trigger) orders the member's fence before the      *)
+(*   leader's expiry, also across a leader's exec, which renews nothing    *)
+(*   until its next image serves: the leader states the exec to its        *)
+(*   members first with the exec's deadline, a member then fences a third  *)
+(*   of the lease and the deadline past its last renewed heartbeat, and    *)
+(*   the leader expires it no earlier than the whole lease and the         *)
+(*   deadline past the statement. Untimed, the timing is the guard that    *)
+(*   the lease's end is taken with the processes ended (`Fenced`). Hazard  *)
 (*   `ExpireEarly`: the leader takes the launch as ended while it runs.    *)
 (* - Blocks: a host's device pages, owned by the storage of the epochs     *)
 (*   that claim them, written by requests, cached under the key of their   *)
@@ -345,8 +350,9 @@ Stopped(env, l) ==
 
 \* A lease's end proves the end of a launch on a node the leader lost: the member daemon ended its
 \* processes before the leader's expiry (it fences itself a third of the lease after its last
-\* renewal; a member that died took them with it through their lifeline), and no node reports the
-\* exit. Hazard `ExpireEarly`: the leader takes the launch as ended while its processes run on.
+\* renewal, and the exec's deadline later through a leader's exec it was stated, which the
+\* leader's expiry waits as long for; a member that died took them with it through their
+\* lifeline), and no node reports the exit. Hazard `ExpireEarly`: the leader takes the launch as ended while its processes run on.
 Fenced(env, l) ==
     IF "ExpireEarly" \in Hazards THEN env
     ELSE EndRequests([env EXCEPT !.eng[l].life = "fenced"], l)

@@ -483,10 +483,11 @@ impl LeaderService {
             .filter(|member| lost.contains(&member.node_rank))
         {
             // What it started, and what it may have started for a spawn it never replied to, is
-            // in doubt from now on: until its lease expires, when it holds one.
+            // in doubt from now on: until its lease expires, when it holds one, and no earlier
+            // than the floor of an exec this leader stated to it, through which it held its lease.
             let expires = member
                 .lease
-                .map(|lease| super::super::lease::expiry(member.heard, lease));
+                .map(|lease| super::super::lease::expiry(member.heard, lease, member.held));
             let doubted: Vec<InDoubt> = member
                 .started
                 .iter()

@@ -1147,7 +1147,20 @@ message ToMember {
     MemberExecCommit member_exec_commit = 7;
     // Requests the member daemon to exec back to its held previous image and sysroot.
     MemberExecRollback member_exec_rollback = 8;
+    // The leader executes its next image: it renews no heartbeat until that image serves, and
+    // the member holds its lease through the exec's deadline (`LeaderExec`).
+    LeaderExec leader_exec = 9;
   }
+}
+
+// The leader's statement, before it passes its connections to its next image, that it executes
+// that image within `deadline_ms`. The member's lease then runs until a third of the lease and
+// the deadline past the sending of its last renewed heartbeat; once that passes with no renewal
+// from the next image, the member ends every process it runs, as on any lapse of its lease. The
+// leader takes the member's launches as ended, should it lose it, no earlier than the whole
+// lease and the deadline past the instant it stated the exec.
+message LeaderExec {
+  uint64 deadline_ms = 1;
 }
 
 // Leader request for a member daemon to replace its own image in place across `fexecve`.

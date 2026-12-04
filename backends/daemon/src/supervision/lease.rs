@@ -10,6 +10,24 @@
 //! more (it fences itself). The leader takes a lost member's launches as ended once `L` has
 //! passed since it last heard the member.
 //!
+//! The leader's exec stops its renewals: from the moment it passes its connections on until the
+//! next image's service goes on, no thread of the leader reads a heartbeat. Before it passes them
+//! on, the leader states the exec to every member that agreed on `proto::LEADER_EXEC`
+//! (`process::LeaderExec`) with the exec's deadline `D` ([`EXEC_DEADLINE`]), and from then on
+//! takes such a member as lost no earlier than `L + D` past the instant it stated it
+//! ([`expiry`]). The member holds its lease through the exec: it runs until `L / 3 + D` past the
+//! sending of its last renewed heartbeat ([`Lease::hold`]), and ends its processes at that
+//! instant if the next image renewed no heartbeat by then, as it would on any lapse. The hold
+//! ends with the exec: once the next image renews a heartbeat the member sent after it took the
+//! statement, the lease runs a third of the term past that heartbeat again.
+//!
+//! Why the hold keeps the margin: every renewal the member received before the statement renews
+//! a heartbeat the member sent before the leader stated the exec, since the connection delivers
+//! in order; so the held lease ends at most `L / 3 + D` after an instant that precedes the
+//! statement, and the leader waits `L + D` from the statement. A later statement holds from the
+//! last renewed heartbeat again rather than from the lease's end, so holds never add up beyond
+//! the leader's latest floor.
+//!
 //! Why that is safe: the member sent the heartbeat its lease rests on no later than the leader
 //! received it, so the member starts ending its processes at most `L / 3` after an instant that
 //! precedes the leader's last hearing, and its supervisor sends `SIGKILL` at most
@@ -59,8 +77,17 @@ pub(crate) struct Lease {
     /// Each heartbeat sent and not yet renewed: its sequence number and the instant it was sent.
     sent: VecDeque<(u64, u64)>,
     /// The instant the lease runs out: a third of the term past the sending of the last renewed
-    /// heartbeat.
+    /// heartbeat, or past that by an exec's deadline the leader stated ([`Lease::hold`]).
     until: u64,
+    /// When the member sent the last heartbeat the leader renewed, or asked to join before any:
+    /// the instant a hold runs from. A handoff from an image that kept none holds from its next
+    /// renewal.
+    #[serde(default)]
+    renewed_at: u64,
+    /// When the member took the statement of the leader's exec it holds its lease through, until
+    /// a heartbeat sent from then on is renewed: the leader's next image serves.
+    #[serde(default)]
+    held_since: Option<u64>,
 }
 
 impl Lease {
@@ -74,6 +101,8 @@ impl Lease {
             beat_at: granted,
             sent: VecDeque::new(),
             until: granted.saturating_add(term / 3),
+            renewed_at: granted,
+            held_since: None,
         }
     }
 
@@ -92,13 +121,36 @@ impl Lease {
 
     /// Takes the leader's renewal of heartbeat `sequence`: the lease runs until a third of the
     /// term past the instant that heartbeat was sent, and the earlier heartbeats are renewed with
-    /// it. A renewal of a heartbeat not awaited changes nothing.
+    /// it. A renewal of a heartbeat not awaited changes nothing. A heartbeat sent since the
+    /// member took a statement of the leader's exec ends the hold ([`Lease::hold`]): the leader's
+    /// next image serves, and the lease runs a third of the term past that heartbeat alone.
     pub(crate) fn renewed(&mut self, sequence: u64) {
         let Some(&(_, sent)) = self.sent.iter().find(|(sent, _)| *sent == sequence) else {
             return;
         };
         self.sent.retain(|(sent, _)| *sent > sequence);
-        self.until = self.until.max(sent.saturating_add(self.term / 3));
+        self.renewed_at = self.renewed_at.max(sent);
+        let renewed_until = sent.saturating_add(self.term / 3);
+        if self.held_since.is_some_and(|since| sent >= since) {
+            self.held_since = None;
+            self.until = renewed_until;
+        } else {
+            self.until = self.until.max(renewed_until);
+        }
+    }
+
+    /// Takes, at `now`, the leader's statement that it executes its next image within `deadline`
+    /// (`process::LeaderExec`): the lease runs until a third of the term and `deadline` past the
+    /// sending of the last renewed heartbeat, through an exec that renews nothing, and ends then
+    /// unless the next image renewed a heartbeat sent from `now` on. A lease already held further
+    /// changes nothing.
+    pub(crate) fn hold(&mut self, now: u64, deadline: Duration) {
+        let held = self
+            .renewed_at
+            .saturating_add(self.term / 3)
+            .saturating_add(nanos(deadline));
+        self.until = self.until.max(held);
+        self.held_since = Some(now);
     }
 
     /// Whether the lease ran out at `now`: the member is to end every process it runs.
@@ -112,10 +164,29 @@ impl Lease {
     }
 }
 
+/// How long a leader's exec may take, from its statement to the members until the next image's
+/// service renews their heartbeats again: confirming that the next image reads the handoff, which
+/// is bounded by `CONFIRM_TIMEOUT` (60 s), executing it or, when that fails, this image again,
+/// and the image's start up to its service, which reads nothing of the file system it was
+/// installed on: the image runs from a copy resident in the host's memory
+/// (`service::image::resident`). A member holds its lease for that long past its usual end
+/// ([`Lease::hold`]).
+pub(crate) const EXEC_DEADLINE: Duration = Duration::from_secs(120);
+
+/// The leader's floor for a member it stated an exec to at `stated`, a leader's instant: the
+/// term `term` and [`EXEC_DEADLINE`] past it, which [`expiry`] takes the member's lost launches
+/// as ended no earlier than.
+pub(crate) fn exec_floor(stated: u64, term: Duration) -> u64 {
+    stated
+        .saturating_add(nanos(term))
+        .saturating_add(nanos(EXEC_DEADLINE))
+}
+
 /// The instant a lost member's launches are taken as ended at the leader: the term `term` past
-/// `heard`, the instant the leader last heard the member.
-pub(crate) fn expiry(heard: u64, term: Duration) -> u64 {
-    heard.saturating_add(nanos(term))
+/// `heard`, the instant the leader last heard the member, and no earlier than `held`, the floor
+/// of the last exec the leader stated to it ([`exec_floor`], 0 for none).
+pub(crate) fn expiry(heard: u64, term: Duration, held: u64) -> u64 {
+    heard.saturating_add(nanos(term)).max(held)
 }
 
 #[cfg(test)]
@@ -172,6 +243,47 @@ mod tests {
             .map(|second| second * SECOND)
             .find(|now| lease.expired(*now))
             .unwrap();
-        assert_eq!(expiry(heard, TERM) - end, 20 * SECOND + SECOND / 2);
+        assert_eq!(expiry(heard, TERM, 0) - end, 20 * SECOND + SECOND / 2);
+    }
+
+    /// A member the leader stated its exec to holds its lease the exec's deadline past a third of
+    /// the term from its last renewed heartbeat, and the leader's floor from the statement falls
+    /// two thirds of the term after that end. The next image's renewal of a heartbeat sent before
+    /// the statement keeps the hold; one sent since ends it. A second statement holds from the
+    /// last renewed heartbeat again, not from the first hold's end.
+    #[test]
+    fn a_held_lease_ends_the_exec_s_deadline_late_and_before_the_leader_s_floor() {
+        let third = nanos(TERM) / 3;
+        let mut lease = Lease::new(TERM, 0);
+        let sent_at = 5 * SECOND;
+        assert_eq!(lease.beat(sent_at), Some(1));
+        lease.renewed(1);
+        // A heartbeat on its way as the leader stops renewing.
+        assert_eq!(lease.beat(8 * SECOND), Some(2));
+
+        // The leader states the exec at 9 s, and the member takes the statement at once.
+        let stated = 9 * SECOND;
+        lease.hold(stated, EXEC_DEADLINE);
+        let held_end = sent_at + third + nanos(EXEC_DEADLINE);
+        assert!(!lease.expired(held_end - 1));
+        assert!(lease.expired(held_end));
+        let floor = exec_floor(stated, TERM);
+        assert_eq!(expiry(sent_at, TERM, floor), floor);
+        assert_eq!(floor - held_end, 2 * third + (stated - sent_at));
+
+        // The exec lasts 30 s. The next image renews the heartbeat sent before the statement,
+        // which keeps the hold, then one sent during the exec, which ends it.
+        assert_eq!(lease.beat(36 * SECOND), Some(3));
+        lease.renewed(2);
+        assert!(!lease.expired(held_end - 1));
+        lease.renewed(3);
+        assert!(!lease.expired(36 * SECOND + third - 1));
+        assert!(lease.expired(36 * SECOND + third));
+
+        // A second exec stated at once holds from the heartbeat renewed at 36 s.
+        lease.hold(37 * SECOND, EXEC_DEADLINE);
+        let second_end = 36 * SECOND + third + nanos(EXEC_DEADLINE);
+        assert!(!lease.expired(second_end - 1));
+        assert!(lease.expired(second_end));
     }
 }

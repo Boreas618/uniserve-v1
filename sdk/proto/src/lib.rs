@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, LISTENERS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, LEADER_EXEC);
 
 /// The version of the engine interface in which the handler of an admin request reads the
 /// observation store's tables through cursors, a message of rows at a time (`Fetch`,
@@ -266,6 +266,15 @@ pub const HANDOVER: u32 = 39;
 /// a ZMQ PUB or ROUTER that subscribers dial does. An engine whose process link agreed on an
 /// earlier version asks for none, and its packages' listens fail.
 pub const LISTENERS: u32 = 40;
+
+/// The version of the engine interface in which a leader daemon states its exec to its members
+/// before it executes its next image (`process::ToMember::leader_exec`, `process::LeaderExec`),
+/// with the exec's deadline: the member holds its lease through the exec, which renews none of
+/// its heartbeats, and still ends its processes once the deadline passes with no renewal from
+/// the next image. A member whose connection agreed on an earlier version is stated nothing, and
+/// its lease runs out a third of the lease after the exec began unless the next image renewed it
+/// by then.
+pub const LEADER_EXEC: u32 = 41;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

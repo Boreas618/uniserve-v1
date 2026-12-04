@@ -205,74 +205,154 @@ fn a_stop_of_a_launch_on_a_lost_node_proves_its_end_once_the_node_s_lease_expire
     );
 }
 
+/// A member daemon this test leads over a raw connection, as a leader would: it joined, was
+/// welcomed under a lease of `LED_LEASE`, and was forwarded one spawn of a sleeping process.
+struct Led {
+    connection: service::Connection,
+    member: Daemon,
+    _directory: tempfile::TempDir,
+}
+
+/// The lease the member of [`Led`] runs under.
+const LED_LEASE: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+impl Led {
+    fn start() -> Self {
+        use proto::process::{Head, Owner, ToMember, owner, to_member};
+
+        let directory = tempfile::tempdir().unwrap();
+        let leader = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let endpoint = leader.endpoint().clone();
+        let member = std::thread::spawn({
+            let options = DaemonOptions {
+                deployment: crate::support::DEPLOYMENT.to_owned(),
+                runtime: runtime(&directory.path().join("member")),
+                gpus: directory.path().join("member.gpus"),
+                nnodes: 2,
+                node_rank: 1,
+                host: "member".to_owned(),
+                address: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+                dist_init_addr: Some(endpoint),
+                socket: directory.path().join("member.sock"),
+                join_timeout: daemon::JOIN_TIMEOUT,
+                join_wait: daemon::JOIN_WAIT,
+                node_lease: daemon::DEFAULT_NODE_LEASE,
+                storage: storage::Settings::default(),
+                image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
+            };
+            move || Daemon::start(options, None).unwrap()
+        });
+        let mut connection = loop {
+            if let Some(connection) = leader.try_accept().unwrap() {
+                break connection;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let hello: proto::process::Hello = connection.recv_next().unwrap();
+        let version = proto::agree(hello.oldest, hello.newest, proto::ENGINE_INTERFACE).unwrap();
+        assert!(version >= proto::LEADER_EXEC);
+        connection
+            .deliver(&proto::process::Welcome {
+                build: proto::BUILD.to_owned(),
+                version,
+                lease_ms: u64::try_from(LED_LEASE.as_millis()).unwrap(),
+                ..proto::process::Welcome::default()
+            })
+            .unwrap();
+        let member = member.join().unwrap();
+        connection
+            .deliver(&ToMember {
+                kind: Some(to_member::Kind::Forwarded(proto::process::Forwarded {
+                    connection: None,
+                    request: Some(proto::process::Request {
+                        id: 1,
+                        kind: Some(request::Kind::Spawn(sleeper("member", "group", 1, 0))),
+                    }),
+                    owner: Some(Owner {
+                        owner: Some(owner::Owner::Head(Head {})),
+                    }),
+                })),
+            })
+            .unwrap();
+        Self {
+            connection,
+            member,
+            _directory: directory,
+        }
+    }
+
+    /// Takes what the member sends for `period`, or until it closes its connection as it stops:
+    /// renews each heartbeat when `renew` says so, and notes the process it started. Returns
+    /// whether the member still serves, and when this test last renewed a heartbeat.
+    fn lead(
+        &mut self,
+        period: std::time::Duration,
+        renew: bool,
+        process: &mut Option<crate::support::Process>,
+        last_renewed: &mut Option<std::time::Instant>,
+    ) -> bool {
+        use proto::process::{FromMember, Renewal, ToMember, from_member, to_member};
+
+        let until = std::time::Instant::now() + period;
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            let message = match self.connection.recv::<FromMember>(left) {
+                Ok(Some(message)) => message,
+                Ok(None) => continue,
+                Err(_) => return false,
+            };
+            match message.kind {
+                Some(from_member::Kind::Replied(replied)) => {
+                    if let Some(proto::process::Reply {
+                        kind: Some(reply::Kind::Spawned(spawned)),
+                        ..
+                    }) = replied.reply
+                    {
+                        *process = Some(crate::support::Process::of(spawned.pid));
+                    }
+                }
+                Some(from_member::Kind::Heartbeat(heartbeat)) if renew => {
+                    self.connection
+                        .deliver(&ToMember {
+                            kind: Some(to_member::Kind::Renewal(Renewal {
+                                sequence: heartbeat.sequence,
+                            })),
+                        })
+                        .unwrap();
+                    *last_renewed = Some(std::time::Instant::now());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// States to the member that the leader executes its next image within `deadline`.
+    fn state_exec(&mut self, deadline: std::time::Duration) {
+        use proto::process::{LeaderExec, ToMember, to_member};
+
+        self.connection
+            .deliver(&ToMember {
+                kind: Some(to_member::Kind::LeaderExec(LeaderExec {
+                    deadline_ms: u64::try_from(deadline.as_millis()).unwrap(),
+                })),
+            })
+            .unwrap();
+    }
+}
+
 /// A member whose leader renews none of its heartbeats ends every process it runs once a third
 /// of its lease passed since it sent the last heartbeat the leader renewed, and serves no more:
 /// a leader that cannot reach it (a partition) takes its launches as ended once the whole lease
 /// passed since it last heard it.
 #[test]
 fn a_member_whose_heartbeats_go_unrenewed_ends_its_processes() {
-    use proto::process::{
-        FromMember, Head, Owner, Renewal, ToMember, from_member, owner, to_member,
-    };
+    use proto::process::{FromMember, Renewal, ToMember, from_member, to_member};
 
-    let directory = tempfile::tempdir().unwrap();
-    // The leader is this test: it welcomes the member under a lease of 1.5 s, forwards it a
-    // spawn, renews its heartbeats for a while and then stops renewing them.
-    let leader = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
-    let endpoint = leader.endpoint().clone();
-    let member = std::thread::spawn({
-        let options = DaemonOptions {
-            deployment: crate::support::DEPLOYMENT.to_owned(),
-            runtime: runtime(&directory.path().join("member")),
-            gpus: directory.path().join("member.gpus"),
-            nnodes: 2,
-            node_rank: 1,
-            host: "member".to_owned(),
-            address: Some(std::net::Ipv4Addr::LOCALHOST.into()),
-            dist_init_addr: Some(endpoint),
-            socket: directory.path().join("member.sock"),
-            join_timeout: daemon::JOIN_TIMEOUT,
-            join_wait: daemon::JOIN_WAIT,
-            node_lease: daemon::DEFAULT_NODE_LEASE,
-            storage: storage::Settings::default(),
-            image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
-        };
-        move || Daemon::start(options, None).unwrap()
-    });
-    let mut connection = loop {
-        if let Some(connection) = leader.try_accept().unwrap() {
-            break connection;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    };
-    let hello: proto::process::Hello = connection.recv_next().unwrap();
-    let version = proto::agree(hello.oldest, hello.newest, proto::ENGINE_INTERFACE).unwrap();
-    assert!(version >= proto::LEASES);
-    let lease = std::time::Duration::from_millis(1_500);
-    connection
-        .deliver(&proto::process::Welcome {
-            build: proto::BUILD.to_owned(),
-            version,
-            lease_ms: 1_500,
-            ..proto::process::Welcome::default()
-        })
-        .unwrap();
-    let member = member.join().unwrap();
-
-    connection
-        .deliver(&ToMember {
-            kind: Some(to_member::Kind::Forwarded(proto::process::Forwarded {
-                connection: None,
-                request: Some(proto::process::Request {
-                    id: 1,
-                    kind: Some(request::Kind::Spawn(sleeper("member", "group", 1, 0))),
-                }),
-                owner: Some(Owner {
-                    owner: Some(owner::Owner::Head(Head {})),
-                }),
-            })),
-        })
-        .unwrap();
+    let mut led = Led::start();
+    let lease = LED_LEASE;
 
     // Renew every heartbeat for twice the lease, then none: the member is to end its process
     // and stop no earlier than a third of the lease past the last renewed heartbeat's sending.
@@ -281,7 +361,7 @@ fn a_member_whose_heartbeats_go_unrenewed_ends_its_processes() {
     let mut last_renewed = None;
     let mut beats = 0;
     // The member closes its connection as it stops.
-    while let Ok(message) = connection.recv_next::<FromMember>() {
+    while let Ok(message) = led.connection.recv_next::<FromMember>() {
         match message.kind {
             Some(from_member::Kind::Replied(replied)) => {
                 if let Some(proto::process::Reply {
@@ -295,7 +375,7 @@ fn a_member_whose_heartbeats_go_unrenewed_ends_its_processes() {
             Some(from_member::Kind::Heartbeat(heartbeat)) => {
                 beats += 1;
                 if renewing.elapsed() < 2 * lease {
-                    connection
+                    led.connection
                         .deliver(&ToMember {
                             kind: Some(to_member::Kind::Renewal(Renewal {
                                 sequence: heartbeat.sequence,
@@ -309,7 +389,7 @@ fn a_member_whose_heartbeats_go_unrenewed_ends_its_processes() {
         }
     }
     let fenced = last_renewed.expect("a heartbeat was renewed").elapsed();
-    member.wait().unwrap();
+    led.member.wait().unwrap();
     let process = process.expect("the member started the process");
     assert!(!process.runs(), "the member's process outlived its lease");
     assert!(
@@ -320,6 +400,76 @@ fn a_member_whose_heartbeats_go_unrenewed_ends_its_processes() {
         fenced >= lease / 3 - lease / 10 && fenced < lease,
         "the member stopped {fenced:?} after its last renewal, outside a third of its lease"
     );
+}
+
+/// A member whose leader states its exec holds its lease through the exec's deadline, which
+/// renews none of its heartbeats: its process runs on well past a third of its lease, and once
+/// the deadline passed with no renewal (the next image never served) the member ends its
+/// process and stops, still before the leader's floor of the whole lease and the deadline.
+#[test]
+fn a_member_holds_its_lease_through_a_stated_leader_exec_until_the_deadline() {
+    let mut led = Led::start();
+    let lease = LED_LEASE;
+    let deadline = std::time::Duration::from_secs(2);
+    let mut process = None;
+    let mut last_renewed = None;
+
+    assert!(led.lead(lease, true, &mut process, &mut last_renewed));
+    led.state_exec(deadline);
+    let stated = std::time::Instant::now();
+    assert!(
+        led.lead(lease, false, &mut process, &mut last_renewed),
+        "the member stopped within a lease of the exec's statement"
+    );
+    let process = process.expect("the member started the process");
+    assert!(
+        process.runs(),
+        "the member ended its process during the exec"
+    );
+
+    // The exec never ends: the member stops by itself, which closes its connection.
+    let ended = !led.lead(2 * (lease + deadline), false, &mut None, &mut None);
+    assert!(ended, "the member held its lease past the exec's deadline");
+    let fenced = last_renewed.expect("a heartbeat was renewed").elapsed();
+    let since_stated = stated.elapsed();
+    led.member.wait().unwrap();
+    assert!(
+        !process.runs(),
+        "the member's process outlived its held lease"
+    );
+    assert!(
+        fenced >= lease / 3 + deadline - lease / 10 && since_stated < lease + deadline,
+        "the member stopped {fenced:?} after its last renewal, outside its held lease"
+    );
+}
+
+/// A member whose leader's next image serves within the exec's deadline goes on as before: the
+/// image renews the heartbeats the member sent meanwhile, and the member's process runs on past
+/// the deadline.
+#[test]
+fn a_member_runs_on_once_the_leader_s_next_image_renews_its_lease() {
+    let mut led = Led::start();
+    let lease = LED_LEASE;
+    let deadline = std::time::Duration::from_secs(2);
+    let mut process = None;
+    let mut last_renewed = None;
+
+    assert!(led.lead(lease, true, &mut process, &mut last_renewed));
+    led.state_exec(deadline);
+    // The exec takes the whole lease, three times the part an unheld lease would last.
+    assert!(led.lead(lease, false, &mut process, &mut last_renewed));
+    // The next image serves: it renews every heartbeat, past the exec's deadline.
+    assert!(
+        led.lead(lease + deadline, true, &mut process, &mut last_renewed),
+        "the member stopped although the next image renewed its lease"
+    );
+    let process = process.expect("the member started the process");
+    assert!(process.runs(), "the member ended its process");
+
+    // The leader is gone: the member ends its process.
+    drop(led.connection);
+    led.member.wait().unwrap();
+    assert!(!process.runs());
 }
 
 #[test]
