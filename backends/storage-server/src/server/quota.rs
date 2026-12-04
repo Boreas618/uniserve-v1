@@ -1,7 +1,10 @@
 //! The GPUs' quotas ([`Quota`]) as the server's ledger counts them: one per GPU for each
 //! deployment that uses it, which the server states in its responses ([`Request::Usage`],
-//! [`Request::Quota`], its listing). The ledger alone decides what a quota admits: this module
-//! only names its parts.
+//! [`Request::Quota`], its listing). The ledger decides what a quota admits, with one rule
+//! beside it that this module holds: a quota grows, by an allocation or a worker's raised
+//! reservation, only while it leaves room for the Transfer Server's CUDA context on the GPU,
+//! which the ledger counts only once the server holds it
+//! ([`Server::check_transfer_context_quota`], [`Server::check_reservation_raise`]).
 //!
 //! A quota's usage has three parts:
 //!
@@ -267,17 +270,8 @@ impl Server {
         gpu: [u8; 16],
         location: LocationId,
     ) -> Result<(), (ErrorKind, String)> {
-        if let Some(context_item) = item_id(Item::TransferContext)
-            && self
-                .ledger
-                .transfer_reservations()
-                .iter()
-                .any(|((of, item), bytes)| *of == location && *item == context_item && *bytes > 0)
-        {
-            return Ok(());
-        }
-        let context_bytes = self.transfer_context_bytes(gpu);
-        if context_bytes == 0 {
+        let context = self.unheld_context(gpu, location);
+        if context == 0 {
             return Ok(());
         }
         let mut checked: Vec<DeploymentId> = Vec::new();
@@ -286,14 +280,7 @@ impl Server {
                 continue;
             }
             checked.push(*deployment);
-            let quota = self.ledger.quota(*deployment, location);
-            let exceeds = quota.limit.is_some_and(|limit| {
-                quota
-                    .usage()
-                    .and_then(|usage| usage.checked_add(context_bytes))
-                    .is_none_or(|total| total > limit)
-            });
-            if exceeds {
+            if leaves_no_context_room(&self.ledger.quota(*deployment, location), context) {
                 let caller = self.deployment_of_proc(id);
                 return Err(self.quota_refusal(
                     &caller,
@@ -303,6 +290,69 @@ impl Server {
             }
         }
         Ok(())
+    }
+
+    /// Refuses a worker's reservation `items` on `gpu` (stating `limit`) that raises its
+    /// deployment's quota there into the room of the Transfer Server's unheld CUDA context: the
+    /// rule [`Self::check_transfer_context_quota`] holds an allocation to, applied to the quota
+    /// as the reservation would leave it ([`DeviceStorage::reserve_quota`]), before the ledger
+    /// takes it. A reservation that does not raise the quota's usage is left to the ledger,
+    /// which admits it within the limit: a process that gives quota back is never refused for
+    /// room it did not take.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Quota`], naming every reservation of the quota, so the engine makes room
+    /// from its KV cache and asks again.
+    ///
+    /// [`DeviceStorage::reserve_quota`]: hlse_core::device_storage::DeviceStorage::reserve_quota
+    pub(super) fn check_reservation_raise(
+        &self,
+        id: ClientId,
+        (gpu, location): ([u8; 16], LocationId),
+        limit: Option<u64>,
+        items: &[(ItemId, u64)],
+        what: &str,
+    ) -> Result<(), (ErrorKind, String)> {
+        let context = self.unheld_context(gpu, location);
+        if context == 0 {
+            return Ok(());
+        }
+        // A reservation the machine refuses before it weighs the quota is refused by its take.
+        let Some((deployment, after)) =
+            self.ledger
+                .reserve_quota(id, location, limit, &items.to_vec())
+        else {
+            return Ok(());
+        };
+        let before = self.ledger.quota(deployment, location).usage();
+        let raises = match (before, after.usage()) {
+            (Some(before), Some(after)) => after > before,
+            // Past `u64::MAX` the ledger refuses the reservation itself.
+            _ => false,
+        };
+        if raises && leaves_no_context_room(&after, context) {
+            let name = self.names.deployment(deployment).to_owned();
+            return Err(self.quota_refusal(&name, location, what));
+        }
+        Ok(())
+    }
+
+    /// The bytes of the Transfer Server's CUDA context on `gpu` (numbered `location`) that every
+    /// quota of the GPU keeps room for: zero while the server holds the context, which its
+    /// `Item::TransferContext` reservation counts then, or states no context there.
+    fn unheld_context(&self, gpu: [u8; 16], location: LocationId) -> u64 {
+        let held = item_id(Item::TransferContext).is_some_and(|context_item| {
+            self.ledger
+                .transfer_reservations()
+                .iter()
+                .any(|((of, item), bytes)| *of == location && *item == context_item && *bytes > 0)
+        });
+        if held {
+            0
+        } else {
+            self.transfer_context_bytes(gpu)
+        }
     }
 
     /// The refusal of a request doing `what` that would take the quota of `deployment` on `gpu`
@@ -331,4 +381,16 @@ impl Server {
             ),
         )
     }
+}
+
+/// Whether `quota` leaves less than `context` bytes beside its usage within its limit: the room
+/// the Transfer Server's unheld CUDA context needs in every quota of its GPU. A quota of no limit
+/// always leaves it; a usage past `u64::MAX` never does.
+fn leaves_no_context_room(quota: &hlse_core::device_storage::Quota, context: u64) -> bool {
+    quota.limit.is_some_and(|limit| {
+        quota
+            .usage()
+            .and_then(|usage| usage.checked_add(context))
+            .is_none_or(|total| total > limit)
+    })
 }

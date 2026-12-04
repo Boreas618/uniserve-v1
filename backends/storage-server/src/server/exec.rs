@@ -1196,10 +1196,11 @@ mod tests {
         )
         .unwrap();
 
-        // Reserve 600 of a 1000-byte quota: a 200-byte allocation fits alone (600 + 200 <= 1000),
-        // but with the unheld 500-byte Transfer Server context it exceeds the limit (1300 > 1000).
+        // Reserve 400 of a 1000-byte quota, which leaves the unheld 500-byte Transfer Server
+        // context its room (400 + 500 <= 1000): a 200-byte allocation fits alone (400 + 200 <=
+        // 1000), but with the context it exceeds the limit (400 + 200 + 500 > 1000).
         worker
-            .reserve(gpu, 2000, Some(1000), vec![(Item::Process, 600)])
+            .reserve(gpu, 2000, Some(1000), vec![(Item::Process, 400)])
             .unwrap();
         let refused = worker.allocate(Location::Device { gpu }, 200, None);
         assert!(
@@ -1214,7 +1215,7 @@ mod tests {
         );
         // Refusal rolled back the pending allocation in the ledger.
         let quotas = worker.usage(vec![gpu]).unwrap().quotas;
-        assert_eq!(quotas[0].usage(), 600);
+        assert_eq!(quotas[0].usage(), 400);
 
         // Once room is made (200 + 200 + 500 <= 1000), the server admits the allocation and
         // forwards `Event::Allocate` to the Transfer Server.

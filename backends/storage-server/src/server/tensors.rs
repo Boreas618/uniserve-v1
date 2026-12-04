@@ -271,6 +271,12 @@ impl Server {
             .filter_map(|(item, bytes)| Some((item_id(*item)?, *bytes)))
             .collect();
         let location = self.names.location_id(Location::Device { gpu })?;
+        let what = format!("reserving on GPU {}", ::storage::protocol::gpu_name(&gpu));
+        // A worker's raise is held to the room of the Transfer Server's unheld context, as an
+        // allocation is; the Transfer Server's own reservations are what that room is for.
+        if matches!(reserver, Reserver::Worker { .. }) {
+            self.check_reservation_raise(id, (gpu, location), limit, &numbered, &what)?;
+        }
         let (input, deployment) = match reserver {
             Reserver::Worker { deployment } => (
                 Input::Reserve {
@@ -289,7 +295,6 @@ impl Server {
                 None,
             ),
         };
-        let what = format!("reserving on GPU {}", ::storage::protocol::gpu_name(&gpu));
         match self.take(input) {
             Answer::Done(Done::Reserved { .. }) => {
                 // The GPU's total as the last process that reserved on it stated it.
