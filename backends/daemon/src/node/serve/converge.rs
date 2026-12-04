@@ -63,8 +63,7 @@ impl Node {
                 errors = ?outcome.errors,
                 "rolling back already-upgraded member daemons after partial member exec failure"
             );
-            self.rollback_member_hosts(live, Some(outcome.succeeded))
-                .await;
+            roll_back_members(&live.daemon, Some(outcome.succeeded), &self.shutdown).await;
         }
         let summary = outcome
             .errors
@@ -79,56 +78,6 @@ impl Node {
     pub(super) fn commit_members(&self, live: &LiveDeployment) {
         if let Some(daemon) = service::lock(&live.daemon).as_ref() {
             daemon.member_exec_commit();
-        }
-    }
-
-    /// Rolls back upgraded member daemons (all supporting members, or `hosts` when specified)
-    /// to their held previous images before the leader rolls itself back.
-    pub(super) async fn rollback_member_hosts(&self, live: &LiveDeployment, hosts: Option<Vec<String>>) {
-        let daemon_arc = Arc::clone(&live.daemon);
-        let mut rollback_task = tokio::task::spawn_blocking(move || {
-            let daemon = service::lock(&daemon_arc);
-            let Some(daemon) = daemon.as_ref() else {
-                return Ok(crate::supervision::MemberExecOutcome::default());
-            };
-            daemon.member_exec_rollback(hosts)
-        });
-        let result = tokio::select! {
-            result = &mut rollback_task => result,
-            () = tokio::time::sleep(MEMBER_EXEC_TIMEOUT) => {
-                if let Some(daemon) = service::lock(&live.daemon).as_ref() {
-                    daemon.member_exec_cancel();
-                }
-                warn!(
-                    timeout_s = MEMBER_EXEC_TIMEOUT.as_secs(),
-                    "timed out waiting for member daemons to roll back"
-                );
-                return;
-            }
-            () = self.shutdown.cancelled() => {
-                if let Some(daemon) = service::lock(&live.daemon).as_ref() {
-                    daemon.member_exec_cancel();
-                }
-                return;
-            }
-        };
-        match result {
-            Ok(Ok(outcome)) => {
-                if !outcome.succeeded.is_empty() {
-                    info!(
-                        members = ?outcome.succeeded,
-                        "rolled back member daemons to their previous images"
-                    );
-                }
-                if !outcome.errors.is_empty() {
-                    warn!(
-                        errors = ?outcome.errors,
-                        "some member daemons reported errors during rollback"
-                    );
-                }
-            }
-            Ok(Err(error)) => warn!("rolling back member daemons failed: {error:#}"),
-            Err(error) => warn!("member daemon rollback task failed: {error}"),
         }
     }
 
@@ -165,6 +114,7 @@ impl Node {
                     image,
                     sysroot: Some(sysroot),
                     reading: handoff::Reading::Refused,
+                    members: handoff::Members::Stay,
                 };
                 Box::pin(handoff::exec(
                     ctx,
@@ -624,6 +574,7 @@ impl Node {
                             image,
                             sysroot: None,
                             reading: handoff::Reading::Refused,
+                            members: handoff::Members::Stay,
                         };
                         Box::pin(handoff::exec(
                             ctx,
@@ -767,9 +718,6 @@ impl Node {
             command.ended(ended).await;
         }
         if let (true, Some(previous)) = (rolled_back, previous) {
-            if let Some(live) = self.live() {
-                self.rollback_member_hosts(&live, None).await;
-            }
             self.execute_previous(previous).await;
         }
     }
@@ -819,6 +767,7 @@ impl Node {
                     image: previous,
                     sysroot,
                     reading: handoff::Reading::Confirmed,
+                    members: handoff::Members::RollBack(self.shutdown.clone()),
                 };
                 Box::pin(handoff::exec(
                     ctx,
@@ -877,5 +826,59 @@ impl Node {
         ))
         .await
     }
+}
 
+/// Rolls back the upgraded member daemons of the leader's service `daemon` (all supporting members,
+/// or `hosts` when specified) to their held previous images, waiting at most
+/// [`MEMBER_EXEC_TIMEOUT`] and no longer than until `shutdown`.
+pub(crate) async fn roll_back_members(
+    daemon: &Arc<Mutex<Option<Daemon>>>,
+    hosts: Option<Vec<String>>,
+    shutdown: &CancellationToken,
+) {
+    let daemon_arc = Arc::clone(daemon);
+    let mut rollback_task = tokio::task::spawn_blocking(move || {
+        let daemon = service::lock(&daemon_arc);
+        let Some(daemon) = daemon.as_ref() else {
+            return Ok(crate::supervision::MemberExecOutcome::default());
+        };
+        daemon.member_exec_rollback(hosts)
+    });
+    let result = tokio::select! {
+        result = &mut rollback_task => result,
+        () = tokio::time::sleep(MEMBER_EXEC_TIMEOUT) => {
+            if let Some(daemon) = service::lock(daemon).as_ref() {
+                daemon.member_exec_cancel();
+            }
+            warn!(
+                timeout_s = MEMBER_EXEC_TIMEOUT.as_secs(),
+                "timed out waiting for member daemons to roll back"
+            );
+            return;
+        }
+        () = shutdown.cancelled() => {
+            if let Some(daemon) = service::lock(daemon).as_ref() {
+                daemon.member_exec_cancel();
+            }
+            return;
+        }
+    };
+    match result {
+        Ok(Ok(outcome)) => {
+            if !outcome.succeeded.is_empty() {
+                info!(
+                    members = ?outcome.succeeded,
+                    "rolled back member daemons to their previous images"
+                );
+            }
+            if !outcome.errors.is_empty() {
+                warn!(
+                    errors = ?outcome.errors,
+                    "some member daemons reported errors during rollback"
+                );
+            }
+        }
+        Ok(Err(error)) => warn!("rolling back member daemons failed: {error:#}"),
+        Err(error) => warn!("member daemon rollback task failed: {error}"),
+    }
 }

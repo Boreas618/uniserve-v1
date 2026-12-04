@@ -490,6 +490,7 @@ fn a_handoff_with_configuration_this_image_lacks_reads_as_what_it_hands_over() {
         proto::config::EngineArgs::new(crate::config::engine_config(&Config::default()).unwrap());
     let replica = ReplicaHandoff {
         control: None,
+        peer_controls: Vec::new(),
         engine: 3,
         next_engine: 4,
         processes: Vec::new(),
