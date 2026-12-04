@@ -3250,7 +3250,9 @@ cudaError_t launch_c4_dsmem_variant(
     cudaStream_t stream) {
   constexpr size_t kSmem = bl_c4_dsmem_smem_bytes<BM>();
   auto kernel = block_linear_c4_dsmem_kernel<BM, SWIZZLED_A_SC>;
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/BM >= 64);
+  // Every tile height takes the maximum shared-memory carveout, so the kernel does not force a
+  // carveout change (and the drain it costs) against the MaxShared kernels around it.
+  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
   if (attr_err != cudaSuccess) return attr_err;
   return launch_pdl_cluster_z<4>(
       kernel, dim3(n_tiles, tiles_m, 4u), 224, kSmem, stream, w_tmap, a_tmap,
@@ -3418,7 +3420,11 @@ cudaError_t launch_wsk_variant(
   auto kernel = mxfp8_warp_splitk_sm100<
       OUTPUT_TILE, TOKEN_TILE, K_TILE, STAGES, B_LOADER_WARPS, REUSE_STAGES, QUANT_OUT, GROUPED,
       PUBLISH_MC, FUSE_QNORM>;
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+  // Above 40 KiB of shared memory the warp split-K takes the maximum carveout, so its grid (160
+  // CTAs for wo_b, 256 for wq_b) fits in one wave beside the MaxShared kernels around it without a
+  // carveout drain. The launch's values are unchanged.
+  const cudaError_t attr_err =
+      ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/kSmem > 40u * 1024u);
   if (attr_err != cudaSuccess) return attr_err;
   const unsigned gx = static_cast<unsigned>(call->groups * (call->width / OUTPUT_TILE));
   const unsigned gy = static_cast<unsigned>((call->rows + TOKEN_TILE - 1) / TOKEN_TILE);
