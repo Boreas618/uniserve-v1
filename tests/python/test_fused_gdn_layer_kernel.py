@@ -409,13 +409,21 @@ class Request:
 
     ``fresh`` starts at position 0 (a zero state), ``padding`` names no page,
     ``checkpoint`` keeps the state after that position of the span (-1 for
-    none), ``live_last`` makes the last position's token page the live page.
+    none), ``live_last`` makes its last position's token page the live page.
+    ``queries`` is its own positions, the first of the span (0: the whole
+    span), as a verification row of fewer drafts than the step's stride
+    holds: the rest of its span is padding, no request's positions.
     """
 
     fresh: bool = False
     padding: bool = False
     checkpoint: int = -1
     live_last: bool = False
+    queries: int = 0
+
+    def positions(self, span: int) -> int:
+        """The request's own positions of a step of ``span``."""
+        return self.queries or span
 
 
 @dataclass
@@ -473,7 +481,7 @@ def make_arena(case: Case, page_bytes: int, device, chooser) -> Arena:
             chooser.randrange(1 << 30)
         ),
     )
-    live, check, token = [], [], []
+    live, check, token, kept = [], [], [], []
     for r, req in enumerate(case.requests):
         live.append(NO_PAGE if req.padding else offsets[r])
         check.append(
@@ -481,15 +489,20 @@ def make_arena(case: Case, page_bytes: int, device, chooser) -> Arena:
             if req.checkpoint >= 0 and not req.padding
             else NO_PAGE
         )
+        own = req.positions(span)
         for t in range(span):
             if span == 1 or req.padding:
                 token.append(NO_PAGE)
-            elif req.live_last and t == span - 1:
+            elif req.live_last and t == own - 1:
                 token.append(live[-1])
             else:
                 token.append(offsets[2 * n + r * span + t])
+            # A padding position's token page is named, as the step's token
+            # pages name one for every position, and keeps nothing.
+            if t < own:
+                kept.append(token[-1])
     arena = Arena(data, page_bytes, live, check, token)
-    arena.named = sorted({o for o in live + check + token if o >= 0})
+    arena.named = sorted({o for o in live + check + kept if o >= 0})
     return arena
 
 
@@ -1084,7 +1097,8 @@ def stage(layer: Layer, case: Case) -> Staged:
         "output": _bf16(_randn(gen, tokens, HIDDEN, std=0.5, device="cuda:0")),
         "logits": _bf16(_randn(gen, tokens, HC, device="cuda:0")),
     }
-    lengths = [span if r.fresh else START + span for r in case.requests]
+    own = [r.positions(span) for r in case.requests]
+    lengths = [q if r.fresh else START + q for r, q in zip(case.requests, own)]
     checkpoints = [
         START + r.checkpoint + 1 if r.checkpoint >= 0 else 0
         for r in case.requests
@@ -1141,9 +1155,7 @@ def stage(layer: Layer, case: Case) -> Staged:
                 matrices.token, dtype=torch.int64, device=device
             ),
             "lengths": torch.tensor(lengths, dtype=torch.int32, device=device),
-            "queries": torch.tensor(
-                [span] * n, dtype=torch.int32, device=device
-            ),
+            "queries": torch.tensor(own, dtype=torch.int32, device=device),
             "checkpoints": torch.tensor(
                 checkpoints, dtype=torch.int32, device=device
             ),
@@ -1257,8 +1269,13 @@ def check(layer: Layer, staged: Staged) -> None:
     case, outs, arenas = staged.case, staged.outs, staged.arenas
     span = case.span
     ref = reference(staged.inputs, layer.weights, staged.sources, span)
+    # The outputs of a padding position are no request's.
     live = torch.tensor(
-        [not r.padding for r in case.requests for _ in range(span)],
+        [
+            not r.padding and t < r.positions(span)
+            for r in case.requests
+            for t in range(span)
+        ],
         device="cuda:0",
     )
     failures = []
@@ -1285,7 +1302,8 @@ def check(layer: Layer, staged: Staged) -> None:
                 if req.padding:
                     continue
                 after = ref[kind][rank][r]
-                for t in range(span):
+                own = req.positions(span)
+                for t in range(own):
                     offset = arena.token[r * span + t]
                     if offset >= 0:
                         got.append(page(arena, offset, dtype, shape))
@@ -1293,8 +1311,10 @@ def check(layer: Layer, staged: Staged) -> None:
                 if req.checkpoint >= 0:
                     got.append(page(arena, arena.check[r], dtype, shape))
                     want.append(after[req.checkpoint])
+                # The live state is the one after the request's last own
+                # position, whatever padding follows it in the span.
                 got.append(page(arena, arena.live[r], dtype, shape))
-                want.append(after[span - 1])
+                want.append(after[own - 1])
             ok, msg = compare(
                 torch.stack(got).float().flatten(1),
                 torch.stack([x.float() for x in want]).flatten(1),
@@ -1360,6 +1380,28 @@ def test_fresh_padding_and_checkpoint_requests(layer):
         Request(live_last=True, checkpoint=3),
     ]
     run_case(layer, Case(4, edges, seed=301))
+
+
+def test_verification_rows_of_fewer_queries_than_the_span(layer):
+    """Rows of different draft counts in one verification step.
+
+    A row that verifies fewer drafts than the step's stride keeps, as its live
+    state, the state after its own last position, and writes no state after a
+    padding position: what the next step of the row continues from is the
+    same whatever the other rows of its step verify.
+    """
+    rows = [
+        Request(queries=1, live_last=True),
+        Request(queries=2, live_last=True),
+        Request(live_last=True),
+        Request(queries=3, live_last=True),
+        Request(queries=2, checkpoint=1, live_last=True),
+        Request(queries=1, fresh=True, live_last=True),
+        Request(padding=True),
+        Request(queries=3),
+    ]
+    run_case(layer, Case(4, rows, seed=302))
+    run_case(layer, Case(4, rows, seed=303), True)
 
 
 def test_mixed_order_of_shapes(layer):
