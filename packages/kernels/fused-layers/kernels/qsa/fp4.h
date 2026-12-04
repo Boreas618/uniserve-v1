@@ -38,6 +38,13 @@ cudaError_t qsa_pack_down_tiles(const uint8_t* w, const uint8_t* ws, uint8_t* ti
 cudaError_t qsa_pack_first_tiles(const uint8_t* w, const uint8_t* ws, uint8_t* packed,
     cudaStream_t stream);
 
+/// Sets the function attributes the first split product and the fused products launch with, where
+/// the device does not already hold them. Setting one waits for the device to drain, so the
+/// sparse layer calls these before it launches any kernel of a call (`set_attributes` in
+/// `sparse_layer.cu`), and the launches below only rely on them.
+cudaError_t qsa_first_split_attributes();
+cudaError_t qsa_expert_fused_attributes();
+
 /// The first product of a step of four tokens, split over K into two FP32 partial sums,
 /// `partial` `[groups, 2, rows, EXPERT_ROWS]`, from the streaming tiles `full13` `[512,
 /// EXPERT_SEGMENTS, 184320]`.

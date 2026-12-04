@@ -687,8 +687,8 @@ inline cudaError_t launch(cudaStream_t stream, const float* scores, const int* p
     cudaLaunchAttribute attributes[2]{};
     int nattrs = 0;
     if constexpr (MULTI) {
-        cudaError_t status = cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
-        if (status != cudaSuccess) return status;
+        // Clusters of 16 blocks exceed the portable size: the enclosing module allows it on every
+        // instantiation before its first launch (`set_attributes` in `sparse_layer.cu`).
         config.gridDim = dim3(unsigned(parts), unsigned(chunk));
         attributes[nattrs].id = cudaLaunchAttributeClusterDimension;
         attributes[nattrs].val.clusterDim = {unsigned(parts), 1u, 1u};

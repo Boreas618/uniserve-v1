@@ -606,21 +606,32 @@ cudaError_t qsa_down_from_partials(const float* partials, const uint8_t* tiled, 
         tiled, route_slots, rows, first_scales, partials);
 }
 
+/// Dynamic shared memory of the first split product, bytes.
+constexpr int FIRST_SPLIT_SHARED = int(sizeof(smalln::Configuration<1280>::Shared));
+
+cudaError_t qsa_first_split_attributes() {
+    cudaFuncAttributes now{};
+    cudaError_t status = cudaFuncGetAttributes(&now, smalln::first_split_kernel);
+    if (status != cudaSuccess) return status;
+
+    if (now.maxDynamicSharedSizeBytes < FIRST_SPLIT_SHARED) {
+        status = cudaFuncSetAttribute(smalln::first_split_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, FIRST_SPLIT_SHARED);
+        if (status != cudaSuccess) return status;
+    }
+    if (now.preferredShmemCarveout != cudaSharedmemCarveoutMaxShared) {
+        status = cudaFuncSetAttribute(smalln::first_split_kernel,
+            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    }
+    return status;
+}
+
 cudaError_t qsa_first_split_partials(const uint8_t* a, const uint8_t* sfa, const uint8_t* full13,
     const int* counts, const int* active, const float* first_scales, int groups,
     const int* route_rows, const int* route_slots, int rows, float* partial, cudaStream_t stream) {
-    constexpr int shared = sizeof(smalln::Configuration<1280>::Shared);
-    // The attribute is the kernel's, set on every launch rather than remembered: a module holds
-    // no state between calls.
-    cudaError_t status = cudaFuncSetAttribute(smalln::first_split_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
-    if (status != cudaSuccess) return status;
-    status = cudaFuncSetAttribute(smalln::first_split_kernel,
-        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-    if (status != cudaSuccess) return status;
     // Two K halves of each of the expert's 128-row segments.
     return launch_dependent(smalln::first_split_kernel, dim3(2 * qsa::EXPERT_SEGMENTS, groups),
-        dim3(128), shared, stream,
+        dim3(128), FIRST_SPLIT_SHARED, stream,
         a, sfa, full13, counts, active, first_scales, route_rows, route_slots, rows, partial,
         nullptr, nullptr);
 }

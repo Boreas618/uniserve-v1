@@ -600,21 +600,27 @@ cudaError_t qsa_pack_first_tiles(const uint8_t* w, const uint8_t* ws, uint8_t* p
     return cudaGetLastError();
 }
 
-cudaError_t qsa_expert_fused(const uint8_t* a, const uint8_t* sfa, const uint8_t* first_tiled,
-    const uint8_t* down_tiled, const int* counts, const int* active, const float* first_scales,
-    int groups, const int* route_rows, const int* route_slots, int rows, float* out,
-    cudaStream_t stream) {
-    cudaFuncAttributes func_attr{};
-    cudaError_t status = cudaFuncGetAttributes(&func_attr, fused_fp4::expert_fused_kernel);
+cudaError_t qsa_expert_fused_attributes() {
+    cudaFuncAttributes now{};
+    cudaError_t status = cudaFuncGetAttributes(&now, fused_fp4::expert_fused_kernel);
     if (status != cudaSuccess) return status;
-    if (func_attr.maxDynamicSharedSizeBytes < fused_fp4::SharedBytes) {
+
+    if (now.maxDynamicSharedSizeBytes < fused_fp4::SharedBytes) {
         status = cudaFuncSetAttribute(fused_fp4::expert_fused_kernel,
             cudaFuncAttributeMaxDynamicSharedMemorySize, fused_fp4::SharedBytes);
         if (status != cudaSuccess) return status;
     }
-    status = cudaFuncSetAttribute(fused_fp4::expert_fused_kernel,
-        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-    if (status != cudaSuccess) return status;
+    if (now.preferredShmemCarveout != cudaSharedmemCarveoutMaxShared) {
+        status = cudaFuncSetAttribute(fused_fp4::expert_fused_kernel,
+            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    }
+    return status;
+}
+
+cudaError_t qsa_expert_fused(const uint8_t* a, const uint8_t* sfa, const uint8_t* first_tiled,
+    const uint8_t* down_tiled, const int* counts, const int* active, const float* first_scales,
+    int groups, const int* route_rows, const int* route_slots, int rows, float* out,
+    cudaStream_t stream) {
     // Tight upper bound on total 16-token chunks across all active experts:
     // sum_i ceil(c_i / 16) <= m + floor((rows * 10 - m) / 16), maximized at m = min(512, rows * 10).
     const int total_routes = rows * 10;
