@@ -32,7 +32,7 @@ FreezesRow(r, o, p) ==
 (* Whether an entry of row p of owner o in group g's table, of unit u and *)
 (* writable when w, is a reader's: g reads o's class in a memory of its   *)
 (* own, in which u is valid, and only reads it.                           *)
-ReaderRow(g, o, p, u, w) == g \in ReadersOf(o) /\ p \in Positions /\ ~w /\ Mem(g) \in valid[u]
+ReaderRow(g, o, p, u, w) == g \in ReadersOf(o) /\ p \in Positions /\ ~w /\ LiesIn(u, g) \in valid[u]
 
 (* The values every variable takes.                                        *)
 Stamps == [Groups -> 0 .. MaxBatch]
@@ -126,7 +126,7 @@ Tables ==
         /\ \A q \in Positions :
              (table[o][p].k = "private" /\ table[o][q].u = table[o][p].u) => p = q
         \* A block is valid in its holder's memory.
-        /\ table[o][p].u # NONE => Mem(ogroup[o]) \in valid[table[o][p].u]
+        /\ table[o][p].u # NONE => LiesIn(table[o][p].u, ogroup[o]) \in valid[table[o][p].u]
 
 OwnersOk ==
     \A o \in Owners :
@@ -202,9 +202,9 @@ CopiesOk ==
         /\ c.fill =>
              \/ /\ c.kind = "load"
                 /\ cache[c.k] = c.write
-                /\ Mem(c.g) \notin valid[c.write]
+                /\ LiesIn(c.write, c.g) \notin valid[c.write]
                 \* Nothing else fills that memory.
-                /\ \A x \in copies : (x.write = c.write /\ Mem(x.g) = Mem(c.g)) => x = c
+                /\ \A x \in copies : (x.write = c.write /\ LiesIn(x.write, x.g) = LiesIn(c.write, c.g)) => x = c
              \/ c.kind = "restore" /\ c.write \in Slots /\ alloc[c.write] = c.o
              \* A store fills host parts of its key's host block, which nothing
              \* else fills.
@@ -382,7 +382,7 @@ BatchesOk ==
              /\ x[1] \in Owners
              /\ x[2] \notin free
              /\ alloc[x[2]] \in {x[1], "shared"}
-             /\ x[2] \in Units => Mem(b.g) \in valid[x[2]]
+             /\ x[2] \in Units => LiesIn(x[2], b.g) \in valid[x[2]]
              /\ Covered(b, x[1], x[2])
         /\ \A x \in b.writes :
              /\ alloc[x[2]] = x[1]
@@ -423,14 +423,15 @@ CrossingsOk ==
              /\ ostate[t.o] # "new" /\ t.to \in ReadersOf(t.o)
              /\ \E u \in Units : t.units = {u} /\ t.writes = {u}
              /\ \A u \in t.writes :
-                  Mem(t.to) \notin valid[u] /\ (alloc[u] = t.o \/ alloc[u] = "shared")
+                  LiesIn(u, t.to) \notin valid[u] /\ (alloc[u] = t.o \/ alloc[u] = "shared")
              /\ ~Lending(t.o)
              \* One memory of a block is filled by one task or load at a time.
-             /\ \A x \in tasks :
-                  (x.kind = "replicate" /\ x # t /\ Mem(x.to) = Mem(t.to)) =>
-                      x.writes \cap t.writes = {}
+             /\ \A x \in tasks : \A u \in t.writes :
+                  (x.kind = "replicate" /\ x # t /\ LiesIn(u, x.to) = LiesIn(u, t.to)) =>
+                      u \notin x.writes
              /\ \A c \in copies :
-                  (c.fill /\ c.kind = "load" /\ Mem(c.g) = Mem(t.to)) => c.write \notin t.writes
+                  (c.fill /\ c.kind = "load" /\ LiesIn(c.write, c.g) = LiesIn(c.write, t.to)) =>
+                      c.write \notin t.writes
 
 -----------------------------------------------------------------------------
 

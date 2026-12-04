@@ -21,7 +21,7 @@ ReadIsolation ==
     \A b \in inflight : \A r \in b.reads :
         /\ r[2] \notin free
         /\ alloc[r[2]] \in {r[1], "shared"}
-        /\ r[2] \in Units => Mem(b.g) \in valid[r[2]]
+        /\ r[2] \in Units => LiesIn(r[2], b.g) \in valid[r[2]]
 CopyIsolation ==
     \A b \in inflight :
         /\ \A u \in b.cw : \E c \in copies : c.write = u /\ c.g = b.g /\ c.seq = b.seq
@@ -49,7 +49,7 @@ TaskIsolation ==
           [] t.kind = "replicate" ->
                \A u \in t.writes :
                   /\ u \notin free
-                  /\ alloc[u] = t.o \/ (alloc[u] = "shared" /\ Mem(t.to) \notin valid[u])
+                  /\ alloc[u] = t.o \/ (alloc[u] = "shared" /\ LiesIn(u, t.to) \notin valid[u])
 
 P1 == FreeUnheld /\ Exclusive /\ WriteIsolation /\ ReadIsolation /\ CopyIsolation /\ TaskIsolation
 =============================================================================

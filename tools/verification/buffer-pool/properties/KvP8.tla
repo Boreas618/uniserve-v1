@@ -3,12 +3,13 @@
 EXTENDS KvCore
 
 (* P8 Placement: a block is read only where its content is. A copy reads a *)
-(* device block in its group's memory and a host block on the host parts    *)
-(* its group copies with, and both hold the block's content; a copy fills  *)
-(* only host parts that do not hold its block.                             *)
+(* device block in the memory it lies in for its group (`LiesIn`) and a    *)
+(* host block on the host parts its group copies with, and both hold the   *)
+(* block's content; a copy fills only host parts that do not hold its      *)
+(* block.                                                                  *)
 CopiesPlaced ==
     \A c \in copies :
-        /\ c.read \in Units => Mem(c.g) \in valid[c.read]
+        /\ c.read \in Units => LiesIn(c.read, c.g) \in valid[c.read]
         /\ c.read \in HostUnits => GroupParts[c.g] \subseteq valid[c.read]
         /\ (c.fill /\ c.write \in HostUnits) => c.parts \cap valid[c.write] = {}
 
@@ -17,7 +18,7 @@ CopiesPlaced ==
 CrossingsPlaced ==
     \A t \in tasks : t.kind = "replicate" =>
         \A u \in t.units :
-            /\ Mem(ogroup[t.o]) \in valid[u]
+            /\ LiesIn(u, ogroup[t.o]) \in valid[u]
             /\ \A b \in inflight : \A w \in b.writes : w[2] # u
 
 (* An import, and another host's import through a borrow, reads the blocks  *)
