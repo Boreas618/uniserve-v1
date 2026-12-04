@@ -441,11 +441,11 @@ pub struct ParallelConfig {
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
     /// The build the epoch's engines run: the engine build of the daemon image that started them
-    /// ([`crate::ENGINE_BUILD`]) with the sysroot that image serves with
-    /// (`compile::sysroot::engine_build`), which every engine reports at its hello. A daemon that
-    /// moved to an image of another build, or to another sysroot, serves the epoch on, and its
-    /// next update is an epoch, whose engines it starts from its own image (`docs/admin.md`,
-    /// Updates).
+    /// ([`crate::ENGINE_BUILD`]) with the lock of the compile environment its sysroot holds
+    /// (`compile::sysroot::engine_build`), which every engine reports at its hello. Where the
+    /// sysroot lies is no part of it. A daemon that moved to an image of another build, or to a
+    /// sysroot that locks another compile environment, serves the epoch on, and its next update
+    /// is an epoch, whose engines it starts from its own image (`docs/admin.md`, Updates).
     #[reload(epoch)]
     pub executable: String,
     /// The model and its numerical representation.

@@ -30,8 +30,9 @@
 //! environment names ([`Named`]): the daemon executes the command's executable, or its own image
 //! when that is the command's, with [`VARIABLE`] as the command's environment states it, so the
 //! deployment moves to the sysroot the command locates. The engines' build is the executable's
-//! build and its sysroot ([`engine_build`]), so engines a daemon of another sysroot starts are of
-//! another build than the serving ones.
+//! build and the compile environment's lock in its sysroot ([`engine_build`]), so engines a
+//! daemon of another sysroot starts are of another build than the serving ones only when that
+//! sysroot locks another compile environment; another path to the same sources is the same build.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -184,13 +185,39 @@ impl Named {
 }
 
 /// The build of the engines this executable starts, as an engine states it at its hello and an
-/// epoch records it (`proto::config::EngineConfig::executable`): the executable's engine build
-/// ([`proto::ENGINE_BUILD`]) and the sysroot its processes serve with, whose built-in packages
-/// and compile environment its engines build and compile with. An executable that locates no
+/// epoch records it (`proto::config::EngineConfig::executable`), computed once per process.
+///
+/// It is what an engine runs: the executable's engine build ([`proto::ENGINE_BUILD`]) and the
+/// compile environment its kernels compile in, identified by its lock ([`build_in`]). Where the
+/// sysroot lies is no part of it: two sysroots of one compile lock compile every kernel alike,
+/// and the built-in packages an engine builds its module from are the epoch's own record
+/// (`EngineConfig::builtins`), whose change a generation takes. An executable that locates no
 /// sysroot states its engine build alone.
 pub fn engine_build() -> String {
-    match locate() {
-        Ok(sysroot) => format!("{} {}", proto::ENGINE_BUILD, sysroot.path().display()),
+    static BUILD: OnceLock<String> = OnceLock::new();
+    BUILD
+        .get_or_init(|| match locate() {
+            Ok(sysroot) => build_in(sysroot.path()),
+            Err(_) => proto::ENGINE_BUILD.to_owned(),
+        })
+        .clone()
+}
+
+/// The engine build of this executable serving with the sysroot at `sysroot`: its engine build
+/// and the SHA-256 of the compile environment's lock (`<sysroot>/backends/compile/python/uv.lock`,
+/// [`crate::PROJECT`]), in hexadecimal. `uv sync --locked` brings the environment to exactly that
+/// lock ([`crate::Environment::sync`]), so the lock's bytes stand for every package a kernel
+/// compiles with. A sysroot whose lock cannot be read states the engine build alone; no engine of
+/// it compiles, since its environment cannot be synced.
+pub fn build_in(sysroot: &Path) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    match std::fs::read(sysroot.join(crate::PROJECT).join("uv.lock")) {
+        Ok(lock) => format!(
+            "{} {}",
+            proto::ENGINE_BUILD,
+            crate::key::hex(&Sha256::digest(&lock))
+        ),
         Err(_) => proto::ENGINE_BUILD.to_owned(),
     }
 }
@@ -226,4 +253,33 @@ fn own() -> anyhow::Result<Sysroot> {
             executable.display()
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sysroot whose compile environment is locked by `lock`.
+    fn sysroot(lock: &str) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join(crate::PROJECT);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("uv.lock"), lock).unwrap();
+        root
+    }
+
+    /// Engines compile alike in two sysroots of one compile lock, wherever each lies, so their
+    /// builds are one; a sysroot that locks another compile environment is another build.
+    #[test]
+    fn the_engine_build_is_the_executable_and_the_compile_lock_not_the_sysroots_path() {
+        let serving = sysroot("version = 1\n");
+        let moved = sysroot("version = 1\n");
+        let relocked = sysroot("version = 2\n");
+
+        let build = build_in(serving.path());
+        assert!(build.starts_with(&format!("{} ", proto::ENGINE_BUILD)));
+        assert!(!build.contains(&serving.path().display().to_string()));
+        assert_eq!(build, build_in(moved.path()));
+        assert_ne!(build, build_in(relocked.path()));
+    }
 }
