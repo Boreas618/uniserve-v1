@@ -27,13 +27,13 @@ use crate::hyper::Partial;
 pub use crate::hyper::RoutedSum;
 use crate::kernels::{
     Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownAccum, ExpertDownAccumArgs,
-    ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, ROUTER_PARTIALS, Route, RouteArgs,
-    RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, SharedDownCombine,
-    SharedDownCombineArgs, SharedOverlapArgs, SharedOverlapCombine, SharedOverlapCombineArgs,
-    SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs,
-    router_is_overlapped, router_route_align_is_overlapped, router_scratch,
-    shared_down_is_overlapped, shared_is_overlapped, start_router, start_shared_down,
-    start_shared_expert, supports_routed_experts, supports_sm100_moe,
+    ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, ROUTER_PARTIALS, ROUTER_RECORD_TOKENS, Route,
+    RouteArgs, RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs,
+    SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs, SharedOverlapCombine,
+    SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant,
+    SwigluQuantArgs, routed_record_len, router_is_overlapped, router_route_align_is_overlapped,
+    router_scratch, shared_down_is_overlapped, shared_is_overlapped, start_router,
+    start_shared_down, start_shared_expert, supports_routed_experts, supports_sm100_moe,
 };
 use crate::linear::BlockScaled;
 
@@ -497,6 +497,18 @@ impl Experts {
                 self.up_gate.1.shape().len() == 4,
             );
 
+        // At 1-8 tokens the router's one-cluster top-k also writes the chain's route record
+        // (`phase = 7`, upstream's gate_route slot), so the chain's GEMM1 follows the router
+        // directly. `aligned` then holds that record instead of the tile layout.
+        let record_in_router = routed_chain
+            && tokens <= ROUTER_RECORD_TOKENS
+            && hidden == 5120
+            && matches!(experts, 128 | 384)
+            && (overlap_router || (overlap_route_align && self.gate.dtype() == DType::Bf16));
+        if record_in_router {
+            aligned = Tensor::temporary(&[routed_record_len(tokens, top, held)], DType::I32);
+        }
+
         if let (true, Some((su_w, su_s, sd_w, sd_s))) = (overlap_shared, shared_fused) {
             // Start the full non-TMEM MXFP8 shared expert (`SharedUpSwigluQuant + SharedDown ->
             // FP32 shared_out`) beside the forward; the launch holds `sh_codes`, `sh_scales` and
@@ -533,7 +545,13 @@ impl Experts {
                             first: self.held.start,
                             held,
                             scale: self.scale,
-                            phase: if routed_chain { 6 } else { 2 },
+                            phase: if record_in_router {
+                                7
+                            } else if routed_chain {
+                                6
+                            } else {
+                                2
+                            },
                         })?;
                         drop(logits);
                         Ok(Some(counters))
@@ -728,16 +746,18 @@ impl Experts {
         }
 
         // The routed chain ([`RoutedExperts`]: route kernel, GEMM1, GEMM2 back to back under PDL
-        // in 8-row tiles), its FP32 route rows summed onto the shared expert's output in route
-        // order. The started shared expert (and `ffn_spread`) is waited for after the chain, so
-        // nothing stands between its three launches.
+        // in 8-row tiles; no route kernel when the router wrote the record), its FP32 route rows
+        // summed onto the shared expert's output in route order. The started shared expert (and
+        // `ffn_spread`) is waited for after the chain, so nothing stands between its launches.
         if routed_chain {
-            drop((aligned, up_work_ctr));
+            drop(up_work_ctr);
+            let unbound = Tensor::unbound();
             let mut routed = Tensor::temporary(&[tokens * top, hidden], DType::F32);
             call::<RoutedExperts>(RoutedExpertsArgs {
                 codes: x_codes,
                 scales: x_scales,
                 routes: &routes,
+                record: if record_in_router { &aligned } else { &unbound },
                 up_gate: &self.up_gate.0,
                 up_scale: &self.up_gate.1,
                 down: &self.down.0,
@@ -746,7 +766,7 @@ impl Experts {
                 limit: self.limit,
                 out: &mut routed,
             })?;
-            drop(routes);
+            drop((routes, aligned));
             if let Some(wait_spread) = before_combine.take() {
                 wait_spread()?;
             }

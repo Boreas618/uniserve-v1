@@ -14,6 +14,7 @@ const ROUTER_OVERLAP_SM100: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("router_overlap_build.py", "router_overlap_build.py"),
         evoserve::kernel_file!("router_overlap_sm100.cu", "router_overlap_sm100.cu"),
+        evoserve::kernel_file!("routed_route.cuh", "routed_route.cuh"),
     ],
     module: "router_overlap_build",
 };
@@ -47,6 +48,10 @@ operator! {
     ///   `tokens > 32`);
     /// - `6`: phase `2` writing `routes` alone, for a consumer that groups the rows itself (the
     ///   kernels that cannot skip the tile layout still write it into `aligned`);
+    /// - `7`: phase `2` at 1-8 tokens of hidden 5120 over 128 or 384 experts whose one-cluster
+    ///   top-k also writes the 8-row routed chain's route record into `aligned`
+    ///   ([`routed_record_len`](super::routed_record_len) words), which
+    ///   [`RoutedExperts`](super::RoutedExperts) then takes as its bound `record`;
     /// - `4`: the 2D-TMA `tcgen05` (`W128xX32`) split-K BF16->FP32 `gate` alone, whose partials
     ///   the reduce [`start_router`] starts with `phase = 5` reads.
     ///
