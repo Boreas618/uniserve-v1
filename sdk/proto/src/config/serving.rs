@@ -236,6 +236,48 @@ pub const DEFAULT_BLOCK_SIZE: u32 = 64;
 /// it.
 pub const DEFAULT_HOST_RATIO: f64 = 2.0;
 
+/// Default share of the dual-arena device KV cache reserved for mutable state (active tail
+/// blocks, live recurrent states, and uncommitted trial blocks) when `write_protection = "always"`.
+pub const DEFAULT_MUTABLE_FRACTION: f64 = 0.15;
+
+/// Default periodic recurrent-state checkpoint interval in positions
+/// (`kv_cache_config.checkpoint_interval`), matching [`DEFAULT_BLOCK_SIZE`].
+pub const DEFAULT_CHECKPOINT_INTERVAL: NonZeroU32 = nonzero(64);
+
+/// Hardware write-protection mode for the device KV cache (`kv_cache_config.write_protection`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteProtection {
+    /// Continuous hardware read-only protection via dual `[ImmutableArena | GuardHole | MutableArena]`
+    /// mapping, `TableRing`, and stream-ordered batched SM `Publisher` (default).
+    #[default]
+    Always,
+    /// Steady-state single RW arena (zero publish copies, zero split); on entering `Trial`,
+    /// evacuates active tail blocks and live recurrent pages to `Spare`, drains the compute stream
+    /// once, protects the main arena `ReadOnly`, and restores `ReadWrite` on commit or rollback.
+    Trial,
+    /// Disables KV and table dual-mapping while retaining RO weights, host-RAM `WriteAheadLog`
+    /// zero-copy hard-fault restart, and `Sanitizer`.
+    Off,
+}
+
+impl WriteProtection {
+    /// Canonical lowercase configuration spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Trial => "trial",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl std::fmt::Display for WriteProtection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// The KV cache (`kv_cache_config`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
@@ -325,6 +367,38 @@ pub struct KvCacheConfig {
     #[serde(with = "values::duration")]
     #[reload(step)]
     pub lease: Duration,
+    /// Hardware write-protection mode for the device KV cache (`"always"`, `"trial"`, or `"off"`).
+    /// Changes the device arena mapping structure, so a change takes effect on a new epoch.
+    /// Omitted from serialized JSON when equal to the default (`"always"`) so rolling back to an
+    /// earlier engine binary sees no unknown field.
+    #[serde(skip_serializing_if = "is_default_write_protection")]
+    #[reload(epoch)]
+    pub write_protection: WriteProtection,
+    /// Share of the device KV cache physical segments allocated to `MutableArena` when
+    /// `write_protection = "always"` ([`DEFAULT_MUTABLE_FRACTION`] unless stated). Must be finite
+    /// and strictly inside `(0.0, 1.0)`. Omitted when equal to the default for rollback
+    /// compatibility.
+    #[serde(skip_serializing_if = "is_default_mutable_fraction")]
+    #[reload(epoch)]
+    pub mutable_fraction: f64,
+    /// Periodic recurrent-state checkpoint interval in positions
+    /// ([`DEFAULT_CHECKPOINT_INTERVAL`] unless stated). Omitted when equal to the default for
+    /// rollback compatibility.
+    #[serde(skip_serializing_if = "is_default_checkpoint_interval")]
+    #[reload(step)]
+    pub checkpoint_interval: NonZeroU32,
+}
+
+fn is_default_write_protection(mode: &WriteProtection) -> bool {
+    *mode == WriteProtection::Always
+}
+
+fn is_default_mutable_fraction(fraction: &f64) -> bool {
+    fraction.to_bits() == DEFAULT_MUTABLE_FRACTION.to_bits()
+}
+
+fn is_default_checkpoint_interval(interval: &NonZeroU32) -> bool {
+    *interval == DEFAULT_CHECKPOINT_INTERVAL
 }
 
 /// How a switch of a capability the epoch lays out storage for takes effect: switched off at the
@@ -359,6 +433,9 @@ impl Default for KvCacheConfig {
             prefetch_timeout_base: DEFAULT_PREFETCH_TIMEOUT_BASE,
             prefetch_timeout_per_ki_token: DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
             lease: DEFAULT_LEASE,
+            write_protection: WriteProtection::Always,
+            mutable_fraction: DEFAULT_MUTABLE_FRACTION,
+            checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
         }
     }
 }

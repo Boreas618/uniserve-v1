@@ -73,5 +73,6 @@ pub(crate) fn tuned() -> Arc<ArcSwap<Tuning>> {
         prefetch_timeout_per_ki_token: proto::config::DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
         lease: proto::config::DEFAULT_LEASE,
         boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
+        checkpoint_interval: proto::config::DEFAULT_CHECKPOINT_INTERVAL,
     }))
 }

@@ -328,6 +328,7 @@ fn step_values_come_back_from_their_command() {
         prefetch_timeout_per_ki_token: Duration::from_millis(125),
         lease: Duration::from_secs(20),
         boundary_interval: NonZeroU32::new(32).unwrap(),
+        checkpoint_interval: NonZeroU32::new(128).unwrap(),
     };
     let unstated = Tuning {
         revision: 1,
@@ -353,6 +354,7 @@ fn step_values_come_back_from_their_command() {
         prefetch_timeout_per_ki_token: proto::config::DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
         lease: proto::config::DEFAULT_LEASE,
         boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
+        checkpoint_interval: proto::config::DEFAULT_CHECKPOINT_INTERVAL,
     };
     let mut no_depth = stated.command(3);
     no_depth.queue_depths.insert("model".to_owned(), 0);
