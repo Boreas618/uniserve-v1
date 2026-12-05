@@ -180,6 +180,11 @@ pub enum Message {
     /// demoted, once every store issued ended. A region of a class without a host tier, or a
     /// step whose values switch the tier off, demotes nothing.
     Demote(u8, u32, Sender<u32>),
+    /// Copy the committed blocks of the predecessor's running requests into holder owners of this
+    /// scheduler in bounded rounds (`serving::precopy`), replying once the rounds end. Sent to an
+    /// epoch update's target after its shadow sandbox passes and immediately before it reports
+    /// `Parked`, so its holders hold the requests still running at the switch.
+    Precopy(Sender<()>),
     /// End every request the scheduler holds, aborted, and stop.
     Shutdown,
 }
@@ -336,8 +341,7 @@ pub struct Scheduler {
     /// ([`Scheduler::submit_roomed_imports`]). The log of its landing measures from both.
     import_rooms: HashMap<OwnerId, (runtime::Request, usize, usize, Instant, Option<Instant>)>,
     /// The holder owners of an epoch update's pre-copy, by the predecessor's `(session, owner)`
-    /// each copies ([`Scheduler::precopy`]), until a continuation takes one or the scheduler
-    /// resumes.
+    /// each copies (`Message::Precopy`), until a continuation takes one or the scheduler resumes.
     holders: serving::Holders,
     /// When the holders no continuation took are given back: a drain's lend's span after the
     /// scheduler resumed, set while holders remain ([`Scheduler::release_stale_holders`]).
@@ -354,9 +358,8 @@ pub struct Scheduler {
     /// by owner, until the request publishes them or the owner leaves: committed on the
     /// predecessor already, they publish without a `Commit` ([`Scheduler::publish`]).
     in_place: HashMap<OwnerId, std::collections::BTreeSet<(u8, u32)>>,
-    /// The pool's answer to the pre-copy's `Owners` listing while one is asked: `Some(None)` for a
-    /// refusal.
-    owners_listed: Option<Option<Vec<serving::OwnerRun>>>,
+    /// The pre-copy running on this scheduler's loop (`Message::Precopy`), if any.
+    precopy: Option<serving::Precopy>,
     /// The transports the session's Storage Server crosses hosts by in a handoff, the first
     /// preferred, as it stated them when the session opened (`storage_config.handoff_transports`):
     /// an import reads the lent pages over the first.
@@ -875,7 +878,7 @@ impl Scheduler {
             adoptions: HashMap::new(),
             adopted: HashMap::new(),
             in_place: HashMap::new(),
-            owners_listed: None,
+            precopy: None,
             transports: opened.transports.clone(),
             session: opened.session,
             moving: HashMap::new(),
@@ -970,29 +973,6 @@ impl Scheduler {
             )));
         }
         Ok(())
-    }
-
-    /// Resizes `region` to `units` units and pumps the queue pair on the starting thread until the
-    /// pool answers, returning the units reached. Used before [`Scheduler::precopy`] so an
-    /// unshared KV region of a target of another layout enters pre-copy with its already-granted
-    /// segments rather than 0 units.
-    ///
-    /// # Errors
-    ///
-    /// The queue pair's failure, or a pool that does not answer within [`CATALOGUE_WAIT`].
-    pub(crate) fn resize_blocking(&mut self, region: u8, units: u32) -> Result<u32, Error> {
-        let arena = u32::from(region);
-        let (reply, replied) = crossbeam_channel::bounded(1);
-        self.resize(region, units, reply);
-        let done = self.pump(CATALOGUE_WAIT, |scheduler| !scheduler.resizing(arena))?;
-        if !done {
-            return Err(Error::Storage(format!(
-                "the buffer pool did not resize region {region} to {units} units for scheduler {} \
-                 within {:?}",
-                self.index, CATALOGUE_WAIT
-            )));
-        }
-        Ok(replied.try_recv().unwrap_or(0))
     }
 
     /// Pumps the queue pair on the starting thread, before [`Scheduler::run`], until `done`
@@ -1208,6 +1188,7 @@ impl Scheduler {
             // Before a region gives memory back, every cached block the write policy has not
             // stored yet goes to the host tier; the reply waits for those stores.
             Message::Demote(_, _, reply) => self.demote(reply),
+            Message::Precopy(reply) => self.start_precopy(reply),
             Message::Shutdown => self.shutdown(),
         }
         self.pair.flush(self.executor.as_ref());
@@ -1301,6 +1282,7 @@ impl Scheduler {
         self.retune(&tuning);
         self.seen = self.pair.signals();
         self.expire_bounds();
+        self.expire_precopy();
 
         // The bounds of the copies under way are read on the scheduler's clock.
         self.pair.set_bounds(
@@ -1456,6 +1438,10 @@ impl Scheduler {
         }
         // A bound still owed is answered at its deadline.
         if let Some(due) = self.bounds_due() {
+            deadline = deadline.min(due);
+        }
+        // A pre-copy round still owed ends at its wait limit.
+        if let Some(due) = self.precopy_due() {
             deadline = deadline.min(due);
         }
         // A row the pool withholds is set aside once the open answer waited a step for it.
@@ -1999,6 +1985,7 @@ impl Scheduler {
             return;
         }
         self.stopped = true;
+        self.precopy = None;
         self.flush_outbox();
         self.emit(Output::Failed(error));
         let lost: Vec<RequestId> = self
@@ -2027,12 +2014,14 @@ impl Scheduler {
 
     /// `Shutdown`: every request ends, aborted, and the scheduler stops.
     fn shutdown(&mut self) {
+        self.precopy = None;
         self.abort_all();
         self.stopped = true;
     }
 
     /// No sender of the inbox is left: the engine has gone. Every request ends, aborted.
     fn abandon(&mut self) {
+        self.precopy = None;
         self.abort_all();
         self.stopped = true;
     }

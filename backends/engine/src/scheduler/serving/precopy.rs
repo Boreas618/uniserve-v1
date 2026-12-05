@@ -1,7 +1,7 @@
 //! An epoch update's pre-copy: the target copies the committed KV of every request its
-//! predecessor runs into its own layout before it reports `Parked`, while the predecessor still
-//! serves, so that each request's move at the switch carries only its tail and its recurrent
-//! state.
+//! predecessor runs into its own layout after the shadow sandbox judges it and immediately before
+//! it reports `Parked`, while the predecessor still serves, so that each request's move at the
+//! switch carries only its tail and its recurrent state.
 //!
 //! The pool lists the predecessor's running owners on the devices this session's groups address
 //! whose committed blocks this session cannot read in place (`Request::Owners`: another parallel
@@ -26,10 +26,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::Sender;
 use storage::runtime::{self, Completion, OwnerId};
 
 use super::super::Scheduler;
-use super::super::types::Error;
 
 /// The most listing rounds a pre-copy takes. A round copies what the predecessor committed
 /// during the previous one, so the residue shrinks geometrically while the copies outpace the
@@ -67,100 +67,104 @@ struct Round {
     copied_bytes: u64,
 }
 
+/// An epoch update's pre-copy running on the scheduler's loop (`Message::Precopy`).
+///
+/// The pre-copy alternates between listing the predecessor's running owners (`Listing`) and
+/// waiting for the round's holder imports to land (`Importing`), replying once converged, after
+/// [`ROUNDS`], on pool refusal, or when a round passes [`ROUND_WAIT`].
+pub(in crate::scheduler) struct Precopy {
+    reply: Sender<()>,
+    began: Instant,
+    round: usize,
+    previous: Option<u64>,
+    total: u64,
+    phase: Phase,
+}
+
+impl Precopy {
+    fn deadline(&self) -> Instant {
+        match self.phase {
+            Phase::Listing { deadline } | Phase::Importing { deadline, .. } => deadline,
+        }
+    }
+}
+
+enum Phase {
+    /// Waiting for `Completion::Owners` to list the predecessor's running owners.
+    Listing { deadline: Instant },
+    /// Waiting for every holder's `Request::Import` in the current round to be answered.
+    Importing {
+        deadline: Instant,
+        stated: Round,
+        before: u64,
+    },
+}
+
 impl Scheduler {
-    /// Copies the committed blocks of every request the predecessor runs into holder owners of
-    /// this scheduler, in bounded rounds ([`ROUNDS`]), before the engine reports `Parked`. Called
-    /// once, on the starting thread of an epoch update's target, after
-    /// [`Scheduler::learn_catalogue`] and before [`Scheduler::run`].
-    ///
-    /// A pre-copy that cannot proceed (no transport, the pool's refusal, a round past
-    /// [`ROUND_WAIT`]) ends early: what it did not copy moves at the switch.
-    ///
-    /// # Errors
-    ///
-    /// The queue pair's failure.
-    pub(crate) fn precopy(&mut self) -> Result<(), Error> {
-        let began = Instant::now();
-        let mut previous: Option<u64> = None;
-        let mut total = 0u64;
-        for round in 0..ROUNDS {
-            let Some(runs) = self.list_owners()? else {
+    /// Starts copying the committed blocks of every request the predecessor runs into holder
+    /// owners of this scheduler, in bounded rounds ([`ROUNDS`]), replying on `reply` once the
+    /// pre-copy ends. Driven by the scheduler's loop (`Message::Precopy`) after the target's
+    /// shadow sandbox passes and immediately before the engine reports `Parked`, so the holders
+    /// reflect the requests still running at the switch.
+    pub(in crate::scheduler) fn start_precopy(&mut self, reply: Sender<()>) {
+        if let Some(earlier) = self.precopy.take() {
+            let _ = earlier.reply.send(());
+        }
+        let now = Instant::now();
+        self.pair.submit(runtime::Request::Owners);
+        self.precopy = Some(Precopy {
+            reply,
+            began: now,
+            round: 0,
+            previous: None,
+            total: 0,
+            phase: Phase::Listing {
+                deadline: now + ROUND_WAIT,
+            },
+        });
+    }
+
+    /// When the active pre-copy round times out, for the scheduler loop's wake-up.
+    pub(in crate::scheduler) fn precopy_due(&self) -> Option<Instant> {
+        self.precopy.as_ref().map(Precopy::deadline)
+    }
+
+    /// Ends an active pre-copy whose current listing or import round outlasted [`ROUND_WAIT`].
+    pub(in crate::scheduler) fn expire_precopy(&mut self) {
+        let expired = self
+            .precopy
+            .as_ref()
+            .is_some_and(|precopy| Instant::now() >= precopy.deadline());
+        if !expired {
+            return;
+        }
+        let Some(precopy) = self.precopy.take() else {
+            return;
+        };
+        match precopy.phase {
+            Phase::Listing { .. } => {
                 tracing::warn!("the buffer pool listed no running owners: the pre-copy ends");
-                break;
-            };
-            let missing = self.missing(&runs);
-            let mut stated = Round::default();
-            for runs in missing.values() {
-                for &(class, _, count) in runs {
-                    stated.residue_blocks += u64::from(count);
-                    stated.residue_bytes += u64::from(count) * self.class_bytes(class);
-                }
             }
-            // The residue no longer shrinks: the predecessor commits as fast as the copies run,
-            // and the switch's imports move what is left.
-            let converged = stated.residue_blocks == 0
-                || previous.is_some_and(|previous| stated.residue_blocks >= previous);
-            if converged {
+            Phase::Importing {
+                mut stated, before, ..
+            } => {
+                stated.copied_bytes = self.held_bytes().saturating_sub(before);
                 tracing::info!(
-                    round,
+                    round = precopy.round,
                     residue_blocks = stated.residue_blocks,
                     residue_bytes = stated.residue_bytes,
-                    copied_bytes = total,
-                    elapsed_ms = began.elapsed().as_millis() as u64,
-                    "the pre-copy ends: what is left moves at the switch"
+                    copied_bytes = stated.copied_bytes,
+                    elapsed_ms = precopy.began.elapsed().as_millis() as u64,
+                    "a pre-copy round"
                 );
-                return Ok(());
-            }
-            previous = Some(stated.residue_blocks);
-
-            // What the round copied is what its holders hold after its imports were answered
-            // more than before: an import the pool answers without its pages copies nothing.
-            let before = self.held_bytes();
-            self.import_missing(missing);
-            let answered = self.pump(ROUND_WAIT, |scheduler| {
-                scheduler
-                    .holders
-                    .values()
-                    .all(|holder| holder.importing.is_empty())
-            })?;
-            stated.copied_bytes = self.held_bytes().saturating_sub(before);
-            total += stated.copied_bytes;
-            tracing::info!(
-                round,
-                residue_blocks = stated.residue_blocks,
-                residue_bytes = stated.residue_bytes,
-                copied_bytes = stated.copied_bytes,
-                elapsed_ms = began.elapsed().as_millis() as u64,
-                "a pre-copy round"
-            );
-            if !answered {
                 tracing::warn!(
-                    round,
+                    round = precopy.round,
                     wait_ms = ROUND_WAIT.as_millis() as u64,
                     "a pre-copy round outlasted its wait: the pre-copy ends"
                 );
-                return Ok(());
             }
         }
-        tracing::info!(
-            rounds = ROUNDS,
-            copied_bytes = total,
-            elapsed_ms = began.elapsed().as_millis() as u64,
-            "the pre-copy took its most rounds: what is left moves at the switch"
-        );
-        Ok(())
-    }
-
-    /// The pool's `Owners` listing, `(session, owner, class, at, count)` each run; `None` when the
-    /// pool refused it.
-    fn list_owners(&mut self) -> Result<Option<Vec<OwnerRun>>, Error> {
-        self.owners_listed = None;
-        self.pair.submit(runtime::Request::Owners);
-        let answered = self.pump(ROUND_WAIT, |scheduler| scheduler.owners_listed.is_some())?;
-        if !answered {
-            return Ok(None);
-        }
-        Ok(self.owners_listed.take().flatten())
+        let _ = precopy.reply.send(());
     }
 
     /// The runs of each listed owner's appended classes that its holder does not hold, by the
@@ -309,18 +313,79 @@ impl Scheduler {
         }
     }
 
-    /// The pool's answer to an `Owners` listing.
+    /// The pool's answer to an `Owners` listing: computes what each running owner lacks and
+    /// submits the round's holder imports, or ends the pre-copy once converged or refused.
     pub(super) fn owners_answered(&mut self, completion: Completion) {
-        self.owners_listed = Some(match completion {
-            Completion::Owners { runs } => Some(runs),
+        let Some(mut precopy) = self.precopy.take() else {
+            return;
+        };
+        let runs = match completion {
+            Completion::Owners { runs } => runs,
             other => {
                 tracing::warn!(
                     ?other,
                     "the buffer pool refused the listing of running owners"
                 );
-                None
+                tracing::warn!("the buffer pool listed no running owners: the pre-copy ends");
+                let _ = precopy.reply.send(());
+                return;
             }
-        });
+        };
+
+        let missing = self.missing(&runs);
+        let mut stated = Round::default();
+        for runs in missing.values() {
+            for &(class, _, count) in runs {
+                stated.residue_blocks += u64::from(count);
+                stated.residue_bytes += u64::from(count) * self.class_bytes(class);
+            }
+        }
+        // The residue no longer shrinks: the predecessor commits as fast as the copies run,
+        // and the switch's imports move what is left.
+        let converged = stated.residue_blocks == 0
+            || precopy
+                .previous
+                .is_some_and(|previous| stated.residue_blocks >= previous);
+        if converged {
+            tracing::info!(
+                round = precopy.round,
+                residue_blocks = stated.residue_blocks,
+                residue_bytes = stated.residue_bytes,
+                copied_bytes = precopy.total,
+                elapsed_ms = precopy.began.elapsed().as_millis() as u64,
+                "the pre-copy ends: what is left moves at the switch"
+            );
+            let _ = precopy.reply.send(());
+            return;
+        }
+        precopy.previous = Some(stated.residue_blocks);
+
+        // What the round copied is what its holders hold after its imports were answered more
+        // than before: an import the pool answers without its pages copies nothing.
+        let before = self.held_bytes();
+        self.import_missing(missing);
+        if self
+            .holders
+            .values()
+            .all(|holder| holder.importing.is_empty())
+        {
+            tracing::info!(
+                round = precopy.round,
+                residue_blocks = stated.residue_blocks,
+                residue_bytes = stated.residue_bytes,
+                copied_bytes = precopy.total,
+                elapsed_ms = precopy.began.elapsed().as_millis() as u64,
+                "the pre-copy ends: what is left moves at the switch"
+            );
+            let _ = precopy.reply.send(());
+            return;
+        }
+        precopy.phase = Phase::Importing {
+            deadline: Instant::now() + ROUND_WAIT,
+            stated,
+            before,
+        };
+        self.precopy = Some(precopy);
     }
 
     /// Whether `owner` is a holder whose import is under way.
@@ -331,7 +396,8 @@ impl Scheduler {
     }
 
     /// The pool's answer to a holder's import: `Imported` adds the imported positions to what the
-    /// holder holds; any other answer leaves them to the switch.
+    /// holder holds; any other answer leaves them to the switch. Once every import of the active
+    /// pre-copy round is answered, starts the next round or ends the pre-copy at [`ROUNDS`].
     pub(super) fn holder_imported(&mut self, owner: OwnerId, completion: &Completion) {
         let Some(holder) = self
             .holders
@@ -356,6 +422,52 @@ impl Scheduler {
                 "a pre-copy import was not answered with its pages: they move at the switch"
             );
         }
+
+        let round_done = matches!(
+            self.precopy.as_ref().map(|precopy| &precopy.phase),
+            Some(Phase::Importing { .. })
+        ) && self
+            .holders
+            .values()
+            .all(|holder| holder.importing.is_empty());
+        if !round_done {
+            return;
+        }
+        let Some(mut precopy) = self.precopy.take() else {
+            return;
+        };
+        let Phase::Importing {
+            mut stated, before, ..
+        } = precopy.phase
+        else {
+            return;
+        };
+        stated.copied_bytes = self.held_bytes().saturating_sub(before);
+        precopy.total += stated.copied_bytes;
+        tracing::info!(
+            round = precopy.round,
+            residue_blocks = stated.residue_blocks,
+            residue_bytes = stated.residue_bytes,
+            copied_bytes = stated.copied_bytes,
+            elapsed_ms = precopy.began.elapsed().as_millis() as u64,
+            "a pre-copy round"
+        );
+        precopy.round += 1;
+        if precopy.round >= ROUNDS {
+            tracing::info!(
+                rounds = ROUNDS,
+                copied_bytes = precopy.total,
+                elapsed_ms = precopy.began.elapsed().as_millis() as u64,
+                "the pre-copy took its most rounds: what is left moves at the switch"
+            );
+            let _ = precopy.reply.send(());
+            return;
+        }
+        self.pair.submit(runtime::Request::Owners);
+        precopy.phase = Phase::Listing {
+            deadline: Instant::now() + ROUND_WAIT,
+        };
+        self.precopy = Some(precopy);
     }
 
     /// The holder of the owner `lend` names, taken for the continuation that arrives with that
@@ -434,7 +546,7 @@ fn consecutive(positions: &BTreeSet<u32>) -> Vec<(u32, u32)> {
 
 /// A run of a running owner's committed positions the pool lists (`Completion::Owners`):
 /// `(session, owner, class, at, count)`.
-pub(in crate::scheduler) type OwnerRun = (u32, OwnerId, u8, u32, u32);
+type OwnerRun = (u32, OwnerId, u8, u32, u32);
 
 /// The runs `(class, at, count)` each running owner's holder lacks, by the owner's
 /// `(session, owner)`.

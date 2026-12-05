@@ -70,7 +70,7 @@ use crate::package::Waiting;
 pub(super) use adoption::Adoptions;
 pub(super) use blocks::{Moving, Pinning, Publishing};
 pub(super) use bounds::Bound;
-pub(super) use precopy::{Holders, OwnerRun};
+pub(super) use precopy::{Holders, Precopy};
 
 use super::entry::Launched;
 use super::package::Fault;

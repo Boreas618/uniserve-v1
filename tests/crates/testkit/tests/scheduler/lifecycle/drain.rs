@@ -1485,3 +1485,25 @@ fn a_lending_drain_s_running_requests_run_to_their_ends_before_its_deadline() {
     }
     assert!(replied_within(&mut harness, &replied, 20));
 }
+
+/// `Message::Precopy` runs its `Owners` listing rounds on the scheduler's loop and replies once
+/// the listing converges, so an epoch update's target can pre-copy after shadow verification and
+/// immediately before reporting `Parked`.
+#[test]
+fn precopy_message_lists_owners_and_replies_on_convergence() {
+    let mut harness = Deployment::tokens().build();
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    harness.apply(Message::Precopy(reply));
+    assert!(
+        replied_within(&mut harness, &replied, 20),
+        "Message::Precopy did not converge and reply: {}",
+        harness.summary()
+    );
+    assert!(
+        harness
+            .taken()
+            .iter()
+            .any(|request| matches!(request, Request::Owners)),
+        "Message::Precopy submitted no Request::Owners"
+    );
+}
