@@ -1128,11 +1128,11 @@ fn start_peer(
 }
 
 /// Captures every bucket of every worker's runners, each worker's on its capture thread, and
-/// waits for each. The workers first rehearse every bucket one after the other, in their order,
-/// and then capture all at once ([`crate::worker::Rehearsals`]): a first use of a kernel, and a
-/// plan a native module builds for a shape, waits for its device under a lock of the whole
-/// process, so each happens while no other worker of the process launches. A capture runs
-/// nothing, and a rehearsal meets no other rank, so no worker's warm-up waits for another rank's.
+/// waits for each. The workers first rehearse every bucket, all at once, each on its device, and
+/// capture only once every worker rehearsed ([`crate::worker::Rehearsals`]): a first use of a
+/// kernel, and a plan a native module builds for a shape, waits for its device under a lock of
+/// the whole process, so each happens while no capture of the process is open. A rehearsal meets
+/// no other rank, so no worker's rehearsals wait for another's.
 ///
 /// The start creates only the fewest segments of each KV region before the warm-up
 /// (`ModelRunner::divide`), so what the warm-up and the graphs' instantiation add to a process
@@ -1156,13 +1156,13 @@ fn warm_up(workers: &[Arc<Worker>]) -> Result<()> {
         })
         .collect();
     let began = std::time::Instant::now();
-    // Each worker rehearses every bucket in its turn, one worker at a time, and captures once
-    // every worker of the process rehearsed (`crate::worker::Rehearsals`).
+    // Every worker rehearses every bucket at once with the others, and captures once every
+    // worker of the process rehearsed (`crate::worker::Rehearsals`).
     let rehearsals = crate::worker::Rehearsals::new(workers.len());
     let submissions: Vec<_> = workers
         .iter()
         .enumerate()
-        .map(|(index, worker)| worker.warm_up(rehearsals.turn(index)))
+        .map(|(index, worker)| worker.warm_up(rehearsals.rehearser(index)))
         .collect();
 
     for (index, submission) in submissions.into_iter().enumerate() {

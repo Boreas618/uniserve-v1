@@ -11,7 +11,7 @@ use platform::cupti::blocking::{Calls, Watched};
 use platform::{DeviceId, Done, Pending};
 use storage::runtime::{Request, RequestId};
 
-use super::capture::{self, Capturer, Key, Readiness, Turn, Work};
+use super::capture::{self, Capturer, Key, Readiness, Rehearser, Work};
 use super::completion::{Status, Waker, add_stamp};
 use super::queue::{Entry, Queue};
 use super::{
@@ -512,8 +512,8 @@ impl Thread {
                 BatchOutput::default(),
                 self.stamp(requests)?,
             )))),
-            Job::Capture(turn) => {
-                self.capture(turn)?;
+            Job::Capture(rehearser) => {
+                self.capture(rehearser)?;
                 Ok(done)
             }
             Job::Prepare(next, change) => {
@@ -1145,10 +1145,10 @@ impl Thread {
     /// captures of the communicator's other graphs, which another thread ends meanwhile. So the
     /// capture thread captures such a runner's buckets alone, one after the other.
     ///
-    /// The capture thread rehearses every bucket in `turn` before it captures any
-    /// ([`super::capture::Rehearsals`]); a warm-up that fails before it hands them drops the turn,
-    /// which ends it as failed.
-    fn capture(&mut self, turn: Turn) -> Result<()> {
+    /// The capture thread rehearses every bucket as `rehearser` before it captures any
+    /// ([`super::capture::Rehearsals`]); a warm-up that fails before it hands them drops the
+    /// rehearser, which ends its part as failed.
+    fn capture(&mut self, rehearser: Rehearser) -> Result<()> {
         let kernels = self.serving()?;
         let number = kernels.number();
 
@@ -1198,7 +1198,7 @@ impl Thread {
             None,
             buckets,
             (capture::Instances::new(), extra_capturers, false),
-            Some(turn),
+            Some(rehearser),
         )
         .inspect_err(|error| self.readiness.fail(number, error.to_string()))
     }
@@ -1513,17 +1513,17 @@ impl Thread {
         )
     }
 
-    /// [`Self::hand`] with the extra capture instances of a warm-up and its `turn` among the
-    /// process's workers (`None` beside serving).
+    /// [`Self::hand`] with the extra capture instances of a warm-up and its part in the
+    /// process's rehearsals (`None` beside serving).
     fn hand_with_extra(
         &mut self,
         kernels: Arc<Generation>,
         serving: Option<Arc<Generation>>,
         buckets: Vec<capture::Handed>,
         extra: CaptureExtras,
-        turn: Option<Turn>,
+        rehearser: Option<Rehearser>,
     ) -> Result<()> {
-        self.hand_with_retargets(kernels, serving, buckets, Vec::new(), extra, turn)
+        self.hand_with_retargets(kernels, serving, buckets, Vec::new(), extra, rehearser)
     }
 
     fn hand_with_retargets(
@@ -1533,7 +1533,7 @@ impl Thread {
         buckets: Vec<capture::Handed>,
         retargets: Vec<(Key, crate::runner::graphs::RetargetPlan)>,
         (instances, extra_capturers, recapture): CaptureExtras,
-        turn: Option<Turn>,
+        rehearser: Option<Rehearser>,
     ) -> Result<()> {
         let number = kernels.number();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1580,7 +1580,7 @@ impl Thread {
             recapture,
             resident,
             cancelled,
-            turn,
+            rehearser,
         })
     }
 

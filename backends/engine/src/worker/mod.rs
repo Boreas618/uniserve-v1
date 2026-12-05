@@ -202,7 +202,7 @@ use crate::runner::graphs::{Graph, Launches};
 use crate::runner::{GraphOptions, Runner};
 
 use self::capture::{Capturer, Key, Readiness};
-pub(crate) use self::capture::{Rehearsals, Turn};
+pub(crate) use self::capture::{Rehearsals, Rehearser};
 
 /// The copies one batch started: the request of each, in the order they were queued, with
 /// whether it was issued; and the runners, by index, that were passed copies, whose copies the
@@ -466,9 +466,9 @@ pub(crate) enum Job {
     /// stamped with the number of the last job the rank launched.
     Stamp(Vec<Request>),
     /// Hand every bucket the runners state and have no graph of to the capture thread, under
-    /// the serving generation, which rehearses them in the worker's turn among the process's
-    /// workers before it captures them: the warm-up.
-    Capture(Turn),
+    /// the serving generation, which rehearses them beside the process's other workers and
+    /// captures them once every worker rehearsed: the warm-up.
+    Capture(Rehearser),
     /// Begin preparing a generation beside the serving one on every runner and hand its buckets
     /// to the capture thread, the most replayed first; with a reshape, a generation of other
     /// graph options, whose runners capture every bucket of their shapes under them; with a
@@ -967,16 +967,16 @@ impl Worker {
     }
 
     /// Warms the runners up: hands every bucket they state to the capture thread under the
-    /// serving generation ([`Job::Capture`]), which rehearses them in `turn`, the worker's turn
-    /// among the process's workers ([`Rehearsals`]), and captures them once every worker of the
-    /// process rehearsed. The submission completes once every bucket's graph is installed, and
-    /// fails with the first rehearsal or capture that failed.
+    /// serving generation ([`Job::Capture`]), which rehearses them as `rehearser`, the worker's
+    /// part in the process's rehearsals ([`Rehearsals`]), beside the other workers, and captures
+    /// them once every worker of the process rehearsed. The submission completes once every
+    /// bucket's graph is installed, and fails with the first rehearsal or capture that failed.
     ///
     /// # Errors
     ///
     /// Once the queue is closed.
-    pub(crate) fn warm_up(&self, turn: Turn) -> Result<Submission> {
-        let capture = self.queue.submit(Job::Capture(turn))?;
+    pub(crate) fn warm_up(&self, rehearser: Rehearser) -> Result<Submission> {
+        let capture = self.queue.submit(Job::Capture(rehearser))?;
         Ok(self.readiness.wait(self.first, None).joined(vec![capture]))
     }
 

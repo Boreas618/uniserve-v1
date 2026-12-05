@@ -28,18 +28,20 @@
 //! the thread instances of what serves, which capture every later generation
 //! ([`Capturer::renew`]).
 //!
-//! A warm-up rehearses before it captures anything: each worker's capture thread rehearses
-//! every bucket of its warm-up in its turn among the process's workers ([`Turn`]), one worker at a
-//! time, and captures only once every worker of the process has rehearsed. So every kernel's
-//! first use, and every plan a native module builds for a shape on its first launch (cuBLASLt's
-//! algorithm choice, the loading of the kernels the algorithm runs), happens with no capture
-//! open and no other rank of the process launching. Such a first use waits for its device under
-//! a lock of the whole process (the driver's when it sets a kernel's attributes, cuBLASLt's while
-//! it loads a kernel library): taken while another device of the process captured or rehearsed,
-//! it held every other rank of the process in front of that lock. A capture then finds every
-//! plan built and loads nothing. A bucket of a later generation is rehearsed before its capture
-//! when it launches a kernel whose first use has not run on the device, when it is captured over
-//! the generation's own instances, or when it was never rehearsed on the device.
+//! A warm-up rehearses before it captures anything: every worker's capture thread rehearses
+//! every bucket of its warm-up at once with the process's other workers, each on its own device,
+//! and captures only once every worker of the process has rehearsed ([`Rehearsals`]). So every
+//! kernel's first use, and every plan a native module builds for a shape on its first launch
+//! (cuBLASLt's algorithm choice, the loading of the kernels the algorithm runs), happens while no
+//! capture of the process is open. Such a first use waits for its device under a lock of the
+//! whole process (the driver's when it sets a kernel's attributes, cuBLASLt's while it loads a
+//! kernel library). Taken while another thread of the process held a capture open, that lock
+//! held the capturing thread in front of it, and the capture never ended; taken beside other
+//! rehearsals, it holds them only while the first use runs, since a rehearsal waits for nothing
+//! but its own device. A capture then finds every plan built and loads nothing. A bucket of a
+//! later generation is rehearsed before its capture when it launches a kernel whose first use
+//! has not run on the device, when it is captured over the generation's own instances, or when
+//! it was never rehearsed on the device.
 //!
 //! The thread touches nothing of the runners' graphs, which the worker thread alone does: it
 //! captures over its own instances, and a graph reaches the runner only through the worker's
@@ -110,26 +112,27 @@ pub(crate) struct Work {
     pub(crate) resident: BTreeMap<Key, u64>,
     /// Set once the generation was rolled back: the thread examines no further bucket of it.
     pub(crate) cancelled: Arc<AtomicBool>,
-    /// A warm-up's turn among the process's workers ([`Turn`]): the thread rehearses every bucket
-    /// in it and captures once every worker of the process rehearsed. `None` for a generation
+    /// A warm-up's part in the process's rehearsals ([`Rehearser`]): the thread rehearses every
+    /// bucket and captures once every worker of the process rehearsed. `None` for a generation
     /// prepared beside serving.
-    pub(crate) turn: Option<Turn>,
+    pub(crate) rehearser: Option<Rehearser>,
 }
 
 /// The rehearsals of one warm-up of a process: each of its workers rehearses every bucket of its
-/// warm-up in its turn, after every earlier turn ended, and captures once every turn ended
-/// ([`Turn`]). A turn records whether its rehearsals succeeded.
+/// warm-up on its own device, all at once, and captures once every worker's rehearsals ended
+/// ([`Rehearser`]), so no rehearsal of the process runs while a capture of it is open. Each
+/// worker records whether its rehearsals succeeded.
 ///
-/// No lock is held across device work: a turn's thread waits for the earlier turns, rehearses
-/// holding nothing, and states its end.
+/// No lock is held across device work: a worker rehearses holding nothing, states its end, and
+/// waits for the others' ends.
 pub(crate) struct Rehearsals {
-    /// Each turn's end: `None` until it ends, then whether its rehearsals succeeded.
+    /// Each worker's end: `None` until it ends, then whether its rehearsals succeeded.
     ended: Mutex<Vec<Option<bool>>>,
     changed: Condvar,
 }
 
 impl Rehearsals {
-    /// The rehearsals of a warm-up of `workers` workers, whose turns are their indices.
+    /// The rehearsals of a warm-up of `workers` workers, each known by its index.
     pub(crate) fn new(workers: usize) -> Arc<Self> {
         Arc::new(Self {
             ended: Mutex::new(vec![None; workers]),
@@ -137,21 +140,24 @@ impl Rehearsals {
         })
     }
 
-    /// Turn `index` of the rehearsals.
+    /// The part of worker `index` in the rehearsals.
     ///
     /// # Panics
     ///
     /// When `index` is not below the workers' count.
-    pub(crate) fn turn(self: &Arc<Self>, index: usize) -> Turn {
-        assert!(index < lock(&self.ended).len(), "turn {index} of a warm-up");
-        Turn {
+    pub(crate) fn rehearser(self: &Arc<Self>, index: usize) -> Rehearser {
+        assert!(
+            index < lock(&self.ended).len(),
+            "worker {index} of a warm-up"
+        );
+        Rehearser {
             rehearsals: Arc::clone(self),
             index,
             ended: false,
         }
     }
 
-    /// Waits until `done` holds of the turns' ends.
+    /// Waits until `done` holds of the workers' ends.
     fn wait(&self, done: impl Fn(&[Option<bool>]) -> bool) -> Vec<Option<bool>> {
         let mut ended = lock(&self.ended);
         while !done(&ended) {
@@ -164,32 +170,31 @@ impl Rehearsals {
     }
 }
 
-/// A worker's turn in a warm-up's [`Rehearsals`]. A turn dropped before it ended ends as failed,
+/// A worker's part in a warm-up's [`Rehearsals`]. A part dropped before it ended ends as failed,
 /// so a worker whose warm-up failed before its rehearsals holds no other worker back.
-pub(crate) struct Turn {
+pub(crate) struct Rehearser {
     rehearsals: Arc<Rehearsals>,
     index: usize,
     ended: bool,
 }
 
-impl Turn {
-    /// The only turn of a warm-up of one worker.
+impl Rehearser {
+    /// The only part of a warm-up of one worker.
     #[cfg(test)]
     pub(crate) fn alone() -> Self {
-        Rehearsals::new(1).turn(0)
+        Rehearsals::new(1).rehearser(0)
     }
 
-    /// Waits until every earlier turn ended: whether they all succeeded.
-    fn begin(&self) -> bool {
-        let index = self.index;
-        // An earlier turn that failed ends the wait too: the warm-up fails either way.
-        let ended = self.rehearsals.wait(|ended| {
-            ended[..index].iter().all(Option::is_some) || ended[..index].contains(&Some(false))
-        });
-        ended[..index].iter().all(|end| *end == Some(true))
+    /// Whether another worker's rehearsals already failed, which fails the warm-up whatever
+    /// this worker's rehearsals give, so it rehearses no further bucket.
+    fn failed_elsewhere(&self) -> bool {
+        lock(&self.rehearsals.ended)
+            .iter()
+            .enumerate()
+            .any(|(index, end)| index != self.index && *end == Some(false))
     }
 
-    /// Ends the turn, its rehearsals having `succeeded` or not.
+    /// Ends this worker's rehearsals, which `succeeded` or not.
     fn end(&mut self, succeeded: bool) {
         if self.ended {
             return;
@@ -199,7 +204,7 @@ impl Turn {
         self.rehearsals.changed.notify_all();
     }
 
-    /// Waits until every turn ended: whether they all succeeded.
+    /// Waits until every worker's rehearsals ended: whether they all succeeded.
     fn finished(&self) -> bool {
         let ended = self
             .rehearsals
@@ -208,7 +213,7 @@ impl Turn {
     }
 }
 
-impl Drop for Turn {
+impl Drop for Rehearser {
     fn drop(&mut self) {
         self.end(false);
     }
@@ -360,9 +365,10 @@ fn capture(
 ) {
     let generation = work.kernels.number();
 
-    // A warm-up rehearses every bucket in its turn and captures once every worker rehearsed.
-    if let Some(turn) = work.turn.take()
-        && let Err(failure) = rehearse_warm_up(device, instances, &work, (used, rehearsed), turn)
+    // A warm-up rehearses every bucket and captures once every worker of the process rehearsed.
+    if let Some(rehearser) = work.rehearser.take()
+        && let Err(failure) =
+            rehearse_warm_up(device, instances, &work, (used, rehearsed), rehearser)
     {
         let RehearsalFailure { key, error } = *failure;
         if let Some(key) = key {
@@ -660,10 +666,10 @@ struct RehearsalFailure {
     error: Error,
 }
 
-/// Rehearses every bucket of the warm-up `work` on this device in `turn`, after every earlier
-/// turn of the process's workers ended, records the kernels and buckets it rehearsed, ends the
-/// turn, and waits until every turn ended, so that the thread captures only once no worker of the
-/// process rehearses any more ([`Rehearsals`]).
+/// Rehearses every bucket of the warm-up `work` on this device, beside the other workers of the
+/// process rehearsing theirs, records the kernels and buckets it rehearsed, ends the worker's
+/// part (`rehearser`), and waits until every worker's rehearsals ended, so that the thread
+/// captures only once no worker of the process rehearses any more ([`Rehearsals`]).
 ///
 /// # Errors
 ///
@@ -674,26 +680,31 @@ fn rehearse_warm_up(
     instances: &Instances,
     work: &Work,
     (used, rehearsed): (&mut FirstUses, &mut BTreeSet<Key>),
-    mut turn: Turn,
+    mut rehearser: Rehearser,
 ) -> std::result::Result<(), Box<RehearsalFailure>> {
     let first_key = work.buckets.first().map(|(key, _, _)| key.clone());
-    if !turn.begin() {
-        return Err(Box::new(RehearsalFailure {
-            key: first_key,
+    let elsewhere = || {
+        Box::new(RehearsalFailure {
+            key: first_key.clone(),
             error: Error::State("another worker of the process failed its warm-up rehearsals"),
-        }));
-    }
+        })
+    };
 
     let began = Instant::now();
     for ((runner, bucket), _, _) in &work.buckets {
         if work.cancelled.load(Ordering::Acquire) {
             break;
         }
+        // The warm-up fails with another worker's rehearsals: this one's would only delay it.
+        if rehearser.failed_elsewhere() {
+            rehearser.end(false);
+            return Err(elsewhere());
+        }
         let key = (*runner, bucket.clone());
         let Some((capture, rehearsal)) =
             work.instances.get(runner).or_else(|| instances.get(runner))
         else {
-            turn.end(false);
+            rehearser.end(false);
             let error = Error::Invariant(format!(
                 "generation {} names runner {runner}, and the worker holds {}",
                 work.kernels.number(),
@@ -721,7 +732,7 @@ fn rehearse_warm_up(
                 rehearsed.insert(key);
             }
             Err(error) => {
-                turn.end(false);
+                rehearser.end(false);
                 return Err(Box::new(RehearsalFailure {
                     key: Some(key),
                     error,
@@ -729,7 +740,7 @@ fn rehearse_warm_up(
             }
         }
     }
-    turn.end(true);
+    rehearser.end(true);
     tracing::info!(
         device = ?device,
         buckets = work.buckets.len(),
@@ -737,11 +748,8 @@ fn rehearse_warm_up(
         "the warm-up rehearsed every bucket on the device"
     );
 
-    if !turn.finished() {
-        return Err(Box::new(RehearsalFailure {
-            key: first_key,
-            error: Error::State("another worker of the process failed its warm-up rehearsals"),
-        }));
+    if !rehearser.finished() {
+        return Err(elsewhere());
     }
     Ok(())
 }
@@ -1005,46 +1013,46 @@ mod tests {
 
     use super::Rehearsals;
 
-    /// How long a turn that must not begin yet is given to begin anyway.
+    /// How long a worker that must not capture yet is given to finish anyway.
     const HELD: Duration = Duration::from_millis(200);
 
-    /// A turn begins only once every earlier turn ended, and every turn learns of the end of
-    /// the last: the turns rehearse one at a time, in their order, and capture together.
+    /// Every worker rehearses from the start, none waiting for another, and none captures
+    /// before every worker's rehearsals ended: a worker that ended its own waits for the rest.
     #[test]
-    fn turns_rehearse_in_order_and_capture_once_every_turn_ended() {
+    fn workers_rehearse_at_once_and_capture_once_every_one_ended() {
         let rehearsals = Rehearsals::new(2);
-        let mut first = rehearsals.turn(0);
-        let second = rehearsals.turn(1);
+        let mut first = rehearsals.rehearser(0);
+        let second = rehearsals.rehearser(1);
 
-        let (began, beginning) = mpsc::channel();
+        let (finished, finishing) = mpsc::channel();
         let waiting = std::thread::spawn(move || {
             let mut second = second;
-            began.send(second.begin()).unwrap();
+            // The second worker rehearses while the first still does.
+            assert!(!second.failed_elsewhere());
             second.end(true);
-            second.finished()
+            finished.send(second.finished()).unwrap();
         });
         assert!(
-            beginning.recv_timeout(HELD).is_err(),
-            "the second turn began before the first ended"
+            finishing.recv_timeout(HELD).is_err(),
+            "a worker captured before every worker's rehearsals ended"
         );
 
-        assert!(first.begin());
         first.end(true);
-        assert_eq!(beginning.recv_timeout(Duration::from_secs(10)), Ok(true));
+        assert_eq!(finishing.recv_timeout(Duration::from_secs(10)), Ok(true));
         assert!(first.finished());
-        assert!(waiting.join().unwrap());
+        waiting.join().unwrap();
     }
 
-    /// A turn dropped before it ended, as by a worker whose warm-up failed before its
-    /// rehearsals, ends as failed: no later turn waits for it, and every turn learns the warm-up
-    /// failed.
+    /// A part dropped before it ended, as by a worker whose warm-up failed before its
+    /// rehearsals, ends as failed: every other worker learns it while it rehearses, so it stops,
+    /// and learns the warm-up failed once every worker ended.
     #[test]
-    fn a_dropped_turn_fails_the_warm_up_without_holding_later_turns() {
+    fn a_dropped_part_fails_the_warm_up_of_every_worker() {
         let rehearsals = Rehearsals::new(2);
-        drop(rehearsals.turn(0));
-        let mut second = rehearsals.turn(1);
+        drop(rehearsals.rehearser(0));
+        let mut second = rehearsals.rehearser(1);
 
-        assert!(!second.begin());
+        assert!(second.failed_elsewhere());
         second.end(true);
         assert!(!second.finished());
     }
