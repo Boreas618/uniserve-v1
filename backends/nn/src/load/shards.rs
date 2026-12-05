@@ -34,6 +34,7 @@ use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use indexmap::IndexMap;
 use safetensors::Dtype as FormatDtype;
 use safetensors::SafeTensors;
 use safetensors::tensor::Metadata;
@@ -387,6 +388,12 @@ impl Library {
     }
 }
 
+/// A shard set's tensors by name, in name order: a load looks up every name it reads, a stacked
+/// weight one name an expert in a checkpoint of hundreds of thousands of names that share long
+/// prefixes, so a lookup hashes the name once instead of comparing it down an ordered tree; the
+/// order is the one every listing of the names states.
+pub(crate) type TensorIndex = IndexMap<String, TensorLocation>;
+
 /// Raw open safetensors shards and their tensor index, before any adapter fusion or pipeline
 /// composition.
 pub(crate) struct Shards {
@@ -394,7 +401,7 @@ pub(crate) struct Shards {
     pub(crate) files: Vec<CheckpointFile>,
     /// Every tensor by name; entered at the open and by [`Shards::place`] alone, which keep
     /// `dtypes` with it.
-    pub(crate) tensors: BTreeMap<String, TensorLocation>,
+    pub(crate) tensors: TensorIndex,
     /// Every element type `tensors` holds, each once, in the order first met. A loader asks it
     /// at every read ([`crate::Checkpoint::dtypes`]), and a checkpoint of hundreds of thousands
     /// of tensors (one module an expert) holds a handful of types, so it is kept rather than
@@ -408,7 +415,7 @@ impl Shards {
         Self {
             source,
             files: Vec::new(),
-            tensors: BTreeMap::new(),
+            tensors: TensorIndex::new(),
             dtypes: Vec::new(),
         }
     }
@@ -464,7 +471,7 @@ impl Shards {
             });
 
         let mut files = Vec::with_capacity(opened.len());
-        let mut locations = BTreeMap::new();
+        let mut locations = TensorIndex::new();
         for shard in opened {
             let (file, shard_locations) = shard?;
             for location in shard_locations {
@@ -480,6 +487,7 @@ impl Shards {
             }
             files.push(file);
         }
+        locations.sort_unstable_keys();
 
         let mut dtypes = Vec::new();
         for location in locations.values() {
@@ -542,7 +550,8 @@ impl Shards {
         if !self.dtypes.contains(&location.dtype) {
             self.dtypes.push(location.dtype);
         }
-        self.tensors.insert(location.tensor.clone(), location);
+        self.tensors
+            .insert_sorted(location.tensor.clone(), location);
     }
 
     /// Every element type the shard set's tensors hold, each once.
@@ -550,7 +559,7 @@ impl Shards {
         &self.dtypes
     }
 
-    pub(crate) fn into_shards(self) -> (Vec<CheckpointFile>, BTreeMap<String, TensorLocation>) {
+    pub(crate) fn into_shards(self) -> (Vec<CheckpointFile>, TensorIndex) {
         (self.files, self.tensors)
     }
 

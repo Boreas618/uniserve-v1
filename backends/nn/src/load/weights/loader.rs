@@ -1,6 +1,7 @@
 //! Weight loader and module-scoped [`VarBuilder`].
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt;
 
 use tensor::{DType, Shape, Tensor};
@@ -142,9 +143,19 @@ impl<'a> WeightLoader<'a> {
             ));
         }
 
-        let files = self.identities(&names)?;
-        let source_dtype = self.checkpoint_dtype(&names)?;
-        let dtype = self.target_dtype(&names, pinned)?;
+        // Each tensor the source names is located once; its file and its element type are read
+        // off that location.
+        let checkpoint = self.checkpoint;
+        let located = names
+            .iter()
+            .map(|name| checkpoint.locate(name))
+            .collect::<Result<Vec<_>>>()?;
+        let files = located
+            .iter()
+            .map(|location| checkpoint.identity_at(location).clone())
+            .collect();
+        let source_dtype = stored_dtype(&located)?;
+        let dtype = self.target_dtype(&names, source_dtype, pinned)?;
 
         // The bytes the source names, computed from the headers: every bound below is checked
         // on every load, over every store and whether or not the store holds the key, and only
@@ -153,7 +164,6 @@ impl<'a> WeightLoader<'a> {
         // the length of the payload slice a device load copies from. The runs, the bounds and
         // the key take time in the runs, not in the rows they read: a store that holds the key
         // (a meta load, a weight retained already) visits no row.
-        let checkpoint = self.checkpoint;
         let runs = runs_in(source, &names, &|name| checkpoint.tensor(name))?;
         let key = WeightKey {
             files,
@@ -574,37 +584,14 @@ impl<'a> WeightLoader<'a> {
             .collect()
     }
 
-    /// The element type every named tensor has in the checkpoint.
-    fn checkpoint_dtype(&self, names: &[String]) -> Result<DType> {
-        let mut dtype = None;
-
-        for name in names {
-            let location = self
-                .checkpoint
-                .tensor(name)
-                .ok_or_else(|| Error::MissingTensor(name.clone()))?;
-            match dtype {
-                None => dtype = Some(location.dtype),
-                Some(seen) if seen != location.dtype => {
-                    return Err(Error::weight(
-                        name,
-                        format!(
-                            "the fused parts mix {} and {} elements",
-                            ops::abi::name(seen),
-                            ops::abi::name(location.dtype)
-                        ),
-                    ));
-                }
-                Some(_) => {}
-            }
-        }
-        dtype.ok_or_else(|| Error::weight("", "a weight has no source tensor"))
-    }
-
-    /// The element type the weight is retained as.
-    fn target_dtype(&self, names: &[String], pinned: Option<DType>) -> Result<DType> {
-        let checkpoint = self.checkpoint_dtype(names)?;
-
+    /// The element type the weight of the checkpoint tensors `names`, stored as `checkpoint`,
+    /// is retained as.
+    fn target_dtype(
+        &self,
+        names: &[String],
+        checkpoint: DType,
+        pinned: Option<DType>,
+    ) -> Result<DType> {
         // A pin is the model's statement about this tensor; the policy is the deployment's about
         // every tensor it reads. The pin wins, because a representation the reference fixes at
         // every preset is not a property of the deployment.
@@ -632,6 +619,33 @@ impl<'a> WeightLoader<'a> {
     pub(crate) fn gather(&self, runs: &[Run<'_>]) -> Result<Vec<u8>> {
         self.checkpoint.gather(runs)
     }
+}
+
+/// The element type every one of the located tensors `located` is stored as.
+///
+/// # Errors
+///
+/// When the tensors mix element types, or there is none.
+fn stored_dtype(located: &[&TensorLocation]) -> Result<DType> {
+    let mut dtype = None;
+
+    for location in located {
+        match dtype {
+            None => dtype = Some(location.dtype),
+            Some(seen) if seen != location.dtype => {
+                return Err(Error::weight(
+                    &location.tensor,
+                    format!(
+                        "the fused parts mix {} and {} elements",
+                        ops::abi::name(seen),
+                        ops::abi::name(location.dtype)
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    dtype.ok_or_else(|| Error::weight("", "a weight has no source tensor"))
 }
 
 /// The bytes `shape` elements of `dtype` take, as the table `name` a model computes.
@@ -746,9 +760,12 @@ pub(crate) fn source_names(source: &WeightSource) -> Vec<String> {
         }
         WeightSource::Parts { parts, .. } => parts.clone(),
         WeightSource::Blocks { parts, .. } => {
+            // A stacked weight's blocks name up to one tensor an expert, so the names met are
+            // kept in a set rather than searched for in the list.
+            let mut met = HashSet::with_capacity(parts.len());
             let mut names: Vec<String> = Vec::new();
             for (name, _) in parts {
-                if !names.contains(name) {
+                if met.insert(name.as_str()) {
                     names.push(name.clone());
                 }
             }
