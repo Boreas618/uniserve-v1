@@ -1024,10 +1024,11 @@ mod tests {
     /// A deployment of one replica whose engine `client` is, and that replica's hold, whose
     /// target a test changes as the replica's engine is lost and replaced.
     ///
-    /// A test keeps each client it puts in a hold until it ends, as a replica keeps the client of
-    /// the engine it serves through beside its hold: the hold's reference is then never the last,
-    /// and replacing the target never lets go of a link (`EngineClient::detach`) whose answers to
-    /// the request, such as its migratable end, are still on their way.
+    /// A test keeps each client it puts in a hold until it ends, as an epoch update keeps the
+    /// client of each engine it moves a hold off (`Replicas::follow_epoch`) to the update's
+    /// end: the hold's reference is then never the last, and replacing the target never lets
+    /// go of a link (`EngineClient::detach`) whose answers to the request, such as its migratable
+    /// end, are still on their way.
     fn deployment(client: Arc<EngineClient>) -> (crate::leader::Leader, Arc<RequestHold>) {
         let leader = crate::test_support::leader_over("sim-model".into(), vec![client]);
         let hold = Arc::clone(&leader.replicas()[0].hold);
@@ -1051,7 +1052,7 @@ mod tests {
             out.push(migratable(MigrationCause::Drain, 0, &[]));
             out
         });
-        // Held to the test's end, as a replica holds the client it serves through ([`deployment`]).
+        // Held to the test's end, as [`deployment`] states.
         let first = Arc::new(first);
         hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
         let migrator = Migrator::new(Arc::clone(&hold), 0, None);
@@ -1147,7 +1148,7 @@ mod tests {
                 migratable(MigrationCause::Drain, 0, &[]),
             ]
         });
-        // Held to the test's end, as a replica holds the client it serves through ([`deployment`]).
+        // Held to the test's end, as [`deployment`] states.
         let first = Arc::new(first);
         hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
         let mut asking = request(1);
@@ -1233,7 +1234,7 @@ mod tests {
                 migratable(MigrationCause::Drain, 0, &[]),
             ]
         });
-        // Held to the test's end, as a replica holds the client it serves through ([`deployment`]).
+        // Held to the test's end, as [`deployment`] states.
         let first = Arc::new(first);
         hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
         let mut asking = request(2);
@@ -1276,7 +1277,7 @@ mod tests {
     /// to put a generated token in.
     #[tokio::test]
     async fn a_resumed_stream_keeps_the_scheduling_its_consumer_never_read() {
-        // Held to the test's end, as a replica holds the client it serves through ([`deployment`]).
+        // Held to the test's end, as [`deployment`] states.
         let lost = migrating(1, MigrationCause::Loss);
         let (leader, hold) = deployment(Arc::clone(&lost));
         let (mut events, _) = leader
@@ -1315,7 +1316,7 @@ mod tests {
     /// and by the hold closing, never by a clock of its own.
     #[tokio::test]
     async fn a_lost_engines_request_waits_through_a_slow_relaunch() {
-        // Held to the test's end, as a replica holds the client it serves through ([`deployment`]).
+        // Held to the test's end, as [`deployment`] states.
         let lost = migrating(1, MigrationCause::Loss);
         let (leader, hold) = deployment(Arc::clone(&lost));
         let (mut events, _) = leader
@@ -1424,7 +1425,7 @@ mod tests {
                 migratable(MigrationCause::Loss, 0, &[]),
             ]
         });
-        // Held to the test's end, as a replica holds the client it serves through ([`deployment`]).
+        // Held to the test's end, as [`deployment`] states.
         let first = Arc::new(first);
         let (leader, hold) = deployment(Arc::clone(&first));
         let mut seeded = request(4);
@@ -1682,7 +1683,7 @@ mod tests {
                 migratable(MigrationCause::Drain, 0, &[]),
             ]
         });
-        // Held to the test's end, as a replica holds the client it serves through ([`deployment`]).
+        // Held to the test's end, as [`deployment`] states.
         let first = Arc::new(first);
         hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
         let migrator = Migrator::new(Arc::clone(&hold), 0, None);
@@ -1801,7 +1802,9 @@ mod tests {
                 migratable(MigrationCause::Drain, 0, &[]),
             ],
         });
-        let (leader, hold) = deployment(Arc::new(first));
+        // Held to the test's end, as [`deployment`] states.
+        let first = Arc::new(first);
+        let (leader, hold) = deployment(Arc::clone(&first));
         let mut asking = request(1);
         asking.prompt_token_ids = prompt.clone();
         asking.sampling.return_prompt_logprobs = true;

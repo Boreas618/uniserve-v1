@@ -139,14 +139,18 @@ async fn a_job_survives_an_epoch_change_and_completes_with_its_video() {
 
     let jobs = Arc::new(Jobs::default());
     let hold = Arc::new(RequestHold::new());
-    hold.set_target(HoldTarget::Engine(first));
+    // Held to the test's end, as an epoch update keeps the client of each engine it moves a hold
+    // off (`Replicas::follow_epoch`) to the update's end: moving the hold off the engine
+    // never lets go of a link (`EngineClient::detach`) whose answers, such as the drain's
+    // migratable end, are still on their way.
+    hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
     let bounds = limits(4, 1 << 30);
     let id = start(&jobs, &hold, bounds).await;
     // Between the epochs no engine serves: the migrated request waits in the hold.
     hold.set_target(HoldTarget::Holding);
 
     let running = until(&jobs, &id, |record| record.completed_steps == 2).await;
-    assert_eq!(running.status, JobStatus::InProgress as i32);
+    assert_eq!(running.status, JobStatus::InProgress as i32, "{running:?}");
     assert_eq!(running.phase.as_deref(), Some("denoising"));
 
     hold.set_target(HoldTarget::Engine(second));

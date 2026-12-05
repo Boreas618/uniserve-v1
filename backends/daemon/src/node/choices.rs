@@ -444,7 +444,12 @@ mod tests {
                 .collect(),
             _ => Vec::new(),
         });
-        hold.set_target(HoldTarget::Engine(Arc::new(draining)));
+        // Held to the test's end, as an epoch update keeps the client of each engine it moves a
+        // hold off (`Replicas::follow_epoch`) to the update's end: moving the hold to the
+        // next engine never lets go of a link (`EngineClient::detach`) whose answers, such as
+        // the drain's migratable ends, are still on their way.
+        let draining = Arc::new(draining);
+        hold.set_target(HoldTarget::Engine(Arc::clone(&draining)));
         let migrator = Migrator::new(Arc::clone(&hold), 0, None);
         let (migrating, _) = migrator.submit(request(4), None, None).await.unwrap();
         let (staying, _) = migrator.submit(request(2), None, None).await.unwrap();
