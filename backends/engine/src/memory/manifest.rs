@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use nn::{Layout, Region, WeightKey};
 use storage::Key;
-use storage::manifest::weights::{RetainedStorage, VERSION};
+use storage::manifest::weights::{Fingerprints, RetainedStorage, VERSION};
 use storage::manifest::{
     Binding, Canonical, Chunk, Encoding, Field, Logical, Segment, Span, Storage, StorageLayout,
 };
@@ -71,15 +71,23 @@ fn hex_fingerprints(key: &WeightKey) -> HashMap<&str, String> {
 /// Every field's tensor of `storage`, a weight's storage ([`storage()`]), with its fingerprint, as
 /// [`fingerprints`] states them for the weight: a field names its tensor by [`tensor_id`]
 /// followed by `/data`, and a tensor id ends in the fingerprint after its last `#`, so the
-/// fingerprints are read from the names without hashing the weight again.
-pub(crate) fn stated_fingerprints(
-    storage: &Storage,
-) -> impl Iterator<Item = (String, String)> + '_ {
+/// fingerprints are read from the names without hashing the weight again, and borrowed from
+/// them.
+pub(crate) fn stated_fingerprints(storage: &Storage) -> impl Iterator<Item = (&str, &str)> + '_ {
     storage.layout.fields.iter().filter_map(|field| {
         let id = field.tensor.strip_suffix("/data")?;
         let (_, fingerprint) = id.rsplit_once('#')?;
-        Some((id.to_owned(), fingerprint.to_owned()))
+        Some((id, fingerprint))
     })
+}
+
+/// `fingerprints`, the fingerprints of a model's tensors by their identifiers ([`fingerprints`]),
+/// as the view a selection of retained sources borrows (`storage::manifest::weights::sources`).
+pub(crate) fn view(fingerprints: &BTreeMap<String, String>) -> Fingerprints<'_> {
+    fingerprints
+        .iter()
+        .map(|(tensor, fingerprint)| (tensor.as_str(), fingerprint.as_str()))
+        .collect()
 }
 
 /// `bytes` in lowercase hexadecimal. A rank's manifest names every field by a digest (hundreds
@@ -612,7 +620,7 @@ mod tests {
             .collect();
 
         let read = |key: Key| Ok::<_, ()>(manifests.get(&key).cloned());
-        weights::sources(&listing, "model", Some(&[1]), &fingerprints, read)
+        weights::sources(&listing, "model", Some(&[1]), &view(&fingerprints), read)
             .unwrap()
             .unwrap()
             .epoch
@@ -737,7 +745,11 @@ mod tests {
         let stated: BTreeMap<String, String> = keys
             .iter()
             .map(|key| storage(key, storage_key(key)).unwrap())
-            .flat_map(|storage| stated_fingerprints(&storage).collect::<Vec<_>>())
+            .flat_map(|storage| {
+                stated_fingerprints(&storage)
+                    .map(|(tensor, fingerprint)| (tensor.to_owned(), fingerprint.to_owned()))
+                    .collect::<Vec<_>>()
+            })
             .collect();
         assert_eq!(stated, fingerprints(&keys));
     }

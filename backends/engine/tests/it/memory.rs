@@ -375,6 +375,10 @@ fn a_finished_load_retains_a_manifest_that_states_each_weights_bytes() {
         .unwrap();
         Ok::<_, ()>(Some(String::from_utf8(text).unwrap()))
     };
+    let fingerprints: storage::manifest::weights::Fingerprints = fingerprints
+        .iter()
+        .map(|(tensor, digest)| (tensor.as_str(), digest.as_str()))
+        .collect();
     let sources = storage::manifest::weights::sources(
         &listing,
         DEPLOYMENT,
