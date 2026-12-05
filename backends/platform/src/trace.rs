@@ -9,7 +9,7 @@
 //! and live-matrix runs; serving does not trace. A serving deployment that states
 //! `worker_config.device_check` runs the live ledger alone in its engine processes
 //! ([`check_device_interface`]), which checks the same operations as they are made and reports what
-//! it refused ([`take_conformance`]).
+//! it refused ([`conformance`]).
 //!
 //! Each line is a record kind followed by `key=value` fields, the first `t`, the nanoseconds
 //! since the Unix epoch when the record was written (which joins the trace with the buffer
@@ -127,8 +127,6 @@ struct Trace {
     /// Optional live device-interface ledger checked under the same lock as the trace file so the
     /// ledger and the trace observe the exact same cross-thread total order.
     ledger: Option<crate::ledger::DeviceLedger>,
-    /// The ledger's inputs, refusals and kept refusals as [`take_conformance`] last stated them.
-    taken: (u64, u64, usize),
 }
 
 struct ProcessTrace {
@@ -184,7 +182,6 @@ fn process() -> &'static ProcessTrace {
                 file,
                 mapped: HashMap::new(),
                 ledger,
-                taken: (0, 0, 0),
             })
         });
         ProcessTrace {
@@ -262,19 +259,23 @@ pub fn check_device_interface() -> crate::Result<()> {
     ))
 }
 
-/// What one checker of the device interface found since the previous [`take_conformance`]: the
-/// operations it checked, those it refused, and the refused ones it keeps with their operations
-/// (the first sixteen over the process's life).
+/// What one checker of the device interface found since the process started: the operations it
+/// checked, those it refused, and the refused ones it keeps with their operations (the first
+/// sixteen).
+///
+/// The counts only grow over the process's life, so each report states the checker's whole
+/// record: a report that is lost, or a reader that starts after the process did (a daemon's next
+/// image), loses nothing the next report states.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Conformance {
     /// The checker's name: `device_model` for the live ledger over the Verus `DeviceModel`,
     /// `permission_map` for the region permission map over the Verus `PermissionMap`.
     pub checker: &'static str,
-    /// Operations checked since the previous take.
+    /// Operations checked since the process started.
     pub inputs: u64,
-    /// Operations refused since the previous take.
+    /// Operations refused since the process started.
     pub refusals: u64,
-    /// Refused operations kept since the previous take, in the order they came.
+    /// The refused operations kept, in the order they came.
     pub refused: Vec<Refused>,
 }
 
@@ -287,12 +288,11 @@ pub struct Refused {
     pub input: String,
 }
 
-/// What each checker of this process's device interface found since the previous call: the
+/// What each checker of this process's device interface found since the process started: the
 /// region permission map, which is always on, and the live device ledger when the process checks
-/// the device interface. The process's metrics report call it once a period, so each report
-/// states its interval's counts and the kept refusals it has not stated before.
-pub fn take_conformance() -> Vec<Conformance> {
-    let (inputs, refusals, refused) = crate::regions::take_conformance();
+/// the device interface. The process's metrics report states it once a period.
+pub fn conformance() -> Vec<Conformance> {
+    let (inputs, refusals, refused) = crate::regions::conformance();
     let permissions = Conformance {
         checker: "permission_map",
         inputs,
@@ -310,22 +310,18 @@ pub fn take_conformance() -> Vec<Conformance> {
     let Some(trace) = PROCESS.get().and_then(|process| process.state.as_ref()) else {
         return vec![permissions];
     };
-    let mut trace = lock(trace);
-    let trace = &mut *trace;
+    let trace = lock(trace);
     let Some(ledger) = trace.ledger.as_ref() else {
         return vec![permissions];
     };
 
     let stats = ledger.stats();
-    let (inputs, refusals, kept) = (stats.inputs as u64, stats.refusals as u64, ledger.kept());
-    let (taken_inputs, taken_refusals, taken_kept) = trace.taken;
-    let conformance = Conformance {
+    let device = Conformance {
         checker: "device_model",
-        inputs: inputs.saturating_sub(taken_inputs),
-        refusals: refusals.saturating_sub(taken_refusals),
-        refused: kept
-            .get(taken_kept..)
-            .unwrap_or_default()
+        inputs: stats.inputs as u64,
+        refusals: stats.refusals as u64,
+        refused: ledger
+            .kept()
             .iter()
             .map(|refused| Refused {
                 operation: refused.refusal.op,
@@ -334,8 +330,7 @@ pub fn take_conformance() -> Vec<Conformance> {
             })
             .collect(),
     };
-    trace.taken = (inputs, refusals, kept.len());
-    vec![conformance, permissions]
+    vec![device, permissions]
 }
 
 /// Whether this process writes file records of `kind` ([`RECORDS`]).

@@ -146,25 +146,29 @@ message Metrics {
   // `hlse_weights_derived_bytes`.
   repeated WeightLoad weights = 11;
   // What each checker of the device interface active in the main process
-  // found since the previous `Metrics` (`worker_config.device_check`): none
-  // when no checker is active. The daemon records them as
-  // `hlse_conformance_inputs_total`, `hlse_conformance_refusals_total` and
-  // one `log` event of source `conformance` per refused operation kept.
+  // found since the process started: the region permission map always, the
+  // device ledger with `worker_config.device_check`. The daemon records them
+  // per replica, epoch and checker as the gauges `hlse_conformance_inputs`
+  // and `hlse_conformance_refusals` and one `log` event of source
+  // `conformance` per refused operation kept.
   repeated Conformance conformance = 12;
 }
 
-// What one checker of the device interface found in an interval: an active
-// checker states one every interval, with zero counts when nothing happened.
+// What one checker of the device interface found since the process started:
+// an active checker states its whole record in every `Metrics`, so a lost
+// report or a reader that starts later (a daemon's next image) misses nothing
+// the next one states.
 message Conformance {
   // The checker: `device_model`, the live ledger over the device interface's
-  // Verus model (`platform::ledger`).
+  // Verus model (`platform::ledger`); `permission_map`, the region permission
+  // map over the Verus `PermissionMap` (`platform::regions`).
   string checker = 1;
-  // The device operations it checked in the interval.
+  // The device operations it checked since the process started.
   uint64 inputs = 2;
-  // The operations it refused in the interval.
+  // The operations it refused since the process started.
   uint64 refusals = 3;
   // The refused operations it kept with what they were, the first ones of the
-  // process's life alone, each stated once.
+  // process's life, in the order they came.
   repeated ConformanceRefusal refused = 4;
 }
 
@@ -174,8 +178,10 @@ message ConformanceRefusal {
   // The operation, as the memory trace names its record (`issue`, `report`,
   // `unmap`, ...).
   string operation = 1;
-  // The rule of the device interface it broke (`hlse_core::device::Rule`:
-  // `Completion`, `Order`, `Lease`, `Return`, `Leased`, `Address`, ...).
+  // The rule it broke (`hlse_core::device::Rule`: `Completion`, `Order`,
+  // `Lease`, `Return`, `Leased`, `Address`, ...; `hlse_core::regions::RegionRule`:
+  // `Empty`, `Overlap`, `State`; `Device` for a quiet observed on another
+  // device).
   string rule = 2;
   // The operation with its fields, as a memory trace record states them.
   string input = 3;

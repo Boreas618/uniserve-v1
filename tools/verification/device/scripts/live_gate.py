@@ -8,15 +8,17 @@ whose package sets `worker_config.device_check = true` also runs the device
 ledger (`platform::ledger::DeviceLedger` over the verified
 `hlse_core::device::DeviceModel`, checker `device_model`) in every engine
 process from its first device operation on. Each engine reports, per
-checker, the operations it
-checked and refused; the leader records them as the counters
-`hlse_conformance_inputs_total` and `hlse_conformance_refusals_total`
-(labels `replica`, `epoch`, `checker`) and each kept refusal as a `log`
-event of source `conformance`.
+checker and once a `report_period`, the operations it checked and refused
+since the process started; the leader records that record as the gauges
+`hlse_conformance_inputs` and `hlse_conformance_refusals` (labels
+`replica`, `epoch`, `checker`), written in every report, and each kept
+refusal as a `log` event of source `conformance`.
 
 The command reads those rows through `/admin/query` on the admin socket
-and judges the epoch every replica serves now. Exit status: 0 when every
-required checker reported operations for every serving replica and
+and judges the epoch every replica serves now by the newest reading of its
+record, which stands at the epoch's totals however long ago the epoch
+started and across the daemon's exec into another image. Exit status: 0 when
+every required checker reported operations for every serving replica and
 refused none; 1 when a checker refused an operation (the first refusals
 are printed); 2 when no verdict could be reached: a required checker
 reported nothing for a serving replica (the option is off, or the engine
@@ -153,16 +155,18 @@ def latest(admin: str, gauge: str, wait: float) -> dict[str, int]:
     return {row["replica"]: int(float(row["value"])) for row in rows}
 
 
-def totals(admin: str, counter: str, wait: float) -> dict[tuple, int]:
-    """A conformance counter summed over its history.
+def records(admin: str, gauge: str, wait: float) -> dict[tuple, int]:
+    """A conformance gauge's newest reading per series.
 
-    Keyed by (replica, epoch, checker), the counter's labels.
+    Keyed by (replica, epoch, checker), the gauge's labels. A series is
+    one engine process's record since it started, which only grows, so its
+    largest reading is its newest.
     """
     rows = query(
         admin,
         "SELECT labels['replica'] AS replica, labels['epoch'] AS epoch, "
-        "labels['checker'] AS checker, sum(value) AS total FROM stats "
-        f"WHERE name = '{counter}' GROUP BY 1, 2, 3",
+        "labels['checker'] AS checker, max(value) AS total FROM stats "
+        f"WHERE name = '{gauge}' GROUP BY 1, 2, 3",
         wait,
     )
     return {
@@ -215,10 +219,8 @@ def main() -> int:
     try:
         epochs = latest(args.admin, "hlse_replica_epoch", args.wait)
         revisions = latest(args.admin, "hlse_replica_revision", args.wait)
-        inputs = totals(args.admin, "hlse_conformance_inputs_total", args.wait)
-        refusals = totals(
-            args.admin, "hlse_conformance_refusals_total", args.wait
-        )
+        inputs = records(args.admin, "hlse_conformance_inputs", args.wait)
+        refusals = records(args.admin, "hlse_conformance_refusals", args.wait)
         events = query(
             args.admin,
             "SELECT time, labels['replica'] AS replica, "
@@ -302,7 +304,8 @@ def main() -> int:
             print(f"    {event['input']}")
         if refused and not kept:
             print(
-                "  (refusal events are kept for an hour, the counters longer)"
+                "  (refusal events are kept for an hour, the epoch's record "
+                "while it serves)"
             )
         return 1
 
