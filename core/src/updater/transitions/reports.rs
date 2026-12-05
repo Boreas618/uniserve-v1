@@ -921,7 +921,6 @@ impl Phases {
             return;
         }
 
-        let mut prev_stopped = false;
         let mut relaunch: Option<(String, u64)> = None;
         if let Some(mut u) = self.active.take() {
             if let ActiveForm::Epoch(mut t) = u.form {
@@ -942,7 +941,6 @@ impl Phases {
                     }
                     _ => {}
                 }
-                prev_stopped = t.previous_stopped;
                 u.form = ActiveForm::Epoch(t);
             }
             self.active = Some(u);
@@ -960,106 +958,6 @@ impl Phases {
 
         if stage_eq(stage, Stage::Preparing) {
             self.abandon(failure, now_ns);
-        } else if stage_eq(stage, Stage::Trial) && prev_stopped {
-            self.keep_weights(index);
-        }
-        proof { self.lemma_wf_implies_spec_inv(); }
-    }
-
-    /// The previous epoch's engine `node_idx`, stopped for the trial, was proven ended: once
-    /// every engine of its epoch on its host is, the host keeps the epoch's weights and releases
-    /// the rest of its exclusive storage there.
-    pub(super) fn keep_weights(&mut self, node_idx: usize)
-        requires
-            old(self).wf(),
-            old(self).active.is_some(),
-            node_idx < old(self).active.unwrap().nodes@.len(),
-        ensures
-            final(self).wf(),
-            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
-    {
-        let mut emit_keep: Option<(String, u64, bool)> = None;
-        if let Some(mut u) = self.active.take() {
-            if stage_eq(u.stage, Stage::Trial) {
-                let serving = u.nodes[node_idx].epoch;
-                let host = clone_string(&u.nodes[node_idx].host);
-                let bystanders = Self::bystanders_of(&u, serving);
-                let mut shared = false;
-                let mut bi: usize = 0;
-                while bi < bystanders.len()
-                    invariant
-                        0 <= bi <= bystanders@.len(),
-                    decreases bystanders@.len() - bi,
-                {
-                    if str_eq(bystanders[bi].host.as_str(), host.as_str()) {
-                        shared = true;
-                        break;
-                    }
-                    bi = bi + 1;
-                }
-                if let ActiveForm::Epoch(mut t) = u.form {
-                    if t.previous_stopped {
-                        let ghost nlen = u.nodes@.len();
-                        let _ = idx_set_insert(&mut t.previous_exited, node_idx, Ghost(nlen));
-                        // The storage of the epoch on the host is released only once none of
-                        // its engines there runs.
-                        let mut all = true;
-                        let mut ni: usize = 0;
-                        while ni < u.nodes.len()
-                            invariant
-                                0 <= ni <= u.nodes@.len(),
-                            decreases u.nodes@.len() - ni,
-                        {
-                            if u.nodes[ni].epoch == serving
-                                && str_eq(u.nodes[ni].host.as_str(), host.as_str())
-                                && !idx_set_contains(&t.previous_exited, ni)
-                            {
-                                all = false;
-                            }
-                            ni = ni + 1;
-                        }
-                        let mut asked = false;
-                        let mut wi: usize = 0;
-                        while wi < t.weights_kept.len()
-                            invariant
-                                0 <= wi <= t.weights_kept@.len(),
-                                idx_set_wf(t.weights_kept@, u.nodes@.len()),
-                            decreases t.weights_kept@.len() - wi,
-                        {
-                            let kept_idx = t.weights_kept[wi];
-                            if str_eq(u.nodes[kept_idx].host.as_str(), host.as_str()) {
-                                asked = true;
-                                break;
-                            }
-                            wi = wi + 1;
-                        }
-                        if all && !asked {
-                            let _ = idx_set_insert(&mut t.weights_kept, node_idx, Ghost(nlen));
-                            if shared {
-                                // Replicas this update does not move serve the epoch on the
-                                // host and hold its storage whole, so its weights stay on the
-                                // GPUs there whatever the plan asked; the host names why.
-                                t.kept = KeepPrevious::Weights;
-                                t.host_refused.push(fmt_shared_host(host.as_str(), serving));
-                            } else {
-                                let to_host = keep_previous_eq(t.plan.keeps, KeepPrevious::Host);
-                                emit_keep = Some((host, serving, to_host));
-                            }
-                        }
-                    }
-                    u.form = ActiveForm::Epoch(t);
-                }
-            }
-            self.active = Some(u);
-        }
-        if let Some((host, epoch, to_host)) = emit_keep {
-            let ticket = self.issue();
-            self.emit(Output::KeepWeights(KeepWeights {
-                ticket,
-                host,
-                epoch,
-                to_host,
-            }));
         }
         proof { self.lemma_wf_implies_spec_inv(); }
     }

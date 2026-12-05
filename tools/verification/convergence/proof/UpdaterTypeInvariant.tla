@@ -18,9 +18,9 @@ EXTENDS FoldLemmas
 UFields == {"n", "form", "digest", "se", "phase", "back", "failed", "commitAsked", "rollbackAsked",
             "trialBegan", "switchBegan", "nodes", "acked", "tmods", "source", "te", "launches",
             "targets", "build", "parked", "tserving", "draining", "drained", "tdraining", "tleft",
-            "texited", "prevStopped", "prevExited", "weightsKept", "relaunchDue", "claimed", "keeps",
-            "recompute", "complete", "tlayouts", "retire", "bystanders", "program", "replicas",
-            "rhosts", "started", "rfailed", "share", "relaunch", "tlost", "trelaunchDue"}
+            "texited", "prevExited", "relaunchDue", "claimed", "keeps", "recompute", "complete",
+            "tlayouts", "retire", "bystanders", "program", "replicas", "rhosts", "started", "rfailed",
+            "share", "relaunch", "tlost", "trelaunchDue"}
 SeqUFields == {"nodes", "targets", "bystanders", "rhosts", "program"}
 PFields == {"on", "replicas", "swapped", "switched", "standbys"}
 CFields == {"k", "ticket", "next", "hosts", "steps", "cursor", "err", "finish", "stopped", "awaiting",
@@ -700,22 +700,13 @@ LEMMA ProgressTrialW ==
              w1 == IF ~u.draining /\ ~Part(u) THEN DrainNodes(SetU(w, "draining", TRUE)) ELSE w
              u1 == U(w1)
              drained == u1.draining /\ u1.drained = DOMAIN u1.nodes
-             stops == drained /\ ~u1.prevStopped
-             w2 == IF stops THEN StopAll(SetU(w1, "prevStopped", TRUE), u1.nodes) ELSE w1
   <1>1. WorldOK(w1)
     BY SetUW, DrainNodesW DEF UFields, SeqUFields
-  <1>2. IsSeq(u1.nodes)
-    BY <1>1, WorldFacts
-  <1>3. WorldOK(w2)
-    <2>1. WorldOK(SetU(w1, "prevStopped", TRUE)) /\ IsSeq(u1.nodes)
-      BY <1>1, <1>2, SetUW DEF UFields, SeqUFields
-    <2> QED
-      BY <1>1, <2>1, StopAllW
-  <1>4. WorldOK(Committed(SetU(w2, "commitAsked", FALSE)))
-    BY <1>3, SetUW, CommittedW DEF UFields, SeqUFields
-  <1> HIDE DEF w1, u1, drained, stops, w2
+  <1>2. WorldOK(Committed(SetU(w1, "commitAsked", FALSE)))
+    BY <1>1, SetUW, CommittedW DEF UFields, SeqUFields
+  <1> HIDE DEF w1, u1, drained
   <1> QED
-    BY <1>3, <1>4 DEF ProgressTrial, w1, u1, drained, stops, w2
+    BY <1>1, <1>2 DEF ProgressTrial, w1, u1, drained
 
 LEMMA CommitTrialW ==
   ASSUME NEW w, WorldOK(w)
@@ -1002,7 +993,7 @@ LEMMA RollBackW ==
                    THEN Stop(SetU(w2, "tleft", u.tleft \cup {failed}), u.targets[failed].launch)
                    ELSE w2
              EOp(st, i) ==
-               IF u.prevStopped \/ i \in u.prevExited
+               IF i \in u.prevExited
                THEN IF i \in U(st.w).relaunchDue THEN st
                     ELSE [st EXCEPT !.w = SetU(@, "relaunchDue", U(@).relaunchDue \cup {i}),
                                     !.relaunch = Append(@, i)]
@@ -1087,24 +1078,23 @@ LEMMA ProgressSwitchW ==
     BY SetUW, DrainNodesW DEF UFields, SeqUFields
   <1>2. IsSeq(PreviousRecords(w1))
     BY <1>1, PreviousRecordsSeq
-  <1>3. \A stops : \A asked : \A w2 :
+  <1>3. \A asked : \A w2 :
           WorldOK(w2) =>
-            /\ WorldOK(Enter([w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.prevStopped = @ \/ stops,
+            /\ WorldOK(Enter([w2 EXCEPT !.d.u.trialBegan = TRUE,
                                         !.d.u.rollbackAsked = FALSE,
                                         !.d.u.commitAsked = IF asked THEN @ ELSE FALSE], "trial"))
-    <2> SUFFICES ASSUME NEW stops, NEW asked, NEW w2, WorldOK(w2)
-                 PROVE  WorldOK(Enter([w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.prevStopped = @ \/ stops,
+    <2> SUFFICES ASSUME NEW asked, NEW w2, WorldOK(w2)
+                 PROVE  WorldOK(Enter([w2 EXCEPT !.d.u.trialBegan = TRUE,
                                                  !.d.u.rollbackAsked = FALSE,
                                                  !.d.u.commitAsked = IF asked THEN @ ELSE FALSE], "trial"))
       OBVIOUS
-    <2>1. WorldOK([w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.prevStopped = @ \/ stops,
+    <2>1. WorldOK([w2 EXCEPT !.d.u.trialBegan = TRUE,
                              !.d.u.rollbackAsked = FALSE, !.d.u.commitAsked = IF asked THEN @ ELSE FALSE])
       BY DEF WorldOK, DaemonOK, UpdateOK, DFields, UFields
     <2> QED
       BY <2>1, EnterW
-  <1>4. \A w3 : WorldOK(w3) => WorldOK(RollBack(w3, 0)) /\ WorldOK(StopAll(w3, U(w3).nodes))
-                               /\ WorldOK(CommitTrial(w3)) /\ WorldOK(CommitTrial(StopAll(w3, U(w3).nodes)))
-    BY RollBackW, StopAllW, CommitTrialW, WorldFacts
+  <1>4. \A w3 : WorldOK(w3) => WorldOK(RollBack(w3, 0)) /\ WorldOK(CommitTrial(w3))
+    BY RollBackW, CommitTrialW
   <1>5. WorldOK(OnRecords(w1, PreviousRecords(w1), "switched")) /\ WorldOK(SetRec(w1, u.te, "status", "trial"))
     BY <1>1, <1>2, OnRecordsW, SetRecW
   <1> HIDE DEF w1
@@ -1176,7 +1166,7 @@ LEMMA PreviousReportW ==
   <1>3. WorldOK(SetU(w, "drained", u.drained \cup {i}))
     BY SetUW DEF UFields, SeqUFields
   <1> QED
-    BY <1>2, <1>3, PromotePreviousW, PreviousServesW, GrowOnW DEF PreviousReport
+    BY <1>2, <1>3, PromotePreviousW, PreviousServesW, GrowOnW, AbandonW, RollBackW DEF PreviousReport
 
 LEMMA ReportArrivedW ==
   ASSUME NEW w, WorldOK(w), NEW host, NEW launch, NEW r
@@ -1188,15 +1178,10 @@ LEMMA HelloW ==
   PROVE  WorldOK(Hello(w, host, launch, build))
   BY SetUW, AbandonW DEF Hello, UFields, SeqUFields
 
-LEMMA KeepWeightsW ==
-  ASSUME NEW w, WorldOK(w), NEW i
-  PROVE  WorldOK(KeepWeights(w, i))
-  BY SetUW, AskW DEF KeepWeights, UFields, SeqUFields
-
 LEMMA ProveExitW ==
   ASSUME NEW w, WorldOK(w), NEW launch
   PROVE  WorldOK(ProveExit(w, launch))
-  BY SetUW, KeepWeightsW DEF ProveExit, UFields, SeqUFields
+  BY SetUW DEF ProveExit, UFields, SeqUFields
 
 LEMMA RelaunchTargetW ==
   ASSUME NEW w, WorldOK(w), NEW j, NEW launch
@@ -1229,7 +1214,7 @@ LEMMA ExitW ==
     BY <1>4, SetUW, AskW DEF UFields, SeqUFields
   <1> HIDE DEF w1, w3
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, AbandonW, RollBackW, KeepWeightsW, RelaunchTargetW DEF Exit, w1, w3
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, AbandonW, RollBackW, RelaunchTargetW DEF Exit, w1, w3
 
 LEMMA StopEndedW ==
   ASSUME NEW w, WorldOK(w), NEW launch, NEW proven

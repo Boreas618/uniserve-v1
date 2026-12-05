@@ -372,8 +372,9 @@ impl Phases {
             let mut promotes: Vec<(String, u64, EngineCommand)> = Vec::new();
             let mut stop_failed: Option<(String, u64)> = None;
             let mut record_released: Option<(u64, Option<u64>, Option<String>)> = None;
-            // The previous epoch's engines that exited (or were stopped for the trial) start
-            // again, each by an output of its own whose end reports how it went.
+            // The previous epoch's engines that exited start again, each by an output of its own
+            // whose end reports how it went; every other one is parked or serving, and is
+            // promoted or keeps serving.
             let mut relaunches: Vec<(String, u64, u64)> = Vec::new();
 
             if let Some(mut u) = self.active.take() {
@@ -393,7 +394,6 @@ impl Phases {
                     let ghost old_target_left = t.target_left@;
                     let ghost old_drained = t.drained@;
                     let ghost old_prev_exited = t.previous_exited@;
-                    let ghost old_weights_kept = t.weights_kept@;
                     let mut index: usize = 0;
                     while index < u.nodes.len()
                         invariant
@@ -405,12 +405,11 @@ impl Phases {
                             t.target_left@ == old_target_left,
                             t.drained@ == old_drained,
                             t.previous_exited@ == old_prev_exited,
-                            t.weights_kept@ == old_weights_kept,
                             idx_set_wf(t.relaunch_due@, u.nodes@.len()),
                             forall|k: int| 0 <= k < still_serving@.len() ==> still_serving@[k] < u.nodes@.len(),
                         decreases u.nodes@.len() - index,
                     {
-                        if t.previous_stopped || idx_set_contains(&t.previous_exited, index) {
+                        if idx_set_contains(&t.previous_exited, index) {
                             let ghost nlen = u.nodes@.len();
                             if idx_set_insert(&mut t.relaunch_due, index, Ghost(nlen)) {
                                 let node = &u.nodes[index];

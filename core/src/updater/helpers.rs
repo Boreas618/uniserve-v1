@@ -203,15 +203,6 @@ pub(super) fn fmt_target_unstarted(launch: u64, reason: &str) -> String {
     out
 }
 
-pub(super) fn fmt_shared_host(host: &str, serving: u64) -> String {
-    let mut out = String::new();
-    out.push_str(host);
-    out.push_str(": epoch ");
-    push_u64(&mut out, serving);
-    out.push_str(" serves other replicas on the host, which keep its storage");
-    out
-}
-
 pub(super) fn fmt_room_refused(host: &str, refused: &str) -> String {
     let mut out = String::new();
     out.push_str("the room the update's load asked for was not made on ");

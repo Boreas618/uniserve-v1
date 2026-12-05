@@ -110,7 +110,7 @@ NoUpdate ==
      switchBegan |-> FALSE, nodes |-> << >>, acked |-> {}, tmods |-> "", source |-> FALSE, te |-> 0,
      launches |-> << >>, targets |-> << >>, build |-> "", parked |-> {}, tserving |-> {},
      draining |-> FALSE, drained |-> {}, tdraining |-> FALSE, tleft |-> {}, texited |-> {},
-     prevStopped |-> FALSE, prevExited |-> {}, weightsKept |-> {}, relaunchDue |-> {},
+     prevExited |-> {}, relaunchDue |-> {},
      claimed |-> FALSE, keeps |-> "weights", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
      share |-> Whole, relaunch |-> FALSE, tlost |-> {}, trelaunchDue |-> {},
      retire |-> {}, bystanders |-> << >>, program |-> NoProgram, replicas |-> << >>, rhosts |-> << >>,
@@ -637,11 +637,11 @@ RollBack(w, failed) ==
                 w3 == IF failed # 0 /\ failed \notin u.tleft
                       THEN Stop(SetU(w2, "tleft", u.tleft \cup {failed}), u.targets[failed].launch)
                       ELSE w2
-                \* The previous epoch's engines: one stopped or gone is started again by its
-                \* owner, one drained is promoted again, one never drained serves on.
+                \* The previous epoch's engines: one gone is started again by its owner, one
+                \* drained (parked) is promoted again, one never drained serves on.
                 p == FoldRange(Len(u.nodes), [w |-> w3, relaunch |-> << >>, promote |-> << >>, still |-> << >>],
                                LAMBDA st, i :
-                                 IF u.prevStopped \/ i \in u.prevExited
+                                 IF i \in u.prevExited
                                  THEN IF i \in U(st.w).relaunchDue THEN st
                                       ELSE [st EXCEPT !.w = SetU(@, "relaunchDue", U(@).relaunchDue \cup {i}),
                                                       !.relaunch = Append(@, i)]
@@ -665,18 +665,16 @@ RollBack(w, failed) ==
 Part(u) == u.form = "epoch" /\ u.share # Whole
 
 \* `trial_progress`: on an epoch update's trial, the previous epoch drains once the share is
-\* whole and is stopped once drained, and a commit asked meanwhile is made once it drained and no
-\* target is being started again.
+\* whole and stays parked until the commit stops it, and a commit asked meanwhile is made once it
+\* drained and no target is being started again.
 ProgressTrial(w) ==
     LET u == U(w)
         w1 == IF ~u.draining /\ ~Part(u) THEN DrainNodes(SetU(w, "draining", TRUE)) ELSE w
         u1 == U(w1)
         drained == u1.draining /\ u1.drained = DOMAIN u1.nodes
-        stops == drained /\ ~u1.prevStopped
-        w2 == IF stops THEN StopAll(SetU(w1, "prevStopped", TRUE), u1.nodes) ELSE w1
     IN IF drained /\ u1.commitAsked /\ u1.trelaunchDue = {}
-       THEN Committed(SetU(w2, "commitAsked", FALSE))
-       ELSE w2
+       THEN Committed(SetU(w1, "commitAsked", FALSE))
+       ELSE w1
 
 \* `commit_trial`: the commit of an update on trial. An epoch update commits with every new
 \* request on its targets: a part share becomes whole and the previous epoch drains first, and a
@@ -704,16 +702,14 @@ ProgressSwitch(w) ==
     IN IF ~done THEN w1
        ELSE LET asked == u1.rollbackAsked
                 commit == ~asked /\ u1.commitAsked
-                \* The previous epoch is stopped for the trial unless it serves.
-                stops == u.form = "epoch" /\ ~asked /\ ~Part(u)
+                \* The previous epoch stays parked (or serving its part) through the trial.
                 w2 == IF u.form # "epoch" THEN OnRecords(w1, PreviousRecords(w1), "switched")
                       ELSE SetRec(w1, u.te, "status", "trial")
-                w3 == Enter([w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.prevStopped = @ \/ stops,
+                w3 == Enter([w2 EXCEPT !.d.u.trialBegan = TRUE,
                                        !.d.u.rollbackAsked = FALSE,
                                        !.d.u.commitAsked = IF asked THEN @ ELSE FALSE], "trial")
             IN IF asked THEN RollBack(w3, 0)
-               ELSE LET w4 == IF stops THEN StopAll(w3, U(w3).nodes) ELSE w3
-                    IN IF commit THEN CommitTrial(w4) ELSE w4
+               ELSE IF commit THEN CommitTrial(w3) ELSE w3
 
 Progress(w) ==
     LET u == U(w)
@@ -838,25 +834,6 @@ Hello(w, host, launch, build) ==
        ELSE IF u.build = build THEN w
        ELSE Abandon(w)
 
-\* `keep_weights`: the previous epoch's engine `i`, stopped for the trial, was proven ended: once
-\* every engine of its epoch on its host is, the host keeps the epoch's weights and releases the
-\* rest of its exclusive storage there, once per host; a host where a bystander executes the
-\* epoch keeps its storage whole.
-KeepWeights(w, i) ==
-    LET u == U(w)
-        n == u.nodes[i]
-        shared == \E b \in ToSet(BystandersOf(u, n.epoch)) : b.host = n.host
-        exited == u.prevExited \cup {i}
-        all == \A m \in DOMAIN u.nodes : u.nodes[m].epoch = n.epoch /\ u.nodes[m].host = n.host => m \in exited
-        asked == \E k \in u.weightsKept : u.nodes[k].host = n.host
-    IN IF u.phase # "trial" \/ u.form # "epoch" \/ ~u.prevStopped THEN w
-       ELSE LET w1 == SetU(w, "prevExited", exited)
-            IN IF ~all \/ asked THEN w1
-               ELSE LET w2 == SetU(w1, "weightsKept", u.weightsKept \cup {i})
-                    IN IF shared THEN w2
-                       ELSE Ask(w2, [k |-> "keep", ticket |-> Ticket(w2), host |-> n.host, epoch |-> n.epoch,
-                                     toHost |-> u.keeps = "host"])
-
 \* `relaunch_target`: a target engine lost once the switch began, of an update whose plan relaunches
 \* lost targets (`relaunch`), is started again at the target epoch in its place (a relaunch, whose
 \* end is an input); the loss is a notice the controllers read (`Output::TargetLost`, which the
@@ -874,7 +851,6 @@ ProveExit(w, launch) ==
         i == FirstIndex(u.nodes, LAMBDA x : x.launch = launch)
     IN IF t # 0 THEN SetU(w, "texited", u.texited \cup {launch})
        ELSE IF i = 0 \/ u.form # "epoch" THEN w
-       ELSE IF u.phase = "trial" /\ u.prevStopped THEN KeepWeights(w, i)
        ELSE SetU(w, "prevExited", u.prevExited \cup {i})
 
 Exit(w, host, launch) ==
@@ -916,9 +892,7 @@ Exit(w, host, launch) ==
                                        [k |-> "relaunch", ticket |-> Ticket(w3), launch |-> launch])
                               ELSE w3
                       ELSE w1
-            IN IF u.phase = "preparing" THEN Abandon(w2)
-               ELSE IF u.phase = "trial" /\ u.prevStopped THEN KeepWeights(w2, i)
-               ELSE w2
+            IN IF u.phase = "preparing" THEN Abandon(w2) ELSE w2
 
 (***************************************************************************)
 (* The end of a stop, and a command that did not reach its engine.        *)

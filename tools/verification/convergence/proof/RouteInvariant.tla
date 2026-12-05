@@ -730,12 +730,12 @@ LEMMA RevisionFrameS ==
 (* The flags a trial begins with: they change no field the route facts     *)
 (* read.                                                                    *)
 LEMMA TrialFlagsS ==
-  ASSUME NEW w, WorldS(w), NEW stops, NEW asked
-  PROVE  LET x == [w EXCEPT !.d.u.trialBegan = TRUE, !.d.u.prevStopped = @ \/ stops,
+  ASSUME NEW w, WorldS(w), NEW asked
+  PROVE  LET x == [w EXCEPT !.d.u.trialBegan = TRUE,
                             !.d.u.rollbackAsked = FALSE,
                             !.d.u.commitAsked = IF asked THEN @ ELSE FALSE]
          IN  WorldS(x) /\ U(x).form = U(w).form /\ U(x).tserving = U(w).tserving
-  <1> DEFINE x == [w EXCEPT !.d.u.trialBegan = TRUE, !.d.u.prevStopped = @ \/ stops,
+  <1> DEFINE x == [w EXCEPT !.d.u.trialBegan = TRUE,
                             !.d.u.rollbackAsked = FALSE,
                             !.d.u.commitAsked = IF asked THEN @ ELSE FALSE]
   <1>0. WorldOK(w) /\ DOMAIN w = {"d", "out"} /\ DOMAIN w.d = DFields /\ DOMAIN U(w) = UFields
@@ -743,7 +743,7 @@ LEMMA TrialFlagsS ==
   <1>1. WorldOK(x)
     BY <1>0 DEF WorldOK, DaemonOK, UpdateOK, DFields, UFields
   <1>2. /\ x.out = w.out /\ x.d.cont = w.d.cont /\ x.d.active = w.d.active
-        /\ U(x) = [U(w) EXCEPT !.trialBegan = TRUE, !.prevStopped = @ \/ stops, !.rollbackAsked = FALSE,
+        /\ U(x) = [U(w) EXCEPT !.trialBegan = TRUE, !.rollbackAsked = FALSE,
                                 !.commitAsked = IF asked THEN @ ELSE FALSE]
     BY <1>0 DEF DFields, U
   <1>3. {"nodes", "targets", "launches", "started", "te", "form", "tserving", "phase", "back", "draining",
@@ -1083,8 +1083,6 @@ LEMMA ProgressTrialS ==
              w1 == IF ~u.draining /\ ~Part(u) THEN DrainNodes(SetU(w, "draining", TRUE)) ELSE w
              u1 == U(w1)
              drained == u1.draining /\ u1.drained = DOMAIN u1.nodes
-             stops == drained /\ ~u1.prevStopped
-             w2 == IF stops THEN StopAll(SetU(w1, "prevStopped", TRUE), u1.nodes) ELSE w1
   <1>1. WorldS(w1)
     <2>1. CASE ~u.draining /\ ~Part(u)
       BY <2>1, SetUDrainingS, DrainNodesS
@@ -1092,18 +1090,11 @@ LEMMA ProgressTrialS ==
       BY <2>2
     <2> QED
       BY <2>1, <2>2
-  <1>2. IsSeq(u1.nodes)
-    BY <1>1, WorldFactsS
-  <1>3. WorldS(w2)
-    <2>1. WorldS(SetU(w1, "prevStopped", TRUE)) /\ IsSeq(u1.nodes)
-      BY <1>1, <1>2, SetUS DEF UFields, SeqUFields, RouteUFields
-    <2> QED
-      BY <1>1, <2>1, StopAllS
-  <1>4. WorldS(Committed(SetU(w2, "commitAsked", FALSE)))
-    BY <1>3, SetUS, CommittedS DEF UFields, SeqUFields, RouteUFields
-  <1> HIDE DEF w1, u1, drained, stops, w2
+  <1>2. WorldS(Committed(SetU(w1, "commitAsked", FALSE)))
+    BY <1>1, SetUS, CommittedS DEF UFields, SeqUFields, RouteUFields
+  <1> HIDE DEF w1, u1, drained
   <1> QED
-    BY <1>3, <1>4 DEF ProgressTrial, w1, u1, drained, stops, w2
+    BY <1>1, <1>2 DEF ProgressTrial, w1, u1, drained
 
 (* An epoch update on trial routes every new request to its targets, one of *)
 (* which serves.                                                            *)
@@ -1444,7 +1435,7 @@ LEMMA RollBackS ==
                    THEN Stop(SetU(w2, "tleft", u.tleft \cup {failed}), u.targets[failed].launch)
                    ELSE w2
              EOp(st, i) ==
-               IF u.prevStopped \/ i \in u.prevExited
+               IF i \in u.prevExited
                THEN IF i \in U(st.w).relaunchDue THEN st
                     ELSE [st EXCEPT !.w = SetU(@, "relaunchDue", U(@).relaunchDue \cup {i}),
                                     !.relaunch = Append(@, i)]
@@ -1553,14 +1544,12 @@ LEMMA ProgressSwitchS ==
                      ELSE u1.acked = DOMAIN u1.nodes
              asked == u1.rollbackAsked
              commit == ~asked /\ u1.commitAsked
-             stops == u.form = "epoch" /\ ~asked /\ ~Part(u)
              w2 == IF u.form # "epoch" THEN OnRecords(w1, PreviousRecords(w1), "switched")
                    ELSE SetRec(w1, u.te, "status", "trial")
-             x2 == [w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.prevStopped = @ \/ stops,
+             x2 == [w2 EXCEPT !.d.u.trialBegan = TRUE,
                               !.d.u.rollbackAsked = FALSE,
                               !.d.u.commitAsked = IF asked THEN @ ELSE FALSE]
              w3 == Enter(x2, "trial")
-             w4 == IF stops THEN StopAll(w3, U(w3).nodes) ELSE w3
   <1>0. IsSeq(u.targets) /\ (u.form = "epoch" => u.targets # << >>)
     BY WorldFactsS DEF UpdateRouted
   <1>a. u.form = "epoch" => DOMAIN u.targets # {}
@@ -1606,7 +1595,7 @@ LEMMA ProgressSwitchS ==
     <2>1. WorldS(w2) /\ U(w2) = u1
       BY <1>5
     \* The flags' arguments stay opaque, so the lemma's instance is found by its terms.
-    <2> HIDE DEF w2, stops, asked
+    <2> HIDE DEF w2, asked
     <2>2. WorldS(x2) /\ U(x2).form = U(w2).form /\ U(x2).tserving = U(w2).tserving
       BY <2>1, TrialFlagsS
     <2> QED
@@ -1624,23 +1613,16 @@ LEMMA ProgressSwitchS ==
       BY <1>6, <2>1, EnterS
     <2> QED
       BY <1>6, <2>2, <2>3
-  <1>8. done => WorldS(w4) /\ U(w4) = U(w3)
-    <2> SUFFICES ASSUME done PROVE WorldS(w4) /\ U(w4) = U(w3)
+  <1>8. done => WorldS(RollBack(w3, 0)) /\ WorldS(CommitTrial(w3))
+    <2> SUFFICES ASSUME done PROVE WorldS(RollBack(w3, 0)) /\ WorldS(CommitTrial(w3))
       OBVIOUS
-    <2>1. IsSeq(U(w3).nodes)
-      BY <1>7, WorldFactsS
+    <2>1. U(w3).form = "epoch" => U(w3).tserving # {}
+      BY <1>4, <1>7
     <2> QED
-      BY <1>7, <2>1, StopAllS
-  <1>9. done => WorldS(RollBack(w3, 0)) /\ WorldS(CommitTrial(w4)) /\ WorldS(w4)
-    <2> SUFFICES ASSUME done PROVE WorldS(RollBack(w3, 0)) /\ WorldS(CommitTrial(w4)) /\ WorldS(w4)
-      OBVIOUS
-    <2>1. U(w4).form = "epoch" => U(w4).tserving # {}
-      BY <1>4, <1>7, <1>8
-    <2> QED
-      BY <1>7, <1>8, <2>1, RollBackS, CommitTrialS
-  <1> HIDE DEF w1, u1, done, asked, commit, stops, w2, x2, w3, w4
+      BY <1>7, <2>1, RollBackS, CommitTrialS
+  <1> HIDE DEF w1, u1, done, asked, commit, w2, x2, w3
   <1> QED
-    BY <1>1, <1>9 DEF ProgressSwitch, w1, u1, done, asked, commit, stops, w2, x2, w3, w4
+    BY <1>1, <1>7, <1>8 DEF ProgressSwitch, w1, u1, done, asked, commit, w2, x2, w3
 
 LEMMA ProgressS ==
   ASSUME NEW w, WorldS(w)
@@ -1763,7 +1745,7 @@ LEMMA PreviousReportS ==
   <1>3. WorldS(SetU(w, "drained", u.drained \cup {i})) /\ U(SetU(w, "drained", u.drained \cup {i})).nodes = u.nodes
     BY SetUS DEF UFields, SeqUFields, RouteUFields
   <1> QED
-    BY <1>2, <1>3, PromotePreviousS, PreviousServesS, GrowOnS DEF PreviousReport
+    BY <1>2, <1>3, PromotePreviousS, PreviousServesS, GrowOnS, AbandonS, RollBackS DEF PreviousReport
 
 LEMMA ReportArrivedS ==
   ASSUME NEW w, WorldS(w), NEW host, NEW launch, NEW r, r.k = "serving" => Launched(launch)
@@ -1808,15 +1790,10 @@ LEMMA HelloS ==
   PROVE  WorldS(Hello(w, host, launch, build))
   BY SetUS, AbandonS DEF Hello, UFields, SeqUFields, RouteUFields
 
-LEMMA KeepWeightsS ==
-  ASSUME NEW w, WorldS(w), NEW i
-  PROVE  WorldS(KeepWeights(w, i))
-  BY SetUS, AskS DEF KeepWeights, UFields, SeqUFields, RouteUFields
-
 LEMMA ProveExitS ==
   ASSUME NEW w, WorldS(w), NEW launch
   PROVE  WorldS(ProveExit(w, launch))
-  BY SetUS, KeepWeightsS DEF ProveExit, UFields, SeqUFields, RouteUFields
+  BY SetUS DEF ProveExit, UFields, SeqUFields, RouteUFields
 
 LEMMA RelaunchTargetS ==
   ASSUME NEW w, WorldS(w), NEW j, NEW launch
@@ -1849,7 +1826,7 @@ LEMMA ExitS ==
     BY <1>4, SetUS, AskS DEF UFields, SeqUFields, RouteUFields
   <1> HIDE DEF w1, w3
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, AbandonS, RollBackS, KeepWeightsS, RelaunchTargetS DEF Exit, w1, w3
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, AbandonS, RollBackS, RelaunchTargetS DEF Exit, w1, w3
 
 LEMMA StopEndedS ==
   ASSUME NEW w, WorldS(w), NEW launch, NEW proven

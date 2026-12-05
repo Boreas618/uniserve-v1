@@ -366,23 +366,8 @@ impl Deployment {
         }
     }
 
-    /// Plays the owner of every previous-epoch engine the update asks to start again: each starts
-    /// on [`HOST`] at the launch generation `started` names for the launch it replaces. Returns
-    /// the launches started, in the order asked.
-    fn relaunch_all(&mut self, started: impl Fn(u64) -> u64) -> Vec<u64> {
-        let mut launches = Vec::new();
-        for relaunch in self.updater.relaunches() {
-            let launch = started(relaunch.launch());
-            self.engines.start_controlled(HOST, launch, BUILD);
-            self.updater.done(|now_ns| relaunch.started(launch, now_ns));
-            launches.push(launch);
-        }
-        launches
-    }
-
     /// The engines the update asked their nodes to stop, each once, in the order first asked:
-    /// the trial stops the previous epoch once it drained and the commit stops it again, so which
-    /// engines were stopped, not how often, is what an update states.
+    /// which engines were stopped, not how often, is what an update states.
     fn stopped(&self) -> Vec<Option<u64>> {
         let mut stopped = Vec::new();
         for launch in self.engines.stops() {
@@ -969,8 +954,8 @@ fn a_switch_to_files_that_process_requests_otherwise_drains_completely() {
 /// epoch's module set and the engine it succeeds, and switches once it
 /// parked: the target is promoted first, and new requests go to it from its
 /// `Serving`; then the serving engine drains at its next step boundary, lending
-/// its running requests to their continuations on the target. The trial stops
-/// the previous epoch once it drained and keeps its weights, and a commit
+/// its running requests to their continuations on the target. The drained
+/// previous epoch stays parked through the trial, and the commit stops it and
 /// retires its storage.
 #[test]
 fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
@@ -1027,17 +1012,21 @@ fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
         })]
     );
 
-    // Trial: the drained previous epoch is stopped, and keeps its weights.
+    // Trial: the drained previous epoch stays parked, so a rollback can promote it.
     assert_eq!(deployment.entered(), ["preparing", "switching", "trial"]);
     assert_eq!(deployment.record(TARGET).status, EpochState::Trial);
     assert_eq!(deployment.record(TARGET).generation, Some(1));
     assert_eq!(deployment.record(TARGET).config.executable, BUILD);
-    assert_eq!(deployment.engines.stops(), vec![Some(PREVIOUS)]);
+    assert!(deployment.engines.stops().is_empty());
+    assert_eq!(
+        deployment.engines.engine(PREVIOUS).lifecycle(),
+        proto::request::wire::EngineState::Parked
+    );
     let status = deployment.status();
     assert_eq!(status["phase"], "trial");
-    assert_eq!(status["previous_epoch_kept"], "weights");
     assert!(status["switch_ms"].is_number());
 
+    // The commit stops the previous epoch.
     assert!(deployment.updater.commit().is_some());
     deployment.run();
     assert_eq!(deployment.entered(), ["committed"]);
@@ -1233,7 +1222,7 @@ fn stopping(launch: u64) -> impl Fn(&Seen) -> bool {
 
 /// A commit releases the previous epoch's storage, and the target is then sent `Grow` to grow
 /// into what that freed: after the stop that reaped the previous epoch's engine and the claim
-/// that retired its storage on its host, whatever the trial kept of it and whether or not the
+/// that retired its storage on its host, whatever the plan states it keeps and whether or not the
 /// layouts differ, since its weights, graph pools and process storage leave the quota either
 /// way. Nothing grows the target before the commit but what the drain gives back.
 #[test]
@@ -1332,15 +1321,15 @@ fn a_commit_grows_each_target_world_once_through_its_scheduler_node() {
 }
 
 /// A rollback ends by stopping the target and retiring its storage, and the previous epoch,
-/// which serves again, is then sent `Grow` to grow into what that freed: one the rollback reached
-/// before the trial stopped it at its own launch generation, and one its owner started again at
-/// the launch generation it serves at.
+/// which serves again, is then sent `Grow` to grow into what that freed: one the rollback promoted
+/// again, whether it still drained or was parked on trial, at its own launch generation, and one
+/// that exited on trial, which its owner started again, at the launch generation it serves at.
 #[test]
 fn a_rollback_grows_the_previous_epoch_into_what_the_targets_release_freed() {
     const RELAUNCHED: u64 = 12;
 
     // The rollback is asked while the previous epoch drains, so the switch ends into it and the
-    // previous epoch, never stopped, is promoted again.
+    // previous epoch is promoted again.
     let mut deployment = Deployment::new(Refusals::default());
     deployment.engines.engine(PREVIOUS).withhold();
     let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
@@ -1361,10 +1350,32 @@ fn a_rollback_grows_the_previous_epoch_into_what_the_targets_release_freed() {
     assert!(seen_at(&timeline, stopping(SPAWNED)) < grown);
     assert!(seen_at(&timeline, retiring(HOST, TARGET)) < grown);
 
-    // The trial stopped the previous epoch, and its owner starts it again for the rollback.
+    // The rollback is asked on trial, where the drained previous epoch is parked: it is promoted
+    // again at its own launch generation.
     let mut deployment = Deployment::new(Refusals::default());
     let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
     deployment.apply(update);
+    deployment
+        .updater
+        .rollback(decision("the target responds worse"))
+        .expect("an update is on trial");
+    deployment.run();
+    assert_eq!(deployment.status()["phase"], "rolled_back");
+    assert_eq!(
+        names(&deployment.engines.received(PREVIOUS)),
+        ["drain", "promote", "grow"]
+    );
+    let timeline = deployment.engines.timeline();
+    let grown = seen_at(&timeline, grow_to(PREVIOUS));
+    assert!(seen_at(&timeline, stopping(SPAWNED)) < grown);
+    assert!(seen_at(&timeline, retiring(HOST, TARGET)) < grown);
+
+    // The previous epoch's engine exited on trial, and its owner starts it again for the rollback.
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    deployment.apply(update);
+    deployment.engines.exit(HOST, PREVIOUS, "exit status: 0");
+    deployment.run();
     deployment
         .updater
         .rollback(decision("the target responds worse"))
@@ -1388,8 +1399,8 @@ fn a_relaunch_that_ends_the_rollback_grows_the_engine_it_started() {
     let mut deployment = Deployment::new(Refusals::default());
     let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
     deployment.apply(update);
-    // The trial stopped the previous epoch's engine; then the target is lost, which rolls the
-    // update back.
+    // The previous epoch's engine exits on trial; then the target is lost, which rolls the update
+    // back.
     deployment.engines.exit(HOST, PREVIOUS, "exit status: 0");
     deployment.run();
     deployment.engines.exit(HOST, SPAWNED, "signal: 9");
