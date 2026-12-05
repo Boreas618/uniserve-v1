@@ -268,7 +268,8 @@ THEOREM StepGet ==
 
 -----------------------------------------------------------------------------
 THEOREM StepPut ==
-  ASSUME IndInv, NEW p \in Procs, NEW puts \in SUBSET (Keys \X Locs \X Storages \X Nat \X Nat), Put(p, puts)
+  ASSUME IndInv, NEW p \in Procs, NEW puts \in SUBSET (Keys \X Locs \X Storages \X Nat \X Nat),
+         NEW N \in SUBSET Storages, Put(p, puts, N)
   PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv /\ QuotaBound
     BY DEF IndInv, CoreInv
@@ -294,9 +295,10 @@ THEOREM StepPut ==
                                                   !.off = pt[4], !.len = pt[5]]
                              ELSE [ten[id] EXCEPT !.ret = @ \cup {r}]
                         ELSE ten[id]]
-             named(s) == \E pt \in puts : pt[3] = s
+             named(s) == s \in N \/ \E pt \in puts : pt[3] = s
              lies(s) == \E id \in Ids : tens1[id].on /\ tens1[id].sto = s
   <1>1. /\ Connected(p) /\ Holds(p)
+        /\ \A s \in N : sto[s].on /\ sto[s].st = "allocated" /\ sto[s].holder = p /\ sto[s].dep = d
         /\ \A pt \in puts : fits(pt)
         /\ \A pt, q \in puts : idOf(pt) = idOf(q) => pt = q
         /\ \A pt \in puts : Exists(idOf(pt)) => (ten[idOf(pt)].acc = "ro" /\ KeyAccess[pt[1]] = "ro")

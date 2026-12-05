@@ -412,7 +412,8 @@ pub(crate) open spec fn spec_take(pre: DeviceStorageSpec, post: DeviceStorageSpe
             Some(b) => spec_allocated(pre, post, a.storage, b as nat) || spec_unallocate(pre, post, a.storage),
             None => spec_unallocate(pre, post, a.storage),
         },
-        Input::Put { proc_id, tensors } => spec_put(pre, post, proc_id, puts_view(pre, tensors@)),
+        Input::Put { proc_id, tensors, storages } =>
+            spec_put(pre, post, proc_id, puts_view(pre, tensors@), storages@.to_set()),
         Input::Get { proc_id, keys, at, mode } =>
             spec_get(pre, post, proc_id, named_ids(pre, keys@, at@), mode)
             || spec_get_wait(pre, post, proc_id, named_ids(pre, keys@, at@)),
@@ -652,7 +653,7 @@ impl Machine for DeviceStorage {
             Input::Fenced(f) => self.do_fenced(f),
             Input::Allocate { proc_id, location, bytes, tag } => self.do_allocate(proc_id, location, bytes, tag),
             Input::Allocated(a) => self.do_allocated(a),
-            Input::Put { proc_id, tensors } => self.do_put(proc_id, tensors),
+            Input::Put { proc_id, tensors, storages } => self.do_put(proc_id, tensors, storages),
             Input::Get { proc_id, keys, at, mode } => self.do_get(proc_id, &keys, &at, mode),
             Input::Retain { proc_id, keys, at } => self.do_retain(proc_id, &keys, &at),
             Input::Promote { proc_id, keys } => self.do_promote(proc_id, &keys),

@@ -83,9 +83,9 @@ LEMMA StepProc ==
                \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
          \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
          \/ \E s \in Storages, C \in SUBSET Keys :
-               C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
          \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-               ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+               ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
          \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
          \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                Reserve(p, g, lim, {<<i, b>>})
@@ -112,18 +112,19 @@ LEMMA StepProc ==
     BY <1>3, StepRetain, StepGetWait, StepGet, StepPromoteWait, StepPromote,
        StepReleaseWrite, StepReserve
   <1>4. CASE \E s \in Storages, C \in SUBSET Keys :
-               C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
     <2>1. PICK s \in Storages, C \in SUBSET Keys :
-               C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
       BY <1>4
     <2>2. sto[s].loc \in Locs
       BY <2>1 DEF IndInv, CoreInv, TensorInv
-    <2>3. {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C} \in SUBSET (Keys \X Locs \X Storages \X Nat \X Nat)
+    <2>3. /\ {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C} \in SUBSET (Keys \X Locs \X Storages \X Nat \X Nat)
+          /\ {s} \in SUBSET Storages
       BY <2>2
     <2> QED
       BY <2>1, <2>3, StepPut
   <1>5. CASE UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-               ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+               ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
     BY <1>5, DesignOff
   <1>6. CASE \E t \in Tasks :
                \/ Cancel(p, t)
@@ -222,9 +223,9 @@ LEMMA DepInvStep ==
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
                \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
                \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
@@ -244,9 +245,9 @@ LEMMA DepInvStep ==
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
                \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
                \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
@@ -270,9 +271,9 @@ LEMMA DepInvStep ==
     <2>7. CASE \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
       BY <2>7, DepKept DEF IndInv, PromoteWait, Promote
     <2>8. CASE (\E s \in Storages, C \in SUBSET Keys :
-                  C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}))
+                  sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s}))
                \/ (UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                  ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}))
+                  ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {}))
       BY <2>8, DepKept DEF IndInv, Put
     <2>9. CASE \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
       BY <2>9, DepKept DEF IndInv, ReleaseWrite
@@ -339,9 +340,9 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
                \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
                \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})

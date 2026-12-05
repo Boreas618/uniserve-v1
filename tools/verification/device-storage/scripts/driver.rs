@@ -74,10 +74,12 @@ fn input(w: &[&str]) -> Input {
         "disconnect" => Input::DisconnectProc { proc_id: num(w[1]) },
         "died" => Input::ProcDied { proc_id: num(w[1]) },
         "allocate" => Input::Allocate { proc_id: num(w[1]), location: num(w[2]), bytes: num(w[3]), tag: num(w[4]) },
+        // `put P TENSORS STORAGES`: the tensors `key:access:storage:offset:len` and the storages
+        // the put names, each comma-separated, `-` for none.
         "put" => Input::Put {
             proc_id: num(w[1]),
-            tensors: w[2]
-                .split(',')
+            tensors: if w[2] == "-" { Vec::new() } else { w[2].split(',').collect() }
+                .into_iter()
                 .map(|t| {
                     let f: Vec<&str> = t.split(':').collect();
                     Put {
@@ -90,6 +92,7 @@ fn input(w: &[&str]) -> Input {
                     }
                 })
                 .collect(),
+            storages: list(w[3]),
         },
         "get" => Input::Get {
             proc_id: num(w[1]),

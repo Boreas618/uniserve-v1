@@ -84,6 +84,7 @@ fn run_tensors(n: u64) -> Duration {
                 len: 4096,
                 meta: Vec::new(),
             }],
+            storages: Vec::new(),
         });
         let Some(Output::Done(Done::Put)) = m.next() else {
             panic!("a put")

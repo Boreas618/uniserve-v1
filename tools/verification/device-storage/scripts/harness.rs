@@ -150,7 +150,7 @@ impl Rig {
 
     fn put(&mut self, p: ProcId, k: u8, access: TensorAccess, storage: StorageId) -> Vec<String> {
         let t = Put { key: key(k), access, storage, offset: 0, len: 1, meta: Vec::new() };
-        self.take(Input::Put { proc_id: p, tensors: vec![t] })
+        self.take(Input::Put { proc_id: p, tensors: vec![t], storages: Vec::new() })
     }
 
     fn get(&mut self, p: ProcId, k: u8, mode: GetMode) -> Vec<String> {
