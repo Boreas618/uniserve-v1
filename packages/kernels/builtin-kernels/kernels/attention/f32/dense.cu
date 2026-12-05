@@ -65,12 +65,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
-#include "dense_attention.h"
+#include "dense.h"
 #include "hlse_planning.h"
 
 // The two compiled-in values, which the build module defines (`build.py`):
@@ -95,7 +97,8 @@ constexpr bool kCausal = HLSE_MASK == HLSE_MASK_CAUSAL;
 constexpr int64_t kTileQ = 64;
 
 /// The bytes one tile's scores may take, over all the heads of one product. It sets
-/// how tall a tile is, and so how many launches a call makes.
+/// how tall a tile is, and so how many launches a call makes, and it bounds the scores'
+/// share of the workspace the plan entry states for the call.
 constexpr int64_t kScoreBytes = 1024ll * 1024ll * 1024ll;
 
 /// Threads of the masking and copy kernels.
@@ -108,9 +111,19 @@ constexpr int64_t kFloat32 = 5;
 /// serves many shapes from holding unbounded matmul scratch.
 constexpr size_t kWorkspaceCap = 64u * 1024u * 1024u;
 
+/// The alignment of the caller's workspace and of the cuBLASLt workspace inside it, which every
+/// alignment cuBLASLt asks of a workspace divides.
+constexpr size_t kWorkspaceAlignment = 256;
+
+/// The offset of the cuBLASLt workspace inside the caller's: the end of a tile's weights, rounded
+/// up to `kWorkspaceAlignment`.
+constexpr size_t weights_end(size_t weights_bytes) {
+  return (weights_bytes + kWorkspaceAlignment - 1) / kWorkspaceAlignment * kWorkspaceAlignment;
+}
+
 /// Writes this entry's message into the call structure and returns the failure
 /// code the operator reports.
-int32_t fail(hlse_dense_attention_call* call, const char* format, ...) {
+int32_t fail(hlse_dense_attention_f32_call* call, const char* format, ...) {
   va_list arguments;
   va_start(arguments, format);
   std::vsnprintf(reinterpret_cast<char*>(call->error), sizeof(call->error), format,
@@ -502,7 +515,13 @@ struct Schedule {
   int64_t last_rows = 0;
   Products whole{};
   Products last{};
+  /// The largest workspace any of the call's matmuls asks for.
   size_t workspace_bytes = 0;
+  /// One tile's FP32 scores and weights, `heads * tile_rows * kv_tokens` floats.
+  size_t weights_bytes = 0;
+  /// The caller's workspace the launch needs: the weights from its start, then the matmuls'
+  /// workspace from the next 256-byte boundary.
+  size_t call_bytes = 0;
 
   std::array<const Matmul*, 4> matmuls() const {
     return {whole.score, whole.value, last.score, last.value};
@@ -511,7 +530,7 @@ struct Schedule {
 
 /// Checks the call against the module's compiled constants and the operator's contract.
 /// Returns 0, or 1 with the entry's message in `call->error`.
-int32_t check(hlse_dense_attention_call* call) {
+int32_t check(hlse_dense_attention_f32_call* call) {
   if (call->out == nullptr || call->query == nullptr || call->key == nullptr ||
       call->value == nullptr) {
     return fail(call, "the call leaves one of its buffers null");
@@ -599,7 +618,7 @@ int32_t check(hlse_dense_attention_call* call) {
 /// Builds the call's schedule into `into`: the cuBLASLt handle of the current device and the
 /// matmuls of its products, which are the host work a first launch of the call's shape does.
 /// Returns 0, or 1 with the entry's message in `call->error`.
-int32_t schedule(hlse_dense_attention_call* call, Schedule* into) {
+int32_t schedule(hlse_dense_attention_f32_call* call, Schedule* into) {
   int& device = into->device;
   cudaError_t current = cudaGetDevice(&device);
   if (current != cudaSuccess) {
@@ -683,10 +702,14 @@ int32_t schedule(hlse_dense_attention_call* call, Schedule* into) {
       into->workspace_bytes = matmul->workspace_bytes;
     }
   }
+  into->weights_bytes = static_cast<size_t>(heads) * static_cast<size_t>(tile_rows) *
+                        static_cast<size_t>(call->kv_tokens) * sizeof(float);
+  into->call_bytes = weights_end(into->weights_bytes) + into->workspace_bytes;
   return 0;
 }
 
-/// The algorithms whose kernels a plan's run loaded, on each device.
+/// The algorithms whose kernels ran on each device: a plan's run or a launch outside a capture
+/// loaded them.
 using AlgorithmKey = std::array<uint64_t, 8>;
 static_assert(sizeof(AlgorithmKey) == sizeof(cublasLtMatmulAlgo_t),
               "an algorithm key holds one cublasLtMatmulAlgo_t");
@@ -707,7 +730,7 @@ hlse::DeviceSet<AlgorithmKey>& loaded() {
 /// One dense attention call. Returns 0 when the attention ran, and 1 with this
 /// entry's message in `call->error` otherwise: a module reports through the call
 /// structure it was given.
-extern "C" int32_t hlse_launch(hlse_dense_attention_call* call, void* stream) {
+extern "C" int32_t hlse_launch(hlse_dense_attention_f32_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -732,29 +755,24 @@ extern "C" int32_t hlse_launch(hlse_dense_attention_call* call, void* stream) {
   const size_t workspace_bytes = scheduled.workspace_bytes;
   cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
 
-  // The scratch of one tile: the weights every product reads and writes, stream-ordered, so
-  // tiles reused in enqueue order cannot overlap, and two calls on different streams own their
-  // own. The output is the caller's: the value product writes it through its strides.
-  const size_t weights_bytes = static_cast<size_t>(heads) * static_cast<size_t>(tile_rows) *
-                               static_cast<size_t>(call->kv_tokens) * sizeof(float);
-  void* raw = nullptr;
-  cudaError_t allocated = cudaMallocAsync(&raw, weights_bytes, queue);
-  if (allocated != cudaSuccess) {
-    return fail(call, "allocating %zu bytes of scratch: %s", weights_bytes,
-                cudaGetErrorString(allocated));
+  // The caller's workspace holds one tile's weights, which every product reads and writes in
+  // enqueue order on the caller's stream, then the matmuls' workspace. The output is the
+  // caller's: the value product writes it through its strides.
+  if (call->workspace_bytes < 0 ||
+      static_cast<uint64_t>(call->workspace_bytes) < scheduled.call_bytes) {
+    return fail(call, "the attention needs %zu bytes of workspace and the call carries %lld",
+                scheduled.call_bytes, static_cast<long long>(call->workspace_bytes));
   }
-  auto* scratch = static_cast<float*>(raw);
-  float* weights = scratch;
-
-  void* workspace = nullptr;
-  if (workspace_bytes > 0) {
-    allocated = cudaMallocAsync(&workspace, workspace_bytes, queue);
-    if (allocated != cudaSuccess) {
-      cudaFreeAsync(scratch, queue);
-      return fail(call, "allocating %zu bytes of cuBLASLt workspace: %s",
-                  workspace_bytes, cudaGetErrorString(allocated));
-    }
+  if (call->workspace == nullptr ||
+      reinterpret_cast<uintptr_t>(call->workspace) % kWorkspaceAlignment != 0) {
+    return fail(call, "the call's workspace is not a %zu-byte aligned address",
+                kWorkspaceAlignment);
   }
+  auto* weights = static_cast<float*>(call->workspace);
+  void* workspace = workspace_bytes > 0
+                        ? static_cast<char*>(call->workspace) +
+                              weights_end(scheduled.weights_bytes)
+                        : nullptr;
 
   const auto* queries = static_cast<const float*>(call->query);
   const auto* keys = static_cast<const float*>(call->key);
@@ -786,10 +804,6 @@ extern "C" int32_t hlse_launch(hlse_dense_attention_call* call, void* stream) {
                               score->d, &score->algorithm, workspace,
                               workspace_bytes, queue);
       if (status != CUBLAS_STATUS_SUCCESS) {
-        cudaFreeAsync(scratch, queue);
-        if (workspace != nullptr) {
-          cudaFreeAsync(workspace, queue);
-        }
         return fail(call, "the score product of tile %lld: %s",
                     static_cast<long long>(at), cublas_status(status));
       }
@@ -803,23 +817,25 @@ extern "C" int32_t hlse_launch(hlse_dense_attention_call* call, void* stream) {
                               product->d, &product->algorithm, workspace,
                               workspace_bytes, queue);
       if (status != CUBLAS_STATUS_SUCCESS) {
-        cudaFreeAsync(scratch, queue);
-        if (workspace != nullptr) {
-          cudaFreeAsync(workspace, queue);
-        }
         return fail(call, "the value product of tile %lld: %s",
                     static_cast<long long>(at), cublas_status(status));
       }
     }
   }
 
-  cudaFreeAsync(scratch, queue);
-  if (workspace != nullptr) {
-    cudaFreeAsync(workspace, queue);
-  }
   const cudaError_t current = cudaGetLastError();
   if (current != cudaSuccess) {
     return fail(call, "the attention's kernels: %s", cudaGetErrorString(current));
+  }
+
+  // Outside a capture the products just enqueued loaded their algorithms' kernels on the device,
+  // which a plan of the shape then finds loaded (`loaded`).
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(queue, &capture) == cudaSuccess &&
+      capture == cudaStreamCaptureStatusNone) {
+    for (const Matmul* matmul : scheduled.matmuls()) {
+      loaded().insert(scheduled.device, algorithm_key(matmul->algorithm));
+    }
   }
   return 0;
 }
@@ -829,15 +845,25 @@ extern "C" int32_t hlse_launch(hlse_dense_attention_call* call, void* stream) {
 /// kernels this module has not loaded on the device, since cuBLASLt loads an algorithm's kernels
 /// at its first `cublasLtMatmul`.
 ///
-/// A run is the product of the first query tile and head pass. It reads the call's queries, keys
-/// and values where they lie, and writes only the plan's scratch, laid out front to back:
+/// A run is the product of the first query tile and head pass. The call's queries, keys and values
+/// are a planning walk's addresses, which hold no memory (`ops::plan`), so every operand of the run
+/// lies in the plan's scratch, laid out front to back:
+///   queries    `(heads - 1) * q_stride_heads + (tile_rows - 1) * q_stride_tokens + head_dim`
+///              floats, zeroed, read through the call's strides;
+///   keys       `(heads - 1) * key_batch_stride + (kv_tokens - 1) * kv_stride_tokens + head_dim`
+///              floats, zeroed, read through the call's strides by both products (the values are
+///              read from the same memory: they have the keys' layout);
 ///   weights    `heads * tile_rows * kv_tokens` floats, zeroed, which the score product writes
 ///              and the value product reads;
 ///   output     `(heads - 1) * o_stride_heads + (tile_rows - 1) * o_stride_tokens + head_dim`
 ///              floats, which the value product writes through the call's strides;
 ///   workspace  the largest workspace the call's matmuls ask for.
 /// The weights are as tall as a launch's tile, whose scores `kScoreBytes` bounds.
-extern "C" int32_t hlse_plan(hlse_dense_attention_call* call, struct hlse_plan* plan,
+///
+/// Every call, with or without scratch, states the workspace the launch needs in the plan's
+/// `workspace_bytes`: a tile's weights, then the matmuls' workspace from the next 256-byte
+/// boundary. A plan without scratch is that query alone and makes no run.
+extern "C" int32_t hlse_plan(hlse_dense_attention_f32_call* call, struct hlse_plan* plan,
                              void* stream) {
   if (call == nullptr || plan == nullptr) {
     return 1;
@@ -851,6 +877,7 @@ extern "C" int32_t hlse_plan(hlse_dense_attention_call* call, struct hlse_plan* 
   if (const int32_t refused = schedule(call, &scheduled); refused != 0) {
     return refused;
   }
+  plan->workspace_bytes = static_cast<int64_t>(scheduled.call_bytes);
 
   // The products whose algorithm still needs a run on this device, each algorithm once.
   struct Run {
@@ -879,15 +906,40 @@ extern "C" int32_t hlse_plan(hlse_dense_attention_call* call, struct hlse_plan* 
   if (pending == 0) {
     return 0;
   }
+  // A query (no scratch) answers the workspace and runs nothing. Outside a capture the launch
+  // loads the pending algorithms at its first products; under one that load would happen inside
+  // the capture, so the query refuses a call no planning walk ran.
+  if (plan->scratch_bytes <= 0) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    const cudaError_t asked = cudaStreamIsCapturing(queue, &capture);
+    if (asked != cudaSuccess) {
+      return fail(call, "asking whether the stream captures: %s", cudaGetErrorString(asked));
+    }
+    if (capture != cudaStreamCaptureStatusNone) {
+      return fail(call,
+                  "%d of the attention's cuBLASLt algorithms were not loaded on the device "
+                  "before the capture: no planning walk ran this shape",
+                  pending);
+    }
+    return 0;
+  }
 
-  const uint64_t weights_bytes = static_cast<uint64_t>(scheduled.heads) *
-                                 static_cast<uint64_t>(scheduled.tile_rows) *
-                                 static_cast<uint64_t>(call->kv_tokens) * sizeof(float);
+  const uint64_t query_bytes =
+      static_cast<uint64_t>((scheduled.heads - 1) * call->q_stride_heads +
+                            (scheduled.tile_rows - 1) * call->q_stride_tokens + call->head_dim) *
+      sizeof(float);
+  const uint64_t key_bytes =
+      static_cast<uint64_t>((scheduled.heads - 1) * scheduled.key_batch_stride +
+                            (call->kv_tokens - 1) * call->kv_stride_tokens + call->head_dim) *
+      sizeof(float);
+  const uint64_t weights_bytes = scheduled.weights_bytes;
   const uint64_t output_bytes =
       static_cast<uint64_t>((scheduled.heads - 1) * call->o_stride_heads +
                             (scheduled.tile_rows - 1) * call->o_stride_tokens + call->head_dim) *
       sizeof(float);
   hlse::Scratch scratch(*plan);
+  auto* queries = static_cast<float*>(scratch.take(query_bytes));
+  auto* keys = static_cast<float*>(scratch.take(key_bytes));
   auto* weights = static_cast<float*>(scratch.take(weights_bytes));
   auto* target = static_cast<float*>(scratch.take(output_bytes));
   void* workspace =
@@ -898,9 +950,14 @@ extern "C" int32_t hlse_plan(hlse_dense_attention_call* call, struct hlse_plan* 
          static_cast<unsigned long long>(scratch.held()));
     return scratch.request_more(plan);
   }
-  const cudaError_t cleared = cudaMemsetAsync(weights, 0, weights_bytes, queue);
-  if (cleared != cudaSuccess) {
-    return fail(call, "clearing the planning scratch: %s", cudaGetErrorString(cleared));
+  // The operands the products read are zeroed, so a run computes on defined values.
+  for (const auto& [operand, bytes] : {std::pair<void*, uint64_t>{queries, query_bytes},
+                                       std::pair<void*, uint64_t>{keys, key_bytes},
+                                       std::pair<void*, uint64_t>{weights, weights_bytes}}) {
+    const cudaError_t cleared = cudaMemsetAsync(operand, 0, bytes, queue);
+    if (cleared != cudaSuccess) {
+      return fail(call, "clearing the planning scratch: %s", cudaGetErrorString(cleared));
+    }
   }
 
   const float scale = static_cast<float>(call->scale);
@@ -910,11 +967,11 @@ extern "C" int32_t hlse_plan(hlse_dense_attention_call* call, struct hlse_plan* 
     const Matmul* matmul = runs[at].matmul;
     const cublasStatus_t status =
         runs[at].score
-            ? cublasLtMatmul(scheduled.handle, matmul->operation, &scale, call->key, matmul->a,
-                             call->query, matmul->b, &zero, weights, matmul->c, weights,
+            ? cublasLtMatmul(scheduled.handle, matmul->operation, &scale, keys, matmul->a,
+                             queries, matmul->b, &zero, weights, matmul->c, weights,
                              matmul->d, &matmul->algorithm, workspace, scheduled.workspace_bytes,
                              queue)
-            : cublasLtMatmul(scheduled.handle, matmul->operation, &one, call->value, matmul->a,
+            : cublasLtMatmul(scheduled.handle, matmul->operation, &one, keys, matmul->a,
                              weights, matmul->b, &zero, target, matmul->c, target, matmul->d,
                              &matmul->algorithm, workspace, scheduled.workspace_bytes, queue);
     if (status != CUBLAS_STATUS_SUCCESS) {

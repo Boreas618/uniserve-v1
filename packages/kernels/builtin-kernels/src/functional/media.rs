@@ -149,7 +149,7 @@ pub(crate) fn axis_stitch_table(ranges: &[(usize, usize)], total: usize) -> Vec<
     table
 }
 
-/// Launches the cuDNN convolution (`hlse_conv_call`, 35 positional fields) of a 1-D or 3-D
+/// Launches the cuDNN convolution (`hlse_conv_call`, 40 positional fields) of a 1-D or 3-D
 /// input.
 #[allow(clippy::too_many_arguments)]
 fn launch_conv(
@@ -200,6 +200,24 @@ fn launch_conv(
         ),
     ];
     let program = compute::module(CONV_SOURCE, &constants)?;
+
+    // The memory the convolution works in, temporaries of this forward (`conv.h`): the engine's
+    // workspace, and for a staged call (a bias and an output narrower than FP32) the FP32 copy of
+    // each operand narrower than FP32 and the FP32 sum the bias is added to. The workspace is the
+    // bytes the module's plan entry states for this shape's engine (`compute::plan`), asked with
+    // the call packed as its launch packs it and no workspace yet, on a pass that loads modules;
+    // a meta pass loads none, asks nothing and allocates no workspace, its peak being replaced by
+    // the planning pass's, which allocates the real one. Every temporary's storage is a block of
+    // the installed context's allocator, taken when the launch binds it: the runner's region when
+    // the forward launches or captures, the planning region's addresses on the planning pass.
+    let staged = bias.is_some() && out.dtype() != DType::F32;
+    let fp32_buffer = |present: bool, elements: usize| {
+        present.then(|| Tensor::temporary(&[elements], DType::F32))
+    };
+    let mut wide_input = fp32_buffer(staged && input.dtype() != DType::F32, numel(&in_shape));
+    let mut wide_weight = fp32_buffer(staged && weight.dtype() != DType::F32, numel(&w_shape));
+    let mut sum = fp32_buffer(staged, numel(&o_shape));
+
     let mut args = vec![Arg::Write(out), Arg::Read(input), Arg::Read(weight)];
     match bias {
         Some(bias) => args.push(Arg::Read(bias)),
@@ -230,6 +248,25 @@ fn launch_conv(
     args.push(Arg::from(usize::from(transposed)));
     args.push(Arg::from(usize::from(tf32 && input.dtype() == DType::F32)));
     args.push(Arg::from(usize::from(channels_last)));
+
+    // The workspace field (`workspace`, `workspace_bytes`) is the two arguments after the operand
+    // and shape fields; the plan entry reads neither.
+    let workspace_at = args.len();
+    args.push(Arg::from(0));
+    args.push(Arg::from(0));
+    args.push(Arg::write_bound(wide_input.as_mut()));
+    args.push(Arg::write_bound(wide_weight.as_mut()));
+    args.push(Arg::write_bound(sum.as_mut()));
+    let workspace_bytes = match compute::loads_modules()? {
+        true => usize::try_from(compute::plan(&program, &mut args)?.workspace_bytes)
+            .map_err(|_| Error::new("a convolution's workspace exceeds the address space"))?,
+        false => 0,
+    };
+
+    let mut workspace =
+        (workspace_bytes > 0).then(|| Tensor::temporary(&[workspace_bytes], DType::U8));
+    args[workspace_at] = Arg::write_bound(workspace.as_mut());
+    args[workspace_at + 1] = Arg::from(workspace_bytes);
     compute::launch(&program, Grid::linear(1), &mut args)
 }
 

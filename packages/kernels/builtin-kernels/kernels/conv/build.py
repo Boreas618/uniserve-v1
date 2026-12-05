@@ -7,7 +7,9 @@ The constants are the kernel's (`builtin-kernels`, `launch_conv`): cuDNN's
 data types of the input, the filter and the output, defined by their own names
 (``HLSE_CONV_INPUT``, ``HLSE_CONV_WEIGHT``, ``HLSE_CONV_OUTPUT``).
 Every extent, the window, the groups, the direction, the bias, the TF32
-permission and the storage order travel in the call.
+permission and the storage order travel in the call, and so does the device
+memory the convolution works in, which the caller allocates: the engine's
+workspace and a staged call's FP32 buffers (``conv.h``).
 """
 
 import json
@@ -65,6 +67,11 @@ def compile(request: Request) -> None:
             "transposed": "i32",
             "tf32": "i32",
             "channels_last": "i32",
+            "workspace": "*u8",
+            "workspace_bytes": "i64",
+            "wide_input": "*u8",
+            "wide_weight": "*u8",
+            "sum": "*u8",
         },
         "error_bytes": 512,
     }

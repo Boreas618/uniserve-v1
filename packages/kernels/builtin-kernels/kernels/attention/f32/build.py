@@ -12,6 +12,11 @@ in `src/functional.rs`):
   enumerator of that name (``HLSE_MASK``);
 - ``sequences``: whether a call carries ``[batch + 1]`` sequence offsets
   (``HLSE_SEQUENCES``); a call without them attends one sequence.
+
+The signature is ``hlse_dense_attention_f32_call`` (``dense.h``): the
+attention's fields, then the device memory the products work in (one query
+tile's scores and cuBLASLt's workspace), which the caller allocates at the size
+the module's plan entry states.
 """
 
 import json
@@ -64,6 +69,8 @@ def compile(request: Request) -> None:
             "dtype_query": "i64",
             "dtype_key_value": "i64",
             "dtype_output": "i64",
+            "workspace": "*u8",
+            "workspace_bytes": "i64",
         },
         "error_bytes": 512,
     }

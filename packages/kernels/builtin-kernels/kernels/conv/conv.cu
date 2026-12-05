@@ -22,9 +22,24 @@
 //
 // The executable (the finalized `CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR`) is
 // built once per shape and device and reused, so service calls
-// `cudnnBackendExecute` and nothing else. The plan entry (`hlse_plan`) builds the
-// handle and the executable before any capture of a call. The workspace comes from the stream's
-// pool, so a captured graph records it like any other work.
+// `cudnnBackendExecute` and nothing else.
+//
+// **The plan entry builds it before any capture.** `hlse_plan` (`hlse_plan.h`; the contract is
+// `backends/ops/src/plan.rs`) takes the launch's call structure: it creates the device's cuDNN
+// handle and the shape's executable, and states the executable's workspace in the plan's
+// `workspace_bytes`, which `launch_conv` asks for (`compute::plan`) and then allocates. cuDNN loads
+// an engine's kernels at its first `cudnnBackendExecute`, behind locks of the whole process that an
+// open capture can deadlock against, so a plan entry handed scratch memory also executes each
+// executable once per device there, every operand in the scratch. Inside a capture neither entry
+// creates a handle or an executable: a shape no plan entry built before the capture is refused.
+//
+// The entry allocates nothing. The engine's workspace and a staged call's FP32
+// buffers are the caller's (`workspace`, `wide_input`, `wide_weight`, `sum`),
+// temporaries of the forward that launches the call, so they lie in that forward's
+// memory, which its profile run sizes, and a captured graph holds kernel launches
+// over fixed addresses and no allocation. The engine is chosen by its numerics
+// alone; a call whose workspace is shorter than that engine needs is refused with
+// the bytes it needs, rather than served by another engine.
 //
 // The call structure (`launch_conv` in `src/functional.rs`, `hlse_conv_call`) carries three spatial axes for every convolution, so this
 // module always describes three spatial dimensions: a 1-d convolution passes
@@ -54,9 +69,9 @@
 // type. An FP32 output holds that sum itself. A 16-bit output cannot: cuDNN rounding the sum into
 // it and the bias added to the rounded value would round twice, which errs by up to a whole unit in
 // the last place where the operator's specification allows half of one. So a biased call into a 16-bit
-// output computes over FP32 storage - its 16-bit operands widened into FP32 buffers from the
-// stream's pool, cuDNN's FP32 graph writing the sum into another - and the bias kernel rounds the
-// biased sum into the output. The widening is exact, and so are the products of widened 16-bit
+// output computes over FP32 storage - its 16-bit operands widened into the call's FP32 buffers,
+// cuDNN's FP32 graph writing the sum into another - and the bias kernel rounds the biased sum into
+// the output. The widening is exact, and so are the products of widened 16-bit
 // values, in FP32 and in TF32 alike, so the sum is the one the 16-bit operands define. cuDNN has no
 // narrower way to that sum for every pass: with cuDNN 9.12 on sm_100 the backward-data pass has no
 // engine that reads 16-bit operands into an FP32 result or fuses the pointwise bias epilogue, and
@@ -64,7 +79,7 @@
 // after rounding.
 
 #include "conv.h"
-#include "hlse_plan.h"
+#include "hlse_planning.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -131,13 +146,20 @@ int32_t refuse(char* error, const char* message) {
 }
 
 /// One device's cuDNN handle, created once per process: the handle holds no
-/// per-launch state and is not cheap to make.
-cudnnHandle_t handle_of(int32_t device, char* error, int32_t* status) {
+/// per-launch state and is not cheap to make. Inside a capture (`capturing`) a handle no
+/// earlier call created is refused: creating one is host work a capture cannot record.
+cudnnHandle_t handle_of(int32_t device, bool capturing, char* error, int32_t* status) {
   static std::mutex mutex;
   static std::map<int32_t, cudnnHandle_t> handles;
   const std::lock_guard<std::mutex> guard(mutex);
   if (const auto found = handles.find(device); found != handles.end()) {
     return found->second;
+  }
+  if (capturing) {
+    *status = refuse(error,
+                     "this convolution's device has no cuDNN handle: no plan entry ran on it "
+                     "before the capture");
+    return nullptr;
   }
   if (cudaSetDevice(device) != cudaSuccess) {
     *status = refuse(error, "this convolution's device is not available to the module");
@@ -162,14 +184,21 @@ struct Executable {
   bool staged = false;
 };
 
-/// The executable of a shape, from the process's cache or from cuDNN's heuristic.
+/// The executable of a shape, from the process's cache or from cuDNN's heuristic. Inside a
+/// capture (`capturing`) only the cache is read: a shape it lacks is refused, because building
+/// an executable is host work a capture cannot record.
 Executable executable_of(const hlse_conv_call& call, const std::string& key,
-                         cudnnHandle_t handle, char* error, int32_t* status) {
+                         cudnnHandle_t handle, bool capturing, char* error, int32_t* status) {
   static std::mutex mutex;
   static std::map<std::string, Executable> executables;
   const std::lock_guard<std::mutex> guard(mutex);
   if (const auto found = executables.find(key); found != executables.end()) {
     return found->second;
+  }
+  if (capturing) {
+    *status = refuse(error,
+                     "no executable of this convolution's shape was planned before the capture");
+    return {};
   }
 
   auto make = [error, status](cudnnBackendDescriptorType_t kind,
@@ -746,51 +775,52 @@ std::string executable_key(const hlse_conv_call& call, int32_t device) {
   return key;
 }
 
-/// Checks the call's element types, addresses and extents; returns 0, or 1 with the message in
-/// `error`.
-int32_t check(const hlse_conv_call* call, char* error) {
+/// Refuses a call this module cannot describe: a TF32 permission on 16-bit inputs, a missing
+/// operand, a filter, stride, dilation, padding, group count or extent out of range, or a grouped
+/// transposed convolution. Returns 0 for a call it describes.
+int32_t checked(const hlse_conv_call& call, char* error) {
   // `tf32` is a permission, not a requirement: it says an FP32 convolution *may*
   // narrow its inputs to TF32. A convolution whose inputs are half precision has no
   // such choice, so asking for it there is not a call this module can honour. An FP32
   // convolution may both grant and withhold the permission, and the engine selection
   // above is what makes the withholding real: with `tf32` clear, only an engine that
   // does not narrow its inputs is used.
-  if (call->tf32 != 0 && !kFp32Inputs) {
+  if (call.tf32 != 0 && !kFp32Inputs) {
     return refuse(error,
                   "a convolution's tf32 value describes FP32 inputs only: this module's input "
                   "element type cannot use it");
   }
 
-  if (call->input == nullptr || call->weight == nullptr || call->out == nullptr) {
+  if (call.input == nullptr || call.weight == nullptr || call.out == nullptr) {
     return refuse(error, "a convolution needs the addresses of its input, filter and output");
   }
   for (int32_t axis = 0; axis < kSpatial; ++axis) {
-    if (call->kernel[axis] <= 0 || call->stride[axis] <= 0 || call->dilation[axis] <= 0 ||
-        call->padding[axis] < 0) {
+    if (call.kernel[axis] <= 0 || call.stride[axis] <= 0 || call.dilation[axis] <= 0 ||
+        call.padding[axis] < 0) {
       return refuse(error,
                     "a convolution's filter, stride and dilation are positive and its padding is "
                     "not negative");
     }
   }
-  if (call->groups <= 0) {
+  if (call.groups <= 0) {
     return refuse(error, "a convolution's group count is positive");
   }
-  if (call->transposed != 0 && call->groups != 1) {
+  if (call.transposed != 0 && call.groups != 1) {
     return refuse(error,
                   "a grouped transposed convolution is not cuDNN's backward-data pass of the "
                   "convolution it transposes, so this module does not describe it");
   }
-  for (int64_t value : call->input_shape) {
+  for (int64_t value : call.input_shape) {
     if (value <= 0) {
       return refuse(error, "a convolution's input extents are positive");
     }
   }
-  for (int64_t value : call->weight_shape) {
+  for (int64_t value : call.weight_shape) {
     if (value <= 0) {
       return refuse(error, "a convolution's filter extents are positive");
     }
   }
-  for (int64_t value : call->out_shape) {
+  for (int64_t value : call.out_shape) {
     if (value <= 0) {
       return refuse(error, "a convolution's output extents are positive");
     }
@@ -798,96 +828,58 @@ int32_t check(const hlse_conv_call* call, char* error) {
   return 0;
 }
 
-}  // namespace
+/// Whether `stream` is capturing, or the refusal of a stream whose state cannot be read.
+int32_t capturing(void* stream, bool* active, char* error) {
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture) != cudaSuccess) {
+    return refuse(error, "a convolution could not read whether its stream is capturing");
+  }
+  *active = capture != cudaStreamCaptureStatusNone;
+  return 0;
+}
 
-extern "C" int32_t hlse_launch(const hlse_conv_call* call, void* stream) {
-  if (call == nullptr) {
-    return 1;
+/// The elements of a `[n, c, d, h, w]` extent.
+int64_t elements_of(const int64_t* shape) {
+  int64_t elements = 1;
+  for (int32_t axis = 0; axis < kSpatial + 2; ++axis) {
+    elements *= shape[axis];
   }
-  char* error = const_cast<char*>(call->error);
-  if (const int32_t refused = check(call, error); refused != 0) {
-    return refused;
-  }
+  return elements;
+}
+
+/// The bytes of one element of a data type this module computes (`computed`).
+uint64_t element_bytes(cudnnDataType_t type) {
+  return type == CUDNN_DATA_FLOAT ? 4 : 2;
+}
+
+/// The device, handle and executable of `call` on the calling thread's device, with the handle's
+/// stream set to `stream`. Inside a capture both come from the caches alone.
+int32_t prepared(const hlse_conv_call& call, void* stream, bool capture, cudnnHandle_t* handle,
+                 Executable* executable, char* error) {
   int32_t device = 0;
   if (cudaGetDevice(&device) != cudaSuccess) {
     return refuse(error, "a convolution needs the caller's device");
   }
   int32_t status = 0;
-  cudnnHandle_t handle = handle_of(device, error, &status);
-  if (handle == nullptr) {
+  *handle = handle_of(device, capture, error, &status);
+  if (*handle == nullptr) {
     return status;
   }
-  if (cudnnSetStream(handle, reinterpret_cast<cudaStream_t>(stream)) != CUDNN_STATUS_SUCCESS) {
+  if (cudnnSetStream(*handle, reinterpret_cast<cudaStream_t>(stream)) != CUDNN_STATUS_SUCCESS) {
     return refuse(error, "cudnnSetStream failed");
   }
-
-  const Executable executable =
-      executable_of(*call, executable_key(*call, device), handle, error, &status);
-  if (executable.descriptor == nullptr) {
+  *executable = executable_of(call, executable_key(call, device), *handle, capture, error, &status);
+  if (executable->descriptor == nullptr) {
     return status != 0 ? status
                        : refuse(error, "the convolution's executable could not be built");
   }
-  // The workspace and a staged call's FP32 buffers come from the stream's pool, so a captured
-  // graph records them like any other work, and all of them are returned to it on every exit.
-  const auto on_stream = reinterpret_cast<cudaStream_t>(stream);
-  auto elements_of = [](const int64_t* shape) {
-    int64_t elements = 1;
-    for (int32_t axis = 0; axis < kSpatial + 2; ++axis) {
-      elements *= shape[axis];
-    }
-    return elements;
-  };
-  const int64_t elements = elements_of(call->out_shape);
-  void* workspace = nullptr;
-  void* wide_input = nullptr;
-  void* wide_weight = nullptr;
-  void* sum = nullptr;
-  auto release = [&]() {
-    for (void* buffer : {workspace, wide_input, wide_weight, sum}) {
-      if (buffer != nullptr) {
-        cudaFreeAsync(buffer, on_stream);
-      }
-    }
-  };
-  auto fp32_buffer = [&](void** buffer, int64_t count) {
-    return cudaMallocAsync(buffer, static_cast<size_t>(count) * sizeof(float), on_stream) ==
-           cudaSuccess;
-  };
-  if (executable.workspace > 0 &&
-      cudaMallocAsync(&workspace, executable.workspace, on_stream) != cudaSuccess) {
-    return refuse(error, "a convolution's workspace could not be allocated");
-  }
+  return 0;
+}
 
-  // A staged call's operands, widened where they are 16-bit, and its sum.
-  const void* input = call->input;
-  const void* weight = call->weight;
-  if (executable.staged) {
-    const int64_t input_elements = elements_of(call->input_shape);
-    const int64_t weight_elements = elements_of(call->weight_shape);
-    const bool widen_input = HLSE_CONV_INPUT != CUDNN_DATA_FLOAT;
-    const bool widen_weight = HLSE_CONV_WEIGHT != CUDNN_DATA_FLOAT;
-    if ((widen_input && !fp32_buffer(&wide_input, input_elements)) ||
-        (widen_weight && !fp32_buffer(&wide_weight, weight_elements)) ||
-        !fp32_buffer(&sum, elements)) {
-      release();
-      return refuse(error, "a convolution's FP32 buffers could not be allocated");
-    }
-    if (widen_input) {
-      widen(static_cast<float*>(wide_input), call->input, input_elements, HLSE_CONV_INPUT,
-            on_stream);
-      input = wide_input;
-    }
-    if (widen_weight) {
-      widen(static_cast<float*>(wide_weight), call->weight, weight_elements,
-            HLSE_CONV_WEIGHT, on_stream);
-      weight = wide_weight;
-    }
-    if (cudaGetLastError() != cudaSuccess) {
-      release();
-      return refuse(error, "a convolution's operands could not be widened to FP32");
-    }
-  }
-
+/// Executes `executable` over the tensors at `x`, `w` and `y` (the operation graph's ids: the
+/// layer's input, filter and output) with `workspace`, on the stream the handle holds.
+int32_t execute(cudnnHandle_t handle, const Executable& executable, const void* x, const void* w,
+                void* y, void* workspace, char* error) {
   // The variant pack names this call's buffers by the operation graph's unique
   // ids: the input is the operation's `x` (its `dy` when transposed), the output
   // its `y` (its `dx`).
@@ -897,10 +889,8 @@ extern "C" int32_t hlse_launch(const hlse_conv_call* call, void* stream) {
   const int64_t uids[3] = {kUidX, kUidW, kUidY};
   // **Each pointer is the tensor its descriptor describes.** The id `X` is the descriptor of the
   // layer's input and `Y` of its output, in both passes: a transposed pass reads `dy` from `X`'s
-  // descriptor and writes `dx` through `Y`'s, and the graph above is what names them so. A staged
-  // call's are its FP32 buffers.
-  void* pointers[3] = {const_cast<void*>(input), const_cast<void*>(weight),
-                       executable.staged ? sum : call->out};
+  // descriptor and writes `dx` through `Y`'s, and the graph above is what names them so.
+  void* pointers[3] = {const_cast<void*>(x), const_cast<void*>(w), y};
   built = built &&
           cudnnBackendSetAttribute(variant, CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS,
                                    CUDNN_TYPE_VOID_PTR, 3, pointers) == CUDNN_STATUS_SUCCESS &&
@@ -913,14 +903,185 @@ extern "C" int32_t hlse_launch(const hlse_conv_call* call, void* stream) {
     if (variant != nullptr) {
       cudnnBackendDestroyDescriptor(variant);
     }
-    release();
     return refuse(error, "a convolution's variant pack could not be built");
   }
   const cudnnStatus_t executed = cudnnBackendExecute(handle, executable.descriptor, variant);
   cudnnBackendDestroyDescriptor(variant);
   if (executed != CUDNN_STATUS_SUCCESS) {
-    release();
     return refuse(error, "cudnnBackendExecute failed");
+  }
+  return 0;
+}
+
+/// The executables a plan entry's run executed on each device, by their keys: cuDNN loads an
+/// engine's kernels at an executable's first execution.
+hlse::DeviceSet<std::string>& executed() {
+  static hlse::DeviceSet<std::string> instance;
+  return instance;
+}
+
+}  // namespace
+
+extern "C" int32_t hlse_plan(const hlse_conv_call* call, struct hlse_plan* plan, void* stream) {
+  if (call == nullptr || plan == nullptr) {
+    return 1;
+  }
+  char* error = const_cast<char*>(call->error);
+  if (const int32_t status = checked(*call, error); status != 0) {
+    return status;
+  }
+  bool capture = false;
+  if (const int32_t status = capturing(stream, &capture, error); status != 0) {
+    return status;
+  }
+  cudnnHandle_t handle = nullptr;
+  Executable executable;
+  if (const int32_t status = prepared(*call, stream, capture, &handle, &executable, error);
+      status != 0) {
+    return status;
+  }
+  // The workspace the launch entry requires the call to carry: the executable's own.
+  plan->workspace_bytes = static_cast<int64_t>(executable.workspace);
+
+  // A device that already executed this executable runs nothing, and neither does a plan without
+  // scratch (a query of the workspace outside a capture, whose launch executes it).
+  int32_t device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    return refuse(error, "a convolution needs the caller's device");
+  }
+  const std::string key = executable_key(*call, device);
+  if (executed().contains(device, key)) {
+    return 0;
+  }
+  // An executable never executed on the device would load its engine's kernels at its first
+  // execution, which under a capture would happen inside it.
+  if (capture) {
+    return refuse(error,
+                  "this convolution's engine never ran on the device before the capture: no "
+                  "planning walk ran this shape");
+  }
+  if (plan->scratch_bytes <= 0) {
+    return 0;
+  }
+
+  // The run executes the executable once, writing only the scratch: the output (a staged call's
+  // FP32 sum) and the workspace lie there, and so do the operands it reads that the forward holds
+  // in its own memory, zeroed, since the call's tensors hold no defined values during a planning
+  // walk: the input, and a staged call's FP32 filter. An unstaged call's filter is the weight,
+  // read where it lies. Each of these operands lives in the forward at once with the others, so
+  // the scratch, the planning walk's region, holds them.
+  const cudnnDataType_t x_type = executable.staged ? CUDNN_DATA_FLOAT : HLSE_CONV_INPUT;
+  const cudnnDataType_t y_type = executable.staged ? CUDNN_DATA_FLOAT : HLSE_CONV_OUTPUT;
+  const bool wide_weight = executable.staged && HLSE_CONV_WEIGHT != CUDNN_DATA_FLOAT;
+  auto bytes_of = [](const int64_t* shape, cudnnDataType_t type) {
+    return static_cast<uint64_t>(elements_of(shape)) * element_bytes(type);
+  };
+  const uint64_t x_bytes = bytes_of(call->input_shape, x_type);
+  const uint64_t w_bytes = bytes_of(call->weight_shape, CUDNN_DATA_FLOAT);
+  const uint64_t y_bytes = bytes_of(call->out_shape, y_type);
+  hlse::Scratch scratch(*plan);
+  void* x = scratch.take(x_bytes);
+  void* w = wide_weight ? scratch.take(w_bytes) : const_cast<void*>(call->weight);
+  void* y = scratch.take(y_bytes);
+  void* workspace = executable.workspace > 0 ? scratch.take(executable.workspace) : nullptr;
+  if (!scratch.fits()) {
+    std::snprintf(error, HLSE_MESSAGE,
+                  "this convolution's planning run needs %llu bytes of scratch; the plan holds "
+                  "%llu",
+                  static_cast<unsigned long long>(scratch.needed()),
+                  static_cast<unsigned long long>(scratch.held()));
+    return scratch.request_more(plan);
+  }
+  const auto on_stream = reinterpret_cast<cudaStream_t>(stream);
+  if (cudaMemsetAsync(x, 0, x_bytes, on_stream) != cudaSuccess ||
+      (wide_weight && cudaMemsetAsync(w, 0, w_bytes, on_stream) != cudaSuccess)) {
+    return refuse(error, "a convolution's planning run could not zero its operands");
+  }
+  if (const int32_t status = execute(handle, executable, x, w, y, workspace, error); status != 0) {
+    return status;
+  }
+  executed().insert(device, key);
+  plan->runs += 1;
+  return 0;
+}
+
+extern "C" int32_t hlse_launch(const hlse_conv_call* call, void* stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  char* error = const_cast<char*>(call->error);
+  if (const int32_t status = checked(*call, error); status != 0) {
+    return status;
+  }
+  bool capture = false;
+  if (const int32_t status = capturing(stream, &capture, error); status != 0) {
+    return status;
+  }
+  cudnnHandle_t handle = nullptr;
+  Executable executable;
+  if (const int32_t status = prepared(*call, stream, capture, &handle, &executable, error);
+      status != 0) {
+    return status;
+  }
+
+  // The workspace and a staged call's FP32 buffers are the call's: the engine's workspace at
+  // least as long as the engine needs (the plan entry's `workspace_bytes`), and each FP32 buffer
+  // present exactly when the call is staged and that operand is to be widened, so a call never
+  // runs over memory it was not given.
+  const auto on_stream = reinterpret_cast<cudaStream_t>(stream);
+  const int64_t elements = elements_of(call->out_shape);
+  if (call->workspace_bytes < 0 ||
+      static_cast<size_t>(call->workspace_bytes) < executable.workspace ||
+      (executable.workspace > 0 && call->workspace == nullptr)) {
+    char why[256];
+    std::snprintf(why, sizeof(why),
+                  "this convolution's engine needs %zu bytes of workspace; the call carries %lld",
+                  executable.workspace,
+                  static_cast<long long>(call->workspace == nullptr ? 0 : call->workspace_bytes));
+    return refuse(error, why);
+  }
+  const bool widen_input = executable.staged && HLSE_CONV_INPUT != CUDNN_DATA_FLOAT;
+  const bool widen_weight = executable.staged && HLSE_CONV_WEIGHT != CUDNN_DATA_FLOAT;
+  if ((call->wide_input != nullptr) != widen_input ||
+      (call->wide_weight != nullptr) != widen_weight ||
+      (call->sum != nullptr) != executable.staged) {
+    return refuse(error,
+                  "a convolution carries FP32 buffers exactly when it is staged (a bias and an "
+                  "output narrower than FP32): one for each operand narrower than FP32, and one "
+                  "for the sum");
+  }
+
+  // A staged call's operands, widened where they are 16-bit, and its sum.
+  const void* input = call->input;
+  const void* weight = call->weight;
+  float* const sum = call->sum;
+  if (executable.staged) {
+    if (widen_input) {
+      widen(call->wide_input, call->input, elements_of(call->input_shape), HLSE_CONV_INPUT,
+            on_stream);
+      input = call->wide_input;
+    }
+    if (widen_weight) {
+      widen(call->wide_weight, call->weight, elements_of(call->weight_shape), HLSE_CONV_WEIGHT,
+            on_stream);
+      weight = call->wide_weight;
+    }
+    if (cudaGetLastError() != cudaSuccess) {
+      return refuse(error, "a convolution's operands could not be widened to FP32");
+    }
+  }
+
+  // A staged call's convolution writes its FP32 sum, an unstaged one the output itself.
+  void* y = executable.staged ? static_cast<void*>(sum) : call->out;
+  if (const int32_t status = execute(handle, executable, input, weight, y, call->workspace, error);
+      status != 0) {
+    return status;
+  }
+  // Outside a capture this execution loaded the engine's kernels on the device, which a plan of
+  // the shape then finds executed (`executed`).
+  int32_t device = 0;
+  if (!capture && cudaGetDevice(&device) == cudaSuccess) {
+    executed().insert(device, executable_key(*call, device));
   }
 
   // The bias joins the FP32 sum - the output itself when it is FP32, the staged buffer otherwise -
@@ -929,46 +1090,12 @@ extern "C" int32_t hlse_launch(const hlse_conv_call* call, void* stream) {
     const int64_t channels = call->out_shape[1];
     const int64_t spatial = call->out_shape[2] * call->out_shape[3] * call->out_shape[4];
     const float* const fp32_sum =
-        executable.staged ? static_cast<const float*>(sum) : static_cast<const float*>(call->out);
+        executable.staged ? sum : static_cast<const float*>(call->out);
     add_bias(call->out, fp32_sum, call->bias, elements, channels,
              call->channels_last != 0 ? 1 : spatial, HLSE_CONV_OUTPUT, on_stream);
     if (cudaGetLastError() != cudaSuccess) {
-      release();
       return refuse(error, "a convolution's bias could not be added");
     }
-  }
-  release();
-  return 0;
-}
-
-/// Plans a call: the launch's checks, the device's cuDNN handle, and the call's executable (the
-/// heuristic's engine, the finalized execution plan and its workspace size), which are the host
-/// work a first launch of the call's shape does before it executes. It runs nothing: what a
-/// launch does after it - the workspace and FP32 buffers from the stream's pool, the variant pack,
-/// `cudnnBackendExecute` and the bias kernel - is the launch's own enqueued work.
-extern "C" int32_t hlse_plan(const hlse_conv_call* call, struct hlse_plan* plan, void* stream) {
-  (void)stream;
-  if (call == nullptr || plan == nullptr) {
-    return 1;
-  }
-  char* error = const_cast<char*>(call->error);
-  if (const int32_t refused = check(call, error); refused != 0) {
-    return refused;
-  }
-  int32_t device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess) {
-    return refuse(error, "a convolution needs the caller's device");
-  }
-  int32_t status = 0;
-  cudnnHandle_t handle = handle_of(device, error, &status);
-  if (handle == nullptr) {
-    return status;
-  }
-  const Executable executable =
-      executable_of(*call, executable_key(*call, device), handle, error, &status);
-  if (executable.descriptor == nullptr) {
-    return status != 0 ? status
-                       : refuse(error, "the convolution's executable could not be built");
   }
   return 0;
 }

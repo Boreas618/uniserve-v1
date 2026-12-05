@@ -49,8 +49,10 @@
 //! and a package asks for it before the launch with [`crate::compute::workspace`], which calls
 //! the entry with no scratch memory, so it runs nothing. Outside a capture the entry does its
 //! host work there; under a capture it reads what an earlier plan of the shape recorded and
-//! refuses a shape it never planned, as its launch entry would. An entry whose plan of the call
-//! still needs a run refuses the query: the shape is planned by a planning walk first.
+//! refuses a shape it never planned, as its launch entry would. Outside a capture the query
+//! answers even while the shape's run is still pending, since the launch that follows loads what
+//! the run would; under a capture such a load would happen inside it, so the entry refuses the
+//! query there: the shape is planned by a planning walk first.
 //!
 //! **A collective.** A module issued as a collective (`crate::collective::issue`) meets the other
 //! ranks on the device, which a planning walk never does: its plan entry runs nothing, and its
