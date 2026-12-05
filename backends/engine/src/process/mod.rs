@@ -3405,14 +3405,18 @@ impl MainProcess {
 
     /// Starts the resident shadow sandbox, where every later generation update is verified
     /// before it reaches the engine (`shadow`), when none is held: for an engine that schedules
-    /// its own ranks, all on this host.
+    /// its own token-step ranks, all on this host. Media-only deployments have no causal token
+    /// buckets for the shadow sandbox to probe.
     fn spawn_shadow(&mut self) {
         if self.shadow.is_none()
             && !self.shadow_held
-            && self
-                .engine
-                .as_ref()
-                .is_some_and(|engine| engine.upstream.is_none())
+            && self.engine.as_ref().is_some_and(|engine| {
+                engine.upstream.is_none()
+                    && engine
+                        .capacities
+                        .iter()
+                        .any(|(_, capacity)| capacity.serves_tokens())
+            })
             && shadow::ShadowSandbox::supported(&self.launch)
             && let Some(storage) = self.storage.clone()
         {
