@@ -181,7 +181,7 @@ pub(crate) fn derive(
     }
     outcome.mapped += part.mapped.len();
     state_missing(store, &targets, part);
-    if !part.conversions.is_empty() && store.converter()?.is_none() {
+    if !part.conversions.is_empty() && store.converter().is_none() {
         return Err(Error::Unsupported(format!(
             "{} weights convert between layouts on the rank's device, and this process compiles \
              no kernel",
@@ -727,7 +727,7 @@ fn convert(
     length: u64,
     key: &WeightKey,
 ) -> Result<()> {
-    let converter = store.converter()?.ok_or_else(|| {
+    let converter = store.converter().ok_or_else(|| {
         Error::Invariant("a conversion was planned on a store that compiles no kernel".into())
     })?;
     let converted = store.with_record(staging, |source| {

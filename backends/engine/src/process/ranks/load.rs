@@ -22,6 +22,7 @@ use crate::memory::pool::{CacheLayout, KvCacheMemory};
 use crate::memory::reload::MetaWeights;
 use crate::memory::room::RoomAsk;
 use crate::memory::weights::WeightStore;
+use crate::memory::weights::convert::Converter;
 use crate::parallel::{HostGroup, Rendezvous};
 use crate::runner::graphs::{Graphs, LoadPlan, Profiles};
 use crate::runner::media::MediaRunner;
@@ -1517,9 +1518,18 @@ fn load_rank(
     // grows the process by on the device (NVML's figure, which counts module images the driver
     // places) is what a generation of other kernel sources loads again beside serving, which
     // the rank's standing update room holds from its start.
+    // The gather of runs a derivation's conversions between layouts launch on the device is
+    // loaded with them, so the measured growth counts its images too.
+    let built = &model_runner.launch.engine_config;
+    let sources = crate::modules::sources(&built.builtins, built.package.as_ref(), None)
+        .context("reading the kernel sources of the weights' conversions")?;
     let nvml = platform::Nvml::init()?;
     let before = crate::memory::division::process_bytes(&nvml, device, 0, 0)?;
     let modules = resolve(device, &keys).context("resolving the rank's kernels")?;
+    let converter = crate::modules::kernels::compiler()
+        .map(|compiler| Converter::new(compiler, &sources, device).map(Arc::new))
+        .transpose()
+        .context("loading the gather of runs of the weights' conversions")?;
     let modules_bytes =
         crate::memory::division::process_bytes(&nvml, device, 0, 0)?.saturating_sub(before);
     let kernels =
@@ -1532,14 +1542,11 @@ fn load_rank(
     // Storage Server kept for it, which no serving epoch can give back (`division::load_room`).
     // The store converts weights between layouts on the rank's device with the built-in
     // package's gather of runs, which a derivation from another epoch's copies may need.
-    let built = &model_runner.launch.engine_config;
-    let sources = crate::modules::sources(&built.builtins, built.package.as_ref(), None)
-        .context("reading the kernel sources of the weights' conversions")?;
-    let store = Arc::new(
-        WeightStore::new(Arc::clone(&client), device)?
-            .with_room(Arc::clone(room))
-            .with_kernel_sources(sources),
-    );
+    let mut store = WeightStore::new(Arc::clone(&client), device)?.with_room(Arc::clone(room));
+    if let Some(converter) = converter {
+        store = store.with_converter(converter);
+    }
+    let store = Arc::new(store);
     let available = {
         let (quota, _) = client.usage(device)?;
         client.load_room(&quota, device.memory_info()?.free)?
