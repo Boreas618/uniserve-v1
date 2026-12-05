@@ -75,6 +75,10 @@ struct Deriving {
     observed: BTreeMap<u64, u64>,
     /// Whether a task of the derivation's copies is under way.
     copying: bool,
+    /// When the request was taken and when every storage existed: its end reports the time to
+    /// create the storages and the time of the copies, beside a copy manifest's prediction.
+    requested: std::time::Instant,
+    allocated: Option<std::time::Instant>,
 }
 
 impl Derives {
@@ -264,6 +268,8 @@ impl Server {
                 failure: None,
                 observed: BTreeMap::new(),
                 copying: false,
+                requested: std::time::Instant::now(),
+                allocated: None,
             },
         );
         Ok(Handling::Held)
@@ -335,6 +341,7 @@ impl Server {
             self.end_derive(tag, Some(failure));
             return;
         }
+        deriving.allocated = Some(std::time::Instant::now());
         // The spans split into waves that each expose a bounded range of another host's tensors.
         let spans = deriving.waves.pop_front().unwrap_or_default();
         deriving.waves = VecDeque::from(remote_waves(&spans, REMOTE_WAVE_BYTES));
@@ -443,6 +450,16 @@ impl Server {
         let Some(deriving) = self.derives.active.remove(&tag) else {
             return;
         };
+        // What the derivation wrote, for the record of its times.
+        let tensors = deriving.targets.len();
+        let gpus: BTreeSet<Option<Location>> = deriving
+            .targets
+            .iter()
+            .map(|(region, _)| match region {
+                Region::Tensor { at, .. } => *at,
+                _ => None,
+            })
+            .collect();
         let mut refusal = None;
         for (_, derive) in deriving.targets {
             let storage = derive.storage();
@@ -487,9 +504,21 @@ impl Server {
                 }
             }
             (None, Some((kind, message))) => Response::Error { kind, message },
-            (None, None) => Response::Derived {
-                bytes: deriving.observed.values().sum(),
-            },
+            (None, None) => {
+                let now = std::time::Instant::now();
+                let allocated = deriving.allocated.unwrap_or(now);
+                tracing::info!(
+                    tensors,
+                    gpus = gpus.len(),
+                    bytes = deriving.observed.values().sum::<u64>(),
+                    allocation_ms = allocated.duration_since(deriving.requested).as_millis() as u64,
+                    copies_ms = now.duration_since(allocated).as_millis() as u64,
+                    "derived tensors"
+                );
+                Response::Derived {
+                    bytes: deriving.observed.values().sum(),
+                }
+            }
         };
         // A failed derivation's storages leave their GPU once the Transfer Server released their
         // creating handles, which the response waits for.

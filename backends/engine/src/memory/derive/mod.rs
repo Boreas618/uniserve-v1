@@ -199,6 +199,7 @@ pub(crate) fn derive(
         .map(|position| targets[*position].1)
         .chain(part.stagings.iter().map(|(staging, ..)| *staging))
         .collect();
+    let taking = std::time::Instant::now();
     if shared.lender != member && !records.is_empty() {
         let (found, _) = client.call("retaining the weights derived for the rank", |client| {
             client.get(records.clone(), Mode::Read, vec![here])
@@ -213,6 +214,11 @@ pub(crate) fn derive(
     }
     client.record_retained(records);
     handoff.end();
+    tracing::debug!(
+        device = %store.device(),
+        take_seconds = taking.elapsed().as_secs_f64(),
+        "retained the rank's derived records"
+    );
 
     for position in &part.derived {
         let (_, _, storage) = &targets[*position];
@@ -479,7 +485,10 @@ fn derive_host(
         }
     }
     let mut retained: BTreeSet<Key> = BTreeSet::new();
+    let started = std::time::Instant::now();
+    let mut copying = started;
     let derived = retain_sources(store, &read, &mut retained).and_then(|()| {
+        copying = std::time::Instant::now();
         // The records of the other ranks are lent before they exist, so a lender that fails
         // after the derivation published them leaves none retained ([`host`]).
         lend.lend(client, lent);
@@ -523,12 +532,27 @@ fn derive_host(
         .into_iter()
         .filter(|key| !store.maps(*key))
         .collect();
+    let copied = std::time::Instant::now();
     let ended = client.end_retention(
         &copy_only,
         "releasing the sources of the weights' derivations",
     );
-    derived?;
+    let bytes = derived?;
     ended?;
+    // The measured side of the manifest's prediction and bound: retaining the sources, the
+    // derivation (the Storage Server's storages and the copies' task), and releasing the sources.
+    tracing::info!(
+        ranks = stated.len(),
+        tensors = tensors.len(),
+        bytes,
+        predicted_seconds = manifest.predicted,
+        bound_seconds = manifest.bound,
+        planning_seconds = manifest.planning.seconds,
+        retain_seconds = copying.duration_since(started).as_secs_f64(),
+        derive_seconds = copied.duration_since(copying).as_secs_f64(),
+        release_seconds = copied.elapsed().as_secs_f64(),
+        "derived the host's weights"
+    );
     Ok(Some(plan(parts)))
 }
 

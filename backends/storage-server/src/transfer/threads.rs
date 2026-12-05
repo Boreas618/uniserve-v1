@@ -257,6 +257,42 @@ struct TaskState {
     /// The pieces of its rounds after the one queued, by round, and the priority they queue at.
     later: BTreeMap<u32, Vec<(ThreadKey, Piece)>>,
     priority: Priority,
+    /// The timeline of its rounds, which its end reports beside a copy manifest's prediction.
+    timeline: Timeline,
+}
+
+/// When each round of a task ran: the round's queueing, its first chunk's start and its last
+/// chunk's end. The wait from a round's queueing to its first chunk is what the barrier between
+/// rounds costs beyond the copies (copy threads that ended with the round before start again);
+/// a round's span from its first chunk to its last is its copy time.
+#[derive(Default)]
+struct Timeline {
+    /// The round queued last: when it queued and when its first chunk started.
+    current: Option<(Instant, Option<Instant>)>,
+    /// Each ended round's wait before its first chunk and its copy time, in seconds.
+    rounds: Vec<(f64, f64)>,
+}
+
+impl Timeline {
+    fn queued(&mut self, now: Instant) {
+        self.current = Some((now, None));
+    }
+
+    fn started(&mut self, now: Instant) {
+        if let Some((_, first @ None)) = &mut self.current {
+            *first = Some(now);
+        }
+    }
+
+    fn ended(&mut self, now: Instant) {
+        if let Some((queued, first)) = self.current.take() {
+            let first = first.unwrap_or(now);
+            self.rounds.push((
+                first.duration_since(queued).as_secs_f64(),
+                now.duration_since(first).as_secs_f64(),
+            ));
+        }
+    }
 }
 
 /// A link's byte budget: a share of its bandwidth, and the token bucket
@@ -410,6 +446,7 @@ impl State {
                 task.pieces -= 1;
             }
             task.running += 1;
+            task.timeline.started(Instant::now());
         }
         Some(taken)
     }
@@ -446,6 +483,7 @@ impl State {
             return false;
         };
         state.pieces = pieces.len();
+        state.timeline.queued(Instant::now());
         let level = state.priority.rank();
         for (thread, piece) in pieces {
             if self.running.insert(thread.clone()) {
@@ -471,6 +509,9 @@ impl State {
         let Some(state) = self.tasks.get_mut(&task) else {
             return false;
         };
+        if state.pieces == 0 && state.running == 0 {
+            state.timeline.ended(now);
+        }
         // A round ended: the next one queues, unless the task's end is decided.
         if state.pieces == 0 && state.running == 0 && state.end.is_none() && self.next_round(task) {
             self.reports.push((task, self.tasks[&task].copied, None));
@@ -482,11 +523,22 @@ impl State {
         if state.pieces == 0 && state.running == 0 {
             let end = state.end.take().unwrap_or(TaskStatus::Complete);
             let copied = state.copied;
+            // The task's time on the copy threads: the waits before each round's first chunk
+            // (the barriers between rounds) and the rounds' copy times, in milliseconds.
+            let rounds = &state.timeline.rounds;
+            let waits: f64 = rounds.iter().map(|(wait, _)| wait).sum();
+            let copies: Vec<u64> = rounds
+                .iter()
+                .map(|(_, copy)| (copy * 1e3).round() as u64)
+                .collect();
             tracing::info!(
                 task,
                 pieces = state.queued_pieces,
                 bytes = copied,
                 queued_ms = now.duration_since(state.queued).as_millis() as u64,
+                rounds = rounds.len(),
+                round_waits_ms = (waits * 1e3).round() as u64,
+                round_copies_ms = ?copies,
                 "a transfer task left the threads"
             );
             self.tasks.remove(&task);
@@ -842,6 +894,7 @@ impl CopyThreads {
                 links,
                 later,
                 priority,
+                timeline: Timeline::default(),
             },
         );
         state.next_round(task);
