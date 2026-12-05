@@ -570,8 +570,21 @@ def outside_state(state, regions):
 # The inputs.
 
 ARRIVE = {"release", "detach", "commit", "finish", "lend", "replicate"}
-STUTTER = {"victims", "list", "unreadable", "limits", "hold", "release-holds", "grant", "withdraw"}
+# A lease names only an arena: it changes which allocator answers the arena's steps and which
+# blocks become unmovable, neither of which the model states (no lessee, no unmovable set), and
+# leaves its units, entries and requests as they were. Its rules are checked by ArenaLease.tla
+# (model/ArenaLease.tla).
+STUTTER = {"victims", "list", "unreadable", "limits", "hold", "release-holds", "grant", "withdraw",
+           "lease"}
 OUTSIDE = {"open", "image"}
+# Inputs that set the units of blocks in a step of their own, which the model has no action for:
+# it allocates a block's units in the step that takes them (a grow is its allocate), while a
+# serving pool places a grow's pages when the allocator answers its question, and a move gives a
+# page another place. Arena.tla states the offsets; a behaviour stops at the first of these.
+PLACING = {
+    "answer": "an allocator's answer, whose offsets place the pages (the units) of a grow's blocks",
+    "moved": "a move's end, which gives a block's page other units",
+}
 ACTS = {"attach": ["Attach"], "allocate": ["Allocate"], "pin": ["Pin"], "clone": ["Clone"],
         "load": ["Load"], "save": ["Save"], "restore": ["Restore"], "evict": ["Evict"],
         # A tick passes the deadlines of tasks and the leases of lends.
@@ -604,6 +617,8 @@ def acts(text):
         raise Outside(kind)
     if kind == "grow":
         raise Outside("a grow of several owners or classes")
+    if kind in PLACING:
+        raise Outside(PLACING[kind])
     if found.get("class", "0") != "0":
         raise Outside("a class other than 0")
     keys = found.get("ks", "").split(",")
