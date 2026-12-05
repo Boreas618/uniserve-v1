@@ -1,6 +1,6 @@
 //! The server's trace (`storage_config.server_trace`): every input its ledger takes
 //! ([`super::ledger`]) and every event around it (hellos, requests with their status and a task's
-//! regions, disconnects, the Transfer Server's tasks, an exec, the server's stop), each with the
+//! regions, disconnects, the Transfer Server's tasks, a handover, the server's stop), each with the
 //! server's state after it: the ledger's image, what its numbers stand for, and the Transfer
 //! Server's tasks. A run's ledger
 //! inputs replay on a machine of their own (`hlse_core::machine::replay`), and every state
@@ -109,8 +109,8 @@ mod recording {
             let Some(directory) = directory else {
                 return Self::default();
             };
-            // The process keeps its id across an exec, and its next image counts from 0 again: the
-            // file is the first number of this process id no file holds yet.
+            // Servers of one process (a handover's two ends in a test) share its id: the file is
+            // the first number of this process id no file holds yet.
             let mut number = SERVERS.fetch_add(1, Ordering::Relaxed);
             let mut path;
             let out = loop {
@@ -255,7 +255,7 @@ mod recording {
         }
 
         /// The server's state: the ledger's image, what its numbers stand for, the Transfer
-        /// Server's process and its tasks, and whether an exec is under way.
+        /// Server's process and its tasks, and whether a handover is under way.
         fn trace_state(&self) -> Value {
             json!({
                 "ledger": ledger_image(self.ledger.image()),
@@ -266,7 +266,7 @@ mod recording {
                     "connected": self.transfers.client.is_some(),
                 },
                 "tasks": self.trace_tasks(),
-                "exec": self.exec.is_some(),
+                "handing": self.handing.is_some(),
             })
         }
 

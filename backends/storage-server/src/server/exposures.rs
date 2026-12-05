@@ -3,9 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ::storage::protocol::{
-    Allocation, ErrorKind, Exposed, FabricExport, Registration, Response,
-};
+use ::storage::protocol::{Allocation, ErrorKind, Exposed, FabricExport, Registration, Response};
 
 use crate::ClientId;
 use crate::buffer_pool::Revoke;
@@ -82,6 +80,7 @@ struct Exposure {
 /// An exposure registered and not ended: its reader, its deployment, the bytes of its ranges,
 /// whether it handed a fabric handle out, which its reader copies over the NVLink fabric with
 /// its own copy engines, and whether its peer writes its places.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Live {
     peer: ClientId,
     deployment: String,
@@ -174,7 +173,59 @@ pub(super) struct Exposures {
     revocations: Vec<Revocation>,
 }
 
+/// The exposures as a handover passes them to the successor, none waiting for the Transfer
+/// Server ([`Exposures::quiescent`]): those registered and live, the number the next
+/// registration takes, and the peer connections the Transfer Server staged for, whose
+/// registrations and staging its process keeps.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct ExposuresHandoff {
+    next_registration: u64,
+    live: Vec<(u64, Live)>,
+    staged: Vec<ClientId>,
+}
+
 impl Exposures {
+    /// Whether no exposure waits for the Transfer Server's registration or landing, none of a
+    /// lost Transfer Server waits for its process, and no revocation waits for its readers.
+    pub(super) fn quiescent(&self) -> bool {
+        self.pending.is_empty()
+            && self.landing.is_empty()
+            && self.dying.is_empty()
+            && self.revocations.is_empty()
+    }
+
+    /// The exposures as a handover's successor takes them ([`ExposuresHandoff`]).
+    pub(super) fn hand_over(&self) -> ExposuresHandoff {
+        ExposuresHandoff {
+            next_registration: self.next_registration,
+            live: self
+                .live
+                .iter()
+                .map(|(number, live)| {
+                    let copy = Live {
+                        peer: live.peer,
+                        deployment: live.deployment.clone(),
+                        ranges: live.ranges.clone(),
+                        fabric: live.fabric,
+                        write: live.write,
+                    };
+                    (*number, copy)
+                })
+                .collect(),
+            staged: self.staged.iter().copied().collect(),
+        }
+    }
+
+    /// The exposures a predecessor handed over ([`Self::hand_over`]).
+    pub(super) fn take_over(handoff: ExposuresHandoff) -> Self {
+        Self {
+            next_registration: handoff.next_registration,
+            live: handoff.live.into_iter().collect(),
+            staged: handoff.staged.into_iter().collect(),
+            ..Self::new()
+        }
+    }
+
     pub(super) fn new() -> Self {
         Self {
             pending: BTreeMap::new(),
@@ -453,7 +504,8 @@ impl Exposures {
         unplaced: bool,
         tasks: BTreeSet<u64>,
     ) -> Vec<u64> {
-        let matches = |of: &str, ranges: &[Bytes]| reached(&deployment, &bytes, unplaced, of, ranges);
+        let matches =
+            |of: &str, ranges: &[Bytes]| reached(&deployment, &bytes, unplaced, of, ranges);
         let mut exposures = BTreeMap::new();
         let live: Vec<u64> = self
             .live

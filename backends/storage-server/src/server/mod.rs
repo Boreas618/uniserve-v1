@@ -2,7 +2,6 @@
 //! serving lifecycle.
 
 mod derives;
-mod exec;
 mod exposures;
 mod holders;
 mod kv_storage;
@@ -14,6 +13,7 @@ mod reclaim;
 mod serve;
 mod sessions;
 mod shoot;
+mod succession;
 mod tensors;
 mod trace;
 mod transfers;
@@ -41,11 +41,11 @@ use crate::child::{Children, Program};
 pub use crate::control::Control;
 use crate::control::{bind_tcp, drain, invalid, readiness, resource, stale_claim};
 use crate::{child, directory, memory};
-pub use exec::Handoff;
 use kv_storage::{KvStorage, Task};
 use ledger::{Answer, Backing, DeviceStorage, GPUS, Input, Names, PARTS, refused};
-pub use serve::{Rendering, Storage, list};
+pub use serve::{Handle, Rendering, Storage, list};
 use shoot::ShootDowns;
+pub use succession::{Handover, Succession};
 
 type StorageId = u64;
 
@@ -142,6 +142,9 @@ pub struct Server {
     /// The only record of the storage the server retains, its claims, epochs, writers, quotas,
     /// weight moves and session authority ([`ledger`]).
     ledger: DeviceStorage,
+    /// Monotonic counter incremented on every ledger, storage-table, or GPU-total mutation so a
+    /// handover's pre-copied ledger snapshot stays valid across the boundary without re-encoding.
+    ledger_version: u64,
     /// What the ledger's numbers of deployments, scopes, locations and claimants stand for.
     names: Names,
     /// The storage part of every quota, kept as the ledger's storages change ([`quota::Tally`]).
@@ -172,9 +175,8 @@ pub struct Server {
     /// The executable the server runs its children from; `None` for a server that runs
     /// none.
     program: Option<Program>,
-    /// An exec of the process under way, with the settings the server serves with after it,
-    /// which passes the server on once nothing is in flight ([`exec`]).
-    exec: Option<::storage::Settings>,
+    /// A handover of the server to a successor process under way ([`succession`]).
+    handing: Option<succession::Handing>,
     /// The sessions of engine epochs with the deployments' buffer pools,
     /// and the pools' thread.
     sessions: sessions::Sessions,
@@ -218,6 +220,7 @@ impl Server {
             // The location numbers below `GPUS` are the GPUs the quotas hold on, each given to
             // a GPU's UUID as the server first sees it.
             ledger: DeviceStorage::new((0..GPUS).collect()),
+            ledger_version: 0,
             names: Names::default(),
             tally: quota::Tally::default(),
             peers: HashMap::new(),
@@ -232,7 +235,7 @@ impl Server {
             derives: derives::Derives::default(),
             peer_weights: 0,
             events: Vec::new(),
-            exec: None,
+            handing: None,
             sessions: sessions::Sessions::new(&settings.server)?,
             readiness: None,
             directory: directory::Directory::new(node.clone(), &settings)?,
@@ -290,6 +293,44 @@ impl Server {
         self.sessions.watch_pools(trace);
     }
 
+    /// Releases the server's listeners and trace synchronously after a completed handover, then
+    /// drops the large storage descriptor table and ledger off the critical path so the caller's
+    /// handover boundary does not block on tens of thousands of `close(2)` calls.
+    pub(super) fn drop_after_handover(self) {
+        let Self {
+            listener,
+            tcp,
+            clients,
+            storages,
+            ledger,
+            names,
+            tally,
+            peers,
+            allocating,
+            totals,
+            reclaim,
+            shootdowns,
+            kv_storage,
+            transfers,
+            moves,
+            derives,
+            events,
+            handing,
+            sessions,
+            directory,
+            trace,
+            ..
+        } = self;
+        drop((
+            listener, tcp, clients, peers, allocating, totals, reclaim, shootdowns, kv_storage,
+            moves, derives, events, handing, directory, trace,
+        ));
+        let heavy = (storages, ledger, names, tally, sessions, transfers);
+        let _ = std::thread::Builder::new()
+            .name("storage-retire".into())
+            .spawn(move || drop(heavy));
+    }
+
     /// `configure`: see [`Request::Configure`]. Every part of the server that reads a setting
     /// when it acts is given the new value.
     fn configure(
@@ -344,50 +385,81 @@ impl Server {
         Ok(Endpoint::tcp(address))
     }
 
-    /// Serve until `control` asks the server to stop, or until an exec it asked for may pass
-    /// the server on: then returns the settings the exec under way serves with after it, with
-    /// which the caller completes it ([`Server::freeze`]).
+    /// Serve, holding the listening socket's `lock`, until `control` asks the server to stop,
+    /// returning `false`, or until a handover it asked for left the server to its successor,
+    /// returning `true`: the server then holds nothing it may act on, and the caller lets it go
+    /// with the lock, without the socket's cleanup ([`SocketLock::hand_over`]).
     ///
     /// # Errors
     ///
-    /// Fails when the wait fails or the buffer pools' thread ended.
-    pub fn run(&mut self, control: &Control) -> io::Result<Option<::storage::Settings>> {
+    /// Fails when the wait fails, the buffer pools' thread ended, or the successor did not
+    /// answer a boundary that left ([`succession`]).
+    pub fn run(&mut self, control: &Control, lock: &service::host::SocketLock) -> io::Result<bool> {
         while !control.stopping() {
-            if let Some(settings) = control.exec() {
-                self.begin_exec(settings);
+            if let Some(handover) = control.handover() {
+                self.begin_handover(handover);
             }
-            if self.ready_to_hand_over()? {
-                return Ok(self.exec.take());
+            if let Some(predecessor) = control.rebinding() {
+                self.rebind(predecessor)?;
+            }
+            if let Some(outcome) = self.step_handover(lock)? {
+                self.retire()?;
+                // The success is told once the server let go of everything: its owner then
+                // knows the thread ends without acting on anything ([`Control::handed`]).
+                control.hand_over_done();
+                let _ = outcome.send(Ok(()));
+                return Ok(true);
             }
             self.turn(control.wake())?;
         }
         // The state the server stops with, after the last input its ledger took.
         self.traced(|_| serde_json::json!({ "kind": "stop" }));
-        Ok(None)
+        Ok(false)
     }
 
     /// One wait and the work it makes ready.
     fn turn(&mut self, wake: BorrowedFd<'_>) -> io::Result<()> {
+        let pause_clients = self
+            .handing
+            .as_ref()
+            .is_some_and(succession::Handing::pause_client_intake);
         let ids: Vec<ClientId> = self.clients.keys().copied().collect();
         let pidfds = self.shootdowns.pending_pidfds();
         // The buffer pool's thread's notices.
         let notices = self.sessions.wake();
         let mut fds = Vec::with_capacity(4 + ids.len() + pidfds.len());
-        fds.push(PollFd::new(&self.listener, PollFlags::IN));
+        let wake_idx = fds.len();
         fds.push(PollFd::new(&wake, PollFlags::IN));
         fds.push(PollFd::new(&notices, PollFlags::IN));
-        let tcp = self.tcp.as_ref().map(|(listener, _)| listener);
-        if let Some(listener) = tcp {
-            fds.push(PollFd::new(listener, PollFlags::IN));
-        }
-        let first = fds.len();
+        let accept_idx = (!pause_clients).then(|| {
+            let idx = fds.len();
+            fds.push(PollFd::new(&self.listener, PollFlags::IN));
+            idx
+        });
+        let tcp_idx = (!pause_clients)
+            .then(|| {
+                self.tcp.as_ref().map(|(listener, _)| {
+                    let idx = fds.len();
+                    fds.push(PollFd::new(listener, PollFlags::IN));
+                    idx
+                })
+            })
+            .flatten();
+        let mut polled_clients = Vec::with_capacity(ids.len());
         for id in &ids {
             let client = &self.clients[id];
-            let mut flags = PollFlags::IN;
+            let mut flags = PollFlags::empty();
+            if !pause_clients || client.child.is_some() {
+                flags |= PollFlags::IN;
+            }
             if client.connection.wants_write() {
                 flags |= PollFlags::OUT;
             }
-            fds.push(PollFd::new(&client.connection, flags));
+            if !flags.is_empty() {
+                let idx = fds.len();
+                fds.push(PollFd::new(&client.connection, flags));
+                polled_clients.push((*id, idx));
+            }
         }
         for pidfd in &pidfds {
             fds.push(PollFd::new(pidfd.as_ref(), PollFlags::IN));
@@ -416,21 +488,32 @@ impl Server {
         for descriptor in self.directory.descriptors() {
             fds.push(PollFd::from_borrowed_fd(descriptor, PollFlags::IN));
         }
-        // Every wait is a descriptor's: the loop sleeps until one is ready.
-        match poll(&mut fds, None) {
+        // Replies from a handover's successor wake the main loop without waiting for `STEP`.
+        if let Some(handing) = &self.handing {
+            fds.push(PollFd::from_borrowed_fd(handing.link_fd(), PollFlags::IN));
+        }
+        // Every wait is a descriptor's: the loop sleeps until one is ready, or, while a handover
+        // converges, until its next step is due.
+        let step = self.handing.as_ref().map(|handing| {
+            let wait = handing.wait();
+            rustix::time::Timespec {
+                tv_sec: 0,
+                tv_nsec: i64::from(wait.subsec_nanos()),
+            }
+        });
+        match poll(&mut fds, step.as_ref()) {
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
             Err(error) => return Err(error.into()),
         }
-        let accept = !fds[0].revents().is_empty();
-        if !fds[1].revents().is_empty() {
+        if !fds[wake_idx].revents().is_empty() {
             drain(wake);
         }
-        let accept_tcp = tcp.is_some() && !fds[3].revents().is_empty();
-        let ready: Vec<ClientId> = ids
-            .iter()
-            .zip(&fds[first..first + ids.len()])
-            .filter(|(_, fd)| !fd.revents().is_empty())
-            .map(|(id, _)| *id)
+        let accept = accept_idx.is_some_and(|idx| !fds[idx].revents().is_empty());
+        let accept_tcp = tcp_idx.is_some_and(|idx| !fds[idx].revents().is_empty());
+        let ready: Vec<ClientId> = polled_clients
+            .into_iter()
+            .filter(|(_, idx)| !fds[*idx].revents().is_empty())
+            .map(|(id, _)| id)
             .collect();
         drop(fds);
 
@@ -441,7 +524,14 @@ impl Server {
             self.accept_tcp();
         }
         for id in ready {
-            self.read(id);
+            if !pause_clients
+                || self
+                    .clients
+                    .get(&id)
+                    .is_some_and(|client| client.child.is_some())
+            {
+                self.read(id);
+            }
         }
         let ended = self.shootdowns.advance();
         if !ended.is_empty() {
@@ -519,7 +609,8 @@ impl Server {
             };
             let id = self.next_client;
             self.next_client += 1;
-            self.clients.insert(id, Client::new(connection, 0, None, None));
+            self.clients
+                .insert(id, Client::new(connection, 0, None, None));
         }
     }
 
@@ -1643,10 +1734,10 @@ impl Server {
         self.fit_host_tiers(total);
         self.admit_host(total)?;
         let (descriptor, _) =
-            memory::shared_memory("hlse-host-region", total, numa_node, false)
-                .map_err(resource)?;
+            memory::shared_memory("hlse-host-region", total, numa_node, false).map_err(resource)?;
         let storage = self.next_part;
         self.next_part += 1;
+        self.note_ledger_change();
         self.storages.insert(
             storage,
             Backing {
@@ -1709,7 +1800,9 @@ impl Server {
     /// engines that mapped a part have let go of it too.
     fn release_host_parts(&mut self, parts: Vec<(StorageId, u64)>) {
         for (storage, pool) in parts {
-            self.storages.remove(&storage);
+            if self.storages.remove(&storage).is_some() {
+                self.note_ledger_change();
+            }
             self.allocation_released(Allocation::Storage { storage });
             if let Some((connector, event)) = self.kv_storage.release(pool) {
                 self.events.push((connector, event, Vec::new()));
@@ -1728,12 +1821,18 @@ impl Server {
                 {
                     self.reclaim.note_freed_gpu(loc);
                 }
+                self.note_ledger_change();
                 self.allocation_released(Allocation::Storage { storage: *storage });
                 if backing.record.fabric.is_some() {
                     self.storage_released(*storage);
                 }
             }
         }
+    }
+
+    /// Marks the ledger, storage table, or GPU totals changed since the last handover snapshot.
+    pub(super) fn note_ledger_change(&mut self) {
+        self.ledger_version = self.ledger_version.wrapping_add(1);
     }
 
     /// The session of `engine` closes in its buffer pool ([`sessions::Sessions::close_engine`]);
@@ -2158,3 +2257,6 @@ fn send_reply(
         tracing::warn!(pid = client.pid, %error, "a reply to a storage client failed");
     }
 }
+
+#[cfg(test)]
+mod tests;

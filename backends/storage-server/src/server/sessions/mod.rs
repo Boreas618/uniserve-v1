@@ -95,7 +95,6 @@ mod imports;
 mod polling;
 pub(in crate::server) use polling::Grant;
 use polling::Notice;
-use polling::{Granters, Seen};
 #[cfg(test)]
 mod tests;
 
@@ -115,6 +114,7 @@ use storage::protocol::{
 use storage::runtime::{Medium, Open, RequestId};
 
 use super::holders::SegmentHolders;
+use super::succession::Outbox;
 use super::{Handling, StorageId, invalid, resource};
 use crate::ClientId;
 use crate::Secrets;
@@ -164,6 +164,12 @@ pub(super) struct RemoteTransfers(Vec<(String, Vec<(Span, Here)>)>);
 
 /// One local connector pool's pages and copy indices for a buffer pool task.
 pub(super) type LocalPages = (u64, Vec<(Key, u32)>, Vec<usize>);
+
+/// The placed device-region runs as a pre-copied ledger snapshot carries them.
+pub(in crate::server) type Places = Vec<(Place, handoff::Rank)>;
+
+/// The indexed map of placed device-region runs prepared before the handover boundary.
+pub(in crate::server) type PlacesMap = BTreeMap<Place, handoff::Rank>;
 
 /// Local child-process work a buffer pool notice asks the server's main loop to execute.
 pub(super) enum Dispatch {
@@ -233,6 +239,9 @@ pub(crate) struct Sessions {
     /// tensors are retained, the runs, and for a KV region how the rank lays
     /// its part of a unit out.
     places: BTreeMap<Place, handoff::Rank>,
+    /// Incremented whenever `places` changes, so a handover's ledger pre-copy detects stale
+    /// snapshots before placing the boundary.
+    places_version: u64,
     /// The parts of each engine's ranks of other hosts, each with the
     /// endpoint of its host's Storage Server, as the head of the engine's
     /// session stated where those ranks' units lie
@@ -334,57 +343,84 @@ impl Running {
     }
 }
 
-/// What the sessions are as an exec of the process passes them on: the
-/// pools' image in this build's newest format ([`crate::buffer_pool::FORMATS`],
-/// which the next image checks before it reads the state), the number of
-/// queue pairs, whose descriptors travel apart, and what the main loop keeps,
-/// with the version of the runtime interface each session agreed on. No task
-/// runs then.
-#[derive(Debug, Serialize, Deserialize)]
+/// What the sessions are as a two-process handover passes them at the boundary: what the
+/// pools' thread holds beside each pool, whose pool the successor reached from its snapshot and
+/// log ([`polling::Boundary`]), the number of queue pairs, whose descriptors travel apart, and
+/// what the main loop keeps, with the version of the runtime interface each session agreed on.
+/// No task runs then.
+#[derive(Serialize, Deserialize)]
 pub(crate) struct SessionsHandoff {
-    #[serde(with = "serde_bytes")]
-    image: Vec<u8>,
+    pools: Vec<(String, polling::Boundary)>,
     /// The queue pairs, whose descriptors travel apart,
     /// [`storage::QueueDescriptors::COUNT`] per queue pair.
     pub(crate) queues: usize,
-    /// The open sessions. A session whose opener's connection closed is not among them: an
-    /// exec waits until every such session closed, since the server's follow of its engine's
-    /// processes does not cross it.
+    /// The open sessions. A session whose opener's connection closed is not among them: a
+    /// handover waits until every such session closed, since the server's follow of its
+    /// engine's processes does not cross it.
     open: Vec<(Engine, (ClientId, PoolSession))>,
     hosts: Vec<((String, String), HostRegion)>,
-    #[serde(default)]
     part_bytes: Vec<((String, String), u64)>,
     parts: Vec<((String, String, u32), Part)>,
-    places: Vec<(Place, handoff::Rank)>,
     remote: Vec<(Engine, BTreeSet<(u32, String)>)>,
     next: u64,
     rolled: Vec<(String, u64)>,
     versions: Vec<(PoolSession, u32)>,
-    /// Per deployment, the epoch whose head granted each entry of its pool's tables, by the
-    /// region it was granted through (`polling::Deployment::grant`). An entry passed on without
-    /// one has no granter: no live epoch granted it.
-    #[serde(default)]
-    granters: Vec<(String, Granters)>,
-    /// Per deployment, the entries of its pool's tables whose storage this host's ledger held at
-    /// their grant (`polling::Deployment::grant`). An entry passed on without that record is
-    /// judged by whether this host sees its region's storage.
-    #[serde(default)]
-    seen: Vec<(String, Seen)>,
     /// The quarantined tasks, each by its deployment, its queue pair and its request's number.
-    #[serde(default)]
     quarantined: Vec<(String, QueueId, u64)>,
     /// The deployments' peer secrets.
-    #[serde(default)]
     secrets: Vec<(String, storage::protocol::PeerSecret)>,
     /// The host regions each open session names.
-    #[serde(default)]
     host_names: Vec<(Engine, Vec<String>)>,
     /// The host regions no session names, oldest first.
-    #[serde(default)]
     unnamed: Vec<(String, String)>,
     /// The host regions retiring while blocks of theirs are held.
-    #[serde(default)]
     retiring: Vec<(String, String)>,
+}
+
+/// The buffer pools' thread of a handover's successor before the boundary: it restores the
+/// predecessor's pools from their snapshots and replays their logs as they arrive, and serves
+/// them once the sessions take it over ([`Sessions::take_over`]).
+pub(crate) struct Restoring {
+    thread: polling::Thread,
+}
+
+impl Restoring {
+    /// The successor's thread, its tasks bounded as `settings` state.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the thread cannot start.
+    pub(crate) fn start(settings: &ServerSettings) -> io::Result<Self> {
+        let limits = crate::buffer_pool::limits(settings);
+        Ok(Self {
+            thread: polling::Thread::start(limits)?,
+        })
+    }
+
+    /// Restores `deployment`'s pool from the predecessor's snapshot `image` in format `format`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the image does not read as a pool's, or the thread ended.
+    pub(crate) fn restore(
+        &self,
+        deployment: String,
+        format: u32,
+        image: Vec<u8>,
+    ) -> io::Result<()> {
+        self.thread
+            .call(move |pools| pools.restore(deployment, format, &image))?
+    }
+
+    /// Replays a batch of `deployment`'s log.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a record does not replay, or the thread ended.
+    pub(crate) fn replay(&self, deployment: String, records: Vec<u8>) -> io::Result<()> {
+        self.thread
+            .call(move |pools| pools.replay(&deployment, &records))?
+    }
 }
 
 impl Sessions {
@@ -393,7 +429,7 @@ impl Sessions {
     /// (`transfer_deadline_s`, `put_deadline_s`).
     pub(crate) fn new(settings: &ServerSettings) -> io::Result<Self> {
         let limits = crate::buffer_pool::limits(settings);
-        Self::with(polling::Thread::start(limits, None)?, settings)
+        Self::with(polling::Thread::start(limits)?, settings)
     }
 
     /// From now on, records the trace of every buffer pool's inputs in the
@@ -415,11 +451,6 @@ impl Sessions {
     /// The descriptor that becomes readable when notices wait from the pool thread or helpers.
     pub(super) fn wake(&self) -> BorrowedFd<'_> {
         self.thread.wake()
-    }
-
-    /// Freezes the buffer pool thread so it stops taking new requests ahead of an exec handover.
-    pub(super) fn freeze(&self) {
-        self.thread.send(|pools| pools.freeze());
     }
 
     /// The operator's listing of every deployment's buffer pool.
@@ -594,6 +625,7 @@ impl Sessions {
             retiring: BTreeSet::new(),
             next_pool: 1,
             places: BTreeMap::new(),
+            places_version: 0,
             remote: BTreeMap::new(),
             running: BTreeMap::new(),
             next: 1,
@@ -608,100 +640,148 @@ impl Sessions {
         })
     }
 
-    /// Whether no pool task runs on a child or another host and the buffer pool's thread is
-    /// frozen with no task outstanding but the quarantined ones and those that wait only for
-    /// parts lost on this host's Transfer Server, which end once it exited: a restart may hand
-    /// it over, having stopped that process ([`Self::settle_lost`]).
+    /// The current mutation version of `places`, tracked by a handover's pre-copy phase.
+    pub(in crate::server) fn places_version(&self) -> u64 {
+        self.places_version
+    }
+
+    /// A snapshot of every placed device-region rank for a handover's pre-copy phase.
+    pub(in crate::server) fn places_snapshot(&self) -> Places {
+        self.places
+            .iter()
+            .map(|(place, rank)| (place.clone(), rank.clone()))
+            .collect()
+    }
+
+    /// Starts carrying the pools to a handover's successor through `outbox`
+    /// ([`polling::Pools::snapshot`]).
     ///
     /// # Errors
     ///
-    /// The buffer pool's thread ended, so nothing can be passed on.
-    pub(crate) fn quiet(&self) -> io::Result<bool> {
-        let unheard = |number: &u64, running: &Running| {
-            let here = self.lost_here.iter().filter(|(_, of)| of == number).count();
-            running.waiting <= running.lost + here
-        };
-        if !self.lost.is_empty()
-            || !self
-                .running
-                .iter()
-                .all(|(number, running)| unheard(number, running))
-        {
-            return Ok(false);
-        }
-        let disregarded: BTreeSet<(String, PoolTask)> = self
-            .quarantined
-            .keys()
-            .cloned()
-            .chain(
-                self.running
-                    .values()
-                    .map(|running| (running.session.0.clone(), running.task)),
-            )
-            .collect();
-        self.thread.call(move |pools| pools.quiet(&disregarded))
+    /// Fails when a pool has no image or the pools' thread ended.
+    pub(crate) fn precopy(&self, outbox: Outbox) -> io::Result<()> {
+        self.thread.call(move |pools| pools.snapshot(outbox))?
     }
 
-    /// The sessions for a successor, with the queue pairs' descriptors. The server hands over
-    /// only once no session waits for its engine's processes.
-    pub(crate) fn hand_over(&mut self) -> io::Result<(SessionsHandoff, Vec<OwnedFd>)> {
-        // A task that waits only for parts no end of which this process heard (its Transfer
-        // Server did not exit when the restart stopped it) is quarantined in the successor.
-        for (_, running) in std::mem::take(&mut self.running) {
-            self.quarantine(running);
+    /// Places the boundary of a handover once no pool task runs on a child or another host,
+    /// no part of one is lost here or on a lost child, and the pools' thread has no task
+    /// outstanding but the quarantined ones: the thread stops serving in the same call
+    /// ([`polling::Pools::boundary`]). Returns the sessions as the successor takes them, with
+    /// the queue pairs' descriptors; `None` while a task runs, the pools serving on. The
+    /// sessions stay this server's until the successor serves them ([`Self::retire`]) or
+    /// refuses them ([`Self::resume_serving`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the pools' thread ended or a pool's boundary cannot be placed.
+    pub(crate) fn boundary(&self) -> io::Result<Option<(SessionsHandoff, Vec<OwnedFd>)>> {
+        if !self.lost.is_empty() || !self.lost_here.is_empty() || !self.running.is_empty() {
+            return Ok(None);
         }
-        self.lost_here.clear();
-        let (granters, seen) = self.thread.call(|pools| (pools.granters(), pools.seen()))?;
-        let (image, descriptors) = self.thread.call(|pools| pools.hand_over())??;
+        let quarantined: BTreeSet<(String, PoolTask)> = self.quarantined.keys().cloned().collect();
+        let Some((pools, descriptors)) = self
+            .thread
+            .call(move |pools| pools.boundary(&quarantined))??
+        else {
+            return Ok(None);
+        };
         let handoff = SessionsHandoff {
-            image,
-            queues: descriptors.len(),
-            open: std::mem::take(&mut self.open).into_iter().collect(),
-            hosts: std::mem::take(&mut self.hosts).into_iter().collect(),
-            part_bytes: std::mem::take(&mut self.part_bytes).into_iter().collect(),
-            parts: std::mem::take(&mut self.parts).into_iter().collect(),
-            places: std::mem::take(&mut self.places).into_iter().collect(),
-            remote: std::mem::take(&mut self.remote).into_iter().collect(),
+            pools,
+            queues: descriptors.len() / storage::QueueDescriptors::COUNT,
+            open: self
+                .open
+                .iter()
+                .map(|(engine, open)| (engine.clone(), *open))
+                .collect(),
+            hosts: self
+                .hosts
+                .iter()
+                .map(|(name, host)| (name.clone(), *host))
+                .collect(),
+            part_bytes: self
+                .part_bytes
+                .iter()
+                .map(|(name, bytes)| (name.clone(), *bytes))
+                .collect(),
+            parts: self
+                .parts
+                .iter()
+                .map(|(name, part)| (name.clone(), *part))
+                .collect(),
+            remote: self
+                .remote
+                .iter()
+                .map(|(engine, parts)| (engine.clone(), parts.clone()))
+                .collect(),
             next: self.next,
-            rolled: std::mem::take(&mut self.rolled).into_iter().collect(),
-            versions: std::mem::take(&mut self.versions).into_iter().collect(),
-            granters,
-            seen,
-            quarantined: std::mem::take(&mut self.quarantined)
-                .into_keys()
-                .map(|(deployment, (queue, request))| (deployment, queue, request.0))
+            rolled: self.rolled.iter().cloned().collect(),
+            versions: self
+                .versions
+                .iter()
+                .map(|(session, version)| (*session, *version))
+                .collect(),
+            quarantined: self
+                .quarantined
+                .keys()
+                .map(|(deployment, (queue, request))| (deployment.clone(), *queue, request.0))
                 .collect(),
             secrets: self.secrets.all(),
-            host_names: std::mem::take(&mut self.host_names).into_iter().collect(),
-            unnamed: std::mem::take(&mut self.unnamed),
-            retiring: std::mem::take(&mut self.retiring).into_iter().collect(),
+            host_names: self
+                .host_names
+                .iter()
+                .map(|(engine, names)| (engine.clone(), names.clone()))
+                .collect(),
+            unnamed: self.unnamed.clone(),
+            retiring: self.retiring.iter().cloned().collect(),
         };
-        Ok((handoff, descriptors))
+        Ok(Some((handoff, descriptors)))
     }
 
-    /// The versions of the runtime interface the sessions agreed on: each one a restart's
+    /// The handover that carried the pools ended before a boundary: their snapshots and logs
+    /// leave no more.
+    pub(crate) fn end_precopy(&self) {
+        self.thread.send(polling::Pools::end_precopy);
+    }
+
+    /// The successor refused the boundary: the pools' thread serves the pools again.
+    pub(crate) fn resume_serving(&self) {
+        self.thread.send(polling::Pools::resume_serving);
+    }
+
+    /// The successor serves the sessions: the pools' thread lets go of its pools without
+    /// another ring operation ([`polling::Pools::retire`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the pools' thread ended.
+    pub(crate) fn retire(&self) -> io::Result<()> {
+        self.thread.call(polling::Pools::retire)
+    }
+
+    /// The versions of the runtime interface the sessions agreed on: each one a handover's
     /// successor must speak to go on with them.
     pub(crate) fn versions(&self) -> BTreeSet<u32> {
         self.versions.values().copied().collect()
     }
 
-    /// The sessions a predecessor passed on, the buffer pool's thread
-    /// going on with its pools, whose image is of format `format`, and queue pairs.
-    pub(crate) fn resume(
+    /// The sessions a predecessor handed over at the boundary, served by `restoring`, the
+    /// thread that restored the predecessor's pools, from the queue pairs of `queues`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the thread cannot take the pools over ([`polling::Pools::take_over`]).
+    pub(crate) fn take_over(
         handoff: SessionsHandoff,
-        format: u32,
+        places: PlacesMap,
+        restoring: Restoring,
         queues: Vec<OwnedFd>,
         settings: &ServerSettings,
     ) -> io::Result<Self> {
-        let image = Some((handoff.image, format, queues));
-        let limits = crate::buffer_pool::limits(settings);
-        let thread = polling::Thread::start(limits, image)?;
-        let mut sessions = Self::with(thread, settings)?;
-        let (granters, seen) = (handoff.granters, handoff.seen);
-        sessions.thread.call(move |pools| {
-            pools.resume_granters(granters);
-            pools.resume_seen(seen);
-        })?;
+        let pools = handoff.pools;
+        restoring
+            .thread
+            .call(move |thread| thread.take_over(pools, queues))??;
+        let mut sessions = Self::with(restoring.thread, settings)?;
         sessions.open = handoff.open.into_iter().collect();
         sessions.hosts = handoff.hosts.into_iter().collect();
         sessions.part_bytes = handoff.part_bytes.into_iter().collect();
@@ -712,7 +792,7 @@ impl Sessions {
             .map(|part| part.pool + 1)
             .max()
             .unwrap_or(1);
-        sessions.places = handoff.places.into_iter().collect();
+        sessions.places = places;
         sessions.remote = handoff.remote.into_iter().collect();
         sessions.next = handoff.next;
         sessions.rolled = handoff.rolled.into_iter().collect();
@@ -726,12 +806,6 @@ impl Sessions {
         sessions.host_names = handoff.host_names.into_iter().collect();
         sessions.unnamed = handoff.unnamed;
         sessions.retiring = handoff.retiring.into_iter().collect();
-        // The pool's thread goes on waiting for the regions that were retiring.
-        for (deployment, region) in sessions.retiring.clone() {
-            sessions
-                .thread
-                .send(move |pools| pools.watch_retiring(&deployment, &region));
-        }
         Ok(sessions)
     }
 
@@ -1058,6 +1132,7 @@ impl Sessions {
             layout,
         };
         self.places.insert(place, rank);
+        self.places_version += 1;
         Ok(Handling::Response(Response::Placed, Vec::new()))
     }
 
@@ -1102,6 +1177,7 @@ impl Sessions {
             layout,
         };
         self.places.insert(place, rank);
+        self.places_version += 1;
         self.remote
             .entry(engine)
             .or_default()
@@ -1202,8 +1278,12 @@ impl Sessions {
         self.part_bytes.remove(&key);
         self.unnamed.retain(|held| *held != key);
         self.retiring.remove(&key);
+        let places_before = self.places.len();
         self.places
             .retain(|(of, name, ..), _| !(of == deployment && name == region));
+        if self.places.len() != places_before {
+            self.places_version += 1;
+        }
         let released: Vec<(StorageId, u64)> = self
             .parts
             .iter()

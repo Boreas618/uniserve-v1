@@ -41,7 +41,7 @@ use service::Connection;
 /// failure streak resets. A child that crashes right after handshake still backs off exponentially.
 const STABILITY_WINDOW: Duration = Duration::from_secs(30);
 
-/// Maximum time [`Process::stop`] and failed-spawn cleanup poll for a killed child to exit so
+/// Maximum time a failed spawn's cleanup polls for the killed child to exit so
 /// an uninterruptible (`D`-state) child cannot block the server's single-threaded event loop.
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -501,6 +501,23 @@ pub(super) struct Process {
     ended: Option<String>,
 }
 
+/// A supervisor as a handover of the server passes it to the successor: the child goes on
+/// running, its process unchanged, and the successor supervises it from then on. The running
+/// process's pidfd travels apart, by its index among the handover's pidfds.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct ProcessHandoff {
+    launch: Option<Launch>,
+    /// The running process's id and its pidfd's index.
+    running: Option<(u32, usize)>,
+    failures: u32,
+    /// Whether the running process said hello on its channel; the successor counts its
+    /// stability window again from the boundary.
+    connected: bool,
+    ended: Option<String>,
+    /// While no process runs, the wait left before the next start; `None` once it is due.
+    restart_in: Option<Duration>,
+}
+
 /// How long a supervisor waits before it starts a child again.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Backoff {
@@ -695,17 +712,62 @@ impl Process {
         self.ended = Some(how);
     }
 
-    /// Ends the child via its pidfd and polls for exit with a bounded timeout
-    /// ([`STOP_WAIT_TIMEOUT`]) so a stuck or `D`-state child cannot hang the server loop; none
-    /// starts here again. Returns whether no process of it runs any more: none ran, or it was
-    /// reaped within the bound.
-    pub(super) fn stop(&mut self) -> bool {
-        self.launch = None;
-        self.restart.disarm();
-        match self.running.take() {
-            Some(process) => reap_child(&process, STOP_WAIT_TIMEOUT),
-            None => true,
+    /// The supervisor as a handover passes it to the successor, `pidfd` giving the running
+    /// process's pidfd its index among the pidfds the handover sends.
+    pub(super) fn hand_over(&self, pidfd: impl FnOnce(&Arc<OwnedFd>) -> usize) -> ProcessHandoff {
+        ProcessHandoff {
+            launch: self.launch.clone(),
+            running: self
+                .running
+                .as_ref()
+                .map(|process| (process.pid, pidfd(&process.pidfd))),
+            failures: self.failures,
+            connected: self.connected_at.is_some(),
+            ended: self.ended.clone(),
+            restart_in: self.restart.remaining(),
         }
+    }
+
+    /// Lets go of the child once the successor supervises it: the running process goes on, and
+    /// this supervisor neither signals nor reaps it, nor starts another.
+    pub(super) fn let_go(&mut self) {
+        self.launch = None;
+        self.running = None;
+        self.restart.disarm();
+    }
+
+    /// The supervisor a predecessor handed over ([`Self::hand_over`]), waiting as
+    /// `restart_after` states before a start again, the running process's pidfd given by
+    /// `pidfd` from its index. A child that runs no process starts when its wait left runs out.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the pidfd's index is out of range or the restart timer cannot be created.
+    pub(super) fn take_over(
+        handoff: ProcessHandoff,
+        restart_after: Backoff,
+        pidfd: impl FnOnce(usize) -> io::Result<Arc<OwnedFd>>,
+    ) -> io::Result<Self> {
+        let running = match handoff.running {
+            Some((pid, index)) => Some(Spawned {
+                pid,
+                pidfd: pidfd(index)?,
+            }),
+            None => None,
+        };
+        let restart = Timer::new()?;
+        if handoff.launch.is_some() && running.is_none() {
+            restart.arm(handoff.restart_in.unwrap_or(Duration::ZERO))?;
+        }
+        Ok(Self {
+            launch: handoff.launch,
+            restart_after,
+            running,
+            restart,
+            failures: handoff.failures,
+            connected_at: handoff.connected.then(Instant::now),
+            ended: handoff.ended,
+        })
     }
 
     /// The timer the loop waits on while a start of the child is due later: readable once it
@@ -850,10 +912,12 @@ pub(crate) mod tests {
         assert_eq!(process.failures, 0);
     }
 
-    /// `stop()` kills and reaps a running child via non-blocking pidfd polling.
+    /// A supervisor handed over leaves its child running: the predecessor lets go of it without
+    /// a signal, and the successor supervises the same process, seeing it end through the pidfd
+    /// the handover passed and having the shell reap it.
     #[test]
-    fn stop_kills_and_reaps_child_via_pidfd_without_blocking() {
-        let shell = shell();
+    fn a_handed_over_child_runs_on_under_the_successor() {
+        let _shell = shell();
         let program = Program::open(Path::new("/bin/sleep"), Vec::new()).unwrap();
         let child = program.spawn(&["60".into()], &[]).unwrap();
         let pid = child.id();
@@ -862,18 +926,47 @@ pub(crate) mod tests {
             longest: Duration::from_secs(10),
             stability: STABILITY_WINDOW,
         };
-        let mut process = Process::new(Some(test_launch()), backoff).unwrap();
-        process.running = Some(child);
+        let mut predecessor = Process::new(Some(test_launch()), backoff).unwrap();
+        predecessor.running = Some(child);
+        predecessor.connected();
 
-        let started = Instant::now();
-        assert!(process.stop(), "the child was not reaped within the bound");
-        assert!(process.running.is_none());
-        assert!(started.elapsed() < Duration::from_secs(2));
-        // The shell reaped it: its id names no process of the shell any longer.
-        let status = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        let parent = status
-            .rsplit_once(") ")
-            .and_then(|(_, fields)| fields.split(' ').nth(1).map(str::to_owned));
-        assert_ne!(parent, Some(shell.pid().to_string()));
+        // The pidfd travels apart, by its index; here the only one.
+        let mut passed = None;
+        let handoff = predecessor.hand_over(|pidfd| {
+            passed = Some(Arc::clone(pidfd));
+            0
+        });
+        predecessor.let_go();
+        drop(predecessor);
+        let pidfd = passed.unwrap();
+        assert!(
+            !service::pidfd_exited(pidfd.as_fd()),
+            "the child ended at the handover"
+        );
+
+        let mut successor = Process::take_over(handoff, backoff, |index| {
+            assert_eq!(index, 0);
+            Ok(Arc::clone(&pidfd))
+        })
+        .unwrap();
+        assert_eq!(successor.pid(), Some(pid));
+        assert!(
+            !successor.starting(),
+            "the successor would start another child"
+        );
+        assert!(successor.restart_timer().is_none());
+
+        // The successor sees the child end and has it reaped; the next start is then due.
+        successor.kill();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while successor.pid().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "the successor did not reap its child"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            successor.reap();
+        }
+        assert!(successor.restart_timer().is_some());
     }
 }

@@ -12,13 +12,19 @@ use ::storage::protocol::{ErrorKind, Scope};
 use service::{Endpoint, Endpoints, State};
 
 /// What the owner of a server's thread asks of its loop, and the descriptor that wakes it to
-/// read the ask: to stop, or to pass the server on across an exec.
+/// read the ask: to stop, to hand the server over to a successor process, or, in a successor,
+/// to re-bind its predecessor's clients to its own process.
 pub struct Control {
     /// An eventfd: written when the owner asks, drained by the loop.
     wake: OwnedFd,
     stop: AtomicBool,
-    /// The exec asked for, with the settings the server serves with after it; taken by the loop.
-    exec: Mutex<Option<Option<::storage::Settings>>>,
+    /// The handover asked for; taken by the loop.
+    handover: Mutex<Option<crate::server::Handover>>,
+    /// The predecessor whose clients the loop re-binds to this process; taken by the loop.
+    rebind: Mutex<Option<i32>>,
+    /// Whether the server handed itself over and let go of everything: set before the handover's
+    /// success is told, so an owner told it finds it set.
+    handed: AtomicBool,
 }
 
 impl Control {
@@ -35,7 +41,9 @@ impl Control {
         Ok(Self {
             wake,
             stop: AtomicBool::new(false),
-            exec: Mutex::new(None),
+            handover: Mutex::new(None),
+            rebind: Mutex::new(None),
+            handed: AtomicBool::new(false),
         })
     }
 
@@ -49,9 +57,25 @@ impl Control {
         self.stop.load(Ordering::Acquire)
     }
 
-    /// The exec the owner asked for since the last call, with the settings it names.
-    pub(crate) fn exec(&self) -> Option<Option<::storage::Settings>> {
-        service::lock(&self.exec).take()
+    /// The handover the owner asked for since the last call.
+    pub(crate) fn handover(&self) -> Option<crate::server::Handover> {
+        service::lock(&self.handover).take()
+    }
+
+    /// The predecessor whose clients the owner asked to re-bind since the last call.
+    pub(crate) fn rebinding(&self) -> Option<i32> {
+        service::lock(&self.rebind).take()
+    }
+
+    /// Records that the server handed itself over and let go of everything it held.
+    pub(crate) fn hand_over_done(&self) {
+        self.handed.store(true, Ordering::Release);
+    }
+
+    /// Whether the server handed itself over and let go of everything it held: its thread then
+    /// ends without acting on anything.
+    pub fn handed(&self) -> bool {
+        self.handed.load(Ordering::Acquire)
     }
 
     /// Asks the server to stop.
@@ -60,10 +84,17 @@ impl Control {
         self.notify();
     }
 
-    /// Asks the server to pass itself on across an exec, serving with `settings` after it, or
-    /// with its own when unset.
-    pub fn ask_exec(&self, settings: Option<::storage::Settings>) {
-        *service::lock(&self.exec) = Some(settings);
+    /// Asks the server to hand itself over to the successor process `handover` names
+    /// ([`crate::server::Handover`]).
+    pub fn hand_to(&self, handover: crate::server::Handover) {
+        *service::lock(&self.handover) = Some(handover);
+        self.notify();
+    }
+
+    /// Asks the server, a handover's successor, to re-bind every client and peer whose process
+    /// is `predecessor` to this process, once the predecessor ended.
+    pub fn rebind(&self, predecessor: i32) {
+        *service::lock(&self.rebind) = Some(predecessor);
         self.notify();
     }
 

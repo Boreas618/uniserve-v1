@@ -93,40 +93,31 @@ pub(crate) struct ServeArgs {
     /// deployment's, which names its persistent state on every node.
     #[arg(
         value_name = "ADDRESS",
-        required_unless_present_any = ["exec", "read_handoff", "shell"]
+        required_unless_present_any = ["succeed", "shell"]
     )]
     pub address: Option<String>,
     /// The entry of the package's `hosts` this node is, for a node that is not the one entry
     /// resolving to an address of its own: one of several nodes sharing a machine, or one the
     /// others reach through an address translation. A starting daemon's alone: an update takes
     /// none.
-    #[arg(long, value_name = "HOST", conflicts_with = "exec")]
+    #[arg(long, value_name = "HOST", conflicts_with = "succeed")]
     pub node: Option<String>,
     /// The inherited descriptor the daemon writes its readiness record to (one JSON line per
     /// state): once its listeners are bound (`listening`, with their endpoints) and once it
     /// serves (`serving`).
     #[arg(long, hide = true, value_name = "FD")]
     pub ready_fd: Option<i32>,
-    /// The descriptor of the handoff the daemon's previous image wrote before it executed this
-    /// one, whose deployment this image goes on with (`daemon::exec`).
-    #[arg(long = daemon::exec::OPTION, hide = true, value_name = "FD")]
-    pub exec: Option<i32>,
-    /// Reads a handoff from the standard input as `--exec` would go on with it, and exits:
-    /// successfully when this image would (`daemon::exec::read`). An image executing another
-    /// that may be older asks it this first.
-    #[arg(
-        long = daemon::exec::READ_OPTION,
-        hide = true,
-        conflicts_with_all = ["exec", "node", "address"]
-    )]
-    pub read_handoff: bool,
+    /// The descriptor of this process's channel to the daemon whose successor it is, which
+    /// passes its deployment on over it (`daemon::succession`).
+    #[arg(long = daemon::succession::OPTION, hide = true, value_name = "FD")]
+    pub succeed: Option<i32>,
     /// Goes on as the supervisor shell of a node's daemon whose previous image wrote what it holds
     /// to the file at this descriptor before it executed this one (`service::shell::resume`).
     #[arg(
         long = service::shell::OPTION,
         hide = true,
         value_name = "FD",
-        conflicts_with_all = ["exec", "node", "address", "read_handoff"]
+        conflicts_with_all = ["succeed", "node", "address"]
     )]
     pub shell: Option<i32>,
 }

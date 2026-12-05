@@ -106,7 +106,7 @@ pub(crate) struct Local {
     /// The claims of this node that await its Storage Server's start, in arrival order, each
     /// with whom it is served for, who asked and its request's id: they are made once the server
     /// serves, or refused with why it did not start ([`Local::settled`]). Empty but while the
-    /// server starts, which no exec of the daemon passes ([`ClaimHolder::handoff`]).
+    /// server starts, which no handover to the daemon's successor passes ([`ClaimHolder::handoff`]).
     awaiting: Vec<(Owner, Asker, u64, process::Claim)>,
 }
 
@@ -142,9 +142,11 @@ impl Local {
             Ok(handed) => handed,
             Err(error) => {
                 // The supervisor changed nothing; the claims go on from their handoff, as the
-                // next image would take them.
+                // successor would take them, with the storage server that serves in the
+                // successor until it hands it back.
                 let node = self.supervisor.host().to_owned();
-                match ClaimHolder::adopt(node, self.address, claims, claim_descriptors) {
+                let storage = self.claims.take_handed_storage();
+                match ClaimHolder::adopt(node, self.address, claims, claim_descriptors, storage) {
                     Ok(claims) => self.claims = claims,
                     Err(again) => {
                         return Err(anyhow::Error::new(error).context(format!(
@@ -177,12 +179,14 @@ impl Local {
     }
 
     /// Goes on with the handoff of [`Local::hand_over`], taking its
-    /// descriptors from `descriptors`.
+    /// descriptors from `descriptors`, with `storage`, the storage server the previous process
+    /// passed on before ([`ClaimHolder::hand_storage`]).
     fn adopt(
         host: String,
         handoff: LocalHandoff,
         descriptors: &mut std::vec::IntoIter<OwnedFd>,
         adopted_launches: &[proto::config::EngineArgs],
+        storage: Option<storage_server::Storage>,
         previous: Option<PreviousImage>,
     ) -> anyhow::Result<Self> {
         let claims: Vec<OwnedFd> = descriptors
@@ -200,7 +204,8 @@ impl Local {
         );
         let mut supervisor =
             Supervisor::adopt(host.clone(), handoff.processes, processes, previous)?;
-        let mut claims = ClaimHolder::adopt(host, handoff.address, handoff.claims, claims)?;
+        let mut claims =
+            ClaimHolder::adopt(host, handoff.address, handoff.claims, claims, storage)?;
         if supervisor.has_unaccounted_gpus() {
             let retained = claims.retained_device_epochs();
             supervisor.reconstruct_adopted(adopted_launches, retained.as_ref());
@@ -1039,7 +1044,19 @@ pub(crate) enum HandoverOp {
     },
     MemberExecCommit,
     MemberExecCancel,
+    /// Pass the node's storage server on to the daemon's successor process at the other end of
+    /// `channel` (`ClaimHolder::hand_storage`), replying with where its outcome is told.
+    HandStorage {
+        channel: std::os::unix::net::UnixStream,
+        reply: Sender<StorageHandover>,
+    },
+    /// Go on with the storage server a successor that did not go on handed back
+    /// (`ClaimHolder::take_storage_back`).
+    TakeStorageBack(Box<storage_server::Storage>),
 }
+
+/// Where a storage server handover reports its outcome once begun, or `None` when no server serves.
+pub(super) type StorageHandover = anyhow::Result<Option<Receiver<Result<(), String>>>>;
 
 /// In-flight member-daemon exec or rollback round tracked inside `LeaderService`.
 struct ActiveMemberExec {
@@ -1099,7 +1116,8 @@ impl MemberState {
             .map_err(anyhow::Error::from)
     }
 
-    /// Serializes this member's service state and collects its inherited descriptors for `fexecve`.
+    /// Serializes this member's service state and collects its inherited descriptors for
+    /// succession.
     /// On a pre-handoff failure returns `state: Some(self)` intact alongside the error; if
     /// `leader`'s descriptor fails after `local` was already handed over, returns `state: None`.
     pub(crate) fn hand_over(
@@ -1112,12 +1130,7 @@ impl MemberState {
             });
         }
         let mut descriptors = Vec::new();
-        // The storage server drains before it passes on, however long that takes: the lease is
-        // held on meanwhile.
-        let handed = renewal::beating(&mut self.leader, &mut self.lease, || {
-            self.local.hand_over(&mut descriptors)
-        });
-        let local = match handed {
+        let local = match self.local.hand_over(&mut descriptors) {
             Ok(handed) => handed,
             Err(error) => {
                 return Err(MemberHandOverError {
@@ -1146,11 +1159,14 @@ impl MemberState {
         Ok((handoff, ordered))
     }
 
-    /// Restores a live [`MemberState`] from a handed-over [`ServiceHandoff::Member`].
+    /// Restores a live [`MemberState`] from a handed-over [`ServiceHandoff::Member`], with
+    /// `storage`, the storage server the previous process passed on before
+    /// ([`ClaimHolder::hand_storage`]).
     pub(crate) fn adopt(
         host: String,
         handoff: ServiceHandoff,
         descriptors: Vec<OwnedFd>,
+        storage: Option<storage_server::Storage>,
         previous: Option<PreviousImage>,
     ) -> anyhow::Result<Self> {
         let mut descriptors = descriptors.into_iter();
@@ -1161,17 +1177,13 @@ impl MemberState {
             ServiceHandoff::Member {
                 leader,
                 version,
-                mut lease,
+                lease,
                 local,
             } => {
-                let mut leader = leader.resume(leader_fd)?;
+                let leader = leader.resume(leader_fd)?;
                 let mut rest: std::vec::IntoIter<OwnedFd> =
                     descriptors.collect::<Vec<_>>().into_iter();
-                // The storage server's state is restored before the service goes on, however
-                // long that takes: the lease is held on meanwhile.
-                let local = renewal::beating(&mut leader, &mut lease, || {
-                    Local::adopt(host, *local, &mut rest, &[], previous)
-                })?;
+                let local = Local::adopt(host, *local, &mut rest, &[], storage, previous)?;
                 Ok(Self {
                     local,
                     leader,
@@ -1375,12 +1387,7 @@ pub(crate) fn serve_member(
         // on: a round writes what it still had to write.
         if stop.handoff() && leader.passes_on() {
             let mut descriptors = Vec::new();
-            // The storage server drains before it passes on, however long that takes: the lease
-            // is held on meanwhile.
-            let handed = renewal::beating(&mut leader, &mut lease, || {
-                local.hand_over(&mut descriptors)
-            });
-            let local = match handed {
+            let local = match local.hand_over(&mut descriptors) {
                 Ok(handed) => handed,
                 Err(error) => {
                     return Ok(Ended::Refused(Refused {

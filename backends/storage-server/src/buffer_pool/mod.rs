@@ -67,6 +67,15 @@ pub(crate) mod serde_image {
         rmp_serde::from_slice::<PoolOwned>(bytes)
             .map(|PoolOwned(pool, outstanding)| (pool, outstanding))
     }
+
+    /// Decodes a [`BufferPool`] from a format-13 MessagePack image byte slice
+    /// ([`PoolOwnedFormat13`]).
+    pub(crate) fn from_slice_format_13(
+        bytes: &[u8],
+    ) -> Result<(BufferPool, Vec<Output>), rmp_serde::decode::Error> {
+        rmp_serde::from_slice::<PoolOwnedFormat13>(bytes)
+            .map(|PoolOwnedFormat13(PoolOwned(pool, outstanding))| (pool, outstanding))
+    }
 }
 #[cfg(feature = "verification")]
 pub mod enumeration;

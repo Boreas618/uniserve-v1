@@ -60,7 +60,7 @@ pub(super) struct Backing {
 
 /// What the ledger's numbers stand for, interned as the server first sees each name; carried
 /// across an exec with the ledger's image.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Names {
     /// Deployments by number.
     deployments: Vec<String>,
@@ -75,6 +75,15 @@ pub(super) struct Names {
 }
 
 impl Names {
+    /// Total interned entries across every table; grows monotonically as names are interned.
+    pub(super) fn count(&self) -> usize {
+        self.deployments.len()
+            + self.scopes.len()
+            + self.gpus.len()
+            + self.hosts.len()
+            + self.claimants.len()
+    }
+
     /// The number of deployment `name`, interned when it has none.
     pub(super) fn deployment_id(&mut self, name: &str) -> DeploymentId {
         intern(
@@ -483,6 +492,7 @@ impl Server {
     /// what is left for the request that fed it: its response, or the allocations and copies it
     /// performs itself ([`Answer`]).
     pub(super) fn take(&mut self, input: Input) -> Answer {
+        self.note_ledger_change();
         self.trace_input(&input);
         self.ledger.take(input);
         // The quotas' storages are recounted before any output is carried out: carrying one out
@@ -519,6 +529,7 @@ impl Server {
     /// Keeps `backing` for the ledger's storage `storage` and counts the storage again: its
     /// record states the KV cache segment it is for, which its quota entry names.
     pub(super) fn back(&mut self, storage: StorageId, backing: Backing) {
+        self.note_ledger_change();
         self.storages.insert(storage, backing);
         self.count(storage);
     }

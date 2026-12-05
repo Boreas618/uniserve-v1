@@ -6,10 +6,12 @@
 //! supervised process follows, and starts the serving process, its child, which runs the
 //! deployment. The shell holds no state of the deployment; what it holds is:
 //!
-//! - **Its link to the serving process**, a Unix socket pair whose end the serving process names
-//!   by [`ENVIRONMENT`] together with the shell's id and the lifeline's read end ([`inherit`]).
-//!   The serving process asks on it, one request at a time, and the shell answers each before
-//!   it reads the next.
+//! - **Its links**, Unix socket pairs whose end a process the shell serves names by
+//!   [`ENVIRONMENT`] together with the shell's id and the lifeline's read end ([`inherit`]): the
+//!   serving process's, and the link of each process started to serve after it
+//!   ([`Shell::spawn_successor`]). A process asks on its link, one request at a time, and the
+//!   shell answers each on that link before it reads the next; a link ends when its process
+//!   closed it.
 //! - **The processes it started on request** ([`Shell::spawn`]): the serving process's engines and
 //!   its storage server's children. Each is a child of the shell, so it outlives the serving
 //!   process that asked for it. The shell never reaps one on its own, only when the serving
@@ -27,12 +29,16 @@
 //! process exited, the shell reaps it and ends the way it ended; the lifeline's write end closes
 //! with the shell, and every supervised process follows its lifeline to its end.
 //!
-//! The serving process replaces its image in place (`exec`) and keeps its process id, its parent
-//! and its link. Whenever the serving process runs another image, it has the shell run that image
-//! too ([`Shell::follow`]): the shell executes it in place as `serve --shell FD`, with what it
-//! holds written to the file at that descriptor ([`resume`]). No stream passes through the shell,
-//! so nothing waits while it executes; its children stay its children, an exited one stays
-//! unreaped, and the blocked signals stay blocked across the exec.
+//! The serving process hands the deployment over to a successor process the shell started for it
+//! with a link of its own ([`Shell::spawn_successor`]); once the successor serves, the serving
+//! process passes the role to it ([`Shell::pass`]) and ends. From then on the shell forwards
+//! signals to the successor and ends the way the successor ends; the previous serving process,
+//! an orphan of the shell then, is reaped as one. Whenever the serving process runs another image
+//! than the shell's, it has the shell run that image too ([`Shell::follow`]): the shell executes
+//! it in place as `serve --shell FD`, with what it holds written to the file at that descriptor
+//! ([`resume`]). No stream passes through the shell, so nothing waits while it executes; its
+//! children stay its children, an exited one stays unreaped, and the blocked signals stay blocked
+//! across the exec.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CString, OsStr, OsString};
@@ -68,7 +74,13 @@ enum Request {
         environment: Vec<OsString>,
         inherit: Vec<RawFd>,
         session: bool,
+        /// Whether the frame's last descriptor is the shell's end of a link of the process's
+        /// own, which the shell serves from then on ([`Shell::spawn_successor`]).
+        link: bool,
     },
+    /// Make the supervised process `pid` the serving process: the shell forwards signals to it
+    /// and ends the way it ends.
+    Pass { pid: u32 },
     /// Reap the supervised process `pid`, which the serving process saw exit.
     Reap { pid: u32 },
     /// Execute the image the frame's descriptor opens in place of the shell's, with `args` and
@@ -90,6 +102,8 @@ enum Reply {
     Running,
     /// The shell runs the image it was asked to follow.
     Followed,
+    /// The process is the serving process from now on.
+    Passed,
     /// The request failed, for this reason; nothing changed.
     Failed { error: String },
 }
@@ -98,7 +112,7 @@ enum Reply {
 /// open across the exec ([`resume`]).
 #[derive(Debug, Serialize, Deserialize)]
 struct Held {
-    link: RawFd,
+    links: Vec<RawFd>,
     lifeline: RawFd,
     /// The serving process, by id and pidfd; `None` for a shell that serves a test process.
     serving: Option<(u32, RawFd)>,
@@ -269,11 +283,14 @@ impl Shell {
             inherit.push(number);
             descriptors.push(descriptor);
         }
+        let link = command.link.is_some();
+        descriptors.extend(command.link);
         let request = Request::Spawn {
             args: command.args,
             environment: environment(command.environment),
             inherit,
             session: command.session,
+            link,
         };
         match self.call(&request, descriptors)? {
             (Reply::Spawned { pid }, mut descriptors) if descriptors.len() == 1 => {
@@ -292,6 +309,51 @@ impl Shell {
         match self.call(&Request::Reap { pid }, Vec::new())? {
             (Reply::Reaped { status }, _) => Ok(Some(ExitStatus::from_raw(status))),
             (Reply::Running, _) => Ok(None),
+            (reply, _) => Err(refused(reply)),
+        }
+    }
+
+    /// Has the shell start `command` of the executable `image` opens as a process that may serve
+    /// after this one: a supervised process ([`Shell::spawn`]) with a link of its own to the
+    /// shell and the lifeline's read end, which [`ENVIRONMENT`] names to it, so it takes this
+    /// shell with [`inherit`] as the serving process does. It asks on its link from its start;
+    /// it becomes the serving process once this one passes the role to it ([`Shell::pass`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the link cannot be made, the link to the shell fails or the shell cannot start
+    /// the process.
+    pub fn spawn_successor(
+        &self,
+        image: BorrowedFd<'_>,
+        mut command: Command,
+    ) -> io::Result<(u32, OwnedFd)> {
+        let (shells, theirs) = UnixStream::pair()?;
+        let named = format!(
+            "{},{},{}",
+            theirs.as_raw_fd(),
+            self.lifeline.as_raw_fd(),
+            self.pid
+        );
+        command
+            .env(ENVIRONMENT, named)
+            .inherit(self.lifeline.as_fd())
+            .inherit_owned(OwnedFd::from(theirs));
+        command.link = Some(OwnedFd::from(shells));
+        self.spawn(image, command)
+    }
+
+    /// Makes the supervised process `pid`, which this serving process started with
+    /// [`Shell::spawn_successor`], the serving process: the shell forwards its signals to it and
+    /// ends the way it ends. This process serves nothing afterwards and ends; the shell reaps it
+    /// as an orphan.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the link fails or the shell started no such process.
+    pub fn pass(&self, pid: u32) -> io::Result<()> {
+        match self.call(&Request::Pass { pid }, Vec::new())? {
+            (Reply::Passed, _) => Ok(()),
             (reply, _) => Err(refused(reply)),
         }
     }
@@ -316,18 +378,6 @@ impl Shell {
         }
     }
 
-    /// What the serving process's next image inherits to go on with this shell, for an exec of
-    /// this process in place. It holds the link until the exec (or until it drops after an exec
-    /// that failed), so no request is in flight across the exec, whose reply the next image would
-    /// read as its own.
-    pub fn exec_inheritance(&self) -> Inheritance<'_> {
-        Inheritance {
-            link: crate::lock(&self.link),
-            lifeline: self.lifeline.as_fd(),
-            pid: self.pid,
-        }
-    }
-
     /// Sends `request` with `descriptors` and waits for its reply.
     fn call(
         &self,
@@ -349,33 +399,6 @@ impl Shell {
                 ));
             }
         }
-    }
-}
-
-/// The shell as an exec of the serving process passes it on ([`Shell::exec_inheritance`]).
-pub struct Inheritance<'a> {
-    link: std::sync::MutexGuard<'a, (UnixStream, Inbox)>,
-    lifeline: BorrowedFd<'a>,
-    pid: u32,
-}
-
-impl Inheritance<'_> {
-    /// The descriptors the next image keeps open across the exec: the link and the lifeline's read
-    /// end.
-    pub fn descriptors(&self) -> [BorrowedFd<'_>; 2] {
-        [self.link.0.as_fd(), self.lifeline]
-    }
-
-    /// The variable that names them and the shell's id to the next image, as `NAME=VALUE`
-    /// ([`ENVIRONMENT`]).
-    pub fn variable(&self) -> OsString {
-        let value = format!(
-            "{ENVIRONMENT}={},{},{}",
-            self.link.0.as_raw_fd(),
-            self.lifeline.as_raw_fd(),
-            self.pid
-        );
-        OsString::from(value)
     }
 }
 
@@ -419,6 +442,8 @@ pub struct Command {
     /// Each descriptor with the number the process gets it at.
     inherit: Vec<(Inherited, RawFd)>,
     session: bool,
+    /// The shell's end of the process's own link ([`Shell::spawn_successor`]).
+    link: Option<OwnedFd>,
 }
 
 /// A descriptor a [`Command`] has its process inherit.
@@ -437,6 +462,7 @@ impl Command {
             environment: BTreeMap::new(),
             inherit: Vec::new(),
             session: false,
+            link: None,
         }
     }
 
@@ -853,13 +879,30 @@ fn signal_descriptor() -> io::Result<OwnedFd> {
 
 /// The shell's state while it supervises.
 struct Supervising {
-    link: UnixStream,
-    inbox: Inbox,
+    /// Every link the shell serves, the serving process's and its successors'.
+    links: Vec<Link>,
     /// The lifeline's write end, which closes with the shell.
     lifeline: OwnedFd,
     serving: Option<(u32, OwnedFd)>,
     spawned: BTreeMap<u32, OwnedFd>,
     signals: OwnedFd,
+}
+
+/// A link the shell serves: its end, and what it received and did not take yet.
+struct Link {
+    stream: UnixStream,
+    inbox: Inbox,
+}
+
+impl Link {
+    /// The shell's end `stream` of a link, made non-blocking.
+    fn new(stream: UnixStream) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        Ok(Self {
+            stream,
+            inbox: Inbox::default(),
+        })
+    }
 }
 
 /// How a shell's supervision ended.
@@ -916,10 +959,8 @@ pub fn run(args: Vec<OsString>, inherit: Vec<RawFd>) -> io::Result<Ended> {
         true,
     )?;
     drop(installed);
-    link.set_nonblocking(true)?;
     supervise(Supervising {
-        link,
-        inbox: Inbox::default(),
+        links: vec![Link::new(link)?],
         lifeline: lifeline.write,
         serving: Some((pid, pidfd)),
         spawned: BTreeMap::new(),
@@ -940,11 +981,13 @@ pub fn resume(held: RawFd) -> io::Result<Ended> {
     file.read_to_end(&mut encoded)?;
     let held: Held = crate::msgpack::decode(&encoded)?;
     let take = |number: RawFd| crate::take_inherited_fd(number);
-    let link = UnixStream::from(take(held.link)?);
-    link.set_nonblocking(true)?;
+    let links = held
+        .links
+        .iter()
+        .map(|&number| Link::new(UnixStream::from(take(number)?)))
+        .collect::<io::Result<Vec<_>>>()?;
     let mut supervising = Supervising {
-        link,
-        inbox: Inbox::default(),
+        links,
         lifeline: take(held.lifeline)?,
         serving: held
             .serving
@@ -957,7 +1000,8 @@ pub fn resume(held: RawFd) -> io::Result<Ended> {
             .collect::<io::Result<_>>()?,
         signals: signal_descriptor()?,
     };
-    supervising.reply(&Reply::Followed, Vec::new())?;
+    // The follow was asked on the serving process's link, the first.
+    supervising.reply(0, &Reply::Followed, Vec::new())?;
     supervise(supervising)
 }
 
@@ -966,20 +1010,15 @@ pub fn resume(held: RawFd) -> io::Result<Ended> {
 fn supervise(mut shell: Supervising) -> io::Result<Ended> {
     use rustix::event::{PollFd, PollFlags, poll};
 
-    let mut open = true;
     loop {
-        let (signals, link, serving) = {
-            let mut fds = vec![
-                PollFd::new(&shell.signals, PollFlags::IN),
-                PollFd::new(
-                    &shell.link,
-                    if open {
-                        PollFlags::IN
-                    } else {
-                        PollFlags::empty()
-                    },
-                ),
-            ];
+        let (signals, ready, serving) = {
+            let mut fds = vec![PollFd::new(&shell.signals, PollFlags::IN)];
+            fds.extend(
+                shell
+                    .links
+                    .iter()
+                    .map(|link| PollFd::new(&link.stream, PollFlags::IN)),
+            );
             if let Some((_, pidfd)) = &shell.serving {
                 fds.push(PollFd::new(pidfd, PollFlags::IN));
             }
@@ -988,16 +1027,22 @@ fn supervise(mut shell: Supervising) -> io::Result<Ended> {
                 Err(error) => return Err(error.into()),
             }
             let ready = |index: usize| fds.get(index).is_some_and(|fd| !fd.revents().is_empty());
-            (ready(0), open && ready(1), ready(2))
+            let links: Vec<usize> = (0..shell.links.len())
+                .filter(|index| ready(1 + index))
+                .collect();
+            (ready(0), links, ready(1 + shell.links.len()))
         };
         if signals {
             shell.take_signals();
         }
-        if link {
-            open = shell.serve_link()?;
-            if !open && shell.serving.is_none() {
-                return Ok(Ended::Closed);
+        // Served from the last, so a link that closed leaves without moving the ones before it.
+        for index in ready.into_iter().rev() {
+            if !shell.serve_link(index)? {
+                shell.links.remove(index);
             }
+        }
+        if shell.links.is_empty() && shell.serving.is_none() {
+            return Ok(Ended::Closed);
         }
         if serving
             && let Some((_, pidfd)) = &shell.serving
@@ -1045,64 +1090,84 @@ impl Supervising {
         }
     }
 
-    /// Reads the link and answers every whole request: `false` once it closed.
-    fn serve_link(&mut self) -> io::Result<bool> {
+    /// Reads the link at `index` and answers every whole request on it: `false` once it closed.
+    fn serve_link(&mut self, index: usize) -> io::Result<bool> {
         let open = loop {
-            match self.inbox.receive(self.link.as_fd()) {
+            let link = &mut self.links[index];
+            match link.inbox.receive(link.stream.as_fd()) {
                 Ok(true) => {}
                 Ok(false) => break false,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break true,
                 Err(error) => return Err(error),
             }
         };
-        while let Some((payload, descriptors)) = self.inbox.take() {
+        while let Some((payload, descriptors)) = self.links[index].inbox.take() {
             let request: Request = crate::msgpack::decode(&payload)?;
-            self.answer(request, descriptors)?;
+            self.answer(index, request, descriptors)?;
         }
         Ok(open)
     }
 
-    fn reply(&mut self, reply: &Reply, descriptors: Vec<OwnedFd>) -> io::Result<()> {
+    /// Replies `reply` with `descriptors` on the link at `index`.
+    fn reply(&mut self, index: usize, reply: &Reply, descriptors: Vec<OwnedFd>) -> io::Result<()> {
         send_frame(
-            self.link.as_fd(),
+            self.links[index].stream.as_fd(),
             &crate::msgpack::encode(reply)?,
             descriptors,
         )
     }
 
-    /// Carries out `request`, whose frame carried `descriptors`, and replies.
-    fn answer(&mut self, request: Request, mut descriptors: Vec<OwnedFd>) -> io::Result<()> {
+    /// Carries out `request`, whose frame carried `descriptors` on the link at `index`, and
+    /// replies on that link.
+    fn answer(
+        &mut self,
+        index: usize,
+        request: Request,
+        mut descriptors: Vec<OwnedFd>,
+    ) -> io::Result<()> {
+        let failed = |error: String| Reply::Failed { error };
         match request {
             Request::Spawn {
                 args,
                 environment,
                 inherit,
                 session,
+                link,
             } => {
-                if descriptors.len() != inherit.len() + 1 {
-                    return self.reply(
-                        &Reply::Failed {
-                            error: "a spawn's descriptors do not match its numbers".to_owned(),
-                        },
-                        Vec::new(),
-                    );
+                if descriptors.len() != inherit.len() + 1 + usize::from(link) {
+                    let error = "a spawn's descriptors do not match its numbers".to_owned();
+                    return self.reply(index, &failed(error), Vec::new());
                 }
                 let image = descriptors.remove(0);
+                let own_link = if link { descriptors.pop() } else { None };
                 let installed: Vec<(OwnedFd, RawFd)> =
                     descriptors.into_iter().zip(inherit).collect();
                 match spawn_child(&image, &args, &environment, &installed, session) {
                     Ok((pid, pidfd)) => {
                         let theirs = pidfd.try_clone()?;
                         self.spawned.insert(pid, pidfd);
-                        self.reply(&Reply::Spawned { pid }, vec![theirs])
+                        if let Some(own_link) = own_link {
+                            self.links.push(Link::new(UnixStream::from(own_link))?);
+                        }
+                        self.reply(index, &Reply::Spawned { pid }, vec![theirs])
                     }
-                    Err(error) => self.reply(
-                        &Reply::Failed {
-                            error: format!("starting {:?}: {error}", args.first()),
-                        },
-                        Vec::new(),
-                    ),
+                    Err(error) => {
+                        let error = format!("starting {:?}: {error}", args.first());
+                        self.reply(index, &failed(error), Vec::new())
+                    }
                 }
+            }
+            Request::Pass { pid } => {
+                let reply = match self.spawned.remove(&pid) {
+                    Some(pidfd) => {
+                        // The previous serving process is an orphan from now on, reaped as one
+                        // once it exited.
+                        self.serving = Some((pid, pidfd));
+                        Reply::Passed
+                    }
+                    None => failed(format!("the shell started no unreaped process {pid}")),
+                };
+                self.reply(index, &reply, Vec::new())
             }
             Request::Reap { pid } => {
                 let reply = match self.spawned.get(&pid).map(|pidfd| wait(pidfd, 0)) {
@@ -1118,24 +1183,16 @@ impl Supervising {
                         error: format!("the shell started no unreaped process {pid}"),
                     },
                 };
-                self.reply(&reply, Vec::new())
+                self.reply(index, &reply, Vec::new())
             }
             Request::Follow { args, environment } => {
                 let Some(image) = descriptors.pop() else {
-                    return self.reply(
-                        &Reply::Failed {
-                            error: "a follow carries no image".to_owned(),
-                        },
-                        Vec::new(),
-                    );
+                    let error = "a follow carries no image".to_owned();
+                    return self.reply(index, &failed(error), Vec::new());
                 };
-                let error = self.follow(&image, args, &environment);
-                self.reply(
-                    &Reply::Failed {
-                        error: format!("executing the image to follow: {error}"),
-                    },
-                    Vec::new(),
-                )
+                let error = self.follow(index, &image, args, &environment);
+                let error = format!("executing the image to follow: {error}");
+                self.reply(index, &failed(error), Vec::new())
             }
         }
     }
@@ -1143,14 +1200,26 @@ impl Supervising {
     /// Executes `args` of `image` in place of this image with what the shell holds written to a
     /// file whose descriptor it appends to `args`; returns only the failure, after which the
     /// shell goes on as it was.
+    /// The link at `index` asked for the follow; the followed image replies on it, so it is the
+    /// first link the image holds ([`resume`]).
     fn follow(
         &self,
+        index: usize,
         image: &OwnedFd,
         mut args: Vec<OsString>,
         environment: &[OsString],
     ) -> io::Error {
+        let asking = self.links[index].stream.as_raw_fd();
+        let links = std::iter::once(asking)
+            .chain(
+                self.links
+                    .iter()
+                    .map(|link| link.stream.as_raw_fd())
+                    .filter(|&number| number != asking),
+            )
+            .collect();
         let held = Held {
-            link: self.link.as_raw_fd(),
+            links,
             lifeline: self.lifeline.as_raw_fd(),
             serving: self
                 .serving
@@ -1174,7 +1243,8 @@ impl Supervising {
         };
         args.push(OsString::from(format!("--{OPTION}")));
         args.push(OsString::from(file.as_raw_fd().to_string()));
-        let mut kept: Vec<RawFd> = vec![held.link, held.lifeline, file.as_raw_fd()];
+        let mut kept: Vec<RawFd> = held.links.clone();
+        kept.extend([held.lifeline, file.as_raw_fd()]);
         kept.extend(held.serving.map(|(_, pidfd)| pidfd));
         kept.extend(held.spawned.iter().map(|(_, pidfd)| *pidfd));
         let set_cloexec = |on: bool| {
@@ -1319,10 +1389,8 @@ pub mod testing {
             // SAFETY: `prctl(PR_SET_CHILD_SUBREAPER)` changes this process's attribute only.
             unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
             let link = UnixStream::from(crate::take_inherited_fd(*link)?);
-            link.set_nonblocking(true)?;
             Ok(Supervising {
-                link,
-                inbox: Inbox::default(),
+                links: vec![super::Link::new(link)?],
                 lifeline: crate::take_inherited_fd(*lifeline)?,
                 serving: None,
                 spawned: std::collections::BTreeMap::new(),
@@ -1510,6 +1578,37 @@ mod tests {
         let (pid, pidfd) = shell.spawn(image("/bin/sh").as_fd(), command).unwrap();
         exited(&pidfd);
         assert_eq!(shell.reap(pid).unwrap().unwrap().code(), Some(6));
+    }
+
+    /// The body of the successor [`a_successor_asks_the_shell_on_a_link_of_its_own`] starts:
+    /// takes the shell [`ENVIRONMENT`] names, has it start and reap a process over its own link,
+    /// and ends with that process's exit code plus ten. Returns at once in any other run.
+    #[test]
+    fn successor() {
+        if std::env::var_os(ENVIRONMENT).is_none() {
+            return;
+        }
+        let shell = inherit().unwrap().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 3"]);
+        let (pid, pidfd) = shell.spawn(image("/bin/sh").as_fd(), command).unwrap();
+        exited(&pidfd);
+        let code = shell.reap(pid).unwrap().unwrap().code().unwrap();
+        std::process::exit(code + 10);
+    }
+
+    /// A process started to serve after this one asks the shell on a link of its own, which the
+    /// shell serves beside the serving process's: it starts and reaps a process of its own.
+    #[test]
+    fn a_successor_asks_the_shell_on_a_link_of_its_own() {
+        let shell = shell();
+        let binary = std::env::current_exe().unwrap();
+        let mut command = Command::new(binary.clone().into_os_string());
+        command.args(["--exact", "shell::tests::successor", "--nocapture", "-q"]);
+        let binary = OwnedFd::from(std::fs::File::open(&binary).unwrap());
+        let (pid, pidfd) = shell.spawn_successor(binary.as_fd(), command).unwrap();
+        exited(&pidfd);
+        assert_eq!(shell.reap(pid).unwrap().unwrap().code(), Some(13));
     }
 
     /// A script image starts by its interpreter, which reads the script through the descriptor

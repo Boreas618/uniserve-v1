@@ -1,0 +1,795 @@
+//! The handover between two servers of this process, each standing for its own process: the
+//! predecessor runs under its control and the successor takes it over on a thread of its own
+//! across a socket pair, as the predecessor's owner and the successor's process would.
+
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use ::storage::Claimant;
+use ::storage::protocol::{Item, Key, Location, Mode, Role};
+use ::storage::runtime::{
+    Class, Completion, Group, GroupId, Medium, Open, OwnerId, Region, Request, RequestId,
+};
+
+use super::super::Control;
+use super::super::tests::{
+    Claimed, allocate_on, bound, claimed, hello, publish, running, server_on, transfer_server,
+};
+use super::*;
+
+/// The predecessor's thread, as [`running`] runs it.
+type Running = JoinHandle<(bool, SocketLock)>;
+
+/// Asks the server `control` runs to hand itself over on a fresh socket pair: the successor's
+/// end of the pair, and where the outcome is told.
+fn hand_over(control: &Control) -> (UnixStream, mpsc::Receiver<Result<(), String>>) {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let (outcome, told) = mpsc::channel();
+    control.hand_to(Handover {
+        channel: ours,
+        settings: None,
+        outcome,
+    });
+    (theirs, told)
+}
+
+/// A successor taking the server over at `channel`, on a thread of its own.
+fn succeeding(channel: UnixStream) -> JoinHandle<io::Result<Succession>> {
+    std::thread::spawn(move || Server::succeed(channel, "node".to_owned(), None))
+}
+
+/// Ends a handover whose successor `successor` serves, as `told` tells: the predecessor's thread
+/// ended having handed over and lets go of the socket without removing it, and the successor
+/// serves under a control of its own. Returns the successor's thread and control, and the
+/// highest epoch it found for each deployment.
+fn served(
+    predecessor: Running,
+    told: &mpsc::Receiver<Result<(), String>>,
+    successor: JoinHandle<io::Result<Succession>>,
+) -> (Running, Arc<Control>, Vec<(String, u64)>) {
+    assert_eq!(told.recv().unwrap(), Ok(()));
+    let (handed, lock) = predecessor.join().unwrap();
+    assert!(handed, "the predecessor ended without handing over");
+    drop(lock.hand_over());
+    let Succession {
+        server,
+        lock,
+        highest,
+    } = successor.join().unwrap().unwrap();
+    let control = Arc::new(Control::new().unwrap());
+    (
+        running(server, Arc::clone(&control), lock),
+        control,
+        highest,
+    )
+}
+
+/// Hands the server `control` runs on `predecessor` over to a successor of this process.
+fn handed(predecessor: Running, control: &Control) -> (Running, Arc<Control>, Vec<(String, u64)>) {
+    let (theirs, told) = hand_over(control);
+    served(predecessor, &told, succeeding(theirs))
+}
+
+/// The next completion on the engine's end of a queue pair, within ten seconds.
+fn completion(pair: &mut ::storage::QueuePair) -> (RequestId, Completion) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut record = Vec::new();
+    loop {
+        let seen = pair.signals();
+        if pair.next_completion(&mut record).unwrap() {
+            return Completion::decode(&record).unwrap();
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let woken = pair.wait(::storage::Interest::RECORDS, seen, Some(remaining));
+        assert!(woken.unwrap(), "no completion arrived");
+    }
+}
+
+/// Submits `request` under the number `number` on the engine's end of `pair`.
+fn submit(pair: &mut ::storage::QueuePair, number: u64, request: Request) {
+    let mut record = Vec::new();
+    request.encode(RequestId(number), &mut record);
+    assert!(pair.submit(&record).unwrap());
+}
+
+/// An engine's session of the deployment `model` at epoch 0 with one group of one slot over a
+/// KV arena of four 64-byte pages.
+struct Session {
+    /// The daemon's connection, which holds the claim the session opened under.
+    _daemon: ::storage::Client,
+    engine: ::storage::Client,
+    pair: ::storage::QueuePair,
+    /// The pair's register of completed batches.
+    completed: usize,
+    /// The KV arena's number.
+    arena: u32,
+}
+
+/// Opens a [`Session`] on the server at `socket`.
+fn session(socket: &std::path::Path) -> Session {
+    let region = |name: &str, units| Region {
+        name: name.into(),
+        tier: Medium::Device,
+        space: name.into(),
+        unit_bytes: 64,
+        part_bytes: 64,
+        reserved: 1,
+        units,
+        limit: units + 1,
+        segments: Vec::new(),
+        memory: String::new(),
+    };
+    let mut open = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 0,
+        trial: false,
+        regions: vec![region("units", 4), region("rows", 2)],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [0; 32],
+            encoding: [0; 32],
+            context: Some(::storage::runtime::Context::Appended { positions: 64 }),
+            pages: vec![(64, 64)],
+        }],
+        trajectory: 0,
+        groups: vec![Group {
+            id: GroupId(0),
+            memory: "gpu0".into(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
+    // The KV arena numbers its pages from its first byte: it reserves no unit.
+    open.regions[0].reserved = 0;
+    // The daemon's claim, under which the engine's main process opens its session.
+    let mut daemon = ::storage::Client::connect(
+        socket,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 0,
+            generation: 0,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let claim = daemon
+        .claim(Claimant::Head, 0, Vec::new(), Vec::new())
+        .unwrap();
+    let mut engine = ::storage::Client::connect(
+        socket,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 0,
+            generation: 0,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let (opened, descriptors) = engine.open_pool(open).unwrap();
+    let pair = ::storage::QueuePair::open(descriptors.into_iter().next().unwrap(), true).unwrap();
+    let completed = opened.registers[0].completed[0] as usize;
+    let arena = u32::from(opened.regions[0].0);
+    Session {
+        _daemon: daemon,
+        engine,
+        pair,
+        completed,
+        arena,
+    }
+}
+
+/// The pool's question to the queue pair's allocator, under request number 0, for one page: its
+/// number, and what it states the arena holds when the allocator answers its first.
+fn asked(pair: &mut ::storage::QueuePair) -> (u64, Option<Vec<::storage::runtime::Page>>) {
+    let (number, question) = completion(pair);
+    assert_eq!(number, RequestId(0));
+    let Completion::Upcall {
+        question,
+        migrate: false,
+        demands,
+        held,
+    } = question
+    else {
+        panic!("the pool asked {question:?}");
+    };
+    assert_eq!(demands.len(), 1);
+    (question, held)
+}
+
+/// The allocator's answer to the pool's question `question`: `offset` for its one page.
+fn answer(question: u64, offset: u64) -> Request {
+    Request::Reply {
+        question,
+        offsets: vec![Some(offset)],
+        moves: Vec::new(),
+    }
+}
+
+/// The successor serves what the predecessor held: its clients' connections, the tensors they
+/// put, the claims and publications, the quota and its reservations and the listening socket,
+/// and it finds the highest epoch the ledger names.
+#[test]
+fn a_successor_serves_what_the_server_held() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.sock");
+    let (listener, lock) = bound(&path);
+    let control = Arc::new(Control::new().unwrap());
+    let thread = running(server_on(listener), Arc::clone(&control), lock);
+
+    let Claimed {
+        mut head,
+        mut worker,
+        scope,
+        claim,
+    } = claimed(&path, 0);
+    head.publish(vec![0]).unwrap();
+    publish(&mut worker, Key([1; 32]), "weight");
+    // The worker reserves its process storage on a GPU under a quota.
+    let gpu = [9; 16];
+    worker
+        .reserve(gpu, 1000, Some(700), vec![(Item::Process, 300)])
+        .unwrap();
+    // A committed replica shares its output; a candidate's output is still private when both
+    // kinds cross the handover.
+    for epoch in [2, 3] {
+        head.claim(Claimant::Head, epoch, vec![scope.clone()], Vec::new())
+            .unwrap();
+        let mut replica = ::storage::Client::connect(
+            &path,
+            Role::Worker {
+                scope: scope.clone(),
+                generation: 1,
+                claim,
+                epoch,
+            },
+        )
+        .unwrap();
+        publish(&mut replica, Key([epoch as u8; 32]), "replica_weight");
+    }
+    head.publish(vec![2]).unwrap();
+
+    let (thread, control, highest) = handed(thread, &control);
+    assert_eq!(highest, vec![("model".to_owned(), 3)]);
+
+    // The same connections go on: the worker finds its tensor, the head still holds the claim,
+    // and a new client reaches the socket.
+    let (got, _) = worker
+        .get(vec![Key([1; 32])], Mode::Read, Vec::new())
+        .unwrap();
+    assert!(got.missing.is_empty());
+    assert_eq!(head.list().unwrap().deployments.len(), 1);
+    let mut operator = ::storage::Client::connect(&path, Role::Operator).unwrap();
+    let listing = operator.list().unwrap();
+    assert_eq!(listing.tensors.len(), 3);
+    assert_eq!(listing.deployments.len(), 1);
+    let (got, _) = worker
+        .get(vec![Key([2; 32]), Key([3; 32])], Mode::Read, Vec::new())
+        .unwrap();
+    assert_eq!(got.missing, vec![Key([3; 32])]);
+    head.publish(vec![3]).unwrap();
+    let (got, _) = worker
+        .get(vec![Key([3; 32])], Mode::Read, Vec::new())
+        .unwrap();
+    assert!(got.missing.is_empty());
+    // The quota goes on too: its limit and the worker's reservation, which the successor holds
+    // against a reservation past the quota.
+    let quotas = worker.usage(vec![gpu]).unwrap().quotas;
+    assert_eq!(quotas.len(), 1);
+    assert_eq!((quotas[0].limit, quotas[0].usage()), (Some(700), 300));
+    let refused = worker.reserve(gpu, 1000, None, vec![(Item::Staging, 401)]);
+    assert!(
+        matches!(
+            refused,
+            Err(::storage::Error::Server {
+                kind: ::storage::protocol::ErrorKind::Quota,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+
+    control.stop();
+    assert!(!thread.join().unwrap().0);
+}
+
+/// A storage whose allocation is under way when the handover begins is not pre-copied: the
+/// boundary waits for the allocation's answer and carries the storage, which its client then
+/// fills and publishes on the successor; the Transfer Server's connection passes over too.
+#[test]
+fn a_storage_allocated_during_the_copy_travels_with_the_boundary() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.sock");
+    let (listener, lock) = bound(&path);
+    let mut server = server_on(listener);
+    let channel = transfer_server(&mut server);
+    let control = Arc::new(Control::new().unwrap());
+    let thread = running(server, Arc::clone(&control), lock);
+    let mut transfer = hello(channel);
+
+    let Claimed {
+        mut head,
+        mut worker,
+        ..
+    } = claimed(&path, 1);
+    head.publish(vec![1]).unwrap();
+    publish(&mut worker, Key([1; 32]), "weight");
+    let gpu = [7; 16];
+    worker
+        .reserve(gpu, 4096, None, vec![(Item::Process, 100)])
+        .unwrap();
+
+    // The device allocation waits for the Transfer Server's answer while the handover begins.
+    let allocating = std::thread::spawn(move || {
+        let allocated = worker.allocate(Location::Device { gpu }, 256, None);
+        (worker, allocated)
+    });
+    let event = transfer
+        .wait_next_event(None, Some(Instant::now() + Duration::from_secs(5)))
+        .unwrap();
+    let ::storage::client::Wait::Done((
+        ::storage::protocol::Event::Allocate { request, bytes, .. },
+        _,
+    )) = event
+    else {
+        panic!("expected Event::Allocate, got {event:?}");
+    };
+    let (theirs, told) = hand_over(&control);
+    let successor = succeeding(theirs);
+    // No boundary while the allocation's answer is out.
+    assert!(matches!(
+        told.recv_timeout(Duration::from_millis(200)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    let memfd = crate::memory::shared_memory("test-alloc", bytes, None, false)
+        .unwrap()
+        .0;
+    let (noted, _) = transfer
+        .call(
+            &::storage::protocol::Request::Allocated {
+                request,
+                bytes,
+                fabric: None,
+                failure: None,
+            },
+            &[memfd.as_fd()],
+        )
+        .unwrap();
+    assert!(matches!(noted, ::storage::protocol::Response::Noted));
+    let (mut worker, allocated) = allocating.join().unwrap();
+    let (storage, _, _) = allocated.unwrap();
+
+    let (thread, control, _) = served(thread, &told, successor);
+
+    // The successor holds the allocated storage under its number: the worker puts a tensor in it.
+    worker
+        .put(
+            vec![storage],
+            vec![::storage::protocol::TensorRecord {
+                key: Key([2; 32]),
+                name: "device".into(),
+                storage: 0,
+                offset: 0,
+                bytes: 256,
+                dtype: "uint8".into(),
+                shape: vec![256],
+                strides: vec![1],
+                access: ::storage::protocol::Sharing::Shared,
+            }],
+        )
+        .unwrap();
+    let (got, _) = worker
+        .get(vec![Key([1; 32]), Key([2; 32])], Mode::Read, Vec::new())
+        .unwrap();
+    assert!(got.missing.is_empty(), "{got:?}");
+    // The Transfer Server's connection serves the successor's next allocation.
+    let allocating = std::thread::spawn(move || {
+        let allocated = worker.allocate(Location::Device { gpu }, 128, None);
+        (worker, allocated)
+    });
+    assert_eq!(allocate_on(&mut transfer), (gpu, 128));
+    let (_worker, allocated) = allocating.join().unwrap();
+    assert!(allocated.is_ok(), "{allocated:?}");
+
+    control.stop();
+    assert!(!thread.join().unwrap().0);
+}
+
+/// An engine's session goes on across a handover: its queue pair keeps its indices, a commit
+/// taken before the handover takes effect after it when its stamp is reached, and the
+/// allocator's answer to a question asked before the handover places its page after it, while
+/// an answer to a question never asked is dropped.
+#[test]
+fn a_session_survives_a_handover_with_a_request_deferred_across_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.sock");
+    let (listener, lock) = bound(&path);
+    let control = Arc::new(Control::new().unwrap());
+    let thread = running(server_on(listener), Arc::clone(&control), lock);
+
+    let Session {
+        _daemon,
+        mut engine,
+        mut pair,
+        completed,
+        arena,
+    } = session(&path);
+    let page = |offset| ::storage::runtime::Page {
+        arena,
+        offset,
+        bytes: 64,
+    };
+
+    submit(
+        &mut pair,
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    submit(
+        &mut pair,
+        2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 64)])],
+        },
+    );
+    assert_eq!(
+        completion(&mut pair),
+        (RequestId(1), Completion::Attached { slot: 1 })
+    );
+    let (first, held) = asked(&mut pair);
+    assert_eq!(held, Some(Vec::new()));
+    submit(&mut pair, 3, answer(first, 0));
+    assert_eq!(
+        completion(&mut pair),
+        (
+            RequestId(2),
+            Completion::Place {
+                owner: OwnerId(1),
+                through: 64,
+                blocks: vec![(0, 0, vec![page(0)])],
+            }
+        )
+    );
+    submit(
+        &mut pair,
+        4,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: Key([7; 32]),
+            tokens: 64,
+            after: vec![(GroupId(0), 2)],
+        },
+    );
+    // The owner's next page is asked, and the question left unanswered.
+    submit(
+        &mut pair,
+        5,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![(OwnerId(1), vec![(0, 128)])],
+        },
+    );
+    let (second, held) = asked(&mut pair);
+    assert_eq!(held, None);
+
+    // The handover: the question stays unanswered and the commit waits for batch 2, in the pool
+    // the successor took over.
+    let (thread, control, _) = handed(thread, &control);
+
+    // An answer to a question the pool never asked is dropped; the allocator's answer to the one
+    // it asked before the handover places the page.
+    submit(&mut pair, 6, answer(second + 1_000, 128));
+    submit(&mut pair, 7, answer(second, 64));
+    assert_eq!(
+        completion(&mut pair),
+        (
+            RequestId(5),
+            Completion::Place {
+                owner: OwnerId(1),
+                through: 128,
+                blocks: vec![(0, 1, vec![page(64)])],
+            }
+        )
+    );
+
+    // The workers complete batch 2 after the handover, and submit more.
+    pair.register(completed).store(2, Ordering::Release);
+    pair.notify_registers();
+    assert_eq!(completion(&mut pair), (RequestId(4), Completion::Committed));
+    // At the step's end the allocator is asked for the moves it wants on its own; it wants none.
+    let (number, migrate) = completion(&mut pair);
+    let Completion::Upcall {
+        question,
+        migrate: true,
+        demands,
+        held: None,
+    } = migrate
+    else {
+        panic!("the pool asked {migrate:?}");
+    };
+    assert_eq!((number, demands.len()), (RequestId(0), 0));
+    submit(
+        &mut pair,
+        8,
+        Request::Reply {
+            question,
+            offsets: Vec::new(),
+            moves: Vec::new(),
+        },
+    );
+    submit(&mut pair, 9, Request::List);
+    let listing = Completion::Listing {
+        keys: vec![(Key([7; 32]), 0, 64, 0b001, 0b01, 0)],
+    };
+    assert_eq!(completion(&mut pair), (RequestId(9), listing));
+    submit(
+        &mut pair,
+        10,
+        Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(completion(&mut pair), (RequestId(10), Completion::Done));
+    let listing = engine.list().unwrap();
+    let groups = listing.buffer_pools.iter().flat_map(|pool| &pool.groups);
+    assert_eq!(groups.map(|group| group.completed).collect::<Vec<_>>(), [2]);
+    engine.close_pool().unwrap();
+
+    control.stop();
+    assert!(!thread.join().unwrap().0);
+}
+
+/// A successor that refuses the versions leaves the server serving as it was, the refusal told
+/// to the owner; a later handover to a successor that takes it over goes through.
+#[test]
+fn a_successor_refusing_the_versions_leaves_the_server_serving() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.sock");
+    let (listener, lock) = bound(&path);
+    let control = Arc::new(Control::new().unwrap());
+    let thread = running(server_on(listener), Arc::clone(&control), lock);
+    let Claimed {
+        mut head,
+        mut worker,
+        ..
+    } = claimed(&path, 0);
+    head.publish(vec![0]).unwrap();
+    publish(&mut worker, Key([1; 32]), "weight");
+
+    // A successor of another build reads the versions and refuses them.
+    let (theirs, told) = hand_over(&control);
+    let mut successor = Link::new(theirs);
+    let (message, _) = successor.receive::<Message>().unwrap().unwrap();
+    assert!(matches!(message, Message::Versions { .. }));
+    successor
+        .send(&Reply::Refused("protocol 99".into()), Vec::new())
+        .unwrap();
+    let refusal = told.recv().unwrap().unwrap_err();
+    assert!(refusal.contains("protocol 99"), "{refusal}");
+
+    // The server serves on.
+    publish(&mut worker, Key([2; 32]), "second");
+    let (got, _) = worker
+        .get(vec![Key([1; 32]), Key([2; 32])], Mode::Read, Vec::new())
+        .unwrap();
+    assert!(got.missing.is_empty());
+
+    let (thread, control, _) = handed(thread, &control);
+    let (got, _) = worker
+        .get(vec![Key([1; 32]), Key([2; 32])], Mode::Read, Vec::new())
+        .unwrap();
+    assert!(got.missing.is_empty());
+    control.stop();
+    assert!(!thread.join().unwrap().0);
+}
+
+/// A successor that refuses the boundary leaves the server serving everything it held: its
+/// clients' connections, which the boundary took, and its pools, whose thread the boundary
+/// stopped. A later handover to a successor that takes it over goes through.
+#[test]
+fn a_successor_refusing_the_boundary_leaves_the_server_serving() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.sock");
+    let (listener, lock) = bound(&path);
+    let control = Arc::new(Control::new().unwrap());
+    let thread = running(server_on(listener), Arc::clone(&control), lock);
+    let Session {
+        _daemon,
+        mut engine,
+        mut pair,
+        ..
+    } = session(&path);
+    submit(
+        &mut pair,
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    assert_eq!(
+        completion(&mut pair),
+        (RequestId(1), Completion::Attached { slot: 1 })
+    );
+
+    // A successor accepts the versions, reads the pre-copy and refuses the boundary.
+    let (theirs, told) = hand_over(&control);
+    let mut successor = Link::new(theirs);
+    let mut boundary = false;
+    while !boundary {
+        let (message, _) = successor.receive::<Message>().unwrap().unwrap();
+        match message {
+            Message::Versions { .. } => successor.send(&Reply::Accepted, Vec::new()).unwrap(),
+            Message::Ledger(snapshot) => {
+                successor
+                    .send(&Reply::LedgerReady(snapshot.version), Vec::new())
+                    .unwrap();
+            }
+            Message::Boundary(_) => boundary = true,
+            Message::Storages(_) | Message::Pool { .. } | Message::Log { .. } => {}
+        }
+    }
+    successor
+        .send(
+            &Reply::Refused("the state does not take".into()),
+            Vec::new(),
+        )
+        .unwrap();
+    let refusal = told.recv().unwrap().unwrap_err();
+    assert!(refusal.contains("the state does not take"), "{refusal}");
+
+    // The clients' connections and the pool serve on.
+    assert_eq!(engine.list().unwrap().buffer_pools.len(), 1);
+    submit(&mut pair, 2, Request::List);
+    assert_eq!(
+        completion(&mut pair),
+        (RequestId(2), Completion::Listing { keys: Vec::new() })
+    );
+
+    let (thread, control, _) = handed(thread, &control);
+    submit(&mut pair, 3, Request::List);
+    assert_eq!(
+        completion(&mut pair),
+        (RequestId(3), Completion::Listing { keys: Vec::new() })
+    );
+    assert_eq!(engine.list().unwrap().buffer_pools.len(), 1);
+    control.stop();
+    assert!(!thread.join().unwrap().0);
+}
+
+/// A successor takes the server over when it speaks every version the connections and the
+/// sessions agreed on and reads the pools' image format, and refuses it naming the version
+/// otherwise.
+#[test]
+fn a_successor_goes_on_with_the_versions_its_windows_hold() {
+    let protocol = VERSIONS.newest();
+    let sessions = runtime::VERSIONS.newest();
+    assert_eq!(speaks(&[protocol], &[sessions], FORMATS.newest()), Ok(()));
+
+    let reason = speaks(&[protocol, protocol + 1], &[sessions], FORMATS.newest()).unwrap_err();
+    assert!(
+        reason.contains(&format!("protocol {}", protocol + 1)),
+        "{reason}"
+    );
+    let older = runtime::VERSIONS.oldest() - 1;
+    let reason = speaks(&[protocol], &[older], FORMATS.newest()).unwrap_err();
+    assert!(reason.contains(&format!("version {older}")), "{reason}");
+    let reason = speaks(&[protocol], &[sessions], FORMATS.newest() + 1).unwrap_err();
+    assert!(
+        reason.contains(&format!("format {}", FORMATS.newest() + 1)),
+        "{reason}"
+    );
+}
+
+/// A ledger mutation arriving while the successor prepares a pre-copied ledger snapshot triggers
+/// a fresh snapshot with the new storage descriptors before the boundary is placed.
+#[test]
+fn a_ledger_change_during_precopy_resyncs_before_the_boundary() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.sock");
+    let (listener, lock) = bound(&path);
+    let control = Arc::new(Control::new().unwrap());
+    let thread = running(server_on(listener), Arc::clone(&control), lock);
+
+    let Claimed {
+        mut head,
+        mut worker,
+        ..
+    } = claimed(&path, 1);
+    head.publish(vec![1]).unwrap();
+    publish(&mut worker, Key([1; 32]), "before");
+
+    // Intercept the successor channel until the first pre-copied `Message::Ledger` arrives,
+    // mutate the ledger while `SyncingLedger` is waiting, then let a real successor take over.
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let (outcome, told) = mpsc::channel();
+    control.hand_to(Handover {
+        channel: ours,
+        settings: None,
+        outcome,
+    });
+    let mut proxy = Link::new(theirs);
+    let mut forwarded = Vec::new();
+    let first_version = loop {
+        let (message, descriptors) = proxy.receive::<Message>().unwrap().unwrap();
+        match message {
+            Message::Versions { .. } => {
+                proxy.send(&Reply::Accepted, Vec::new()).unwrap();
+                forwarded.push((message, descriptors));
+            }
+            Message::Ledger(snapshot) => {
+                let version = snapshot.version;
+                forwarded.push((Message::Ledger(snapshot), descriptors));
+                break version;
+            }
+            other => forwarded.push((other, descriptors)),
+        }
+    };
+
+    // Mutate the ledger while the predecessor is waiting for `LedgerReady(first_version)`.
+    publish(&mut worker, Key([2; 32]), "during");
+    proxy
+        .send(&Reply::LedgerReady(first_version), Vec::new())
+        .unwrap();
+
+    // The predecessor must send a second `Message::Ledger` with a newer version before the
+    // boundary, and a real successor replaying the whole stream must serve both tensors.
+    let (real_ours, real_theirs) = UnixStream::pair().unwrap();
+    let successor = succeeding(real_theirs);
+    let real_link = Link::new(real_ours);
+    let mut ledgers = 0usize;
+    for (message, descriptors) in forwarded {
+        if matches!(message, Message::Ledger(_)) {
+            ledgers += 1;
+        }
+        let is_versions = matches!(message, Message::Versions { .. });
+        let is_ledger = matches!(message, Message::Ledger(_));
+        real_link.send(&message, descriptors).unwrap();
+        if is_versions || is_ledger {
+            let _ = Link::new(real_link.stream.try_clone().unwrap())
+                .receive::<Reply>()
+                .unwrap();
+        }
+    }
+    let mut real_reader = Link::new(real_link.stream.try_clone().unwrap());
+    loop {
+        let (message, descriptors) = proxy.receive::<Message>().unwrap().unwrap();
+        let is_ledger = matches!(message, Message::Ledger(_));
+        let is_boundary = matches!(message, Message::Boundary(_));
+        if is_ledger {
+            ledgers += 1;
+        }
+        real_link.send(&message, descriptors).unwrap();
+        if is_ledger || is_boundary {
+            let (reply, _) = real_reader.receive::<Reply>().unwrap().unwrap();
+            proxy.send(&reply, Vec::new()).unwrap();
+            if is_boundary {
+                break;
+            }
+        }
+    }
+    assert!(ledgers >= 2, "expected a ledger re-sync, saw {ledgers}");
+
+    let (thread, control, _) = served(thread, &told, successor);
+    let (got, _) = worker
+        .get(vec![Key([1; 32]), Key([2; 32])], Mode::Read, Vec::new())
+        .unwrap();
+    assert!(got.missing.is_empty(), "{got:?}");
+
+    control.stop();
+    assert!(!thread.join().unwrap().0);
+}

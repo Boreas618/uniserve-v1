@@ -3,11 +3,11 @@
 //!
 //! [`Storage::serve`] binds the deployment's storage socket in its runtime directory, with its
 //! TCP endpoint for other hosts when the settings name one, publishes the readiness record
-//! beside the socket, and serves on a thread of its own until it is stopped or passed across the
-//! process's `exec` ([`Storage::freeze`], [`crate::exec`]); [`Storage::resume`] goes on with a
-//! server the process's previous image passed on. The server runs its children from the
-//! process's own executable image ([`crate::child`]): with connector settings the Mooncake
-//! connector, and always its Transfer Server, each started again when it ends.
+//! beside the socket, and serves on a thread of its own until it is stopped or handed over to a
+//! successor process ([`Handle::hand_to`], `super::succession`); [`Storage::take`] serves a
+//! server a predecessor process hands over. The server runs its children from the process's own
+//! executable image ([`crate::child`]): with connector settings the Mooncake connector, and
+//! always its Transfer Server, each started again when it ends.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -22,8 +22,8 @@ use ::storage::{Client, Role};
 use anyhow::Context;
 use service::host::{Bound, SocketLock};
 
-use super::exec::Handoff;
 use super::ledger::{Meta, sharing_of};
+use super::succession::Handover;
 use super::{Control, Server, StorageId, bind_tcp};
 use crate::child::{Children, Program};
 use crate::transfer::storage_name;
@@ -31,8 +31,45 @@ use crate::transfer::storage_name;
 /// The storage server of a deployment on this node, serving on a thread of this process.
 pub struct Storage {
     control: Arc<Control>,
-    thread: Option<std::thread::JoinHandle<std::io::Result<Option<Handoff>>>>,
+    /// The server's thread: `true` once it handed the server over.
+    thread: Option<std::thread::JoinHandle<std::io::Result<bool>>>,
     record: ::storage::Readiness,
+}
+
+/// A handle of a running [`Storage`] through which another thread asks for its handover.
+#[derive(Clone)]
+pub struct Handle {
+    control: Arc<Control>,
+}
+
+impl Handle {
+    /// Asks the server to hand itself over to the successor process at the other end of
+    /// `channel`, serving with `settings` after it, or with its own when unset
+    /// (`super::succession`). The server serves on while its state is copied; the receiver is
+    /// told `Ok` once the successor serves, after which the server's owner settles it
+    /// ([`Storage::handed`]), and the reason otherwise, after which the server serves on as it
+    /// was. A server whose thread ended tells nothing: the receiver's sender drops.
+    pub fn hand_to(
+        &self,
+        channel: std::os::unix::net::UnixStream,
+        settings: Option<::storage::Settings>,
+    ) -> std::sync::mpsc::Receiver<Result<(), String>> {
+        let (outcome, told) = std::sync::mpsc::channel();
+        self.control.hand_to(Handover {
+            channel,
+            settings,
+            outcome,
+        });
+        told
+    }
+
+    /// Asks the server, which this process took over from the process `predecessor`
+    /// ([`Storage::take`]), to re-bind every client and peer of that process to this one: the
+    /// connections the predecessor held as a client of its own server passed to this process
+    /// with the rest of it, so the server follows this process's life for them from now on.
+    pub fn rebind(&self, predecessor: i32) {
+        self.control.rebind(predecessor);
+    }
 }
 
 impl Storage {
@@ -107,22 +144,31 @@ impl Storage {
         Self::run(server, lock, record)
     }
 
-    /// Goes on with the server of the node `node` the process's previous image passed on in
-    /// `handoff`, running its children from `program`.
+    /// Serves the server of the node `node` the predecessor process at the other end of
+    /// `channel` hands over ([`Server::succeed`]), running its children from `program` once one of
+    /// them ends; returns it with the highest epoch the taken ledger names for each deployment.
     ///
     /// # Errors
     ///
-    /// Fails when this build does not read the state ([`Server::thaw`]) or the record cannot be
-    /// published.
-    pub fn resume(handoff: Handoff, node: &str, program: Program) -> anyhow::Result<Self> {
-        let (mut server, lock) = Server::thaw(handoff, node.to_owned(), Some(program))
-            .context("going on with the storage server the previous image passed on")?;
+    /// Fails when this build does not take the server over (the predecessor serves on then) or
+    /// the record cannot be published.
+    pub fn take(
+        channel: std::os::unix::net::UnixStream,
+        node: &str,
+        program: Program,
+    ) -> anyhow::Result<(Self, Vec<(String, u64)>)> {
+        let super::Succession {
+            mut server,
+            lock,
+            highest,
+        } = Server::succeed(channel, node.to_owned(), Some(program))
+            .context("taking over the storage server its predecessor hands over")?;
         let socket = server.socket()?;
         let record = server.prepare_readiness(&socket, None);
         lock.publish(&record)
             .context("publishing the readiness record")?;
-        tracing::info!(socket = %socket.display(), "the storage server goes on after the exec");
-        Self::run(server, lock, record)
+        tracing::info!(socket = %socket.display(), "the storage server serves after its predecessor");
+        Ok((Self::run(server, lock, record)?, highest))
     }
 
     /// Serves `server` on a thread of its own, holding `lock`, with `record` published.
@@ -135,15 +181,22 @@ impl Storage {
         let serving = Arc::clone(&control);
         let thread = std::thread::Builder::new()
             .name("storage".to_owned())
-            .spawn(move || match server.run(&serving) {
-                Ok(Some(settings)) => server.freeze(settings, lock.hand_over()).map(Some),
-                Ok(None) => {
+            .spawn(move || match server.run(&serving, &lock) {
+                Ok(true) => {
+                    // The successor serves the socket and the record: release the lock and drop
+                    // the predecessor's listeners and trace at once, then close the remaining
+                    // descriptor copies off the handover critical path.
+                    drop(lock.hand_over());
+                    server.drop_after_handover();
+                    Ok(true)
+                }
+                Ok(false) => {
                     // The socket and the record go before the connections close, so a client
                     // that sees its connection close finds no server owning the socket.
                     drop(lock);
                     drop(server);
                     tracing::info!("the storage server stopped");
-                    Ok(None)
+                    Ok(false)
                 }
                 Err(error) => {
                     tracing::error!(%error, "the storage server failed");
@@ -163,31 +216,46 @@ impl Storage {
         &self.record
     }
 
-    /// Whether serving with `settings` requires passing the server across an exec rather than
-    /// configuring it in place.
+    /// Whether serving with `settings` requires handing the server over to a successor rather
+    /// than configuring it in place.
     pub fn restarts(&self, settings: &::storage::Settings) -> bool {
         self.record.settings.restarts(settings)
     }
 
-    /// Passes the server on across an exec of this process: waits until nothing is in flight
-    /// and returns its state with every descriptor it names ([`crate::exec`]), which the next
-    /// image goes on with ([`Self::resume`]), serving with `settings`, or with this server's
-    /// when unset.
+    /// A handle of the running server that asks it for a handover from any thread
+    /// ([`Handle::hand_to`]) while this owner keeps serving.
+    pub fn handle(&self) -> Handle {
+        Handle {
+            control: Arc::clone(&self.control),
+        }
+    }
+
+    /// Settles a handover the server's [`Handle::hand_to`] told succeeded: waits for the
+    /// server's thread, which ends having handed the server over. The successor serves the
+    /// socket and the record from then on, and dropping this owner releases nothing more.
     ///
     /// # Errors
     ///
-    /// Fails when the server's thread failed, or ended before it passed itself on.
-    pub fn freeze(mut self, settings: Option<::storage::Settings>) -> anyhow::Result<Handoff> {
-        self.control.ask_exec(settings);
+    /// Fails, without waiting, when the server has not handed itself over: it serves on, or a
+    /// handover is under way. Fails also when the server's thread failed.
+    pub fn handed(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.control.handed(),
+            "the storage server serves on: it has not handed itself over"
+        );
         let thread = self
             .thread
             .take()
             .context("the storage server's thread ended")?;
-        thread
+        let handed = thread
             .join()
             .map_err(|_| anyhow::anyhow!("the storage server's thread panicked"))?
-            .context("passing the storage server on")?
-            .context("the storage server stopped before it passed itself on")
+            .context("handing the storage server over")?;
+        anyhow::ensure!(
+            handed,
+            "the storage server stopped before its successor served"
+        );
+        Ok(())
     }
 
     /// Stops the server, which releases everything it holds, and waits for its thread.

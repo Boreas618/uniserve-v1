@@ -511,7 +511,7 @@ fn writing_for(here: &Running, peer: &str) -> (Scheduler, u8, u8, Vec<Box<dyn st
 /// A crossing into a main process of another host whose server disconnects mid-copy never
 /// reported the copy's end, which that host's Transfer Server may still be writing: the crossing
 /// fails at once, and the units it writes are given to no other crossing, before or after the
-/// server passes itself on across an exec. No NIXL: the other host is the test's.
+/// server hands itself over to a successor. No NIXL: the other host is the test's.
 #[test]
 fn a_crossing_whose_peer_disconnects_mid_copy_keeps_its_destination_held() {
     let mut here = Running::start();
@@ -530,8 +530,8 @@ fn a_crossing_whose_peer_disconnects_mid_copy_keeps_its_destination_held() {
     report_end(&mut second, 2, TaskStatus::Complete);
     assert_eq!(writer.next(), (next, replicated(receiving, 2)));
 
-    // The server passes itself on with the lost crossing, which its successor still holds.
-    here.exec(None);
+    // The server hands itself over with the lost crossing, which its successor still holds.
+    here.hand_over(None);
     assert!(copying(&here, lost));
     let refused = Completion::Refused {
         cause: Cause::Position,

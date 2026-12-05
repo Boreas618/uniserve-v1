@@ -436,6 +436,7 @@ impl Server {
         let overrun = self.settle_measured_item(owner, location, iid, bytes)?;
         if total > 0 {
             self.totals.insert(gpu, total);
+            self.note_ledger_change();
         }
         if overrun > 0 {
             self.reclaim

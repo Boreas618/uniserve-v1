@@ -1,10 +1,14 @@
-//! In-place exec handoff: freezing a running daemon's listeners, OS connections + shared-memory
-//! buffers (`ConnectionsHandoff`), engines, and supervision state into an anonymous file,
-//! executing the next image via `fexecve`, and restoring that state on the next image before
-//! the node resumes serving.
+//! A daemon's succession: handing a running daemon's listeners, OS connections and their
+//! shared-memory buffers (`ConnectionsHandoff`), engines, storage server and supervision state to
+//! a successor process of the next image while the deployment serves, and going on with them
+//! there ([`succession`]).
+//!
+//! The successor checks what it would go on with before anything crosses, takes the storage
+//! server over while the daemon serves on, and takes the rest at one boundary at which the
+//! deployment stops for as long as the daemon's state takes to cross. The daemon goes on serving
+//! with everything it held whenever the successor does not serve.
 
-use std::io::{Read as _, Seek as _, Write as _};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -34,69 +38,34 @@ pub(crate) use super::handover::{
 #[cfg(test)]
 use super::handover::{HandoverJob, adopted_epoch, resolved_adopted_processes};
 use super::handover::{ReplicaHandoff, adopt_replicas, read_config, replica_options};
+pub use succession::OPTION;
+use succession::{OrRefuse as _, Predecessor, Refusal, Sent, Successor};
 
-/// The option of `hlse serve` that names the handoff's descriptor in the next image.
-pub const OPTION: &str = "exec";
-
-/// The option of `hlse serve` under which an image reads a handoff from its standard input
-/// as the next image would and exits, successfully when it would go on with it ([`reads`]):
-/// how an exec learns that an image it may not be newer than reads what it writes
-/// ([`Reading::Confirmed`]).
-pub const READ_OPTION: &str = "read-handoff";
-
-/// How long an image may take to state whether it reads a handoff ([`confirm`]): reading one
-/// decodes it and parses the configurations it names, which takes milliseconds.
-const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// The image an exec executes.
+/// The image a succession starts as the daemon's successor.
 pub(crate) struct Target {
     /// The image's executable.
     pub(crate) image: OwnedFd,
-    /// The sysroot the image's environment states ([`environment`]); `None` keeps this image's.
+    /// The sysroot the successor's environment states; `None` keeps this process's.
     pub(crate) sysroot: Option<Named>,
-    /// How the exec learns that the image reads the handoff.
-    pub(crate) reading: Reading,
-    /// What the exec does with the member daemons before it executes the image.
+    /// What the succession does with the member daemons before the boundary.
     pub(crate) members: Members,
 }
 
-/// What a leader's exec does with its member daemons once the deployment stopped at a boundary.
+/// What a leader's succession does with its member daemons once the deployment stopped at a
+/// boundary.
 #[derive(Debug, Clone)]
 pub(crate) enum Members {
-    /// They go on with their images: the members of a change execute their next images apart
-    /// from this exec.
+    /// They go on with their images: the members of a change pass their deployments on to
+    /// successors of their next images apart from this succession.
     Stay,
-    /// They return to the images they kept before their last exec, the rollback of a change.
-    /// They do so only once the deployment stopped at the boundary, right before this image
-    /// executes its previous one, so no engine starts between the two and no world is launched
-    /// across images of two builds. The token ends the members' wait when the leader stops. An
-    /// exec that then fails leaves the members on their previous images under this image.
+    /// They return to the images they kept before their last succession, the rollback of a
+    /// change. They do so only once the deployment stopped at the boundary, right before this
+    /// daemon's state crosses to a successor of its previous image, so no engine starts between
+    /// the two and no world is launched across images of two builds. The token ends the members'
+    /// wait when the leader stops. A succession that then does not happen leaves the members on
+    /// their previous images under this image.
     RollBack(CancellationToken),
 }
-
-/// How an exec learns that the image it executes reads the handoff it writes.
-///
-/// An image that cannot read a handoff it is executed with ends, and the deployment with it,
-/// unless it refuses the handoff and executes the image that wrote it again ([`resume_handoff`]).
-/// An image newer than the writer does that; an image older than the refusal does not, and
-/// may not know every field the writer states (a configuration option the writer added).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reading {
-    /// The image is executed at once: the next image of a change, which is newer than this one
-    /// and refuses a handoff it cannot read.
-    Refused,
-    /// The image is first asked to read a copy of the handoff in a child process
-    /// ([`confirm`]), and executed only once it states that it reads it: an image this one
-    /// replaced, executed again on a rollback, which may be older than the refusal. An image
-    /// that does not state it (it refuses the handoff, cannot read it, or predates
-    /// [`READ_OPTION`]) is not executed, and this image goes on serving.
-    Confirmed,
-}
-
-/// Magic prefix distinguishing a member-daemon handoff payload from a leader msgpack `Handoff`.
-/// Msgpack structs always begin with a map/array tag (`0x80..`), never ASCII `'E'` (`0x45`), so
-/// leader handoffs remain byte-for-byte compatible with earlier daemon images.
-const MEMBER_HANDOFF_MAGIC: &[u8; 8] = b"EVOMHND1";
 
 /// The change an exec serves, which the next image converges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,9 +94,59 @@ pub(crate) enum Next {
     Apply(Submitted),
 }
 
-/// One in-flight compute response (streaming SSE or accumulated JSON body) preserved across
-/// daemon `exec` so the next image takes over the engine request stream and finishes writing to
-/// the inherited client connection.
+/// Serde helper encoding `Option<Vec<u8>>` as MessagePack binary rather than an integer array.
+pub(crate) mod option_bytes {
+    use serde::{Deserialize as _, Deserializer, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(
+        value: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(bytes) => serializer.serialize_some(serde_bytes::Bytes::new(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<u8>>, D::Error> {
+        Option::<serde_bytes::ByteBuf>::deserialize(deserializer)
+            .map(|opt| opt.map(serde_bytes::ByteBuf::into_vec))
+    }
+}
+
+/// Serde helper encoding `Vec<Vec<u8>>` as MessagePack binary elements rather than nested arrays.
+mod vec_bytes {
+    use serde::ser::SerializeSeq as _;
+    use serde::{Deserialize as _, Deserializer, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(
+        value: &[Vec<u8>],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(value.len()))?;
+        for item in value {
+            seq.serialize_element(serde_bytes::Bytes::new(item))?;
+        }
+        seq.end()
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Vec<u8>>, D::Error> {
+        Vec::<serde_bytes::ByteBuf>::deserialize(deserializer).map(|items| {
+            items
+                .into_iter()
+                .map(serde_bytes::ByteBuf::into_vec)
+                .collect()
+        })
+    }
+}
+
+/// One in-flight compute response (streaming SSE or accumulated JSON body) preserved across the
+/// daemon's succession so the successor takes over the engine request stream and finishes
+/// writing to the inherited client connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StreamHandoff {
     pub(crate) conn_id: u64,
@@ -138,17 +157,20 @@ pub(crate) struct StreamHandoff {
     pub(crate) replica: usize,
     pub(crate) engine_request: u64,
     pub(crate) consumed: u64,
+    #[serde(default, with = "option_bytes")]
     pub(crate) record: Option<Vec<u8>>,
-    /// What the stream's events carry across the exec beside the stream and the record, for a
-    /// response of one choice.
+    /// What the stream's events carry across the succession beside the stream and the record,
+    /// for a response of one choice.
     #[serde(default)]
     pub(crate) continuity: crate::leader::migration::Continuity,
+    #[serde(with = "serde_bytes")]
     pub(crate) session: Vec<u8>,
     pub(crate) streamed: bool,
     pub(crate) return_logprobs: bool,
-    /// Prost-encoded `wire::TimedEvent`s already consumed from the engine before `exec` (for
-    /// non-streaming responses accumulating events or a lookahead event from logprob pairing).
-    #[serde(default)]
+    /// Prost-encoded `wire::TimedEvent`s already consumed from the engine before the boundary
+    /// (for non-streaming responses accumulating events or a lookahead event from logprob
+    /// pairing).
+    #[serde(default, with = "vec_bytes")]
     pub(crate) buffered_events: Vec<Vec<u8>>,
     /// Every choice of a response of several, in index order, each with its own engine stream;
     /// empty for a response of one, whose stream the fields above state.
@@ -156,22 +178,9 @@ pub(crate) struct StreamHandoff {
     pub(crate) choices: Vec<super::choices::ChoiceHandoff>,
 }
 
-/// Environment variable carrying the monotonic nanosecond timestamp right before `fexecve`, so
-/// the next image logs the exact kernel `fexecve` + startup latency (`exec_to_resume_ms`) without
-/// altering the serialized [`Handoff`] format.
-const EXEC_MONO_NS_ENV: &str = "HLSE_EXEC_MONO_NS";
-
-fn monotonic_ns() -> u64 {
-    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    u64::try_from(ts.tv_sec)
-        .unwrap_or(0)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(u64::try_from(ts.tv_nsec).unwrap_or(0))
-}
-
-/// Pauses active response streams during daemon `exec` once inbound accepts have drained and
-/// before outbound sockets flush; dropping the returned guard resumes paused streams if `exec`
-/// fails before replacing the process.
+/// Pauses active response streams at the succession's boundary once inbound accepts have drained
+/// and before outbound sockets flush; dropping the returned guard resumes paused streams if the
+/// successor does not serve.
 pub(crate) trait StreamPauser: Send + Sync {
     fn pause<'a>(
         self: Arc<Self>,
@@ -190,10 +199,10 @@ pub(crate) struct ExecContext {
     pub(crate) leader: Arc<Leader>,
     pub(crate) daemon: Arc<Mutex<Option<Daemon>>>,
     pub(crate) stated: Stated,
-    pub(crate) status_stop: CancellationToken,
 }
 
-/// Everything the next image restored from a handoff file, ready for the node loop to serve.
+/// Everything the successor restored from its predecessor's boundary, ready for the node loop to
+/// serve.
 pub(crate) struct Resumed {
     pub(crate) config: Config,
     pub(crate) stated: Stated,
@@ -210,12 +219,12 @@ pub(crate) struct Resumed {
     pub(crate) admin: Listener,
     pub(crate) command: crate::connections::command::Listener,
     pub(crate) next: Next,
-    pub(crate) refused: Option<String>,
     pub(crate) commanded: Option<OwnedFd>,
     pub(crate) previous: Option<Previous>,
 }
 
-/// Everything the next image restored from a member handoff file, ready to continue serving.
+/// Everything a member's successor restored from its predecessor's boundary, ready to continue
+/// serving.
 pub(crate) struct ResumedMember {
     pub(crate) config: Config,
     pub(crate) deployment: String,
@@ -227,7 +236,7 @@ pub(crate) struct ResumedMember {
     pub(crate) previous: Option<Previous>,
 }
 
-/// Which node role an in-place exec handoff restored.
+/// Which node role a succession restored.
 pub(crate) enum ResumedNode {
     Leader(Box<Resumed>),
     Member(Box<ResumedMember>),
@@ -243,10 +252,11 @@ pub(crate) struct MemberExecContext {
     pub(crate) state: supervision::MemberState,
 }
 
-/// The image that executed this one for a change, which this daemon executes again with every
-/// connection should the change not converge. While it is held the daemon greets every
-/// connection within the versions that image speaks too ([`supervision::Within`]), so the image
-/// takes each connection back; dropping it, once the change converged, widens the window again.
+/// The image whose daemon passed the deployment on to this one for a change, which this daemon
+/// passes it back to, in a successor of that image, should the change not converge. While it is
+/// held the daemon greets every connection within the versions that image speaks too
+/// ([`supervision::Within`]), so the image takes each connection back; dropping it, once the
+/// change converged, widens the window again.
 #[derive(Debug)]
 pub(crate) struct Previous {
     image: OwnedFd,
@@ -274,7 +284,7 @@ impl Previous {
     }
 
     /// Clones the held previous executable descriptor, sysroot, and build identity so a chained
-    /// daemon exec preserves the original rollback target and the supervisor can restart adopted
+    /// succession preserves the original rollback target and the supervisor can restart adopted
     /// engines of that build.
     pub(crate) fn clone_backup(&self) -> std::io::Result<supervision::PreviousImage> {
         Ok(supervision::PreviousImage {
@@ -284,21 +294,60 @@ impl Previous {
         })
     }
 
-    /// The image's descriptor, the sysroot it is executed with again, and the narrowed window,
-    /// which the caller keeps until the exec of the image either replaced this process or failed.
+    /// The image's descriptor, the sysroot its successor starts with, and the narrowed window,
+    /// which the caller keeps until a successor of the image either served or did not.
     pub(crate) fn into_parts(self) -> (OwnedFd, Option<Named>, supervision::Within) {
         (self.image, self.sysroot, self.within)
     }
 }
 
-/// What a member daemon's in-place exec hands the next image.
+/// What a daemon proposes to its successor before anything crosses: everything the successor
+/// checks it goes on with, so that one that would not refuses while the daemon serves on.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum Proposal {
+    Leader(LeaderProposal),
+    Member(MemberProposal),
+}
+
+/// A leader's proposal ([`Proposal`]).
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct LeaderProposal {
+    /// The format of the boundary's handoff ([`Handoff`]).
+    format: u32,
+    /// The versions of the engine interface this image speaks.
+    versions: service::Versions,
+    /// The versions the deployment's connections agreed on, which the successor must speak.
+    spoken: Vec<u32>,
+    /// The version of the storage protocol the node's claim agreed on.
+    storage: Option<u32>,
+    /// The configuration the successor serves with, printed.
+    config: String,
+    /// Each replica's configuration, printed.
+    replicas: Vec<String>,
+    /// The address the client listener this daemon hands over is bound at.
+    address: AdminConfig,
+}
+
+/// A member's proposal ([`Proposal`]).
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct MemberProposal {
+    /// The format of the boundary's handoff ([`MemberHandoff`]).
+    format: u32,
+    /// The versions of the engine interface this image speaks.
+    versions: service::Versions,
+    /// The version of the storage protocol the node's claim agreed on.
+    storage: Option<u32>,
+    /// The member's configuration, printed.
+    config: String,
+    /// The member's node in the deployment, which its storage server serves the node as.
+    host: String,
+}
+
+/// What a member daemon hands its successor at its boundary, beside the descriptors it names by
+/// their index in the boundary's frame.
 #[derive(Debug, Serialize, Deserialize)]
 struct MemberHandoff {
-    format: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    refused: Option<String>,
     deployment: String,
-    config: String,
     host: String,
     rank: u32,
     nodes: u32,
@@ -306,7 +355,6 @@ struct MemberHandoff {
     address: Option<std::net::IpAddr>,
     instance: PathBuf,
     versions: service::Versions,
-    storage: Option<u32>,
     service: ServiceHandoff,
     service_descriptors: Vec<usize>,
     command: Indexed<(ListenerHandoff, usize)>,
@@ -318,25 +366,23 @@ struct MemberHandoff {
     /// the resumed member supervisor matches adopted old-epoch relaunches to that image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_build: Option<String>,
-    descriptors: Vec<RawFd>,
 }
 
-/// What an exec hands the next image: the daemon's state, beside the descriptors it names by
-/// their index in [`Handoff::descriptors`].
+/// What a leader daemon hands its successor at its boundary, beside the descriptors it names by
+/// their index in the boundary's frame. The configuration it serves with is the proposal's
+/// ([`LeaderProposal`]), which the successor read before.
 #[derive(Debug, Serialize, Deserialize)]
 struct Handoff {
-    format: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    refused: Option<String>,
-    config: String,
-    serving: String,
     stated: Vec<String>,
     api_key: Option<String>,
     processes: String,
     instance: PathBuf,
     deployment: String,
     versions: service::Versions,
+    /// The versions the deployment's connections agreed on at the boundary, which the successor
+    /// checks again: a connection may have greeted since the proposal.
     spoken: Vec<u32>,
+    /// The version of the storage protocol the node's claim agreed on at the boundary.
     storage: Option<u32>,
     requests: Indexed<String>,
     replicas: Vec<ReplicaHandoff>,
@@ -344,8 +390,6 @@ struct Handoff {
     service: ServiceHandoff,
     service_descriptors: Vec<usize>,
     listener: Indexed<(ListenerHandoff, usize)>,
-    #[serde(default)]
-    address: AdminConfig,
     admin: Indexed<(ListenerHandoff, usize)>,
     command: Indexed<(ListenerHandoff, usize)>,
     commanded: Option<usize>,
@@ -354,21 +398,19 @@ struct Handoff {
     /// `connections.connections`. Buffered socket payloads live exclusively in the inherited
     /// `rx_memfd` and `tx_memfd` files rather than being duplicated in `connections.machine`.
     connection_fds: Vec<[usize; 3]>,
-    #[serde(default)]
     streams: Vec<StreamHandoff>,
-    /// The leader's job records, in creation order; an image that writes none hands over none.
+    /// The leader's job records, in creation order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     jobs: Vec<JobHandoff>,
     then: Option<Change>,
-    /// The submission the next image reads and applies ([`Next::Apply`]); an image that writes
-    /// none hands over a revision it began, in `then`, or nothing to converge.
+    /// The submission the successor reads and applies ([`Next::Apply`]); a handoff that states
+    /// none hands over a revision this daemon began, in `then`, or nothing to converge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     submitted: Option<Submitted>,
     admissions_paused: bool,
     previous: Option<usize>,
-    /// What the environment of the image that wrote the handoff states of the sysroot, which an
-    /// exec of that image again restores; absent from a handoff an image that kept no sysroot
-    /// of its own wrote, whose next images keep the environment as it is.
+    /// What the environment of this daemon's image states of the sysroot, which a successor of
+    /// that image again restores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sysroot: Option<Named>,
     /// The `compile::sysroot::engine_build()` identity of the `previous` executable, carried so
@@ -376,22 +418,21 @@ struct Handoff {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_build: Option<String>,
     /// Monotonic high-water mark of every epoch number issued or observed by this deployment,
-    /// preserved across daemon `exec` so rolled-back/discarded epoch numbers are never reused.
-    #[serde(default)]
+    /// so rolled-back/discarded epoch numbers are never reused.
     highest_epoch: u64,
-    /// Every launch the leader's updater knows ([`Updater::launch_records`]), so the next
-    /// image's retention of a closed epoch still proves the engines this image saw end.
+    /// Every launch the leader's updater knows ([`Updater::launch_records`]), so the successor's
+    /// retention of a closed epoch still proves the engines this daemon saw end.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     launches: Vec<LaunchRecord>,
-    descriptors: Vec<RawFd>,
 }
 
-/// One job record as an exec hands it over ([`crate::leader::jobs::SavedJob`]): the record, the
+/// One job record as a boundary hands it over ([`crate::leader::jobs::SavedJob`]): the record, the
 /// media it holds by the index of its shared memory's descriptor, and where a running job's
 /// stream stopped.
 #[derive(Debug, Serialize, Deserialize)]
 struct JobHandoff {
     /// The record, as the request interface's `JobRecord` message.
+    #[serde(with = "serde_bytes")]
     record: Vec<u8>,
     #[serde(default)]
     media: Option<MediaHandoff>,
@@ -409,7 +450,7 @@ struct MediaHandoff {
     length: u64,
 }
 
-/// The job records `kept` as the next image reads them, each medium's shared memory passed by a
+/// The job records `kept` as the successor reads them, each medium's shared memory passed by a
 /// descriptor of its own in `descriptors`: the descriptor the medium maps, or, for bytes no
 /// descriptor holds, a sealed copy of them.
 fn hand_jobs(
@@ -432,7 +473,7 @@ fn hand_jobs(
                                 .try_clone_to_owned()
                         }),
                     }
-                    .context("passing a job's media to the next image")?;
+                    .context("passing a job's media to the successor")?;
                     Some(MediaHandoff {
                         content_type: media.content_type,
                         at: descriptors.push(descriptor),
@@ -451,7 +492,7 @@ fn hand_jobs(
         .collect()
 }
 
-/// The job records `handed` as the previous image kept them, each medium mapped from its
+/// The job records `handed` as the predecessor kept them, each medium mapped from its
 /// descriptor in `taken`.
 fn taken_jobs(
     handed: Vec<JobHandoff>,
@@ -484,7 +525,7 @@ fn taken_jobs(
         .collect()
 }
 
-/// Resumes the jobs an exec's pause stopped when the exec does not replace this image.
+/// Resumes the jobs a boundary's pause stopped when the successor does not serve.
 pub(crate) struct JobsPaused(Option<Arc<Leader>>);
 
 impl JobsPaused {
@@ -512,6 +553,8 @@ struct Indexed<T> {
     at: usize,
 }
 
+/// The descriptors a boundary hands over, by their index in the handoff, each taken back when
+/// the successor does not serve.
 #[derive(Default)]
 struct Descriptors(Vec<Option<OwnedFd>>);
 
@@ -528,16 +571,24 @@ impl Descriptors {
             .collect()
     }
 
-    /// The descriptor at `index`, taken back when the exec did not happen: closed on the next
-    /// exec again unless that exec names it.
+    /// The descriptor at `index`, taken back when the successor did not serve.
     fn take(&mut self, index: usize) -> Option<OwnedFd> {
-        let descriptor = self.0.get_mut(index).and_then(Option::take)?;
-        let _ = rustix::io::fcntl_setfd(&descriptor, rustix::io::FdFlags::CLOEXEC);
-        Some(descriptor)
+        self.0.get_mut(index).and_then(Option::take)
     }
 
-    fn iter(&self) -> impl Iterator<Item = &OwnedFd> {
-        self.0.iter().flatten()
+    /// Every descriptor in index order, as the boundary's frame carries them. Each index holds
+    /// one until the successor's answer.
+    fn borrowed(&self) -> anyhow::Result<Vec<BorrowedFd<'_>>> {
+        self.0
+            .iter()
+            .enumerate()
+            .map(|(index, descriptor)| {
+                descriptor
+                    .as_ref()
+                    .map(AsFd::as_fd)
+                    .with_context(|| format!("the boundary's descriptor {index} was taken"))
+            })
+            .collect()
     }
 }
 
@@ -548,20 +599,25 @@ fn take(taken: &mut [Option<OwnedFd>], index: usize) -> anyhow::Result<OwnedFd> 
         .with_context(|| format!("the handoff lacks its descriptor {index}"))
 }
 
-/// Executes `target`'s image in place with the deployment captured in `ctx`.
+/// Passes the deployment captured in `ctx` on to a successor process of `target`'s image, and
+/// ends this process once the successor serves it.
 ///
-/// Everything the exec hands over is given back to this image when the exec does not replace
-/// it, in the reverse order it was taken: the engines' control connections and the daemon's
-/// service (whose thread goes on from its handoff), then the connections ([`crate::connections::Held`]),
-/// the paused responses (which go on in this image), accept driving, the listeners' intake, and
-/// the leader's admissions; so a failed exec leaves every engine supervised and every client
-/// served.
+/// The successor first checks the proposal ([`LeaderProposal`]) and takes the storage server over
+/// while the deployment serves ([`succession`]). Then the deployment stops at a boundary, and its
+/// state crosses: everything handed over is given back to this daemon when the successor does
+/// not serve, in the reverse order it was taken: the storage server, the engines' control
+/// connections and the daemon's service (whose thread goes on from its handoff), then the
+/// connections ([`crate::connections::Held`]), the paused responses (which go on in this
+/// daemon), accept driving, the listeners' intake, and the leader's admissions; so a succession
+/// that does not happen leaves every engine supervised and every client served.
 ///
-/// The target's `sysroot` states the sysroot the next image serves with, as its environment's
-/// `HLSE_SYSROOT` names it ([`Named`]): the command's for a submission, the image's own for an
-/// exec of an image again; `None` keeps this image's environment. An image its `reading` asks to
-/// confirm that it reads the handoff and that does not is not executed ([`Reading::Confirmed`]):
-/// this image executes itself again with the handoff, refused, and goes on serving.
+/// The target's `sysroot` states the sysroot the successor serves with, as its environment's
+/// `HLSE_SYSROOT` names it ([`Named`]): the command's for a submission, the image's own for a
+/// successor of an image again; `None` keeps this process's environment.
+///
+/// # Errors
+///
+/// Why the successor did not serve; this daemon serves on.
 pub(crate) async fn exec(
     ctx: ExecContext,
     config: Option<Config>,
@@ -573,7 +629,6 @@ pub(crate) async fn exec(
     let Target {
         image,
         sysroot,
-        reading,
         members,
     } = target;
     let (then, submitted) = match next {
@@ -591,15 +646,62 @@ pub(crate) async fn exec(
         leader,
         daemon,
         stated,
-        status_stop,
     } = ctx;
 
-    // Stop the background status sampler OS thread before `fexecve` so it does not initiate new
-    // process-socket probes or delay kernel `de_thread`.
-    status_stop.cancel();
+    // What the successor would go on with, which it checks while the deployment serves.
+    let own_sysroot = Named::of_process()?;
+    let engines = leader.engine_handoff()?;
+    let serving = engines[0].config.clone();
+    let node = crate::config::leader_host(&serving);
+    let options = config.unwrap_or_else(|| serving.clone());
+    let proposal = Proposal::Leader(LeaderProposal {
+        format: FORMATS.newest(),
+        versions: proto::ENGINE_INTERFACE,
+        spoken: spoken_versions(&daemon, &engines),
+        storage: storage_version(&daemon),
+        config: crate::config::printed(&options)?,
+        replicas: engines
+            .iter()
+            .map(|replica| crate::config::printed(&replica.config))
+            .collect::<anyhow::Result<Vec<_>>>()?,
+        address,
+    });
+    let began = std::time::Instant::now();
+    let mut successor = {
+        let daemon = Arc::clone(&daemon);
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Successor> {
+            let mut successor = Successor::start(&image, sysroot.as_ref())?;
+            successor.propose(proposal)?;
+            let told = successor.hand_storage(|channel| {
+                service::lock(&daemon)
+                    .as_ref()
+                    .context("the daemon's service is not running")?
+                    .hand_storage(channel)
+            })?;
+            if let Some(told) = told {
+                let handing = std::time::Instant::now();
+                successor.storage_handed(told.recv())?;
+                info!(
+                    elapsed_ms = handing.elapsed().as_millis() as u64,
+                    "the storage server passed itself on while the deployment served"
+                );
+            }
+            Ok(successor)
+        })
+        .await
+        .context("starting the successor panicked")??
+    };
+    info!(
+        elapsed_ms = began.elapsed().as_millis() as u64,
+        "the successor accepted the deployment: it stops at a boundary"
+    );
+
+    // From here on the storage server may serve in the successor: a succession that stops before
+    // the boundary leaves takes it back first ([`abandon`]).
+    let stopped = std::time::Instant::now();
     let _quiet = leader.quiesce().await;
     leader.end_standbys().await;
-    // From here on a client that connects waits in a listener's backlog for the next image, and
+    // From here on a client that connects waits in a listener's backlog for the successor, and
     // no new `drive_accept` cycles begin while in-flight `HandleBytes` calls finish so
     // `Connections::accept_flight` is empty and every accepted compute request is registered.
     let _accepting = connections.stop_accepting().await;
@@ -611,56 +713,50 @@ pub(crate) async fn exec(
     // Then the drivers of the running jobs, whose records go over with their streams.
     let jobs = leader.jobs().save().await;
     let _jobs_paused = JobsPaused::new(Arc::clone(&leader));
+    let pause_ms = stopped.elapsed().as_secs_f64() * 1e3;
 
     // What can fail without having handed anything over.
-    let own_sysroot = Named::of_process()?;
-    let engines = leader.engine_handoff()?;
-    let serving = engines[0].config.clone();
-    let options = config.unwrap_or_else(|| serving.clone());
-    let processes = service::lock(&daemon)
-        .as_ref()
-        .and_then(Daemon::address)
-        .context("this daemon serves no process socket")?
-        .to_owned();
-    let spoken = service::lock(&daemon)
-        .as_ref()
-        .map(Daemon::spoken)
-        .unwrap_or_default();
-    let versions: std::collections::BTreeSet<u32> = spoken
-        .engine
-        .iter()
-        .copied()
-        .chain(engines.iter().flat_map(|replica| {
-            replica
-                .client
-                .as_ref()
-                .into_iter()
-                .flat_map(|client| client.interfaces().collect::<Vec<_>>())
-        }))
-        .collect();
-    let control = leader
-        .control()
-        .context("this leader starts no engine of its own")?;
-    let config_printed = crate::config::printed(&options)?;
-    let serving_printed = crate::config::printed(&serving)?;
-    let replica_configs = engines
-        .iter()
-        .map(|replica| crate::config::printed(&replica.config))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let requests_descriptor = control.duplicate_requests()?;
-    info!(
-        image = image.as_raw_fd(),
-        "the daemon executes its next image: the deployment stops at a boundary"
-    );
+    let prepared = (|| {
+        let engines = leader.engine_handoff()?;
+        let processes = service::lock(&daemon)
+            .as_ref()
+            .and_then(Daemon::address)
+            .context("this daemon serves no process socket")?
+            .to_owned();
+        let control = leader
+            .control()
+            .context("this leader starts no engine of its own")?;
+        let replica_configs = engines
+            .iter()
+            .map(|replica| crate::config::printed(&replica.config))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let requests_descriptor = control.duplicate_requests()?;
+        anyhow::Ok((
+            engines,
+            processes,
+            control,
+            replica_configs,
+            requests_descriptor,
+        ))
+    })();
+    let (engines, processes, control, replica_configs, requests_descriptor) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return Err(abandon(successor, &daemon, &node, error)),
+    };
     if let Members::RollBack(shutdown) = &members {
         crate::node::serve::roll_back_members(&daemon, None, shutdown).await;
     }
 
+    let t_connections = std::time::Instant::now();
     let mut descriptors = Descriptors::default();
-    let (connections_handoff, conn_fd_triples, _held) = connections
-        .hand_over()
-        .await
-        .context("handing over live connections and shared-memory buffers")?;
+    let (connections_handoff, conn_fd_triples, _held) = match connections.hand_over().await {
+        Ok(handed) => handed,
+        Err(error) => {
+            let error = anyhow::Error::new(error)
+                .context("handing over live connections and shared-memory buffers");
+            return Err(abandon(successor, &daemon, &node, error));
+        }
+    };
     let connection_fds: Vec<[usize; 3]> = conn_fd_triples
         .into_iter()
         .map(|(sock, rx, tx)| {
@@ -671,12 +767,20 @@ pub(crate) async fn exec(
             ]
         })
         .collect();
-    let jobs = hand_jobs(jobs, &mut descriptors)?;
+    let jobs = match hand_jobs(jobs, &mut descriptors) {
+        Ok(jobs) => jobs,
+        Err(error) => return Err(abandon(successor, &daemon, &node, error)),
+    };
 
-    // The engines' control connections: each is given back to its client unless the exec
-    // replaces the image.
-    let (replicas, controlled) = hand_controls(&engines, replica_configs, &mut descriptors)?;
+    // The engines' control connections: each is given back to its client unless the successor
+    // serves.
+    let (replicas, controlled) = match hand_controls(&engines, replica_configs, &mut descriptors) {
+        Ok(handed) => handed,
+        Err(error) => return Err(abandon(successor, &daemon, &node, error)),
+    };
+    let connections_ms = t_connections.elapsed().as_secs_f64() * 1e3;
 
+    let t_service = std::time::Instant::now();
     let service_handover = service::lock(&daemon)
         .as_mut()
         .context("the daemon's service is not running")
@@ -685,9 +789,10 @@ pub(crate) async fn exec(
         Ok(handed) => handed,
         Err(error) => {
             give_back_controls(&mut descriptors, &replicas, controlled);
-            return Err(error);
+            return Err(abandon(successor, &daemon, &node, error));
         }
     };
+    let service_ms = t_service.elapsed().as_secs_f64() * 1e3;
     let service_descriptors = descriptors.extend(service_descriptors);
     let [client, admin, command] = listeners;
     let mut listener = |(handoff, fds): (ListenerHandoff, Vec<OwnedFd>)| {
@@ -711,20 +816,15 @@ pub(crate) async fn exec(
         Some(prev) => (Some(descriptors.push(prev.image)), prev.sysroot, prev.build),
         None => (None, None, None),
     };
-    let mut handoff = Handoff {
-        format: FORMATS.newest(),
-        refused: None,
-        config: config_printed,
-        serving: serving_printed,
+    let handoff = Handoff {
         stated: stated.paths(),
         api_key: options.server_config.api_key.clone(),
         processes,
         instance,
-        address,
         deployment,
         versions: proto::ENGINE_INTERFACE,
-        spoken: versions.into_iter().collect(),
-        storage: spoken.storage,
+        spoken: spoken_versions(&daemon, &engines),
+        storage: storage_version(&daemon),
         requests,
         replicas,
         adapters: leader.adapters_snapshot(),
@@ -746,37 +846,134 @@ pub(crate) async fn exec(
         previous_build,
         highest_epoch: leader.epochs().highest_epoch(),
         launches: leader.updater().launch_records(),
-        descriptors: Vec::new(),
     };
-    // The engines dial the request socket again once the next image runs; the dial waits in its
-    // backlog until the image accepts it.
+    // The engines dial the request socket again once the successor goes on; the dial waits in
+    // its backlog until the successor accepts it.
     for replica in &engines {
         if let Some(client) = &replica.client {
             client.attach(&handoff.requests.value);
         }
     }
-    let error = execute(
-        &mut handoff,
-        &descriptors,
-        &image,
-        reading,
-        sysroot.as_ref(),
-    );
-
-    // The exec did not replace this image: it goes on with what it handed over.
-    take_back(&daemon, &serving, handoff, &mut descriptors, controlled);
-    Err(error)
+    let t_encode = std::time::Instant::now();
+    let mut handoff_bytes = 0usize;
+    let mut encode_ms = 0.0_f64;
+    let mut cross_ms = 0.0_f64;
+    let crossed = service::msgpack::encode(&handoff)
+        .context("encoding the handoff")
+        .and_then(|encoded| {
+            handoff_bytes = encoded.len();
+            encode_ms = t_encode.elapsed().as_secs_f64() * 1e3;
+            Ok((encoded, descriptors.borrowed()?))
+        })
+        .map_err(|error| Refusal {
+            error,
+            storage: None,
+        })
+        .and_then(|(encoded, borrowed)| {
+            let t_cross = std::time::Instant::now();
+            let result = successor.cross(encoded, &borrowed, &node);
+            cross_ms = t_cross.elapsed().as_secs_f64() * 1e3;
+            result
+        });
+    match crossed {
+        Ok(()) => {
+            info!(
+                boundary_ms = stopped.elapsed().as_millis() as u64,
+                pause_ms,
+                connections_ms,
+                service_ms,
+                encode_ms,
+                cross_ms,
+                handoff_bytes,
+                "the successor serves the deployment"
+            );
+            if let Err(error) = successor.pass() {
+                warn!("the successor serves, not as the shell's serving process: {error:#}");
+            }
+            succession::end(0)
+        }
+        Err(Refusal { error, storage }) => {
+            // A boundary that never left leaves the storage server in the successor, which gives
+            // it back once told this daemon goes on.
+            let storage = storage.map(|s| *s).or_else(|| successor.abandon(&node));
+            take_back(
+                &daemon,
+                &serving,
+                handoff,
+                &mut descriptors,
+                controlled,
+                storage,
+            );
+            Err(error)
+        }
+    }
 }
 
-/// Takes back, after an exec that did not replace this image, what it handed over in `handoff`:
-/// the engines' control connections (`controlled`) and the daemon's service, whose thread goes on
-/// from its handoff on the host `serving` names. A service that cannot go on is logged.
+/// The versions of the engine interface the deployment's connections agreed on: those the
+/// daemon's service keeps (`Daemon::spoken`) and those of `engines`' request links.
+fn spoken_versions(
+    daemon: &Mutex<Option<Daemon>>,
+    engines: &[crate::leader::replica::EngineHandoff],
+) -> Vec<u32> {
+    let spoken = service::lock(daemon)
+        .as_ref()
+        .map(Daemon::spoken)
+        .unwrap_or_default();
+    let versions: std::collections::BTreeSet<u32> = spoken
+        .engine
+        .iter()
+        .copied()
+        .chain(engines.iter().flat_map(|replica| {
+            replica
+                .client
+                .as_ref()
+                .into_iter()
+                .flat_map(|client| client.interfaces().collect::<Vec<_>>())
+        }))
+        .collect();
+    versions.into_iter().collect()
+}
+
+/// The version of the storage protocol the node's claim agreed on.
+fn storage_version(daemon: &Mutex<Option<Daemon>>) -> Option<u32> {
+    service::lock(daemon)
+        .as_ref()
+        .map(Daemon::spoken)
+        .unwrap_or_default()
+        .storage
+}
+
+/// Stops a succession before its boundary left, for `error`: the successor gives back the
+/// storage server it took over, as the node `node`'s, which the daemon's service goes on with.
+fn abandon(
+    successor: Successor,
+    daemon: &Mutex<Option<Daemon>>,
+    node: &str,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    warn!("the succession stops before its boundary: {error:#}");
+    if let Some(storage) = successor.abandon(node) {
+        match service::lock(daemon).as_ref() {
+            Some(daemon) => daemon.take_storage_back(storage),
+            None => {
+                warn!("the daemon's service does not run: the storage server handed back stops")
+            }
+        }
+    }
+    error
+}
+
+/// Takes back, after a successor that did not serve, what the boundary handed over in
+/// `handoff`: the engines' control connections (`controlled`) and the daemon's service, whose
+/// thread goes on from its handoff on the host `serving` names with `storage`, the storage
+/// server the successor handed back. A service that cannot go on is logged.
 fn take_back(
     daemon: &Mutex<Option<Daemon>>,
     serving: &Config,
     handoff: Handoff,
     descriptors: &mut Descriptors,
     controlled: Controlled,
+    storage: Option<storage_server::Storage>,
 ) {
     let Handoff {
         service,
@@ -792,13 +989,13 @@ fn take_back(
         .collect();
     let host = crate::config::leader_host(serving);
     let taken_back = match (service::lock(daemon).as_mut(), service_fds) {
-        (Some(daemon), Some(fds)) => daemon.take_back(host, service, fds),
+        (Some(daemon), Some(fds)) => daemon.take_back(host, service, fds, storage),
         _ => Err(anyhow::anyhow!(
             "the daemon's service handoff lacks its descriptors"
         )),
     };
     if let Err(again) = taken_back {
-        warn!("the daemon's service did not go on after the exec failed: {again:#}");
+        warn!("the daemon's service did not go on after its successor did not serve: {again:#}");
     }
 }
 
@@ -937,62 +1134,22 @@ fn give_back_control(
     }
 }
 
-/// Executes `image` with `handoff` in an environment that states `sysroot` ([`environment`]),
-/// once it confirmed it reads the handoff when `reading` asks it to; then this daemon's own image
-/// in its own environment when `image` was not executed, with the refusal stated, so the image
-/// that wrote the handoff goes on with it; returns why neither replaced the process.
-fn execute(
-    handoff: &mut Handoff,
-    descriptors: &Descriptors,
-    image: &OwnedFd,
-    reading: Reading,
-    sysroot: Option<&Named>,
-) -> anyhow::Error {
-    handoff.descriptors = descriptors
-        .0
-        .iter()
-        .map(|descriptor| descriptor.as_ref().map_or(-1, AsRawFd::as_raw_fd))
-        .collect();
-    let executed = service::msgpack::encode(&*handoff)
-        .context("encoding the handoff")
-        .and_then(|encoded| {
-            if reading == Reading::Confirmed {
-                confirm(&encoded, image, sysroot)?;
-            }
-            exec_bytes(&encoded, descriptors, image, sysroot)
-        });
-    let error = match executed {
-        Ok(never) => match never {},
-        Err(error) => error,
-    };
-    warn!("executing the next image failed: {error:#}");
-    handoff.refused = Some(format!("{error:#}"));
-    // This image again, from a resident copy as every exec runs ([`service::image::resident`]).
-    let own = match service::image::resident_running() {
-        Ok(own) => own,
-        Err(own) => return anyhow::Error::new(own).context(error),
-    };
-    match exec_with(handoff, descriptors, &own, None) {
-        Ok(never) => match never {},
-        Err(again) => again.context(error),
-    }
-}
-
-/// Returned when [`exec_member`] does not replace the running process image.
+/// Returned when [`exec_member`] did not pass the member on.
 pub(crate) struct MemberExecFailure {
     pub(crate) state: Option<supervision::MemberState>,
     pub(crate) command: crate::connections::command::Listener,
     pub(crate) error: anyhow::Error,
 }
 
-/// Executes `image` for a member daemon in place, preserving its Storage Server, GPU claims,
-/// supervised engines, leader connection, and command listener. On a pre-handoff failure returns
-/// `state: Some(...)` so the member can reply and keep serving untouched.
+/// Passes a member daemon on to a successor process of `image`, preserving its storage server,
+/// GPU claims, supervised engines, leader connection and command listener, and ends this
+/// process once the successor serves; the successor answers the leader's exec `exec_id`. A
+/// member that does not pass on returns `state: Some(...)`, with everything it held, so it
+/// replies and keeps serving untouched.
 pub(crate) fn exec_member(
     ctx: MemberExecContext,
     exec_id: u64,
     image: OwnedFd,
-    reading: Reading,
     sysroot: Option<Named>,
     previous: Option<supervision::PreviousImage>,
 ) -> Result<std::convert::Infallible, Box<MemberExecFailure>> {
@@ -1002,8 +1159,15 @@ pub(crate) fn exec_member(
         identity,
         instance,
         mut command,
-        state,
+        mut state,
     } = ctx;
+    let failed = |state, command, error| {
+        Err(Box::new(MemberExecFailure {
+            state: Some(state),
+            command,
+            error,
+        }))
+    };
     let (previous, previous_sysroot, previous_build) = match previous {
         Some(supervision::PreviousImage {
             image: fd,
@@ -1016,43 +1180,73 @@ pub(crate) fn exec_member(
             build,
         }) => match Named::of_process() {
             Ok(saved) => (Some(fd), Some(saved), build),
-            Err(error) => {
-                return Err(Box::new(MemberExecFailure {
-                    state: Some(state),
-                    command,
-                    error,
-                }));
-            }
+            Err(error) => return failed(state, command, error),
         },
         None => (None, None, None),
     };
     let config_printed = match crate::config::printed(&config) {
         Ok(printed) => printed,
-        Err(error) => {
-            return Err(Box::new(MemberExecFailure {
-                state: Some(state),
-                command,
-                error,
-            }));
+        Err(error) => return failed(state, command, error),
+    };
+    let node = identity.host.clone();
+    let proposal = Proposal::Member(MemberProposal {
+        format: FORMATS.newest(),
+        versions: proto::ENGINE_INTERFACE,
+        storage: state.storage_version(),
+        config: config_printed,
+        host: node.clone(),
+    });
+    let started = Successor::start(&image, sysroot.as_ref()).and_then(|mut successor| {
+        successor.propose(proposal)?;
+        Ok(successor)
+    });
+    let mut successor = match started {
+        Ok(successor) => successor,
+        Err(error) => return failed(state, command, error),
+    };
+
+    // The storage server passes itself on while the member's lease goes on: its service loop
+    // has ended for the exec.
+    let told = successor.hand_storage(|channel| state.local.claims.hand_storage(channel));
+    let handed = match told {
+        Ok(Some(told)) => successor.storage_handed(state.beating(move || told.recv())),
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = handed {
+        return failed(state, command, error);
+    }
+    // From here on the storage server may serve in the successor: a member that stops before the
+    // boundary left takes it back first.
+    let abandon = |successor: Successor, state: &mut supervision::MemberState| {
+        if let Some(storage) = successor.abandon(&node) {
+            state.local.claims.take_storage_back(storage);
         }
     };
+
     let (cmd_handoff, cmd_fds) = match command.hand_over() {
         Ok(handed) => handed,
         Err(error) => {
-            return Err(Box::new(MemberExecFailure {
-                state: Some(state),
-                command,
-                error: anyhow::Error::new(error)
-                    .context("handing over the member command listener"),
-            }));
+            abandon(successor, &mut state);
+            let error =
+                anyhow::Error::new(error).context("handing over the member command listener");
+            return failed(state, command, error);
         }
     };
-    let storage = state.storage_version();
     let (service, service_fds) = match state.hand_over() {
         Ok(handed) => handed,
         Err(failure) => {
+            // A service that handed nothing over is given back the storage server; one whose
+            // leader connection failed after its local part crossed holds nothing to go on with.
+            let storage = successor.abandon(&node);
+            let state = failure.state.map(|mut state| {
+                if let Some(storage) = storage {
+                    state.local.claims.take_storage_back(storage);
+                }
+                *state
+            });
             return Err(Box::new(MemberExecFailure {
-                state: failure.state.map(|s| *s),
+                state,
                 command,
                 error: failure.error,
             }));
@@ -1066,11 +1260,8 @@ pub(crate) fn exec_member(
     };
     descriptors.extend(cmd_fds);
     let previous = previous.map(|fd| descriptors.push(fd));
-    let mut handoff = MemberHandoff {
-        format: FORMATS.newest(),
-        refused: None,
+    let handoff = MemberHandoff {
         deployment,
-        config: config_printed,
         host: identity.host.clone(),
         rank: identity.rank,
         nodes: identity.nodes,
@@ -1078,7 +1269,6 @@ pub(crate) fn exec_member(
         address: identity.address,
         instance,
         versions: proto::ENGINE_INTERFACE,
-        storage,
         service,
         service_descriptors,
         command: command_at,
@@ -1086,16 +1276,34 @@ pub(crate) fn exec_member(
         previous,
         sysroot: previous_sysroot,
         previous_build,
-        descriptors: Vec::new(),
     };
-    let error = execute_member(
-        &mut handoff,
-        &descriptors,
-        &image,
-        reading,
-        sysroot.as_ref(),
-    );
-    // Both target exec and self-fallback failed: restore the member service in-process if possible.
+    let stopped = std::time::Instant::now();
+    let crossed = service::msgpack::encode(&handoff)
+        .context("encoding the member handoff")
+        .and_then(|encoded| Ok((encoded, descriptors.borrowed()?)))
+        .map_err(|error| Refusal {
+            error,
+            storage: None,
+        })
+        .and_then(|(encoded, borrowed)| successor.cross(encoded, &borrowed, &node));
+    let (error, storage) = match crossed {
+        Ok(()) => {
+            info!(
+                exec_id,
+                boundary_ms = stopped.elapsed().as_millis() as u64,
+                "the member's successor serves"
+            );
+            if let Err(error) = successor.pass() {
+                warn!("the successor serves, not as the shell's serving process: {error:#}");
+            }
+            succession::end(0)
+        }
+        Err(Refusal { error, storage }) => (
+            error,
+            storage.map(|s| *s).or_else(|| successor.abandon(&node)),
+        ),
+    };
+    // The successor did not serve: the member's service goes on from its own handoff.
     let service_fds: Option<Vec<OwnedFd>> = handoff
         .service_descriptors
         .iter()
@@ -1103,86 +1311,20 @@ pub(crate) fn exec_member(
         .collect();
     let restored = service_fds
         .context("the member service handoff lacks its descriptors")
-        .and_then(|fds| supervision::MemberState::adopt(identity.host, handoff.service, fds, None));
+        .and_then(|fds| {
+            supervision::MemberState::adopt(identity.host, handoff.service, fds, storage, None)
+        });
     match restored {
-        Ok(state) => Err(Box::new(MemberExecFailure {
-            state: Some(state),
-            command,
-            error,
-        })),
+        Ok(state) => failed(state, command, error),
         Err(restore_err) => Err(Box::new(MemberExecFailure {
             state: None,
             command,
-            error: restore_err.context(format!("member exec failed ({error:#})")),
+            error: restore_err.context(format!("the member's successor did not serve ({error:#})")),
         })),
     }
 }
 
-/// As [`execute`], for a member's handoff.
-fn execute_member(
-    handoff: &mut MemberHandoff,
-    descriptors: &Descriptors,
-    image: &OwnedFd,
-    reading: Reading,
-    sysroot: Option<&Named>,
-) -> anyhow::Error {
-    handoff.descriptors = descriptors
-        .0
-        .iter()
-        .map(|descriptor| descriptor.as_ref().map_or(-1, AsRawFd::as_raw_fd))
-        .collect();
-    let executed = encode_member(handoff).and_then(|encoded| {
-        if reading == Reading::Confirmed {
-            confirm(&encoded, image, sysroot)?;
-        }
-        exec_bytes(&encoded, descriptors, image, sysroot)
-    });
-    let error = match executed {
-        Ok(never) => match never {},
-        Err(error) => error,
-    };
-    warn!("executing the member's next image failed: {error:#}");
-    handoff.refused = Some(format!("{error:#}"));
-    // This image again, from a resident copy as every exec runs ([`service::image::resident`]).
-    let own = match service::image::resident_running() {
-        Ok(own) => own,
-        Err(own) => return anyhow::Error::new(own).context(error),
-    };
-    match exec_member_with(handoff, descriptors, &own, None) {
-        Ok(never) => match never {},
-        Err(again) => again.context(error),
-    }
-}
-
-fn exec_member_with(
-    handoff: &MemberHandoff,
-    descriptors: &Descriptors,
-    image: &OwnedFd,
-    sysroot: Option<&Named>,
-) -> anyhow::Result<std::convert::Infallible> {
-    exec_bytes(&encode_member(handoff)?, descriptors, image, sysroot)
-}
-
-/// The bytes of a member's handoff: [`MEMBER_HANDOFF_MAGIC`], then the handoff.
-fn encode_member(handoff: &MemberHandoff) -> anyhow::Result<Vec<u8>> {
-    let payload = service::msgpack::encode(handoff).context("encoding the member handoff")?;
-    let mut encoded = Vec::with_capacity(MEMBER_HANDOFF_MAGIC.len() + payload.len());
-    encoded.extend_from_slice(MEMBER_HANDOFF_MAGIC);
-    encoded.extend_from_slice(&payload);
-    Ok(encoded)
-}
-
-fn exec_with(
-    handoff: &Handoff,
-    descriptors: &Descriptors,
-    image: &OwnedFd,
-    sysroot: Option<&Named>,
-) -> anyhow::Result<std::convert::Infallible> {
-    let encoded = service::msgpack::encode(handoff).context("encoding the handoff")?;
-    exec_bytes(&encoded, descriptors, image, sysroot)
-}
-
-/// The program name an exec of `image` gives the next image (its `argv[0]`): the path `image`
+/// The program name a successor of `image` is started with (its `argv[0]`): the path `image`
 /// was installed at, as the kernel states it for the descriptor, also for a copy of the image
 /// resident in memory ([`service::image::installed_path_of`]). A process listing then names the
 /// executable that runs, not the one the process was first started from.
@@ -1191,82 +1333,15 @@ fn exec_with(
 ///
 /// The kernel states no path for the descriptor.
 fn image_name(image: &OwnedFd) -> anyhow::Result<std::ffi::OsString> {
-    let link = format!("/proc/self/fd/{}", image.as_raw_fd());
+    let link = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(image));
     let path = std::fs::read_link(&link).with_context(|| format!("reading {link}"))?;
     Ok(service::image::installed_path_of(&path).into_os_string())
 }
 
-fn exec_bytes(
-    encoded: &[u8],
-    descriptors: &Descriptors,
-    image: &OwnedFd,
-    sysroot: Option<&Named>,
-) -> anyhow::Result<std::convert::Infallible> {
-    let mut file =
-        proto::shared_memory::anonymous(encoded.len()).context("creating the handoff's file")?;
-    file.write_all(encoded).context("writing the handoff")?;
-    file.rewind().context("writing the handoff")?;
-    let file = OwnedFd::from(file);
-    // The next image goes on under this process's supervisor shell: it keeps the shell's link and
-    // the lifeline's read end, which the shell's variable names to it. No request to the shell is
-    // in flight from here until the exec.
-    let shell = service::shell::get()
-        .ok()
-        .map(service::shell::Shell::exec_inheritance);
-    let mut inherited = CloexecGuard::new();
-    let kept = descriptors
-        .iter()
-        .chain(std::iter::once(&file))
-        .map(AsFd::as_fd)
-        .chain(
-            shell
-                .iter()
-                .flat_map(service::shell::Inheritance::descriptors),
-        );
-    for descriptor in kept {
-        inherited
-            .inherit(descriptor)
-            .context("keeping a descriptor across the exec")?;
-    }
-    let mut arguments = vec![image_name(image)?];
-    arguments.extend(service::logging::arguments().into_iter().map(Into::into));
-    arguments.extend(
-        [
-            "serve".to_owned(),
-            format!("--{OPTION}"),
-            file.as_raw_fd().to_string(),
-        ]
-        .map(Into::into),
-    );
-    let arguments = c_strings(arguments.iter().map(std::ffi::OsString::as_os_str))?;
-    let mut env_pairs = environment(std::env::vars_os(), sysroot);
-    env_pairs.extend(shell.as_ref().map(service::shell::Inheritance::variable));
-    env_pairs.push(format!("{EXEC_MONO_NS_ENV}={}", monotonic_ns()).into());
-    let environment = c_strings(env_pairs.iter().map(std::ffi::OsString::as_os_str))?;
-    let pointers = |strings: &[std::ffi::CString]| {
-        strings
-            .iter()
-            .map(|string| string.as_ptr())
-            .chain(std::iter::once(std::ptr::null()))
-            .collect::<Vec<_>>()
-    };
-    let (argv, envp) = (pointers(&arguments), pointers(&environment));
-    info!(
-        descriptors = descriptors.0.len(),
-        handoff = file.as_raw_fd(),
-        "executing the next image"
-    );
-    // SAFETY: `argv` and `envp` are null-terminated arrays of pointers to NUL-terminated strings
-    // that outlive the call, and `image` is an open descriptor of the executable. `fexecve`
-    // returns only on failure.
-    unsafe { libc::fexecve(image.as_raw_fd(), argv.as_ptr(), envp.as_ptr()) };
-    Err(std::io::Error::last_os_error()).context("fexecve")
-}
-
 /// Has this process's supervisor shell execute this process's image in place of its own
-/// (`service::shell::Shell::follow`), after an exec that this image went on from: the shell runs
-/// the build the serving process runs from then on. A shell that cannot follow goes on with its
-/// image, which is logged; the serving process goes on either way.
+/// (`service::shell::Shell::follow`), once this process serves as the successor of a daemon:
+/// the shell runs the build the serving process runs from then on. A shell that cannot follow
+/// goes on with its image, which is logged; the serving process goes on either way.
 pub(crate) fn follow_shell() {
     let followed = (|| -> anyhow::Result<()> {
         let shell = service::shell::get()?;
@@ -1281,350 +1356,178 @@ pub(crate) fn follow_shell() {
     }
 }
 
-/// Asks `image`, run as a child process in an environment that states `sysroot`
-/// ([`environment`]), to read `encoded` as the next image would ([`READ_OPTION`]); returns why it
-/// does not state that it reads it: the child refuses the handoff, cannot read it, does not know
-/// the option (an image older than it), cannot be run, or runs past [`CONFIRM_TIMEOUT`].
+/// Succeeds the daemon at the other end of `channel` ([`succession`]): checks its proposal,
+/// takes its storage server over, restores what its boundary hands over and serves it. Every
+/// failure after the proposal arrived refuses the succession, which ends this process and leaves
+/// the predecessor serving ([`Predecessor::refuse`]).
 ///
-/// The child takes nothing over: it reads the handoff from its standard input, and none of the
-/// descriptors the handoff names is passed to it.
-fn confirm(encoded: &[u8], image: &OwnedFd, sysroot: Option<&Named>) -> anyhow::Result<()> {
-    use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::process::CommandExt as _;
-
-    // The image is run by its descriptor, which names the executable it was opened at even when
-    // that path now holds another build. The kernel resolves the path before the exec closes
-    // the descriptor in the child.
-    let program = format!("/proc/self/fd/{}", image.as_raw_fd());
-    let name = image_name(image)?;
-    let variables = environment(std::env::vars_os(), sysroot);
-    let variables = variables.iter().filter_map(|pair| {
-        let bytes = pair.as_bytes();
-        let at = bytes.iter().position(|&byte| byte == b'=')?;
-        Some((
-            std::ffi::OsStr::from_bytes(&bytes[..at]),
-            std::ffi::OsStr::from_bytes(&bytes[at + 1..]),
-        ))
-    });
-    let mut child = std::process::Command::new(&program)
-        .arg0(name)
-        .args(["serve", &format!("--{READ_OPTION}")])
-        .env_clear()
-        .envs(variables)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("running the image to read the handoff")?;
-
-    // The handoff is written and the child's error read on threads of their own, so a child
-    // that stops reading (one that exits on an option it does not know) or writes a long error
-    // blocks neither. A write the child does not read fails, which its status then explains.
-    let mut input = child.stdin.take().context("the child's standard input")?;
-    let handoff = encoded.to_vec();
-    let writer = std::thread::spawn(move || input.write_all(&handoff));
-    let mut output = child.stderr.take().context("the child's standard error")?;
-    let reader = std::thread::spawn(move || {
-        let mut said = Vec::new();
-        let _ = output.read_to_end(&mut said);
-        said
-    });
-
-    let deadline = std::time::Instant::now() + CONFIRM_TIMEOUT;
-    let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .context("waiting for the image to read the handoff")?
-        {
-            break Some(status);
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    };
-    let _ = writer.join();
-    let said = reader.join().unwrap_or_default();
-    let said = String::from_utf8_lossy(&said);
-    let said = said.trim();
-    match status {
-        Some(status) if status.success() => Ok(()),
-        Some(status) => {
-            anyhow::bail!("the image does not state that it reads the handoff ({status}): {said}")
-        }
-        None => anyhow::bail!(
-            "the image did not state whether it reads the handoff within {CONFIRM_TIMEOUT:?}: \
-             {said}"
-        ),
-    }
-}
-
-/// The environment the next image runs in, each variable as `NAME=value`: this image's
-/// `variables` but the exec's own time stamp, with `HLSE_SYSROOT` as `sysroot` states it (set
-/// to its directory, or removed so the image serves its own sysroot); `None` keeps it as it is.
-fn environment(
-    variables: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
-    sysroot: Option<&Named>,
-) -> Vec<std::ffi::OsString> {
-    let pair = |name: &std::ffi::OsStr, value: &std::ffi::OsStr| {
-        let mut pair = name.to_owned();
-        pair.push("=");
-        pair.push(value);
-        pair
-    };
-    let mut pairs: Vec<std::ffi::OsString> = variables
-        .filter(|(name, _)| name != EXEC_MONO_NS_ENV)
-        .filter(|(name, _)| sysroot.is_none() || name != compile::sysroot::VARIABLE)
-        .map(|(name, value)| pair(&name, &value))
-        .collect();
-    if let Some(Named::Path(path)) = sysroot {
-        pairs.push(pair(compile::sysroot::VARIABLE.as_ref(), path.as_os_str()));
-    }
-    pairs
-}
-
-/// RAII guard that clears `FD_CLOEXEC` for descriptors crossing `fexecve` and restores
-/// `FD_CLOEXEC` on every modified descriptor if preparation or `fexecve` returns an error.
-struct CloexecGuard<'a>(Vec<BorrowedFd<'a>>);
-
-impl<'a> CloexecGuard<'a> {
-    fn new() -> Self {
-        Self(Vec::new())
-    }
-
-    fn inherit(&mut self, descriptor: BorrowedFd<'a>) -> std::io::Result<()> {
-        rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::empty())?;
-        self.0.push(descriptor);
-        Ok(())
-    }
-}
-
-impl Drop for CloexecGuard<'_> {
-    fn drop(&mut self) {
-        for descriptor in &self.0 {
-            let _ = rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::CLOEXEC);
-        }
-    }
-}
-
-fn c_strings<'a>(
-    strings: impl Iterator<Item = &'a std::ffi::OsStr>,
-) -> anyhow::Result<Vec<std::ffi::CString>> {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    strings
-        .map(|string| {
-            std::ffi::CString::new(string.as_bytes())
-                .with_context(|| format!("{} holds a NUL byte", string.to_string_lossy()))
-        })
-        .collect()
-}
-
-/// Reads the handoff at `descriptor`, validates compatibility, and rebuilds the live leader,
-/// daemon, listeners, and adopted connections. A handoff this image cannot read whole or does
-/// not accept is refused: the previous image is executed again with its own handoff, the refusal
-/// stated in it ([`refusal`]), and goes on serving.
-pub(crate) async fn resume_handoff(
-    descriptor: RawFd,
+/// # Errors
+///
+/// Fails, before anything was taken over, when `channel` is not the predecessor's.
+pub(crate) async fn succeed(
+    channel: OwnedFd,
     shutdown: &CancellationToken,
 ) -> anyhow::Result<ResumedNode> {
-    // The resumption's phases are logged with the time since this image began reading.
     let began = std::time::Instant::now();
-    let exec_to_resume_ms = std::env::var(EXEC_MONO_NS_ENV)
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|&sent| sent > 0)
-        .map(|sent| monotonic_ns().saturating_sub(sent) / 1_000_000);
-    info!(
-        exec_to_resume_ms,
-        "this image reads the handoff the previous one wrote"
-    );
-    // SAFETY: the previous image placed the handoff's file at this descriptor exclusively.
-    let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(descriptor) });
-    let mut encoded = Vec::new();
-    file.read_to_end(&mut encoded)
-        .context("reading the handoff")?;
-    drop(file);
-    if let Some(member_payload) = encoded.strip_prefix(MEMBER_HANDOFF_MAGIC) {
-        return resume_member_handoff(member_payload, began)
-            .map(|resumed| ResumedNode::Member(Box::new(resumed)));
-    }
-    let envelope: refusal::Envelope =
-        service::msgpack::decode_lenient(&encoded).context("decoding the handoff's descriptors")?;
-    let taken = take_descriptors(&envelope.descriptors);
-    if let Some(reason) = envelope.refused.clone() {
-        warn!(%reason, "the next image refused the handoff; this image goes on as it was");
-        let handoff: Handoff =
-            service::msgpack::decode_lenient(&encoded).context("decoding the handoff")?;
-        let bound = Bound {
-            network: None,
-            moved: None,
-        };
-        return Box::pin(restore(
-            handoff,
-            taken,
-            shutdown,
-            Some(reason),
-            began,
-            bound,
-        ))
-        .await
-        .map(|resumed| ResumedNode::Leader(Box::new(resumed)));
-    }
-    // A handoff this image cannot read whole is refused as one it reads and does not accept, so
-    // the previous image goes on serving in either case.
-    let admitted = async {
-        let handoff: Handoff =
-            service::msgpack::decode_lenient(&encoded).context("decoding the handoff")?;
-        accepts(&handoff)?;
-        let network = bind_network(&handoff)?;
-        let moved = bind_moved_client_listener(&handoff.address, &handoff.config).await?;
-        anyhow::Ok((handoff, network, moved))
-    }
-    .await;
-    match admitted {
-        Ok((handoff, network, moved)) => {
+    let mut predecessor = Predecessor::new(channel)?;
+    let proposal = predecessor.proposal().or_refuse(&mut predecessor);
+    match proposal {
+        Proposal::Leader(proposal) => {
+            let accepted = async {
+                let config = accepts(&proposal)?;
+                let moved = bind_moved_client_listener(&proposal.address, &config).await?;
+                anyhow::Ok((config, moved))
+            }
+            .await;
+            let (config, moved) = accepted.or_refuse(&mut predecessor);
+            predecessor.accept().or_refuse(&mut predecessor);
             info!(
                 elapsed_ms = began.elapsed().as_millis() as u64,
-                "this image accepts the handoff"
+                "this process accepts the deployment"
             );
-            let bound = Bound { network, moved };
-            Box::pin(restore(handoff, taken, shutdown, None, began, bound))
-                .await
-                .map(|resumed| ResumedNode::Leader(Box::new(resumed)))
+            let node = crate::config::leader_host(&config);
+            let Sent::Boundary {
+                handoff,
+                descriptors,
+            } = predecessor.wait(&node).or_refuse(&mut predecessor)
+            else {
+                predecessor.refuse(&anyhow::anyhow!("the predecessor goes on serving"));
+            };
+            let boundary = std::time::Instant::now();
+            let handoff_bytes = handoff.len();
+            let handoff: Handoff = service::msgpack::decode_lenient(&handoff)
+                .context("decoding the handoff")
+                .or_refuse(&mut predecessor);
+            let decode_ms = boundary.elapsed().as_secs_f64() * 1e3;
+            accepts_boundary(&handoff, &proposal).or_refuse(&mut predecessor);
+            let storage = predecessor.take_storage();
+            let resumed = Box::pin(restore(
+                handoff,
+                config,
+                descriptors,
+                shutdown,
+                moved,
+                storage,
+                &mut predecessor,
+            ))
+            .await;
+            info!(
+                restore_ms = boundary.elapsed().as_millis() as u64,
+                decode_ms,
+                handoff_bytes,
+                "this process serves the deployment the boundary handed over"
+            );
+            predecessor.serve();
+            Ok(ResumedNode::Leader(Box::new(resumed)))
         }
-        Err(reason) => {
-            warn!("this image refuses the handoff: {reason:#}");
-            Err(refuse(&encoded, b"", &envelope, taken, reason))
+        Proposal::Member(proposal) => {
+            let config = accepts_member(&proposal).or_refuse(&mut predecessor);
+            predecessor.accept().or_refuse(&mut predecessor);
+            let Sent::Boundary {
+                handoff,
+                descriptors,
+            } = predecessor.wait(&proposal.host).or_refuse(&mut predecessor)
+            else {
+                predecessor.refuse(&anyhow::anyhow!("the predecessor goes on serving"));
+            };
+            let boundary = std::time::Instant::now();
+            let handoff: MemberHandoff = service::msgpack::decode_lenient(&handoff)
+                .context("decoding the member handoff")
+                .or_refuse(&mut predecessor);
+            let storage = predecessor.take_storage();
+            let mut restored =
+                restore_member(handoff, config, descriptors, storage, &mut predecessor);
+            info!(
+                exec_id = restored.exec_id,
+                restore_ms = boundary.elapsed().as_millis() as u64,
+                "this process serves the member the boundary handed over"
+            );
+            predecessor.serve();
+            if let Err(error) =
+                restored
+                    .state
+                    .reply_member_exec(restored.exec_id, true, String::new())
+            {
+                warn!(
+                    exec_id = restored.exec_id,
+                    "answering the leader's exec failed: {error:#}"
+                );
+            }
+            let RestoredMember {
+                config,
+                deployment,
+                identity,
+                instance,
+                ready,
+                command,
+                previous,
+                state,
+                ..
+            } = restored;
+            let daemon = Daemon::resume_member_state(state)?;
+            Ok(ResumedNode::Member(Box::new(ResumedMember {
+                config,
+                deployment,
+                identity,
+                instance,
+                ready,
+                command,
+                daemon,
+                previous,
+            })))
         }
     }
 }
 
-/// The descriptors a handoff names, at the numbers the exec kept them at, closed on a later exec
-/// unless one keeps them again.
-fn take_descriptors(numbers: &[RawFd]) -> Vec<Option<OwnedFd>> {
-    numbers
-        .iter()
-        .map(|&number| {
-            // SAFETY: the previous image kept these descriptors open across the exec exclusively.
-            let descriptor = unsafe { OwnedFd::from_raw_fd(number) };
-            let _ = rustix::io::fcntl_setfd(&descriptor, rustix::io::FdFlags::CLOEXEC);
-            Some(descriptor)
-        })
-        .collect()
-}
-
-/// Hands the handoff `payload` back to the previous image its `envelope` names, after the
-/// `prefix` that tells its kind and refused for `reason`, with every descriptor the exec kept;
-/// returns why that image did not replace this process.
-fn refuse(
-    payload: &[u8],
-    prefix: &[u8],
-    envelope: &refusal::Envelope,
-    taken: Vec<Option<OwnedFd>>,
-    reason: anyhow::Error,
-) -> anyhow::Error {
-    let previous = envelope
-        .previous
-        .and_then(|at| taken.get(at).and_then(Option::as_ref));
-    let Some(previous) = previous else {
-        return reason.context("the handoff names no image to go back to");
-    };
-    let previous = match previous.try_clone() {
-        Ok(previous) => previous,
-        Err(error) => {
-            return reason.context(format!(
-                "duplicating the previous image's descriptor failed: {error}"
-            ));
-        }
-    };
-    let payload = match refusal::refused(payload, &format!("{reason:#}")) {
-        Ok(payload) => payload,
-        Err(error) => {
-            return reason.context(format!(
-                "stating the refusal in the handoff failed: {error:#}"
-            ));
-        }
-    };
-    let given_back = [prefix, &payload].concat();
-    let descriptors = Descriptors(taken);
-    match exec_bytes(
-        &given_back,
-        &descriptors,
-        &previous,
-        envelope.sysroot.as_ref(),
-    ) {
-        Ok(never) => match never {},
-        Err(error) => reason.context(format!("executing the previous image failed: {error:#}")),
-    }
-}
-
-fn accepts_member(handoff: &MemberHandoff) -> anyhow::Result<()> {
+/// Checks a member's proposal: its configuration, which is returned, read, and its formats and
+/// versions spoken.
+fn accepts_member(proposal: &MemberProposal) -> anyhow::Result<Config> {
     anyhow::ensure!(
-        FORMATS.speaks(handoff.format),
+        FORMATS.speaks(proposal.format),
         "the member handoff is of format {}; this image reads formats {FORMATS}",
-        handoff.format
+        proposal.format
     );
     proto::ENGINE_INTERFACE
-        .agree(handoff.versions)
+        .agree(proposal.versions)
         .with_context(|| {
             format!(
-                "the previous member image speaks versions {} of the engine interface and this \
-                 one {}, which share none",
-                handoff.versions,
+                "the member's daemon speaks versions {} of the engine interface and this image \
+                 {}, which share none",
+                proposal.versions,
                 proto::ENGINE_INTERFACE
             )
         })?;
-    if let Some(claim) = handoff.storage
-        && !storage::protocol::VERSIONS.speaks(claim)
-    {
-        anyhow::bail!(
-            "the claim speaks version {claim} of the storage protocol, which this image \
-             (versions {}) does not speak",
-            storage::protocol::VERSIONS
-        );
-    }
-    if let Some(state) = handoff.service.storage_state() {
-        storage_server::Handoff::speaks(state).map_err(anyhow::Error::msg)?;
-    }
-    read_config(&handoff.config).context("reading the member's configuration")?;
-    Ok(())
+    speaks_storage(proposal.storage)?;
+    read_config(&proposal.config).context("reading the member's configuration")
 }
 
-fn resume_member_handoff(
-    encoded: &[u8],
-    began: std::time::Instant,
-) -> anyhow::Result<ResumedMember> {
-    let envelope: refusal::Envelope = service::msgpack::decode_lenient(encoded)
-        .context("decoding the member handoff's descriptors")?;
-    let mut taken = take_descriptors(&envelope.descriptors);
-    let decoded = service::msgpack::decode_lenient::<MemberHandoff>(encoded)
-        .context("decoding the member handoff");
-    let handoff = if envelope.refused.is_some() {
-        // The previous image reads back the handoff it wrote.
-        decoded?
-    } else {
-        // A handoff this image cannot read whole is refused as one it reads and does not accept.
-        match decoded.and_then(|handoff| accepts_member(&handoff).map(|()| handoff)) {
-            Ok(handoff) => handoff,
-            Err(reason) => {
-                warn!("this image refuses the member handoff: {reason:#}");
-                return Err(refuse(
-                    encoded,
-                    MEMBER_HANDOFF_MAGIC,
-                    &envelope,
-                    taken,
-                    reason,
-                ));
-            }
-        }
-    };
+/// A member restored from its predecessor's boundary, whose daemon goes on from `state` once it
+/// answered the leader's exec `exec_id`.
+struct RestoredMember {
+    config: Config,
+    deployment: String,
+    identity: crate::config::Identity,
+    instance: service::Instance,
+    ready: Ready,
+    command: crate::connections::command::Listener,
+    previous: Option<Previous>,
+    state: supervision::MemberState,
+    exec_id: u64,
+}
+
+/// Goes on with the member `handoff` passed on, with the descriptors its boundary carried, the
+/// configuration its proposal stated, and `storage`, the storage server it passed on before.
+/// Every failure refuses the succession ([`Predecessor::refuse`]).
+fn restore_member(
+    handoff: MemberHandoff,
+    config: Config,
+    descriptors: Vec<OwnedFd>,
+    storage: Option<(storage_server::Storage, Vec<(String, u64)>)>,
+    predecessor: &mut Predecessor,
+) -> RestoredMember {
+    let mut taken: Vec<Option<OwnedFd>> = descriptors.into_iter().map(Some).collect();
     let MemberHandoff {
-        refused,
         deployment,
-        config,
         host,
         rank,
         nodes,
@@ -1639,16 +1542,15 @@ fn resume_member_handoff(
         previous,
         sysroot,
         previous_build,
-        ..
     } = handoff;
-    let config = read_config(&config)?;
     let join = join
         .map(|endpoint| {
             endpoint
                 .parse::<service::Endpoint>()
                 .with_context(|| format!("parsing member join endpoint `{endpoint}`"))
         })
-        .transpose()?;
+        .transpose()
+        .or_refuse(predecessor);
     let identity = crate::config::Identity {
         host: host.clone(),
         rank,
@@ -1656,79 +1558,72 @@ fn resume_member_handoff(
         join,
         address,
     };
-    let previous = match previous {
-        Some(at) if refused.is_none() => {
-            let image = take(&mut taken, at)?;
-            Some(Previous::new(image, sysroot, previous_build, versions))
-        }
-        _ => None,
-    };
+    let previous = previous
+        .map(|at| {
+            take(&mut taken, at)
+                .map(|image| Previous::new(image, sysroot, previous_build, versions))
+        })
+        .transpose()
+        .or_refuse(predecessor);
     let supervisor_previous = previous
         .as_ref()
         .map(Previous::clone_backup)
         .transpose()
-        .context("duplicating the previous member executable for supervision")?;
-    let command = crate::connections::command::Listener::resume(
-        resume_listener(command, &mut taken).context("resuming the member command socket")?,
-        &deployment,
-    )?;
+        .context("duplicating the previous member executable for supervision")
+        .or_refuse(predecessor);
+    let command = resume_listener(command, &mut taken)
+        .context("resuming the member command socket")
+        .and_then(|listener| crate::connections::command::Listener::resume(listener, &deployment))
+        .or_refuse(predecessor);
     let service_fds: Vec<OwnedFd> = service_descriptors
         .into_iter()
         .map(|at| take(&mut taken, at))
-        .collect::<anyhow::Result<_>>()?;
-    let mut state =
-        supervision::MemberState::adopt(host.clone(), service, service_fds, supervisor_previous)?;
-    let (ok, error) = match refused {
-        Some(reason) => (false, reason),
-        None => (true, String::new()),
-    };
-    if let Err(reply_err) = state.reply_member_exec(exec_id, ok, error) {
-        warn!(exec_id, host = %host, "sending member exec reply after resume failed: {reply_err:#}");
-    }
-    let daemon = Daemon::resume_member_state(state)?;
+        .collect::<anyhow::Result<_>>()
+        .or_refuse(predecessor);
+    let state = supervision::MemberState::adopt(
+        host,
+        service,
+        service_fds,
+        storage.map(|(storage, _)| storage),
+        supervisor_previous,
+    )
+    .or_refuse(predecessor);
     let instance = service::Instance::resume(instance);
     let mut ready = Ready::new(None, instance.path());
     ready.report(service::State::Serving);
-    info!(
-        host = %host,
-        exec_id,
-        ok,
-        elapsed_ms = began.elapsed().as_millis() as u64,
-        "member daemon resumed across in-place exec"
-    );
-    Ok(ResumedMember {
+    RestoredMember {
         config,
         deployment,
         identity,
         instance,
         ready,
         command,
-        daemon,
         previous,
-    })
+        state,
+        exec_id,
+    }
 }
 
 /// The sockets the other nodes reach this node at, bound when the configuration this image serves
 /// with makes a leader that accepted no other node the leader of several: an update that lists
-/// several `hosts` where the deployment was one node takes the daemon's exec
+/// several `hosts` where the deployment was one node takes the daemon's succession
 /// (`config::hosts_effect`), and this image binds, as a leader of several binds at its start, the
 /// join listener at `admin_config.join` and the process socket on the address its entry, the
 /// first of `hosts`, resolves to ([`supervision::Network`]). Returned with the endpoint members
-/// join at; `None` for any other handoff. They are bound before this image takes anything over,
-/// so one that cannot be bound refuses the handoff and the previous image goes on as it was.
+/// join at; `None` for any other service. They are bound before this image takes anything over,
+/// so one that cannot be bound refuses the succession and the predecessor goes on as it was.
 ///
 /// # Errors
 ///
-/// Fails when the configuration does not read, the first host resolves to no address, or a
-/// socket cannot be bound.
+/// Fails when the first host resolves to no address, or a socket cannot be bound.
 fn bind_network(
-    handoff: &Handoff,
+    service: &ServiceHandoff,
+    config: &Config,
 ) -> anyhow::Result<Option<(supervision::Network, service::Endpoint)>> {
-    if !handoff.service.leads_alone() {
+    if !service.leads_alone() {
         return Ok(None);
     }
-    let config = read_config(&handoff.config)?;
-    let identity = crate::config::leader_identity(&config)?;
+    let identity = crate::config::leader_identity(config)?;
     let (Some(join), Some(address)) = (&identity.join, identity.address) else {
         return Ok(None);
     };
@@ -1742,43 +1637,25 @@ fn bind_network(
     Ok(Some(bound))
 }
 
-/// Reads the handoff `encoded` (a leader's or a member's) as an image executed with it would
-/// before taking anything over, and returns why this image would refuse it: it cannot read it
-/// whole, or does not accept it. What the exec passes beside the handoff (its descriptors, the
-/// addresses its listeners bind) is not read.
-///
-/// # Errors
-///
-/// Why this image would refuse the handoff.
-pub(crate) fn reads(encoded: &[u8]) -> anyhow::Result<()> {
-    if let Some(payload) = encoded.strip_prefix(MEMBER_HANDOFF_MAGIC) {
-        let handoff: MemberHandoff =
-            service::msgpack::decode_lenient(payload).context("decoding the member handoff")?;
-        return accepts_member(&handoff);
+/// Fails when the storage protocol version `claim` the node's claim agreed on is one this image
+/// does not speak.
+fn speaks_storage(claim: Option<u32>) -> anyhow::Result<()> {
+    if let Some(claim) = claim
+        && !storage::protocol::VERSIONS.speaks(claim)
+    {
+        anyhow::bail!(
+            "the claim speaks version {claim} of the storage protocol, which this image \
+             (versions {}) does not speak",
+            storage::protocol::VERSIONS
+        );
     }
-    let handoff: Handoff =
-        service::msgpack::decode_lenient(encoded).context("decoding the handoff")?;
-    accepts(&handoff)
+    Ok(())
 }
 
-fn accepts(handoff: &Handoff) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        FORMATS.speaks(handoff.format),
-        "the handoff is of format {}; this image reads formats {FORMATS}",
-        handoff.format
-    );
-    proto::ENGINE_INTERFACE
-        .agree(handoff.versions)
-        .with_context(|| {
-            format!(
-                "the previous image speaks versions {} of the engine interface and this one {}, \
-                 which share none",
-                handoff.versions,
-                proto::ENGINE_INTERFACE
-            )
-        })?;
-    if let Some(unspoken) = handoff
-        .spoken
+/// Fails when the deployment's connections agreed on a version of the engine interface in
+/// `spoken` that this image does not speak.
+fn speaks_spoken(spoken: &[u32]) -> anyhow::Result<()> {
+    if let Some(unspoken) = spoken
         .iter()
         .find(|version| !proto::ENGINE_INTERFACE.speaks(**version))
     {
@@ -1788,53 +1665,81 @@ fn accepts(handoff: &Handoff) -> anyhow::Result<()> {
             proto::ENGINE_INTERFACE
         );
     }
-    if let Some(claim) = handoff.storage
-        && !storage::protocol::VERSIONS.speaks(claim)
-    {
-        anyhow::bail!(
-            "the claim speaks version {claim} of the storage protocol, which this image \
-             (versions {}) does not speak",
-            storage::protocol::VERSIONS
-        );
+    Ok(())
+}
+
+/// Checks a leader's proposal: its configuration, which is returned, read, every replica's
+/// configuration resolved, and its formats and versions spoken.
+fn accepts(proposal: &LeaderProposal) -> anyhow::Result<Config> {
+    anyhow::ensure!(
+        FORMATS.speaks(proposal.format),
+        "the handoff is of format {}; this image reads formats {FORMATS}",
+        proposal.format
+    );
+    proto::ENGINE_INTERFACE
+        .agree(proposal.versions)
+        .with_context(|| {
+            format!(
+                "the daemon speaks versions {} of the engine interface and this image {}, which \
+                 share none",
+                proposal.versions,
+                proto::ENGINE_INTERFACE
+            )
+        })?;
+    speaks_spoken(&proposal.spoken)?;
+    speaks_storage(proposal.storage)?;
+    let config = read_config(&proposal.config)?;
+    for (index, replica) in proposal.replicas.iter().enumerate() {
+        resolves(index, replica, &config)?;
     }
-    let config = read_config(&handoff.config)?;
+    Ok(config)
+}
+
+/// Fails when replica `index`'s printed configuration `replica` does not read or resolve with the
+/// deployment's `config`.
+fn resolves(index: usize, replica: &str, config: &Config) -> anyhow::Result<()> {
+    let options = replica_options(replica, config)
+        .with_context(|| format!("reading the configuration of replica {index}"))?;
+    crate::epoch::Epoch::of(options)
+        .with_context(|| format!("resolving the configuration of replica {index}"))?;
+    Ok(())
+}
+
+/// Checks what changed in the boundary's `handoff` since the `proposal`: versions connections
+/// agreed on since, and replicas whose configuration the proposal did not state.
+fn accepts_boundary(handoff: &Handoff, proposal: &LeaderProposal) -> anyhow::Result<()> {
+    speaks_spoken(&handoff.spoken)?;
+    speaks_storage(handoff.storage)?;
     for (index, replica) in handoff.replicas.iter().enumerate() {
-        let options = replica_options(&replica.config, &config)
-            .with_context(|| format!("reading the configuration of replica {index}"))?;
-        crate::epoch::Epoch::of(options)
-            .with_context(|| format!("resolving the configuration of replica {index}"))?;
-    }
-    if let Some(state) = handoff.service.storage_state() {
-        storage_server::Handoff::speaks(state).map_err(anyhow::Error::msg)?;
+        if !proposal.replicas.contains(&replica.config) {
+            resolves(index, &replica.config, &read_config(&proposal.config)?)?;
+        }
     }
     Ok(())
 }
 
-/// The sockets this image bound while it accepted the handoff, before it took any descriptor, so
-/// a socket that cannot be bound refuses the handoff and the previous image goes on serving.
-struct Bound {
-    /// The sockets a leader that began to lead several nodes bound for them, with the endpoint
-    /// members join at ([`bind_network`]).
-    network: Option<(supervision::Network, service::Endpoint)>,
-    /// The client listener at the address the options this image serves with state, when they
-    /// state another than the one the exec handed over ([`bind_moved_client_listener`]).
-    moved: Option<Listener>,
-}
-
-/// Goes on with what `handoff` passed on, with the sockets this image `bound` as it accepted it.
+/// Goes on with what `handoff` passed on, with the descriptors its boundary carried, the
+/// configuration its proposal stated, the client listener this image bound at a new address
+/// (`moved`), and `storage`, the storage server the predecessor passed on before, with the
+/// highest epoch its ledger names of each deployment. Every failure refuses the succession
+/// ([`Predecessor::refuse`]).
+#[expect(
+    clippy::too_many_lines,
+    reason = "one restore of every part a boundary hands over, in the order each needs the last"
+)]
 async fn restore(
     handoff: Handoff,
-    mut taken: Vec<Option<OwnedFd>>,
+    mut config: Config,
+    descriptors: Vec<OwnedFd>,
     shutdown: &CancellationToken,
-    refused: Option<String>,
-    began: std::time::Instant,
-    bound: Bound,
-) -> anyhow::Result<Resumed> {
-    let Bound { network, moved } = bound;
+    moved: Option<Listener>,
+    storage: Option<(storage_server::Storage, Vec<(String, u64)>)>,
+    predecessor: &mut Predecessor,
+) -> Resumed {
+    let began = std::time::Instant::now();
     let elapsed_ms = || began.elapsed().as_millis() as u64;
+    let mut taken: Vec<Option<OwnedFd>> = descriptors.into_iter().map(Some).collect();
     let Handoff {
-        config,
-        serving,
         stated,
         api_key,
         processes,
@@ -1864,13 +1769,15 @@ async fn restore(
         launches,
         ..
     } = handoff;
-    let jobs = taken_jobs(jobs, &mut taken)?;
+    // The sockets of a leader that begins to lead several nodes are bound before anything is
+    // taken over.
+    let network = bind_network(&service, &config).or_refuse(predecessor);
+    let jobs = taken_jobs(jobs, &mut taken).or_refuse(predecessor);
     let next = match (then, submitted) {
         (_, Some(submitted)) => Next::Apply(submitted),
         (Some(change), None) => Next::Converge(change),
         (None, None) => Next::Serve,
     };
-    let mut config = read_config(if refused.is_some() { &serving } else { &config })?;
     config.server_config.api_key = api_key;
     let stated = Stated::from_paths(stated);
     // An older daemon image that predates `previous_build` still records each replica's engine
@@ -1879,28 +1786,35 @@ async fn restore(
     let current_build = compile::sysroot::engine_build();
     let previous_build =
         previous_build.or_else(|| inferred_previous_build(&replicas, &current_build));
-    // The image that executed this one is held while a change it was executed for may still
-    // roll back to it; an image executed to serve, or one that refused this image, is not.
-    let previous = match previous {
-        Some(at) if refused.is_none() => {
-            let image = take(&mut taken, at)?;
+    // The image whose daemon passed the deployment on is held while a change it was passed on
+    // for may still roll back to it; one passed on to serve is not.
+    let previous = previous
+        .map(|at| take(&mut taken, at))
+        .transpose()
+        .or_refuse(predecessor)
+        .and_then(|image| {
             (next != Next::Serve).then(|| Previous::new(image, sysroot, previous_build, versions))
-        }
-        _ => None,
-    };
+        });
     let supervisor_previous = previous
         .as_ref()
         .map(Previous::clone_backup)
         .transpose()
-        .context("duplicating the previous leader executable for supervision")?;
+        .context("duplicating the previous leader executable for supervision")
+        .or_refuse(predecessor);
 
-    let listener_resumed = resume_client_listener(listener, moved, &mut taken)?;
-    let admin = resume_listener(admin, &mut taken).context("resuming the admin socket")?;
-    let command = crate::connections::command::Listener::resume(
-        resume_listener(command, &mut taken).context("resuming the command's socket")?,
-        &deployment,
-    )?;
-    let commanded = commanded.map(|at| take(&mut taken, at)).transpose()?;
+    let listener_resumed =
+        resume_client_listener(listener, moved, &mut taken).or_refuse(predecessor);
+    let admin = resume_listener(admin, &mut taken)
+        .context("resuming the admin socket")
+        .or_refuse(predecessor);
+    let command = resume_listener(command, &mut taken)
+        .context("resuming the command's socket")
+        .and_then(|listener| crate::connections::command::Listener::resume(listener, &deployment))
+        .or_refuse(predecessor);
+    let commanded = commanded
+        .map(|at| take(&mut taken, at))
+        .transpose()
+        .or_refuse(predecessor);
     // A leader that leads several nodes from now on serves its process socket on its address,
     // where every node's engines reach it; members join it at its join listener, which its
     // readiness record states as one that accepted nodes before does.
@@ -1917,15 +1831,19 @@ async fn restore(
     let processes = network.as_ref().map_or(processes, |network| {
         network.processes.endpoint().to_string()
     });
-    let control = EngineControl::resume(
-        take(&mut taken, requests.at)?,
-        &requests.value,
-        processes.clone(),
-        crate::config::leader_host(&config),
-        deployment.clone(),
-    )?;
+    let control = take(&mut taken, requests.at)
+        .and_then(|requests_fd| {
+            EngineControl::resume(
+                requests_fd,
+                &requests.value,
+                processes.clone(),
+                crate::config::leader_host(&config),
+                deployment.clone(),
+            )
+        })
+        .or_refuse(predecessor);
 
-    let mut replicas = resume_controls(replicas, &mut taken)?;
+    let mut replicas = resume_controls(replicas, &mut taken).or_refuse(predecessor);
     let leader_host = crate::config::leader_host(&config);
     if network.is_some() || !config.hosts.is_empty() {
         // When a single-node deployment grows to several nodes (or retries after an earlier
@@ -1940,7 +1858,8 @@ async fn restore(
     let service_fds = service_descriptors
         .into_iter()
         .map(|at| take(&mut taken, at))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+        .collect::<anyhow::Result<Vec<_>>>()
+        .or_refuse(predecessor);
     let adopted_pids: std::collections::BTreeMap<u64, u32> = replicas
         .iter()
         .filter_map(|(replica, _)| {
@@ -1950,62 +1869,78 @@ async fn restore(
         .collect();
     info!(
         elapsed_ms = elapsed_ms(),
-        "this image goes on with the listeners and the engines' links"
+        "this process goes on with the listeners and the engines' links"
     );
     let adopted_launches: Vec<proto::config::EngineArgs> = replicas
         .iter()
         .filter(|(replica, _)| replica.engine != 0)
         .map(|(replica, _)| replica.served.clone())
         .collect();
-    // Pre-fix daemon images did not carry `highest_epoch` in `Handoff`; recover the deployment's
-    // highest known epoch (including discarded trial epochs) from the Storage Server handoff so
-    // the next epoch allocation never reuses a discarded epoch number.
-    let highest_epoch = if highest_epoch > 0 {
-        highest_epoch
-    } else {
-        service
-            .storage_state()
-            .and_then(|state| storage_server::Handoff::highest_epoch(state, &deployment))
-            .unwrap_or(0)
+    // The deployment's highest known epoch, including discarded trial epochs, so the next epoch
+    // allocation never reuses a discarded number: the predecessor's, or the highest the storage
+    // server's ledger names, when that is higher.
+    let (storage, storage_highest) = match storage {
+        Some((storage, highest)) => (
+            Some(storage),
+            highest
+                .into_iter()
+                .filter(|(named, _)| *named == deployment)
+                .map(|(_, epoch)| epoch)
+                .max()
+                .unwrap_or(0),
+        ),
+        None => (None, 0),
     };
+    let highest_epoch = highest_epoch.max(storage_highest);
+    // What the deployment's revisions and observations are read from, before the daemon's
+    // service goes on with the processes.
+    let revisions = crate::package::revision::directory(&deployment)
+        .and_then(Revisions::open)
+        .map(Arc::new)
+        .or_refuse(predecessor);
+    let recorder = crate::observation::Store::new(
+        Arc::new(crate::observation::System),
+        crate::observation::Retention::default(),
+    )
+    .context("creating the observation store")
+    .and_then(|store| Ok(Recorder::new(store, revisions.current()?.unwrap_or(0))))
+    .or_refuse(predecessor);
     let daemon = Daemon::resume(
         leader_host,
         Some(processes.clone()),
-        service,
-        service_fds,
+        supervision::AdoptedService {
+            state: service,
+            descriptors: service_fds,
+            storage,
+            previous: supervisor_previous,
+        },
         config.admin_config.node_lease,
         network,
         adopted_launches,
-        supervisor_previous,
     )
-    .context("resuming the node's daemon service")?;
+    .context("resuming the node's daemon service")
+    .or_refuse(predecessor);
     info!(
         elapsed_ms = elapsed_ms(),
-        "this image goes on with the node's daemon service"
-    );
-    let revisions = Arc::new(Revisions::open(crate::package::revision::directory(
-        &deployment,
-    )?)?);
-    let recorder = Recorder::new(
-        crate::observation::Store::new(
-            Arc::new(crate::observation::System),
-            crate::observation::Retention::default(),
-        )
-        .context("creating the observation store")?,
-        revisions.current()?.unwrap_or(0),
+        "this process goes on with the node's daemon service"
     );
     let (updates, epoch_records, awake) =
         Updater::from_daemon(&daemon, deployment.clone(), recorder.clone())
-            .context("the leader's daemon commands no engine")?;
+            .context("the leader's daemon commands no engine")
+            .or_refuse(predecessor);
     if highest_epoch > 0 {
         epoch_records.observe_epoch(highest_epoch);
     }
     // The launches are taken before the updater's thread reads the first event: the exit of an
     // engine the supervisor adopted alive finds its launch, and proves its end, here.
     updates.adopt_launches(launches);
-    spawn_advancer(Arc::clone(&updates), awake).context("starting the updater's thread")?;
+    spawn_advancer(Arc::clone(&updates), awake)
+        .context("starting the updater's thread")
+        .or_refuse(predecessor);
     let control = Arc::new(control);
-    let adopted = adopt_replicas(&control, replicas, &config, &recorder).await?;
+    let adopted = adopt_replicas(&control, replicas, &config, &recorder)
+        .await
+        .or_refuse(predecessor);
     let leader = build_adopted_leader(
         &config,
         &control,
@@ -2017,13 +1952,15 @@ async fn restore(
         jobs,
         adapters,
         admissions_paused,
-        next == Next::Serve || refused.is_some(),
-    )?;
+        next == Next::Serve,
+    )
+    .or_refuse(predecessor);
 
     let instance = service::Instance::resume(instance);
     let mut ready = Ready::new(None, instance.path());
+    let endpoint = listener_resumed.endpoint().or_refuse(predecessor);
     ready.set_endpoints(
-        Some(listener_resumed.endpoint()?),
+        Some(endpoint),
         Some(service::Endpoint::unix(instance.path().join("admin.sock"))),
         join,
     );
@@ -2037,19 +1974,21 @@ async fn restore(
                 take(&mut taken, tx)?,
             ))
         })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+        .collect::<anyhow::Result<Vec<_>>>()
+        .or_refuse(predecessor);
     let conn_count = conn_fds.len();
-    let connections = ConnectionManager::resume(connections, conn_fds, shutdown.clone())?;
+    let connections =
+        ConnectionManager::resume(connections, conn_fds, shutdown.clone()).or_refuse(predecessor);
     info!(
         pid = std::process::id(),
         build = proto::BUILD,
         connections = conn_count,
         streams = streams.len(),
         elapsed_ms = elapsed_ms(),
-        "this image goes on with the deployment the exec handed over"
+        "this process goes on with the deployment the boundary handed over"
     );
 
-    Ok(Resumed {
+    Resumed {
         config,
         stated,
         deployment,
@@ -2065,14 +2004,13 @@ async fn restore(
         admin,
         command,
         next,
-        refused,
         commanded,
         previous,
-    })
+    }
 }
 
-/// The client listener the exec handed over; or `moved`, the one this image bound at the address
-/// its options state, in its place, closing the handed-over one.
+/// The client listener the boundary handed over; or `moved`, the one this image bound at the
+/// address its options state, in its place, closing the handed-over one.
 fn resume_client_listener(
     listener: Indexed<(ListenerHandoff, usize)>,
     moved: Option<Listener>,
@@ -2082,29 +2020,29 @@ fn resume_client_listener(
     Ok(moved.unwrap_or(resumed))
 }
 
-/// The client listener bound at the address the configuration `printed` states, when it states
-/// another than `bound_at`, the one the exec handed over; `None` when they are the same.
+/// The client listener bound at the address the configuration `config` states, when it states
+/// another than `bound_at`, the one the predecessor hands over; `None` when they are the same.
 ///
 /// The handed-over listener stays open while this one binds, so an address that overlaps it,
-/// such as the same port on another host address, cannot be bound and refuses the handoff: such a
-/// move takes two updates, through a port no listener holds.
+/// such as the same port on another host address, cannot be bound and refuses the succession:
+/// such a move takes two updates, through a port no listener holds.
 ///
 /// # Errors
 ///
-/// Fails when the configuration does not read or the stated address cannot be bound.
+/// Fails when the stated address cannot be bound.
 async fn bind_moved_client_listener(
     bound_at: &AdminConfig,
-    printed: &str,
+    config: &Config,
 ) -> anyhow::Result<Option<Listener>> {
-    let stated = read_config(printed)?.admin_config;
+    let stated = &config.admin_config;
     let address = |admin: &AdminConfig| (admin.host.clone(), admin.port, admin.uds.clone());
-    if address(bound_at) == address(&stated) {
+    if address(bound_at) == address(stated) {
         return Ok(None);
     }
 
-    let moved = Listener::bind(&stated)
+    let moved = Listener::bind(stated)
         .await
-        .with_context(|| format!("binding the client listener at {:?}", address(&stated)))?;
+        .with_context(|| format!("binding the client listener at {:?}", address(stated)))?;
     info!(
         host = stated.host,
         port = stated.port,
@@ -2113,9 +2051,9 @@ async fn bind_moved_client_listener(
     Ok(Some(moved))
 }
 
-/// Each replica the exec handed over with its engines' control connections, the scheduler's and
-/// each peer's, resumed from the descriptors `taken`; none for an engine whose connection was not
-/// handed over.
+/// Each replica the boundary handed over with its engines' control connections, the scheduler's
+/// and each peer's, resumed from the descriptors `taken`; none for an engine whose connection was
+/// not handed over.
 fn resume_controls(
     replicas: Vec<ReplicaHandoff>,
     taken: &mut [Option<OwnedFd>],
@@ -2208,6 +2146,6 @@ fn resume_listener(
     })
 }
 
-mod refusal;
+mod succession;
 #[cfg(test)]
 mod tests;

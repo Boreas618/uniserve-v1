@@ -141,63 +141,85 @@ impl Tally {
             ::service::lock(&self.segments).remove(place.quota.0, segment, &place.entry.2);
         }
     }
+
+    /// Counts every storage of `ledger` afresh against `names` and `storages`.
+    pub(super) fn from_ledger(
+        ledger: &hlse_core::device_storage::DeviceStorage,
+        names: &super::ledger::Names,
+        storages: &HashMap<StorageId, super::ledger::Backing>,
+    ) -> Self {
+        let mut tally = Self::default();
+        for (id, _) in ledger.list_storages() {
+            if let Some(place) = place_in(ledger, names, storages, *id) {
+                tally.add(*id, place);
+            }
+        }
+        tally
+    }
+}
+
+/// Where storage `id` of `ledger` is counted, as it stands: under the quota of its owner
+/// at its location, as read-only weights, a cache segment, or other exclusive storage, held
+/// by the scopes and epochs that retain its tensors, or by the process an allocation not put
+/// yet is for. `None` for a storage the ledger does not hold.
+fn place_in(
+    ledger: &hlse_core::device_storage::DeviceStorage,
+    names: &super::ledger::Names,
+    storages: &HashMap<StorageId, super::ledger::Backing>,
+    id: StorageId,
+) -> Option<Place> {
+    let storage = ledger.storage(id)?;
+    let segment = storages.get(&id).and_then(|backing| backing.record.segment);
+    let mut shared = false;
+    let mut retainers: BTreeSet<(ScopeId, u64)> = BTreeSet::new();
+    for (key, location) in ledger.storage_tensors(id) {
+        if let Some(tensor) = ledger.tensor(*key, *location) {
+            shared |= tensor.access == TensorAccess::Shared;
+            retainers.extend(
+                tensor
+                    .retainers
+                    .iter()
+                    .map(|(_, scope, epoch)| (*scope, *epoch)),
+            );
+        }
+    }
+    let mut holder = None;
+    if let StorageState::Allocating(StorageHolder::Proc(proc_id))
+    | StorageState::Allocated(StorageHolder::Proc(proc_id)) = storage.state
+        && let Some(process) = ledger.proc(proc_id)
+    {
+        retainers.insert((process.identity.scope, process.epoch));
+        holder = Some(proc_id);
+    }
+    let item = match (shared, segment) {
+        (true, _) => Item::Weights,
+        (false, Some(_)) => Item::CacheSegment,
+        (false, None) => Item::Exclusive,
+    };
+    let scopes: BTreeSet<ScopeId> = retainers.iter().map(|(scope, _)| *scope).collect();
+    let scope = match scopes.iter().collect::<Vec<_>>().as_slice() {
+        [only] => names.scope(**only).cloned(),
+        _ => None,
+    };
+    let epochs: BTreeSet<u64> = retainers.iter().map(|(_, epoch)| *epoch).collect();
+    Some(Place {
+        quota: (storage.owner, storage.location),
+        entry: (
+            item,
+            scope,
+            epochs.into_iter().collect(),
+            segment.filter(|_| item == Item::CacheSegment),
+        ),
+        bytes: storage.size,
+        holder,
+        segment,
+    })
 }
 
 impl Server {
-    /// Where storage `id` of the ledger is counted, as it stands: under the quota of its owner
-    /// at its location, as read-only weights, a cache segment, or other exclusive storage, held
-    /// by the scopes and epochs that retain its tensors, or by the process an allocation not put
-    /// yet is for. `None` for a storage the ledger does not hold.
+    /// Where storage `id` of the ledger is counted ([`place_in`]).
     fn place(&self, id: StorageId) -> Option<Place> {
-        let storage = self.ledger.storage(id)?;
-        let segment = self
-            .storages
-            .get(&id)
-            .and_then(|backing| backing.record.segment);
-        let mut shared = false;
-        let mut retainers: BTreeSet<(ScopeId, u64)> = BTreeSet::new();
-        for (key, location) in self.ledger.storage_tensors(id) {
-            if let Some(tensor) = self.ledger.tensor(*key, *location) {
-                shared |= tensor.access == TensorAccess::Shared;
-                retainers.extend(
-                    tensor
-                        .retainers
-                        .iter()
-                        .map(|(_, scope, epoch)| (*scope, *epoch)),
-                );
-            }
-        }
-        let mut holder = None;
-        if let StorageState::Allocating(StorageHolder::Proc(proc_id))
-        | StorageState::Allocated(StorageHolder::Proc(proc_id)) = storage.state
-            && let Some(process) = self.ledger.proc(proc_id)
-        {
-            retainers.insert((process.identity.scope, process.epoch));
-            holder = Some(proc_id);
-        }
-        let item = match (shared, segment) {
-            (true, _) => Item::Weights,
-            (false, Some(_)) => Item::CacheSegment,
-            (false, None) => Item::Exclusive,
-        };
-        let scopes: BTreeSet<ScopeId> = retainers.iter().map(|(scope, _)| *scope).collect();
-        let scope = match scopes.iter().collect::<Vec<_>>().as_slice() {
-            [only] => self.names.scope(**only).cloned(),
-            _ => None,
-        };
-        let epochs: BTreeSet<u64> = retainers.iter().map(|(_, epoch)| *epoch).collect();
-        Some(Place {
-            quota: (storage.owner, storage.location),
-            entry: (
-                item,
-                scope,
-                epochs.into_iter().collect(),
-                segment.filter(|_| item == Item::CacheSegment),
-            ),
-            bytes: storage.size,
-            holder,
-            segment,
-        })
+        place_in(&self.ledger, &self.names, &self.storages, id)
     }
 
     /// Counts storage `id` where it stands now ([`Self::place`]), or no more once the ledger
@@ -230,11 +252,7 @@ impl Server {
     /// Counts every storage of the ledger afresh and has the ledger note its changes from now
     /// on: at the server's start, and once an exec restored the ledger from its image.
     pub(super) fn count_all(&mut self) {
-        self.tally = Tally::default();
-        let storages: Vec<StorageId> = self.ledger.list_storages().map(|(id, _)| *id).collect();
-        for id in storages {
-            self.count(id);
-        }
+        self.tally = Tally::from_ledger(&self.ledger, &self.names, &self.storages);
         self.ledger.track_changes();
     }
 

@@ -225,12 +225,15 @@ fn a_leader_of_one_node_leads_several_after_its_exec() {
     let mut leader = Daemon::resume(
         "leader".to_owned(),
         Some(processes.clone()),
-        handoff,
-        descriptors,
+        AdoptedService {
+            state: handoff,
+            descriptors,
+            storage: None,
+            previous: None,
+        },
         lease::DEFAULT_NODE_LEASE,
         Some(network),
         Vec::new(),
-        None,
     )
     .unwrap();
     assert_eq!(leader.address(), Some(processes.as_str()));
@@ -473,19 +476,22 @@ fn resumed_service(network: bool, resumption: Resumption) {
             Daemon::resume(
                 "localhost".to_owned(),
                 Some(address),
-                handoff,
-                descriptors,
+                AdoptedService {
+                    state: handoff,
+                    descriptors,
+                    storage: None,
+                    previous: None,
+                },
                 lease::DEFAULT_NODE_LEASE,
                 None,
                 Vec::new(),
-                None,
             )
             .unwrap()
         }
         Resumption::TakenBack => {
             let (handoff, descriptors) = daemon.hand_over().unwrap();
             daemon
-                .take_back("localhost".to_owned(), handoff, descriptors)
+                .take_back("localhost".to_owned(), handoff, descriptors, None)
                 .unwrap();
             daemon
         }
@@ -1130,7 +1136,8 @@ fn member_exec_handoff_preserves_running_process_and_commits() {
             .hand_over()
             .map_err(|failure| failure.error)
             .unwrap();
-        let mut adopted = MemberState::adopt("member".to_owned(), handoff, fds, None).unwrap();
+        let mut adopted =
+            MemberState::adopt("member".to_owned(), handoff, fds, None, None).unwrap();
         adopted.reply_member_exec(id, true, String::new()).unwrap();
         let member = Daemon::resume_member_state(adopted).unwrap();
 

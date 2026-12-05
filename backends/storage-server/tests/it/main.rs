@@ -4,7 +4,6 @@
 
 mod claim;
 mod directory;
-mod exec;
 mod handoff;
 mod hosts;
 mod peers;
@@ -12,6 +11,7 @@ mod quotas;
 mod remote;
 mod server;
 mod sessions;
+mod succession;
 mod trace;
 mod transfer;
 

@@ -578,6 +578,16 @@ fn bind_join_listener(
     ))
 }
 
+/// The service state handed across a daemon's succession, with the descriptors it names, the
+/// storage server passed on before it, and the retained previous image when an uncommitted
+/// update may still restart adopted engines of that build.
+pub(crate) struct AdoptedService {
+    pub(crate) state: ServiceHandoff,
+    pub(crate) descriptors: Vec<OwnedFd>,
+    pub(crate) storage: Option<storage_server::Storage>,
+    pub(crate) previous: Option<PreviousImage>,
+}
+
 impl Daemon {
     /// Binds the leader's join listener for the endpoint `dist_init_addr` states: its port on
     /// every interface (port 0 picks one). Returns the listener and the endpoint members join at,
@@ -648,9 +658,10 @@ impl Daemon {
         }
     }
 
-    /// Goes on with the service the previous image passed on in an exec
-    /// ([`Daemon::hand_over`]), on host `host`, the name the configuration this image serves with
-    /// gives the node; `address` is the leader's process socket, `None` on a member. A leader
+    /// Goes on with the service the previous process passed on to this one
+    /// ([`Daemon::hand_over`]), with `storage`, the storage server it passed on before
+    /// ([`Daemon::hand_storage`]), on host `host`, the name the configuration this image serves
+    /// with gives the node; `address` is the leader's process socket, `None` on a member. A leader
     /// grants the nodes that join from now on the lease `node_lease`, this image's
     /// `admin_config.node_lease`; each node that joined before keeps the lease it was granted.
     /// `network` is the sockets a leader that accepted no other node binds as this image makes
@@ -659,24 +670,18 @@ impl Daemon {
     /// # Errors
     ///
     /// Fails when the service thread cannot start.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "resuming the daemon service threads handoff state, network sockets, and retained previous image"
-    )]
     pub(crate) fn resume(
         host: String,
         address: Option<String>,
-        mut service: ServiceHandoff,
-        descriptors: Vec<OwnedFd>,
+        mut adopted: AdoptedService,
         node_lease: Duration,
         network: Option<Network>,
         adopted_launches: Vec<proto::config::EngineArgs>,
-        previous: Option<PreviousImage>,
     ) -> anyhow::Result<Self> {
         if let ServiceHandoff::Leader {
             node_lease: granted,
             ..
-        } = &mut service
+        } = &mut adopted.state
         {
             *granted = node_lease;
         }
@@ -689,7 +694,7 @@ impl Daemon {
             handoff: Arc::clone(&handoff),
             waker,
         };
-        let leader = matches!(service, ServiceHandoff::Leader { .. });
+        let leader = matches!(adopted.state, ServiceHandoff::Leader { .. });
         let LeaderEnds {
             service: ends,
             running,
@@ -697,16 +702,8 @@ impl Daemon {
         let thread = std::thread::Builder::new()
             .name("daemon".into())
             .spawn(move || {
-                let served = service::resume(
-                    host,
-                    service,
-                    descriptors,
-                    ends,
-                    network,
-                    adopted_launches,
-                    previous,
-                    &mut stop,
-                );
+                let served =
+                    service::resume(host, adopted, ends, network, adopted_launches, &mut stop);
                 (served, stop)
             })
             .context("starting the daemon's service")?;
@@ -768,11 +765,12 @@ impl Daemon {
         }
     }
 
-    /// Goes on with the service this daemon handed over ([`Daemon::hand_over`]) when the exec it
-    /// was handed over for did not replace the image: the service thread starts again from its
-    /// own handoff and descriptors, as the next image would, with the updater's ends and the stop
-    /// it had, so every process stays supervised (its pidfd, its lifeline, its connections) and
-    /// the updater's link to the service holds.
+    /// Goes on with the service this daemon handed over ([`Daemon::hand_over`]) when the
+    /// successor it was handed over to did not go on: the service thread starts again from its
+    /// own handoff and descriptors, as the successor would, with `storage`, the storage server
+    /// the successor handed back, and with the updater's ends and the stop it had, so every
+    /// process stays supervised (its pidfd, its lifeline, its connections) and the updater's link
+    /// to the service holds.
     ///
     /// # Errors
     ///
@@ -783,6 +781,7 @@ impl Daemon {
         host: String,
         handoff: ServiceHandoff,
         descriptors: Vec<OwnedFd>,
+        storage: Option<storage_server::Storage>,
     ) -> anyhow::Result<()> {
         let (updater, mut stop) = self
             .passed
@@ -796,12 +795,15 @@ impl Daemon {
             .spawn(move || {
                 let served = service::resume(
                     host,
-                    handoff,
-                    descriptors,
+                    AdoptedService {
+                        state: handoff,
+                        descriptors,
+                        storage,
+                        previous: None,
+                    },
                     updater,
                     None,
                     Vec::new(),
-                    None,
                     &mut stop,
                 );
                 (served, stop)
@@ -941,8 +943,8 @@ impl Daemon {
         }
     }
 
-    /// Asks every connected member daemon to `fexecve` in place into `image` (verified against
-    /// `digest` when non-empty) with the stated `HLSE_SYSROOT` (`None` keeps the member's
+    /// Asks every connected member daemon to hand over to a successor running `image` (verified
+    /// against `digest` when non-empty) with the stated `HLSE_SYSROOT` (`None` keeps the member's
     /// environment, `Some(None)` unsets it, `Some(Some(path))` sets it), returning once every
     /// member has replied or disconnected.
     pub(crate) fn member_exec(
@@ -994,6 +996,52 @@ impl Daemon {
                 "the daemon's service stopped while awaiting member exec rollback replies"
             )
         })
+    }
+
+    /// Has the node's storage server pass itself on to the daemon's successor process at the
+    /// other end of `channel` while the service serves on (`ClaimHolder::hand_storage`): the
+    /// receiver is told `Ok` once the successor serves the node's storage, and why otherwise.
+    /// `None` when no storage server serves the node.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this daemon leads no deployment, its service stopped, or the server starts.
+    pub(crate) fn hand_storage(
+        &self,
+        channel: std::os::unix::net::UnixStream,
+    ) -> anyhow::Result<Option<std::sync::mpsc::Receiver<Result<(), String>>>> {
+        let handover = self
+            .handover
+            .as_ref()
+            .context("this daemon is not leading a deployment")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        handover
+            .send(service::HandoverOp::HandStorage { channel, reply: tx })
+            .map_err(|_| anyhow::anyhow!("the daemon's service stopped"))?;
+        rx.recv().map_err(|_| {
+            anyhow::anyhow!("the daemon's service stopped before it passed on its storage")
+        })?
+    }
+
+    /// Has the service go on with `storage`, the storage server a successor that did not go on
+    /// handed back, in place of the one it passed on ([`Daemon::hand_storage`]). A service that
+    /// stopped drops it, which stops the server.
+    pub(crate) fn take_storage_back(&self, storage: storage_server::Storage) {
+        match &self.handover {
+            Some(handover) => {
+                if handover
+                    .send(service::HandoverOp::TakeStorageBack(Box::new(storage)))
+                    .is_err()
+                {
+                    tracing::warn!(
+                        "the daemon's service stopped: the storage server it handed back stops"
+                    );
+                }
+            }
+            None => tracing::warn!(
+                "this daemon leads no deployment: the storage server handed back to it stops"
+            ),
+        }
     }
 
     /// Notifies connected member daemons that the update committed so they may drop their held

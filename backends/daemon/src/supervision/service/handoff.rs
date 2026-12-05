@@ -95,13 +95,6 @@ impl ServiceHandoff {
         }
     }
 
-    /// The storage server's state the handoff carries, once the node started one: what the next
-    /// image checks it reads before it goes on with anything.
-    pub(crate) fn storage_state(&self) -> Option<&[u8]> {
-        let (Self::Leader { local, .. } | Self::Member { local, .. }) = self;
-        ClaimHolder::storage_state(&local.claims)
-    }
-
     /// The process id of the process this node supervises as launch generation `generation` of
     /// `group`'s rank `rank`, when it supervises one: what the next image states of an engine it
     /// adopts.
@@ -122,6 +115,7 @@ impl ServiceHandoff {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ConnectionHandoff {
     unix: bool,
+    #[serde(with = "serde_bytes")]
     received: Vec<u8>,
 }
 
@@ -212,12 +206,7 @@ impl LeaderService {
     /// ([`Self::passes_on`]).
     pub(super) fn hand_over(mut self) -> anyhow::Result<Result<Passed, (Box<Self>, anyhow::Error)>> {
         let mut local_descriptors = Vec::new();
-        // The storage server drains before it passes on, however long that takes: the members'
-        // leases are renewed meanwhile.
-        let handed = renewal::renewing(&mut self.members, || {
-            self.local.hand_over(&mut local_descriptors)
-        });
-        match handed {
+        match self.local.hand_over(&mut local_descriptors) {
             Ok(local) => self.pass_connections(local, local_descriptors).map(Ok),
             Err(error) => Ok(Err((Box::new(self), error))),
         }
@@ -416,28 +405,29 @@ pub(crate) struct Passed {
     pub(crate) updater: Option<Updater>,
 }
 
-/// Goes on with the service the previous image passed on, with its descriptors in the handoff's
-/// order, until `stop`: on the leader with the updater's ends `updater`, naming its node `host`,
-/// as the configuration this image serves with does.
+/// Goes on with the service the previous process passed on in `adopted` (its state, descriptors
+/// in the handoff's order, and the storage server passed on before it), until `stop`: on the
+/// leader with the updater's ends `updater`, naming its node `host`, as the configuration this
+/// image serves with does.
 ///
 /// A leader given `network` ([`super::super::Network`]) accepted no other node and leads several from
 /// now on: it joins nodes at its join listener, serves its process socket on its address, the
 /// connections that already waited at the previous one becoming its connections, and its node is
 /// reached at that address. Every connection, process and claim it held goes on as it was.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "resuming the service thread receives handoff state, descriptors, network sockets, and retained previous image"
-)]
 pub(crate) fn resume(
     host: String,
-    handoff: ServiceHandoff,
-    descriptors: Vec<OwnedFd>,
+    adopted: super::super::AdoptedService,
     updater: Updater,
     network: Option<super::super::Network>,
     adopted_launches: Vec<proto::config::EngineArgs>,
-    previous: Option<super::super::PreviousImage>,
     stop: &mut Stop,
 ) -> anyhow::Result<Ended> {
+    let super::super::AdoptedService {
+        state: handoff,
+        descriptors,
+        storage,
+        previous,
+    } = adopted;
     let mut descriptors = descriptors.into_iter();
     let mut next = || {
         descriptors
@@ -505,11 +495,14 @@ pub(crate) fn resume(
                 });
             }
             let mut rest: std::vec::IntoIter<OwnedFd> = descriptors.collect::<Vec<_>>().into_iter();
-            // The storage server's state is restored before the service goes on, however long
-            // that takes: the members' leases are renewed meanwhile.
-            let mut local = renewal::renewing(&mut adopted_members, || {
-                Local::adopt(host.clone(), *local, &mut rest, &adopted_launches, previous)
-            })?;
+            let mut local = Local::adopt(
+                host.clone(),
+                *local,
+                &mut rest,
+                &adopted_launches,
+                storage,
+                previous,
+            )?;
             let deployment = local.claims.deployment().to_owned();
             if let Some(joins) = &mut joins {
                 joins.deployment = Some(deployment.clone());
@@ -623,16 +616,19 @@ pub(crate) fn resume(
         ServiceHandoff::Member {
             leader,
             version,
-            mut lease,
+            lease,
             local,
         } => {
-            let mut leader = leader.resume(next()?)?;
+            let leader = leader.resume(next()?)?;
             let mut rest: std::vec::IntoIter<OwnedFd> = descriptors.collect::<Vec<_>>().into_iter();
-            // The storage server's state is restored before the service goes on, however long
-            // that takes: the lease is held on meanwhile.
-            let local = renewal::beating(&mut leader, &mut lease, || {
-                Local::adopt(host, *local, &mut rest, &adopted_launches, previous)
-            })?;
+            let local = Local::adopt(
+                host,
+                *local,
+                &mut rest,
+                &adopted_launches,
+                storage,
+                previous,
+            )?;
             tracing::info!("the service goes on from the previous daemon");
             serve_member(local, leader, version, lease, stop)
         }

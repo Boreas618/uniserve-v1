@@ -43,6 +43,7 @@ pub(crate) struct ChoiceHandoff {
     pub(crate) replica: usize,
     pub(crate) engine_request: u64,
     pub(crate) consumed: u64,
+    #[serde(default, with = "super::handoff::option_bytes")]
     pub(crate) record: Option<Vec<u8>>,
     pub(crate) ended: bool,
     /// What the choice's events carry across the exec beside its stream and record.

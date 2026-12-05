@@ -17,7 +17,7 @@ use ::storage::{
     Claim, Claimant, Client, Error, Key, Location, Mode, Role, Scope, Sharing, StorageRecord,
     TensorRecord,
 };
-use storage_server::{Children, Control, Handoff, Program, Server};
+use storage_server::{Children, Control, Handover, Program, Server};
 
 /// The helper executable a test's server runs its children from, logging warnings and errors
 /// alone beside the test's output.
@@ -65,7 +65,7 @@ pub(crate) struct Running {
     /// The loopback address other hosts' heads connect to.
     pub(crate) tcp: String,
     control: Arc<Control>,
-    thread: Option<std::thread::JoinHandle<Option<Handoff>>>,
+    thread: Option<std::thread::JoinHandle<bool>>,
     _directory: tempfile::TempDir,
 }
 
@@ -179,7 +179,7 @@ impl Running {
         Self::on_thread(directory, socket, address, move || (server, lock))
     }
     /// Runs the server `make` makes, with its socket's lock, on a thread of its own until
-    /// dropped, or until an exec passes it on ([`Running::exec`]).
+    /// dropped, or until it hands itself over ([`Running::hand_over`]).
     fn on_thread(
         directory: tempfile::TempDir,
         socket: PathBuf,
@@ -197,35 +197,45 @@ impl Running {
         }
     }
 
-    /// Runs the server `make` makes on a thread of its own under `control`: its state once an
-    /// exec passed it on, or nothing once stopped.
+    /// Runs the server `make` makes on a thread of its own under `control`: whether it handed
+    /// itself over when it ended. A server that handed itself over leaves the socket to its
+    /// successor.
     fn serve(
         control: Arc<Control>,
         make: impl FnOnce() -> (Server, service::host::SocketLock) + Send + 'static,
-    ) -> std::thread::JoinHandle<Option<Handoff>> {
+    ) -> std::thread::JoinHandle<bool> {
         std::thread::spawn(move || {
             let (mut server, lock) = make();
-            let settings = server.run(&control).unwrap();
-            settings.map(|settings| server.freeze(settings, lock.hand_over()).unwrap())
+            let handed = server.run(&control, &lock).unwrap();
+            if handed {
+                drop(lock.hand_over());
+            }
+            handed
         })
     }
 
-    /// Passes the server on across an exec as the state-holding process does, standing for the
-    /// process's next image on a new thread of this process: the server stops once nothing is
-    /// in flight and the new thread goes on with its state, running its children from
-    /// `program`.
-    pub(crate) fn exec(&mut self, program: Option<Program>) {
-        self.control.ask_exec(None);
-        let handoff = self
-            .thread
-            .take()
-            .unwrap()
-            .join()
-            .unwrap()
-            .expect("the server stopped instead of passing itself on");
+    /// Hands the server over to a successor as the state-holding process does to the process
+    /// that serves after it, the successor standing for that process on a new thread of this
+    /// process: the server serves on while its state is copied, and the successor serves the
+    /// same connections and supervises the same children from the boundary on, running them
+    /// from `program` once one ends.
+    pub(crate) fn hand_over(&mut self, program: Option<Program>) {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let successor =
+            std::thread::spawn(move || Server::succeed(theirs, NODE.to_owned(), program));
+        let (outcome, told) = std::sync::mpsc::channel();
+        self.control.hand_to(Handover {
+            channel: ours,
+            settings: None,
+            outcome,
+        });
+        assert_eq!(told.recv().unwrap(), Ok(()));
+        let handed = self.thread.take().unwrap().join().unwrap();
+        assert!(handed, "the server stopped instead of handing itself over");
+        let storage_server::Succession { server, lock, .. } = successor.join().unwrap().unwrap();
         self.control = Arc::new(Control::new().unwrap());
         self.thread = Some(Self::serve(Arc::clone(&self.control), move || {
-            Server::thaw(handoff, NODE.to_owned(), program).unwrap()
+            (server, lock)
         }));
     }
 }

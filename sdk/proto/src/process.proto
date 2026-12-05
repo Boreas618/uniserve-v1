@@ -1207,11 +1207,11 @@ message LeaderExec {
   uint64 deadline_ms = 1;
 }
 
-// Leader request for a member daemon to replace its own image in place across `fexecve`.
+// Leader request for a member daemon to hand its deployment over to a successor process.
 message MemberExec {
   // Monotonic request identifier echoed in `MemberExecReply`.
   uint64 id = 1;
-  // Path to the executable image the member should `fexecve` into.
+  // Path to the executable image the member's successor should run.
   string image = 2;
   // Expected SHA-256 hex digest of `image` (empty skips digest verification).
   string digest = 3;

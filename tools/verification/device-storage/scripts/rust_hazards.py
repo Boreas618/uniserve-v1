@@ -109,9 +109,14 @@ SERVER_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
         "let level = queue.levels.iter_mut().find(|level| !level.is_empty())?;",
     ),
     (
-        "BusyHandover_quiescent",
-        "backends/storage-server/src/server/exec.rs",
-        "&& self.transfers.tasks.is_empty()",
+        "BusyHandover_main_loop_quiet",
+        "backends/storage-server/src/server/succession.rs",
+        "&& self.transfers.quiescent()",
+    ),
+    (
+        "BusyHandover_transfers_quiescent",
+        "backends/storage-server/src/server/transfers.rs",
+        "self.tasks.is_empty()",
     ),
 )
 
@@ -422,7 +427,7 @@ SPEC_HAZARDS: tuple[SpecHazard, ...] = (
         "BusyHandover",
         "TaskFinality",
         "lemma_step_misc_preserves",
-        "backends/storage-server/src/server/exec.rs (`Server::quiescent`, `self.transfers.tasks.is_empty()`)",
+        "backends/storage-server/src/server/succession.rs (`Server::main_loop_quiet`) and transfers.rs (`Transfers::quiescent`, `self.tasks.is_empty()`)",
         mutation(
             "spec/actions.rs",
             """    &&& forall|t: u64| #[trigger] pre.tasks.contains_key(t) ==>

@@ -54,6 +54,16 @@ pub(super) struct DisconnectedTasks {
 }
 
 /// The connector process and its connection.
+/// The connector's state as a handover passes it to the successor, no task of it running.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct KvHandoff {
+    process: crate::child::ProcessHandoff,
+    client: Option<ClientId>,
+    next: u64,
+    offered: Vec<u64>,
+    releasing: Vec<u64>,
+}
+
 pub(super) struct KvStorage {
     process: Process,
     /// The connected connector's client.
@@ -89,9 +99,44 @@ impl KvStorage {
         self.process.configure(settings);
     }
 
-    /// Stops the connector process before an exec handover.
-    pub(super) fn stop(&mut self) {
-        self.process.stop();
+    /// The connector as a handover's successor takes it, once no task of it runs
+    /// ([`Self::is_quiescent`]): its supervisor, its connected client and the pools it was
+    /// given, which it keeps mapped, and the releases still due. The connector process goes on.
+    pub(super) fn hand_over(&self, pidfd: impl FnOnce(&Arc<OwnedFd>) -> usize) -> KvHandoff {
+        KvHandoff {
+            process: self.process.hand_over(pidfd),
+            client: self.client,
+            next: self.next,
+            offered: self.offered.iter().copied().collect(),
+            releasing: self.releasing.iter().copied().collect(),
+        }
+    }
+
+    /// The successor serves the connector: this server lets go of its process.
+    pub(super) fn let_go(&mut self) {
+        self.process.let_go();
+    }
+
+    /// The connector a predecessor handed over ([`Self::hand_over`]), its supervisor waiting as
+    /// `restart_after` states, the running process's pidfd given by `pidfd` from its index.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Process::take_over`] does.
+    pub(super) fn take_over(
+        handoff: KvHandoff,
+        restart_after: crate::child::Backoff,
+        pidfd: impl FnOnce(usize) -> std::io::Result<Arc<OwnedFd>>,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            process: Process::take_over(handoff.process, restart_after, pidfd)?,
+            client: handoff.client,
+            tasks: HashMap::new(),
+            next: handoff.next,
+            offered: handoff.offered.into_iter().collect(),
+            releasing: handoff.releasing.into_iter().collect(),
+            lost: Vec::new(),
+        })
     }
 
     /// Reaps the connector child process if it has exited.

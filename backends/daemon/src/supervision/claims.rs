@@ -24,10 +24,13 @@
 //! the epochs whose storage on the node ends (`retire`): the epoch a commit superseded, or the
 //! epoch a rollback discarded.
 //!
-//! A change of the storage settings that the running server reads when it acts is taken at once
-//! (`storage::Client::configure`); one it takes only at its start is taken across the daemon's
-//! `exec` ([`ClaimHolder::handoff`]): the server passes itself on with the new settings, and the
-//! daemon's next image goes on with every connection, tensor and buffer pool under them.
+//! The server passes itself on to the daemon's successor process while it serves
+//! ([`ClaimHolder::hand_storage`]): the successor takes every connection, tensor and buffer pool
+//! over and serves them before the daemon's own state crosses ([`ClaimHolder::handoff`]), and a
+//! successor that does not go on hands the server back the same way
+//! ([`ClaimHolder::take_storage_back`]). A change of the storage settings that the running server
+//! reads when it acts is taken at once (`storage::Client::configure`); one it takes only at its
+//! start is taken across that handover, which passes the server on with the new settings.
 //!
 //! A previous epoch kept in host storage on trial (`KeepWeights` with
 //! `to_host`) has its weights moved there by the server's Transfer Server
@@ -108,9 +111,13 @@ pub(crate) struct ClaimHolder {
     /// The settings of the deployment's storage server (`storage_config` and its Mooncake
     /// connector, `kv_cache_config.mooncake`), which a claim that states none of its own takes
     /// ([`Self::settings`]): the ones the server serves with, or, when they differ in a setting
-    /// it takes only at its start, the ones it serves with after the daemon's next exec.
+    /// it takes only at its start, the ones it serves with once it passed itself on to the
+    /// daemon's successor.
     settings: storage::Settings,
-    /// The storage server, once it serves.
+    /// The storage server, once it serves. After the server passed itself on to the daemon's
+    /// successor ([`Self::hand_storage`]) this owner's thread has ended and the successor serves
+    /// the same socket, connections and record, so the record this owner kept still states the
+    /// server the node's storage is reached at.
     storage: Option<storage_server::Storage>,
     /// The server's start while it runs, until the service thread settles it.
     starting: Option<Starting>,
@@ -131,9 +138,10 @@ pub(crate) struct ClaimHolder {
     stated: Option<storage::protocol::PeerSecret>,
 }
 
-/// A node's storage server and claim as they cross the daemon's exec: the server's state, the
-/// claim's state and the endpoint its engines were told. The descriptors travel beside it: the
-/// claiming connection's first, then the server's ([`storage_server::Handoff::descriptors`]).
+/// A node's claim as it crosses to the daemon's successor process: the claim's state and the
+/// endpoint its engines were told, whose connection travels beside it as the one descriptor, and
+/// whether a storage server serves the node, which passed itself on to the successor before
+/// ([`ClaimHolder::hand_storage`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Handoff {
     runtime: service::RuntimeDirectory,
@@ -141,11 +149,8 @@ pub(crate) struct Handoff {
     remote_pages: bool,
     settings: storage::Settings,
     claim: Option<(storage::ClaimHandoff, String)>,
-    /// The storage server's state ([`storage_server::Handoff::state`]) and how many descriptors
-    /// it names, once the node started one. The state is one MessagePack `bin`: the next image
-    /// reads it as one copy and a reader that does not need it skips it whole, where an array
-    /// of its bytes would be written and read one byte at a time.
-    storage: Option<(serde_bytes::ByteBuf, usize)>,
+    /// Whether the node's storage server serves: the successor took it over already.
+    storage: bool,
     /// The deployment's peer secret, as this node knows it, and as its claim stated it.
     #[serde(default)]
     peer_secret: Option<storage::protocol::PeerSecret>,
@@ -181,7 +186,7 @@ impl ClaimHolder {
 
     /// The deployment's peer secret, which the leader states in every claim it routes: the one
     /// this node holds, or, on the leader's node before any, a new one from the kernel's random
-    /// source, which the daemon keeps across its execs.
+    /// source, which the daemon passes on to each successor process.
     ///
     /// # Errors
     ///
@@ -369,8 +374,8 @@ impl ClaimHolder {
 
     /// Has the storage server of `deployment` serve with `settings` from now on, as the
     /// deployment states them anew: a server that serves takes every setting it reads when it
-    /// acts at once; settings it takes only at its start are its settings after the daemon's
-    /// next exec, which passes it on with them ([`Self::handoff`]); a server this node starts
+    /// acts at once; settings it takes only at its start are its settings once it passed itself
+    /// on to the daemon's successor with them ([`Self::hand_storage`]); a server this node starts
     /// later starts with them, and one that starts now takes them once it serves.
     ///
     /// # Errors
@@ -396,7 +401,7 @@ impl ClaimHolder {
     }
 
     /// Has the server that serves take [`Self::settings`]: at once the settings it reads when it
-    /// acts, across the daemon's next exec the ones it takes only at its start.
+    /// acts, across its handover to the daemon's successor the ones it takes only at its start.
     ///
     /// # Errors
     ///
@@ -408,7 +413,8 @@ impl ClaimHolder {
         if storage.restarts(&self.settings) {
             tracing::info!(
                 deployment = %self.deployment,
-                "the storage server takes its new settings across the daemon's next exec"
+                "the storage server takes its new settings as it passes itself on to the daemon's \
+                 successor"
             );
             return Ok(());
         }
@@ -891,22 +897,63 @@ impl ClaimHolder {
             .with_context(|| format!("reading the quotas of deployment {deployment}"))
     }
 
-    /// Passes the storage server and the claim on across the daemon's exec
-    /// ([`ClaimHolder::adopt`]): their state, and the descriptors in the second value, the
-    /// claiming connection's first. The server passes itself on once nothing is in flight, with
-    /// [`Self::settings`]. This daemon holds neither afterwards.
+    /// Has the storage server pass itself on to the daemon's successor process at the other end
+    /// of `channel`, serving with [`Self::settings`] after it, while it serves on meanwhile
+    /// (`storage_server::Handle::hand_to`): the receiver is told `Ok` once the successor serves
+    /// the node's storage, and why otherwise, the server then serving on here as it was. `None`
+    /// when no server serves the node, which then hands nothing over.
+    ///
+    /// # Errors
+    ///
+    /// Fails while the server starts: the claims that await it are this process's to answer.
+    pub(crate) fn hand_storage(
+        &mut self,
+        channel: UnixStream,
+    ) -> anyhow::Result<Option<std::sync::mpsc::Receiver<Result<(), String>>>> {
+        anyhow::ensure!(
+            self.starting.is_none(),
+            "the storage server of {} starts: the daemon passes it on once it serves",
+            self.deployment
+        );
+        Ok(self.storage.as_ref().map(|storage| {
+            storage
+                .handle()
+                .hand_to(channel, Some(self.settings.clone()))
+        }))
+    }
+
+    /// Goes on with the storage server a successor that did not go on handed back
+    /// (`storage_server::Storage::take`), in place of the one this holder passed on to it
+    /// ([`Self::hand_storage`]).
+    pub(crate) fn take_storage_back(&mut self, storage: storage_server::Storage) {
+        tracing::info!(
+            deployment = %self.deployment,
+            "the daemon serves the deployment's storage again"
+        );
+        self.storage = Some(storage);
+    }
+
+    /// Passes the claim on to the daemon's successor process ([`ClaimHolder::adopt`]): its state,
+    /// and the claiming connection's descriptor in the second value. The storage server passed
+    /// itself on to the successor before ([`Self::hand_storage`]); this settles that handover.
+    /// This daemon holds neither afterwards.
     ///
     /// # Errors
     ///
     /// Fails, changing nothing, while the server starts: the claims that await it are this
-    /// image's to answer. Fails also when the claiming connection has unread messages, or the
-    /// server cannot pass itself on.
+    /// image's to answer. Fails also when the server serves on here, not having passed itself
+    /// on, or when the claiming connection has unread messages.
     pub(crate) fn handoff(&mut self) -> anyhow::Result<(Handoff, Vec<OwnedFd>)> {
         anyhow::ensure!(
             self.starting.is_none(),
             "the storage server of {} starts: the daemon passes it on once it serves",
             self.deployment
         );
+        if let Some(storage) = &mut self.storage {
+            storage
+                .handed()
+                .context("the storage server has not passed itself on to the successor")?;
+        }
         let mut descriptors = Vec::new();
         let claim = match self.claim.take() {
             Some((client, tcp)) => {
@@ -916,47 +963,47 @@ impl ClaimHolder {
             }
             None => None,
         };
-        let storage = match self.storage.take() {
-            Some(storage) => {
-                let handoff = storage.freeze(Some(self.settings.clone()))?;
-                let count = handoff.descriptors.len();
-                descriptors.extend(handoff.descriptors);
-                Some((serde_bytes::ByteBuf::from(handoff.state), count))
-            }
-            None => None,
-        };
         let handoff = Handoff {
             runtime: self.runtime.clone(),
             deployment: self.deployment.clone(),
             remote_pages: self.remote_pages,
             settings: self.settings.clone(),
             claim,
-            storage,
+            storage: self.storage.is_some(),
             peer_secret: self.peer_secret,
             stated: self.stated,
         };
         Ok((handoff, descriptors))
     }
 
-    /// The storage server's state `handoff` carries, once the node started one.
-    pub(crate) fn storage_state(handoff: &Handoff) -> Option<&[u8]> {
-        handoff.storage.as_ref().map(|(state, _)| state.as_slice())
+    /// The storage server this holder settled the handover of ([`Self::handoff`]), which serves
+    /// in the successor: what a holder that goes on from the same handoff after all is given,
+    /// until the successor hands the server back ([`Self::take_storage_back`]).
+    pub(crate) fn take_handed_storage(&mut self) -> Option<storage_server::Storage> {
+        self.storage.take()
     }
 
-    /// Goes on with the storage server and the claim the daemon's previous image passed on,
-    /// with their descriptors; `node` is this node's name in the deployment and `address` the
-    /// address the other nodes reach it at.
+    /// Goes on with the claim the daemon's previous process passed on, with its descriptors, and
+    /// `storage`, the storage server that process passed on before; `node` is this node's name
+    /// in the deployment and `address` the address the other nodes reach it at.
     ///
     /// # Errors
     ///
-    /// Fails when the descriptors are not the handoff's, this build does not read the server's
-    /// state, or the claim's connection cannot be resumed.
+    /// Fails when the descriptors are not the handoff's, the handoff states a storage server
+    /// and none is given or the other way round, or the claim's connection cannot be resumed.
     pub(crate) fn adopt(
         node: String,
         address: Option<std::net::IpAddr>,
         handoff: Handoff,
         descriptors: Vec<OwnedFd>,
+        storage: Option<storage_server::Storage>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            handoff.storage == storage.is_some(),
+            "the handoff states {} storage server, and {} was taken over",
+            if handoff.storage { "a" } else { "no" },
+            if storage.is_some() { "one" } else { "none" }
+        );
         let mut descriptors = descriptors.into_iter();
         let mut holder = Self::new(
             handoff.runtime,
@@ -975,25 +1022,7 @@ impl ClaimHolder {
             }
             None => None,
         };
-        if let Some((state, count)) = handoff.storage {
-            let handoff = storage_server::Handoff {
-                state: state.into_vec(),
-                descriptors: descriptors.by_ref().take(count).collect(),
-            };
-            anyhow::ensure!(
-                handoff.descriptors.len() == count,
-                "the storage server's handoff lacks descriptors"
-            );
-            let mut prefix = service::logging::arguments();
-            prefix.push(storage::SERVICE.to_owned());
-            let program = storage_server::Program::running(prefix)
-                .context("opening this daemon's image for the storage server's children")?;
-            holder.storage = Some(storage_server::Storage::resume(
-                handoff,
-                &holder.node,
-                program,
-            )?);
-        }
+        holder.storage = storage;
         holder.claim = claim;
         holder.peer_secret = handoff.peer_secret;
         holder.stated = handoff.stated;
