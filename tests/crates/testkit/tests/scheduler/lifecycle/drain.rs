@@ -469,10 +469,11 @@ fn a_continuation_on_the_lender_s_host_imports_the_lend_from_this_host_s_pool() 
     continued(&harness, id, PROMPT, &batches, &[PROMPT as i32]);
 }
 
-/// P/D of a model that keeps a recurrent state: the continuation's import brings the state's
-/// checkpoint at the prompt's last block boundary beside the live state and the attention pages,
-/// and its commit, which publishes that checkpoint as the prompt's snapshot, is taken: the
-/// continuation decodes the sampled token as its first call and generates the rest of its budget.
+/// P/D of a model that keeps a recurrent state: the continuation pins the attention blocks the
+/// lend holds in this pool, and its import brings the state's checkpoint at the prompt's last block
+/// boundary beside the live state and the attention tail; its commit, which publishes the pinned
+/// blocks as they lie and that checkpoint as the prompt's snapshot, is taken: the continuation
+/// decodes the sampled token as its first call and generates the rest of its budget.
 #[test]
 fn a_recurrent_state_s_continuation_imports_the_checkpoint_its_commit_publishes() {
     // Two whole blocks and a partial one: the prompt's last block boundary is position 8, whose
@@ -512,11 +513,12 @@ fn a_recurrent_state_s_continuation_imports_the_checkpoint_its_commit_publishes(
 }
 
 /// P/D of a model that keeps a recurrent state, whose decode replica holds a cached prefix of the
-/// prompt: the continuation maps the prefix, imports the positions past it, and its imported step's
-/// commit takes the checkpoint at the prompt's last block boundary as the one it holds. The import
-/// brought the state after the lent positions into its live page, so its first call, a decode of
-/// the sampled token, restores no checkpoint: neither the mapped prefix's, which the imported step
-/// superseded, nor the one the import brought.
+/// prompt: the continuation maps the prefix, takes the lent positions past it (the lend's committed
+/// blocks pinned in place, the rest imported), and its imported step's commit takes the checkpoint
+/// at the prompt's last block boundary as the one it holds. The import brought the state after the
+/// lent positions into its live page, so its first call, a decode of the sampled token, restores no
+/// checkpoint: neither the mapped prefix's, which the imported step superseded, nor the one the
+/// import brought.
 #[test]
 fn a_recurrent_state_s_continuation_over_a_cached_prefix_decodes_from_the_imported_state() {
     // Five whole blocks and a partial one: the decode replica holds the prompt's first two
@@ -558,14 +560,32 @@ fn a_recurrent_state_s_continuation_over_a_cached_prefix_decodes_from_the_import
     let mut continuation = request;
     continuation.transfer = false;
     continuation.lend = Some(lend);
+    let skip = harness.taken().len();
     let batches = resubmitted(&mut harness, continuation, generated);
-    // The appended context imports the blocks past the mapped prefix through the prompt's end.
-    let past = (0, CACHED / BLOCK, PROMPT.div_ceil(BLOCK) - CACHED / BLOCK);
-    let imported = harness
-        .taken()
-        .into_iter()
-        .any(|request| matches!(request, Request::Import { tables, .. } if tables.contains(&past)));
-    assert!(imported, "the import starts past the mapped prefix");
+    // The appended context takes the blocks past the mapped prefix through the prompt's end from
+    // the lend: the lend lies in this pool, so its committed blocks are pinned in place and the
+    // import brings the rest; the mapped prefix comes from neither.
+    let mut taken: Vec<u32> = Vec::new();
+    for request in harness.taken().into_iter().skip(skip) {
+        match request {
+            Request::Pin {
+                class: 0, at, keys, ..
+            } if at >= CACHED / BLOCK => {
+                taken.extend(at..at + keys.len() as u32);
+            }
+            Request::Import { tables, .. } => {
+                let appended = tables.into_iter().filter(|(class, ..)| *class == 0);
+                taken.extend(appended.flat_map(|(_, at, count)| at..at + count));
+            }
+            _ => {}
+        }
+    }
+    taken.sort_unstable();
+    let past: Vec<u32> = (CACHED / BLOCK..PROMPT.div_ceil(BLOCK)).collect();
+    assert_eq!(
+        taken, past,
+        "the lent positions past the mapped prefix, each once"
+    );
     continued(&harness, id, PROMPT, &batches, &[PROMPT as i32]);
 
     let first = batches

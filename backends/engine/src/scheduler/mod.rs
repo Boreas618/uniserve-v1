@@ -335,6 +335,29 @@ pub struct Scheduler {
     /// outstanding, a release), and one the pool answers short waits again
     /// ([`Scheduler::submit_roomed_imports`]). The log of its landing measures from both.
     import_rooms: HashMap<OwnerId, (runtime::Request, usize, usize, Instant, Option<Instant>)>,
+    /// The holder owners of an epoch update's pre-copy, by the predecessor's `(session, owner)`
+    /// each copies ([`Scheduler::precopy`]), until a continuation takes one or the scheduler
+    /// resumes.
+    holders: serving::Holders,
+    /// When the holders no continuation took are given back: a drain's lend's span after the
+    /// scheduler resumed, set while holders remain ([`Scheduler::release_stale_holders`]).
+    holders_until: Option<Instant>,
+    /// The in-place adoptions of lent requests' committed blocks whose pool answers are
+    /// outstanding, by the continuation's owner ([`Scheduler::adopt_in_place`]).
+    adoptions: serving::Adoptions,
+    /// The positions a continuation's owner holds of each class before its import, by owner,
+    /// until the import is answered: those of a pre-copy holder it took and those its in-place
+    /// adoption pinned. The import names none of them, and a failed import releases them before
+    /// the request computes its prompt.
+    adopted: HashMap<OwnerId, std::collections::BTreeMap<u8, std::collections::BTreeSet<u32>>>,
+    /// The blocks a continuation's owner pinned in place of its lent owner's, `(class, position)`
+    /// with the key each was pinned under, by owner, until the request publishes them or the
+    /// owner leaves: cached under their keys already, they publish without a `Commit`
+    /// ([`Scheduler::publish`]).
+    in_place: HashMap<OwnerId, std::collections::BTreeMap<(u8, u32), storage::Key>>,
+    /// The pool's answer to the pre-copy's `Owners` listing while one is asked: `Some(None)` for a
+    /// refusal.
+    owners_listed: Option<Option<Vec<serving::OwnerRun>>>,
     /// The transports the session's Storage Server crosses hosts by in a handoff, the first
     /// preferred, as it stated them when the session opened (`storage_config.handoff_transports`):
     /// an import reads the lent pages over the first.
@@ -848,6 +871,12 @@ impl Scheduler {
             lending: HashMap::new(),
             importing: HashMap::new(),
             import_rooms: HashMap::new(),
+            holders: HashMap::new(),
+            holders_until: None,
+            adoptions: HashMap::new(),
+            adopted: HashMap::new(),
+            in_place: HashMap::new(),
+            owners_listed: None,
             transports: opened.transports.clone(),
             session: opened.session,
             moving: HashMap::new(),
@@ -1277,6 +1306,7 @@ impl Scheduler {
         self.pending_carriers.extend(moving);
 
         let submitted = self.submitted();
+        self.release_stale_holders();
         if !self.paused {
             self.step += 1;
             self.preempt_yielding();
@@ -1434,6 +1464,13 @@ impl Scheduler {
     /// `Resume`: the scheduler forms batches again and admits again; the placements it was given
     /// while paused launch their answer now.
     fn resume(&mut self) {
+        // The holders an epoch update's pre-copy attached wait for their continuations no longer
+        // than a drain's lend stands: past it, a continuation that has not arrived finds its lent
+        // owner released and computes its prompt, so a holder none took then is given back
+        // ([`Scheduler::release_stale_holders`]).
+        if !self.holders.is_empty() {
+            self.holders_until = Some(self.clock.now() + self.config.lease);
+        }
         self.paused = false;
         self.draining = None;
         self.take(Input::Uncordon);

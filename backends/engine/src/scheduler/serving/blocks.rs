@@ -102,6 +102,18 @@ impl Scheduler {
             };
             let at = self.position(class, *index);
             let key = Key(key.digest.0);
+            // A block the owner pinned in place of its lent owner's under this key is cached
+            // under it already: it is published as it lies, as a commit answered `Duplicate`
+            // would be. The pool takes no commit of a block the owner holds by a pin.
+            let pinned = self
+                .in_place
+                .get_mut(&owner)
+                .and_then(|pinned| pinned.remove(&(class, at)));
+            if tail.is_none() && pinned == Some(key) {
+                let identity = self.blocks.identity(key, class);
+                blocks.push((owner, class, at, key, Some(Some(identity))));
+                continue;
+            }
             blocks.push((owner, class, at, key, None));
             self.pair.submit(runtime::Request::Commit {
                 owner,
@@ -112,8 +124,25 @@ impl Scheduler {
                 after: Vec::new(),
             });
         }
+        if self
+            .in_place
+            .get(&owner)
+            .is_some_and(|pinned| pinned.is_empty())
+        {
+            self.in_place.remove(&owner);
+        }
         if blocks.is_empty() {
             self.take(publish.learned(Vec::new()));
+            return;
+        }
+        // Every block was pinned in place: the machine learns their identities at once, within
+        // the outputs being performed. Their host tier offers were the lender's publication's.
+        if blocks.iter().all(|block| block.4.is_some()) {
+            let ids: Vec<usize> = blocks
+                .iter()
+                .filter_map(|block| block.4.flatten())
+                .collect();
+            self.take(publish.learned(ids));
             return;
         }
         self.publishing.push(Publishing { publish, blocks });
@@ -941,6 +970,13 @@ impl Scheduler {
             return;
         };
         let trace = entry.input.trace;
+        // A lend of this pool is adopted in place first: the import then names only what the
+        // pins did not hold. A continuation that took a pre-copy holder holds its positions
+        // already, and its lent blocks lie in another layout.
+        if self.lent_here(&lend) && !self.adopted.contains_key(&owner) {
+            self.adopt_in_place(owner, &lend, import);
+            return;
+        }
         // The pages are read over the first transport the session's Storage Server crosses
         // hosts by; a server that states none imports nothing, and the request computes its
         // prompt here.
@@ -951,6 +987,7 @@ impl Scheduler {
                  prompt here"
             );
             self.count_import(None);
+            self.release_adopted(owner);
             self.take(import.failed());
             return;
         };
@@ -960,6 +997,9 @@ impl Scheduler {
         // as a step that computed the positions here would: the import brings that checkpoint
         // from the lender's table beside the live value.
         let checkpoint = self.checkpoint(id, base, top);
+        // The positions the request's owner holds already, from a pre-copy holder it took or its
+        // in-place adoption's pins, are its own: the import names only the others.
+        let held = self.adopted.get(&owner);
         let mut tables: Vec<(u8, u32, u32)> = Vec::new();
         for &class in &self.contexts {
             if self.overwritten.contains(&class) {
@@ -969,13 +1009,29 @@ impl Scheduler {
                 }
                 continue;
             }
-            let first = base / block;
-            let end = top.div_ceil(block);
-            if end > first {
-                let at = u32::try_from(first).unwrap_or(u32::MAX);
-                let count = u32::try_from(end - first).unwrap_or(u32::MAX);
-                tables.push((class, at, count));
-            }
+            let first = u32::try_from(base / block).unwrap_or(u32::MAX);
+            let end = u32::try_from(top.div_ceil(block)).unwrap_or(u32::MAX);
+            let held = held.and_then(|held| held.get(&class));
+            tables.extend(super::precopy::lacking(held, class, first, end));
+        }
+        // Every position is the owner's already: nothing moves, and the step lands as imported, as a
+        // copy that landed does ([`Scheduler::responded`]).
+        if tables.is_empty() {
+            let record = self.cache.get(&id).map_or(0, |entry| entry.prompt.len());
+            let input = if top < record {
+                self.adopted.remove(&owner);
+                self.count_import(Some(0));
+                if let Some(entry) = self.cache.get_mut(&id) {
+                    entry.restore = None;
+                }
+                import.imported(Vec::new())
+            } else {
+                self.count_import(None);
+                self.release_adopted(owner);
+                import.failed()
+            };
+            self.take(input);
+            return;
         }
         // Every lend names the Storage Server of its lender's host when that server listens at a
         // TCP endpoint. A lend that names this scheduler's own server lies in the pool this
@@ -1040,6 +1096,7 @@ impl Scheduler {
                          prompt here"
                     );
                     self.count_import(None);
+                    self.release_adopted(owner);
                     self.take(import.failed());
                     self.perform();
                 }

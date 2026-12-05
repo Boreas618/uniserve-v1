@@ -788,6 +788,7 @@ impl From<&Lend> for wire::Lend {
             owner: lend.owner,
             tokens: lend.tokens,
             stored: lend.stored,
+            root: lend.root.map(Vec::from).unwrap_or_default(),
         }
     }
 }
@@ -800,6 +801,8 @@ impl From<wire::Lend> for Lend {
             owner: lend.owner,
             tokens: lend.tokens,
             stored: lend.stored,
+            // A root of any other length than a key's is none: the importer publishes nothing.
+            root: <[u8; 32]>::try_from(lend.root.as_slice()).ok(),
         }
     }
 }
