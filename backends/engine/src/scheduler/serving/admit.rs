@@ -187,6 +187,11 @@ impl Scheduler {
         if self.waiting.is_empty() || self.paused || self.draining.is_some() {
             return;
         }
+        // The catalogue asked at the scheduler's construction is not answered yet: a request
+        // admitted now would compute what the pool holds cached ([`Scheduler::new`]).
+        if !self.catalogue_known {
+            return;
+        }
         self.reject_waiting();
 
         if self.contended() {

@@ -170,6 +170,7 @@ impl Scheduler {
             }
         }
         self.grow(grows);
+        self.settle_deferred_misses();
         self.offer_blocks();
         if std::mem::take(&mut self.block_events) {
             self.close_block_event(&BlockEvent::Flush);
@@ -267,8 +268,13 @@ impl Scheduler {
             return false;
         };
         // A request whose positions are being copied to another group forms no step until the
-        // copy ends; one a shortage named to give way forms none until it is preempted.
-        if entry.moving || entry.pins > 0 || self.yielding.contains(&id) {
+        // copy ends; one a shortage named to give way forms none until it is preempted; one
+        // whose map was a miss forms none over the positions the pool did not pin.
+        if entry.moving
+            || entry.pins > 0
+            || !entry.missing.is_empty()
+            || self.yielding.contains(&id)
+        {
             return true;
         }
         if let Some(holds) = self.media_holds(id, view) {
@@ -1269,7 +1275,8 @@ impl Scheduler {
             ) if blocks.len() < keys.len() => {
                 // An admission's map short of blocks another session evicted is a miss: the
                 // request is admitted again without them once every run of the map is
-                // answered. Any other short pin ends it.
+                // answered ([`Scheduler::map_settled`]). Only a pin of no admission's map ends
+                // its request.
                 let mapping = self.map_answered(*owner, *class, *at);
                 let short = mapping && self.map_short(*owner, *class, *at, keys, blocks.len());
                 if short {
@@ -1300,12 +1307,24 @@ impl Scheduler {
             }
             (
                 runtime::Request::Pin {
-                    owner, class, at, ..
+                    owner,
+                    class,
+                    at,
+                    keys,
                 },
                 Completion::Refused { cause },
             ) => {
-                self.map_answered(*owner, *class, *at);
-                if let Some(id) = self.request_of(*owner) {
+                // A refused run of an admission's map pinned nothing: a miss over the whole run,
+                // as a run answered short.
+                let mapping = self.map_answered(*owner, *class, *at);
+                if mapping && self.map_short(*owner, *class, *at, keys, 0) {
+                    tracing::info!(
+                        owner = owner.0,
+                        ?cause,
+                        "the buffer pool refused a run of an admission's map: a miss"
+                    );
+                    self.map_settled(*owner);
+                } else if let Some(id) = self.request_of(*owner) {
                     self.refuse(
                         id,
                         format!("the buffer pool refused the request's cached prefix: {cause:?}"),

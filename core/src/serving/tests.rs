@@ -997,6 +997,84 @@ fn a_preempted_request_resumes_from_its_cached_prefix() {
     assert!(settled(&mut s).is_empty());
 }
 
+/// A continuation whose lent positions are importing cannot be preempted: a backend whose map of
+/// its cached prefix the pool answered short waits. Once the import landed it can be, and
+/// resumed it maps the cached prefix again, computes the positions past it and completes, its
+/// client told every token once.
+#[test]
+fn a_continuation_preempted_once_its_import_landed_resumes_and_completes() {
+    let mut s = serving(2);
+
+    // Request 7 computes the prompt and publishes the block of positions [0, 4).
+    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 8);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(7, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("the prompt step");
+    let _ = finish(&mut s, launch, &[&[10]]);
+
+    // Request 8, the same prompt lent by another engine, maps [0, 4) and imports the rest.
+    s.take(Input::Arrived(Arrival {
+        request: 8,
+        prompt: vec![1, 2, 3, 4, 5],
+        seed: 0,
+        stop: stop(2),
+        home: 0,
+        inputs: Vec::new(),
+        salt: Vec::new(),
+        skip_reading_prefix_cache: false,
+        no_write: false,
+        continues: false,
+        import: Some(5),
+        chain: None,
+    }));
+    let out = settled(&mut s);
+    let import = out
+        .into_iter()
+        .find_map(|output| match output {
+            Output::Import(import) => Some(import),
+            _ => None,
+        })
+        .expect("the lent positions import");
+    assert_eq!(import.positions(), (4, 5));
+    assert!(!s.preemptible().contains(&8));
+
+    // The import lands with the token the lender sampled: the request can be preempted now.
+    s.take(import.imported(vec![20]));
+    let stale = settled(&mut s);
+    assert!(s.preemptible().contains(&8));
+    s.take(Input::Preempt { request: 8 });
+    let _ = settled(&mut s);
+    assert_eq!(s.preempted(), vec![8]);
+    let _ = answer_next(&mut s, stale, 1);
+
+    // Resumed, it maps [0, 4) and computes positions 4 and 5, sampling its last token.
+    s.take(Input::Resume { request: 8 });
+    let out = settled(&mut s);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Map(m) if m.request() == 8 && m.prefix() == 4)
+    ));
+    let _ = answer_next(&mut s, out, 2);
+    let out = decide(&mut s, &[(8, 2)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out)
+        .pop_front()
+        .expect("the recomputing step");
+    let out = finish(&mut s, launch, &[&[21]]);
+    let events: Vec<(RequestId, &Event)> = told(&out)
+        .into_iter()
+        .filter(|(request, _)| *request == 8)
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            (8, &Event::Tokens(vec![21])),
+            (8, &Event::End(End::Stopped))
+        ]
+    );
+}
+
 /// A request maps the cached prefix of an earlier request only when their isolation keys are
 /// equal: the same prompt under another salt is computed from its start.
 #[test]

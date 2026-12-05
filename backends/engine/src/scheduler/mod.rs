@@ -458,6 +458,13 @@ pub struct Scheduler {
     /// The machine's identities of blocks whose device copies the pool no longer holds (another
     /// session evicted them): their reclaim forgets them without an `Evict`.
     vanished: HashSet<usize>,
+    /// The owners whose admission map was a miss while their request could not be preempted:
+    /// the request forms no step, and the miss is settled once it can be
+    /// ([`Scheduler::settle_deferred_misses`]).
+    deferred_misses: HashSet<OwnerId>,
+    /// Whether the catalogue asked at the scheduler's construction was answered: no request is
+    /// admitted before ([`Scheduler::new`]).
+    catalogue_known: bool,
     /// The machine's `Load`s whose blocks the pool has not all answered.
     loading: Vec<serving::Loading>,
     /// The machine's `Load`s not yet asked of the pool, in the order the machine gave them:
@@ -767,7 +774,7 @@ impl Scheduler {
         let index = u32::try_from(rank).unwrap_or(u32::MAX);
         let kv_events =
             Some(tuning.load().kv_events.clone()).filter(|config| config.endpoint.is_some());
-        Ok(Self {
+        let mut scheduler = Self {
             config,
             stated: given,
             tuning,
@@ -819,6 +826,8 @@ impl Scheduler {
             mapping_pins: HashSet::new(),
             unpinned: HashMap::new(),
             vanished: HashSet::new(),
+            deferred_misses: HashSet::new(),
+            catalogue_known: false,
             loads_waiting: VecDeque::new(),
             loading: Vec::new(),
             load_copies: HashMap::new(),
@@ -877,7 +886,14 @@ impl Scheduler {
             step: 0,
             index,
             ordinal: index,
-        })
+        };
+        // The scheduler asks the pool's catalogue before anything else: every group's machine
+        // then knows the blocks the pool holds there, those a predecessor of the same layout
+        // published in the regions it shares and those the host tier holds, and no request is
+        // admitted before the answer ([`Scheduler::admit`]). A caller that must serve with the
+        // catalogue known waits for it ([`Scheduler::learn_catalogue`]).
+        scheduler.list_catalogue(false);
+        Ok(scheduler)
     }
 
     /// The generation limits requests are checked against at their arrival.
@@ -905,11 +921,11 @@ impl Scheduler {
 
 /// The step loop and the messages it applies.
 impl Scheduler {
-    /// Learns the buffer pool's catalogue before the scheduler serves: every group's machine
-    /// knows the blocks the pool holds there, those another engine published in the regions the
-    /// scheduler shares (a predecessor of the same layout) and those the host tier holds, so the
-    /// first request that reaches them maps them and no arrival waits for a listing. Called once,
-    /// on the starting thread, before [`Scheduler::run`]; the scheduler holds no request yet.
+    /// Waits for the buffer pool's catalogue the scheduler asked at its construction
+    /// ([`Scheduler::new`]), pumping the queue pair: an engine's start calls it on the starting
+    /// thread before [`Scheduler::run`], so that the engine reports `Parked` with every group's
+    /// machine knowing what the pool holds and no arrival waits for the answer. A scheduler
+    /// stepped without it learns the catalogue at its first steps all the same.
     ///
     /// # Errors
     ///
@@ -917,7 +933,6 @@ impl Scheduler {
     pub(crate) fn learn_catalogue(&mut self) -> Result<(), Error> {
         let asking = |listing: &Listing| matches!(listing, Listing::Catalogue { .. });
         let deadline = Instant::now() + CATALOGUE_WAIT;
-        self.list_catalogue(false);
         loop {
             let seen = self.pair.signals();
             self.pair.post()?;

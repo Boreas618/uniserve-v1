@@ -178,6 +178,45 @@ fn an_admission_pins_its_hit_within_the_reuse_limit_and_its_prefill_starts_there
     assert_eq!(cached(&harness, longer), 12);
 }
 
+/// A `Pin` the pool refuses (the catalogue the scheduler learned names blocks the pool no longer
+/// holds under those keys) is a miss, never the request's end: a new request of a cached prompt
+/// computes its prompt from position 0, and a resumed request computes the blocks over its
+/// generated tokens; each runs to its full budget and the scheduler goes on serving.
+#[test]
+fn a_request_whose_pin_is_refused_computes_the_blocks_and_completes_in_full() {
+    let mut harness = Deployment::tokens().build();
+    let first = served(&mut harness, token(1, 12, 1));
+    assert_eq!(committed(&harness, first).len(), 3);
+    harness
+        .pool
+        .refuse(|request| matches!(request, Request::Pin { .. }).then_some(Cause::Key));
+
+    // A new request of the same prompt: the catalogue names two blocks within its reuse limit.
+    let mut same = token(2, 12, 6);
+    same.prompt_token_ids = prompt(1, 12);
+    let skip = (harness.batches().len(), harness.taken().len());
+    let same = harness.submit(same);
+    harness.settle(200);
+    assert!(!pins(&harness, skip.1).is_empty(), "its admission pins");
+    assert!(harness.finished_with(same, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(same).len(), 6);
+    assert_eq!(first_written(&harness, same, skip.0), 0);
+
+    // A resumed request whose generated tokens span cached blocks: they are computed again, and it
+    // continues its budget.
+    let id = harness.submit(token(3, 6, 20));
+    let (_, generated, _) = migrate(&mut harness, id, 5);
+    harness.run(5);
+    let (events, _) = resume(&mut harness, id, generated);
+    assert!(
+        matches!(events.last(), Some(Event::Finished { .. })),
+        "{events:?}"
+    );
+    assert!(harness.finished_with(id, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(id).len(), 20, "it continues its budget");
+    assert_eq!(harness.failure(), None);
+}
+
 /// A request that computes a block its group already holds under the same key keeps its own copy
 /// and runs on: its commit hands the block to the pool under that key, which keeps the group's
 /// block (`Duplicate`), and the request decodes to its budget over its own pages, pinning nothing
@@ -550,7 +589,7 @@ fn a_resumed_request_clones_the_partial_last_block_its_predecessor_left() {
 fn resume(harness: &mut Harness, id: RequestId, generated: Vec<u32>) -> (Vec<Event>, Vec<Request>) {
     let lives = harness.events(id).len();
     let taken = harness.taken().len();
-    let mut resumed = token(1, 6, 20);
+    let mut resumed = token(id.0, 6, 20);
     resumed.generated_token_ids = generated;
     harness.submit(resumed);
     harness.run_until(300, |harness| {
