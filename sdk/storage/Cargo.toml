@@ -14,6 +14,9 @@ bitflags.workspace = true
 # The destructive interference size of the build's target, which separates the queue pair's
 # words written by different sides (`queue::SEPARATION`).
 crossbeam-utils.workspace = true
+# The hasher of the maps keyed by tensor names (`manifest::Names`): a model of one module an
+# expert names over a million fields, by names of a hundred bytes and more.
+foldhash.workspace = true
 rmp-serde.workspace = true
 # Safe Linux syscalls for shared-memory queue pairs, eventfd doorbells, socket keepalive/shutdown,
 # and the monotonic clock (`runtime::monotonic_nanos`).

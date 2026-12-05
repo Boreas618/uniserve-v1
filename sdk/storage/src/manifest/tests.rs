@@ -1692,7 +1692,7 @@ fn unchanged_fields_of_a_packed_weight_storage_remain_transfer_sources() {
         }),
         ..Default::default()
     };
-    let wanted = weights::Fingerprints::from([("w", "same"), ("v", "current")]);
+    let wanted: weights::Fingerprints = [("w", "same"), ("v", "current")].into_iter().collect();
     let source = weights::sources(&listing, "model", Some(&[1]), &wanted, |_| {
         Ok::<_, ()>(Some(text.clone()))
     })
@@ -1804,7 +1804,7 @@ fn peer_weight_manifests_bind_remote_chunks_and_plan_over_stated_cross_host_link
             text,
         }],
     };
-    let fingerprints = weights::Fingerprints::from([("w", "digest-w")]);
+    let fingerprints: weights::Fingerprints = [("w", "digest-w")].into_iter().collect();
     let endpoint = "10.0.0.1:4100";
     let source = weights::peer_sources(endpoint, &peer, "model", None, &fingerprints).unwrap();
     assert_eq!(source.ranks.len(), 1);

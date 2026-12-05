@@ -54,7 +54,7 @@ type Held = HashMap<Key, BTreeSet<Gpu>>;
 #[derive(Deserialize)]
 struct Read {
     version: u64,
-    fingerprints: BTreeMap<String, String>,
+    fingerprints: HashMap<String, String, super::Names>,
     storages: Vec<RetainedStorage>,
 }
 
@@ -83,7 +83,7 @@ pub struct Transfer {
 /// fingerprint in hex, as a manifest states them; what [`sources`] selects storages by. It
 /// borrows the reader's own strings: a model of one module an expert states over a million of
 /// them, and a lookup of each field of every retained storage hashes its identifier once.
-pub type Fingerprints<'a> = HashMap<&'a str, &'a str>;
+pub type Fingerprints<'a> = HashMap<&'a str, &'a str, super::Names>;
 
 /// The weights the selected `epochs` of `deployment` retain on the host `listing`
 /// lists, for a model whose tensors have the digests `fingerprints` (hex,

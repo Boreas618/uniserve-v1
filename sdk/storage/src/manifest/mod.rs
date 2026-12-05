@@ -56,6 +56,12 @@ mod tasks;
 mod tests;
 pub mod weights;
 
+/// The hasher of the maps keyed by tensor names: a model of one module an expert names over a
+/// million fields by names of a hundred bytes and more, which a cost computation and a selection
+/// of retained sources each look up, so a name is hashed at memory speed rather than by SipHash.
+/// The names are the system's own, so no lookup needs SipHash's resistance to chosen keys.
+pub type Names = foldhash::fast::RandomState;
+
 use serde::{Deserialize, Serialize};
 
 pub use layout::{Canonical, Encoding, Field, Logical, Piece, Segment, StorageLayout};

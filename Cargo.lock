@@ -4865,6 +4865,7 @@ version = "2.0.0"
 dependencies = [
  "bitflags",
  "crossbeam-utils",
+ "foldhash 0.2.0",
  "hlse",
  "hlse-core",
  "rmp-serde",
