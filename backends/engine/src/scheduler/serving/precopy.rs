@@ -383,28 +383,6 @@ impl Scheduler {
             }
         }
     }
-
-    /// Pumps the queue pair until `done` holds, or for at most `wait`: whether `done` held.
-    fn pump(&mut self, wait: Duration, done: impl Fn(&Self) -> bool) -> Result<bool, Error> {
-        let deadline = Instant::now() + wait;
-        loop {
-            let seen = self.pair.signals();
-            self.pair.post()?;
-            while let Some((number, request, completion)) =
-                self.pair.next_completion(self.executor.as_ref())?
-            {
-                self.copied(number, request.as_ref(), &completion);
-                self.responded(request, completion);
-            }
-            if done(self) {
-                return Ok(true);
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || !self.pair.wait(seen, left)? {
-                return Ok(done(self));
-            }
-        }
-    }
 }
 
 /// The runs `(class, at, count)` of the positions of `[first, end)` of class `class` that `held`
