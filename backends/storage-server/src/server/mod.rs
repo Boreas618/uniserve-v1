@@ -1465,14 +1465,12 @@ impl Server {
                     } => self.allocate((id, request_id), *location, *bytes, *segment),
                     Request::Put { storages, tensors } => self.put(id, storages, tensors),
                     Request::Derive {
-                        location,
                         tensors,
                         spans,
                         rounds,
                     } => self.begin_derive(
                         (id, request_id),
                         &scope.deployment,
-                        *location,
                         tensors,
                         (spans, rounds),
                     ),

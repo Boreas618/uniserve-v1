@@ -1043,6 +1043,13 @@ impl Server {
             .of(spans.len())
             .map_err(|reason| invalid(&format!("a transfer's rounds: {reason}")))?;
 
+        // A derivation's storages by the region each of its tensors is, which its spans name
+        // as their destinations: a host's derivation writes thousands of tensors.
+        let derived: BTreeMap<&Region, StorageId> = targets
+            .iter()
+            .map(|(region, storage)| (region, *storage))
+            .collect();
+
         // Every span is checked before anything is given or forwarded, so
         // a refused task copies nothing.
         let mut moves = Vec::with_capacity(spans.len());
@@ -1119,10 +1126,7 @@ impl Server {
             let (destination, base, limit) = if targets.is_empty() {
                 self.resolve(deployment, &span.destination, true)?
             } else {
-                let Some((_, storage)) = targets
-                    .iter()
-                    .find(|(region, _)| *region == span.destination)
-                else {
+                let Some(storage) = derived.get(&span.destination) else {
                     return Err(invalid(
                         "a derivation's span writes one of its derived tensors",
                     ));

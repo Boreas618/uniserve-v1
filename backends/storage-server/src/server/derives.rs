@@ -90,31 +90,35 @@ impl Derives {
 }
 
 impl Server {
-    /// A worker's [`Request::Derive`] of `tensors` at `location` from `spans` in `rounds`,
-    /// request `request` of client `id` of `deployment`: refused at once, or responded once its
-    /// copies ended.
+    /// A worker's [`Request::Derive`] of `tensors`, each on the GPU it states, from `spans` in
+    /// `rounds`, request `request` of client `id` of `deployment`: refused at once, or responded
+    /// once its copies ended.
     ///
-    /// The ledger admits each tensor as a derivation of its own ([`Input::Derive`], from the
-    /// sources of the spans that write it), so a refusal of any tensor refuses the request and
-    /// fails those admitted before it; the copies of all of them then run as one task of rounds,
-    /// whose end publishes every tensor or none.
+    /// The ledger admits each tensor as a derivation of its own on its GPU ([`Input::Derive`],
+    /// from the sources of the spans that write it), so a refusal of any tensor refuses the
+    /// request and fails those admitted before it; the copies of all of them, on every GPU, then
+    /// run as one task of rounds, whose end publishes every tensor or none.
     ///
     /// [`Request::Derive`]: ::storage::protocol::Request::Derive
     pub(super) fn begin_derive(
         &mut self,
         (id, request): (ClientId, u64),
         deployment: &str,
-        location: Location,
-        tensors: &[TensorRecord],
+        tensors: &[(Location, TensorRecord)],
         (spans, rounds): (&[Span], &Rounds),
     ) -> Result<Handling, (ErrorKind, String)> {
         let what = match tensors {
-            [tensor] => format!("deriving {}", tensor.name),
+            [(_, tensor)] => format!("deriving {}", tensor.name),
             _ => format!("deriving {} tensors", tensors.len()),
         };
-        let Location::Device { gpu } = location else {
-            return Err(invalid(&format!("{what}: a derived tensor lies on a GPU")));
-        };
+        // The GPUs the tensors lie on, each once.
+        let mut gpus: BTreeSet<[u8; 16]> = BTreeSet::new();
+        for (location, _) in tensors {
+            let Location::Device { gpu } = location else {
+                return Err(invalid(&format!("{what}: a derived tensor lies on a GPU")));
+            };
+            gpus.insert(*gpu);
+        }
         if spans.is_empty() || tensors.is_empty() {
             return Err(invalid(&format!(
                 "{what}: a derivation copies at least one span into at least one tensor"
@@ -130,25 +134,28 @@ impl Server {
             return Err(super::transfers::unavailable());
         }
 
-        // Each tensor's region, and the sources of this host its spans read, each a tensor at a
-        // location the span states: the ledger admits a tensor's derivation only when the
-        // worker's epoch retains every one, read-only. A source of another host is a tensor
-        // there, which that host's server checks as it exposes the range to this host's Transfer
-        // Server.
-        let regions: Vec<Region> = tensors
+        // Each tensor's region on its GPU, and the sources of this host its spans read, each a
+        // tensor at a location the span states: the ledger admits a tensor's derivation only
+        // when the worker's epoch retains every one, read-only. A source of another host is a
+        // tensor there, which that host's server checks as it exposes the range to this host's
+        // Transfer Server. A host's derivation names thousands of tensors, so a span finds the
+        // tensor it writes by its region rather than by a walk of all of them.
+        let regions: BTreeMap<(::storage::Key, Location), usize> = tensors
             .iter()
-            .map(|tensor| Region::Tensor {
-                key: tensor.key,
-                at: Some(location),
-            })
+            .enumerate()
+            .map(|(index, (location, tensor))| ((tensor.key, *location), index))
             .collect();
+        if regions.len() != tensors.len() {
+            return Err(invalid(&format!("{what}: a tensor is derived twice")));
+        }
         let mut sources: Vec<BTreeSet<TensorId>> = vec![BTreeSet::new(); tensors.len()];
         let mut written = vec![false; tensors.len()];
         for span in spans {
-            let Some(target) = regions
-                .iter()
-                .position(|region| *region == span.destination)
-            else {
+            let target = match &span.destination {
+                Region::Tensor { key, at: Some(at) } => regions.get(&(*key, *at)).copied(),
+                _ => None,
+            };
+            let Some(target) = target else {
                 return Err(invalid(&format!(
                     "{what}: a span writes one of the derived tensors"
                 )));
@@ -170,19 +177,15 @@ impl Server {
         if let Some(unwritten) = written.iter().position(|written| !written) {
             return Err(invalid(&format!(
                 "{what}: no span writes {}",
-                tensors[unwritten].name
+                tensors[unwritten].1.name
             )));
         }
-        let distinct: BTreeSet<_> = tensors.iter().map(|tensor| tensor.key).collect();
-        if distinct.len() != tensors.len() {
-            return Err(invalid(&format!("{what}: a tensor is derived twice")));
-        }
 
-        let location_id = self.names.location_id(location)?;
         let tag = self.derives.next;
         self.derives.next += 1;
         let mut targets: Vec<(Region, Derive)> = Vec::with_capacity(tensors.len());
-        for ((tensor, region), sources) in tensors.iter().zip(regions).zip(sources) {
+        for ((location, tensor), sources) in tensors.iter().zip(sources) {
+            let location_id = self.names.location_id(*location)?;
             let input = Input::Derive {
                 proc_id: id,
                 key: tensor.key,
@@ -194,6 +197,10 @@ impl Server {
             };
             let refusal = match self.take(input) {
                 Answer::Derive(derive) => {
+                    let region = Region::Tensor {
+                        key: tensor.key,
+                        at: Some(*location),
+                    };
                     targets.push((region, derive));
                     continue;
                 }
@@ -223,12 +230,19 @@ impl Server {
             }
             return Err(super::transfers::unavailable());
         };
-        for (_, derive) in &targets {
+        for (region, derive) in &targets {
+            let Region::Tensor {
+                at: Some(Location::Device { gpu }),
+                ..
+            } = region
+            else {
+                continue;
+            };
             self.events.push((
                 transfer_server,
                 Event::Allocate {
                     request: derive.storage(),
-                    gpu,
+                    gpu: *gpu,
                     bytes: derive.bytes(),
                 },
                 Vec::new(),

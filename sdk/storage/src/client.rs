@@ -567,18 +567,16 @@ impl Client {
         }
     }
 
-    /// See [`Request::Derive`]: derive `tensors` at `location` from the tensors `spans` copy,
-    /// in `rounds` over the spans. Blocks until every copy landed and the tensors are published;
-    /// returns the size of their storages in all.
+    /// See [`Request::Derive`]: derive `tensors`, each on the GPU it states, from the tensors
+    /// `spans` copy, in `rounds` over the spans. Blocks until every copy landed and the tensors
+    /// are published; returns the size of their storages in all.
     pub fn derive(
         &mut self,
-        location: Location,
-        tensors: Vec<TensorRecord>,
+        tensors: Vec<(Location, TensorRecord)>,
         spans: Vec<Span>,
         rounds: Rounds,
     ) -> Result<u64> {
         let request = Request::Derive {
-            location,
             tensors,
             spans,
             rounds,
