@@ -498,6 +498,26 @@ pub trait Runner: Forward {
         Ok(false)
     }
 
+    /// Arms KV-cache hardware write-protection when kernel generation `number` enters trial
+    /// (`"always"` blocks trial publication; `"trial"` evacuates active tail/live state to spare
+    /// and freezes main arena read-only; `"off"` is a no-op).
+    fn begin_trial_protection(&mut self, number: u64) -> Result<()> {
+        let _ = number;
+        Ok(())
+    }
+
+    /// Commits KV-cache hardware write-protection once kernel generation `number` commits.
+    fn commit_trial_protection(&mut self, number: u64) -> Result<()> {
+        let _ = number;
+        Ok(())
+    }
+
+    /// Rolls back KV-cache hardware write-protection once kernel generation `number` rolls back.
+    fn rollback_trial_protection(&mut self, number: u64) -> Result<()> {
+        let _ = number;
+        Ok(())
+    }
+
     /// Chooses the smallest bucket that holds `batch`, fills the input tensors from the batch's
     /// columns, with every address of a request's memory taken from `tables`, and writes the
     /// host values the bucket's forward computes into the input buffer

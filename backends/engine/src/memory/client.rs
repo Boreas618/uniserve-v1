@@ -534,15 +534,23 @@ impl StorageClient {
         &self,
         state: &mut State,
         config: &SegmentedConfig<'_>,
-        keys: &[Key],
+        keys: &[Option<Key>],
     ) -> Result<(Tensors, Vec<OwnedFd>)> {
+        let retained_count = keys
+            .iter()
+            .zip(config.parts)
+            .filter(|(key, part)| key.is_some() && part.is_retained())
+            .count();
         let wanted: Vec<Key> = keys
             .iter()
             .zip(config.parts)
-            .filter(|(_, part)| part.create)
-            .map(|(key, _)| *key)
+            .filter_map(|(key, part)| {
+                (part.is_retained() && part.create)
+                    .then_some(*key)
+                    .flatten()
+            })
             .collect();
-        let has_ungranted = wanted.len() < keys.len();
+        let has_ungranted = wanted.len() < retained_count;
         let (got, descriptors) = if wanted.is_empty() {
             (
                 Tensors {
@@ -559,7 +567,7 @@ impl StorageClient {
                 .map_err(|error| storage_error("taking a segmented storage", error))?
         };
 
-        if !got.missing.is_empty() || has_ungranted {
+        if (!got.missing.is_empty() || has_ungranted) && retained_count > 0 {
             let taking = got.tensors.iter().map(|tensor| tensor.key).collect();
             self.release_untaken(state, &taking, Some(config.name))?;
         }
@@ -900,6 +908,23 @@ impl StorageClient {
         self.session
             .as_ref()
             .map(|(layout, opened)| (layout, opened))
+    }
+
+    /// Updates the served unit count recorded in this head's session layout for region `index`.
+    /// Used in `"always"` dual-arena mode so `kv_rw` and `kv_ro` partition the physical unit
+    /// budget (`rw_units + ro_units == total`) while keeping `limit == total` for dynamic 2 MiB
+    /// segment migration.
+    pub(crate) fn set_region_units(&mut self, index: usize, units: u32) -> anyhow::Result<()> {
+        let (layout, _) = self
+            .session
+            .as_mut()
+            .context("the session with the buffer pool is not open")?;
+        let region = layout
+            .regions
+            .get_mut(index)
+            .with_context(|| format!("the session states no region at index {index}"))?;
+        region.units = units.min(region.limit.saturating_sub(region.reserved));
+        Ok(())
     }
 
     /// Where the `completed` word of `group` lies: the engine's mapping of the queue pair of the
@@ -1400,10 +1425,12 @@ impl ExclusiveStorage for StorageClient {
             return Ok(Vec::new());
         }
 
-        // Phase 1: fetch descriptors for all planes from the Storage Server under the client lock.
+        // Phase 1: fetch descriptors for all retained planes/parts from the Storage Server under
+        // the client lock. Process-local (`MutableArena`) and `Guard` parts carry `None` keys and
+        // never touch the Storage Server.
         let t_fetch = std::time::Instant::now();
         struct Fetched {
-            keys: Vec<Key>,
+            keys: Vec<Option<Key>>,
             found: BTreeMap<Key, OwnedFd>,
         }
         let mut fetched = Vec::with_capacity(configs.len());
@@ -1413,15 +1440,21 @@ impl ExclusiveStorage for StorageClient {
             let state = &mut *state;
             for config in configs {
                 let gpu = state.gpu(config.device)?;
-                let keys: Vec<Key> = config
+                let keys: Vec<Option<Key>> = config
                     .parts
                     .iter()
-                    .map(|part| self.part_key(config.name, part, &gpu))
+                    .map(|part| {
+                        if part.is_retained() {
+                            self.part_key(config.name, part, &gpu).map(Some)
+                        } else {
+                            Ok(None)
+                        }
+                    })
                     .collect::<Result<_>>()?;
                 let indices: BTreeMap<Key, usize> = keys
                     .iter()
                     .enumerate()
-                    .map(|(index, key)| (*key, index))
+                    .filter_map(|(index, key)| key.map(|key| (key, index)))
                     .collect();
                 let (got, descriptors) = self.take_parts(state, config, &keys)?;
                 let mut storages: Vec<Option<(StorageRecord, OwnedFd)>> = got
@@ -1455,15 +1488,23 @@ impl ExclusiveStorage for StorageClient {
         }
         let fetch_ms = t_fetch.elapsed().as_millis() as u64;
 
-        // Phase 2: reserve VA ranges and import existing VMM segments in parallel across planes.
+        // Phase 2: reserve VA ranges (`DualMapping` when `config.dual`, `SegmentedMapping`
+        // otherwise) and import existing VMM segments in parallel across planes.
         let t_import = std::time::Instant::now();
+        let reserve = |config: &SegmentedConfig<'_>| -> Result<Arc<Storage>> {
+            if config.dual {
+                Storage::dual_segmented(config.device, &config.dual_segments(), config.access)
+            } else {
+                Storage::segmented(config.device, &config.lengths(), config.access)
+            }
+        };
         let imported: Vec<(Arc<Storage>, Vec<bool>)> = if configs.len() == 1 {
             let config = &configs[0];
             let item = fetched
                 .pop()
                 .ok_or_else(|| Error::Invariant("segmented_many fetched no plane".into()))?;
             let keys = item.keys;
-            let storage = Storage::segmented(config.device, &config.lengths(), config.access)?;
+            let storage = reserve(config)?;
             let mapped = import_found(&storage, &keys, item.found)?;
             fetched.push(Fetched {
                 keys,
@@ -1478,8 +1519,7 @@ impl ExclusiveStorage for StorageClient {
                     let found = std::mem::take(&mut item.found);
                     let keys = &item.keys;
                     handles.push(scope.spawn(move || -> Result<(Arc<Storage>, Vec<bool>)> {
-                        let storage =
-                            Storage::segmented(config.device, &config.lengths(), config.access)?;
+                        let storage = reserve(config)?;
                         let mapped = import_found(&storage, keys, found)?;
                         Ok((storage, mapped))
                     }));
@@ -1496,22 +1536,30 @@ impl ExclusiveStorage for StorageClient {
 
         let import_ms = t_import.elapsed().as_millis() as u64;
 
-        // Phase 3: allocate, map, and publish all missing parts across all planes in one atomic
-        // `put`, then record mapped keys.
+        // Phase 3: allocate, map, and publish all missing retained parts across all planes in one
+        // atomic `put`, allocate any missing process-local parts directly, then record mapped
+        // retained keys.
         let t_create = std::time::Instant::now();
         let mut state = lock(&self.state);
         let state = &mut *state;
         let mut created_flags: Vec<Vec<bool>> = Vec::with_capacity(configs.len());
         let mut missing = Vec::new();
-        for (plane_idx, ((config, item), (_, mapped))) in
+        for (plane_idx, ((config, item), (storage, mapped))) in
             configs.iter().zip(&fetched).zip(&imported).enumerate()
         {
             let mut flags = vec![false; item.keys.len()];
             for (part_idx, key) in item.keys.iter().enumerate() {
-                if mapped[part_idx] || !config.parts[part_idx].create {
+                let part = &config.parts[part_idx];
+                if mapped[part_idx] || !part.create || part.kind == platform::SegmentKind::Guard {
                     continue;
                 }
-                missing.push((plane_idx, part_idx, *key));
+                if let Some(key) = key {
+                    missing.push((plane_idx, part_idx, *key));
+                } else if config.dual {
+                    storage.create_segment_local(part_idx)?;
+                } else {
+                    storage.create_segment(part_idx)?;
+                }
                 flags[part_idx] = true;
             }
             created_flags.push(flags);
@@ -1541,7 +1589,9 @@ impl ExclusiveStorage for StorageClient {
         for ((item, (storage, _)), created) in fetched.into_iter().zip(imported).zip(created_flags)
         {
             for (index, key) in item.keys.iter().enumerate() {
-                if storage.segment_mapped(index)? {
+                if let Some(key) = key
+                    && storage.segment_mapped(index)?
+                {
                     state.taken.insert(*key);
                     state.retained.insert(*key);
                 }
@@ -1561,6 +1611,9 @@ impl ExclusiveStorage for StorageClient {
             .parts
             .get(index)
             .ok_or_else(|| Error::Invalid(format!("{} has no part {index}", config.name)))?;
+        if !part.is_retained() {
+            return Ok(None);
+        }
         let gpu = self.gpu(config.device)?;
 
         Ok(Some((self.part_key(config.name, part, &gpu)?, gpu)))
@@ -1576,8 +1629,8 @@ impl ExclusiveStorage for StorageClient {
         self.release_many(&[(config, storage)], segments)
     }
 
-    /// Unmaps the parts `segments` across every plane in `releases` and drops all of their keys
-    /// at the Storage Server in a single `list` + `retain` round trip.
+    /// Unmaps the parts `segments` across every plane in `releases` and drops all of their
+    /// retained keys at the Storage Server in a single `list` + `retain` round trip.
     fn release_many(
         &self,
         releases: &[(&SegmentedConfig<'_>, &Storage)],
@@ -1597,7 +1650,11 @@ impl ExclusiveStorage for StorageClient {
             storage.release_segments(segments)?;
             unmapping += unmapped.elapsed();
             for &index in segments {
-                let key = self.part_key(config.name, &config.parts[index], &gpu)?;
+                let part = &config.parts[index];
+                if !part.is_retained() {
+                    continue;
+                }
+                let key = self.part_key(config.name, part, &gpu)?;
                 state.taken.remove(&key);
                 given.insert(key);
             }
@@ -1630,8 +1687,8 @@ impl ExclusiveStorage for StorageClient {
     }
 
     /// Creates the parts `segments` across every plane in `restores` (packed into one VMM
-    /// allocation per segment) and publishes all of them in one atomic `put` so a mid-grow crash
-    /// cannot leave one plane published without the other.
+    /// allocation per segment) and publishes all retained parts in one atomic `put` so a mid-grow
+    /// crash cannot leave one plane published without the other.
     fn restore_many(
         &self,
         restores: &[(&SegmentedConfig<'_>, &Storage)],
@@ -1643,10 +1700,22 @@ impl ExclusiveStorage for StorageClient {
         let mut state = lock(&self.state);
         let mut requests = Vec::with_capacity(restores.len() * segments.len());
         let mut keys = Vec::with_capacity(restores.len() * segments.len());
-        for (plane_idx, &(config, _)) in restores.iter().enumerate() {
+        for (plane_idx, &(config, storage)) in restores.iter().enumerate() {
             let gpu = state.gpu(config.device)?;
             for &part_idx in segments {
-                let key = self.part_key(config.name, &config.parts[part_idx], &gpu)?;
+                let part = &config.parts[part_idx];
+                if part.kind == platform::SegmentKind::Guard {
+                    continue;
+                }
+                if !part.is_retained() {
+                    if config.dual {
+                        storage.create_segment_local(part_idx)?;
+                    } else {
+                        storage.create_segment(part_idx)?;
+                    }
+                    continue;
+                }
+                let key = self.part_key(config.name, part, &gpu)?;
                 requests.push((plane_idx, part_idx, key));
                 keys.push(key);
             }
@@ -1659,22 +1728,26 @@ impl ExclusiveStorage for StorageClient {
     }
 }
 
-/// Maps into `storage`, a segmented storage whose part `index` is named by `keys[index]`, every
-/// part `found` holds the descriptor of, all at once (`Storage::import_segments`), and returns
-/// which parts were mapped.
+/// Maps into `storage`, a segmented storage whose retained part `index` is named by
+/// `keys[index]`, every part `found` holds the descriptor of, all at once
+/// (`Storage::import_segments`), and returns which parts were mapped.
 ///
 /// # Errors
 ///
 /// What the device refuses of a mapping.
 fn import_found(
     storage: &Storage,
-    keys: &[Key],
+    keys: &[Option<Key>],
     mut found: BTreeMap<Key, OwnedFd>,
 ) -> Result<Vec<bool>> {
     let imports: Vec<(usize, OwnedFd)> = keys
         .iter()
         .enumerate()
-        .filter_map(|(index, key)| found.remove(key).map(|descriptor| (index, descriptor)))
+        .filter_map(|(index, key)| {
+            key.as_ref()
+                .and_then(|key| found.remove(key))
+                .map(|descriptor| (index, descriptor))
+        })
         .collect();
     let lent: Vec<(usize, &OwnedFd)> = imports
         .iter()
@@ -1871,6 +1944,8 @@ mod tests {
                 units: 1,
             },
             create: true,
+            kind: platform::SegmentKind::ReadWrite,
+            local: false,
         };
         let key_parts = [part(0), part(1)];
         let config = SegmentedConfig {
@@ -1879,10 +1954,11 @@ mod tests {
             parts: &key_parts,
             access: &[],
             spares: &[],
+            dual: false,
         };
         let mut state = lock(&relaunch.state);
         let (got, _descriptors) = relaunch
-            .take_parts(&mut state, &config, &[found, created])
+            .take_parts(&mut state, &config, &[Some(found), Some(created)])
             .unwrap();
         assert_eq!(got.missing, [created]);
         let taken: Vec<Key> = got.tensors.iter().map(|tensor| tensor.key).collect();
@@ -1991,6 +2067,8 @@ mod tests {
                 units: 1,
             },
             create,
+            kind: platform::SegmentKind::ReadWrite,
+            local: false,
         };
         let key_parts = [part(0, true), part(1, false)];
         let config = SegmentedConfig {
@@ -1999,10 +2077,11 @@ mod tests {
             parts: &key_parts,
             access: &[],
             spares: &[],
+            dual: false,
         };
         let mut state = lock(&relaunch.state);
         let (got, _descriptors) = relaunch
-            .take_parts(&mut state, &config, &[key0, key1_orphan])
+            .take_parts(&mut state, &config, &[Some(key0), Some(key1_orphan)])
             .unwrap();
         assert!(got.missing.is_empty());
         let taken: Vec<Key> = got.tensors.iter().map(|tensor| tensor.key).collect();

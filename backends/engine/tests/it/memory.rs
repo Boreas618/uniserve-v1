@@ -687,6 +687,8 @@ fn two_epochs_of_one_region_address_the_same_pages() {
         workspace_bytes: 1 << 20,
         step: Default::default(),
         queue_depth: 2,
+        write_protection: proto::config::WriteProtection::Off,
+        mutable_fraction: proto::config::DEFAULT_MUTABLE_FRACTION,
     };
 
     // The serving epoch's rank creates the region's memory; the target's maps it from the
@@ -788,6 +790,8 @@ fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
         workspace_bytes: 1 << 20,
         step: Default::default(),
         queue_depth: 2,
+        write_protection: proto::config::WriteProtection::Off,
+        mutable_fraction: proto::config::DEFAULT_MUTABLE_FRACTION,
     };
     let mut cache = KvCacheMemory::open(config, (device, &[], EPOCH), &*client, &stream).unwrap();
 
@@ -872,6 +876,8 @@ fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
         workspace_bytes: 1 << 20,
         step: Default::default(),
         queue_depth: 2,
+        write_protection: proto::config::WriteProtection::Off,
+        mutable_fraction: proto::config::DEFAULT_MUTABLE_FRACTION,
     };
     let mut cache = KvCacheMemory::open(config, (device, &[], EPOCH), &*client, &stream).unwrap();
 
@@ -913,6 +919,171 @@ fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
     assert!(
         kept.iter().all(|&byte| byte == 0xFF),
         "page 3, not placed, keeps its bytes"
+    );
+}
+
+/// Simulates a hard GPU fault and worker respawn against a live StorageServer + Transfer Server:
+/// worker 1 publishes full-attention KV + gated-delta checkpoint blocks into `ImmutableArena` via
+/// `SmCopier` (`write_protection = "always"`), then drops completely; respawned worker 2 opens the
+/// same scope/epoch and re-imports all 6 `ImmutableArena` segments zero-copy with published bytes
+/// 100% bit-exact intact while allocating 2 fresh zeroed local `MutableArena` segments (exact
+/// physical conservation: `6 + 2 == 8`, zero HBM overshoot).
+#[test]
+#[ignore = "requires a GPU"]
+fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
+    use engine::memory::context::{ContextLayout, StateField};
+    use engine::memory::pool::{CacheRegions, PublishOp};
+    use proto::config::WriteProtection;
+    use storage::runtime::Page;
+
+    let device = DeviceId(0);
+    let stream = platform::Stream::new(device).unwrap();
+    let granularity = platform::DualMapping::granularity(device).unwrap() as u64;
+    let server = StorageServer::with_transfer_server(crate::helper());
+    let mut head = head(&server);
+    let claim = head
+        .claim(Claimant::Head, EPOCH, vec![scope()], Vec::new())
+        .unwrap();
+    head.publish(vec![EPOCH]).unwrap();
+
+    let field = |name: &str, dtype: DType, dims: Vec<usize>| StateField {
+        name: name.to_owned(),
+        dtype,
+        dims,
+    };
+    let kv = ContextLayout::appended_planes(
+        "kv",
+        (0, 0),
+        2,
+        vec![
+            field("keys", DType::BF16, vec![2, 256]),
+            field("values", DType::BF16, vec![2, 256]),
+        ],
+    );
+    let gdn = ContextLayout::overwritten(
+        "gdn",
+        0,
+        vec![vec![field("recurrent", DType::F32, vec![4, 128])]],
+    );
+    let layout = Arc::new(CacheLayout::new(&[kv, gdn], 64, DType::BF16).unwrap());
+    let units = 8_u32;
+
+    let make_config = || KvCacheConfig {
+        layout: Arc::clone(&layout),
+        units,
+        unit_bytes: granularity,
+        slots: 2,
+        width: 8,
+        segments: segments::own(EPOCH, units, granularity, granularity),
+        workspace_bytes: 1 << 20,
+        step: Default::default(),
+        queue_depth: 2,
+        write_protection: WriteProtection::Always,
+        mutable_fraction: 0.25,
+    };
+
+    let client1 =
+        StorageClient::connect_rank(&launch(&server, claim, EPOCH, false), GROUP, 0, 1).unwrap();
+    let mut worker1 =
+        KvCacheMemory::open(make_config(), (device, &[], EPOCH), &*client1, &stream).unwrap();
+    worker1
+        .set_regions(CacheRegions {
+            arena: 0,
+            arena_ro: Some(1),
+            host: vec![None, None],
+        })
+        .unwrap();
+    assert_eq!(worker1.dual_held_segments(), Some((6, 2)));
+    assert!(worker1.is_table_dual_protected());
+
+    let app = layout.appended().next().unwrap().1;
+    let ovw = layout.overwritten().next().unwrap().1;
+    let kv_bytes = app.block_bytes();
+    let kv_align = app.align;
+    let gdn_bytes = ovw.bytes;
+    let mut_base = worker1.mutable_base_offset();
+    let arena_base1 = {
+        let blocks = worker1.blocks(0).unwrap();
+        let (keys, _, _) = blocks.field(0, "keys").unwrap();
+        engine_address(&keys)
+    };
+
+    let kv_src = Page {
+        arena: 0,
+        offset: kv_align,
+        bytes: kv_bytes,
+    };
+    let kv_dst = Page {
+        arena: 1,
+        offset: kv_align,
+        bytes: kv_bytes,
+    };
+    let gdn_src = Page {
+        arena: 0,
+        offset: granularity,
+        bytes: gdn_bytes,
+    };
+    let gdn_dst = Page {
+        arena: 1,
+        offset: granularity,
+        bytes: gdn_bytes,
+    };
+
+    let kv_pat = vec![0x5Au8; kv_bytes as usize];
+    let gdn_pat = vec![0xA5u8; gdn_bytes as usize];
+    write_device(arena_base1 + mut_base + kv_src.offset, &kv_pat, &stream);
+    write_device(arena_base1 + mut_base + gdn_src.offset, &gdn_pat, &stream);
+
+    let res = worker1
+        .publish_blocks(
+            &[
+                PublishOp::new(kv_src, kv_dst),
+                PublishOp::new(gdn_src, gdn_dst),
+            ],
+            Some(&stream),
+        )
+        .unwrap();
+    worker1.wait_published(res.seq).unwrap();
+    assert_eq!(
+        read_device(arena_base1 + kv_dst.offset, kv_bytes as usize, &stream),
+        kv_pat
+    );
+    assert_eq!(
+        read_device(arena_base1 + gdn_dst.offset, gdn_bytes as usize, &stream),
+        gdn_pat
+    );
+
+    // Worker 1 crashes / exits: drop its cache and rank client completely.
+    drop(worker1);
+    drop(client1);
+
+    // Respawned worker 2 opens the same scope/epoch: ImmutableArena re-imports zero-copy with all
+    // published data intact; MutableArena allocates 2 fresh zeroed local segments.
+    let client2 =
+        StorageClient::connect_rank(&launch(&server, claim, EPOCH, false), GROUP, 0, 2).unwrap();
+    let worker2 =
+        KvCacheMemory::open(make_config(), (device, &[], EPOCH), &*client2, &stream).unwrap();
+    assert_eq!(worker2.dual_held_segments(), Some((6, 2)));
+    let arena_base2 = {
+        let blocks = worker2.blocks(0).unwrap();
+        let (keys, _, _) = blocks.field(0, "keys").unwrap();
+        engine_address(&keys)
+    };
+    assert_eq!(
+        read_device(arena_base2 + kv_dst.offset, kv_bytes as usize, &stream),
+        kv_pat,
+        "ImmutableArena KV block must survive worker respawn via zero-copy re-import"
+    );
+    assert_eq!(
+        read_device(arena_base2 + gdn_dst.offset, gdn_bytes as usize, &stream),
+        gdn_pat,
+        "ImmutableArena gated-delta checkpoint must survive worker respawn via zero-copy re-import"
+    );
+    assert!(
+        read_device(arena_base2 + worker2.mutable_base_offset(), 4096, &stream)
+            .iter()
+            .all(|&b| b == 0),
+        "respawned MutableArena must start freshly allocated and zeroed"
     );
 }
 

@@ -75,24 +75,29 @@ pub(crate) fn open_ranks(
         Ok((region.name.clone(), (region.limit, table)))
     };
 
-    // Each rank's KV region, its numbering and its table, read before the ranks go to their
-    // threads; none for a rank of a group the session does not state.
+    // Each rank's KV region(s) (`kv_rw` and optional `kv_ro` in `"always"` dual-arena mode),
+    // read before the ranks go to their threads; none for a rank of a group the session does not
+    // state.
     let mut regions = Vec::with_capacity(ranks.len());
     for rank in ranks.iter() {
-        let Some((_, kv, _)) = stated_regions(rank, layout)? else {
+        let Some((_, kv, kv_ro, _)) = stated_regions(rank, layout)? else {
             regions.push(None);
             continue;
         };
-        regions.push(Some(region_of(kv)?));
+        let rw = region_of(kv)?;
+        let ro = kv_ro.map(region_of).transpose()?;
+        regions.push(Some((rw, ro)));
     }
 
-    let opened: Vec<Segments> = std::thread::scope(|scope| {
+    let opened: Vec<(Segments, Option<Segments>)> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ranks.len());
         for (index, (rank, region)) in ranks.iter_mut().zip(&regions).enumerate() {
-            let region = region.as_ref().map(|(_, kv)| *kv);
+            let spec = region
+                .as_ref()
+                .map(|((_, rw), ro)| (*rw, ro.as_ref().map(|(_, ro)| *ro)));
             let handle = std::thread::Builder::new()
                 .name(format!("rank-open-{index}"))
-                .spawn_scoped(scope, move || open_rank(rank, region))
+                .spawn_scoped(scope, move || open_rank(rank, spec))
                 .context("starting a rank's opening")?;
             handles.push(handle);
         }
@@ -108,10 +113,7 @@ pub(crate) fn open_ranks(
 
     // Every rank that maps a region creates the same segments of it, which the head grants once.
     let mut created: Vec<(String, Segments)> = Vec::new();
-    for (region, segments) in regions.into_iter().zip(opened) {
-        let Some((name, _)) = region else {
-            continue;
-        };
+    let mut record = |name: String, segments: Segments| -> Result<()> {
         match created.iter().find(|(region, _)| *region == name) {
             Some((_, first)) if *first != segments => bail!(
                 "the ranks of region {name} created different segments: {first:?} and \
@@ -120,18 +122,30 @@ pub(crate) fn open_ranks(
             Some(_) => {}
             None => created.push((name, segments)),
         }
+        Ok(())
+    };
+    for (region, (rw_segs, ro_segs)) in regions.into_iter().zip(opened) {
+        let Some(((rw_name, _), ro)) = region else {
+            continue;
+        };
+        record(rw_name, rw_segs)?;
+        if let (Some((ro_name, _)), Some(ro_segs)) = (ro, ro_segs) {
+            record(ro_name, ro_segs)?;
+        }
     }
     Ok(created)
 }
 
-/// Opens one rank over `region`, its KV region of `units` units, the padding unit included, as
+/// Region limit and existing segment table for a KV region (`kv_rw` and optional `kv_ro`).
+type RegionTable<'a> = (u32, &'a Segments);
+type RankRegionSpec<'a> = (RegionTable<'a>, Option<RegionTable<'a>>);
+
+/// Opens one rank over `region`, its KV region(s) of `units` units, the padding unit included, as
 /// the session numbers it, and the region's segment table `table` (steps 16-22, [`open_ranks`]).
-/// The rank's cache takes
-/// the region's numbering, which is its own division's count unless an earlier epoch of the
-/// layout numbered the region otherwise. A rank that maps no region (`None`, a dedicated expert
-/// rank's) holds a cache of the fewest units a runner is built over, whose planes are not split.
-/// Returns the segments it created of its KV region, as `(segment, first unit, units)`.
-fn open_rank(rank: &mut LoadedRank, region: Option<(u32, &Segments)>) -> Result<Segments> {
+fn open_rank(
+    rank: &mut LoadedRank,
+    region: Option<RankRegionSpec<'_>>,
+) -> Result<(Segments, Option<Segments>)> {
     let device = rank.device()?;
     let began = std::time::Instant::now();
     let LoadedRank {
@@ -146,7 +160,7 @@ fn open_rank(rank: &mut LoadedRank, region: Option<(u32, &Segments)>) -> Result<
     let Loaded::Text(rank) = loaded;
     let layout = Arc::clone(service::lock(&rank.cache).layout());
     let units = match region {
-        Some((units, _)) => units,
+        Some(((units, _), _)) => units,
         None => fewest_units(&layout, rank.unit),
     };
     if region.is_some() && units != rank.units {
@@ -178,27 +192,68 @@ fn open_rank(rank: &mut LoadedRank, region: Option<(u32, &Segments)>) -> Result<
         None => None,
     };
 
-    // Step 16: the segments of the region the table states, mapped, and the rest, created as
-    // far as the quota held them at the division. A segment's every part is multiples of the allocation granularity of
-    // the device's allocations; the meta device allocates nothing, and each unit is a whole
-    // granularity of it. A standby maps its epoch's table and commits nothing until it is promoted.
-    // A rank that replaces a process of its scope and epoch (a relaunch) maps the segments its
-    // predecessor left, which the table states, and creates none past them: its start needs no
-    // storage its epoch does not hold already, and it creates what its quota holds past them once
-    // warm (`epoch::create_fitting`), when its warm process has taken over its predecessor's
-    // reservation. One whose table states no segment creates as a first start does.
     let epoch = model_runner.epoch();
     let standing_by = model_runner.is_standby();
     let creates_past = |table: &Segments| !standing_by && (!rank.replaces || table.is_empty());
-    let (segments, created) = match region {
-        Some((_, table)) => {
-            let held = if creates_past(table) { rank.first } else { 0 };
-            let (segments, created) =
-                plane_segments(epoch, (units, held), rank.unit, rank.unit, table)?;
-            (Some(segments), created)
+    let (segments, created_rw, created_ro, initial_rw_segments) = match region {
+        Some(((_, rw_table), ro_spec)) => {
+            // In dual-arena mode (`ro_spec.is_some()`), `ImmutableArena` (`ro_table`) retains the
+            // StorageServer-backed segments while `MutableArena` (`rw_table`) holds the remaining
+            // physical budget (`ro + rw == total`, 0 extra HBM).
+            if let Some((_, ro_table)) = ro_spec {
+                let existing_ro: u32 = ro_table.iter().map(|&(_, _, u)| u).sum();
+                let existing_rw: u32 = rw_table.iter().map(|&(_, _, u)| u).sum();
+                let existing_total = existing_ro.saturating_add(existing_rw);
+                let creates = !standing_by
+                    && (!rank.replaces || (ro_table.is_empty() && rw_table.is_empty()));
+                let target_total = if creates {
+                    rank.first.min(units).max(existing_total)
+                } else {
+                    existing_total
+                };
+                let kv_cfg = &model_runner.engine_config().kv_cache;
+                let (ideal_ro, _) =
+                    crate::memory::pool::initial_dual_split(target_total, kv_cfg.mutable_fraction);
+                let target_ro = ideal_ro
+                    .max(existing_ro)
+                    .min(target_total.saturating_sub(existing_rw));
+                let target_rw = target_total.saturating_sub(target_ro);
+
+                let (ro_segs, ro_new) = if target_ro == 0 && ro_table.is_empty() && target_rw > 0 {
+                    // With `target_total == 1`, all physical segments belong to `MutableArena`;
+                    // `ImmutableArena` reserves its VA layout with all segments initially unmapped.
+                    let mut segs =
+                        crate::memory::pool::segments::own(epoch, units, rank.unit, rank.unit)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "the dual arena's {units} units do not split into segments"
+                                )
+                            })?;
+                    for seg in &mut segs {
+                        seg.create = false;
+                    }
+                    (segs, Segments::new())
+                } else {
+                    plane_segments(epoch, (units, target_ro), rank.unit, rank.unit, ro_table)?
+                };
+                let (rw_segs, rw_new) =
+                    plane_segments(epoch, (units, target_rw), rank.unit, rank.unit, rw_table)?;
+                let rw_held_segs = rw_segs.iter().filter(|p| p.create).count() as u32;
+                (Some(ro_segs), rw_new, Some(ro_new), Some(rw_held_segs))
+            } else {
+                let held = if creates_past(rw_table) {
+                    rank.first
+                } else {
+                    0
+                };
+                let (segs, created) =
+                    plane_segments(epoch, (units, held), rank.unit, rank.unit, rw_table)?;
+                (Some(segs), created, None, None)
+            }
         }
-        None => (None, Segments::new()),
+        None => (None, Segments::new(), None, None),
     };
+    let created = (created_rw, created_ro);
     let cache_config =
         model_runner.cache_config(Arc::clone(&layout), (units, rank.unit), segments, step);
     let meta_cache = KvCacheMemory::meta(cache_config.clone())?;
@@ -272,8 +327,14 @@ fn open_rank(rank: &mut LoadedRank, region: Option<(u32, &Segments)>) -> Result<
     let stream =
         Stream::new(device).with_context(|| format!("creating device {}'s stream", device.0))?;
     // The arena's step pages lie after its region's memory in the same view.
-    let cache = KvCacheMemory::open(cache_config, (device, &kv_peers, epoch), &*client, &stream)
-        .context("opening the rank's arena")?;
+    let cache = KvCacheMemory::open_with_rw(
+        cache_config,
+        initial_rw_segments,
+        (device, &kv_peers, epoch),
+        &*client,
+        &stream,
+    )
+    .context("opening the rank's arena")?;
     tracing::info!(
         rank = model_runner.rank(),
         elapsed_ms = began.elapsed().as_millis() as u64,
@@ -327,7 +388,7 @@ fn open_rank(rank: &mut LoadedRank, region: Option<(u32, &Segments)>) -> Result<
             elapsed_ms = began.elapsed().as_millis() as u64,
             group = model_runner.group(),
             units,
-            created = created.len(),
+            created = created.0.len() + created.1.as_ref().map_or(0, Vec::len),
             "the media rank opened its memory over the session's regions"
         );
         rank.config = config;
@@ -375,7 +436,7 @@ fn open_rank(rank: &mut LoadedRank, region: Option<(u32, &Segments)>) -> Result<
         elapsed_ms = began.elapsed().as_millis() as u64,
         group = model_runner.group(),
         units,
-        created = created.len(),
+        created = created.0.len() + created.1.as_ref().map_or(0, Vec::len),
         "the rank opened its memory over the session's regions"
     );
     rank.config = config;
@@ -467,7 +528,7 @@ pub(crate) fn bind(
                 return Ok(None);
             };
             let Loaded::Text(text) = &rank.loaded;
-            let Some((_, _, host_regions)) = stated_regions(rank, layout)? else {
+            let Some((_, _, _, host_regions)) = stated_regions(rank, layout)? else {
                 return Ok(None);
             };
             if !host_regions.iter().any(Option::is_some) {
@@ -540,8 +601,8 @@ pub(crate) fn bind(
 
     for (rank, mapped_host) in ranks.iter_mut().zip(host_places) {
         let Some(client) = rank.client.clone() else {
-            if let Some((_, devices, host)) = stated_regions(rank, layout)? {
-                set_regions(rank, (devices, host), opened)?;
+            if let Some((_, kv, kv_ro, host)) = stated_regions(rank, layout)? {
+                set_regions(rank, (kv, kv_ro, host), opened)?;
             }
             continue;
         };
@@ -557,23 +618,21 @@ pub(crate) fn bind(
         };
 
         let Loaded::Text(text) = &rank.loaded;
-        let Some((group, kv, host_regions)) = stated_regions(rank, layout)? else {
+        let Some((group, kv, kv_ro, host_regions)) = stated_regions(rank, layout)? else {
             continue;
         };
 
-        // The rank's part of its scheduler's arena in its group's memory, with the ranges of the
-        // model's axes its pages hold, by which a handoff reshards them between replicas of
-        // other tensor-parallel layouts.
+        // The rank's part of its scheduler's arena in its group's memory. In dual-arena mode,
+        // `ImmutableArena` (`kv_ro`) carries the StorageServer-retained runs while `MutableArena`
+        // (`kv`) is worker-local ephemeral.
         let part = rank.model_runner.part();
-        let region = layout.regions[usize::from(kv)].name.clone();
+        let retained_idx = kv_ro.unwrap_or(kv);
+        let region = layout.regions[usize::from(retained_idx)].name.clone();
         let (runs, pages) = {
             let cache = service::lock(&text.cache);
             (unit_runs(cache.plane_runs()), cache.unit_layout())
         };
         stated((region.clone(), group.memory.clone(), part, runs, pages))?;
-        // The runs follow the segments the arena holds: a release or a creation of segments
-        // states them again where they were stated (`WeightBinding::place_units`,
-        // `WeightBinding::place_peers`).
         service::lock(&text.cache).set_placement(Placement {
             region,
             memory: group.memory.clone(),
@@ -587,20 +646,17 @@ pub(crate) fn bind(
         for entry in mapped_host {
             stated(entry)?;
         }
-        set_regions(rank, (kv, host_regions), opened)?;
+        set_regions(rank, (kv, kv_ro, host_regions), opened)?;
     }
     Ok(places)
 }
 
-/// Tells the cache of text rank `rank` the numbers of the regions its copies name, its KV region
-/// `kv` and per cache group its host region, by the session's response `opened`.
-///
-/// # Errors
-///
-/// A region the response does not number, or a text rank's cache's refusal.
+/// Tells the cache of text rank `rank` the numbers of the regions its copies name, its KV region(s)
+/// (`kv`, optional `kv_ro`) and per cache group its host region, by the session's response
+/// `opened`.
 fn set_regions(
     rank: &mut LoadedRank,
-    (kv, host): (u8, HostRegions),
+    (kv, kv_ro, host): (u8, Option<u8>, HostRegions),
     opened: &Opened,
 ) -> Result<()> {
     let number = |index: u8| -> Result<u8> {
@@ -619,6 +675,7 @@ fn set_regions(
     let mut cache = service::lock(&rank.text()?.cache);
     cache.set_regions(CacheRegions {
         arena: number(kv)?,
+        arena_ro: kv_ro.map(number).transpose()?,
         host: numbered(host)?,
     })?;
     drop(cache);
@@ -642,26 +699,28 @@ fn rank_host(rank: &LoadedRank) -> Result<String> {
 /// The session's statement of `rank`'s group, the index of its KV region, and per cache group
 /// the index of its host region; `None` for a rank of a group the session does not state, a
 /// dedicated expert group's, which serves no request and maps no region ([`session_group`]).
-fn stated_regions<'a>(
-    rank: &LoadedRank,
-    layout: &'a Open,
-) -> Result<Option<(&'a Group, u8, HostRegions)>> {
+/// Regions stated by a session layout for a rank's group: `(group, kv_rw, kv_ro, host)`.
+type StatedRegions<'a> = (&'a Group, u8, Option<u8>, HostRegions);
+
+fn stated_regions<'a>(rank: &LoadedRank, layout: &'a Open) -> Result<Option<StatedRegions<'a>>> {
     let id = session_group(rank, layout)?;
     let Some(group) = layout.groups.iter().find(|group| group.id == id) else {
         return Ok(None);
     };
-    let kv = group
+    let first_class = group
         .regions
         .first()
-        .and_then(|regions| regions.first())
-        .copied()
         .context("the session states no KV region of the rank's group")?;
+    let kv = *first_class
+        .first()
+        .context("the session states no KV region of the rank's group")?;
+    let kv_ro = first_class.get(1).copied();
     let held = service::lock(&rank.text()?.cache).layout().classes.len();
     let classes = layout.classes.iter().take(held);
     let host = classes
         .map(|class| class.host.map(|(region, _)| region))
         .collect();
-    Ok(Some((group, kv, host)))
+    Ok(Some((group, kv, kv_ro, host)))
 }
 
 /// Per class of the arena, the index of its host region in a session's layout, `None` where it
@@ -1117,8 +1176,10 @@ fn open_shadow_rank(
         .context("a shadow rank's probe blocks exceed an arena's units")?
         .max(super::memory::fewest_units(&layout, SHADOW_UNIT));
     let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
-    let cache_config =
+    let mut cache_config =
         model_runner.cache_config(Arc::clone(&layout), (units, SHADOW_UNIT), None, step);
+    // The resident shadow sandbox runs isolated probes in a small local scratch arena.
+    cache_config.write_protection = proto::config::WriteProtection::Off;
     let mut cache = KvCacheMemory::open(
         cache_config,
         (device, &[], super::SHADOW_ENGINE_ID),
@@ -1130,6 +1191,7 @@ fn open_shadow_rank(
     // host copy.
     cache.set_regions(CacheRegions {
         arena: 0,
+        arena_ro: None,
         host: vec![None; layout.classes.len()],
     })?;
     let cache = Arc::new(Mutex::new(cache));

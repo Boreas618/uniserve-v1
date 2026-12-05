@@ -15,8 +15,8 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 
 use platform::{
-    DeviceAllocation, DeviceId, DevicePtr, DeviceRange, HostRegistration, Lease, PeerMapping,
-    Protection, SegmentedMapping,
+    DeviceAllocation, DeviceId, DevicePtr, DeviceRange, DualMapping, HostRegistration, Lease,
+    PeerMapping, Protection, SegmentKind, SegmentedMapping, WriteLease,
 };
 use tensor::{DType, Shape, Tensor};
 
@@ -52,6 +52,17 @@ enum Kind {
         /// The length of the reserved range, mapped or not.
         bytes: usize,
         mapping: Mutex<SegmentedMapping>,
+    },
+    /// Same-process single-handle VMM dual mapping with inline `Guard` holes and base-private
+    /// `WriteLease` alias for hardware read-only `ImmutableArena` segments (`"always"` mode) and
+    /// in-place `ReadWrite` <-> `ReadOnly` segment protection (`"trial"` mode).
+    DualSegmented {
+        device: DeviceId,
+        /// Base virtual address of the contiguous kernel-facing VA reservation.
+        address: u64,
+        /// Total reserved length of the kernel-facing VA range (including guard holes).
+        bytes: usize,
+        mapping: Mutex<DualMapping>,
     },
 }
 
@@ -211,45 +222,138 @@ impl Storage {
         }))
     }
 
-    /// The mapping of a segmented storage.
-    fn segments(&self) -> Result<&Mutex<SegmentedMapping>> {
-        match &self.kind {
-            Kind::Segmented { mapping, .. } => Ok(mapping),
-            _ => Err(Error::Invariant("the storage is not segmented".into())),
-        }
+    /// Device storage partitioned into a single contiguous VMM [`DualMapping`] according to
+    /// `segments` (`DualReadOnly`, `Guard`, `ReadWrite`), none mapped yet.
+    pub(crate) fn dual_segmented(
+        device: DeviceId,
+        segments: &[(usize, SegmentKind)],
+        access: &[DeviceId],
+    ) -> Result<Arc<Self>> {
+        let mapping = DualMapping::reserve(device, segments, access)?;
+        let address = mapping.kernel_address();
+        let bytes = mapping.kernel_len();
+
+        Ok(Arc::new(Self {
+            kind: Kind::DualSegmented {
+                device,
+                address,
+                bytes,
+                mapping: Mutex::new(mapping),
+            },
+        }))
     }
 
     /// Creates the storage of segment `index`, this process's own, and returns its descriptor.
     /// Contents are uninitialized. Retained segments are created by the Storage Server instead
     /// and mapped through [`Storage::import_segments`].
     pub(crate) fn create_segment(&self, index: usize) -> Result<OwnedFd> {
-        Ok(lock(self.segments()?).create(index)?)
+        match &self.kind {
+            Kind::Segmented { mapping, .. } => Ok(lock(mapping).create(index)?),
+            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).create_segment(index)?),
+            _ => Err(Error::Invariant("the storage is not segmented".into())),
+        }
+    }
+
+    /// Creates process-local (non-exported) physical storage for segment `index` inside a dual
+    /// mapping (e.g., ephemeral `MutableArena` segments that are never retained at StorageServer).
+    pub(crate) fn create_segment_local(&self, index: usize) -> Result<()> {
+        match &self.kind {
+            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).create_segment_local(index)?),
+            _ => Err(Error::Invariant(
+                "local segment allocation requires a dual-segmented storage".into(),
+            )),
+        }
     }
 
     /// Creates `bytes` of storage of this process alone at the start of segment `index`, whose
-    /// reserved length holds them (`SegmentedMapping::create_within`): addresses a segmented
-    /// storage reserves past its retained parts, which its owner maps only while it needs them.
-    /// Released by [`Storage::release_segments`], as a retained segment is.
+    /// reserved length holds them (`SegmentedMapping::create_within` /
+    /// `DualMapping::create_segment_within`): addresses a segmented storage reserves past its
+    /// retained parts, which its owner maps only while it needs them. Released by
+    /// [`Storage::release_segments`], as a retained segment is.
     pub(crate) fn create_within(&self, index: usize, bytes: usize) -> Result<()> {
-        Ok(lock(self.segments()?).create_within(index, bytes)?)
+        match &self.kind {
+            Kind::Segmented { mapping, .. } => Ok(lock(mapping).create_within(index, bytes)?),
+            Kind::DualSegmented { mapping, .. } => {
+                Ok(lock(mapping).create_segment_within(index, bytes)?)
+            }
+            _ => Err(Error::Invariant("the storage is not segmented".into())),
+        }
     }
 
     /// Maps each segment of `imports`, an `(index, descriptor)` of storage another process created
     /// and the Storage Server retains, under one entry of the device's context and with one access
-    /// grant per run of segments that lie back to back (`SegmentedMapping::import_many`).
+    /// grant per run of segments that lie back to back (`SegmentedMapping::import_many` /
+    /// `DualMapping::import_segments`).
     pub(crate) fn import_segments(&self, imports: &[(usize, &OwnedFd)]) -> Result<()> {
-        Ok(lock(self.segments()?).import_many(imports)?)
+        match &self.kind {
+            Kind::Segmented { mapping, .. } => Ok(lock(mapping).import_many(imports)?),
+            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).import_segments(imports)?),
+            _ => Err(Error::Invariant("the storage is not segmented".into())),
+        }
     }
 
     /// Unmaps every segment in `indices` in one context entry, as their storage is given back.
     /// The caller has retired every device access to them.
     pub(crate) fn release_segments(&self, indices: &[usize]) -> Result<()> {
-        Ok(lock(self.segments()?).release_many(indices)?)
+        match &self.kind {
+            Kind::Segmented { mapping, .. } => Ok(lock(mapping).release_many(indices)?),
+            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).release_segments(indices)?),
+            _ => Err(Error::Invariant("the storage is not segmented".into())),
+        }
+    }
+
+    /// Migrates the physical handle of mapped segment `from` directly into unmapped segment `to`
+    /// of identical byte length inside a [`DualMapping`] without freeing or reallocating HBM.
+    pub(crate) fn move_segment(&self, from: usize, to: usize) -> Result<()> {
+        match &self.kind {
+            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).move_segment(from, to)?),
+            _ => Err(Error::Invariant(
+                "segment migration requires a dual-segmented storage".into(),
+            )),
+        }
+    }
+
+    /// Changes the kernel-facing access protection of mapped `ReadWrite` segments `indices` in
+    /// place (`cuMemSetAccess`), coalesced across contiguous runs for `"trial"` mode freeze/thaw.
+    pub(crate) fn protect_segments(&self, indices: &[usize], protection: Protection) -> Result<()> {
+        match &self.kind {
+            Kind::DualSegmented { mapping, .. } => {
+                Ok(lock(mapping).protect_segments(indices, protection)?)
+            }
+            _ => Err(Error::Invariant(
+                "in-place segment protection requires a dual-segmented storage".into(),
+            )),
+        }
+    }
+
+    /// Base-private [`WriteLease`] corresponding to kernel-range span
+    /// `[kernel_offset, kernel_offset + bytes)` inside mapped contiguous `DualReadOnly` segments.
+    pub(crate) fn write_lease_at(
+        self: &Arc<Self>,
+        kernel_offset: u64,
+        bytes: u64,
+    ) -> Result<WriteLease> {
+        match &self.kind {
+            Kind::DualSegmented { mapping, .. } => {
+                // SAFETY: `Arc<Self>` keeps `DualMapping` and both of its VA reservations alive
+                // until every write lease drops.
+                Ok(unsafe {
+                    lock(mapping).write_lease_at_with(Arc::clone(self), kernel_offset, bytes)
+                }?)
+            }
+            _ => Err(Error::State(
+                "the storage has no base-private dual write alias",
+            )),
+        }
     }
 
     /// Whether segment `index` is mapped: one that is not was given back, or was never created.
     pub(crate) fn segment_mapped(&self, index: usize) -> Result<bool> {
-        Ok(lock(self.segments()?).is_mapped(index))
+        match &self.kind {
+            Kind::Segmented { mapping, .. } => Ok(lock(mapping).is_mapped(index)),
+            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).is_mapped(index)),
+            _ => Err(Error::Invariant("the storage is not segmented".into())),
+        }
     }
 
     /// Maps a **device** allocation the Storage Server retains, `bytes` long, through its
@@ -323,7 +427,7 @@ impl Storage {
         match &self.kind {
             Kind::Device(allocation) => Some(allocation.device()),
             Kind::Mapped(mapping) => Some(lock(mapping).device()),
-            Kind::Segmented { device, .. } => Some(*device),
+            Kind::Segmented { device, .. } | Kind::DualSegmented { device, .. } => Some(*device),
             Kind::HostMapped(_) => None,
         }
     }
@@ -334,7 +438,7 @@ impl Storage {
         match &self.kind {
             Kind::Device(allocation) => allocation.address(),
             Kind::Mapped(mapping) => lock(mapping).address(),
-            Kind::Segmented { address, .. } => *address,
+            Kind::Segmented { address, .. } | Kind::DualSegmented { address, .. } => *address,
             Kind::HostMapped(mapping) => mapping.address as u64,
         }
     }
@@ -349,6 +453,11 @@ impl Storage {
     /// ([`Storage::release_segments`]) holds pages a kernel reaches through a device table's
     /// index, which the buffer pool's rules govern, not a lease.
     pub(crate) fn lease(self: &Arc<Self>) -> Lease {
+        if let Kind::DualSegmented { mapping, .. } = &self.kind {
+            // SAFETY: `Arc<Self>` keeps `DualMapping` and its VA ranges alive until every lease
+            // drops; uses `DualMapping::kernel_lease_with` directly without raw address synthesis.
+            return unsafe { lock(mapping).kernel_lease_with(Arc::clone(self)) };
+        }
         #[expect(
             clippy::disallowed_methods,
             reason = "an owner states the range of its own memory to mint its lease"
@@ -371,7 +480,7 @@ impl Storage {
         match &self.kind {
             Kind::Device(allocation) => allocation.len(),
             Kind::Mapped(mapping) => lock(mapping).len(),
-            Kind::Segmented { bytes, .. } => *bytes,
+            Kind::Segmented { bytes, .. } | Kind::DualSegmented { bytes, .. } => *bytes,
             Kind::HostMapped(mapping) => mapping.bytes,
         }
     }

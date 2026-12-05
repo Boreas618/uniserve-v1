@@ -58,15 +58,82 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use platform::{DeviceId, DevicePtr, DeviceRange, Lease, Stream};
+use platform::{
+    DeviceId, DevicePtr, DeviceRange, Lease, Protection, SegmentKind, Stream, WriteLease,
+};
+use proto::config::{DEFAULT_MUTABLE_FRACTION, WriteProtection};
+use storage::runtime::Page;
 use tensor::{DType, Tensor};
 
+use super::layout::MAX_ALIGN;
 use super::segments::{self, PlaneSegment};
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::exclusive::{
     CachePlaneRun, CacheSegment, ExclusiveConfig, ExclusiveStorage, SegmentPart, SegmentedConfig,
 };
+
+/// Hardware write-protection configuration for an [`Arena`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ArenaProtection {
+    pub mode: WriteProtection,
+    pub mutable_fraction: f64,
+    /// Optional explicit initial `MutableArena` local segment count (supplied by `open_rank` when
+    /// `kv_ro` and `kv_rw` segment tables are already partitioned across epochs/relaunch). When
+    /// `None`, `Arena::open` partitions `requested_total` via [`initial_dual_split`].
+    pub initial_rw_segments: Option<u32>,
+}
+
+impl Default for ArenaProtection {
+    fn default() -> Self {
+        Self {
+            mode: WriteProtection::Always,
+            mutable_fraction: DEFAULT_MUTABLE_FRACTION,
+            initial_rw_segments: None,
+        }
+    }
+}
+
+/// Logical sub-arena inside [`Arena`] for segmented release/restore and table reporting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArenaSubregion {
+    /// Single-arena mode (`"off"` or `"trial"`).
+    Main,
+    /// Hardware read-only `ImmutableArena` (`arena_ro`) in `"always"` mode.
+    Immutable,
+    /// Worker-local writable `MutableArena` (`arena_rw`) in `"always"` mode.
+    Mutable,
+}
+
+/// Direction of a 2 MiB physical segment migration between `ImmutableArena` and `MutableArena`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationDirection {
+    /// Shrink `ImmutableArena` by 1 physical segment and grow `MutableArena` by 1 segment.
+    RoToRw,
+    /// Shrink `MutableArena` by 1 physical segment and grow `ImmutableArena` by 1 segment.
+    RwToRo,
+}
+
+/// Dual-arena partition metadata inside a single contiguous [`platform::DualMapping`]
+/// (`[ImmutableArena | GuardHole | MutableArena | StepPages | Spares]`).
+struct DualLayout {
+    /// Reserved segments for `ImmutableArena` (part indices `0..ro_count`).
+    ro_count: u32,
+    /// Currently mapped segments in `ImmutableArena` (`0..ro_held`).
+    ro_held: u32,
+    /// Current physical segment budget assigned to `ImmutableArena` (`ro_budget + rw_budget == N`).
+    ro_budget: u32,
+    /// First part index of `MutableArena` (`ro_count + 1`, right after the unmapped `GuardHole`).
+    rw_start_index: usize,
+    /// Reserved segments for `MutableArena` (`== ro_count`).
+    rw_count: u32,
+    /// Currently mapped segments in `MutableArena` (`rw_start_index..rw_start_index + rw_held`).
+    rw_held: u32,
+    /// Current physical segment budget assigned to `MutableArena`.
+    rw_budget: u32,
+    /// Unified kernel VA byte offset where `MutableArena` begins (`region_bytes + guard_bytes`).
+    mut_va_start: u64,
+}
 
 /// The name the arena's storage is retained under at the Storage Server, within the rank's scope.
 pub(crate) const ARENA: &str = "arena";
@@ -80,13 +147,29 @@ pub(crate) const SPARES: usize = 2;
 struct Segments {
     /// The region's segments in unit order.
     segments: Vec<CacheSegment>,
-    /// The first segment given back; the segment count while none is.
+    /// The first segment given back in single-arena mode; the segment count while none is.
     released_from: u32,
-    /// The parts of the storage in address order: one per segment, then the step pages' part.
+    /// The parts of the storage in address order.
     parts: Vec<SegmentPart>,
-    /// The reserved length of each spare segment, which lie after the parts in address order
-    /// (module documentation, "Spare segments"); empty for an arena that reserves none.
+    /// The reserved length of each recurrent spare segment, which lie after the parts in address
+    /// order (module documentation, "Spare segments"); empty for an arena that reserves none.
     spares: Vec<usize>,
+    /// Whether the backing storage is a [`platform::DualMapping`].
+    dual_storage: bool,
+    /// Dual-arena partition metadata when `write_protection == WriteProtection::Always`.
+    dual: Option<DualLayout>,
+    /// Dedicated lazy-mapped evacuation spare `(part_index, va_offset, reserved_bytes)` when
+    /// `write_protection == WriteProtection::Trial`.
+    trial_spare: Option<(usize, u64, usize)>,
+}
+
+/// The first unit of segment `index` in `segments`.
+fn first_unit_of(segments: &[CacheSegment], index: u32) -> u32 {
+    segments
+        .iter()
+        .take(index as usize)
+        .map(|segment| segment.units)
+        .sum()
 }
 
 impl Segments {
@@ -96,11 +179,7 @@ impl Segments {
 
     /// The first unit of segment `index`.
     fn first_unit(&self, index: u32) -> u32 {
-        self.segments
-            .iter()
-            .take(index as usize)
-            .map(|segment| segment.units)
-            .sum()
+        first_unit_of(&self.segments, index)
     }
 }
 
@@ -149,13 +228,16 @@ struct Held {
 #[derive(Debug, Default)]
 struct Ledger {
     bytes: u64,
+    ro_bytes: u64,
     live: BTreeMap<u64, usize>,
+    ro_live: BTreeMap<u64, usize>,
 }
 
 /// A launch's share of the region, returned to the ledger when its lease drops.
 struct Launched {
     held: Arc<Held>,
     end: u64,
+    ro_end: u64,
     /// Keeps the arena's storage mapped while the launch may run; `None` for an arena of no
     /// device.
     _storage: Option<Arc<Storage>>,
@@ -174,6 +256,12 @@ impl Drop for Launched {
                 ledger.live.remove(&self.end);
             }
         }
+        if let Some(count) = ledger.ro_live.get_mut(&self.ro_end) {
+            *count -= 1;
+            if *count == 0 {
+                ledger.ro_live.remove(&self.ro_end);
+            }
+        }
         drop(ledger);
         self.held.returned.notify_all();
     }
@@ -185,7 +273,9 @@ impl Extent {
         Self(Arc::new(Held {
             ledger: Mutex::new(Ledger {
                 bytes,
+                ro_bytes: bytes,
                 live: BTreeMap::new(),
+                ro_live: BTreeMap::new(),
             }),
             returned: Condvar::new(),
             storage: storage.map(Arc::downgrade),
@@ -201,9 +291,14 @@ impl Extent {
         self.ledger().bytes
     }
 
-    /// States that the arena holds `bytes`.
-    fn set(&self, bytes: u64) {
+    /// States that the arena's unified upper extent is `bytes`.
+    pub(crate) fn set(&self, bytes: u64) {
         self.ledger().bytes = bytes;
+    }
+
+    /// States that the `ImmutableArena` extent is `ro_bytes`.
+    pub(crate) fn set_ro(&self, ro_bytes: u64) {
+        self.ledger().ro_bytes = ro_bytes;
     }
 
     /// A launch's lease of the region's held extent as it is now, `[0, bytes)` of the arena:
@@ -220,7 +315,9 @@ impl Extent {
         };
         let mut ledger = self.ledger();
         let end = ledger.bytes;
+        let ro_end = ledger.ro_bytes;
         *ledger.live.entry(end).or_default() += 1;
+        *ledger.ro_live.entry(ro_end).or_default() += 1;
         drop(ledger);
 
         let address = storage.as_ref().map_or(0, |storage| storage.address());
@@ -232,6 +329,7 @@ impl Extent {
         let launched = Launched {
             held: Arc::clone(&self.0),
             end,
+            ro_end,
             _storage: storage,
         };
         // SAFETY: the share keeps the storage, and with it the reservation, alive; the units of
@@ -268,6 +366,35 @@ impl Extent {
                 .0;
         }
     }
+
+    /// Waits, for at most `bound`, until no launch issued before `ImmutableArena` shrank past byte
+    /// `from` still holds a lease.
+    pub(crate) fn wait_ro_returned(&self, from: u64, bound: Duration) -> Result<()> {
+        let deadline = Instant::now() + bound;
+        let mut ledger = self.ledger();
+        loop {
+            let reaching: usize = ledger
+                .ro_live
+                .range(from + 1..)
+                .map(|(_, count)| count)
+                .sum();
+            if reaching == 0 {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::Invalid(format!(
+                    "{reaching} launches in flight still lease ImmutableArena past byte {from}"
+                )));
+            }
+            ledger = self
+                .0
+                .returned
+                .wait_timeout(ledger, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
 }
 
 /// The arena: on one device, or none for an arena that holds no device, whose tensors are meta
@@ -279,41 +406,65 @@ pub(crate) struct Arena {
     unit_bytes: u64,
     /// Bytes of the step pages after the region's memory.
     step_bytes: u64,
+    /// Hardware write-protection mode (`"always"`, `"trial"`, `"off"`).
+    protection: ArenaProtection,
+    /// GuardHole length in `"always"` mode (`0` in `"trial"`/`"off"`).
+    guard_bytes: u64,
+    /// Reserved VA length of the lazy-mapped `"trial"` evacuation spare (`0` outside `"trial"`).
+    trial_spare_reserved: u64,
     device: Option<DeviceArena>,
-    /// The bytes of the region the arena holds, which every change of its segments restates.
+    /// The unified upper extent (`PrepareArgs::bound`) and `ImmutableArena` extent, updated on
+    /// every segment change or trial evacuation.
     extent: Extent,
 }
 
 impl Arena {
     /// An arena of `units` units of `unit_bytes` and `step_bytes` of step pages that holds no
     /// storage: every tensor is a meta tensor.
-    pub(crate) fn meta(units: u32, unit_bytes: u64, step_bytes: u64) -> Result<Self> {
+    pub(crate) fn meta(
+        units: u32,
+        unit_bytes: u64,
+        step_bytes: u64,
+        protection: ArenaProtection,
+    ) -> Result<Self> {
         check(units, unit_bytes)?;
+        let region_bytes = u64::from(units) * unit_bytes;
+        let guard_bytes = match protection.mode {
+            WriteProtection::Always => MAX_ALIGN,
+            WriteProtection::Trial | WriteProtection::Off => 0,
+        };
+        let trial_spare_reserved = match protection.mode {
+            WriteProtection::Trial => region_bytes.next_multiple_of(MAX_ALIGN),
+            WriteProtection::Always | WriteProtection::Off => 0,
+        };
+        let unified_extent = match protection.mode {
+            WriteProtection::Always => region_bytes + guard_bytes + region_bytes,
+            WriteProtection::Trial | WriteProtection::Off => region_bytes,
+        };
+        let extent = Extent::new(unified_extent, None);
+        extent.set_ro(region_bytes);
 
         Ok(Self {
             units,
             unit_bytes,
             step_bytes,
+            protection,
+            guard_bytes,
+            trial_spare_reserved,
             device: None,
-            extent: Extent::new(u64::from(units) * unit_bytes, None),
+            extent,
         })
     }
 
     /// Takes the arena of `units` units of `unit_bytes` and `step_bytes` of step pages on
     /// `device` from `owner`, addressed by `device` and each of `peers`, the region's memory in
-    /// `parts` segments when the arena splits, and zeroes what was created for this rank on
-    /// `stream`, which is synchronized before returning. An arena that exists keeps its bytes:
-    /// another epoch that names the region serves the pages it published from them. A split
-    /// arena whose step pages may grow (`spares`, a model that keeps a recurrent state) reserves
-    /// its spare segments (module documentation, "Spare segments").
-    ///
-    /// # Errors
-    ///
-    /// Segments that do not hold `units` units, the segments given back not being the last ones,
-    /// or a storage `owner` refuses.
+    /// `parts` segments when the arena splits, honoring `protection` (`"always"`, `"trial"`, or
+    /// `"off"`), and zeroes what was created for this rank on `stream`, which is synchronized
+    /// before returning.
     pub(crate) fn open(
         (units, unit_bytes, step_bytes, spares): (u32, u64, u64, bool),
         parts: Option<&[PlaneSegment]>,
+        protection: ArenaProtection,
         (device, peers, epoch): (DeviceId, &[DeviceId], u64),
         owner: &dyn ExclusiveStorage,
         stream: &Stream,
@@ -321,8 +472,41 @@ impl Arena {
         check(units, unit_bytes)?;
         let peers = peers.to_vec();
         let region_bytes = u64::from(units) * unit_bytes;
+        let granularity = match protection.mode {
+            WriteProtection::Off => 0,
+            WriteProtection::Always | WriteProtection::Trial => {
+                platform::DualMapping::granularity(device)?
+            }
+        };
+        let guard_bytes = match protection.mode {
+            WriteProtection::Always => granularity as u64,
+            WriteProtection::Trial | WriteProtection::Off => 0,
+        };
+        let trial_spare_reserved = match protection.mode {
+            WriteProtection::Trial => region_bytes.next_multiple_of(granularity as u64),
+            WriteProtection::Always | WriteProtection::Off => 0,
+        };
 
-        let (storage, segments, runs, created) = match parts {
+        // In `"always"` or `"trial"` mode, synthesize granularity-aligned segments if the caller
+        // passed `parts: None` (e.g., local GPU tests with `LocalStorage`).
+        let synthesized: Option<Vec<PlaneSegment>> = match (parts, protection.mode) {
+            (None, WriteProtection::Always | WriteProtection::Trial) => {
+                let segs = segments::own(epoch, units, unit_bytes, granularity as u64).ok_or_else(
+                    || {
+                        Error::Invalid(format!(
+                            "write_protection = {:?} requires region bytes ({region_bytes}) to be \
+                             a positive multiple of the device VMM granularity ({granularity})",
+                            protection.mode
+                        ))
+                    },
+                )?;
+                Some(segs)
+            }
+            _ => None,
+        };
+        let effective_parts = parts.or(synthesized.as_deref());
+
+        let (storage, segments, runs, created) = match effective_parts {
             None => {
                 let config = ExclusiveConfig {
                     name: ARENA,
@@ -350,7 +534,7 @@ impl Arena {
                     .pop()
                     .ok_or_else(|| Error::Invariant("the arena's storage is missing".into()))?;
                 let created = match created {
-                    true => vec![(0, region_bytes + step_bytes)],
+                    true => vec![(0, region_bytes + step_bytes, false)],
                     false => Vec::new(),
                 };
                 (storage, None, runs, created)
@@ -361,19 +545,22 @@ impl Arena {
                         "the arena's segments do not hold its units".into(),
                     ));
                 }
-                // Each spare segment can hold step pages of any size the device's memory holds.
+                // Each recurrent spare segment can hold step pages of any size the device's memory
+                // holds.
                 let spare = match spares {
                     true => {
-                        let granularity = platform::PhysicalAllocation::granularity(device)?;
+                        let gran = platform::PhysicalAllocation::granularity(device)?;
                         let total = usize::try_from(device.total_memory()?).map_err(|_| {
                             Error::Invalid("the device holds more memory than is addressed".into())
                         })?;
-                        total.next_multiple_of(granularity)
+                        total.next_multiple_of(gran)
                     }
                     false => 0,
                 };
                 split(
                     (parts, unit_bytes, step_bytes, epoch),
+                    protection,
+                    (guard_bytes, trial_spare_reserved),
                     (device, &peers, spare),
                     owner,
                 )?
@@ -383,6 +570,10 @@ impl Arena {
         // The memory trace states the reservation's layout, to place a device's fault in it.
         if platform::trace::enabled() {
             let base = storage.address();
+            let step_start = match protection.mode {
+                WriteProtection::Always => region_bytes + guard_bytes + region_bytes,
+                WriteProtection::Trial | WriteProtection::Off => region_bytes,
+            };
             let spares: Vec<(u64, u64)> = segments.as_ref().map_or_else(Vec::new, |segments| {
                 let mut at: u64 = segments.parts.iter().map(|part| part.length as u64).sum();
                 segments
@@ -398,17 +589,23 @@ impl Arena {
             platform::trace::arena(
                 device.0,
                 (base, unit_bytes),
-                base + region_bytes,
-                base + region_bytes + step_bytes,
+                base + step_start,
+                base + step_start + step_bytes,
                 &spares,
             );
         }
 
-        // Each range lies in the storage just taken, mapped since it was created for this rank.
+        // Zero newly created segments: `DualReadOnly` segments (`ImmutableArena`) MUST be zeroed
+        // through the base-private `WriteLease` (`rw_range`), never the hardware-RO kernel VA.
         let mut zeroed = platform::Issued::new(stream);
-        for (offset, bytes) in &created {
-            let range = storage.lease().slice(*offset, *bytes)?;
-            zeroed.join(platform::fill_u8(&range, 0, stream)?)?;
+        for &(offset, bytes, dual_ro) in &created {
+            if dual_ro {
+                let write = storage.write_lease_at(offset, bytes)?;
+                zeroed.join(platform::write_fill_u8(&write, 0, stream)?)?;
+            } else {
+                let range = storage.lease().slice(offset, bytes)?;
+                zeroed.join(platform::fill_u8(&range, 0, stream)?)?;
+            }
         }
         zeroed.wait()?;
 
@@ -417,6 +614,9 @@ impl Arena {
             units,
             unit_bytes,
             step_bytes,
+            protection,
+            guard_bytes,
+            trial_spare_reserved,
             device: Some(DeviceArena {
                 device,
                 peers,
@@ -426,8 +626,363 @@ impl Arena {
             }),
             extent,
         };
-        arena.extent.set(arena.held_bytes());
+        arena.sync_extents();
         Ok(arena)
+    }
+
+    /// Synchronizes `self.extent` (`bytes` and `ro_bytes`) with the currently mapped segments.
+    fn sync_extents(&self) {
+        self.extent.set(self.unified_extent_bytes());
+        self.extent.set_ro(self.immutable_held_bytes());
+    }
+
+    /// Whether this arena is partitioned into `[ImmutableArena | GuardHole | MutableArena]`.
+    pub(crate) fn is_dual(&self) -> bool {
+        self.protection.mode == WriteProtection::Always
+    }
+
+    /// Unified kernel VA byte offset where `MutableArena` begins (`region_bytes + guard_bytes` in
+    /// `"always"` mode, `0` otherwise).
+    pub(crate) fn mut_va_start(&self) -> u64 {
+        if self.is_dual() {
+            self.region_bytes() + self.guard_bytes
+        } else {
+            0
+        }
+    }
+
+    /// Unified kernel VA byte offset where `StepPages` begin.
+    pub(crate) fn step_va_start(&self) -> u64 {
+        self.mut_va_start() + self.region_bytes()
+    }
+
+    /// GuardHole length in bytes (`2 MiB` on GB200 in `"always"` mode, `0` otherwise).
+    pub(crate) fn guard_bytes(&self) -> u64 {
+        self.guard_bytes
+    }
+
+    /// Offset and reserved length of the `"trial"` evacuation spare, if configured.
+    pub(crate) fn trial_spare_info(&self) -> Option<(usize, u64, usize)> {
+        self.device
+            .as_ref()
+            .and_then(|d| d.segments.as_ref())
+            .and_then(|s| s.trial_spare)
+    }
+
+    /// Maps `bytes` (rounded up to VMM granularity) into the `"trial"` evacuation spare segment,
+    /// returning an RAII [`TrialSpare`] that unmaps the temporary physical storage on drop.
+    pub(crate) fn map_trial_spare(&self, bytes: u64) -> Result<TrialSpare> {
+        let mapped_bytes = self.spare_bytes(bytes.max(1))?;
+        let Some(device) = &self.device else {
+            return Ok(TrialSpare {
+                storage: None,
+                index: 0,
+                offset: self.step_va_start() + self.step_bytes,
+                bytes: mapped_bytes,
+            });
+        };
+        let (index, offset, reserved) = self.trial_spare_info().ok_or_else(|| {
+            Error::Unsupported(
+                "trial evacuation spare is only reserved in write_protection = \"trial\" mode"
+                    .into(),
+            )
+        })?;
+        if mapped_bytes > reserved as u64 {
+            return Err(Error::Invalid(format!(
+                "trial evacuation needs {mapped_bytes} bytes, exceeding reserved spare {reserved}"
+            )));
+        }
+        let len = usize::try_from(mapped_bytes)
+            .map_err(|_| Error::Invalid("trial spare bytes exceed usize".into()))?;
+        device.storage.create_within(index, len)?;
+        Ok(TrialSpare {
+            storage: Some(Arc::clone(&device.storage)),
+            index,
+            offset,
+            bytes: mapped_bytes,
+        })
+    }
+
+    /// Changes kernel-facing access protection of all currently mapped main-arena segments
+    /// (`[0..released_from)`) in place (`cuMemSetAccess`, coalesced across contiguous runs) for
+    /// `"trial"` mode freeze (`Protection::ReadOnly`) and thaw (`Protection::ReadWrite`).
+    pub(crate) fn protect_main(&self, protection: Protection) -> Result<()> {
+        if self.protection.mode != WriteProtection::Trial {
+            return Err(Error::State(
+                "protect_main is only valid in write_protection = \"trial\" mode",
+            ));
+        }
+        let Some(device) = &self.device else {
+            return Ok(());
+        };
+        let Some(segments) = &device.segments else {
+            return Err(Error::State("trial arena must be segmented"));
+        };
+        let indices: Vec<usize> = (0..segments.released_from as usize).collect();
+        device.storage.protect_segments(&indices, protection)
+    }
+
+    /// Base-private [`WriteLease`] into `ImmutableArena`'s writable alias (`immut_rw`) for
+    /// `[kernel_offset, kernel_offset + bytes)`.
+    pub(crate) fn write_lease_at(&self, kernel_offset: u64, bytes: u64) -> Result<WriteLease> {
+        let device = self.device()?;
+        device.storage.write_lease_at(kernel_offset, bytes)
+    }
+
+    /// Validates an `ImmutableArena`-relative range and returns its unified kernel VA offset.
+    pub(crate) fn immutable_offset(&self, offset: u64, bytes: u64) -> Result<u64> {
+        if !self.is_dual() {
+            return Err(Error::State(
+                "ImmutableArena is only present in write_protection = \"always\" mode",
+            ));
+        }
+        let held = self.immutable_held_bytes();
+        let end = offset
+            .checked_add(bytes)
+            .ok_or_else(|| Error::Invalid("ImmutableArena page range overflows u64".into()))?;
+        if end > held {
+            return Err(Error::Invalid(format!(
+                "ImmutableArena range [{offset}, {end}) exceeds held extent {held}"
+            )));
+        }
+        Ok(offset)
+    }
+
+    /// Validates a `MutableArena`-relative range and returns its unified kernel VA offset
+    /// (`mut_va_start + offset`).
+    pub(crate) fn mutable_offset(&self, offset: u64, bytes: u64) -> Result<u64> {
+        if !self.is_dual() {
+            return Err(Error::State(
+                "MutableArena is only present in write_protection = \"always\" mode",
+            ));
+        }
+        let held = self.mutable_held_bytes();
+        let end = offset
+            .checked_add(bytes)
+            .ok_or_else(|| Error::Invalid("MutableArena page range overflows u64".into()))?;
+        if end > held {
+            return Err(Error::Invalid(format!(
+                "MutableArena range [{offset}, {end}) exceeds held extent {held}"
+            )));
+        }
+        Ok(self.mut_va_start() + offset)
+    }
+
+    /// Translates a buffer-pool [`Page`] (whose `arena` is either `arena_rw` or `arena_ro`) into
+    /// its unified `VA_ARENA_BASE` byte offset, validating against that sub-arena's held extent.
+    pub(crate) fn translate_page(
+        &self,
+        page: &Page,
+        arena_rw: Option<u32>,
+        arena_ro: Option<u32>,
+    ) -> Result<u64> {
+        if self.is_dual() {
+            if arena_ro == Some(page.arena) {
+                return self.immutable_offset(page.offset, page.bytes);
+            }
+            if arena_rw.is_none() || arena_rw == Some(page.arena) {
+                return self.mutable_offset(page.offset, page.bytes);
+            }
+            return Err(Error::Invalid(format!(
+                "page arena {} is neither MutableArena ({arena_rw:?}) nor ImmutableArena \
+                 ({arena_ro:?})",
+                page.arena
+            )));
+        }
+        let held = self.held_bytes();
+        let end = page
+            .offset
+            .checked_add(page.bytes)
+            .ok_or_else(|| Error::Invalid("page range overflows u64".into()))?;
+        if end > held {
+            return Err(Error::Invalid(format!(
+                "a page of {} bytes at byte {} lies past the arena's held extent of {held} bytes",
+                page.bytes, page.offset
+            )));
+        }
+        Ok(page.offset)
+    }
+
+    /// Migrates one physical segment directly between `ImmutableArena` and `MutableArena` using
+    /// [`Storage::move_segment`] (zero HBM allocation/deallocation churn) after draining every
+    /// in-flight launch lease covering the retiring segment.
+    ///
+    /// If `stream` is provided, zeroes the newly migrated segment via `write_fill_u8` (`RwToRo`)
+    /// or `fill_u8` (`RoToRw`) and synchronizes `stream`.
+    pub(crate) fn migrate_segment(
+        &mut self,
+        direction: MigrationDirection,
+        stream: Option<&Stream>,
+    ) -> Result<(u32, u32)> {
+        if !self.is_dual() {
+            return Err(Error::State(
+                "segment migration requires write_protection = \"always\" mode",
+            ));
+        }
+        let unit_bytes = self.unit_bytes;
+        let (src_idx, dst_idx, new_ro_held, new_rw_held, dst_offset, seg_bytes, dual_ro_dst) = {
+            let device = self.device.as_mut().ok_or(Error::State(
+                "the arena holds no device: it has no physical segment to migrate",
+            ))?;
+            let segments = device
+                .segments
+                .as_mut()
+                .ok_or(Error::State("dual arena must be segmented to migrate"))?;
+            let seg_list = &segments.segments;
+            let parts = &segments.parts;
+            let dual = segments
+                .dual
+                .as_mut()
+                .ok_or(Error::State("dual layout missing"))?;
+
+            match direction {
+                MigrationDirection::RoToRw => {
+                    if dual.ro_held == 0 || dual.rw_held >= dual.rw_count {
+                        return Err(Error::Invalid(format!(
+                            "cannot migrate RoToRw with ro_held={}, rw_held={}/{}",
+                            dual.ro_held, dual.rw_held, dual.rw_count
+                        )));
+                    }
+                    let src_seg = dual.ro_held - 1;
+                    let dst_seg = dual.rw_held;
+                    let new_ro_bytes = u64::from(first_unit_of(seg_list, src_seg)) * unit_bytes;
+                    // Shrink RO extent first so launches issued from here on do not cover `src_seg`.
+                    self.extent.set_ro(new_ro_bytes);
+                    self.extent.wait_ro_returned(new_ro_bytes, RETURN_BOUND)?;
+
+                    let src_idx = src_seg as usize;
+                    let dst_idx = dual.rw_start_index + dst_seg as usize;
+                    let seg_bytes = parts[src_idx].length as u64;
+                    let dst_offset = dual.mut_va_start
+                        + u64::from(first_unit_of(seg_list, dst_seg)) * unit_bytes;
+                    device.storage.move_segment(src_idx, dst_idx)?;
+                    dual.ro_held -= 1;
+                    dual.rw_held += 1;
+                    dual.ro_budget = dual.ro_budget.saturating_sub(1);
+                    dual.rw_budget = (dual.rw_budget + 1).min(dual.rw_count);
+                    (
+                        src_idx,
+                        dst_idx,
+                        dual.ro_held,
+                        dual.rw_held,
+                        dst_offset,
+                        seg_bytes,
+                        false,
+                    )
+                }
+                MigrationDirection::RwToRo => {
+                    if dual.rw_held == 0 || dual.ro_held >= dual.ro_count {
+                        return Err(Error::Invalid(format!(
+                            "cannot migrate RwToRo with ro_held={}/{}, rw_held={}",
+                            dual.ro_held, dual.ro_count, dual.rw_held
+                        )));
+                    }
+                    let src_seg = dual.rw_held - 1;
+                    let dst_seg = dual.ro_held;
+                    let new_rw_bytes = u64::from(first_unit_of(seg_list, src_seg)) * unit_bytes;
+                    let new_unified = dual.mut_va_start + new_rw_bytes;
+                    // Shrink unified extent past `src_seg` before draining launches.
+                    self.extent.set(new_unified);
+                    self.extent.wait_returned(new_unified, RETURN_BOUND)?;
+
+                    let src_idx = dual.rw_start_index + src_seg as usize;
+                    let dst_idx = dst_seg as usize;
+                    let seg_bytes = parts[src_idx].length as u64;
+                    let dst_offset = u64::from(first_unit_of(seg_list, dst_seg)) * unit_bytes;
+                    device.storage.move_segment(src_idx, dst_idx)?;
+                    dual.rw_held -= 1;
+                    dual.ro_held += 1;
+                    dual.rw_budget = dual.rw_budget.saturating_sub(1);
+                    dual.ro_budget = (dual.ro_budget + 1).min(dual.ro_count);
+                    (
+                        src_idx,
+                        dst_idx,
+                        dual.ro_held,
+                        dual.rw_held,
+                        dst_offset,
+                        seg_bytes,
+                        true,
+                    )
+                }
+            }
+        };
+
+        if let Some(stream) = stream {
+            let device = self.device()?;
+            if dual_ro_dst {
+                let write = device.storage.write_lease_at(dst_offset, seg_bytes)?;
+                platform::write_fill_u8(&write, 0, stream)?.wait()?;
+            } else {
+                let range = device.storage.lease().slice(dst_offset, seg_bytes)?;
+                platform::fill_u8(&range, 0, stream)?.wait()?;
+            }
+        }
+        self.sync_extents();
+        tracing::info!(
+            ?direction,
+            src_idx,
+            dst_idx,
+            ro_held = new_ro_held,
+            rw_held = new_rw_held,
+            "migrated physical segment between ImmutableArena and MutableArena"
+        );
+        Ok((new_ro_held, new_rw_held))
+    }
+
+    /// Held segment counts `(ro_held, rw_held)` in `"always"` mode, or `None` in single-arena mode.
+    pub(crate) fn dual_held_segments(&self) -> Option<(u32, u32)> {
+        let dual = self.device.as_ref()?.segments.as_ref()?.dual.as_ref()?;
+        Some((dual.ro_held, dual.rw_held))
+    }
+
+    /// Bytes currently mapped in `ImmutableArena` (`0` outside `"always"` mode).
+    pub(crate) fn immutable_held_bytes(&self) -> u64 {
+        if !self.is_dual() {
+            return 0;
+        }
+        match self
+            .device
+            .as_ref()
+            .and_then(|d| d.segments.as_ref())
+            .and_then(|s| s.dual.as_ref().map(|dual| (s, dual)))
+        {
+            Some((segments, dual)) => {
+                u64::from(segments.first_unit(dual.ro_held)) * self.unit_bytes
+            }
+            None => self.region_bytes(),
+        }
+    }
+
+    /// Bytes currently mapped in `MutableArena` (`0` outside `"always"` mode).
+    pub(crate) fn mutable_held_bytes(&self) -> u64 {
+        if !self.is_dual() {
+            return 0;
+        }
+        match self
+            .device
+            .as_ref()
+            .and_then(|d| d.segments.as_ref())
+            .and_then(|s| s.dual.as_ref().map(|dual| (s, dual)))
+        {
+            Some((segments, dual)) => {
+                u64::from(segments.first_unit(dual.rw_held)) * self.unit_bytes
+            }
+            None => self.region_bytes(),
+        }
+    }
+
+    /// Unified upper extent (`PrepareArgs::bound`) covering every mapped KV page in the arena.
+    fn unified_extent_bytes(&self) -> u64 {
+        if self.is_dual() {
+            let rw = self.mutable_held_bytes();
+            if rw > 0 {
+                self.mut_va_start() + rw
+            } else {
+                self.immutable_held_bytes()
+            }
+        } else {
+            self.held_bytes()
+        }
     }
 
     /// The device side, or the refusal of an arena that holds no device.
@@ -452,14 +1007,17 @@ impl Arena {
         u64::from(self.units) * self.unit_bytes
     }
 
-    /// The bytes the arena's view spans: the region's memory and the step pages.
+    /// The bytes the arena's view spans: the region(s), any GuardHole, the step pages, and any
+    /// reserved `"trial"` evacuation spare (0 physical HBM at steady state, included in `View` and
+    /// `PerPage` so static CUDA graphs require zero re-capture during `"trial"` evacuation).
     pub(crate) fn bytes(&self) -> u64 {
-        self.region_bytes() + self.step_bytes
+        self.step_va_start() + self.step_bytes + self.trial_spare_reserved
     }
 
     /// Where the Storage Server retains every unit's bytes, run by run: of a split arena, the
-    /// runs of the segments it holds now, `[0, held)`, which a release and a restore move; empty
-    /// for an arena of no device or not retained at a Storage Server.
+    /// runs of the retained segments it holds now (`[0, ro_held)` in `"always"` mode, `[0, held)`
+    /// otherwise), which a release and a restore move; empty for an arena of no device or not
+    /// retained at a Storage Server.
     pub(crate) fn runs(&self) -> &[CachePlaneRun] {
         let Some(device) = &self.device else {
             return &[];
@@ -467,7 +1025,11 @@ impl Arena {
         match &device.segments {
             None => &device.runs,
             Some(segments) => {
-                let held = usize::try_from(segments.released_from).unwrap_or(usize::MAX);
+                let held_count = segments
+                    .dual
+                    .as_ref()
+                    .map_or(segments.released_from, |dual| dual.ro_held);
+                let held = usize::try_from(held_count).unwrap_or(usize::MAX);
                 &device.runs[..held.min(device.runs.len())]
             }
         }
@@ -480,26 +1042,48 @@ impl Arena {
         Some(&segments.segments)
     }
 
-    /// The segments the arena holds, `[0, held)`: all of them for an arena that does not split.
-    pub(crate) fn held_segments(&self) -> u32 {
-        self.device
-            .as_ref()
-            .and_then(|device| device.segments.as_ref())
-            .map_or(0, |segments| segments.released_from)
+    /// The segments and held count of a specific [`ArenaSubregion`] for `segment_table`: in
+    /// `"always"` mode returns each sub-arena's physical budget slice (`ro_budget` / `rw_budget`,
+    /// summing to `N`) and mapped count (`ro_held` / `rw_held`) so `create_fitting` / `whole`
+    /// never double-count physical HBM.
+    pub(crate) fn subregion_segments(
+        &self,
+        subregion: ArenaSubregion,
+    ) -> Option<(&[CacheSegment], u32)> {
+        let segments = self.device.as_ref()?.segments.as_ref()?;
+        match (&segments.dual, subregion) {
+            (Some(dual), ArenaSubregion::Immutable) => {
+                let len = (dual.ro_budget as usize).min(segments.segments.len());
+                Some((&segments.segments[..len], dual.ro_held.min(len as u32)))
+            }
+            (Some(dual), ArenaSubregion::Mutable) => {
+                let len = (dual.rw_budget as usize).min(segments.segments.len());
+                Some((&segments.segments[..len], dual.rw_held.min(len as u32)))
+            }
+            (Some(_), ArenaSubregion::Main) => Some((&segments.segments, segments.released_from)),
+            (None, _) => Some((&segments.segments, segments.released_from)),
+        }
     }
 
-    /// The bytes the arena maps on the device; a sleeping rank's segments are not in it.
+    /// The physical bytes the arena maps on the device; a sleeping rank's segments are not in it.
     pub(crate) fn mapped_bytes(&self) -> u64 {
         match &self.device {
             None => 0,
+            Some(_) if self.is_dual() => {
+                self.immutable_held_bytes() + self.mutable_held_bytes() + self.step_bytes
+            }
             Some(_) => self.held_bytes() + self.step_bytes,
         }
     }
 
     /// The bytes of the region's memory the arena holds now (module documentation, "The held
-    /// extent"): of a split arena the units of the segments `[0, held)`, the whole region of any
-    /// other.
+    /// extent"): of a single split arena the units of `[0, held)`, of a dual arena the unified
+    /// upper extent covering mapped `ImmutableArena` and `MutableArena` pages, and the whole
+    /// region of any unsplit arena.
     pub(crate) fn held_bytes(&self) -> u64 {
+        if self.is_dual() {
+            return self.unified_extent_bytes();
+        }
         match self
             .device
             .as_ref()
@@ -526,32 +1110,60 @@ impl Arena {
     }
 
     /// A lease of the `bytes` from byte `offset` of the arena, checked to lie in memory the
-    /// arena maps: the region's held extent or the step pages after the region
-    /// ([`addressable`]), never a unit of a segment the arena gave back. A range of the held
-    /// extent is leased from the extent's ledger ([`Extent::lease`]), so a give-back of its units
-    /// waits until the device passed the copy or fill that holds the lease; the step pages, which
-    /// the arena maps for its life, are leased from its storage.
-    ///
-    /// # Errors
-    ///
-    /// A range that reaches a given-back unit or past the arena's view, or an arena of no
-    /// device.
+    /// arena maps: in single-arena mode `[0, held)` or `[region, region + step_bytes)`; in dual
+    /// mode `[0, ro_held)`, `[mut_va_start, mut_va_start + rw_held)`, or
+    /// `[step_va_start, step_va_start + step_bytes)` — never `GuardHole` or a given-back segment.
     pub(crate) fn range(&self, offset: u64, bytes: u64) -> Result<Lease> {
         let device = self.device()?;
-        let held = self.held_bytes();
-        if !addressable((held, self.region_bytes(), self.bytes()), offset, bytes) {
+        let step_start = self.step_va_start();
+        let step_end = step_start + self.step_bytes;
+        let Some(last) = offset.checked_add(bytes) else {
+            return Err(Error::Invalid("arena range overflows u64".into()));
+        };
+
+        let in_step = offset >= step_start && last <= step_end;
+        let in_region = if self.is_dual() {
+            let ro_held = self.immutable_held_bytes();
+            let mut_start = self.mut_va_start();
+            let mut_end = mut_start + self.mutable_held_bytes();
+            last <= ro_held || (offset >= mut_start && last <= mut_end)
+        } else {
+            last <= self.held_bytes()
+        };
+
+        if !in_region && !in_step {
             return Err(Error::Invalid(format!(
-                "{bytes} bytes from byte {offset} lie outside what the arena maps: its region's \
-                 held extent of {held} bytes and its step pages from byte {} to {}",
-                self.region_bytes(),
-                self.bytes()
+                "{bytes} bytes from byte {offset} lie outside what the arena maps (step pages \
+                 [{step_start}, {step_end}))"
             )));
         }
-        let lease = match offset + bytes <= held {
-            true => self.extent.lease(),
-            false => device.storage.lease(),
+        let lease = if in_region {
+            self.extent.lease()
+        } else {
+            device.storage.lease()
         };
         Ok(lease.narrow(device.storage.address() + offset, bytes)?)
+    }
+
+    /// A lease inside a currently mapped [`TrialSpare`] during `"trial"` evacuation/commit.
+    pub(crate) fn trial_spare_range(
+        &self,
+        spare: &TrialSpare,
+        offset: u64,
+        bytes: u64,
+    ) -> Result<Lease> {
+        let device = self.device()?;
+        let Some(last) = offset.checked_add(bytes) else {
+            return Err(Error::Invalid("trial spare range overflows u64".into()));
+        };
+        if offset < spare.offset || last > spare.offset + spare.bytes {
+            return Err(Error::Invalid(format!(
+                "trial spare range [{offset}, {last}) lies outside mapped spare [{}, {})",
+                spare.offset,
+                spare.offset + spare.bytes
+            )));
+        }
+        Ok(device.storage.lease().slice(offset, bytes)?)
     }
 
     /// The arena's view: what a kernel addresses its pages through.
@@ -670,10 +1282,16 @@ impl Arena {
         )))
     }
 
-    /// Marks the segments from `first` on as given back and returns the unmap and Storage-Server
-    /// release work, for the caller to run off the worker thread and outside the cache's lock.
-    pub(crate) fn detach_release(&mut self, first: u32) -> Result<Option<SplitRelease>> {
+    /// Marks the segments from `first` on of `subregion` as given back and returns the unmap and
+    /// Storage-Server release work, for the caller to run off the worker thread and outside the
+    /// cache's lock.
+    pub(crate) fn detach_release_subregion(
+        &mut self,
+        subregion: ArenaSubregion,
+        first: u32,
+    ) -> Result<Option<SplitRelease>> {
         let units = self.units;
+        let unit_bytes = self.unit_bytes;
         let Some(device) = &mut self.device else {
             return Err(Error::State(
                 "the arena holds no device: it has no segment to give back",
@@ -686,28 +1304,61 @@ impl Arena {
             )));
         };
 
-        let from = segments.released_from;
-        if first >= from {
-            tracing::info!(
-                first,
-                released_from = from,
-                "no segment is left to give back: these were given back already"
-            );
-            return Ok(None);
-        }
-
-        let indices = (first..from).map(|index| index as usize).collect();
-        let released = segments.first_unit(from) - segments.first_unit(first);
-        segments.released_from = first;
-        // The extent shrinks before the segments are unmapped: every step issued from here on
-        // refuses an entry of them.
-        let held = u64::from(segments.first_unit(first)) * self.unit_bytes;
-        self.extent.set(held);
+        let seg_list = &segments.segments;
+        let (indices, from, released, held, wait_ro) = match (&mut segments.dual, subregion) {
+            (Some(dual), ArenaSubregion::Immutable) => {
+                let from = dual.ro_held;
+                if first >= from {
+                    return Ok(None);
+                }
+                let indices = (first..from).map(|i| i as usize).collect();
+                let released = first_unit_of(seg_list, from) - first_unit_of(seg_list, first);
+                dual.ro_held = first;
+                let held = u64::from(first_unit_of(seg_list, first)) * unit_bytes;
+                self.extent.set_ro(held);
+                (indices, from, released, held, true)
+            }
+            (Some(dual), ArenaSubregion::Mutable) => {
+                let from = dual.rw_held;
+                if first >= from {
+                    return Ok(None);
+                }
+                let indices = (first..from)
+                    .map(|i| dual.rw_start_index + i as usize)
+                    .collect();
+                let released = first_unit_of(seg_list, from) - first_unit_of(seg_list, first);
+                dual.rw_held = first;
+                let rw_bytes = u64::from(first_unit_of(seg_list, first)) * unit_bytes;
+                let held = dual.mut_va_start + rw_bytes;
+                self.extent.set(held);
+                (indices, from, released, held, false)
+            }
+            _ => {
+                let from = segments.released_from;
+                if first >= from {
+                    tracing::info!(
+                        first,
+                        released_from = from,
+                        "no segment is left to give back: these were given back already"
+                    );
+                    return Ok(None);
+                }
+                let indices = (first..from).map(|index| index as usize).collect();
+                let released = first_unit_of(seg_list, from) - first_unit_of(seg_list, first);
+                segments.released_from = first;
+                // The extent shrinks before the segments are unmapped: every step issued from here
+                // on refuses an entry of them.
+                let held = u64::from(first_unit_of(seg_list, first)) * unit_bytes;
+                self.extent.set(held);
+                (indices, from, released, held, false)
+            }
+        };
 
         Ok(Some(SplitRelease {
             device: device.device,
             peers: device.peers.clone(),
             parts: segments.parts.clone(),
+            dual_storage: segments.dual_storage,
             storage: Arc::clone(&device.storage),
             indices,
             first,
@@ -715,6 +1366,7 @@ impl Arena {
             units: released,
             extent: self.extent.clone(),
             held,
+            wait_ro,
         }))
     }
 
@@ -728,6 +1380,30 @@ impl Arena {
             return Ok(());
         };
 
+        if let Some(dual) = &mut segments.dual {
+            let mut ro_held = 0;
+            for seg in 0..dual.ro_count {
+                if !device.storage.segment_mapped(seg as usize)? {
+                    break;
+                }
+                ro_held = seg + 1;
+            }
+            let mut rw_held = 0;
+            for seg in 0..dual.rw_count {
+                if !device
+                    .storage
+                    .segment_mapped(dual.rw_start_index + seg as usize)?
+                {
+                    break;
+                }
+                rw_held = seg + 1;
+            }
+            dual.ro_held = ro_held;
+            dual.rw_held = rw_held;
+            self.sync_extents();
+            return Ok(());
+        }
+
         let mut held = 0;
         for segment in 0..segments.count() {
             if !device.storage.segment_mapped(segment as usize)? {
@@ -736,17 +1412,18 @@ impl Arena {
             held = segment + 1;
         }
         segments.released_from = held;
-        let held = u64::from(segments.first_unit(held)) * self.unit_bytes;
-        self.extent.set(held);
+        self.sync_extents();
         Ok(())
     }
 
-    /// The given-back segments to create again, those before segment `to` (every one for
-    /// `None`), for the caller to create outside the cache's lock and the worker thread, then
-    /// [`Self::commit_restore`]. `to` counts segments from the arena's first, not from those
-    /// held, so every rank of a region asked for the same `to` ends holding the same segments
-    /// whatever each held before; none when the arena holds segment `to` already.
-    pub(crate) fn prepare_restore(&self, to: Option<u32>) -> Result<Option<SplitRestore>> {
+    /// The given-back segments of `subregion` to create again, those before segment `to` (up to
+    /// the subregion's physical budget for `None`), for the caller to create outside the cache's
+    /// lock and the worker thread, then [`Self::commit_restore_subregion`].
+    pub(crate) fn prepare_restore_subregion(
+        &self,
+        subregion: ArenaSubregion,
+        to: Option<u32>,
+    ) -> Result<Option<SplitRestore>> {
         let device = self.device()?;
         let Some(segments) = device.segments.as_ref() else {
             return Err(Error::Invalid(format!(
@@ -756,45 +1433,92 @@ impl Arena {
             )));
         };
 
-        let from = segments.released_from;
-        let count = to.map_or(segments.count(), |to| to.min(segments.count()));
-        if count <= from {
-            return Ok(None);
-        }
-        let first = u64::from(segments.first_unit(from)) * self.unit_bytes;
-        let bytes = u64::from(segments.first_unit(count)) * self.unit_bytes - first;
+        let (from, count, indices, first, bytes, dual_ro) = match (&segments.dual, subregion) {
+            (Some(dual), ArenaSubregion::Immutable) => {
+                let from = dual.ro_held;
+                let count = to.map_or(dual.ro_budget, |to| to.min(dual.ro_count));
+                if count <= from {
+                    return Ok(None);
+                }
+                let first = u64::from(segments.first_unit(from)) * self.unit_bytes;
+                let bytes = u64::from(segments.first_unit(count)) * self.unit_bytes - first;
+                let indices = (from..count).map(|i| i as usize).collect();
+                (from, count, indices, first, bytes, true)
+            }
+            (Some(dual), ArenaSubregion::Mutable) => {
+                let from = dual.rw_held;
+                let count = to.map_or(dual.rw_budget, |to| to.min(dual.rw_count));
+                if count <= from {
+                    return Ok(None);
+                }
+                let first =
+                    dual.mut_va_start + u64::from(segments.first_unit(from)) * self.unit_bytes;
+                let bytes = u64::from(segments.first_unit(count)) * self.unit_bytes
+                    - u64::from(segments.first_unit(from)) * self.unit_bytes;
+                let indices = (from..count)
+                    .map(|i| dual.rw_start_index + i as usize)
+                    .collect();
+                (from, count, indices, first, bytes, false)
+            }
+            _ => {
+                let from = segments.released_from;
+                let count = to.map_or(segments.count(), |to| to.min(segments.count()));
+                if count <= from {
+                    return Ok(None);
+                }
+                let first = u64::from(segments.first_unit(from)) * self.unit_bytes;
+                let bytes = u64::from(segments.first_unit(count)) * self.unit_bytes - first;
+                let indices = (from..count).map(|index| index as usize).collect();
+                (from, count, indices, first, bytes, false)
+            }
+        };
 
         Ok(Some(SplitRestore {
             device: device.device,
             peers: device.peers.clone(),
             parts: segments.parts.clone(),
+            dual_storage: segments.dual_storage,
+            dual_ro,
             storage: Arc::clone(&device.storage),
-            indices: (from..count).map(|index| index as usize).collect(),
+            indices,
             from,
             count,
             range: (first, bytes),
         }))
     }
 
-    /// Records the segments `[0, held)` as held once a [`SplitRestore`] completed: the extent
-    /// grows only once they are mapped again.
-    pub(crate) fn commit_restore(&mut self, held: u32) {
+    /// Records the segments `[0, held)` of `subregion` as held once a [`SplitRestore`] completed:
+    /// the extent grows only once they are mapped again.
+    pub(crate) fn commit_restore_subregion(&mut self, subregion: ArenaSubregion, held: u32) {
         if let Some(segments) = self
             .device
             .as_mut()
             .and_then(|device| device.segments.as_mut())
         {
-            segments.released_from = held;
+            match (&mut segments.dual, subregion) {
+                (Some(dual), ArenaSubregion::Immutable) => {
+                    dual.ro_held = held;
+                    dual.ro_budget = dual.ro_budget.max(held);
+                }
+                (Some(dual), ArenaSubregion::Mutable) => {
+                    dual.rw_held = held;
+                    dual.rw_budget = dual.rw_budget.max(held);
+                }
+                _ => {
+                    segments.released_from = held;
+                }
+            }
         }
-        self.extent.set(self.held_bytes());
+        self.sync_extents();
     }
 }
 
-/// Detached segment-release work returned by [`Arena::detach_release`].
+/// Detached segment-release work returned by [`Arena::detach_release_subregion`].
 pub(crate) struct SplitRelease {
     device: DeviceId,
     peers: Vec<DeviceId>,
     parts: Vec<SegmentPart>,
+    dual_storage: bool,
     storage: Arc<Storage>,
     indices: Vec<usize>,
     first: u32,
@@ -804,6 +1528,7 @@ pub(crate) struct SplitRelease {
     /// may still lease the units given back.
     extent: Extent,
     held: u64,
+    wait_ro: bool,
 }
 
 /// How long a give-back waits for the launches that still lease its units: a replay or an eager
@@ -813,16 +1538,14 @@ const RETURN_BOUND: Duration = Duration::from_secs(60);
 
 impl SplitRelease {
     /// Unmaps the detached segments and drops their keys at `owner`, once no launch leases them
-    /// any more ([`Extent::wait_returned`]).
-    ///
-    /// # Errors
-    ///
-    /// A launch that still leases the segments after [`RETURN_BOUND`]: nothing is unmapped, and
-    /// the caller restates the segments held (`Arena::reconcile_released`); what `owner`
-    /// refuses.
+    /// any more ([`Extent::wait_returned`] / [`Extent::wait_ro_returned`]).
     pub(crate) fn run(&self, owner: &dyn ExclusiveStorage) -> Result<()> {
         let began = std::time::Instant::now();
-        self.extent.wait_returned(self.held, RETURN_BOUND)?;
+        if self.wait_ro {
+            self.extent.wait_ro_returned(self.held, RETURN_BOUND)?;
+        } else {
+            self.extent.wait_returned(self.held, RETURN_BOUND)?;
+        }
         let config = SegmentedConfig {
             name: ARENA,
             device: self.device,
@@ -830,6 +1553,7 @@ impl SplitRelease {
             access: &self.peers,
             // Releasing or restoring retained parts reserves no addresses.
             spares: &[],
+            dual: self.dual_storage,
         };
         owner.release_segments(&config, &self.storage, &self.indices)?;
 
@@ -844,11 +1568,13 @@ impl SplitRelease {
     }
 }
 
-/// Detached segment-restore work returned by [`Arena::prepare_restore`].
+/// Detached segment-restore work returned by [`Arena::prepare_restore_subregion`].
 pub(crate) struct SplitRestore {
     device: DeviceId,
     peers: Vec<DeviceId>,
     parts: Vec<SegmentPart>,
+    dual_storage: bool,
+    dual_ro: bool,
     storage: Arc<Storage>,
     indices: Vec<usize>,
     from: u32,
@@ -864,7 +1590,8 @@ impl SplitRestore {
     }
 
     /// Creates the segments again at their addresses, then zeroes them on `stream` and
-    /// synchronizes it. A failed zeroing gives the segments back.
+    /// synchronizes it (via `write_fill_u8` for hardware-RO `DualReadOnly` segments). A failed
+    /// zeroing gives the segments back.
     pub(crate) fn run(&self, owner: &dyn ExclusiveStorage, stream: &Stream) -> Result<()> {
         let began = std::time::Instant::now();
         let config = SegmentedConfig {
@@ -874,6 +1601,7 @@ impl SplitRestore {
             access: &self.peers,
             // Releasing or restoring retained parts reserves no addresses.
             spares: &[],
+            dual: self.dual_storage,
         };
         owner.restore_segments(&config, &self.storage, &self.indices)?;
 
@@ -885,8 +1613,13 @@ impl SplitRestore {
             let mut offset = first;
             for &index in &self.indices {
                 let length = self.parts[index].length as u64;
-                let range = self.storage.lease().slice(offset, length)?;
-                filled.join(platform::fill_u8(&range, 0, stream)?)?;
+                if self.dual_ro {
+                    let write = self.storage.write_lease_at(offset, length)?;
+                    filled.join(platform::write_fill_u8(&write, 0, stream)?)?;
+                } else {
+                    let range = self.storage.lease().slice(offset, length)?;
+                    filled.join(platform::fill_u8(&range, 0, stream)?)?;
+                }
                 offset += length;
             }
             filled.wait()?;
@@ -911,6 +1644,38 @@ impl SplitRestore {
             "created the arena's segments again"
         );
         Ok(())
+    }
+}
+
+/// Temporarily mapped evacuation storage for `"trial"` mode (`write_protection = "trial"`).
+/// Dropping unmaps and frees the physical pages immediately so steady-state overhead stays zero.
+pub(crate) struct TrialSpare {
+    storage: Option<Arc<Storage>>,
+    index: usize,
+    offset: u64,
+    bytes: u64,
+}
+
+impl TrialSpare {
+    /// Unified arena byte offset where the mapped trial evacuation spare starts.
+    pub(crate) fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Exact granularity-aligned bytes currently mapped.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for TrialSpare {
+    fn drop(&mut self) {
+        let Some(storage) = &self.storage else {
+            return;
+        };
+        if let Err(error) = storage.release_segments(&[self.index]) {
+            tracing::error!(%error, "trial evacuation spare segment was not released");
+        }
     }
 }
 
@@ -1141,37 +1906,119 @@ fn check(units: u32, unit_bytes: u64) -> Result<()> {
 }
 
 /// What [`split`] takes: the storage, its segments, the runs it retains and the byte ranges
-/// created for this rank.
+/// created for this rank (`(offset, bytes, is_dual_ro)`).
 type Split = (
     Arc<Storage>,
     Option<Segments>,
     Vec<CachePlaneRun>,
-    Vec<(u64, u64)>,
+    Vec<(u64, u64, bool)>,
 );
 
+/// Computes initial `(ro_budget, rw_budget)` summing to `total` physical segments from
+/// `mutable_fraction` (`(0, 1)`). With `total >= 2`, both arenas get at least 1 segment; with
+/// `total == 1`, `MutableArena` gets 1 and `ImmutableArena` gets 0.
+pub(crate) fn initial_dual_split(total: u32, mutable_fraction: f64) -> (u32, u32) {
+    if total == 0 {
+        return (0, 0);
+    }
+    if total == 1 {
+        return (0, 1);
+    }
+    let rw = ((f64::from(total)) * mutable_fraction)
+        .round()
+        .clamp(1.0, f64::from(total - 1)) as u32;
+    (total - rw, rw)
+}
+
 /// Takes the arena of `parts` segments of units of `unit_bytes` and `step_bytes` of step pages,
-/// keyed by `epoch`, the rank's own, on `device`, which `peers` address, from `owner`, with
-/// [`SPARES`] spare segments of `spare` bytes after them (none for zero).
-///
-/// # Errors
-///
-/// When `owner` refuses the storage, or the segments given back are not the last ones.
+/// keyed by `epoch`, the rank's own, on `device`, which `peers` address, from `owner`, honoring
+/// `protection` (`"always"`, `"trial"`, or `"off"`).
 fn split(
     (parts, unit_bytes, step_bytes, epoch): (&[PlaneSegment], u64, u64, u64),
+    protection: ArenaProtection,
+    (guard_bytes, trial_spare_reserved): (u64, u64),
     (device, peers, spare): (DeviceId, &[DeviceId], usize),
     owner: &dyn ExclusiveStorage,
 ) -> Result<Split> {
     let count = parts.len();
-    let mut segment_parts: Vec<SegmentPart> = parts
+    let dual_storage = protection.mode != WriteProtection::Off;
+    let region_bytes: u64 = parts
         .iter()
-        .map(|part| SegmentPart {
-            length: (u64::from(part.segment.units) * unit_bytes) as usize,
-            column: 0,
-            segment: part.segment,
-            create: part.create,
-        })
-        .collect();
-    // The step pages: one part keyed by the rank's own epoch, which no other epoch maps.
+        .map(|part| u64::from(part.segment.units) * unit_bytes)
+        .sum();
+
+    let (ro_budget, _rw_budget) = match protection.mode {
+        WriteProtection::Always => initial_dual_split(count as u32, protection.mutable_fraction),
+        WriteProtection::Trial | WriteProtection::Off => (0, 0),
+    };
+    let requested_total = parts.iter().filter(|p| p.create).count() as u32;
+    let ro_create_cap = match (protection.mode, protection.initial_rw_segments) {
+        (WriteProtection::Always, Some(_)) => count as u32,
+        (WriteProtection::Always, None) => {
+            initial_dual_split(requested_total, protection.mutable_fraction).0
+        }
+        (WriteProtection::Trial | WriteProtection::Off, _) => count as u32,
+    };
+
+    let mut segment_parts: Vec<SegmentPart> = Vec::new();
+    let rw_start_index;
+
+    match protection.mode {
+        WriteProtection::Always => {
+            // [ImmutableArena (N DualReadOnly, retained) | GuardHole (Guard) | MutableArena (N ReadWrite, local)]
+            for (i, part) in parts.iter().enumerate() {
+                segment_parts.push(SegmentPart {
+                    length: (u64::from(part.segment.units) * unit_bytes) as usize,
+                    column: 0,
+                    segment: part.segment,
+                    create: part.create && (i as u32) < ro_create_cap,
+                    kind: SegmentKind::DualReadOnly,
+                    local: false,
+                });
+            }
+            segment_parts.push(SegmentPart {
+                length: guard_bytes as usize,
+                column: 2,
+                segment: CacheSegment {
+                    epoch,
+                    ordinal: 0,
+                    units: 0,
+                },
+                create: false,
+                kind: SegmentKind::Guard,
+                local: true,
+            });
+            rw_start_index = segment_parts.len();
+            for part in parts {
+                // MutableArena segments are worker-local and created below after measuring how
+                // many ImmutableArena segments were imported from StorageServer so respawn never
+                // overshoots total physical HBM (`ro_held + rw_held <= initial_total`).
+                segment_parts.push(SegmentPart {
+                    length: (u64::from(part.segment.units) * unit_bytes) as usize,
+                    column: 3,
+                    segment: part.segment,
+                    create: false,
+                    kind: SegmentKind::ReadWrite,
+                    local: true,
+                });
+            }
+        }
+        WriteProtection::Trial | WriteProtection::Off => {
+            rw_start_index = 0;
+            for part in parts {
+                segment_parts.push(SegmentPart {
+                    length: (u64::from(part.segment.units) * unit_bytes) as usize,
+                    column: 0,
+                    segment: part.segment,
+                    create: part.create,
+                    kind: SegmentKind::ReadWrite,
+                    local: false,
+                });
+            }
+        }
+    }
+
+    // Step pages: one part keyed by the rank's own epoch, which no other epoch maps.
     if step_bytes > 0 {
         segment_parts.push(SegmentPart {
             length: step_bytes as usize,
@@ -1182,8 +2029,31 @@ fn split(
                 units: 1,
             },
             create: true,
+            kind: SegmentKind::ReadWrite,
+            local: false,
         });
     }
+
+    // Dedicated lazy-mapped evacuation spare in `"trial"` mode (0 physical HBM at steady state).
+    let trial_spare = if protection.mode == WriteProtection::Trial && trial_spare_reserved > 0 {
+        let va_offset: u64 = segment_parts.iter().map(|p| p.length as u64).sum();
+        let index = segment_parts.len();
+        segment_parts.push(SegmentPart {
+            length: trial_spare_reserved as usize,
+            column: 4,
+            segment: CacheSegment {
+                epoch,
+                ordinal: 0,
+                units: 0,
+            },
+            create: false,
+            kind: SegmentKind::ReadWrite,
+            local: true,
+        });
+        Some((index, va_offset, trial_spare_reserved as usize))
+    } else {
+        None
+    };
 
     let spares = match spare {
         0 => Vec::new(),
@@ -1195,12 +2065,62 @@ fn split(
         parts: &segment_parts,
         access: peers,
         spares: &spares,
+        dual: dual_storage,
     };
-    let (storage, made) = owner.segmented(&config)?;
+    let (storage, mut made) = owner.segmented(&config)?;
 
-    // Every segment's run, mapped or given back: a segment created again later keeps its key, so
-    // the runs of the segments held at any time are the first ones (`Arena::runs`). Storage local
-    // to the process has no key, and no run is stated of it.
+    // In `"always"` mode, count mapped `ImmutableArena` segments (zero-copy imported on hard-fault
+    // respawn or newly created on fresh start), then allocate `MutableArena` locally for the
+    // remaining physical budget (`ro_held + rw_held <= initial_total`, zero HBM overshoot).
+    let dual = if protection.mode == WriteProtection::Always {
+        let mut ro_held = count as u32;
+        for seg in 0..count {
+            if !storage.segment_mapped(seg)? {
+                ro_held = seg as u32;
+                break;
+            }
+        }
+        for seg in ro_held as usize..count {
+            if storage.segment_mapped(seg)? {
+                return Err(Error::Invalid(format!(
+                    "ImmutableArena segment {seg} is mapped past ro_held {ro_held}"
+                )));
+            }
+        }
+        let rw_target = match protection.initial_rw_segments {
+            Some(rw_n) => rw_n.min((count as u32).saturating_sub(ro_held)),
+            None => {
+                let physical_target = requested_total.max(ro_held).min(count as u32);
+                physical_target.saturating_sub(ro_held)
+            }
+        };
+        for i in 0..rw_target as usize {
+            let idx = rw_start_index + i;
+            storage.create_segment_local(idx)?;
+            if let Some(flag) = made.get_mut(idx) {
+                *flag = true;
+            }
+        }
+        let eff_ro_budget = ro_held
+            .max(ro_budget)
+            .min((count as u32).saturating_sub(rw_target));
+        let eff_rw_budget = (count as u32).saturating_sub(eff_ro_budget);
+        Some(DualLayout {
+            ro_count: count as u32,
+            ro_held,
+            ro_budget: eff_ro_budget,
+            rw_start_index,
+            rw_count: count as u32,
+            rw_held: rw_target,
+            rw_budget: eff_rw_budget,
+            mut_va_start: region_bytes + guard_bytes,
+        })
+    } else {
+        None
+    };
+
+    // Every retained segment's run, mapped or given back: a segment created again later keeps its
+    // key, so the runs of the segments held at any time are the first ones (`Arena::runs`).
     let mut runs = Vec::with_capacity(count);
     let mut keyed = true;
     let mut created = Vec::new();
@@ -1220,30 +2140,38 @@ fn split(
                 }),
                 None => keyed = false,
             }
+            first += part.segment.units;
         }
         if made.get(index).copied().unwrap_or(false) {
-            created.push((offset, part.length as u64));
+            created.push((
+                offset,
+                part.length as u64,
+                part.kind == SegmentKind::DualReadOnly,
+            ));
         }
-        first += part.segment.units;
         offset += part.length as u64;
     }
 
-    // The segments given back, which no rank of the region holds, are the last ones.
-    let mut released_from = count as u32;
-    for segment in 0..count {
-        if !storage.segment_mapped(segment)? {
-            released_from = segment as u32;
-            break;
+    let released_from = if let Some(dual) = &dual {
+        dual.ro_held + dual.rw_held
+    } else {
+        let mut released_from = count as u32;
+        for segment in 0..count {
+            if !storage.segment_mapped(segment)? {
+                released_from = segment as u32;
+                break;
+            }
         }
-    }
-    for segment in released_from as usize..count {
-        if storage.segment_mapped(segment)? {
-            return Err(Error::Invalid(format!(
-                "segment {segment} of the arena is mapped while it is given back from segment \
-                 {released_from}"
-            )));
+        for segment in released_from as usize..count {
+            if storage.segment_mapped(segment)? {
+                return Err(Error::Invalid(format!(
+                    "segment {segment} of the arena is mapped while it is given back from segment \
+                     {released_from}"
+                )));
+            }
         }
-    }
+        released_from
+    };
 
     if !keyed {
         runs.clear();
@@ -1254,10 +2182,14 @@ fn split(
         released_from,
         parts: segment_parts,
         spares,
+        dual_storage,
+        dual,
+        trial_spare,
     };
     Ok((storage, Some(segments), runs, created))
 }
 
+#[cfg(test)]
 /// Whether the `bytes` from byte `offset` lie whole in memory an arena maps, the arena stated as
 /// `(held, region, end)`: its region's held extent `[0, held)` or its step pages
 /// `[region, end)`. A range that reaches into the units between, which the arena gave back, or
@@ -1322,5 +2254,43 @@ mod tests {
         );
         assert!(!addressable(arena, 64, 40), "past the step pages");
         assert!(!addressable(arena, u64::MAX, 2), "an overflowing range");
+    }
+
+    /// `initial_dual_split` conserves exact physical segments (`ro + rw == total`) and gives both
+    /// arenas at least 1 segment whenever `total >= 2`.
+    #[test]
+    fn initial_dual_split_conserves_physical_segments() {
+        use super::initial_dual_split;
+
+        assert_eq!(initial_dual_split(0, 0.15), (0, 0));
+        assert_eq!(initial_dual_split(1, 0.15), (0, 1));
+        for total in [2_u32, 4, 8, 10, 64] {
+            for frac in [0.01, 0.15, 0.25, 0.5, 0.99] {
+                let (ro, rw) = initial_dual_split(total, frac);
+                assert_eq!(ro + rw, total, "total={total}, frac={frac}");
+                assert!(ro >= 1 && rw >= 1, "total={total}, frac={frac}");
+            }
+        }
+        assert_eq!(initial_dual_split(8, 0.25), (6, 2));
+        assert_eq!(initial_dual_split(10, 0.15), (8, 2));
+    }
+
+    /// `Extent::wait_ro_returned` drains only launches issued before `ImmutableArena` shrank.
+    #[test]
+    fn ro_extent_drains_only_pre_shrink_launches() {
+        let short = Duration::from_millis(20);
+        let extent = Extent::new(128, None);
+        extent.set_ro(64);
+        let before = extent.lease();
+
+        extent.set_ro(48);
+        let after = extent.lease();
+        assert!(extent.wait_ro_returned(48, short).is_err());
+
+        drop(before);
+        extent.wait_ro_returned(48, short).unwrap();
+        assert!(extent.wait_ro_returned(32, short).is_err());
+        drop(after);
+        extent.wait_ro_returned(0, short).unwrap();
     }
 }
