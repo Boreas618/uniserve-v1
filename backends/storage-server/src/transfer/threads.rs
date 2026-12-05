@@ -1048,6 +1048,7 @@ impl CopyThreads {
         let spawned = std::thread::Builder::new()
             .name("hlse-transfer-thread".into())
             .spawn(move || {
+                let born = Instant::now();
                 let cost = match shared.cost(&thread) {
                     Ok(cost) => cost,
                     Err(message) => {
@@ -1058,16 +1059,16 @@ impl CopyThreads {
                 };
                 match thread.runner {
                     Runner::Device(device) => {
-                        device_thread(&shared, &thread, &contexts, device, cost);
+                        device_thread(&shared, &thread, &contexts, device, (cost, born));
                     }
-                    Runner::Host => run(&shared, &thread, &mut HostCopier, cost),
+                    Runner::Host => run(&shared, &thread, &mut HostCopier, cost, born),
                     Runner::Network => {
                         let mut copier = NetworkCopier {
                             network: &network,
                             bandwidth: cost.bytes_per_second as f64,
                             due: Instant::now(),
                         };
-                        run(&shared, &thread, &mut copier, cost);
+                        run(&shared, &thread, &mut copier, cost, born);
                     }
                 }
             });
@@ -1119,12 +1120,61 @@ enum Copied {
     },
 }
 
+/// Where a copy thread's time went, from its start to its end: what a task's measured copy time
+/// is read against beside its links' calibrated rates.
+#[derive(Default)]
+struct Spent {
+    chunks: u64,
+    bytes: u64,
+    /// Waiting for the link's budget to cover a chunk ([`Shared::pace`]).
+    paced: Duration,
+    /// Submitting chunks to the runner.
+    submitting: Duration,
+    /// Waiting for chunks in flight to complete.
+    completing: Duration,
+}
+
+impl Spent {
+    /// Logs the thread's end: its link and runner, its chunks and bytes, the time from its start
+    /// (`born`) to its first chunk (holding the GPU and making its stream, for a GPU's copy
+    /// engines) and from then to its end, and the parts of the latter it paced, submitted and
+    /// waited for completions.
+    fn log(&self, thread: &ThreadKey, born: Instant, first: Option<Instant>) {
+        let ended = Instant::now();
+        let first = first.unwrap_or(ended);
+        let millis = |duration: Duration| duration.as_secs_f64() * 1e3;
+        let copying = ended.duration_since(first);
+        tracing::info!(
+            source = %super::storage_name(&thread.link.source),
+            destination = %super::storage_name(&thread.link.destination),
+            runner = ?thread.runner,
+            chunks = self.chunks,
+            bytes = self.bytes,
+            setup_ms = millis(first.duration_since(born)),
+            copying_ms = millis(copying),
+            paced_ms = millis(self.paced),
+            submitting_ms = millis(self.submitting),
+            completing_ms = millis(self.completing),
+            gigabytes_per_second = self.bytes as f64 / copying.as_secs_f64().max(1e-9) / 1e9,
+            "a copy thread ended"
+        );
+    }
+}
+
 /// Run `thread`'s chunks with `copier`, sized by the link's `cost`, until
-/// nothing is queued or in flight.
-fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cost) {
+/// nothing is queued or in flight; the thread started at `born`.
+fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cost, born: Instant) {
     let mut chunk = shared.chunk();
     let mut sizing = Sizing::of(cost, chunk, shared.page, C::ASYNCHRONOUS);
     let mut flight: VecDeque<(Piece, C::Flight)> = VecDeque::with_capacity(sizing.depth);
+    let mut spent = Spent::default();
+    let mut first: Option<Instant> = None;
+    let complete = |copier: &mut C, spent: &mut Spent, (piece, submitted): (Piece, C::Flight)| {
+        let waiting = Instant::now();
+        let copied = copier.complete(&piece, submitted);
+        spent.completing += waiting.elapsed();
+        shared.complete(&piece, copied);
+    };
     loop {
         // A chunk time the server changed sizes the next chunk; the chunks in flight keep theirs.
         let paced = shared.chunk();
@@ -1137,29 +1187,41 @@ fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cos
             Next::Busy => {
                 // Nothing is queued: the oldest chunk in flight completes
                 // first.
-                if let Some((piece, submitted)) = flight.pop_front() {
-                    let copied = copier.complete(&piece, submitted);
-                    shared.complete(&piece, copied);
+                if let Some(oldest) = flight.pop_front() {
+                    complete(copier, &mut spent, oldest);
                 }
                 continue;
             }
-            Next::Idle => return,
+            Next::Idle => {
+                spent.log(thread, born, first);
+                return;
+            }
         };
-        if !shared.pace(&thread.link, &piece, &sizing) {
+        let pacing = Instant::now();
+        first.get_or_insert(pacing);
+        let paced = shared.pace(&thread.link, &piece, &sizing);
+        spent.paced += pacing.elapsed();
+        if !paced {
             continue;
         }
-        match copier.submit(&piece) {
-            Ok(submitted) => flight.push_back((piece, submitted)),
+        let submitting = Instant::now();
+        let submitted = copier.submit(&piece);
+        spent.submitting += submitting.elapsed();
+        match submitted {
+            Ok(submitted) => {
+                spent.chunks += 1;
+                spent.bytes += piece.copied();
+                flight.push_back((piece, submitted));
+            }
             Err(message) => {
                 shared.complete(&piece, Copied::Failed(message));
                 continue;
             }
         }
         if flight.len() >= sizing.depth
-            && let Some((piece, submitted)) = flight.pop_front()
+            && let Some(oldest) = flight.pop_front()
         {
-            let copied = copier.complete(&piece, submitted);
-            shared.complete(&piece, copied);
+            complete(copier, &mut spent, oldest);
         }
     }
 }
@@ -1176,7 +1238,7 @@ fn device_thread(
     thread: &ThreadKey,
     contexts: &Contexts,
     device: DeviceId,
-    cost: Cost,
+    (cost, born): (Cost, Instant),
 ) {
     // Locals drop in reverse order: the copier's stream, then the hold, which
     // may release the context. Every chunk in flight completed when `run`
@@ -1200,7 +1262,7 @@ fn device_thread(
         stream,
         runner: thread.runner,
     };
-    run(shared, thread, &mut copier, cost);
+    run(shared, thread, &mut copier, cost, born);
 }
 
 /// The copy engines of one GPU, on a stream of the copy thread's.
