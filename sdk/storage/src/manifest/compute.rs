@@ -684,29 +684,40 @@ pub(super) fn place(costs: &Costs) -> Result<Vec<usize>> {
 }
 
 impl Context<'_> {
-    /// Each target rank's local bytes and inbound link seconds on each of the request's GPUs.
+    /// Each target rank's local bytes and inbound link seconds on each of the request's GPUs,
+    /// each rank's on a thread of its own: a rank's costs read the request alone.
     fn costs(&self) -> Costs {
         let overlaps = Overlaps::of(self);
-        let ranks = 0..self.request.target.ranks.len();
-        let local = ranks
-            .clone()
-            .map(|rank| {
-                self.request
-                    .gpus
-                    .iter()
-                    .map(|gpu| self.local_bytes(&overlaps, rank, *gpu))
-                    .collect()
-            })
-            .collect();
-        let seconds = ranks
-            .map(|rank| {
-                self.request
-                    .gpus
-                    .iter()
-                    .map(|gpu| self.inbound_seconds(&overlaps, rank, *gpu))
-                    .collect()
-            })
-            .collect();
+        let rows: Vec<(Vec<u64>, Vec<f64>)> = std::thread::scope(|scope| {
+            let computing: Vec<_> = (0..self.request.target.ranks.len())
+                .map(|rank| {
+                    let overlaps = &overlaps;
+                    scope.spawn(move || {
+                        let gpus = &self.request.gpus;
+                        let local = gpus
+                            .iter()
+                            .map(|gpu| self.local_bytes(overlaps, rank, *gpu))
+                            .collect();
+                        let seconds = gpus
+                            .iter()
+                            .map(|gpu| self.inbound_seconds(overlaps, rank, *gpu))
+                            .collect();
+                        (local, seconds)
+                    })
+                })
+                .collect();
+            computing
+                .into_iter()
+                .map(|computing| {
+                    // A rank's costs are sums and lookups that do not panic; a thread that did
+                    // would have its panic resumed here.
+                    computing
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
+        let (local, seconds) = rows.into_iter().unzip();
         Costs { local, seconds }
     }
 }
