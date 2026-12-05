@@ -811,6 +811,13 @@ PreviousReport(w, i, r) ==
        ELSE IF u.phase = "switching" /\ u.back /\ r.k = "serving" THEN PreviousServes(w, i)
        ELSE IF u.phase \in {"switching", "trial"} /\ ~u.back /\ r.k = "shrunk"
             THEN GrowOn(w, {r.host}, Filter(u.targets, LAMBDA t : GrowsAcross(u, t)))
+       \* A fault of a serving engine whose regions a target maps ends the update on the state
+       \* before it, as a target's fault does: it cannot be told apart from one the target's
+       \* writes into the shared regions caused. One of regions no target maps changes nothing.
+       ELSE IF IsFailure(r) /\ ~DrainsAcross(u, u.nodes[i])
+            THEN IF u.phase = "preparing" THEN Abandon(w)
+                 ELSE IF (u.phase = "switching" /\ ~u.back) \/ u.phase = "trial" THEN RollBack(w, 0)
+                 ELSE w
        ELSE w
 
 ReportArrived(w, host, launch, r) ==

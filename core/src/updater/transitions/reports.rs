@@ -258,7 +258,7 @@ impl Phases {
         } else if is_target {
             self.target_report(index, report, now_ns);
         } else {
-            self.previous_report(index, report);
+            self.previous_report(index, report, now_ns);
         }
     }
 
@@ -608,10 +608,14 @@ impl Phases {
         proof { self.lemma_wf_implies_spec_inv(); }
     }
 
-    pub(super) fn previous_report(&mut self, node: usize, report: EngineReport)
+    pub(super) fn previous_report(&mut self, node: usize, report: EngineReport, now_ns: u64)
         requires
             old(self).wf(),
             old(self).active.is_some(),
+            match &old(self).active.unwrap().form {
+                ActiveForm::Epoch(_) => true,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => false,
+            },
             node < old(self).active.unwrap().nodes@.len(),
         ensures
             final(self).wf(),
@@ -633,6 +637,22 @@ impl Phases {
         };
         // On trial the previous epoch drains once a part share became whole.
         let drains = stage_eq(stage, Stage::Switching) || (stage_eq(stage, Stage::Trial) && draining);
+        // Whether a target maps a device region of this serving engine, as the region ledger
+        // states it (`shares_regions`; one of the same layout that stated nothing yet is taken to).
+        // A fault of an engine whose regions a target maps cannot be told apart from one the
+        // target's writes into those regions caused, so it ends the update on the state before
+        // it, as a target's fault does; one of regions no target maps leaves the update going.
+        let shared = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Epoch(t) => !drains_across(
+                    &u.nodes[node],
+                    t.targets.as_slice(),
+                    t.plan.target_layouts.as_slice(),
+                ),
+                ActiveForm::Generation | ActiveForm::Recovery(_) => false,
+            },
+            None => false,
+        };
         match (stage, back, report) {
             (_, back, EngineReport::Drained { epoch }) if drains => {
                 let mut should_promote = false;
@@ -674,6 +694,15 @@ impl Phases {
                 let mut hvec: Vec<String> = Vec::new();
                 hvec.push(host);
                 self.emit_grow_on(hvec.as_slice(), growing.as_slice());
+            }
+            (Stage::Preparing, _, EngineReport::Fault(failure)) if shared => {
+                self.abandon(failure, now_ns);
+            }
+            (Stage::Switching, false, EngineReport::Fault(failure)) if shared => {
+                self.roll_back(failure, None, now_ns);
+            }
+            (Stage::Trial, _, EngineReport::Fault(failure)) if shared => {
+                self.roll_back(failure, None, now_ns);
             }
             _ => {}
         }
