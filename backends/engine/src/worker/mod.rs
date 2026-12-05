@@ -107,10 +107,12 @@
 //!
 //! The rank counts the numbered jobs it has *launched* (the stamp a request gets when the rank
 //! applies it) and the ones it has *ended*: the last number whose job, and every earlier one,
-//! completed on the device. It states its ended sequence to the group's [`Sequences`] before the
-//! job's submission completes, so the group's `completed` word has passed a batch by the time its
-//! output is read. A numbered job that failed counts as ended only once the device has passed
-//! everything the runners issued; while that is unknown, nothing after it counts as ended either.
+//! completed on the device. The count is the executor's verified `hlse_core::scheduler::Rank`,
+//! which the group's [`Sequences`] word and the route's sequencer complete. The rank states its
+//! ended sequence to the group's [`Sequences`] before the job's submission completes, so the
+//! group's `completed` word has passed a batch by the time its output is read. A numbered job that
+//! failed counts as ended only once the device has passed everything the runners issued; while
+//! that is unknown, nothing after it counts as ended either.
 //!
 //! ## Completion and waiting
 //!

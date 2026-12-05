@@ -50,6 +50,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use hlse_core::scheduler::Sequencer;
+
 use super::messages::MainProcessRequest;
 use crate::batch::Batch;
 use storage::runtime::{Completion, GroupId, Request, RequestId};
@@ -74,9 +76,9 @@ struct Group {
     /// The links of the processes that hold the group's other ranks: link `j` reports as rank
     /// `workers.len() + j`.
     remotes: Vec<Arc<Remote>>,
-    /// The number of the group's last numbered job, held while any job is passed to the ranks:
-    /// every rank takes the group's jobs in the order they were passed.
-    next: Mutex<u64>,
+    /// The group's numbers (the executor's verified [`Sequencer`]), held while any job is passed to
+    /// the ranks: every rank takes the group's jobs in the order they were passed.
+    next: Mutex<Sequencer>,
 }
 
 impl Route {
@@ -142,7 +144,7 @@ impl Route {
                 sequences,
                 workers: ranks,
                 remotes: links,
-                next: Mutex::new(0),
+                next: Mutex::new(Sequencer::new()),
             });
         }
 
@@ -200,8 +202,13 @@ impl Route {
 
         // A batch refused before any rank took it takes no number.
         group.check(&batch, false)?;
-        *next += 1;
-        group.hand(*next, batch, false)
+        let Some(sequence) = next.hand() else {
+            return Err(Error::Invalid(format!(
+                "group {} has numbered every batch it can",
+                group.sequences.group().0
+            )));
+        };
+        group.hand(sequence, batch, false)
     }
 
     /// Hands `batch`, which the scheduler node numbered `sequence`, to this process's ranks of
@@ -226,7 +233,7 @@ impl Route {
         let mut next = lock(&group.next);
 
         group.check(&batch, pass)?;
-        *next = (*next).max(sequence);
+        next.follow(sequence);
         group.hand(sequence, Arc::new(batch), pass)
     }
 
