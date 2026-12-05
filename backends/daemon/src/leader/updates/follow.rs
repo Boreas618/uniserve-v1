@@ -119,6 +119,10 @@ impl Replica {
         if current.migration_config.max_migrations != target.migration_config.max_migrations {
             self.set_max_migrations(target.migration_config.max_migrations);
         }
+        if current.kv_cache_config.checkpoint_interval != target.kv_cache_config.checkpoint_interval
+        {
+            self.set_checkpoint_interval(target.kv_cache_config.checkpoint_interval.get());
+        }
         let shares = |config: &EngineConfig| {
             let groups: BTreeMap<String, f64> = config
                 .parallel
@@ -262,8 +266,12 @@ impl Replica {
                         .over(self.recorder.clone())
                     });
                     began = began_trial;
+                    if began {
+                        self.wal.enter_trial(number);
+                    }
                 }
                 Some(Phase::Committed) => {
+                    self.wal.commit_trial(number);
                     *service::lock(&self.config) = config;
                     if let Some(args) = service::lock(&self.served).as_mut() {
                         args.engine_config.take_generation(&target);
@@ -276,7 +284,21 @@ impl Replica {
                     }
                     return;
                 }
-                Some(Phase::RolledBack | Phase::Abandoned) | None => return,
+                Some(Phase::RolledBack | Phase::Abandoned) => {
+                    if began {
+                        let plan = self.wal.plan_soft_fault_recovery(format!(
+                            "generation update {number} rolled back or abandoned"
+                        ));
+                        info!(
+                            update = number,
+                            terminated_streams = plan.terminated_count(),
+                            restored_streams = plan.restored_count(),
+                            "planned soft-fault WAL recovery after generation rollback"
+                        );
+                    }
+                    return;
+                }
+                None => return,
                 Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
             }
             phase = Self::next_phase(updater, number, &mut phases).await;
@@ -712,6 +734,9 @@ impl Replicas {
                     .over(recorder.clone())
                 });
                 began = began_trial;
+                if began {
+                    first.wal.enter_trial(number);
+                }
             }
             // The engines of the previous epoch the rollback starts again, by replica: a replica's
             // world starts once, and each engine's start is reported by consuming its relaunch.
@@ -931,6 +956,9 @@ impl Replicas {
             }
         }
 
+        if phase == Some(Phase::Committed) {
+            first.wal.commit_trial(number);
+        }
         // A commit makes a part share whole before the update ends; should both reach this loop at
         // once, the targets take every new request now.
         if phase == Some(Phase::Committed) && !returned && routed.is_empty() {
@@ -938,6 +966,17 @@ impl Replicas {
             retire_beside(&beside, &routed);
         }
         if phase != Some(Phase::Committed) && !returned {
+            if began {
+                let plan = first.wal.plan_soft_fault_recovery(format!(
+                    "epoch update {number} rolled back to kept predecessor"
+                ));
+                info!(
+                    update = number,
+                    terminated_streams = plan.terminated_count(),
+                    restored_streams = plan.restored_count(),
+                    "planned soft-fault WAL recovery while promoting kept predecessor"
+                );
+            }
             go_back(&routed, &serving_again, &on_target);
         }
         if phase != Some(Phase::Committed) {
