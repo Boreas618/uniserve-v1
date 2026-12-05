@@ -208,11 +208,11 @@ pub enum Verdict {
     /// The window before showed activity: nothing was measured.
     Busy { blocker: Blocker },
     /// The window after showed activity: the record is not written, and the measurement made is
-    /// the server's alone.
+    /// the server's alone (boxed: a record is many times the size of every other verdict).
     Disturbed {
         blocker: Blocker,
         copy_ms: u64,
-        calibration: Calibration,
+        calibration: Box<Calibration>,
     },
     /// The measurement's storage does not fit on a GPU: nothing was measured past the pass that
     /// found it.
@@ -455,7 +455,7 @@ pub fn record(
         return Ok(Verdict::Disturbed {
             blocker,
             copy_ms,
-            calibration: measured.calibration,
+            calibration: Box::new(measured.calibration),
         });
     }
     measured.calibration.write(output)?;
@@ -703,7 +703,7 @@ mod tests {
             (Counter::NvlinkTx, Side::After, Some(LIMIT))
         );
         assert_eq!(copy_ms, 900);
-        assert_eq!(calibration, super::super::tests::calibration());
+        assert_eq!(*calibration, super::super::tests::calibration());
         assert_eq!(written, None);
     }
 

@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use super::layout::{Encoding, Field, Logical, Piece, Segment};
 use super::region::{Span, atoms, volume};
-use super::sources::{Demand, Pair, Rates};
+use super::sources::{Demand, Load, Pair, Rates};
 use super::{
     Binding, Conversion, ConversionField, Copy, Costs, Endpoint, Error, Fill, Gpu, LinkLoad,
     Manifest, Mapping, Missing, Names, Reason, Request, Result, Side, Space, Staging,
@@ -194,6 +194,25 @@ impl<'r> Context<'r> {
             egress: HashMap::new(),
             ingress: HashMap::new(),
             duplex: HashMap::new(),
+            pools: request
+                .pools
+                .iter()
+                .filter(|measured| measured.bytes_per_second > 0)
+                .map(|measured| {
+                    let links = measured
+                        .pool
+                        .links
+                        .iter()
+                        .map(|link| (physical(&link.source), link.destination.clone()))
+                        .collect();
+                    (links, measured.bytes_per_second as f64)
+                })
+                .collect(),
+            rows: request
+                .rows
+                .iter()
+                .map(|rows| (rows.class, rows.clone()))
+                .collect(),
         };
         for measured in &request.links {
             let pair = (
@@ -1302,16 +1321,19 @@ impl<'c, 'r> Draft<'c, 'r> {
         self.refine()?;
 
         // The bytes no division moves: gathers and blocks read whole.
-        let mut fixed: BTreeMap<Pair, u64> = BTreeMap::new();
+        let mut fixed: BTreeMap<Pair, Load> = BTreeMap::new();
         for gather in &gathers {
-            for (pair, bytes) in self.gather_traffic(gather)? {
-                *fixed.entry(pair).or_default() += bytes;
+            for (pair, load) in self.gather_traffic(gather)? {
+                fixed.entry(pair).or_default().add(load);
             }
         }
         // The link each candidate of a divisible block reads over, by block; `None` for a
         // block read whole from its first source.
         let mut routes: Vec<Option<Vec<Pair>>> = Vec::with_capacity(self.cells.len());
         let mut classes: BTreeMap<Vec<Pair>, Vec<usize>> = BTreeMap::new();
+        // What the members of each class would move over each of its links, read whole from the
+        // source that link reads: the held bytes per byte of the class's share of the link.
+        let mut held: BTreeMap<Vec<Pair>, BTreeMap<Pair, Load>> = BTreeMap::new();
         for index in 0..self.cells.len() {
             let cell = &self.cells[index];
             let traffic = cell
@@ -1332,11 +1354,17 @@ impl<'c, 'r> Draft<'c, 'r> {
             set.sort();
             set.dedup();
             if set.len() > 1 {
+                let per_link = held.entry(set.clone()).or_default();
+                for one in &traffic {
+                    for (pair, load) in one {
+                        per_link.entry(pair.clone()).or_default().add(*load);
+                    }
+                }
                 classes.entry(set).or_default().push(index);
                 routes.push(single);
             } else {
-                for (pair, bytes) in traffic.into_iter().next().unwrap_or_default() {
-                    *fixed.entry(pair).or_default() += bytes;
+                for (pair, load) in traffic.into_iter().next().unwrap_or_default() {
+                    fixed.entry(pair).or_default().add(load);
                 }
                 self.cells[index].chosen = self.cells[index].candidates.first().copied();
                 routes.push(None);
@@ -1346,18 +1374,24 @@ impl<'c, 'r> Draft<'c, 'r> {
         // The fixed loads, each a demand of one link, then the divisible classes.
         let mut demands: Vec<Demand> = fixed
             .iter()
-            .map(|(pair, &bytes)| Demand {
-                bytes: bytes as f64,
+            .map(|(pair, load)| Demand {
+                bytes: load.bytes as f64,
                 pairs: vec![pair.clone()],
+                held: vec![load.ratio()],
             })
             .collect();
         for (pairs, members) in &classes {
+            let per_link = &held[pairs];
             demands.push(Demand {
                 bytes: members
                     .iter()
                     .map(|&index| self.cells[index].bytes as f64)
                     .sum(),
                 pairs: pairs.clone(),
+                held: pairs
+                    .iter()
+                    .map(|pair| per_link.get(pair).map_or(1.0, Load::ratio))
+                    .collect(),
             });
         }
         let division = self.context.rates.divide(&demands)?;
@@ -1374,21 +1408,21 @@ impl<'c, 'r> Draft<'c, 'r> {
             let (Some(_), Some((source, form))) = (route, cell.chosen) else {
                 continue;
             };
-            for (pair, bytes) in self.traffic(cell, source, form)? {
-                *loads.entry(pair).or_default() += bytes;
+            for (pair, load) in self.traffic(cell, source, form)? {
+                loads.entry(pair).or_default().add(load);
             }
         }
         let makespan = self.context.rates.makespan(&loads)?;
         let links = loads
             .into_iter()
-            .map(|(pair, bytes)| {
+            .map(|(pair, load)| {
                 let bandwidth = self.context.rates.link(&pair)?;
                 let (source, target) = pair;
                 Ok(LinkLoad {
-                    seconds: bytes as f64 / bandwidth,
+                    seconds: load.held / bandwidth,
                     source,
                     target,
-                    bytes,
+                    bytes: load.bytes,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1400,7 +1434,7 @@ impl<'c, 'r> Draft<'c, 'r> {
     /// left with no candidate is [`Missing`] as [`Reason::Unreachable`], its logical box (an
     /// encoded block copied as its bytes, its field's boxes).
     fn reachable(&mut self) -> Result<()> {
-        let stated = |traffic: &BTreeMap<Pair, u64>| {
+        let stated = |traffic: &BTreeMap<Pair, Load>| {
             traffic.keys().all(|pair| {
                 self.context
                     .rates
@@ -1674,7 +1708,7 @@ impl<'c, 'r> Draft<'c, 'r> {
     /// ([`Context::group_fields`]), so a gather costs its group's size: every block of every
     /// candidate asks for one while sources are chosen, and an epoch of stacked experts holds
     /// hundreds of thousands of fields on each rank.
-    fn gather_traffic(&self, gather: &Gather) -> Result<BTreeMap<Pair, u64>> {
+    fn gather_traffic(&self, gather: &Gather) -> Result<BTreeMap<Pair, Load>> {
         let (receiver_rank, _, source_rank, group) = gather;
         let receiver = Binding::Rank.end(Some(self.gpus[*receiver_rank as usize]))?;
         let rank = self.context.rank(Side::Source, *source_rank);
@@ -1686,21 +1720,22 @@ impl<'c, 'r> Draft<'c, 'r> {
                 let start = extent.start.max(chunk.offset);
                 let end = extent.end.min(chunk.offset + chunk.length);
                 if end > start {
-                    *traffic
-                        .entry((chunk.binding.end(rank.gpu)?, receiver.clone()))
-                        .or_insert(0) += end - start;
+                    // A field's bytes in one chunk move as one contiguous copy.
+                    let pair = (chunk.binding.end(rank.gpu)?, receiver.clone());
+                    let load = Load::of(&self.context.rates, &pair, end - start, 1);
+                    traffic.entry(pair).or_insert_with(Load::default).add(load);
                 }
             }
         }
         Ok(traffic)
     }
 
-    /// The bytes reading `cell` from `source` in `form` moves over each link: each retained
-    /// chunk's actual storage link. A logical field may span device pages, offloaded host
+    /// The bytes reading `cell` from `source` in `form` moves over each link, and the held bytes
+    /// of its copies there ([`Load`]): each retained chunk's actual storage link. A logical field may span device pages, offloaded host
     /// pages, and remote pages; its rank's execution GPU does not determine where those bytes
     /// reside. A source read in canonical form is read on the receiver, where its group was
     /// gathered ([`Draft::gather_traffic`]).
-    fn traffic(&self, cell: &Cell, source: FieldRef, form: Form) -> Result<BTreeMap<Pair, u64>> {
+    fn traffic(&self, cell: &Cell, source: FieldRef, form: Form) -> Result<BTreeMap<Pair, Load>> {
         let runs = match &cell.what {
             Block::Bytes(range) => vec![(
                 (
@@ -1749,7 +1784,16 @@ impl<'c, 'r> Draft<'c, 'r> {
                 } else {
                     ((length - done).min(source_left).min(target_left), 1)
                 };
-                *traffic.entry((source_storage, target_storage)).or_insert(0) += bytes * count;
+                // Rows at a pitch run as one pitched copy, rows whose pitches are their width
+                // as one contiguous copy.
+                let pitched = count > 1 && (source_pitch != bytes || target_pitch != bytes);
+                let pair = (source_storage, target_storage);
+                let load = if pitched {
+                    Load::of(&self.context.rates, &pair, bytes, count)
+                } else {
+                    Load::of(&self.context.rates, &pair, bytes * count, 1)
+                };
+                traffic.entry(pair).or_insert_with(Load::default).add(load);
                 if done == 0 && bytes == length {
                     row += count;
                 } else {

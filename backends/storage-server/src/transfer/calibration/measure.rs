@@ -26,6 +26,17 @@
 //! drained, after one untimed round, and the rate is their bytes over that time. An end's duplex
 //! runs its egress copies and its ingress copies together, and counts the bytes of both.
 //!
+//! The host's hardware plugin (`storage::hardware`), chosen by the product name of the GPUs,
+//! states which links share one rate across ends and the row widths at which pitched copies are
+//! timed. Each pool is timed as an end is, every link of it copying its chunks at once, each on a
+//! stream of its own on the GPU whose copy engines run it ([`Timing::pool`]). Pitched copies are
+//! timed on one link of each class (a GPU to itself, a peer into a GPU, host storage into a GPU,
+//! a GPU into host storage) at each width: rows of the width, each twice its width after the last,
+//! as many as last about one chunk at the rate two short probe copies find, then the method's
+//! timed copies of them between two timing events ([`Timing::pitched`]); the class's contiguous
+//! rate is its link's chunk rate. A host no plugin describes times neither and records no
+//! platform.
+//!
 //! The device storage the Transfer Server's context takes on each GPU is what NVML attributes to
 //! this process once the measurement's storage is released: the contexts, their streams and the
 //! copy paths the measurement brought up. The storage the Transfer Server maps later belongs to
@@ -39,7 +50,8 @@
 //! when the paths it times are quiet before its first copy, writes the record only when they are
 //! still quiet after its last, and writes its verdict for the server ([`quiet`]). Its copies then
 //! last at most twice the serial wire time of its chunk timings ([`quiet::bound`]), about 1.6 s on
-//! four GPUs and 6 s on eight at the default method (8 timed copies of 1 ms chunks): a serving
+//! four GPUs and 6 s on eight at the default method (8 timed copies of 1 ms chunks), plus about
+//! 0.8 s for the pools and pitched copies of a GB200 host of four GPUs: a serving
 //! deployment's steps are disturbed for at most that long, and the step stops copies that run
 //! past it.
 //!
@@ -63,12 +75,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ::storage::protocol::{ContextBytes, EndBandwidth, Link, LinkEnd};
+use ::storage::protocol::{
+    ContextBytes, EndBandwidth, Link, LinkClass, LinkEnd, Pool, PoolBandwidth, RowBandwidth,
+};
 use anyhow::Context as _;
 use hlse::kv::Transport;
 use platform::{
     DeviceAllocation, DeviceRange, Event, EventFlags, HostRegistration, Issued, Lease, Nvml,
-    PeerMapping, PrimaryContext, ShareableHandle, Stream,
+    PeerMapping, Pitched, PitchedBatch, PrimaryContext, ShareableHandle, Stream,
 };
 
 use super::quiet::{self, Measured, Room, Stop, Verdict};
@@ -210,6 +224,32 @@ pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
             "calibrated an end over all of its links at once"
         );
     }
+    if let Some(platform) = &calibration.platform {
+        tracing::info!(
+            platform = %platform.name,
+            validated = platform.validated,
+            "calibrated the platform a hardware plugin describes"
+        );
+    }
+    for measured in &calibration.pools {
+        tracing::info!(
+            pool = ?measured.pool.kind,
+            links = measured.pool.links.len(),
+            gigabytes_per_second = measured.bytes_per_second as f64 / 1e9,
+            "calibrated a pool of links copying at once"
+        );
+    }
+    for measured in &calibration.rows {
+        for &(width, rate) in &measured.rows {
+            tracing::info!(
+                class = ?measured.class,
+                row_bytes = width,
+                gigabytes_per_second = rate as f64 / 1e9,
+                contiguous_gigabytes_per_second = measured.contiguous as f64 / 1e9,
+                "calibrated pitched copies"
+            );
+        }
+    }
     for remote in &calibration.remote {
         tracing::info!(
             path = ?remote.path,
@@ -278,8 +318,26 @@ pub fn calibrate(
 
     // The paths from other hosts timed beside the links and ends: a fabric copy into each GPU
     // from each other GPU, and a READ into host storage and each GPU per transport.
+    // The plugin of the host's platform: the pools it times beside the ends, and the row widths
+    // it times pitched copies at, each no wider than half the sample so that rows at twice their
+    // width fit the scratch.
+    let inventory = gpus.inventory();
+    let plugin = ::storage::hardware::plugin(&inventory)
+        .map_err(|error| Error::Calibration(error.to_string()))?;
+    let pools: Vec<Pool> = plugin.map_or_else(Vec::new, |plugin| plugin.pools(&inventory));
+    let widths: Vec<u64> = plugin.map_or_else(Vec::new, |plugin| {
+        plugin
+            .row_widths()
+            .iter()
+            .copied()
+            .filter(|&width| width.saturating_mul(2) <= method.sample_bytes)
+            .collect()
+    });
+
     let count = gpus.iter().count();
-    let mut extra = 0;
+    // Each pool's links copy at once, one chunk each a round; each pitched timing lasts about a
+    // chunk a copy, as many as a link's timing, on each of the four classes of links.
+    let mut extra = pools.iter().map(|pool| pool.links.len()).sum::<usize>() + 4 * widths.len();
     if arguments.fabric {
         extra += count * count.saturating_sub(1).max(1);
     }
@@ -306,11 +364,21 @@ pub fn calibrate(
     fits(Scratch::needs(&gpus, &timing, true, arguments.fabric)?)?;
     let links;
     let ends;
+    let mut pooled = Vec::with_capacity(pools.len());
+    let rows;
     let mut remote = Vec::new();
     {
         let scratch = Scratch::of(&gpus, &timing)?;
         links = timing.links(&gpus, &scratch)?;
         ends = timing.ends(&gpus, &scratch)?;
+        for pool in pools {
+            let bytes_per_second = timing.pool(&gpus, &scratch, &pool)?;
+            pooled.push(PoolBandwidth {
+                pool,
+                bytes_per_second,
+            });
+        }
+        rows = timing.rows(&gpus, &scratch, &links, &widths, chunk)?;
         let device = |gpu: &Gpu| LinkEnd::Device { gpu: gpu.uuid };
         if arguments.fabric {
             for (gpu, own) in gpus.iter().zip(&scratch) {
@@ -344,6 +412,9 @@ pub fn calibrate(
         links,
         ends,
         remote,
+        platform: plugin.map(|plugin| plugin.platform()),
+        pools: pooled,
+        rows,
     };
     calibration.check().map_err(Error::Calibration)?;
     Ok(Measured {
@@ -842,6 +913,225 @@ impl Timing {
         let seconds = started.elapsed().as_secs_f64();
         let bytes: usize = copies.iter().map(|copy| copy.bytes).sum();
         self.rate(seconds, bytes)
+    }
+
+    /// The rate of every link of `pool` copying at once, each its chunk on a stream of its own on
+    /// the GPU whose copy engines run its copies (the destination's, a GPU's own into host
+    /// storage), as [`Timing::concurrent`] times copies.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a pool of a link the host's GPUs do not run (host storage to itself, a GPU not
+    /// calibrated), or when a copy cannot be timed.
+    fn pool(&self, gpus: &Gpus, scratch: &[Scratch], pool: &Pool) -> Result<u64, Stop> {
+        let of = |end: &LinkEnd| match end {
+            LinkEnd::Device { gpu } => gpus
+                .iter()
+                .zip(scratch)
+                .find(|(calibrated, _)| calibrated.uuid == *gpu),
+            _ => None,
+        };
+
+        // Each copy's stream, destination and source; the streams outlive the timing's copies.
+        let mut lanes = Vec::with_capacity(pool.links.len());
+        for link in &pool.links {
+            let (engine, destination, source) = match (of(&link.source), of(&link.destination)) {
+                (Some((_, from)), Some((into, to))) => {
+                    (into.device, to.destination.lease(), from.source.lease())
+                }
+                (None, Some((into, to))) if link.source == LinkEnd::Host => {
+                    (into.device, to.destination.lease(), to.host.lease())
+                }
+                (Some((from, own)), None) if link.destination == LinkEnd::Host => {
+                    (from.device, own.host.lease(), own.source.lease())
+                }
+                _ => {
+                    return Err(Error::Calibration(format!(
+                        "the pool {:?} shares {link:?}, which no calibrated GPU copies",
+                        pool.kind
+                    ))
+                    .into());
+                }
+            };
+            lanes.push((Stream::new(engine)?, destination, source, link));
+        }
+
+        let copies: Vec<Concurrent<'_>> = lanes
+            .iter()
+            .map(|(stream, destination, source, link)| Concurrent {
+                stream,
+                destination: destination.clone(),
+                source: source.clone(),
+                bytes: self.bytes(&link.source, &link.destination),
+            })
+            .collect();
+        self.concurrent(&copies)
+    }
+
+    /// The rate of pitched copies on one link of each class of `gpus`' links, at each of
+    /// `widths`, beside the contiguous rate `links` states of that link: the first GPU's own
+    /// storage, host storage into it and it into host storage, and the first peer link timed
+    /// into a GPU (none on a host whose GPUs reach no peer). None without GPUs or widths.
+    fn rows(
+        &self,
+        gpus: &Gpus,
+        scratch: &[Scratch],
+        links: &[LinkCost],
+        widths: &[u64],
+        chunk: Duration,
+    ) -> Result<Vec<RowBandwidth>, Stop> {
+        let mut rows = Vec::new();
+        let device = |gpu: &Gpu| LinkEnd::Device { gpu: gpu.uuid };
+        let Some((first, own)) = gpus.iter().zip(scratch).next() else {
+            return Ok(rows);
+        };
+        if widths.is_empty() {
+            return Ok(rows);
+        }
+
+        // Each class's timed link: its source and destination, the stream its copies take (the
+        // destination GPU's, a GPU's own into host storage), and the leases they copy between.
+        let mut timed: Vec<(LinkEnd, LinkEnd, &Stream, Lease, Lease)> = vec![
+            (
+                device(first),
+                device(first),
+                &own.stream,
+                own.destination.lease(),
+                own.source.lease(),
+            ),
+            (
+                LinkEnd::Host,
+                device(first),
+                &own.stream,
+                own.destination.lease(),
+                own.host.lease(),
+            ),
+            (
+                device(first),
+                LinkEnd::Host,
+                &own.stream,
+                own.host.lease(),
+                own.source.lease(),
+            ),
+        ];
+        let peer = gpus.iter().zip(scratch).find_map(|(gpu, mine)| {
+            gpus.iter()
+                .zip(scratch)
+                .find(|(other, _)| {
+                    other.device != gpu.device && other.readers.contains(&gpu.device)
+                })
+                .map(|(other, theirs)| (other, gpu, mine, theirs))
+        });
+        if let Some((from, into, mine, theirs)) = peer {
+            timed.push((
+                device(from),
+                device(into),
+                &mine.stream,
+                mine.destination.lease(),
+                theirs.source.lease(),
+            ));
+        }
+
+        for (source, destination, stream, to, from) in timed {
+            let class = LinkClass::of(&source, &destination).ok_or_else(|| {
+                Error::Calibration(format!(
+                    "a link from {source:?} to {destination:?} has no class of pitched copies"
+                ))
+            })?;
+            let link = Link {
+                source,
+                destination,
+            };
+            let contiguous = links
+                .iter()
+                .find(|measured| measured.link == link)
+                .map(|measured| measured.cost.bytes_per_second)
+                .ok_or_else(|| Error::Calibration(format!("{link:?} was not timed")))?;
+            let mut rates = Vec::with_capacity(widths.len());
+            for &width in widths {
+                let row = usize::try_from(width)
+                    .map_err(|_| Error::Calibration(format!("a row of {width} bytes overflows")))?;
+                rates.push((width, self.pitched(stream, &to, &from, row, chunk)?));
+            }
+            rows.push(RowBandwidth {
+                class,
+                contiguous,
+                rows: rates,
+            });
+        }
+        Ok(rows)
+    }
+
+    /// The rate of pitched copies of rows of `width` bytes on `stream`, each row twice its width
+    /// after the last in both leases (one row of every two, as one head of two or one half of a
+    /// row-split matrix lies); both leases lend at least twice `width`.
+    ///
+    /// A narrow row moves at a small share of the link's rate, which no earlier timing states,
+    /// so two untimed probes size the timed copies: one of the rows that hold about 64 KiB, then
+    /// one of as many rows as last a `chunk` at the first's rate. The method's timed copies, back
+    /// to back between two timing events, are of as many rows as last a chunk at the second's.
+    fn pitched(
+        &self,
+        stream: &Stream,
+        destination: &Lease,
+        source: &Lease,
+        width: usize,
+        chunk: Duration,
+    ) -> Result<u64, Stop> {
+        self.due()?;
+        let pitch = 2 * width;
+
+        // The most rows both leases hold at the pitch, the last row ending its operand's span; at
+        // most 16384, which keeps a probe of the narrowest rows a fraction of a chunk.
+        let lent = usize::try_from(destination.bytes().min(source.bytes())).unwrap_or(usize::MAX);
+        let most = (lent.saturating_sub(width) / pitch + 1).min(16384);
+        let copy = |rows: usize| -> Result<Issued, Stop> {
+            let mut batch = PitchedBatch::new();
+            batch.push(Pitched {
+                destination: destination.clone(),
+                destination_pitch: pitch,
+                destination_layer: rows,
+                source: source.clone(),
+                source_pitch: pitch,
+                source_layer: rows,
+                width,
+                height: rows,
+                depth: 1,
+            })?;
+            Ok(batch.submit(stream)?)
+        };
+
+        let flags = EventFlags {
+            timing: true,
+            ..EventFlags::default()
+        };
+        let (start, end) = (Event::new(flags), Event::new(flags));
+        // The seconds `copies` copies of `rows` rows take back to back on the stream. The copies'
+        // leases are gathered in one `Issued`, so no point is recorded between the events.
+        let timed = |rows: usize, copies: u32| -> Result<f64, Stop> {
+            start.record(stream)?;
+            let mut issued = copy(rows)?;
+            for _ in 1..copies {
+                issued.join(copy(rows)?)?;
+            }
+            end.record(stream)?;
+            end.synchronize()?;
+            let seconds = f64::from(start.elapsed_ms(&end)?) / 1e3;
+            // Every copy completed: the stream passed the end event.
+            drop(issued);
+            Ok(seconds)
+        };
+        // The rows that last a chunk at the rate `rows` rows copied in `seconds` show.
+        let sized = |rows: usize, seconds: f64| {
+            let rate = (rows * width) as f64 / seconds.max(1e-9);
+            ((rate * chunk.as_secs_f64() / width as f64) as usize).clamp(1, most)
+        };
+
+        let probe = (65536 / width).clamp(1, most);
+        let rows = sized(probe, timed(probe, 1)?);
+        let rows = sized(rows, timed(rows, 1)?);
+        let seconds = timed(rows, self.method.samples)?;
+        self.rate(seconds, rows * width)
     }
 
     /// The cost of the CPU's copies of `bytes` between two host buffers.

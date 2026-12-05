@@ -70,7 +70,7 @@ pub use tasks::{BoundManifest, Spans};
 
 use crate::Key;
 use crate::records::Location;
-use crate::transfer::{EndBandwidth, LinkBandwidth, LinkEnd};
+use crate::transfer::{EndBandwidth, LinkBandwidth, LinkEnd, PoolBandwidth, RowBandwidth};
 
 pub use crate::error::{Error, Result};
 
@@ -348,6 +348,18 @@ pub struct Request {
     /// it (the listing's `transfer.task_ns`): the manifest's copies run as one task on each
     /// host, which pays it once however many links it copies over.
     pub task_ns: u64,
+    /// The pools of links that share one rate across ends, as the host's Transfer Server reports
+    /// them (the listing's `transfer.pools`): the copies over a pool's links together move at
+    /// most its rate, besides each link's bandwidth and each end's egress, ingress and duplex. A
+    /// host whose platform no hardware plugin describes states none.
+    #[serde(default)]
+    pub pools: Vec<PoolBandwidth>,
+    /// The rate pitched copies reach on each class of links, by row width (the listing's
+    /// `transfer.rows`): a copy of rows at a pitch holds its link for its bytes over the link's
+    /// bandwidth times the share its row width reaches ([`RowBandwidth::efficiency`]). A class
+    /// none is stated for copies rows at its links' bandwidth.
+    #[serde(default)]
+    pub rows: Vec<RowBandwidth>,
 }
 
 impl Request {
@@ -532,7 +544,9 @@ pub enum Reason {
     Unreachable,
 }
 
-/// The bytes a manifest moves over one link and their estimated time.
+/// The bytes a manifest moves over one link and their estimated time: the time its copies hold
+/// the link, each copy's bytes over the link's bandwidth times the share its row width reaches
+/// ([`Request::rows`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LinkLoad {
     pub source: LinkEnd,
@@ -559,10 +573,10 @@ pub struct Manifest {
     pub missing: Vec<Missing>,
     pub links: Vec<LinkLoad>,
     /// The seconds the copies take: a task's fixed cost ([`Request::task_ns`]) and the time in
-    /// which every link and end carries its bytes at its measured rate, the largest of each
-    /// link's bytes over its bandwidth and each end's outgoing, incoming, and outgoing and
-    /// incoming bytes together over its egress, ingress and duplex ([`Request::ends`]); zero
-    /// when nothing is copied. No division of the blocks among their sources finishes earlier,
+    /// which every link, end and pool carries its bytes at its measured rate, the largest of
+    /// each link's time ([`LinkLoad::seconds`]), each end's outgoing, incoming, and outgoing and
+    /// incoming bytes together over its egress, ingress and duplex ([`Request::ends`]), and each
+    /// pool's bytes over its rate ([`Request::pools`]); zero when nothing is copied. No division of the blocks among their sources finishes earlier,
     /// but by the rounding of the division to whole rows ([`sources`]).
     pub makespan: f64,
     /// The digest of everything above but the links and the makespan.

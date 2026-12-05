@@ -991,7 +991,7 @@ impl Server {
             .clone()
             .ok_or_else(|| invalid("a request precedes the client's hello"))?;
         match (request, role) {
-            (Request::List, _) => Ok(Handling::ok(Response::Listing(self.listing()))),
+            (Request::List, _) => Ok(Handling::ok(Response::Listing(Box::new(self.listing())))),
             (Request::Weights { deployment }, role @ Role::Peer { .. }) => {
                 Self::peer_of(&role, deployment)?;
                 self.retained_weights(deployment)

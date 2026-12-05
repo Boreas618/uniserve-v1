@@ -22,6 +22,8 @@
 //!   a running server takes and which need a new server process.
 //! - [`connector`]: the settings of the Mooncake connector a server runs,
 //!   which keeps committed pages in the KV storage (L3).
+//! - [`hardware`]: what a host's platform states about which of its copy paths share one
+//!   rate, which its calibration then measures.
 //! - [`manifest`]: what retained state's bytes are (the parts of logical
 //!   tensors they hold, in which encodings), the chunks its storage is
 //!   allocated and keyed in, and the copy manifests that turn one parallel
@@ -36,6 +38,7 @@ pub mod client;
 pub mod connector;
 mod error;
 mod handshake;
+pub mod hardware;
 pub mod key;
 pub mod manifest;
 pub mod protocol;

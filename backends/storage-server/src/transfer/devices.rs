@@ -12,6 +12,9 @@ use platform::{DeviceAttribute, DeviceId, HostRegistration};
 pub(super) struct Gpu {
     pub(super) device: DeviceId,
     pub(super) uuid: [u8; 16],
+    /// Its model as the driver names it (`NVIDIA GB200`), by which a hardware plugin
+    /// recognizes its platform (`storage::hardware::plugin`).
+    pub(super) product: String,
     /// The host NUMA node closest to it.
     pub(super) numa_node: Option<u32>,
     /// The GPUs whose copy engines can address its storage, itself first.
@@ -77,6 +80,7 @@ impl Gpus {
             gpus.push(Gpu {
                 device,
                 uuid: device.uuid()?.0,
+                product: device.name()?,
                 numa_node: device
                     .attribute(DeviceAttribute::HostNumaId)
                     .ok()
@@ -94,6 +98,18 @@ impl Gpus {
 
     pub(super) fn by_device(&self, device: DeviceId) -> Option<&Gpu> {
         self.gpus.iter().find(|gpu| gpu.device == device)
+    }
+
+    /// The GPUs as a hardware plugin describes a host by them.
+    pub(super) fn inventory(&self) -> Vec<::storage::hardware::Gpu> {
+        self.gpus
+            .iter()
+            .map(|gpu| ::storage::hardware::Gpu {
+                uuid: gpu.uuid,
+                product: gpu.product.clone(),
+                numa_node: gpu.numa_node,
+            })
+            .collect()
     }
 
     /// Every GPU.

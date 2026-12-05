@@ -313,6 +313,132 @@ pub struct EndBandwidth {
     pub duplex: u64,
 }
 
+/// The platform a host's hardware plugin describes ([`crate::hardware`]), as a listing names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Platform {
+    /// The platform's name, as its plugin states it (`GB200`).
+    pub name: String,
+    /// Whether the plugin's statement of which links share a rate was checked against
+    /// measurements of this platform. A plugin written from vendor specifications alone, for a
+    /// platform no measurement has run on, states `false`: its pools are a hypothesis that the
+    /// host's calibration measures but that nothing has confirmed to be all the sharing there is.
+    pub validated: bool,
+}
+
+/// What shares the rate of a [`Pool`]: the hardware a pool's links all cross.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum PoolKind {
+    /// The chip-to-chip interconnect of one Grace CPU, by the host NUMA node its memory is: every
+    /// copy between host storage on that node and a GPU attached to it, in either direction,
+    /// crosses it.
+    Grace { numa_node: u32 },
+    /// One GPU's own chip-to-chip port: its copies into and out of host storage together.
+    C2c { gpu: [u8; 16] },
+}
+
+/// Links of one host whose copies share one rate beyond what each link and each end sustains
+/// alone ([`LinkBandwidth`], [`EndBandwidth`]): a budget that spans several ends, which no end's
+/// egress, ingress or duplex states. The host's hardware plugin states which links share
+/// ([`crate::hardware::Hardware::pools`]); its calibration measures the rate.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Pool {
+    pub kind: PoolKind,
+    /// The links that share the rate, each from the storage a copy reads to the one it writes.
+    pub links: Vec<Link>,
+}
+
+/// A pool's rate as the host's calibration measured it: the bytes per second of every link of
+/// the pool copying at once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolBandwidth {
+    pub pool: Pool,
+    pub bytes_per_second: u64,
+}
+
+/// A class of links within one host whose copies run on the same kind of engine path: the
+/// rate pitched copies reach on one of them is the rate they reach on the others
+/// ([`RowBandwidth`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkClass {
+    /// A GPU's storage to itself.
+    Within,
+    /// One GPU's storage to another GPU's of the host.
+    Peer,
+    /// Host storage to a GPU.
+    HostToDevice,
+    /// A GPU to host storage.
+    DeviceToHost,
+}
+
+impl LinkClass {
+    /// The class of the link from `source` to `destination`; `None` for host storage to itself
+    /// and for a link from another host, whose copies are not pitched copies of this host's
+    /// copy engines.
+    pub fn of(source: &LinkEnd, destination: &LinkEnd) -> Option<Self> {
+        match (source, destination) {
+            (LinkEnd::Device { gpu: from }, LinkEnd::Device { gpu: into }) if from == into => {
+                Some(Self::Within)
+            }
+            (LinkEnd::Device { .. }, LinkEnd::Device { .. }) => Some(Self::Peer),
+            (LinkEnd::Host, LinkEnd::Device { .. }) => Some(Self::HostToDevice),
+            (LinkEnd::Device { .. }, LinkEnd::Host) => Some(Self::DeviceToHost),
+            _ => None,
+        }
+    }
+}
+
+/// How fast a class of links copies rows at a pitch, as the host's calibration timed it on one
+/// link of the class: the rate of whole chunks (`contiguous`), and for each row width it timed
+/// the rate of a pitched copy of rows of that width, each row twice its width after the last
+/// (one row of every two, as a head of two or a half of a row-split matrix lies). A copy
+/// engine's pitched copy moves a short row at a fraction of the link's rate: each row is a
+/// descriptor of its own, so the rate grows with the row until the link bounds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowBandwidth {
+    pub class: LinkClass,
+    /// Bytes per second of contiguous copies of the class's timed link.
+    pub contiguous: u64,
+    /// `(row bytes, bytes per second)` of pitched copies, by increasing row width.
+    pub rows: Vec<(u64, u64)>,
+}
+
+impl RowBandwidth {
+    /// The share of a link's contiguous rate a pitched copy of rows of `row_bytes` reaches, in
+    /// `(0, 1]`: between two timed widths interpolated linearly in the logarithm of the width;
+    /// below the narrowest, that width's share scaled down in proportion to the row, since a
+    /// row costs its descriptor whatever its bytes; at or above the widest, the widest's share.
+    /// One when nothing was timed.
+    pub fn efficiency(&self, row_bytes: u64) -> f64 {
+        let contiguous = self.contiguous as f64;
+        let share = |rate: u64| (rate as f64 / contiguous).clamp(f64::MIN_POSITIVE, 1.0);
+        let (Some(&(narrowest, narrow_rate)), Some(&(widest, wide_rate))) =
+            (self.rows.first(), self.rows.last())
+        else {
+            return 1.0;
+        };
+        if self.contiguous == 0 {
+            return 1.0;
+        }
+        let row = row_bytes.max(1);
+        if row <= narrowest {
+            return (share(narrow_rate) * row as f64 / narrowest as f64).max(f64::MIN_POSITIVE);
+        }
+        if row >= widest {
+            return share(wide_rate);
+        }
+        let (log, point) = (
+            (row as f64).log2(),
+            self.rows.partition_point(|(w, _)| *w <= row),
+        );
+        let ((low, low_rate), (high, high_rate)) = (self.rows[point - 1], self.rows[point]);
+        let (low_log, high_log) = ((low as f64).log2(), (high as f64).log2());
+        let fraction = (log - low_log) / (high_log - low_log);
+        share(low_rate) + fraction * (share(high_rate) - share(low_rate))
+    }
+}
+
 /// The rate of NIXL READs from another host into one end of this host, host storage or a GPU,
 /// as its host's calibration timed them through the host's RDMA ports (`calibrate --reads`).
 /// A copy manifest copies a weight from another host's GPU into a GPU here at this rate until
@@ -670,6 +796,18 @@ pub struct TransferListing {
     /// spans no other host (from version 47).
     #[serde(default)]
     pub reads: Vec<ReadBandwidth>,
+    /// The platform its host's hardware plugin describes; `None` for a host whose GPUs no
+    /// plugin describes, and until it reported its links (from version 49).
+    #[serde(default)]
+    pub platform: Option<Platform>,
+    /// The rate of each pool of links of its host that share one rate across ends, as its
+    /// host's calibration measured it; empty until it reported them (from version 49).
+    #[serde(default)]
+    pub pools: Vec<PoolBandwidth>,
+    /// The rate pitched copies reach on each class of links of its host, by row width, as its
+    /// host's calibration timed them; empty until it reported them (from version 49).
+    #[serde(default)]
+    pub rows: Vec<RowBandwidth>,
     /// The device storage its CUDA context takes on each GPU it uses.
     pub contexts: Vec<ContextBytes>,
     /// The tasks it runs.

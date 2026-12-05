@@ -1387,6 +1387,9 @@ fn a_members_lease_outlasts_a_slow_storage_start_on_the_leaders_node() {
         }],
         ends: Vec::new(),
         remote: Vec::new(),
+        platform: None,
+        pools: Vec::new(),
+        rows: Vec::new(),
     }
     .write(&record)
     .unwrap();

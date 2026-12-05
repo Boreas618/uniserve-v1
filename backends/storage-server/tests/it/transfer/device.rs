@@ -552,6 +552,8 @@ fn a_manifest_stages_borrowed_device_regions_through_host_storage() {
             links: transfer.links.clone(),
             ends: transfer.ends.clone(),
             task_ns: transfer.task_ns.unwrap_or(0),
+            pools: Vec::new(),
+            rows: Vec::new(),
         };
         let manifest = Manifest::compute(&request).unwrap();
         let spans = manifest
@@ -803,6 +805,8 @@ fn a_four_gpu_redistribution_runs_against_its_planned_makespan() {
             links: transfer.links.clone(),
             ends: transfer.ends.clone(),
             task_ns: transfer.task_ns.unwrap_or(0),
+            pools: Vec::new(),
+            rows: Vec::new(),
         };
         let manifest = Manifest::compute(&request).unwrap();
         assert!(manifest.missing.is_empty());
