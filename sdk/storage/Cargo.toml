@@ -24,6 +24,9 @@ rustix = { workspace = true, features = ["event", "fs", "mm", "net", "time"] }
 # The KV policy's handoff, path and log level the protocol carries (`hlse::kv`, `hlse::objects`).
 hlse.workspace = true
 hlse-core = { workspace = true, features = ["serde"] }
+# The element types of an E4M3 page's values and of its canonical form (`manifest::pages`).
+float8.workspace = true
+half.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true

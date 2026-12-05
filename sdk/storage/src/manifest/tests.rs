@@ -16,9 +16,11 @@ use super::*;
 /// few kilobytes lie on chunk bounds as gigabyte shards do on devices.
 const GRANULARITY: u64 = 256;
 
-/// The element of logical tensor `tensor` at `index`, as the bytes every
-/// epoch holding it stores.
-fn element(tensor: &str, index: &[u64]) -> [u8; 4] {
+/// The element of logical tensor `tensor` at `index` in the element type
+/// `dtype`, as the bytes every epoch holding it stores: a hash of the two
+/// for integers, a finite value of a magnitude that varies with the index
+/// for bfloat16.
+fn element(tensor: &str, index: &[u64], dtype: &str) -> Vec<u8> {
     let mut value: u32 = tensor
         .bytes()
         .fold(17, |hash, byte| hash.wrapping_mul(31) ^ u32::from(byte));
@@ -27,7 +29,17 @@ fn element(tensor: &str, index: &[u64]) -> [u8; 4] {
             .wrapping_mul(1_000_003)
             .wrapping_add(*coordinate as u32 + 1);
     }
-    value.to_le_bytes()
+    match dtype {
+        "uint32" => value.to_le_bytes().to_vec(),
+        "bfloat16" => {
+            let magnitude = 2f32.powi((value % 7) as i32 - 3);
+            let signed = ((value >> 3) % 2001) as f32 / 1000.0 - 1.0;
+            half::bf16::from_f32(signed * magnitude)
+                .to_le_bytes()
+                .to_vec()
+        }
+        other => panic!("no test elements of {other}"),
+    }
 }
 
 /// A row-major `u32` field holding the segments `segments` of a logical
@@ -219,32 +231,65 @@ fn links(gpus: usize) -> Vec<LinkBandwidth> {
     links
 }
 
-/// The canonical bytes of an encoded field stored as this test's encoding:
-/// elements in reverse order, each byte inverted.
-fn encode(canonical: &[u8]) -> Vec<u8> {
-    canonical
-        .chunks(4)
-        .rev()
-        .flat_map(|element| element.iter().map(|byte| !byte))
-        .collect()
+/// The stored bytes of encoded field `field` whose canonical form holds
+/// `canonical`: an E4M3 page encoding's, or this test's encoding
+/// (`reversed`): elements in reverse order, each byte inverted.
+fn encode(field: &Field, canonical: &[u8]) -> Vec<u8> {
+    match &field.encoding {
+        Encoding::Encoded { name, .. } if name == pages::E4M3_PAGES => {
+            pages::encode(field, canonical).unwrap()
+        }
+        _ => canonical
+            .chunks(4)
+            .rev()
+            .flat_map(|element| element.iter().map(|byte| !byte))
+            .collect(),
+    }
 }
 
-fn decode(stored: &[u8]) -> Vec<u8> {
-    encode(stored)
+/// The canonical bytes of encoded field `field` whose stored bytes are
+/// `stored` ([`encode`]).
+fn decode(field: &Field, stored: &[u8]) -> Vec<u8> {
+    match &field.encoding {
+        Encoding::Encoded { name, .. } if name == pages::E4M3_PAGES => {
+            pages::decode(field, stored).unwrap()
+        }
+        _ => encode(field, stored),
+    }
 }
 
-/// The bytes of a field as loading writes them: each held element its
-/// logical value, padding zero.
-fn field_image(field: &Field, canonical: bool) -> Vec<u8> {
-    let (shape, strides, logical) = match (&field.encoding, canonical) {
+/// The bytes of logical element `index` of tensor `tensor` in an element
+/// type: what an image holds there.
+type Values<'a> = &'a dyn Fn(&str, &[u64], &str) -> Vec<u8>;
+
+/// The bytes of a field holding the logical elements `value` gives, its
+/// padding zero; an encoded field stored, unless `canonical`, as its
+/// encoding writes the canonical form of them.
+fn field_image_of(field: &Field, canonical: bool, value: Values<'_>) -> Vec<u8> {
+    if matches!(field.encoding, Encoding::Encoded { .. }) && !canonical {
+        return encode(field, &field_image_of(field, true, value));
+    }
+    let (shape, strides, logical, dtype, element) = match (&field.encoding, canonical) {
         (
             Encoding::Encoded {
                 canonical: Some(canonical),
                 ..
             },
             true,
-        ) => (&canonical.shape, &canonical.strides, &canonical.logical),
-        _ => (&field.shape, &field.strides, &field.logical),
+        ) => (
+            &canonical.shape,
+            &canonical.strides,
+            &canonical.logical,
+            &canonical.dtype,
+            canonical.element,
+        ),
+        _ => (
+            &field.shape,
+            &field.strides,
+            &field.logical,
+            &field.dtype,
+            field.element,
+        ),
     };
     let numel: u64 = shape.iter().product();
     // The bytes from the first element to the last, gaps between rows of
@@ -255,7 +300,7 @@ fn field_image(field: &Field, canonical: bool) -> Vec<u8> {
         .map(|(size, stride)| size.saturating_sub(1) * stride)
         .sum::<u64>()
         + 1;
-    let mut bytes = vec![0; (extent * field.element) as usize];
+    let mut bytes = vec![0; (extent * element) as usize];
     let mut index = vec![0_u64; shape.len()];
     for _ in 0..numel {
         let held: Option<Vec<u64>> = index
@@ -271,8 +316,13 @@ fn field_image(field: &Field, canonical: bool) -> Vec<u8> {
             })
             .collect();
         if let Some(logical_index) = held {
-            let at = index.iter().zip(strides).map(|(i, s)| i * s).sum::<u64>() as usize * 4;
-            bytes[at..at + 4].copy_from_slice(&element(&field.tensor, &logical_index));
+            let at =
+                (index.iter().zip(strides).map(|(i, s)| i * s).sum::<u64>() * element) as usize;
+            bytes[at..at + element as usize].copy_from_slice(&value(
+                &field.tensor,
+                &logical_index,
+                dtype,
+            ));
         }
         for dim in (0..index.len()).rev() {
             index[dim] += 1;
@@ -282,14 +332,16 @@ fn field_image(field: &Field, canonical: bool) -> Vec<u8> {
             index[dim] = 0;
         }
     }
-    if matches!(field.encoding, Encoding::Encoded { .. }) && !canonical {
-        return encode(&field_image(field, true));
-    }
     bytes
 }
 
 /// An epoch's storages as loading writes them.
 fn image(epoch: &Epoch) -> Vec<Vec<Vec<u8>>> {
+    image_of(epoch, &element)
+}
+
+/// An epoch's storages holding the logical elements `value` gives.
+fn image_of(epoch: &Epoch, value: Values<'_>) -> Vec<Vec<Vec<u8>>> {
     epoch
         .ranks
         .iter()
@@ -301,7 +353,7 @@ fn image(epoch: &Epoch) -> Vec<Vec<Vec<u8>>> {
                     for field in &storage.layout.fields {
                         let range = field.bytes();
                         bytes[range.start as usize..range.end as usize]
-                            .copy_from_slice(&field_image(field, false));
+                            .copy_from_slice(&field_image_of(field, false, value));
                     }
                     bytes
                 })
@@ -370,7 +422,7 @@ fn apply(request: &Request, manifest: &Manifest) -> Vec<Vec<Vec<u8>>> {
             else {
                 panic!("an encode converts encoded fields");
             };
-            let canonical_bytes = decode(stored);
+            let canonical_bytes = decode(&field, stored);
             let at = canonical.offset as usize;
             stagings[conversion.staging as usize][at..at + canonical_bytes.len()]
                 .copy_from_slice(&canonical_bytes);
@@ -408,9 +460,11 @@ fn apply(request: &Request, manifest: &Manifest) -> Vec<Vec<Vec<u8>>> {
             else {
                 panic!("a decode converts encoded fields");
             };
-            let length = (canonical.shape.iter().product::<u64>() * field.element) as usize;
-            let at = canonical.offset as usize;
-            let stored = encode(&stagings[conversion.staging as usize][at..at + length]);
+            let length = canonical.bytes();
+            let stored = encode(
+                &field,
+                &stagings[conversion.staging as usize][length.start as usize..length.end as usize],
+            );
             let range = field.bytes();
             target[staging.rank as usize][storage as usize]
                 [range.start as usize..range.end as usize]
@@ -429,7 +483,12 @@ fn apply(request: &Request, manifest: &Manifest) -> Vec<Vec<Vec<u8>>> {
 
 /// Assert that every target field holds the bytes loading would write.
 fn assert_fields_equal(request: &Request, applied: &[Vec<Vec<u8>>]) {
-    let expected = image(&request.target);
+    assert_fields_hold(request, applied, &image(&request.target));
+}
+
+/// Assert that every target field holds the bytes of `expected`, an image
+/// of the target epoch.
+fn assert_fields_hold(request: &Request, applied: &[Vec<Vec<u8>>], expected: &[Vec<Vec<u8>>]) {
     for (rank, storages) in request.target.ranks.iter().enumerate() {
         for (storage, held) in storages.storages.iter().enumerate() {
             for field in &held.layout.fields {
@@ -1364,11 +1423,11 @@ fn encoded(mut field: Field, group: &str) -> Field {
         group: group.into(),
         canonical: Some(Box::new(Canonical {
             offset: 0,
+            dtype: field.dtype.clone(),
+            element: field.element,
             shape: field.shape.clone(),
             strides: field.strides.clone(),
             logical: field.logical.clone(),
-            dtype: field.dtype.clone(),
-            element: field.element,
             parameters: serde_json::Value::Null,
         })),
     };
@@ -3212,4 +3271,454 @@ fn verified_plan_checker_rejects_corrupted_manifests() {
     let mut bad_rounds = manifest.clone();
     bad_rounds.rounds = crate::transfer::Rounds(vec![1, 1]);
     assert!(bad_rounds.verify(&request).is_err());
+}
+
+/// The KV heads and channels of a head of the attention layer of the
+/// request contexts below, and the tokens the request holds: the last page
+/// of every page size below is partial.
+const KV_HEADS: u64 = 4;
+const HEAD_DIM: u64 = 8;
+const TOKENS: u64 = 150;
+
+/// The heads tensor-parallel rank `rank` of `ranks` holds of [`KV_HEADS`]:
+/// its block, or the one head consecutive ranks share when they outnumber
+/// the heads.
+fn kv_heads(rank: u64, ranks: u64) -> Segment {
+    let span = if ranks <= KV_HEADS {
+        Span::range(rank * KV_HEADS / ranks, KV_HEADS / ranks)
+    } else {
+        Span::range(rank / (ranks / KV_HEADS), 1)
+    };
+    Segment { span, local: 0 }
+}
+
+/// The key and value planes of layer 0 of a request of [`TOKENS`] tokens on
+/// rank `rank` of `ranks` tensor-parallel ranks, in pages of `per_page`
+/// tokens, in bfloat16 or in E4M3: a page holds its keys then its values,
+/// and lies in the allocation `side` names, the pages in reverse order of
+/// their tokens and apart from one another; an E4M3 page's scales lie in a
+/// scale plane of their own.
+fn kv_rank(side: u8, rank: u64, ranks: u64, per_page: u64, e4m3: bool) -> Vec<Storage> {
+    let heads = kv_heads(rank, ranks);
+    let pages = TOKENS.div_ceil(per_page);
+    let element = if e4m3 { 1 } else { 2 };
+    let entry_bytes = heads.span.count * HEAD_DIM * element;
+    let plane = per_page * entry_bytes;
+    // Each page from a multiple of 256 bytes, with room between pages.
+    let page_bytes = (2 * plane).next_multiple_of(256) + 256;
+    let allocation = |plane: u8| {
+        let mut key = [0; 32];
+        key[..3].copy_from_slice(&[side, rank as u8, plane]);
+        Key(key)
+    };
+    let piece = |key: Key, offset: u64, bytes: u64| pages::Piece {
+        key,
+        offset,
+        bytes,
+        binding: Binding::Rank,
+    };
+    ["keys", "values"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, plane_name)| {
+            let index = index as u64;
+            let part = pages::Part {
+                offset: index * plane,
+                per_page,
+                entry_bytes,
+                fields: vec![pages::EntryField {
+                    tensor: format!("kv/0/{plane_name}"),
+                    dtype: "bfloat16".into(),
+                    element: 2,
+                    offset: 0,
+                    entry: vec![KV_HEADS, HEAD_DIM],
+                    dims: vec!["kv_head".into(), "channel".into()],
+                    units: vec![1, 0],
+                    held: vec![vec![heads], whole(HEAD_DIM)],
+                    strides: vec![HEAD_DIM, 1],
+                }],
+                scaled: e4m3,
+            };
+            let page_pieces: Vec<Vec<pages::Piece>> = (0..pages)
+                .map(|page| {
+                    vec![piece(
+                        allocation(0),
+                        (pages - 1 - page) * page_bytes + part.offset,
+                        plane,
+                    )]
+                })
+                .collect();
+            let scales: Vec<pages::Piece> = match e4m3 {
+                true => (0..pages)
+                    .map(|page| piece(allocation(1 + index as u8), 4 * (pages - 1 - page), 4))
+                    .collect(),
+                false => Vec::new(),
+            };
+            let held = pages::Held {
+                extent: 4096,
+                first: 0,
+                entries: TOKENS,
+                pages: &page_pieces,
+                scales: &scales,
+            };
+            part.storage(held, "").unwrap()
+        })
+        .collect()
+}
+
+/// A request's planes laid out by `from` (ranks, tokens a page, E4M3)
+/// moving into a layout `to`, the source's ranks on the first GPUs.
+fn kv_request(from: (u64, u64, bool), to: (u64, u64, bool)) -> Request {
+    let gpus = from.0.max(to.0) as usize;
+    Request {
+        source: epoch(
+            (0..from.0)
+                .map(|rank| {
+                    (
+                        Some(gpu(rank as usize)),
+                        kv_rank(1, rank, from.0, from.1, from.2),
+                    )
+                })
+                .collect(),
+        ),
+        target: epoch(
+            (0..to.0)
+                .map(|rank| (None, kv_rank(2, rank, to.0, to.1, to.2)))
+                .collect(),
+        ),
+        gpus: (0..gpus).map(gpu).collect(),
+        links: links(gpus),
+        task_ns: 0,
+        ends: Vec::new(),
+    }
+}
+
+/// The logical elements an epoch's fields hold, as their canonical forms
+/// read them (an E4M3 page's decoded values), by tensor and index.
+fn held_values(epoch: &Epoch) -> BTreeMap<(String, Vec<u64>), Vec<u8>> {
+    let images = image(epoch);
+    let mut values = BTreeMap::new();
+    for (rank, held) in epoch.ranks.iter().enumerate() {
+        for (storage, held) in held.storages.iter().enumerate() {
+            for field in &held.layout.fields {
+                let range = field.bytes();
+                let stored = &images[rank][storage][range.start as usize..range.end as usize];
+                let (bytes, shape, strides, logical, element) = match &field.encoding {
+                    Encoding::Encoded {
+                        canonical: Some(canonical),
+                        ..
+                    } => (
+                        decode(field, stored),
+                        &canonical.shape,
+                        &canonical.strides,
+                        &canonical.logical,
+                        canonical.element,
+                    ),
+                    _ => (
+                        stored.to_vec(),
+                        &field.shape,
+                        &field.strides,
+                        &field.logical,
+                        field.element,
+                    ),
+                };
+                let mut index = vec![0_u64; shape.len()];
+                for _ in 0..shape.iter().product::<u64>() {
+                    let held: Option<Vec<u64>> = index
+                        .iter()
+                        .enumerate()
+                        .map(|(dim, local)| {
+                            logical.segments[dim].iter().find_map(|segment| {
+                                segment
+                                    .locals()
+                                    .contains(local)
+                                    .then(|| segment.span.index(local - segment.local))
+                            })
+                        })
+                        .collect();
+                    if let Some(logical_index) = held {
+                        let at = (index.iter().zip(strides).map(|(i, s)| i * s).sum::<u64>()
+                            * element) as usize;
+                        let value = bytes[at..at + element as usize].to_vec();
+                        let previous =
+                            values.insert((field.tensor.clone(), logical_index), value.clone());
+                        assert!(
+                            previous.is_none_or(|previous| previous == value),
+                            "replicas of {} hold other values",
+                            field.tensor
+                        );
+                    }
+                    for dim in (0..index.len()).rev() {
+                        index[dim] += 1;
+                        if index[dim] < shape[dim] {
+                            break;
+                        }
+                        index[dim] = 0;
+                    }
+                }
+            }
+        }
+    }
+    values
+}
+
+/// Computes `request`'s manifest, applies it, and asserts that the target
+/// holds what the source's fields hold, written in the target's encoding:
+/// bfloat16 as the source holds it or decodes it, E4M3 quantized from that
+/// by the page scale rule over the target's own pages. Returns the
+/// manifest.
+fn assert_kv_moves(request: &Request) -> Manifest {
+    let manifest = Manifest::compute(request).unwrap();
+    assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
+    let held = held_values(&request.source);
+    let value = |tensor: &str, index: &[u64], _: &str| {
+        held.get(&(tensor.to_owned(), index.to_vec()))
+            .cloned()
+            .unwrap_or_else(|| panic!("no source holds {tensor} {index:?}"))
+    };
+    let expected = image_of(&request.target, &value);
+    assert_fields_hold(request, &apply(request, &manifest), &expected);
+    manifest
+}
+
+/// Pages of 64 tokens become pages of 32 and pages of 16 pages of 64, the
+/// last page of each partial, alone and combined with a change of
+/// tensor-parallel ranks that splits, gathers or replicates the heads: the
+/// copies of bfloat16 pages are plain strided copies, no conversion.
+#[test]
+fn pages_of_one_size_map_onto_pages_of_another() {
+    for (from, to) in [
+        ((1, 64), (1, 32)),
+        ((1, 16), (1, 64)),
+        ((2, 64), (1, 32)),
+        ((1, 16), (2, 64)),
+        ((2, 32), (4, 16)),
+        ((4, 64), (8, 16)),
+        ((8, 16), (2, 64)),
+    ] {
+        let request = kv_request((from.0, from.1, false), (to.0, to.1, false));
+        let manifest = assert_kv_moves(&request);
+        assert!(
+            manifest.stagings.is_empty() && manifest.encodes.is_empty(),
+            "{from:?} into {to:?}"
+        );
+        // Every target byte of a held token is copied once: two planes of
+        // the tokens' heads each target rank holds.
+        let held: u64 = (0..to.0).map(|rank| kv_heads(rank, to.0).span.count).sum();
+        assert_eq!(
+            manifest.copied_bytes(),
+            2 * TOKENS * held * HEAD_DIM * 2,
+            "{from:?} into {to:?}"
+        );
+    }
+}
+
+/// Bfloat16 pages become E4M3 pages, across page sizes and tensor-parallel
+/// layouts: each target page holds the direct quantization of its own
+/// tokens and heads by the page scale rule, its scale included.
+#[test]
+fn bfloat16_pages_quantize_into_e4m3_pages_by_their_page_scale() {
+    for (from, to) in [((1, 64), (1, 64)), ((2, 64), (1, 32)), ((1, 16), (2, 64))] {
+        let request = kv_request((from.0, from.1, false), (to.0, to.1, true));
+        let manifest = assert_kv_moves(&request);
+        // The bfloat16 values are the canonical form: copied into the
+        // target's staging and quantized there, the sources not converted.
+        assert!(manifest.encodes.is_empty());
+        assert_eq!(manifest.decodes.len() as u64, 2 * to.0);
+        // Direct quantization of the logical values is what the target
+        // holds: the bfloat16 source holds them exactly.
+        assert_fields_equal(&request, &apply(&request, &manifest));
+    }
+}
+
+/// E4M3 pages become bfloat16 pages holding their decoded values, and E4M3
+/// pages of another page size or layout holding those values quantized
+/// anew over their own pages; E4M3 pages of the same layout copy their
+/// bytes, scales included, as they are.
+#[test]
+fn e4m3_pages_convert_through_their_decoded_values() {
+    let request = kv_request((1, 16, true), (2, 64, false));
+    let manifest = assert_kv_moves(&request);
+    assert_eq!((manifest.encodes.len(), manifest.decodes.len()), (2, 0));
+
+    for (from, to) in [((1, 16), (2, 64)), ((2, 64), (1, 32)), ((2, 32), (2, 64))] {
+        let request = kv_request((from.0, from.1, true), (to.0, to.1, true));
+        let manifest = assert_kv_moves(&request);
+        assert!(!manifest.encodes.is_empty() && !manifest.decodes.is_empty());
+    }
+
+    let request = kv_request((2, 32, true), (2, 32, true));
+    let manifest = assert_kv_moves(&request);
+    assert!(manifest.stagings.is_empty());
+    let source = image(&request.source);
+    let applied = apply(&request, &manifest);
+    for rank in 0..2 {
+        for plane in 0..2 {
+            let bytes = request.target.ranks[rank].storages[plane].layout.fields[0].bytes();
+            let bytes = bytes.start as usize..bytes.end as usize;
+            assert_eq!(
+                applied[rank][plane][bytes.clone()],
+                source[rank][plane][bytes]
+            );
+        }
+    }
+}
+
+/// The bound copies of a change of page size and heads land in each target
+/// page at its address in its allocation, reading each source page at its
+/// own: executed on the allocations' bytes with the conversions and fills,
+/// the target's pages read back through its page table hold the request's
+/// values.
+#[test]
+fn paged_copies_bind_to_each_page_s_address() {
+    for e4m3 in [false, true] {
+        let request = kv_request((2, 64, e4m3), (1, 32, e4m3));
+        let manifest = Manifest::compute(&request).unwrap();
+
+        // Every allocation's bytes, the source's written through its pages.
+        let mut memory: BTreeMap<Key, Vec<u8>> = BTreeMap::new();
+        let through = |storage: &Storage, offset: u64| -> (Key, usize) {
+            let chunk = storage
+                .chunks
+                .iter()
+                .find(|chunk| chunk.offset <= offset && offset < chunk.offset + chunk.length)
+                .unwrap();
+            (
+                chunk.key,
+                (chunk.storage_offset + offset - chunk.offset) as usize,
+            )
+        };
+        for (epoch, written) in [(&request.source, true), (&request.target, false)] {
+            let images = image(epoch);
+            for (rank, held) in epoch.ranks.iter().enumerate() {
+                for (storage, held) in held.storages.iter().enumerate() {
+                    let field = held.layout.fields[0].bytes();
+                    for offset in field {
+                        let (key, at) = through(held, offset);
+                        let bytes = memory.entry(key).or_default();
+                        if bytes.len() <= at {
+                            bytes.resize(at + 1, 0xCD);
+                        }
+                        if written {
+                            bytes[at] = images[rank][storage][offset as usize];
+                        }
+                    }
+                }
+            }
+        }
+
+        // Conversions run on the staging spaces, around the bound copies.
+        let mut stagings: Vec<Vec<u8>> = manifest
+            .stagings
+            .iter()
+            .map(|staging| vec![0xEF; staging.bytes as usize])
+            .collect();
+        let read_field = |memory: &BTreeMap<Key, Vec<u8>>, storage: &Storage| -> Vec<u8> {
+            storage.layout.fields[0]
+                .bytes()
+                .map(|offset| {
+                    let (key, at) = through(storage, offset);
+                    memory[&key][at]
+                })
+                .collect()
+        };
+        for conversion in &manifest.encodes {
+            let staging = &manifest.stagings[conversion.staging as usize];
+            let storage = &request.source.ranks[staging.rank as usize].storages
+                [conversion.fields[0].storage as usize];
+            let field = &storage.layout.fields[0];
+            let canonical = decode(field, &read_field(&memory, storage));
+            stagings[conversion.staging as usize][..canonical.len()].copy_from_slice(&canonical);
+        }
+        let region = |memory: &mut BTreeMap<Key, Vec<u8>>, region: &Region| -> Option<Key> {
+            let Region::Tensor { key, .. } = region else {
+                panic!("a local span names a tensor");
+            };
+            memory.contains_key(key).then_some(*key)
+        };
+        for span in manifest.bind(&request, &request.source).spans() {
+            let span = span.unwrap();
+            for row in 0..span.rows {
+                let from = (span.source_offset + row * span.source_pitch) as usize;
+                let into = (span.destination_offset + row * span.destination_pitch) as usize;
+                let length = span.bytes as usize;
+                let staging_of = |region: &Region| {
+                    manifest
+                        .stagings
+                        .iter()
+                        .enumerate()
+                        .find(|(index, _)| {
+                            matches!(region, Region::Tensor { key, .. }
+                                if *key == manifest.staging_key(*index as u32))
+                        })
+                        .map(|(index, _)| index)
+                };
+                let bytes = match (region(&mut memory, &span.source), staging_of(&span.source)) {
+                    (Some(key), _) => memory[&key][from..from + length].to_vec(),
+                    (None, Some(staging)) => stagings[staging][from..from + length].to_vec(),
+                    _ => panic!("a span reads neither an allocation nor a staging space"),
+                };
+                match (
+                    region(&mut memory, &span.destination),
+                    staging_of(&span.destination),
+                ) {
+                    (Some(key), _) => {
+                        memory.get_mut(&key).unwrap()[into..into + length].copy_from_slice(&bytes);
+                    }
+                    (None, Some(staging)) => {
+                        stagings[staging][into..into + length].copy_from_slice(&bytes);
+                    }
+                    _ => panic!("a span writes neither an allocation nor a staging space"),
+                }
+            }
+        }
+        for conversion in &manifest.decodes {
+            let staging = &manifest.stagings[conversion.staging as usize];
+            let storage = &request.target.ranks[staging.rank as usize].storages
+                [conversion.fields[0].storage as usize];
+            let field = &storage.layout.fields[0];
+            let Encoding::Encoded {
+                canonical: Some(canonical),
+                ..
+            } = &field.encoding
+            else {
+                panic!("a decode converts an encoded field");
+            };
+            let length = canonical.bytes();
+            let stored = encode(
+                field,
+                &stagings[conversion.staging as usize][length.start as usize..length.end as usize],
+            );
+            for (offset, byte) in field.bytes().zip(stored) {
+                let (key, at) = through(storage, offset);
+                memory.get_mut(&key).unwrap()[at] = byte;
+            }
+        }
+
+        // The padding of the last pages is zeroed through the page table.
+        for fill in &manifest.fills {
+            let storage = &request.target.ranks[fill.rank as usize].storages[fill.storage as usize];
+            for row in 0..fill.rows {
+                for offset in 0..fill.length {
+                    let (key, at) = through(storage, fill.offset + row * fill.pitch + offset);
+                    memory.get_mut(&key).unwrap()[at] = 0;
+                }
+            }
+        }
+
+        let held = held_values(&request.source);
+        let value = |tensor: &str, index: &[u64], _: &str| {
+            held[&(tensor.to_owned(), index.to_vec())].clone()
+        };
+        let expected = image_of(&request.target, &value);
+        for (storage, held) in request.target.ranks[0].storages.iter().enumerate() {
+            let field = held.layout.fields[0].bytes();
+            let field = field.start as usize..field.end as usize;
+            assert_eq!(
+                read_field(&memory, held),
+                expected[0][storage][field],
+                "E4M3 {e4m3}"
+            );
+        }
+    }
 }
