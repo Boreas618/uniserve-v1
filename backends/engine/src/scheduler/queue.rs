@@ -1120,6 +1120,47 @@ impl Pair {
                     }
                 }
             }
+            (
+                runtime::Request::Take {
+                    owner,
+                    session,
+                    lent,
+                    class,
+                    at,
+                    ..
+                },
+                Completion::Taken { blocks },
+            ) => {
+                // The taken blocks lie at `at`, `at + 1`, ...: each run of them no later request
+                // took away is entered as a take of its own positions.
+                let gone = self.superseded(*owner, id.0);
+                let mut run: Option<usize> = None;
+                for index in 0..=blocks.len() {
+                    let position = at.saturating_add(u32::try_from(index).unwrap_or(u32::MAX));
+                    let kept = index < blocks.len()
+                        && !gone.iter().any(|taken| names(*taken, *class, position));
+                    match (kept, run) {
+                        (true, None) => run = Some(index),
+                        (false, Some(start)) => {
+                            run = None;
+                            let first = at.saturating_add(u32::try_from(start).unwrap_or(u32::MAX));
+                            let take = runtime::Request::Take {
+                                owner: *owner,
+                                session: *session,
+                                lent: *lent,
+                                class: *class,
+                                at: first,
+                                count: u32::try_from(index - start).unwrap_or(u32::MAX),
+                            };
+                            let taken = Completion::Taken {
+                                blocks: blocks[start..index].to_vec(),
+                            };
+                            self.give(executor, *owner, id, &take, &taken);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. }) => {
                 // An import's pages are entered whole, or not at all once a later request took
                 // any of its positions away.
@@ -1380,6 +1421,10 @@ impl Pair {
             runtime::Request::Pin { class, keys, .. } => self
                 .shape(*class)
                 .map(|shape| LIST + keys.len().saturating_mul(LIST + PAGE * shape.pages) + 4),
+            // Each taken position's block: its pages.
+            runtime::Request::Take { class, count, .. } => self
+                .shape(*class)
+                .map(|shape| LIST + (*count as usize).saturating_mul(LIST + PAGE * shape.pages)),
             // One `Place` (or `Shortage`) per item, and before them the allocator's question
             // about their pages ([`GrowBytes`]).
             runtime::Request::Grow { items, .. } => {

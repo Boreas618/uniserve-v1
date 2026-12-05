@@ -32,6 +32,7 @@ mod region;
 mod sessions;
 pub mod spec;
 mod state;
+mod take;
 mod tasks;
 mod util;
 
@@ -13382,7 +13383,14 @@ impl BufferPool {
                 Request::Instance => self.instance(queue),
                 Request::Lease { arena } => self.lease(queue, arena),
                 Request::Owners => Ok(Some(self.owners_of(queue.0))),
-                Request::Keys { session, owner } => Ok(Some(self.keys_of(queue.0, session, owner))),
+                Request::Take {
+                    owner,
+                    session,
+                    lent,
+                    class,
+                    at,
+                    count,
+                } => self.take_lent(queue, owner, session, lent, class, at, count),
                 Request::Pin {
                     owner,
                     class,
@@ -15821,57 +15829,37 @@ impl BufferPool {
         }))
     }
 
+    /// Removes positions `at..at + count` from `owner`'s table of `class` and transfers their
+    /// block references into `ghost_held`, returning the removed entries.
     #[verifier::spinoff_prover]
-    fn release(
+    fn owner_table_remove_range(
         &mut self,
-        queue: QueueId,
-        owner: OwnerId,
+        oidx: usize,
         class: u8,
         at: u32,
         count: u32,
-        after: &Stamps,
-    ) -> Taken
+    ) -> (removed: Vec<Held>)
         requires
             old(self).inv(),
+            oidx < old(self).owners.keys_spec().len(),
+            (class as usize) < old(self).owners.vals_spec()[oidx as int].tables@.len(),
+            count > 0,
+            count <= u32::MAX - at,
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
             final(self).ghost_priv@ == old(self).ghost_priv@,
             final(self).ghost_commit@ == old(self).ghost_commit@,
+            forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b)
+                == held_at(old(self).ghost_held@, b)
+                    + seq_sum(removed@, |h: Held| if h.block_id_spec() == b { 1nat } else { 0nat }),
+            forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b),
+            forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups == old(self).groups,
     {
-        let client = queue.0;
-        if let Err(c) = self.settled(client, owner) {
-            return Err(c);
-        }
-        if let Err(c) = self.class(client, class) {
-            return Err(c);
-        }
-        if let Err(c) = self.stamped(client, after) {
-            return Err(c);
-        }
-        if count == 0 || count > u32::MAX - at {
-            return Err(Cause::Position);
-        }
         let end = at + count;
-        let oidx = match self.owners_find(client, owner) {
-            Some(i) => i,
-            None => return Err(Cause::Owner),
-        };
-        if (class as usize) >= self.owners.val_at(oidx).tables.len() {
-            return Err(Cause::Position);
-        }
-        if table_count_in_range(
-            self.owners.val_at(oidx).tables[class as usize].as_slice(),
-            at,
-            end,
-        ) != count
-        {
-            return Err(Cause::Position);
-        }
-
         let ghost pre_owners = self.owners.vals_spec();
         let ghost pre_owners_map = self.owners.map_view();
         let ghost pre_owner = pre_owners[oidx as int];
@@ -15988,6 +15976,7 @@ impl BufferPool {
         proof {
             // Releasing positions only removes pins (P5).
             let okey = self.owners.keys_spec()[oidx as int];
+            let (client, owner) = okey;
             old(self).owners.lemma_map_view_at(oidx as int);
             assert(pre_owners_map[okey] == pre_owner);
             assert(self.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
@@ -16151,16 +16140,12 @@ impl BufferPool {
                                 assert(seq_sum(pre_owners, f_owner_priv_refs(b2)) == 1);
                                 assert(seq_sum(removed@, |h: Held| match h { Held::Private(id) if id == b2 => 1nat, _ => 0nat }) == 0);
                                 if (dq.0, oid) == (client, owner) && c2 == class && at <= at2 && at2 < end {
-                                    // Impossible: `pre_tbl` had `Held::Private(b2)` at `at2`, which was removed.
                                     assert(table_lookup_spec(pre_tbl, at2) == Some(Held::Private(b2)));
                                     let j = choose|j: int| 0 <= j < pre_tbl.len() && pre_tbl[j].0 == at2;
                                     assert(pre_tbl[j].1 == Held::Private(b2));
                                     lemma_seq_sum_at(pre_tbl, j, f_held_priv_refs(b2));
                                     assert(owner_table_priv_refs(new_owner.tables@[class as int]@, b2) == owner_table_priv_refs(pre_tbl, b2));
                                     assert(table_lookup_spec(new_owner.tables@[class as int]@, at2).is_none());
-                                    // `new_owner.tables[class]` cannot hold `Held::Private(b2)` at any other position either,
-                                    // since `pre_tbl` had `owner_table_priv_refs == 1` and `j` was removed, wait:
-                                    // use `table_lookup_spec` on `new_owner.tables[class]` to find a second distinct `pos2 != at2` in `pre_tbl`!
                                     let nt = new_owner.tables@[class as int]@;
                                     assert(owner_table_priv_refs(nt, b2) >= 1);
                                     if forall|m: int| 0 <= m < nt.len() ==> f_held_priv_refs(b2)(#[trigger] nt[m]) == 0 {
@@ -16191,40 +16176,13 @@ impl BufferPool {
                     }
                 };
             };
-            assert(slot_copies_wf(self.copies.map_view(), self.owners.map_view())) by {
-                assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
-                assert forall|task: (QueueId, RequestId), ci: int|
-                    self.copies.dom_spec().contains(task)
-                        && 0 <= ci < (#[trigger] self.copies.map_view()[task])@.len()
-                implies {
-                    let cp = (#[trigger] self.copies.map_view()[task]@[ci]);
-                    match cp.to {
-                        Target::Slot { owner: ow } => {
-                            &&& !cp.fill
-                            &&& forall|c2: ClientId, o2: OwnerId|
-                                #![trigger self.owners.map_view()[(c2, o2)]]
-                                self.owners.dom_spec().contains((c2, o2))
-                                    && self.owners.map_view()[(c2, o2)].slot == cp.write
-                                    ==> c2 == task.0.0 && o2 == ow
-                        }
-                        _ => true,
-                    }
-                } by {
-                    let cp = self.copies.map_view()[task]@[ci];
-                    match cp.to {
-                        Target::Slot { owner: ow } => {
-                            assert forall|c2: ClientId, o2: OwnerId|
-                                #![trigger self.owners.map_view()[(c2, o2)]]
-                                self.owners.dom_spec().contains((c2, o2))
-                                    && self.owners.map_view()[(c2, o2)].slot == cp.write
-                            implies c2 == task.0.0 && o2 == ow by {
-                                assert(pre_owners_map[(c2, o2)].slot == cp.write);
-                            };
-                        }
-                        _ => {}
-                    }
-                };
-            };
+            lemma_slot_copies_wf_same_slot(
+                self.copies.map_view(),
+                pre_owners_map,
+                self.owners.map_view(),
+                okey,
+                new_owner,
+            );
             assert(owners_priv_valid_wf(self.owners.vals_spec(), self.blocks@)) by {
                 assert forall|oi: int, cls: int, j: int|
                     0 <= oi < self.owners.vals_spec().len()
@@ -16272,6 +16230,62 @@ impl BufferPool {
                 ));
             };
         }
+        removed
+    }
+
+    #[verifier::spinoff_prover]
+    fn release(
+        &mut self,
+        queue: QueueId,
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        count: u32,
+        after: &Stamps,
+    ) -> Taken
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let client = queue.0;
+        if let Err(c) = self.settled(client, owner) {
+            return Err(c);
+        }
+        if let Err(c) = self.class(client, class) {
+            return Err(c);
+        }
+        if let Err(c) = self.stamped(client, after) {
+            return Err(c);
+        }
+        if count == 0 || count > u32::MAX - at {
+            return Err(Cause::Position);
+        }
+        let end = at + count;
+        let oidx = match self.owners_find(client, owner) {
+            Some(i) => i,
+            None => return Err(Cause::Owner),
+        };
+        if (class as usize) >= self.owners.val_at(oidx).tables.len() {
+            return Err(Cause::Position);
+        }
+        if table_count_in_range(
+            self.owners.val_at(oidx).tables[class as usize].as_slice(),
+            at,
+            end,
+        ) != count
+        {
+            return Err(Cause::Position);
+        }
+
+        let ghost pre_gh = self.ghost_held@;
+        let removed = self.owner_table_remove_range(oidx, class, at, count);
 
         let mut blocks: Vec<BlockId> = Vec::with_capacity(removed.len());
         let mut i: usize = 0;
@@ -16288,6 +16302,7 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.groups == old(self).groups,
                 0 <= i <= removed@.len(),
                 forall|b: BlockId|
                     bid_seq_count(blocks@, b)

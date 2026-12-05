@@ -1294,47 +1294,52 @@ fn running_beside() -> (Fixture, QueueId) {
     (fixture, (2, 0))
 }
 
-/// The target's continuation owner pins the running owner's committed blocks by the keys the pool
-/// states for them (`Request::Keys`).
+/// The target's continuation owner takes the lent owner's committed blocks in place by position
+/// (`Request::Take`), stopping at the uncommitted private block at position 1.
 fn adopt_in_place(fixture: &mut Fixture, target: QueueId) {
-    let keys = Request::Keys {
-        session: SERVING,
-        owner: OwnerId(1),
-    };
-    let id = fixture.submit(target, keys);
-    // The block the owner still writes (position 1) is private: no key names it.
-    assert_eq!(
-        fixture.response(id),
-        Some(Completion::Keys {
-            blocks: vec![(KV, 0, key(7))]
-        })
-    );
     let attach = Request::Attach {
         owner: OwnerId(1),
         group: GroupId(0),
     };
     fixture.submit(target, attach);
-    let pin = Request::Pin {
+    let take = Request::Take {
         owner: OwnerId(1),
+        session: SERVING,
+        lent: OwnerId(1),
         class: KV,
         at: 0,
-        keys: vec![key(7)],
+        count: 2,
     };
-    let id = fixture.submit(target, pin);
+    // While the predecessor's owner is still running (not lent), Take moves nothing.
+    let before = fixture.submit(target, take.clone());
+    assert_eq!(
+        fixture.response(before),
+        Some(Completion::Taken { blocks: Vec::new() })
+    );
+
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 100,
+        after: Vec::new(),
+    };
+    let lent = fixture.submit(QUEUE, lend);
+    assert_eq!(fixture.response(lent), Some(Completion::Done));
+
+    // Once lent, Take moves position 0 (committed) and stops at position 1 (private tail).
+    let id = fixture.submit(target, take);
     assert_eq!(
         fixture.response(id),
-        Some(Completion::Pinned {
+        Some(Completion::Taken {
             blocks: vec![vec![page(1)]],
-            host: 0
         })
     );
 }
 
-/// A continuation of the serving layout takes the running owner's committed block in place, by
-/// the key the pool states for it: the predecessor's exit frees the private block it wrote and
-/// leaves the adopted block where the continuation's tables name it.
+/// A continuation of the serving layout takes the lent owner's committed block in place, by
+/// position: the predecessor's exit frees the private block it wrote and leaves the taken block
+/// where the continuation's tables name it.
 #[test]
-fn a_block_adopted_in_place_by_its_key_stays_when_the_predecessor_exits() {
+fn a_block_taken_in_place_by_position_stays_when_the_predecessor_exits() {
     let (mut fixture, target) = running_beside();
     adopt_in_place(&mut fixture, target);
 
@@ -1366,34 +1371,29 @@ fn a_block_adopted_in_place_by_its_key_stays_when_the_predecessor_exits() {
     );
 }
 
-/// A target that fails before its update commits gives back every block it adopted in place when
-/// its session closes: the predecessor runs on intact, and once its owner lets go of its blocks
-/// the private one is free and the committed one is cached alone.
+/// A target that fails before its update commits gives back every block it took in place when
+/// its session closes: once the lend ends, the private tail is free and the committed shared block
+/// remains cached alone.
 #[test]
-fn a_target_that_fails_before_its_commit_gives_back_what_it_adopted_in_place() {
+fn a_target_that_fails_before_its_commit_gives_back_what_it_took_in_place() {
     let (mut fixture, target) = running_beside();
     adopt_in_place(&mut fixture, target);
 
     fixture.pool.close(2);
     fixture.checked();
 
-    // The predecessor's owner grows, commits and releases as before.
-    assert_eq!(fixture.allocate(1, 2, 1), [3]);
-    assert_eq!(
-        fixture.commit(1, 1, 8, Vec::new()),
-        Some(Completion::Committed)
-    );
-    assert_eq!(fixture.release(1, 2, 1, Vec::new()), Some(Completion::Done));
-    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+    // Ending the lend releases the private tail while the taken shared block stays cached.
+    assert!(fixture.pool.give_back(SERVING, OwnerId(1)));
     fixture.checked();
     let free = &fixture.free_pages[&u32::from(UNITS)];
-    assert!(free.contains(&(3 * PAGE)));
-    // Keys 7 and 8 stay cached under no owner: a new owner of the serving session pins both.
+    assert!(free.contains(&(2 * PAGE)));
+    assert!(!free.contains(&PAGE));
+    // Key 7 stays cached under no owner: a new owner of the serving session pins it.
     fixture.attach(3, GroupId(0));
     assert_eq!(
-        fixture.pin(3, 0, &[7, 8]),
+        fixture.pin(3, 0, &[7]),
         Some(Completion::Pinned {
-            blocks: vec![vec![page(1)], vec![page(2)]],
+            blocks: vec![vec![page(1)]],
             host: 0
         })
     );
@@ -1449,10 +1449,10 @@ fn a_session_of_another_encoding_neither_lists_nor_pins_a_block_written_in_the_s
     );
 }
 
-/// A session of another encoding is given no key of a running owner's committed blocks: it reads
-/// none of them in place, and its continuation imports every position.
+/// A session of another encoding takes none of a lent owner's committed blocks: it reads none of
+/// them in place, and its continuation imports every position.
 #[test]
-fn a_session_of_another_encoding_is_given_no_key_of_a_running_owner_s_blocks() {
+fn a_session_of_another_encoding_takes_no_block_of_a_lent_owner() {
     let mut fixture = paged_fixture();
     fixture.attach(1, GroupId(0));
     assert_eq!(fixture.allocate(1, 0, 1), [1]);
@@ -1460,19 +1460,38 @@ fn a_session_of_another_encoding_is_given_no_key_of_a_running_owner_s_blocks() {
         fixture.commit(1, 0, 7, Vec::new()),
         Some(Completion::Committed)
     );
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 100,
+        after: Vec::new(),
+    };
+    let lent = fixture.submit(QUEUE, lend);
+    assert_eq!(fixture.response(lent), Some(Completion::Done));
 
     let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
     layout.epoch = 2;
     layout.classes[0].encoding = [9; 32];
     fixture.pool.admit(2, &layout).unwrap();
-    let keys = Request::Keys {
-        session: SERVING,
+    let target = (2, 0);
+    fixture.submit(
+        target,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let take = Request::Take {
         owner: OwnerId(1),
+        session: SERVING,
+        lent: OwnerId(1),
+        class: KV,
+        at: 0,
+        count: 1,
     };
-    let id = fixture.submit((2, 0), keys);
+    let id = fixture.submit(target, take);
     assert_eq!(
         fixture.response(id),
-        Some(Completion::Keys { blocks: Vec::new() })
+        Some(Completion::Taken { blocks: Vec::new() })
     );
 }
 

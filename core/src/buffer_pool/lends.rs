@@ -36,7 +36,6 @@ use vstd::prelude::*;
 use crate::collections::{
     lemma_seq_sum_at, lemma_seq_sum_concat, lemma_seq_sum_push, lemma_seq_sum_update, seq_sum,
 };
-use crate::key::Key;
 use crate::storage::{
     Cause, Completion, GroupId, Lender, OwnerId, Page, RequestId, Stamps, TransportCode,
 };
@@ -665,66 +664,31 @@ impl BufferPool {
         Some((memory, blocks))
     }
 
-    /// See [`crate::storage::Request::Keys`]: for the asking session `client`, each shared block
-    /// owner `owner` of session `session` holds, by class and ascending position, with the key its
-    /// cache entry holds it under; none when `client` cannot read that owner's group in place
-    /// ([`Self::reads_in_place`]). The query changes nothing: a pin of those keys holds the
-    /// blocks it finds usable in the pinning owner's group, as any pin does.
-    pub(crate) fn keys_of(&self, client: ClientId, session: ClientId, owner: OwnerId) -> (res: Completion)
-        requires
-            self.inv(),
-    {
-        let mut blocks: Vec<(u8, u32, Key)> = Vec::new();
-        let oidx = match self.owners_find(session, owner) {
-            Some(idx) => idx,
-            None => return Completion::Keys { blocks },
-        };
-        if !self.reads_in_place(client, session, self.owners.val_at(oidx).group) {
-            return Completion::Keys { blocks };
-        }
-        let tables = &self.owners.val_at(oidx).tables;
-        let mut c: usize = 0;
-        while c < tables.len() && c < 256
-            invariant
-                self.inv(),
-                0 <= c <= tables@.len(),
-            decreases tables@.len() - c,
-        {
-            let table = &tables[c];
-            let mut k: usize = 0;
-            while k < table.len()
-                invariant
-                    self.inv(),
-                    0 <= k <= table@.len(),
-                    c < 256,
-                decreases table@.len() - k,
-            {
-                let (position, ref held) = table[k];
-                if !held.is_private() {
-                    if let Some(key) = self.block_key(held.block_id()) {
-                        blocks.push((c as u8, position, key));
-                    }
-                }
-                k = k + 1;
-            }
-            c = c + 1;
-        }
-        Completion::Keys { blocks }
-    }
-
-    /// Whether a group of `client` reads in place the blocks of group `group` of session
-    /// `session`: it addresses the same device memory, every class of `client` lies in the same
+    /// Whether group `own` of `client` reads in place the blocks of group `group` of session
+    /// `session`: both address the same device memory, every class of `client` lies in the same
     /// region in both groups, and each class has the same representation (tensors and encoding)
-    /// in both sessions. Such blocks serve `client` where they lie, so nothing copies them.
-    fn reads_in_place(&self, client: ClientId, session: u32, group: GroupId) -> bool
+    /// in both sessions.
+    pub(super) fn group_reads_in_place(
+        &self,
+        client: ClientId,
+        own: GroupId,
+        session: u32,
+        group: GroupId,
+    ) -> bool
         requires
             self.inv(),
     {
+        let ours = match self.groups_find(client, own) {
+            Some(g) => g,
+            None => return false,
+        };
         let lender = match self.groups_find(session, group) {
             Some(g) => g,
             None => return false,
         };
-        let memory = self.groups.val_at(lender).memory;
+        if self.groups.val_at(ours).memory != self.groups.val_at(lender).memory {
+            return false;
+        }
         let count: usize = match self.classes_find(client) {
             Some(c) => self.classes.val_at(c).0.len(),
             None => return false,
@@ -736,40 +700,49 @@ impl BufferPool {
         if count != theirs || count > 256 {
             return false;
         }
+        // Every class in the same region, of the same representation.
+        let mut c: usize = 0;
+        while c < count
+            invariant
+                self.inv(),
+                0 <= c <= count,
+                count <= 256,
+            decreases count - c,
+        {
+            let class = c as u8;
+            let regions = match (self.region(client, own, class), self.region(session, group, class)) {
+                (Ok(r1), Ok(r2)) => r1 == r2,
+                (Err(_), Err(_)) => true,
+                _ => false,
+            };
+            let wanted = self.representation(client, class);
+            let held = self.representation(session, class);
+            if !(regions && bytes32_eq(&wanted.0, &held.0) && bytes32_eq(&wanted.1, &held.1)) {
+                return false;
+            }
+            c = c + 1;
+        }
+        true
+    }
+
+    /// Whether a group of `client` reads in place the blocks of group `group` of session
+    /// `session`: it addresses the same device memory, every class of `client` lies in the same
+    /// region in both groups, and each class has the same representation (tensors and encoding)
+    /// in both sessions. Such blocks serve `client` where they lie, so nothing copies them.
+    fn reads_in_place(&self, client: ClientId, session: u32, group: GroupId) -> bool
+        requires
+            self.inv(),
+    {
         let mut gi: usize = 0;
         while gi < self.groups.len()
             invariant
                 self.inv(),
                 0 <= gi <= self.groups.keys_spec().len(),
-                count <= 256,
             decreases self.groups.keys_spec().len() - gi,
         {
             let (asking, own) = *self.groups.key_at(gi);
-            if asking == client && self.groups.val_at(gi).memory == memory {
-                // Every class in the same region, of the same representation.
-                let mut same = true;
-                let mut c: usize = 0;
-                while c < count && same
-                    invariant
-                        self.inv(),
-                        0 <= c <= count,
-                        count <= 256,
-                    decreases count - c,
-                {
-                    let class = c as u8;
-                    let regions = match (self.region(client, own, class), self.region(session, group, class)) {
-                        (Ok(ours), Ok(lent)) => ours == lent,
-                        (Err(_), Err(_)) => true,
-                        _ => false,
-                    };
-                    let wanted = self.representation(client, class);
-                    let held = self.representation(session, class);
-                    same = regions && bytes32_eq(&wanted.0, &held.0) && bytes32_eq(&wanted.1, &held.1);
-                    c = c + 1;
-                }
-                if same {
-                    return true;
-                }
+            if asking == client && self.group_reads_in_place(client, own, session, group) {
+                return true;
             }
             gi = gi + 1;
         }

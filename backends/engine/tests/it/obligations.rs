@@ -478,6 +478,7 @@ fn named(request: &Request) -> Option<u64> {
         Request::Grow { items, .. } => items.first().map(|(owner, _)| owner.0),
         Request::Attach { owner, .. }
         | Request::Pin { owner, .. }
+        | Request::Take { owner, .. }
         | Request::Import { owner, .. }
         | Request::Load { owner, .. }
         | Request::Clone { owner, .. } => Some(owner.0),
@@ -767,6 +768,16 @@ impl Expected {
                     owner, class, at, ..
                 },
                 Completion::Pinned { blocks, .. },
+            ) => {
+                for (index, block) in (0..).zip(blocks) {
+                    self.give(owner.0, slot, (*class, at + index, block.clone(), false));
+                }
+            }
+            (
+                Request::Take {
+                    owner, class, at, ..
+                },
+                Completion::Taken { blocks },
             ) => {
                 for (index, block) in (0..).zip(blocks) {
                     self.give(owner.0, slot, (*class, at + index, block.clone(), false));

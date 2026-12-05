@@ -330,10 +330,10 @@ impl Completion {
                 record.push(28);
                 push_owner_runs(record, runs.as_slice());
             }
-            Self::Keys { blocks } => {
+            Self::Taken { blocks } => {
                 push_u64_le(record, id.0);
-                record.push(29);
-                push_key_entries(record, blocks.as_slice());
+                record.push(31);
+                push_blocks(record, blocks.as_slice());
             }
         }
     }
@@ -834,20 +834,24 @@ impl Completion {
             }
             Self::Owners { runs }
         } else if tag == 29 {
-            let ghost rem = reader.rem();
-            let blocks = read_key_entries(&mut reader)?;
-            proof {
-                assert(spec_u64_to_le_bytes(id.0) + seq![tag] + rem
-                    =~= spec_encode_completion(id, Self::Keys { blocks }) + reader.rem());
-            }
-            Self::Keys { blocks }
+            return Err(wire_err(
+                "completion variant 29 is of no version this build speaks",
+            ));
         } else if tag == 30 {
             Self::decode_fixed(Ghost(id), &mut reader)?
+        } else if tag == 31 {
+            let ghost rem = reader.rem();
+            let blocks = read_blocks(&mut reader)?;
+            proof {
+                assert(spec_u64_to_le_bytes(id.0) + seq![tag] + rem
+                    =~= spec_encode_completion(id, Self::Taken { blocks }) + reader.rem());
+            }
+            Self::Taken { blocks }
         } else {
             return Err(wire_err_u8(
                 "completion variant ",
                 tag,
-                " is of no version this build speaks (16 to 17)",
+                " is of no version this build speaks (16 to 18)",
             ));
         };
         reader.end()?;

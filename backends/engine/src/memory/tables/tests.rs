@@ -175,6 +175,50 @@ fn pinned_and_committed_entries_are_read_only() {
     assert!(changes.iter().all(|change| !change.writable));
 }
 
+/// A taken block enters the table read-only without resetting its pages, and `Taken` stating more
+/// blocks than asked is rejected.
+#[test]
+fn taken_entries_are_read_only_and_bounded_by_count() {
+    let mut tables = tables();
+    attach(&mut tables, 1, 3);
+
+    let take = Request::Take {
+        owner: OwnerId(1),
+        session: 1,
+        lent: OwnerId(9),
+        class: KV,
+        at: 0,
+        count: 2,
+    };
+    let taken = Completion::Taken {
+        blocks: vec![kv_block(ARENA, 1 << 20), kv_block(ARENA, 2 << 20)],
+    };
+    tables.map(3, RequestId(2), Some(&take), &taken).unwrap();
+    assert!(!tables.writable(3, KV, 0));
+    assert!(!tables.writable(3, KV, 1));
+    let changes = written(&mut tables);
+    assert_eq!(changes.len(), 2);
+    assert!(
+        changes
+            .iter()
+            .all(|change| !change.writable && !change.reset)
+    );
+
+    let too_many = Request::Take {
+        owner: OwnerId(1),
+        session: 1,
+        lent: OwnerId(9),
+        class: KV,
+        at: 2,
+        count: 1,
+    };
+    assert!(
+        tables
+            .map(3, RequestId(3), Some(&too_many), &taken)
+            .is_err()
+    );
+}
+
 /// A release and a detach take exactly the entries they name away, each a change to no entry.
 #[test]
 fn a_release_and_a_detach_remove_exactly_their_entries() {

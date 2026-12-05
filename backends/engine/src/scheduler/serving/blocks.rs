@@ -102,14 +102,14 @@ impl Scheduler {
             };
             let at = self.position(class, *index);
             let key = Key(key.digest.0);
-            // A block the owner pinned in place of its lent owner's under this key is cached
-            // under it already: it is published as it lies, as a commit answered `Duplicate`
-            // would be. The pool takes no commit of a block the owner holds by a pin.
-            let pinned = self
+            // A block the owner took in place from its lent owner was committed on the predecessor
+            // already: it is published as it lies, as a commit answered `Duplicate` would be. The
+            // pool takes no commit of a block the owner holds shared.
+            let taken = self
                 .in_place
                 .get_mut(&owner)
-                .and_then(|pinned| pinned.remove(&(class, at)));
-            if tail.is_none() && pinned == Some(key) {
+                .is_some_and(|taken| taken.remove(&(class, at)));
+            if tail.is_none() && taken {
                 let identity = self.blocks.identity(key, class);
                 blocks.push((owner, class, at, key, Some(Some(identity))));
                 continue;
@@ -971,7 +971,7 @@ impl Scheduler {
         };
         let trace = entry.input.trace;
         // A lend of this pool is adopted in place first: the import then names only what the
-        // pins did not hold. A continuation that took a pre-copy holder holds its positions
+        // takes did not hold. A continuation that took a pre-copy holder holds its positions
         // already, and its lent blocks lie in another layout.
         if self.lent_here(&lend) && !self.adopted.contains_key(&owner) {
             self.adopt_in_place(owner, &lend, import);

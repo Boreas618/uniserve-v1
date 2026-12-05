@@ -427,10 +427,12 @@ impl Scheduler {
                 || !(caching || input.is_migrated())
                 || input.sampling.prompt_logprobs_requested()
                 || self.bounded(home)
-                // A continuation that took a holder starts from position 0: the holder's copies
-                // are its own positions, which its import omits, and no cached block is mapped
-                // over them.
-                || adopted,
+                // A continuation of a lend of this pool (whether it took a pre-copy holder or
+                // will take its lent owner's committed blocks in place by position) starts from
+                // position 0 without reading the prefix cache, so no stale catalogue entry is
+                // mapped over its own lent positions.
+                || adopted
+                || input.lend.as_ref().is_some_and(|lend| self.lent_here(lend)),
             // A request whose policy writes no cache, or one admitted while the deployment
             // caches no prefixes, publishes nothing it commits.
             no_write: !entry.writes,

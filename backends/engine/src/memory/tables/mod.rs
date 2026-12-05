@@ -630,6 +630,40 @@ impl BlockTables {
                 Ok(())
             }
 
+            (
+                Request::Take {
+                    owner,
+                    class,
+                    at,
+                    count,
+                    ..
+                },
+                Completion::Taken { blocks },
+            ) => {
+                // The leading positions taken from the lent owner, a block each with every page it
+                // holds.
+                if blocks.len() > *count as usize {
+                    return Err(Error::Invalid(format!(
+                        "`Taken` states {} blocks for {count} positions",
+                        blocks.len()
+                    )));
+                }
+
+                let mut entries = Vec::new();
+                for (index, block) in blocks.iter().enumerate() {
+                    self.check_block(*class, block)?;
+                    let reached = self.reached(block)?;
+                    if !reached.is_empty() {
+                        entries.push((*class, position(*at, index)?, reached, false));
+                    }
+                }
+
+                self.check_held(*owner, slot)?;
+                self.check_vacant(slot, &entries)?;
+                self.put(*owner, slot, entries, Origin::Held);
+                Ok(())
+            }
+
             (Request::Import { owner, tables, .. }, Completion::Imported { pages }) => {
                 // The pages of each block, in the order of the import's tables and their
                 // positions.
@@ -784,6 +818,7 @@ impl BlockTables {
                 Completion::Attached { .. }
                 | Completion::Place { .. }
                 | Completion::Pinned { .. }
+                | Completion::Taken { .. }
                 | Completion::Imported { .. }
                 | Completion::Copy { .. }
                 | Completion::Cloned

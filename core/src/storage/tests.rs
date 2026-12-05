@@ -98,6 +98,14 @@ fn arena_records_round_trip() {
             arena: 3,
             bytes: 8_523_776_000,
         },
+        Request::Take {
+            owner: OwnerId(4),
+            session: 2,
+            lent: OwnerId(9),
+            class: 1,
+            at: 0,
+            count: 5,
+        },
     ];
     for request in requests {
         let mut buf = Vec::new();
@@ -159,6 +167,10 @@ fn arena_records_round_trip() {
         },
         Completion::Shortage { owner: None },
         Completion::Resized { bytes: 1 << 33 },
+        Completion::Taken {
+            blocks: vec![vec![page], vec![page, page]],
+        },
+        Completion::Taken { blocks: Vec::new() },
     ];
     for completion in completions {
         let mut buf = Vec::new();
@@ -168,4 +180,15 @@ fn arena_records_round_trip() {
             (RequestId(0), completion)
         );
     }
+
+    // Retired Keys tags (request 27, completion 29) are rejected as unspoken.
+    let mut retired_req = Vec::new();
+    retired_req.extend_from_slice(&1u64.to_le_bytes());
+    retired_req.push(27);
+    assert!(Request::decode(&retired_req).is_err());
+
+    let mut retired_comp = Vec::new();
+    retired_comp.extend_from_slice(&1u64.to_le_bytes());
+    retired_comp.push(29);
+    assert!(Completion::decode(&retired_comp).is_err());
 }

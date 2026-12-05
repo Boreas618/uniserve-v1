@@ -812,7 +812,7 @@ mod link_tests {
             ordinal: 0,
         };
         let open = Open {
-            oldest: VERSIONS.oldest(),
+            oldest: VERSIONS.newest(),
             newest: Some(VERSIONS.newest()),
             epoch: 1,
             trial: false,

@@ -371,6 +371,7 @@ pub(super) fn owner_of(request: &runtime::Request) -> Option<OwnerId> {
         runtime::Request::Attach { owner, .. }
         | runtime::Request::Detach { owner, .. }
         | runtime::Request::Pin { owner, .. }
+        | runtime::Request::Take { owner, .. }
         | runtime::Request::Release { owner, .. }
         | runtime::Request::Commit { owner, .. }
         | runtime::Request::Clone { owner, .. }

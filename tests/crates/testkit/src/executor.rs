@@ -735,6 +735,16 @@ impl State {
                 let entries = entries.map(|(pages, at)| (*class, at, pages.clone(), false));
                 Some((*owner, id, entries.collect()))
             }
+            (
+                Request::Take {
+                    owner, class, at, ..
+                },
+                Completion::Taken { blocks },
+            ) => {
+                let entries = blocks.iter().zip(*at..);
+                let entries = entries.map(|(pages, at)| (*class, at, pages.clone(), false));
+                Some((*owner, id, entries.collect()))
+            }
             // The crossing's pages, read-only: the block is valid in the group's memories.
             (
                 Request::Replicate {
@@ -1090,6 +1100,42 @@ fn part_of(given: (&Request, &Completion), responded: (&Request, &Completion)) -
                 && end <= pinned.len()
                 && asked.get(start..end) == Some(keys.as_slice())
                 && pinned.get(start..end) == Some(blocks.as_slice())
+        }
+        (
+            (
+                Request::Take {
+                    owner,
+                    session,
+                    lent,
+                    class,
+                    at,
+                    count,
+                },
+                Completion::Taken { blocks },
+            ),
+            (
+                Request::Take {
+                    owner: of,
+                    session: of_session,
+                    lent: of_lent,
+                    class: of_class,
+                    at: from,
+                    ..
+                },
+                Completion::Taken { blocks: taken },
+            ),
+        ) => {
+            let Some(start) = at.checked_sub(*from).map(|start| start as usize) else {
+                return false;
+            };
+            let end = start + (*count as usize);
+            owner == of
+                && session == of_session
+                && lent == of_lent
+                && class == of_class
+                && *count as usize == blocks.len()
+                && end <= taken.len()
+                && taken.get(start..end) == Some(blocks.as_slice())
         }
         _ => false,
     }

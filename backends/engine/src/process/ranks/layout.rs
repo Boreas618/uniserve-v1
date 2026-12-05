@@ -368,7 +368,7 @@ pub fn text_layout(
         u8::try_from(classes.len() - 1).context("more classes than a session numbers")?;
 
     Ok(Open {
-        oldest: VERSIONS.oldest(),
+        oldest: VERSIONS.newest(),
         newest: Some(VERSIONS.newest()),
         epoch: launch.epoch,
         trial: false,
