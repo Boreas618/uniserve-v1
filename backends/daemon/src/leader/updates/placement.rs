@@ -34,10 +34,12 @@ use crate::config::Config;
 use crate::engine::control::EngineControl;
 use crate::updates::UpdateError;
 
-/// How long the leader waits for every host's description of a target: a description opens the
-/// target's model on the meta device for each of the host's ranks and reads the host's weights
-/// manifests, without any device memory or checkpoint read.
-const DESCRIBE_BOUND: Duration = Duration::from_secs(600);
+/// How long the leader waits for every host's description of a target: the bound each node
+/// holds its description's process to ([`crate::supervision::describe::BOUND`]), and a margin for
+/// the node's reply, so an overrunning description is refused with the node's own reason and
+/// its process already ended.
+const DESCRIBE_BOUND: Duration =
+    crate::supervision::describe::BOUND.saturating_add(Duration::from_secs(30));
 
 /// Whether `target` states the devices its ranks run on (a worker-group layout, a device kind
 /// other than CUDA, or an order of CUDA devices): such ranks run where they are stated, and the
