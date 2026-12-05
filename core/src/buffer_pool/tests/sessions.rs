@@ -1279,6 +1279,126 @@ fn the_lessee_moves_no_page_another_session_pinned() {
     assert_eq!((moved, refused), (vec![(QUEUE, page(2))], 1));
 }
 
+/// The serving session's running owner, two blocks long, the first committed under key 7, and a
+/// target of the same layout admitted beside it, as at an epoch update's switch.
+fn running_beside() -> (Fixture, QueueId) {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    assert_eq!(fixture.allocate(1, 1, 1), [2]);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    (fixture, (2, 0))
+}
+
+/// The target's continuation owner pins the running owner's committed blocks by the keys the pool
+/// states for them (`Request::Keys`).
+fn adopt_in_place(fixture: &mut Fixture, target: QueueId) {
+    let keys = Request::Keys {
+        session: SERVING,
+        owner: OwnerId(1),
+    };
+    let id = fixture.submit(target, keys);
+    // The block the owner still writes (position 1) is private: no key names it.
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Keys {
+            blocks: vec![(KV, 0, key(7))]
+        })
+    );
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.submit(target, attach);
+    let pin = Request::Pin {
+        owner: OwnerId(1),
+        class: KV,
+        at: 0,
+        keys: vec![key(7)],
+    };
+    let id = fixture.submit(target, pin);
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Pinned {
+            blocks: vec![vec![page(1)]],
+            host: 0
+        })
+    );
+}
+
+/// A continuation of the serving layout takes the running owner's committed block in place, by
+/// the key the pool states for it: the predecessor's exit frees the private block it wrote and
+/// leaves the adopted block where the continuation's tables name it.
+#[test]
+fn a_block_adopted_in_place_by_its_key_stays_when_the_predecessor_exits() {
+    let (mut fixture, target) = running_beside();
+    adopt_in_place(&mut fixture, target);
+
+    fixture.pool.close(SERVING);
+    fixture.checked();
+    let free = &fixture.free_pages[&u32::from(UNITS)];
+    assert!(free.contains(&(2 * PAGE)));
+    assert!(!free.contains(&PAGE));
+
+    // The block is where the continuation reads it: another of its owners pins the same page.
+    let attach = Request::Attach {
+        owner: OwnerId(2),
+        group: GroupId(0),
+    };
+    fixture.submit(target, attach);
+    let pin = Request::Pin {
+        owner: OwnerId(2),
+        class: KV,
+        at: 0,
+        keys: vec![key(7)],
+    };
+    let id = fixture.submit(target, pin);
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Pinned {
+            blocks: vec![vec![page(1)]],
+            host: 0
+        })
+    );
+}
+
+/// A target that fails before its update commits gives back every block it adopted in place when
+/// its session closes: the predecessor runs on intact, and once its owner lets go of its blocks
+/// the private one is free and the committed one is cached alone.
+#[test]
+fn a_target_that_fails_before_its_commit_gives_back_what_it_adopted_in_place() {
+    let (mut fixture, target) = running_beside();
+    adopt_in_place(&mut fixture, target);
+
+    fixture.pool.close(2);
+    fixture.checked();
+
+    // The predecessor's owner grows, commits and releases as before.
+    assert_eq!(fixture.allocate(1, 2, 1), [3]);
+    assert_eq!(
+        fixture.commit(1, 1, 8, Vec::new()),
+        Some(Completion::Committed)
+    );
+    assert_eq!(fixture.release(1, 2, 1, Vec::new()), Some(Completion::Done));
+    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+    fixture.checked();
+    let free = &fixture.free_pages[&u32::from(UNITS)];
+    assert!(free.contains(&(3 * PAGE)));
+    // Keys 7 and 8 stay cached under no owner: a new owner of the serving session pins both.
+    fixture.attach(3, GroupId(0));
+    assert_eq!(
+        fixture.pin(3, 0, &[7, 8]),
+        Some(Completion::Pinned {
+            blocks: vec![vec![page(1)], vec![page(2)]],
+            host: 0
+        })
+    );
+}
+
 /// A session whose class holds the same content in another encoding (an update that changes only
 /// the cache's element type, whose block keys are equal) neither lists nor pins the block the
 /// serving session's encoding wrote: its kernels would read those bytes as its own layout.
@@ -1326,6 +1446,33 @@ fn a_session_of_another_encoding_neither_lists_nor_pins_a_block_written_in_the_s
             blocks: Vec::new(),
             host: 0
         })
+    );
+}
+
+/// A session of another encoding is given no key of a running owner's committed blocks: it reads
+/// none of them in place, and its continuation imports every position.
+#[test]
+fn a_session_of_another_encoding_is_given_no_key_of_a_running_owner_s_blocks() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+
+    let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    layout.epoch = 2;
+    layout.classes[0].encoding = [9; 32];
+    fixture.pool.admit(2, &layout).unwrap();
+    let keys = Request::Keys {
+        session: SERVING,
+        owner: OwnerId(1),
+    };
+    let id = fixture.submit((2, 0), keys);
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Keys { blocks: Vec::new() })
     );
 }
 
