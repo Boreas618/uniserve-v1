@@ -64,11 +64,14 @@ pub(crate) fn describe(describing: &Describing) -> Result<Description> {
         seconds: vec![vec![0.0; devices.len()]; rows],
         devices,
     };
-    let sources = retained.and_then(|retained| retained.sources(&plan.fingerprints));
+    let sources = retained
+        .as_ref()
+        .and_then(|retained| retained.sources(&plan.fingerprints));
     phases.ended("sources");
     let Some(sources) = sources else {
         tracing::info!("no epoch of this host retains weights the target reads");
         phases.log(began, &read_phases);
+        release((retained, plan.ranks, plan.fingerprints));
         return Ok(unplaced(plan.devices));
     };
 
@@ -101,8 +104,10 @@ pub(crate) fn describe(describing: &Describing) -> Result<Description> {
         task_ns: sources.task_ns,
     };
     let costs = Manifest::costs(&request)
-        .map_err(|error| anyhow!("the costs of placing the target's ranks: {error}"))?;
+        .map_err(|error| anyhow!("the costs of placing the target's ranks: {error}"));
     phases.ended("costs");
+    release((retained, request, plan.fingerprints));
+    let costs = costs?;
     phases.log(began, &read_phases);
     tracing::info!(
         devices = ?plan.devices,
@@ -114,6 +119,21 @@ pub(crate) fn describe(describing: &Describing) -> Result<Description> {
         local: costs.local,
         seconds: costs.seconds,
     })
+}
+
+/// Frees `working`, a description's working state, on a thread of its own. It holds every field
+/// of the host's retained weights and of the target's (millions of strings for a checkpoint of
+/// one module an expert), and freeing them takes longer than computing the costs from them; the
+/// description waits for none of it, so it is returned at once, and a description's process
+/// ends once its output is written, whether the thread has ended or not.
+fn release<T: Send + 'static>(working: T) {
+    let freeing = std::thread::Builder::new()
+        .name("describe-free".to_owned())
+        .spawn(move || drop(working));
+    // Without a thread, the state is freed here, as it would be had it never been handed over.
+    if let Err(error) = freeing {
+        tracing::debug!(%error, "freeing a description's working state in place");
+    }
 }
 
 /// The target's ranks on this host as a description needs them: each rank's GPU in rank order,
