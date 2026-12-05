@@ -1114,6 +1114,48 @@ pub(super) fn grow_regions(
 /// region's number, with the channel its reply, the units the region reached, comes on.
 pub(super) type Resizing = Vec<(usize, u8, Receiver<u32>)>;
 
+/// The unshared device KV regions of scheduler `scheduler` and the units each already maps:
+/// regions whose segment tables hold segments created solely by `epoch` (never segments of an
+/// earlier epoch, so a region shared with a serving predecessor is untouched before promotion).
+/// Used to resize a target of another layout's own arenas to their granted segments before
+/// [`crate::scheduler::Scheduler::precopy`].
+pub(super) fn unshared_kv_units(
+    open: &Open,
+    opened: &Opened,
+    scheduler: usize,
+    epoch: u64,
+) -> Vec<(u8, u32)> {
+    let kv = kv_regions(open);
+    let mut targets = Vec::new();
+    for (used, number) in scheduler_regions(open, opened) {
+        if used != scheduler {
+            continue;
+        }
+        let Ok(index) = index_of(opened, number) else {
+            continue;
+        };
+        if !kv.contains(&index) {
+            continue;
+        }
+        let Some(stated) = open.regions.get(index) else {
+            continue;
+        };
+        let Some(segments) = opened.segments.get(index) else {
+            continue;
+        };
+        if segments.is_empty() || segments.iter().any(|(segment, ..)| segment.epoch != epoch) {
+            continue;
+        }
+        let numbered = stated.limit.saturating_sub(stated.reserved);
+        let mapped = mapped_units(stated.reserved, Some(segments));
+        let units = stated.units.min(numbered).min(mapped);
+        if units > 0 {
+            targets.push((number, units));
+        }
+    }
+    targets
+}
+
 /// Sends every scheduler the resizes of its regions [`grow_regions`] states, and returns the
 /// replies owed without waiting for any. A scheduler takes its messages in order: what it is sent
 /// after a resize (a `Resume`) finds the resize and the ledger's lease it takes submitted to its
