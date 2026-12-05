@@ -33,6 +33,15 @@
 //! empty until they ended, so no page is the source of one move while it is the destination of
 //! another.
 //!
+//! The base refuses to move a page whose block another engine's tables name as well (every page
+//! live when the arena's lease passed to this engine, a page another session pins, a page a step
+//! of an engine without the lease placed), and states those pages fixed before any call that
+//! follows ([`Allocator::fix`]). A run that holds a fixed page is no window's or compaction's to
+//! empty, and `room` counts for a compaction only the runs that hold none, so no move the
+//! allocator chooses is refused and no room it counts waits on one. A page is fixed until the
+//! base releases it or gives it up, and a run counts its fixed pages, so a run whose last fixed
+//! page left is a compaction's again.
+//!
 //! Each arena of the host (a GPU's, the host's) has cells of its own. An optional page that
 //! copies bytes held elsewhere (a host copy of a device page, a prefetch) is always kept; one a
 //! step computes (a recurrent state's copy) is kept every `interval` positions and at the
@@ -170,6 +179,14 @@ struct Run {
     /// The moves in flight whose destination is one of its slots: while any is, the run is no
     /// migration's to empty, so a page never moves again before its last move ended.
     arriving: u32,
+    /// Bit `slot % 64` of word `slot / 64` is set while the slot holds a page the base states
+    /// fixed ([`Allocator::fix`]): a page that holds it never moves, so neither do the run's
+    /// other pages to empty its cells.
+    fixed_slots: Vec<u64>,
+    /// The slots of `fixed_slots` set: while any is, the run is no window's or compaction's to
+    /// empty, and its class does not count it among the runs a compaction may empty
+    /// ([`Class::movable`]).
+    fixed: u32,
     /// The moves in flight out of the run (while it is closed) or into it (while moves arrive),
     /// by the slot here and the first byte of the move's other end: a closed run takes no move's
     /// destination and an arriving run is no window's to empty, so one run holds one kind. The
@@ -191,6 +208,8 @@ impl Run {
             slots,
             used: vec![0; (slots as usize).div_ceil(64)],
             live: 0,
+            fixed_slots: vec![0; (slots as usize).div_ceil(64)],
+            fixed: 0,
             closing: 0,
             arriving: 0,
             moves: Vec::new(),
@@ -219,6 +238,27 @@ impl Run {
             *word &= !bit;
             self.live -= 1;
         }
+    }
+
+    fn is_fixed(&self, slot: u32) -> bool {
+        self.fixed_slots[(slot / 64) as usize] >> (slot % 64) & 1 == 1
+    }
+
+    /// Marks the page at `slot` as fixed, or as movable again; returns whether that changed it.
+    fn set_fixed(&mut self, slot: u32, fixed: bool) -> bool {
+        if self.is_fixed(slot) == fixed {
+            return false;
+        }
+        let word = &mut self.fixed_slots[(slot / 64) as usize];
+        let bit = 1u64 << (slot % 64);
+        if fixed {
+            *word |= bit;
+            self.fixed += 1;
+        } else {
+            *word &= !bit;
+            self.fixed -= 1;
+        }
+        true
     }
 
     /// The lowest slot that holds no page.
@@ -517,19 +557,23 @@ struct Class {
     open: Open,
     /// The vacant slots of all the open runs ([`Mirror::counted`]).
     vacant: u64,
+    /// The runs among those counted ([`Mirror::counted`]) that hold no fixed page
+    /// ([`Run::fixed`]): the most a compaction may empty, whatever the vacant slots.
+    movable: u64,
 }
 
 impl Class {
     /// The one-cell runs of the class a compaction can empty: each run emptied gives its live
     /// pages to vacant slots of other runs and takes its own vacant slots out of the class's, so
     /// it costs the class a run's slots whatever its live pages, and the class gives as many
-    /// runs as its vacant slots fill. No run is empty, so the class has more runs than that.
+    /// runs as its vacant slots fill, of the runs that hold no fixed page. A fixed page's run
+    /// keeps its vacant slots among the class's: a moved page may take them.
     fn compactable(&self) -> u64 {
         if self.span != 1 {
             return 0;
         }
 
-        self.vacant / u64::from(self.slots.max(1))
+        (self.vacant / u64::from(self.slots.max(1))).min(self.movable)
     }
 }
 
@@ -546,6 +590,9 @@ struct Promised {
     /// Vacant slots counted, by slot size and page bytes: taken by new pages of the size, or by
     /// the live pages a compaction counted for another size moves in.
     vacant: Vec<((u64, u64), u64)>,
+    /// Runs a compaction counted for a size as emptied, by the slot size and page bytes of the
+    /// class they belong to: no other size counts them again ([`Class::movable`]).
+    emptied: Vec<((u64, u64), u64)>,
 }
 
 impl Promised {
@@ -557,13 +604,25 @@ impl Promised {
     }
 
     fn take_vacant(&mut self, size: u64, bytes: u64, slots: u64) {
-        match self
-            .vacant
-            .iter_mut()
+        Self::take(&mut self.vacant, size, bytes, slots);
+    }
+
+    fn emptied(&self, size: u64, bytes: u64) -> u64 {
+        self.emptied
+            .iter()
             .find(|(class, _)| *class == (size, bytes))
-        {
-            Some((_, taken)) => *taken = taken.saturating_add(slots),
-            None => self.vacant.push(((size, bytes), slots)),
+            .map_or(0, |&(_, runs)| runs)
+    }
+
+    fn take_emptied(&mut self, size: u64, bytes: u64, runs: u64) {
+        Self::take(&mut self.emptied, size, bytes, runs);
+    }
+
+    /// Adds `count` to the entry of class `(size, bytes)` in `counts`.
+    fn take(counts: &mut Vec<((u64, u64), u64)>, size: u64, bytes: u64, count: u64) {
+        match counts.iter_mut().find(|(class, _)| *class == (size, bytes)) {
+            Some((_, taken)) => *taken = taken.saturating_add(count),
+            None => counts.push(((size, bytes), count)),
         }
     }
 }
@@ -809,8 +868,9 @@ impl Mirror {
             );
         }
 
-        // Cells a compaction makes: those of closed runs, then runs of other one-cell sizes
-        // whose live pages the vacant slots of their size no answer counted yet take.
+        // Cells a compaction makes: those of closed runs, then runs of other one-cell sizes that
+        // hold no fixed page, whose live pages the vacant slots of their size no answer counted
+        // yet take.
         let mut lacking = (enough - now).div_ceil(slots);
         let closing = (self.closing as u64)
             .saturating_sub(promised.closing)
@@ -829,8 +889,12 @@ impl Mirror {
             let left = class
                 .vacant
                 .saturating_sub(promised.vacant(class.size, class.bytes));
-            let cells = (left / run).min(lacking);
+            let movable = class
+                .movable
+                .saturating_sub(promised.emptied(class.size, class.bytes));
+            let cells = (left / run).min(movable).min(lacking);
             promised.take_vacant(class.size, class.bytes, cells * run);
+            promised.take_emptied(class.size, class.bytes, cells);
             compacted += cells;
             lacking -= cells;
         }
@@ -901,6 +965,7 @@ impl Mirror {
                     slots: (span as u64 * self.unit / size) as u32,
                     open: Open::new(self.cells.len()),
                     vacant: 0,
+                    movable: 0,
                 });
                 self.classes.len() - 1
             }
@@ -908,6 +973,7 @@ impl Mirror {
         let run = Run::new(size, bytes, span, class, self.unit);
         if head + span <= self.end {
             self.classes[class].vacant += u64::from(run.slots);
+            self.classes[class].movable += 1;
         }
         self.cells[head] = Cell::Head(run);
         self.set_free(head, false);
@@ -924,9 +990,13 @@ impl Mirror {
             run.closing, 0,
             "a closed run holds the sources of its moves"
         );
-        let (span, class, vacant) = (run.span, run.class, run.slots - run.live);
+        let (span, class, vacant, movable) =
+            (run.span, run.class, run.slots - run.live, run.fixed == 0);
         if self.counted(head) {
             self.classes[class].vacant -= u64::from(vacant);
+            if movable {
+                self.classes[class].movable -= 1;
+            }
         }
         for index in head..head + span {
             self.cells[index] = Cell::Free;
@@ -1064,7 +1134,7 @@ impl Mirror {
     /// The pages of the runs inside `window`, as the base holds them, each with the bytes of its
     /// slot; `None` when a run crosses its edge, or a held page keeps a cell of it, so the window
     /// cannot be emptied by moving whole pages out, or a run of it is closed, whose pages move
-    /// already.
+    /// already, or holds a fixed page, which the base refuses to move.
     fn pages_in(&self, window: &Range<usize>) -> Option<Vec<(Page, u64)>> {
         let mut pages = Vec::new();
         for index in window.clone() {
@@ -1078,7 +1148,7 @@ impl Mirror {
                 return None;
             }
             if let Cell::Head(run) = &self.cells[index] {
-                if run.closing > 0 || run.arriving > 0 {
+                if run.closing > 0 || run.arriving > 0 || run.fixed > 0 {
                     return None;
                 }
                 pages.extend(run.pages().map(|slot| {
@@ -1097,10 +1167,10 @@ impl Mirror {
 
     /// Whether the pages of `window` all find a slot of their size outside it, when that can be
     /// told without a trial: `None` when a run crosses the window's edge, a held page keeps a
-    /// cell of it or a run of it is closed (the window cannot be emptied, as [`Self::pages_in`]
-    /// states); `Some(None)` when only a trial tells (pages of more than [`FITS_SIZES`] sizes, or
-    /// new runs of more than one span that the free cells outside could each hold apart but not
-    /// together).
+    /// cell of it, or a run of it is closed or holds a fixed page (the window cannot be emptied,
+    /// as [`Self::pages_in`] states); `Some(None)` when only a trial tells (pages of more than
+    /// [`FITS_SIZES`] sizes, or new runs of more than one span that the free cells outside could
+    /// each hold apart but not together).
     ///
     /// A page takes a vacant slot of an open run of its size outside the window, else makes a
     /// run of its size in the lowest free cells outside it, which then serves the pages of its
@@ -1130,7 +1200,11 @@ impl Mirror {
                     }
                 }
                 Cell::Head(run) => {
-                    if index + run.span > window.end || run.closing > 0 || run.arriving > 0 {
+                    if index + run.span > window.end
+                        || run.closing > 0
+                        || run.arriving > 0
+                        || run.fixed > 0
+                    {
                         return None;
                     }
                     let vacant = u64::from(run.slots - run.live);
@@ -1291,11 +1365,11 @@ impl Mirror {
     }
 
     /// Starts emptying, for pages of `size`-byte slots holding `bytes`, at most `cells` one-cell
-    /// runs of other sizes, the runs of the fewest live pages first: each run whose class's
-    /// vacant slots outside it hold its live pages ([`Class::compactable`]) gives every page to
-    /// such a slot and is closed until the moves ended ([`Self::close`]). Returns the moves and
-    /// the runs closed. One pass over the cells before the end, which every `migrate` is given
-    /// fuel for.
+    /// runs of other sizes that hold no fixed page, the runs of the fewest live pages first:
+    /// each run whose class's vacant slots outside it hold its live pages
+    /// ([`Class::compactable`]) gives every page to such a slot and is closed until the moves
+    /// ended ([`Self::close`]). Returns the moves and the runs closed. One pass over the cells
+    /// before the end, which every `migrate` is given fuel for.
     fn compact(&mut self, size: u64, bytes: u64, cells: usize) -> (Vec<Move>, usize) {
         let mut candidates: Vec<(u32, usize)> = self.cells[..self.end.min(self.cells.len())]
             .iter()
@@ -1305,6 +1379,7 @@ impl Mirror {
                     if run.span == 1
                         && run.closing == 0
                         && run.arriving == 0
+                        && run.fixed == 0
                         && run.live > 0
                         && (run.size, run.bytes) != (size, bytes) =>
                 {
@@ -1438,17 +1513,21 @@ impl Mirror {
         run.closing == 0 && head + run.span <= self.end
     }
 
-    /// Enters the run at `head` among its class's open runs, its vacant slots its class's, or
-    /// takes it out of them.
+    /// Enters the run at `head` among its class's open runs, its vacant slots its class's and,
+    /// when it holds no fixed page, among the runs a compaction may empty; or takes it out of
+    /// them.
     fn count(&mut self, head: usize, counted: bool) {
         let run = self.run_at(head);
         let (class, vacant, live, slots) = (run.class, run.slots - run.live, run.live, run.slots);
+        let movable = u64::from(run.fixed == 0);
         let class = &mut self.classes[class];
         if counted {
             class.vacant += u64::from(vacant);
+            class.movable += movable;
             class.open.set(head, live, slots);
         } else {
             class.vacant -= u64::from(vacant);
+            class.movable -= movable;
             class.open.set(head, 0, slots);
         }
     }
@@ -1587,6 +1666,45 @@ impl Mirror {
         }
     }
 
+    /// The base states `page` fixed, or movable again ([`Allocator::fix`]): a page this mirror
+    /// holds in a slot of its run, by the bytes the run holds pages with. A page no run holds
+    /// (one held over cells no run takes, or one the instance never learned) is none a
+    /// migration moves, and changes nothing.
+    fn fix(&mut self, page: &Page, fixed: bool) {
+        let Some((head, slot)) = self.slot_at(page.offset) else {
+            return;
+        };
+        let run = self.run_at(head);
+        let at = head as u64 * self.unit + u64::from(slot) * run.size;
+        if at != page.offset || run.bytes != page.bytes || !run.taken(slot) {
+            return;
+        }
+
+        self.set_fixed(head, slot, fixed);
+    }
+
+    /// Marks the page at slot `slot` of the run at `head` fixed, or movable again, and keeps the
+    /// class's runs a compaction may empty current: a counted run leaves them with its first
+    /// fixed page and joins them again when its last one left.
+    fn set_fixed(&mut self, head: usize, slot: u32, fixed: bool) {
+        let counted = self.counted(head);
+        let Cell::Head(run) = &mut self.cells[head] else {
+            unreachable!("a run starts at its head");
+        };
+        let was_movable = run.fixed == 0;
+        if !run.set_fixed(slot, fixed) || !counted {
+            return;
+        }
+
+        let movable = run.fixed == 0;
+        let class = &mut self.classes[run.class];
+        match (was_movable, movable) {
+            (true, false) => class.movable -= 1,
+            (false, true) => class.movable += 1,
+            _ => {}
+        }
+    }
+
     /// A page the base gave up: its slot is vacant, and a run whose last page left is free. A
     /// move in flight ends with either of its pages: its source when the base carried it out,
     /// its destination when it did not.
@@ -1609,6 +1727,8 @@ impl Mirror {
             return;
         }
 
+        // A page given up is fixed no longer: the slot it leaves may take a page that moves.
+        self.set_fixed(head, slot, false);
         self.mark(head, slot, false);
         if self.run_at(head).live == 0 {
             self.unmake(head);
@@ -1834,6 +1954,13 @@ impl Allocator for Slabs {
         }
 
         fits
+    }
+
+    fn fix(&mut self, pages: &[Page], fixed: bool) {
+        self.begin(pages.iter().map(|page| page.arena));
+        for page in pages {
+            self.mirror(page.arena).fix(page, fixed);
+        }
     }
 }
 
