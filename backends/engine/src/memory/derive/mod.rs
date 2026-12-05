@@ -408,6 +408,10 @@ fn derive_host(
         return Ok(None);
     };
     let client = store.client();
+    // Each rank's part, its conversions planned run by run ([`converted::plan`]), then the
+    // copies bound into the derivation's spans: both lie between the manifest and the
+    // derivation's first copy, so the log below states their time beside the planning's.
+    let parting = std::time::Instant::now();
     let parts: Vec<Part> = stated
         .iter()
         .enumerate()
@@ -446,6 +450,7 @@ fn derive_host(
             lent.extend(part.stagings.iter().map(|(staging, ..)| *staging));
         }
     }
+    let parted = std::time::Instant::now();
     let mut spans: Vec<(u32, Span)> = Vec::new();
     for spanned in manifest.bind(&request, &request.source).spans() {
         let (round, span) = spanned
@@ -467,6 +472,7 @@ fn derive_host(
             spans.extend(reads.iter().map(|read| (after, read.clone())));
         }
     }
+    let bound = std::time::Instant::now();
     let plan = |parts| host::Plan {
         members: stated.iter().map(|stated| stated.member).collect(),
         request,
@@ -548,6 +554,12 @@ fn derive_host(
         predicted_seconds = manifest.predicted,
         bound_seconds = manifest.bound,
         planning_seconds = manifest.planning.seconds,
+        parts_seconds = parted.duration_since(parting).as_secs_f64(),
+        conversions = parts
+            .iter()
+            .map(|part| part.conversions.len())
+            .sum::<usize>(),
+        spans_seconds = bound.duration_since(parted).as_secs_f64(),
         retain_seconds = copying.duration_since(started).as_secs_f64(),
         derive_seconds = copied.duration_since(copying).as_secs_f64(),
         release_seconds = copied.elapsed().as_secs_f64(),
