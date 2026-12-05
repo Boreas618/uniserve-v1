@@ -1028,8 +1028,8 @@ fn instance(
 /// named by the number the buffer pool gave it, which every page it states names. `opened`
 /// states the regions in the layout's order, each with that number, which is not the region's
 /// position in the layout once the host holds another session's regions. Each arena states its
-/// page slots: the slot (bytes at alignment) of every page of a class whose blocks some group
-/// places in the region, or whose host copies lie there.
+/// page sizes `(bytes, align)`: every page of a class whose blocks some group places in the
+/// region, or whose host copies lie there.
 pub(super) fn arenas(layout: &runtime::Open, opened: &runtime::Opened) -> Vec<Arena> {
     opened
         .regions
@@ -1046,15 +1046,15 @@ pub(super) fn arenas(layout: &runtime::Open, opened: &runtime::Opened) -> Vec<Ar
                 index: u32::from(number),
                 medium,
                 bytes: u64::from(units).saturating_mul(region.part_bytes),
-                pages: page_slots(layout, position),
+                pages: arena_pages(layout, position),
             })
         })
         .collect()
 }
 
-/// The page slots of the classes `layout` places in the region at `position`, each once: a
-/// page's bytes rounded up to its alignment, as an allocator places it.
-fn page_slots(layout: &runtime::Open, position: usize) -> Vec<u64> {
+/// The page sizes `(bytes, align)` of the classes `layout` places in the region at `position`,
+/// each once, with alignment normalized to at least 1.
+fn arena_pages(layout: &runtime::Open, position: usize) -> Vec<(u64, u64)> {
     let placed = layout.groups.iter().flat_map(|group| {
         group
             .regions
@@ -1078,13 +1078,13 @@ fn page_slots(layout: &runtime::Open, position: usize) -> Vec<u64> {
         })
         .map(|(class, _)| class);
 
-    let slots: BTreeSet<u64> = placed
+    let pages: BTreeSet<(u64, u64)> = placed
         .chain(copied)
         .filter_map(|class| layout.classes.get(class))
-        .flat_map(|class| class.pages.iter())
-        .map(|&(bytes, align)| bytes.div_ceil(align.max(1)) * align.max(1))
+        .flat_map(|class| class.pages.iter().copied())
+        .map(|(bytes, align)| (bytes, align.max(1)))
         .collect();
-    slots.into_iter().collect()
+    pages.into_iter().collect()
 }
 
 fn page_of(page: &runtime::Page) -> Page {
@@ -1774,5 +1774,143 @@ mod tests {
             vacancy[0].cells > 0,
             "three of the arena's four pages are free: {vacancy:?}"
         );
+    }
+
+    /// Taking over a shared arena through the built-in WASM allocator preserves vacant slots of
+    /// pages whose bytes are not divisible by their alignment (Qwen3.6's 16,097,280-byte gated
+    /// delta state page aligned to 512 KiB, 4 slots of 16,252,928 bytes per 62 MiB cell).
+    #[test]
+    fn takeover_preserves_vacant_slots_of_aligned_wide_pages() {
+        const KV: u64 = 655_360;
+        const KV_ALIGN: u64 = 128 << 10;
+        const STATE: u64 = 16_097_280;
+        const STATE_ALIGN: u64 = 512 << 10;
+        const SLOT: u64 = 16_252_928;
+        const CELL: u64 = 31 * 2 * MIB;
+
+        let layout = runtime::Open {
+            oldest: 16,
+            newest: Some(17),
+            epoch: 1,
+            trial: false,
+            regions: vec![runtime::Region {
+                name: "device-0".to_owned(),
+                tier: runtime::Medium::Device,
+                space: "device".to_owned(),
+                unit_bytes: 2 * MIB,
+                part_bytes: 2 * MIB,
+                reserved: 0,
+                units: 31,
+                limit: 31,
+                segments: Vec::new(),
+                memory: "gpu-0".to_owned(),
+            }],
+            classes: vec![
+                runtime::Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(runtime::Context::Appended { positions: 64 }),
+                    pages: vec![(KV, KV_ALIGN)],
+                },
+                runtime::Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(runtime::Context::Overwritten),
+                    pages: vec![(STATE, STATE_ALIGN)],
+                },
+            ],
+            trajectory: 2,
+            groups: vec![runtime::Group {
+                id: runtime::GroupId(0),
+                memory: "gpu-0".to_owned(),
+                slots: 1,
+                regions: vec![vec![0], vec![0]],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![runtime::GroupId(0)]],
+        };
+        let opened = runtime::Opened {
+            session: 1,
+            regions: vec![(0, 31)],
+            segments: vec![Vec::new()],
+            limits: vec![31],
+            registers: Vec::new(),
+            version: Some(17),
+            transports: Vec::new(),
+        };
+        let declared = arenas(&layout, &opened);
+        assert_eq!(declared.len(), 1);
+        assert_eq!(declared[0].bytes, CELL);
+        assert_eq!(
+            declared[0].pages,
+            vec![(KV, KV_ALIGN), (STATE, STATE_ALIGN)]
+        );
+
+        let builtins = registry::tree_builtins().expect("the built-in packages build");
+        let mut allocator = Allocator::new(
+            (builtins.clone(), None),
+            Records::default(),
+            proto::config::DEFAULT_SCHEDULE_FUEL.get(),
+            declared,
+            Vec::new(),
+        )
+        .expect("the built-in allocator instantiates");
+
+        // Predecessor held two wide pages at slots 0 and 1 (aligned to 512 KiB).
+        let held = vec![page(0, STATE), page(SLOT, STATE)];
+        let wide_demand = runtime::Demand {
+            owner: OwnerId(1),
+            context: 1,
+            position: 64,
+            arena: 0,
+            bytes: STATE,
+            align: STATE_ALIGN,
+            optional: false,
+            copy_of: None,
+        };
+
+        let answers = allocator
+            .answer((1, false), &[wide_demand], Some(held), |_| None)
+            .expect("the built-in allocator answers");
+        assert_eq!(offsets(answers), vec![Some(2 * SLOT)]);
+
+        let vacancy = allocator
+            .vacancy(&[(0, STATE, STATE_ALIGN)])
+            .expect("the built-in allocator states its vacancy");
+        assert_eq!(
+            vacancy,
+            vec![Vacancy {
+                cells: 0,
+                closing: 0,
+                span: 1,
+                slots: 1,
+            }]
+        );
+
+        let (fits, _) = allocator
+            .room(&[Room {
+                arena: 0,
+                bytes: STATE,
+                align: STATE_ALIGN,
+                enough: 4,
+            }])
+            .expect("the built-in allocator answers room");
+        assert_eq!(
+            fits,
+            Some(vec![Fit {
+                now: 1,
+                after_moves: 1,
+            }])
+        );
+
+        let fourth = allocator
+            .answer((2, false), &[wide_demand], None, |_| None)
+            .expect("the built-in allocator places the fourth slot");
+        assert_eq!(offsets(fourth), vec![Some(3 * SLOT)]);
     }
 }

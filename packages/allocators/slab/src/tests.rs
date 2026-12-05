@@ -501,7 +501,7 @@ fn celled(cells: u64) -> Base {
         index: 0,
         medium: Medium::Device,
         bytes: cells * CELL + 30 * SLAB,
-        pages: vec![KV, CONV, CHECKPOINT],
+        pages: vec![(KV, 256), (CONV, 256), (CHECKPOINT, 256)],
     });
     base
 }
@@ -902,4 +902,190 @@ fn the_sizes_of_one_room_call_count_each_movable_run_once() {
     assert_eq!((fits[1].now, fits[1].after_moves), (0, 0));
 
     assert_eq!(fit(&mut slabs, &mut base, CONV), (0, 992));
+}
+
+/// Taking over an arena holding pages whose bytes are not divisible by their alignment rebuilds
+/// their runs at the aligned slot size in class `(slot, bytes)`, preserving every vacant slot
+/// and never pinning cells whose held pages lie on the aligned grid. Exercises Qwen3.6's
+/// 16,097,280-byte gated delta state page aligned to 512 KiB (slot 16,252,928, four per 62 MiB
+/// cell), including cells where slot 0 is vacant and only later slots are held.
+#[test]
+fn takeover_rebuilds_runs_at_aligned_slot_size_for_wide_pages() {
+    const STATE_ALIGN: u64 = 512 * KIB;
+    const SLOT: u64 = 16_252_928;
+    let pages = vec![(KV, 128 * KIB), (CONV, 64 * KIB), (CHECKPOINT, STATE_ALIGN)];
+    let arena = |cells: u64| Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: cells * CELL,
+        pages: pages.clone(),
+    };
+    let state_demand = |request| Demand {
+        align: STATE_ALIGN,
+        ..demand(request, 2, CHECKPOINT, 64)
+    };
+    let state_room = Room {
+        arena: 0,
+        bytes: CHECKPOINT,
+        align: STATE_ALIGN,
+        enough: 10,
+    };
+
+    // First instance fills cell 0 (4 slots) and half of cell 1 (2 slots), then leaves non-zero
+    // slots occupied: cell 0 keeps slots 1 and 3, cell 1 keeps slot 1.
+    let mut first_base = Base::default();
+    first_base.arena(arena(2));
+    let mut first = Slabs::new(64);
+    let demands: Vec<Demand> = (1..=6).map(state_demand).collect();
+    let placed: Vec<Page> = first_base
+        .run(|| first.allocate(&demands))
+        .into_iter()
+        .map(|offset| Page {
+            arena: 0,
+            offset: offset.expect("wide page fits"),
+            bytes: CHECKPOINT,
+        })
+        .collect();
+    assert_eq!(placed[1].offset, SLOT);
+    assert_eq!(placed[3].offset, 3 * SLOT);
+    assert_eq!(placed[5].offset, CELL + SLOT);
+
+    first_base.run(|| first.deallocate(&[placed[0], placed[2], placed[4]]));
+    let expected_room = first_base.run(|| first.room(&[state_room]));
+    let expected_vacancy = first_base.run(|| first.vacancy(&[(0, CHECKPOINT, STATE_ALIGN)]));
+    assert_eq!(
+        expected_room,
+        [hlse::allocator::Fit {
+            now: 5,
+            after_moves: 5,
+        }]
+    );
+    assert_eq!(
+        expected_vacancy,
+        [Vacancy {
+            cells: 0,
+            closing: 0,
+            span: 1,
+            slots: 5,
+        }]
+    );
+
+    // Second instance takes over with the three held pages (all at non-zero slots) and fixes them.
+    let held = [placed[1], placed[3], placed[5]];
+    let mut second_base = Base::default();
+    second_base.arena(arena(2));
+    for page in held {
+        second_base.hold(page);
+    }
+    let mut second = Slabs::new(64);
+    second_base.run(|| second.fix(&held, true));
+
+    assert_eq!(
+        second_base.run(|| second.room(&[state_room])),
+        expected_room,
+        "room after takeover matches predecessor"
+    );
+    assert_eq!(
+        second_base.run(|| second.vacancy(&[(0, CHECKPOINT, STATE_ALIGN)])),
+        expected_vacancy,
+        "vacancy after takeover matches predecessor"
+    );
+
+    // Five new wide pages fill every vacant slot at 512 KiB alignment without colliding with held
+    // pages; a sixth finds no room.
+    let more: Vec<Demand> = (10..16).map(state_demand).collect();
+    let placed_after = second_base.run(|| second.allocate(&more));
+    let offsets: Vec<u64> = placed_after[..5]
+        .iter()
+        .map(|offset| offset.expect("vacant slot found"))
+        .collect();
+    assert_eq!(placed_after[5], None);
+    for &offset in &offsets {
+        assert_eq!(offset % STATE_ALIGN, 0);
+        assert!(
+            held.iter()
+                .all(|page| offset + CHECKPOINT <= page.offset || offset >= page.end()),
+            "placed page at {offset} does not overlap held pages"
+        );
+    }
+
+    // Releasing the three held pages returns their slots to the same class.
+    second_base.run(|| second.deallocate(&held));
+    assert_eq!(
+        second_base.run(|| second.vacancy(&[(0, CHECKPOINT, STATE_ALIGN)])),
+        [Vacancy {
+            cells: 0,
+            closing: 0,
+            span: 1,
+            slots: 3,
+        }]
+    );
+    let refilled = second_base
+        .run(|| second.allocate(&[state_demand(20), state_demand(21), state_demand(22)]));
+    assert!(refilled.iter().all(Option::is_some));
+}
+
+/// When an arena declares two alignments with different slot sizes for the same byte length,
+/// taking over a run whose first held page sits at slot 0 (matching both grids) and whose second
+/// sits at slot 1 of the wider grid rebuilds the run under the wider grid rather than pinning it.
+#[test]
+fn takeover_disambiguates_multiple_alignments_for_the_same_page_bytes() {
+    const BYTES: u64 = 512 * KIB - 256;
+    const TIGHT: u64 = 256;
+    const WIDE: u64 = 256 * KIB;
+    const WIDE_SLOT: u64 = 512 * KIB;
+
+    let arena = Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 2 * SLAB,
+        pages: vec![(BYTES, TIGHT), (BYTES, WIDE)],
+    };
+    let wide_demand = |request| Demand {
+        align: WIDE,
+        ..demand(request, 0, BYTES, 64)
+    };
+
+    let mut first_base = Base::default();
+    first_base.arena(arena.clone());
+    let mut first = Slabs::new(64);
+    let placed = first_base.run(|| first.allocate(&[wide_demand(1), wide_demand(2)]));
+    assert_eq!(placed, [Some(0), Some(WIDE_SLOT)]);
+
+    let mut second_base = Base::default();
+    second_base.arena(arena);
+    for offset in placed.into_iter().flatten() {
+        second_base.hold(Page {
+            arena: 0,
+            offset,
+            bytes: BYTES,
+        });
+    }
+    let mut second = Slabs::new(64);
+    let room = second_base.run(|| {
+        second.room(&[Room {
+            arena: 0,
+            bytes: BYTES,
+            align: WIDE,
+            enough: 10,
+        }])
+    });
+    assert_eq!(
+        room,
+        [hlse::allocator::Fit {
+            now: 6,
+            after_moves: 6,
+        }]
+    );
+    assert_eq!(
+        second_base.run(|| second.vacancy(&[(0, BYTES, WIDE)])),
+        [Vacancy {
+            cells: 1,
+            closing: 0,
+            span: 1,
+            slots: 2,
+        }]
+    );
+    let next = second_base.run(|| second.allocate(&[wide_demand(3), wide_demand(4)]));
+    assert_eq!(next, [Some(2 * WIDE_SLOT), Some(3 * WIDE_SLOT)]);
 }

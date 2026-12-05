@@ -121,13 +121,18 @@ fn span_of(size: u64, unit: u64) -> usize {
         .unwrap_or(least)
 }
 
-/// The bytes of a cell of an arena whose page slots are `pages`: the fewest slabs, from those
-/// of the largest slot's run ([`span_of`]), whose bytes every slot divides to within 1/64; one
-/// slab when the base states no page. Every slot of at most 1/64 of a cell fits any cell, so
-/// only the slots larger than that decide, and a cell of 64 times the largest slot's run fits
-/// them all.
-fn cell_of(pages: &[u64]) -> u64 {
-    let Some(&largest) = pages.iter().filter(|&&size| size > 0).max() else {
+/// The bytes of a cell of an arena whose page sizes are `pages` (`(bytes, align)` each): the
+/// fewest slabs, from those of the largest slot's run ([`span_of`]), whose bytes every slot
+/// (`size_of(bytes, align)`) divides to within 1/64; one slab when the base states no page.
+/// Every slot of at most 1/64 of a cell fits any cell, so only the slots larger than that decide,
+/// and a cell of 64 times the largest slot's run fits them all.
+fn cell_of(pages: &[(u64, u64)]) -> u64 {
+    let Some(largest) = pages
+        .iter()
+        .filter(|&&(bytes, _)| bytes > 0)
+        .map(|&(bytes, align)| size_of(bytes, align))
+        .max()
+    else {
         return SLAB;
     };
     let least = span_of(largest, SLAB);
@@ -136,8 +141,11 @@ fn cell_of(pages: &[u64]) -> u64 {
         let bytes = span as u64 * SLAB;
         pages
             .iter()
-            .filter(|&&size| size > 0)
-            .all(|&size| bytes % size * 64 <= bytes)
+            .filter(|&&(page_bytes, _)| page_bytes > 0)
+            .all(|&(page_bytes, align)| {
+                let size = size_of(page_bytes, align);
+                bytes % size * 64 <= bytes
+            })
     };
     let span = (least..=least * 64)
         .find(|&span| fits(span))
@@ -662,8 +670,16 @@ struct Mirror {
 impl Mirror {
     /// An arena of `bytes` bytes in which the base holds `held`, which come by offset
     /// ([`allocator::held`]) and are recorded as they come.
-    /// Its cells are `unit` bytes ([`cell_of`]).
-    fn new(arena: u32, bytes: u64, unit: u64, held: impl IntoIterator<Item = Page>) -> Self {
+    /// Its cells are `unit` bytes ([`cell_of`]), and `pages` lists the `(bytes, align)` pairs the
+    /// base declared for the arena ([`Arena::pages`]) so held pages rebuild runs at their exact
+    /// aligned slot sizes.
+    fn new(
+        arena: u32,
+        bytes: u64,
+        unit: u64,
+        pages: &[(u64, u64)],
+        held: impl IntoIterator<Item = Page>,
+    ) -> Self {
         let count = (bytes / unit) as usize;
         let mut free = vec![0; count.div_ceil(64)];
         for (word, bits) in free.iter_mut().enumerate() {
@@ -683,7 +699,7 @@ impl Mirror {
             closing: 0,
         };
         for page in held {
-            mirror.adopt(page);
+            mirror.adopt(page, pages);
         }
 
         mirror
@@ -1549,10 +1565,10 @@ impl Mirror {
 
     /// Records a page the base held before the allocator named the arena: in the run of pages of
     /// its size that holds the cell it starts in, when it lies at a vacant slot of it, or in a new
-    /// run of slots of its bytes there; held over every cell it overlaps otherwise. The base
-    /// states no alignment of a held page, so only a run another held page made, or one this
-    /// allocator made, tells the slot it rounds up to.
-    fn adopt(&mut self, page: Page) {
+    /// run of slots of `size_of(bytes, align)` matching a declared `(bytes, align)` in `pages`
+    /// (or of `page.bytes` when `pages` declares no entry for `page.bytes`); held over every cell
+    /// it overlaps otherwise.
+    fn adopt(&mut self, page: Page, pages: &[(u64, u64)]) {
         let index = (page.offset / self.unit) as usize;
         if page.bytes == 0 {
             return;
@@ -1563,9 +1579,7 @@ impl Mirror {
         if last > self.cells.len() {
             self.cover(last);
         }
-        let size = page.bytes;
         let unit = self.unit;
-        let span = span_of(size, unit);
         // The slot of a run at `head` of `size`-byte slots, `slots` of them, the page lies at.
         let grid = |head: usize, size: u64, slots: u32| {
             let within = page.offset - head as u64 * unit;
@@ -1583,29 +1597,143 @@ impl Mirror {
                     self.mark(run.start, slot, true);
                     return;
                 }
+                if fits && self.rehome(run, page, pages) {
+                    return;
+                }
             }
             None if matches!(self.cells[index], Cell::Free) => {
-                let heads = (index.saturating_sub(span - 1)..=index).rev();
-                let slots = u32::try_from(span as u64 * unit / size).unwrap_or(u32::MAX);
-                for head in heads {
-                    let Some(slot) = grid(head, size, slots) else {
+                let mut declared = false;
+                for &(bytes, align) in pages {
+                    if bytes != page.bytes {
                         continue;
-                    };
-                    let free = head + span <= self.cells.len()
-                        && self.cells[head..head + span]
-                            .iter()
-                            .all(|cell| matches!(cell, Cell::Free));
-                    if free {
-                        self.make(head, size, size, span);
-                        self.mark(head, slot, true);
+                    }
+                    declared = true;
+                    if !unit.is_multiple_of(align.max(1)) {
+                        continue;
+                    }
+                    if self.adopt_new_run(index, page, size_of(bytes, align)) {
                         return;
                     }
+                }
+                if !declared && self.adopt_new_run(index, page, page.bytes) {
+                    return;
                 }
             }
             None => {}
         }
 
         self.pin(page);
+    }
+
+    /// Starts a new run of `size`-byte slots for `page` covering cell `index` when a free span of
+    /// cells places `page` on its slot grid, recording the run in class `(size, page.bytes)`.
+    fn adopt_new_run(&mut self, index: usize, page: Page, size: u64) -> bool {
+        let unit = self.unit;
+        let span = span_of(size, unit);
+        let heads = (index.saturating_sub(span - 1)..=index).rev();
+        let slots = u32::try_from(span as u64 * unit / size).unwrap_or(u32::MAX);
+        for head in heads {
+            let within = page.offset - head as u64 * unit;
+            let slot = within / size;
+            if !within.is_multiple_of(size) || slot >= u64::from(slots) {
+                continue;
+            }
+            let free = head + span <= self.cells.len()
+                && self.cells[head..head + span]
+                    .iter()
+                    .all(|cell| matches!(cell, Cell::Free));
+            if free {
+                self.make(head, size, page.bytes, span);
+                self.mark(head, slot as u32, true);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Rebuilds the adopted run `run` under another declared slot size for `page.bytes` when an
+    /// arena declares multiple alignments with distinct slot sizes for the same byte length and an
+    /// earlier held page (such as one at slot 0) matched a different candidate first.
+    fn rehome(&mut self, run: Range<usize>, page: Page, pages: &[(u64, u64)]) -> bool {
+        let unit = self.unit;
+        let current_size = self.run_at(run.start).size;
+        let has_other = pages.iter().any(|&(bytes, align)| {
+            bytes == page.bytes
+                && unit.is_multiple_of(align.max(1))
+                && size_of(bytes, align) != current_size
+        });
+        if !has_other {
+            return false;
+        }
+
+        let mut offsets: Vec<u64> = self
+            .run_at(run.start)
+            .pages()
+            .map(|slot| run.start as u64 * unit + u64::from(slot) * current_size)
+            .collect();
+        if offsets.contains(&page.offset) {
+            return false;
+        }
+        offsets.push(page.offset);
+
+        let (min_offset, max_offset) = offsets
+            .iter()
+            .copied()
+            .fold((page.offset, page.offset), |(lo, hi), offset| {
+                (lo.min(offset), hi.max(offset))
+            });
+        let min_cell = (min_offset / unit) as usize;
+        let max_cell = (max_offset / unit) as usize;
+
+        for &(bytes, align) in pages {
+            if bytes != page.bytes || !unit.is_multiple_of(align.max(1)) {
+                continue;
+            }
+            let size = size_of(bytes, align);
+            if size == current_size {
+                continue;
+            }
+            let span = span_of(size, unit);
+            if max_cell - min_cell >= span {
+                continue;
+            }
+            let slots = u32::try_from(span as u64 * unit / size).unwrap_or(u32::MAX);
+            let heads = (max_cell.saturating_sub(span - 1)..=min_cell).rev();
+            for head in heads {
+                if head + span > self.cells.len() {
+                    continue;
+                }
+                let available = (head..head + span).all(|cell| {
+                    (cell >= run.start && cell < run.end) || matches!(self.cells[cell], Cell::Free)
+                });
+                if !available {
+                    continue;
+                }
+                let mut matched = Vec::with_capacity(offsets.len());
+                let all_fit = offsets.iter().all(|&offset| {
+                    let within = offset - head as u64 * unit;
+                    let slot = within / size;
+                    if within.is_multiple_of(size) && slot < u64::from(slots) {
+                        matched.push(slot as u32);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if all_fit {
+                    let (class, old_slots) =
+                        (self.run_at(run.start).class, self.run_at(run.start).slots);
+                    self.classes[class].open.set(run.start, 0, old_slots);
+                    self.unmake(run.start);
+                    self.make(head, size, page.bytes, span);
+                    for slot in matched {
+                        self.mark(head, slot, true);
+                    }
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Keeps every cell `page` overlaps out of use until it leaves. The pages of a run among
@@ -1795,13 +1923,10 @@ impl Slabs {
     /// the first time it is named, and sized to the arena's bytes as the call began every time:
     /// an arena grows as its device's quota gives it room (a target's after an epoch switch, a
     /// wake) and shrinks to make room, and the cells it gained are placed in from then on.
-    /// Its cells are fixed then, by the arena's page slots ([`cell_of`]).
+    /// Its cells are fixed then, by the arena's declared pages ([`cell_of`]).
     fn mirror(&mut self, arena: u32) -> &mut Mirror {
-        let (bytes, unit) = self
-            .arenas
-            .iter()
-            .find(|known| known.index == arena)
-            .map_or((0, SLAB), |known| (known.bytes, cell_of(&known.pages)));
+        let known = self.arenas.iter().find(|known| known.index == arena);
+        let bytes = known.map_or(0, |known| known.bytes);
         let index = match self.mirrors.iter().position(|mirror| mirror.arena == arena) {
             Some(index) => {
                 let mirror = &mut self.mirrors[index];
@@ -1811,8 +1936,15 @@ impl Slabs {
                 index
             }
             None => {
-                self.mirrors
-                    .push(Mirror::new(arena, bytes, unit, allocator::held(arena)));
+                let pages = known.map_or(&[][..], |known| known.pages.as_slice());
+                let unit = cell_of(pages);
+                self.mirrors.push(Mirror::new(
+                    arena,
+                    bytes,
+                    unit,
+                    pages,
+                    allocator::held(arena),
+                ));
                 self.mirrors.len() - 1
             }
         };
