@@ -400,13 +400,15 @@ impl Children {
     /// storage, which copies by the host's calibration: the record the settings name, measured
     /// again first when it is stale ([`crate::transfer::Calibration::current`]), else the host's
     /// own at `host_record`, recorded first when absent or stale while the host's paths are
-    /// quiet; a start that cannot write it copies by `running`, the calibration the previous
-    /// image's Transfer Server copied by (a server that goes on after the daemon's exec), when it
-    /// times every path from other hosts the settings' deployment copies over
-    /// ([`crate::transfer::Calibration::required`]), else by a measurement it is not written
-    /// from ([`crate::transfer::Calibration::host`]). A server whose `CUDA_VISIBLE_DEVICES`
-    /// names no GPU records nothing and measures host storage alone. Every calibration times the
-    /// paths from other hosts the deployment copies over.
+    /// quiet, a start that cannot write it copying by a measurement it is not written from
+    /// ([`crate::transfer::Calibration::host`]). A server that goes on after the daemon's exec
+    /// (`running`, the calibration the previous image's Transfer Server copied by) measures none
+    /// of this: it copies by the record when it is current, else by `running`, timing only a
+    /// path from other hosts the deployment now copies over that neither times
+    /// ([`crate::transfer::Calibration::resumed`]). A server whose `CUDA_VISIBLE_DEVICES` names
+    /// no GPU records nothing and measures host storage alone. Every calibration times the paths
+    /// from other hosts the deployment copies over
+    /// ([`crate::transfer::Calibration::required`]).
     ///
     /// # Errors
     ///
@@ -421,17 +423,24 @@ impl Children {
     ) -> Result<Self, crate::Error> {
         let chunk = settings.server.transfer_chunk();
         let required = crate::transfer::Calibration::required(&settings.server);
-        let calibration = match settings.server.transfer_calibration.as_deref() {
-            Some(path) => crate::transfer::Calibration::current(path, &program, chunk, &required)?,
-            None => crate::transfer::Calibration::host(
-                host_record,
+        // A server given no GPU starts no step that loads the driver or NVML.
+        let gpus = !platform::DeviceId::none_visible();
+        let named = settings.server.transfer_calibration.as_deref();
+        let calibration = match (running, named) {
+            (Some(running), _) => crate::transfer::Calibration::resumed(
+                named.or(host_record),
                 &program,
                 chunk,
                 &required,
                 running,
-                // A server given no GPU starts no step that loads the driver or NVML.
-                !platform::DeviceId::none_visible(),
+                gpus,
             )?,
+            (None, Some(path)) => {
+                crate::transfer::Calibration::current(path, &program, chunk, &required)?
+            }
+            (None, None) => {
+                crate::transfer::Calibration::host(host_record, &program, chunk, &required, gpus)?
+            }
         };
         Ok(Self {
             program,

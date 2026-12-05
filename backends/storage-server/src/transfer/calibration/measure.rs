@@ -138,6 +138,12 @@ pub struct Arguments {
     /// (`Calibration::host`), so that the record states uncontended paths.
     #[arg(long, conflicts_with = "host_only", requires = "verdict")]
     pub when_quiet: bool,
+    /// Time only the paths from other hosts the flags name (`--fabric`, `--reads`,
+    /// `--mooncake-reads`), no path within the host, and write their rates alone (JSON, a list of
+    /// `RemoteCost`) at `--output`: what a server that goes on after the daemon's exec times of a
+    /// path its deployment now copies over (`Calibration::resumed`).
+    #[arg(long, conflicts_with = "when_quiet")]
+    pub remote_only: bool,
     /// Where `--when-quiet` writes its verdict (JSON, [`Verdict`]).
     #[arg(long, value_name = "PATH", requires = "when_quiet")]
     pub verdict: Option<PathBuf>,
@@ -149,6 +155,25 @@ pub struct Arguments {
 ///
 /// Fails when a path cannot be timed or the record cannot be written.
 pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
+    if arguments.remote_only {
+        let remote = probe(arguments).map_err(|stop| match stop {
+            Stop::Refused(refusal) => anyhow::anyhow!("{refusal}"),
+            Stop::Overran { .. } => unreachable!("only a recording bounds its copies"),
+            Stop::Failed(error) => error.into(),
+        })?;
+        let document = serde_json::to_vec(&remote).context("serializing the probed rates")?;
+        std::fs::write(&arguments.output, document)
+            .with_context(|| format!("writing {}", arguments.output.display()))?;
+        for measured in &remote {
+            tracing::info!(
+                path = ?measured.path,
+                destination = %crate::transfer::storage_name(&measured.destination),
+                gigabytes_per_second = measured.cost.bytes_per_second as f64 / 1e9,
+                "timed copies from another host"
+            );
+        }
+        return Ok(());
+    }
     let shown = if arguments.host_only {
         None
     } else {
@@ -421,6 +446,62 @@ pub fn calibrate(
         calibration,
         copies,
     })
+}
+
+/// The rate of copies from other hosts into each end here along each path `arguments` name, and
+/// nothing else (`--remote-only`): each timing's device storage is created only once NVML finds it
+/// fits on every GPU; the process holds no CUDA context when it returns.
+///
+/// # Errors
+///
+/// [`Stop::Refused`] naming the GPU the storage does not fit on, or [`Stop::Failed`] when a path
+/// cannot be timed.
+fn probe(arguments: &Arguments) -> Result<Vec<RemoteCost>, Stop> {
+    let method = Method {
+        chunk_us: arguments.chunk_us,
+        sample_bytes: arguments.sample_mib << 20,
+        samples: arguments.samples,
+    };
+    let gpus = if arguments.host_only {
+        Gpus::of(&[])?
+    } else {
+        Gpus::shown()?
+    };
+    let nvml = (!gpus.is_empty()).then(Nvml::init).transpose()?;
+    let room = nvml.as_ref().map(|nvml| Room::new(nvml));
+    let held = gpus
+        .iter()
+        .map(|gpu| PrimaryContext::retain(gpu.device))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Without the links' first timing every copy is of the method's sample.
+    let timing = Timing::of(method)?;
+    if let Some(room) = &room {
+        room.fits(&Scratch::needs(&gpus, &timing, false, arguments.fabric)?)?;
+    }
+    let mut remote = Vec::new();
+    {
+        let scratch = Scratch::of(&gpus, &timing)?;
+        if arguments.fabric {
+            for (gpu, own) in gpus.iter().zip(&scratch) {
+                remote.push(RemoteCost {
+                    path: RemotePath::Fabric,
+                    destination: LinkEnd::Device { gpu: gpu.uuid },
+                    cost: timing.fabric(&gpus, gpu, own)?,
+                });
+            }
+        }
+        if arguments.reads {
+            remote.extend(timing.remote_reads(Transport::Nixl, &gpus, &scratch)?);
+        }
+        if arguments.mooncake_reads {
+            remote.extend(timing.remote_reads(Transport::Mooncake, &gpus, &scratch)?);
+        }
+    }
+    platform::reclaim::flush()?;
+    drop(held);
+    platform::reclaim::flush()?;
+    Ok(remote)
 }
 
 /// The device storage NVML attributes to this process on each of `gpus`, whose contexts the

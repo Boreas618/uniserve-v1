@@ -243,18 +243,19 @@ impl Calibration {
     /// it is absent, of another format or does not time the paths from other hosts in `required`
     /// (then with them). The step records it only while the paths it times are quiet around its
     /// measurement ([`quiet`]), so that the record every later start reads states the host's
-    /// paths uncontended. A start that cannot write the record copies by, in turn: `running`, the
-    /// calibration the previous image copied by (a server that goes on after the daemon's exec),
-    /// when it times the paths of `required`; the measurement the step made when the paths turned
-    /// busy during it; or a measurement of every path with bounded copies ([`BOUNDED_SAMPLE_MIB`],
-    /// [`BOUNDED_SAMPLES`]), which needs no quiet GPU, only a small buffer beside the deployments'
-    /// storage. None of these is written, and the next start records the host again. Without
-    /// `path` (no state directory) the server keeps no record and copies by `running`, or
-    /// measures the host with bounded copies at every start. A server given no GPU (`gpus`
-    /// false: its `CUDA_VISIBLE_DEVICES` names none) has nothing to judge its paths quiet by and
-    /// neither reads nor writes the record: it copies by `running`, or measures host storage
-    /// alone with bounded copies, so that no step it starts loads the driver or NVML, which
-    /// would open the host's device files.
+    /// paths uncontended. A start that cannot write the record copies by, in turn: the
+    /// measurement the step made when the paths turned busy during it; or a measurement of every
+    /// path with bounded copies ([`BOUNDED_SAMPLE_MIB`], [`BOUNDED_SAMPLES`]), which needs no
+    /// quiet GPU, only a small buffer beside the deployments' storage. Neither is written, and
+    /// the next start records the host again. Without `path` (no state directory) the server
+    /// keeps no record and measures the host with bounded copies at every start. A server given
+    /// no GPU (`gpus` false: its `CUDA_VISIBLE_DEVICES` names none) has nothing to judge its paths
+    /// quiet by and neither reads nor writes the record: it measures host storage alone with
+    /// bounded copies, so that no step it starts loads the driver or NVML, which would open the
+    /// host's device files.
+    ///
+    /// Only a start chooses so: a server that goes on after the daemon's exec copies by the
+    /// calibration its previous image copied by, or a current record ([`Calibration::resumed`]).
     ///
     /// # Errors
     ///
@@ -265,10 +266,8 @@ impl Calibration {
         program: &crate::Program,
         chunk: Duration,
         required: &[RemotePath],
-        running: Option<Self>,
         gpus: bool,
     ) -> Result<Self, crate::Error> {
-        let running = running.filter(|running| running.times(required));
         if !gpus {
             tracing::info!(
                 "the server is given no GPU: the host's own record is not recorded, and the \
@@ -276,9 +275,6 @@ impl Calibration {
             );
         }
         let Some(path) = path.filter(|_| gpus) else {
-            if let Some(running) = running {
-                return Ok(running);
-            }
             let output = std::env::temp_dir().join(format!(
                 "hlse-transfer-calibration-{}.json",
                 std::process::id()
@@ -335,17 +331,6 @@ impl Calibration {
                         path.display()
                     ))
                 })?;
-                if let Some(running) = running {
-                    tracing::warn!(
-                        path = %path.display(),
-                        %blocker,
-                        copy_ms,
-                        "the host's paths turned busy during its measurement: the record is not \
-                         written, and the Transfer Server copies by the previous image's \
-                         calibration"
-                    );
-                    return Ok(running);
-                }
                 tracing::warn!(
                     path = %path.display(),
                     %blocker,
@@ -369,15 +354,6 @@ impl Calibration {
                 "the calibration step is shown no GPU".to_owned()
             }
         };
-        if let Some(running) = running {
-            tracing::warn!(
-                path = %path.display(),
-                reason,
-                "the host's own record is not written: the Transfer Server copies by the \
-                 previous image's calibration, and the next start records the host"
-            );
-            return Ok(running);
-        }
         tracing::warn!(
             path = %path.display(),
             reason,
@@ -387,6 +363,132 @@ impl Calibration {
         let mut bounded = path.as_os_str().to_owned();
         bounded.push(format!(".bounded-{}", std::process::id()));
         Self::bounded(Path::new(&bounded), program, chunk, &flags)
+    }
+
+    /// The calibration of a server that goes on after the daemon's exec, whose previous image's
+    /// Transfer Server copied by `running`: the record at `record` (the one the settings name,
+    /// else the host's own) when it is of the current format, else `running`. An exec is no
+    /// start: the deployments serve on the host's GPUs throughout, so it neither judges the
+    /// paths quiet nor records nor measures the host; a stale record is measured at the next
+    /// start. The one path it times is a path from other hosts in `required` (the paths the
+    /// deployment now copies over, [`Calibration::required`]) that the chosen calibration does not
+    /// time, as a deployment that grows onto another host first copies over it: `program`'s
+    /// step times that path alone, with bounded copies, into every end here
+    /// ([`Calibration::probe`]), and the calibration copies by that rate.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a current record cannot be read or does not hold together, or the probe of a
+    /// path the deployment copies over fails: a server never copies by a cost it did not measure.
+    pub fn resumed(
+        record: Option<&Path>,
+        program: &crate::Program,
+        chunk: Duration,
+        required: &[RemotePath],
+        running: Self,
+        gpus: bool,
+    ) -> Result<Self, crate::Error> {
+        let current = match record {
+            Some(path) => matches!(Self::state(path, &[])?, Record::Current),
+            None => false,
+        };
+        let mut chosen = match record.filter(|_| current) {
+            Some(path) => {
+                tracing::info!(
+                    path = %path.display(),
+                    "after the exec, the Transfer Server copies by the current transfer \
+                     calibration record"
+                );
+                Self::read(path)?
+            }
+            None => {
+                tracing::info!(
+                    "after the exec, the Transfer Server copies by the calibration its previous \
+                     image copied by; a stale or absent record is measured at the next start"
+                );
+                running
+            }
+        };
+
+        let missing: Vec<RemotePath> = required
+            .iter()
+            .copied()
+            .filter(|path| !chosen.times(&[*path]))
+            .collect();
+        if !missing.is_empty() {
+            let started = std::time::Instant::now();
+            let output = std::env::temp_dir()
+                .join(format!("hlse-transfer-probe-{}.json", std::process::id()));
+            let probed = Self::probe(&output, program, chunk, &missing, gpus)?;
+            tracing::info!(
+                paths = ?missing,
+                probe_ms = started.elapsed().as_millis(),
+                "after the exec, the paths from other hosts the deployment now copies over were \
+                 timed with bounded copies"
+            );
+            chosen.remote.extend(probed);
+            chosen.check().map_err(|reason| {
+                crate::Error::Calibration(format!(
+                    "the calibration with the probed paths does not hold together: {reason}"
+                ))
+            })?;
+        }
+        Ok(chosen)
+    }
+
+    /// The rate of copies from other hosts along each of `paths` into each end here, timed by
+    /// `program`'s calibration step alone with bounded copies ([`BOUNDED_SAMPLE_MIB`],
+    /// [`BOUNDED_SAMPLES`]) in chunks of `chunk` time (`calibrate --remote-only`), and into host
+    /// storage alone without `gpus`: the step writes the rates to `output`, which is read and
+    /// removed. No path within the host is timed.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the step fails or writes no rates.
+    fn probe(
+        output: &Path,
+        program: &crate::Program,
+        chunk: Duration,
+        paths: &[RemotePath],
+        gpus: bool,
+    ) -> Result<Vec<RemoteCost>, crate::Error> {
+        let failed = |reason: String| {
+            crate::Error::Calibration(format!(
+                "timing the paths {paths:?} from other hosts into {} failed: {reason}",
+                output.display()
+            ))
+        };
+        let mut entry: Vec<std::ffi::OsString> = vec![
+            "calibrate".into(),
+            "--remote-only".into(),
+            "--output".into(),
+            output.as_os_str().to_owned(),
+            "--chunk-us".into(),
+            chunk.as_micros().max(1).to_string().into(),
+            "--sample-mib".into(),
+            BOUNDED_SAMPLE_MIB.to_string().into(),
+            "--samples".into(),
+            BOUNDED_SAMPLES.to_string().into(),
+        ];
+        entry.extend(Self::flags(None, paths).into_iter().map(Into::into));
+        if !gpus {
+            entry.push("--host-only".into());
+        }
+        let status = Self::step(program, &entry).map_err(failed)?;
+        if !status.success() {
+            return Err(failed(format!("the step ended with {status}")));
+        }
+        let document = std::fs::read(output).map_err(|error| failed(error.to_string()))?;
+        let _ = std::fs::remove_file(output);
+        let probed: Vec<RemoteCost> =
+            serde_json::from_slice(&document).map_err(|error| failed(error.to_string()))?;
+        if let Some(untimed) = paths
+            .iter()
+            .find(|path| !probed.iter().any(|remote| remote.path == **path))
+        {
+            return Err(failed(format!("the step timed no {untimed:?}")));
+        }
+        Ok(probed)
     }
 
     /// Whether the calibration times each path from other hosts of `required` into some end
@@ -1429,6 +1531,7 @@ mod tests {
             let recorded = file("recorded.json", serde_json::to_vec(&calibration()).unwrap());
             let bounded = file("bounded.json", serde_json::to_vec(&bounded()).unwrap());
             let stated = file("verdict.json", serde_json::to_vec(verdict).unwrap());
+            let probed = file("probed.json", serde_json::to_vec(&probed()).unwrap());
             let record = if matches!(verdict, quiet::Verdict::Recorded { .. }) {
                 format!("cp '{recorded}' \"$out\"")
             } else {
@@ -1437,12 +1540,14 @@ mod tests {
             let runs = directory.path().join("runs").display().to_string();
             let script = format!(
                 "echo \"$*\" >> '{runs}'\n\
-                 out=; verdict=\n\
+                 out=; verdict=; probe=\n\
+                 case \" $* \" in *' --remote-only '*) probe=1;; esac\n\
                  while [ $# -gt 0 ]; do\n\
                    case \"$1\" in --output) out=$2; shift;; --verdict) verdict=$2; shift;; esac\n\
                    shift\n\
                  done\n\
-                 if [ -n \"$verdict\" ]; then {record}; cp '{stated}' \"$verdict\"\n\
+                 if [ -n \"$probe\" ]; then cp '{probed}' \"$out\"\n\
+                 elif [ -n \"$verdict\" ]; then {record}; cp '{stated}' \"$verdict\"\n\
                  else cp '{bounded}' \"$out\"; fi\n"
             );
             crate::child::tests::shell();
@@ -1459,24 +1564,39 @@ mod tests {
                 .unwrap_or_default()
         }
 
-        /// The host's own calibration as a server given GPUs and starting with `running` finds
-        /// it, its record at `record`.
-        fn host(&self, record: &Path, running: Option<Calibration>) -> Calibration {
-            self.host_given(record, running, true)
+        /// The host's own calibration as a server given GPUs finds it at its start, its record
+        /// at `record`.
+        fn host(&self, record: &Path) -> Calibration {
+            self.host_given(record, true)
         }
 
         /// [`Step::host`] of a server given GPUs when `gpus`, else none.
-        fn host_given(
-            &self,
-            record: &Path,
-            running: Option<Calibration>,
-            gpus: bool,
-        ) -> Calibration {
+        fn host_given(&self, record: &Path, gpus: bool) -> Calibration {
             Calibration::host(
                 Some(record),
                 &self.program,
                 Duration::from_millis(1),
                 &[],
+                gpus,
+            )
+            .unwrap()
+        }
+
+        /// The calibration a server given GPUs when `gpus` goes on with after the daemon's exec,
+        /// its record at `record`, its previous image having copied by `running`, its deployment
+        /// copying over the paths from other hosts of `required`.
+        fn resumed(
+            &self,
+            record: &Path,
+            running: Calibration,
+            required: &[RemotePath],
+            gpus: bool,
+        ) -> Calibration {
+            Calibration::resumed(
+                Some(record),
+                &self.program,
+                Duration::from_millis(1),
+                required,
                 running,
                 gpus,
             )
@@ -1494,43 +1614,86 @@ mod tests {
         }
     }
 
-    /// A server that goes on after the daemon's exec onto a written record reads the record and
-    /// measures nothing, whatever its previous image copied by.
+    /// What the calibration step times of a path from another host alone (`--remote-only`).
+    fn probed() -> Vec<RemoteCost> {
+        vec![RemoteCost {
+            path: RemotePath::Read,
+            destination: LinkEnd::Host,
+            cost: cost(30e9 as u64),
+        }]
+    }
+
+    /// A server that goes on after the daemon's exec onto a current record, the host's own or one
+    /// its settings name, which another server wrote meanwhile, reads it and measures nothing.
     #[test]
-    fn an_exec_onto_a_written_record_reads_it_and_measures_nothing() {
+    fn an_exec_onto_a_current_record_reads_it_and_measures_nothing() {
         let step = Step::new(&quiet::Verdict::Recorded { copy_ms: 1 });
         let record = step.directory.path().join("hlse/transfer-calibration.json");
         std::fs::create_dir_all(record.parent().unwrap()).unwrap();
         calibration().write(&record).unwrap();
-        assert_eq!(step.host(&record, Some(previous())), calibration());
-        assert!(
-            step.runs().is_empty(),
-            "a written record was measured again"
-        );
+        assert_eq!(step.resumed(&record, previous(), &[], true), calibration());
+        assert!(step.runs().is_empty(), "an exec ran the calibration step");
     }
 
-    /// A server that goes on after the daemon's exec from an image that copied by a measurement
-    /// of its own records the host when its paths are quiet, and copies by the record.
+    /// An exec onto an absent record, or onto a record of an earlier format, copies by the
+    /// previous image's calibration: it neither judges the paths quiet nor measures, and leaves
+    /// the record for the next start to measure.
     #[test]
-    fn an_exec_onto_an_unwritten_measurement_records_the_quiet_host() {
+    fn an_exec_onto_a_stale_or_absent_record_copies_by_the_running_calibration() {
         let step = Step::new(&quiet::Verdict::Recorded { copy_ms: 1 });
         let record = step.directory.path().join("hlse/transfer-calibration.json");
-        assert_eq!(step.host(&record, Some(previous())), calibration());
-        assert_eq!(Calibration::read(&record).unwrap(), calibration());
-        let runs = step.runs();
-        assert_eq!(runs.len(), 1);
-        assert!(runs[0].contains("--when-quiet"), "{runs:?}");
+        assert_eq!(step.resumed(&record, previous(), &[], true), previous());
+        assert!(!record.exists(), "an exec wrote the record");
+
+        let mut earlier = serde_json::to_value(calibration()).unwrap();
+        earlier
+            .as_object_mut()
+            .unwrap()
+            .insert("format".into(), 3.into());
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, earlier.to_string()).unwrap();
+        assert_eq!(step.resumed(&record, previous(), &[], true), previous());
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            earlier.to_string(),
+            "an exec replaced the stale record"
+        );
+        assert!(step.runs().is_empty(), "an exec ran the calibration step");
     }
 
-    /// The same exec onto a busy host keeps the previous image's measurement: it writes no record
-    /// and measures nothing more than the recording that found the host busy.
+    /// The bounded measurement a busy start copied by goes on across the exec: the exec records
+    /// nothing in its stead.
     #[test]
-    fn an_exec_onto_a_busy_host_keeps_the_previous_measurement() {
-        let step = Step::new(&quiet::Verdict::Busy { blocker: blocker() });
+    fn an_exec_keeps_the_bounded_measurement_its_previous_image_copied_by() {
+        let step = Step::new(&quiet::Verdict::Recorded { copy_ms: 1 });
         let record = step.directory.path().join("hlse/transfer-calibration.json");
-        assert_eq!(step.host(&record, Some(previous())), previous());
-        assert!(!record.exists(), "a busy host's record was written");
-        assert_eq!(step.runs().len(), 1, "a busy host was measured again");
+        assert_eq!(step.resumed(&record, bounded(), &[], true), bounded());
+        assert!(!record.exists(), "an exec recorded the host");
+        assert!(step.runs().is_empty(), "an exec ran the calibration step");
+    }
+
+    /// An exec whose deployment now copies over a path from another host its calibration does
+    /// not time times that path alone, with bounded copies, and copies by its rate beside the rest
+    /// of the previous image's calibration.
+    #[test]
+    fn an_exec_onto_a_new_path_from_another_host_times_that_path_alone() {
+        let step = Step::new(&quiet::Verdict::Recorded { copy_ms: 1 });
+        let record = step.directory.path().join("hlse/transfer-calibration.json");
+        let mut running = previous();
+        running.remote.clear();
+        let resumed = step.resumed(&record, running.clone(), &[RemotePath::Read], true);
+        assert_eq!(resumed.remote, probed());
+        assert_eq!(resumed.links, running.links);
+        assert!(!record.exists(), "an exec wrote the record");
+        let runs = step.runs();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert!(
+            runs[0].contains("--remote-only")
+                && runs[0].contains("--sample-mib 16 --samples 4")
+                && runs[0].contains("--reads")
+                && !runs[0].contains("--when-quiet"),
+            "{runs:?}"
+        );
     }
 
     /// A first start on a busy host, or one whose measurement's storage does not fit on a GPU,
@@ -1548,7 +1711,7 @@ mod tests {
         ] {
             let step = Step::new(&verdict);
             let record = step.directory.path().join("hlse/transfer-calibration.json");
-            assert_eq!(step.host(&record, None), bounded());
+            assert_eq!(step.host(&record), bounded());
             assert!(!record.exists(), "{verdict:?} wrote the record");
             let runs = step.runs();
             assert_eq!(runs.len(), 2, "{runs:?}");
@@ -1567,7 +1730,7 @@ mod tests {
     fn a_server_given_no_gpu_records_nothing_and_measures_host_storage_alone() {
         let step = Step::new(&quiet::Verdict::Recorded { copy_ms: 1 });
         let record = step.directory.path().join("hlse/transfer-calibration.json");
-        assert_eq!(step.host_given(&record, None, false), bounded());
+        assert_eq!(step.host_given(&record, false), bounded());
         assert!(!record.exists(), "a server given no GPU wrote the record");
         let runs = step.runs();
         assert_eq!(runs.len(), 1, "{runs:?}");
@@ -1576,10 +1739,7 @@ mod tests {
             "{runs:?}"
         );
 
-        assert_eq!(
-            step.host_given(&record, Some(previous()), false),
-            previous()
-        );
+        assert_eq!(step.resumed(&record, previous(), &[], false), previous());
         assert_eq!(step.runs().len(), 1, "an exec given no GPU measured again");
     }
 
@@ -1589,7 +1749,7 @@ mod tests {
     fn a_recording_shown_no_gpu_measures_host_storage_alone() {
         let step = Step::new(&quiet::Verdict::NoGpu);
         let record = step.directory.path().join("hlse/transfer-calibration.json");
-        assert_eq!(step.host(&record, None), bounded());
+        assert_eq!(step.host(&record), bounded());
         assert!(!record.exists(), "a step shown no GPU wrote the record");
         let runs = step.runs();
         assert_eq!(runs.len(), 2, "{runs:?}");
@@ -1608,7 +1768,7 @@ mod tests {
             calibration: Box::new(disturbed.clone()),
         });
         let record = step.directory.path().join("hlse/transfer-calibration.json");
-        assert_eq!(step.host(&record, None), disturbed);
+        assert_eq!(step.host(&record), disturbed);
         assert!(!record.exists(), "a disturbed measurement was written");
         assert_eq!(
             step.runs().len(),
