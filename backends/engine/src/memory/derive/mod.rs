@@ -50,7 +50,9 @@ use std::os::unix::fs::FileExt as _;
 
 use nn::WeightKey;
 use platform::{Event, EventFlags};
-use storage::manifest::{Epoch, Gpu, Manifest, Rank, Reason, Request, Side, Space};
+use storage::manifest::{
+    Epoch, GapReport, Gpu, Manifest, MigrationTiming, Rank, Reason, Request, Side, Space,
+};
 use storage::protocol::{Region, Rounds, Sharing, Span, TensorRecord};
 use storage::{Key, Location, Mode};
 
@@ -563,6 +565,30 @@ fn derive_host(
     );
     let bytes = derived?;
     ended?;
+    let parts_seconds = parted.duration_since(parting).as_secs_f64();
+    let spans_seconds = bound.duration_since(parted).as_secs_f64();
+    let retain_seconds = copying.duration_since(started).as_secs_f64();
+    let derive_seconds = copied.duration_since(copying).as_secs_f64();
+    let release_seconds = copied.elapsed().as_secs_f64();
+    let platform = listing
+        .transfer
+        .as_ref()
+        .and_then(|transfer| transfer.platform.clone());
+    let gap = GapReport::from_migration(
+        platform,
+        bytes,
+        manifest.predicted,
+        manifest.bound,
+        MigrationTiming {
+            planning: manifest.planning,
+            parts_seconds,
+            spans_seconds,
+            retain_seconds,
+            derive_seconds,
+            conversion_seconds: 0.0,
+            release_seconds,
+        },
+    );
     // The measured side of the manifest's prediction and bound: retaining the sources, the
     // derivation (the Storage Server's storages and the copies' task), and releasing the sources.
     tracing::info!(
@@ -570,9 +596,11 @@ fn derive_host(
         tensors = tensors.len(),
         bytes,
         predicted_seconds = manifest.predicted,
+        measured_seconds = gap.measured_seconds,
         bound_seconds = manifest.bound,
+        gap_seconds = gap.total_gap_seconds(),
         planning_seconds = manifest.planning.seconds,
-        parts_seconds = parted.duration_since(parting).as_secs_f64(),
+        parts_seconds,
         conversions = parts
             .iter()
             .map(|part| part.conversions.len())
@@ -590,10 +618,11 @@ fn derive_host(
             .map(|weight| weight.runs.run)
             .min()
             .unwrap_or(0),
-        spans_seconds = bound.duration_since(parted).as_secs_f64(),
-        retain_seconds = copying.duration_since(started).as_secs_f64(),
-        derive_seconds = copied.duration_since(copying).as_secs_f64(),
-        release_seconds = copied.elapsed().as_secs_f64(),
+        spans_seconds,
+        retain_seconds,
+        derive_seconds,
+        release_seconds,
+        gap_table = %gap.format_table(),
         "derived the host's weights"
     );
     Ok(Some(plan(parts)))

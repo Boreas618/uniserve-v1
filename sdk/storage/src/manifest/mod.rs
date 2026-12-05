@@ -47,6 +47,8 @@
 
 pub mod cache;
 mod compute;
+mod encode;
+pub mod gap;
 pub mod layout;
 mod program;
 pub mod region;
@@ -65,6 +67,7 @@ pub type Names = foldhash::fast::RandomState;
 
 use serde::{Deserialize, Serialize};
 
+pub use gap::{GapReport, GapRow, MigrationTiming};
 pub use layout::{Canonical, Encoding, Field, Logical, Piece, Segment, StorageLayout};
 pub use region::Span;
 pub use tasks::{BoundManifest, Spans};
@@ -74,8 +77,6 @@ use crate::records::Location;
 use crate::transfer::{EndBandwidth, LinkBandwidth, LinkEnd, PoolBandwidth, RowBandwidth};
 
 pub use crate::error::{Error, Result};
-
-use crate::key::Digest;
 
 /// One chunk of a storage: its bytes and the key its storage is retained
 /// under.
@@ -364,13 +365,9 @@ pub struct Request {
 }
 
 impl Request {
-    /// The digest of everything the manifest is computed from.
+    /// The compact canonical SHA-256 digest of everything the manifest is computed from.
     pub fn digest(&self) -> Result<[u8; 32]> {
-        let encoded = rmp_serde::to_vec(self)
-            .map_err(|error| Error::Manifest(format!("encoding a manifest request: {error}")))?;
-        let mut digest = Digest::new(b"hlse-manifest-request");
-        digest.bytes(&encoded);
-        Ok(digest.finish())
+        Ok(encode::request_digest(self))
     }
 }
 
@@ -648,25 +645,9 @@ impl Manifest {
         compute::costs(request)
     }
 
-    /// The digest of everything the manifest directs.
+    /// The compact canonical SHA-256 digest of everything the manifest directs.
     pub fn compute_digest(&self) -> Result<[u8; 32]> {
-        let directed = (
-            &self.request,
-            &self.gpus,
-            &self.mappings,
-            &self.stagings,
-            &self.encodes,
-            &self.copies,
-            &self.rounds,
-            &self.decodes,
-            &self.fills,
-            &self.missing,
-        );
-        let encoded = rmp_serde::to_vec(&directed)
-            .map_err(|error| Error::Manifest(format!("encoding a manifest: {error}")))?;
-        let mut digest = Digest::new(b"hlse-manifest");
-        digest.bytes(&encoded);
-        Ok(digest.finish())
+        Ok(encode::manifest_digest(self))
     }
 
     /// The key a staging space of the manifest is retained under.
