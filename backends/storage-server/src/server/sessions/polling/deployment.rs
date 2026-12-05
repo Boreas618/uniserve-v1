@@ -13,7 +13,8 @@ use hlse_core::machine::{Backend, run};
 use serde::{Deserialize, Serialize};
 use storage::protocol::{BufferPoolListing, ErrorKind, Holding, Key, Lent, RetainedWeights, Segment};
 use storage::runtime::{
-    Cause, Completion, GroupId, Open, Opened, OwnerId, Registers, Request, RequestId,
+    Cause, Completion, FIXED_SINCE, GroupId, Open, Opened, OwnerId, Registers, Request, RequestId,
+    VERSIONS,
 };
 use storage::{Interest, QueueDescriptors, QueuePair, Signals};
 
@@ -254,6 +255,9 @@ struct Queue {
     pending: VecDeque<Vec<u8>>,
     /// The engine broke the ring's indices: the queue is served no more.
     broken: bool,
+    /// The version of the buffer pool's runtime interface the queue pair's session agreed on:
+    /// every record written to it is of that version ([`Carry::carry`]).
+    version: u32,
 }
 
 /// A queue pair's state as it crosses an exec of the process.
@@ -263,6 +267,16 @@ pub(super) struct QueueHandoff {
     completed: Vec<(GroupId, u64)>,
     pending: Vec<Vec<u8>>,
     broken: bool,
+    /// The version the queue pair's session agreed on; a predecessor that states none spoke
+    /// version 16 alone, which every one of its sessions agreed on ([`unstated_version`]).
+    #[serde(default = "unstated_version")]
+    version: u32,
+}
+
+/// The version of the runtime interface a queue pair handed over without one agreed on: the
+/// builds that write no version beside a queue pair spoke version 16 alone.
+fn unstated_version() -> u32 {
+    16
 }
 
 /// What sees one pool's inputs: its trace when built with the `verification` feature, or a
@@ -624,9 +638,18 @@ impl Carry<'_> {
             );
         }
         if let Some(served) = self.queues.get_mut(&queue) {
-            let mut record = Vec::new();
-            completion.encode(id, &mut record);
-            served.pending.push_back(record);
+            // A session of a version before `Fixed` (`FIXED_SINCE`) is not told fixity: its
+            // engine cannot read the record, and its allocator has nothing to learn it by. The
+            // pool's ledgers still refuse the moves of fixed places it chooses, as the builds
+            // of that version refused the moves of unmovable blocks, so it is served as they
+            // served it. The trace keeps what the pool produced, written or not.
+            let spoken =
+                served.version >= FIXED_SINCE || !matches!(completion, Completion::Fixed { .. });
+            if spoken {
+                let mut record = Vec::new();
+                completion.encode(id, &mut record);
+                served.pending.push_back(record);
+            }
         }
         self.produced.push((queue, id, completion));
         None
@@ -1288,6 +1311,16 @@ impl Deployment {
         self.watch.acted(deployment, input);
         let regions = admitted?;
         self.next += 1;
+        // The version every record to the session's queue pairs is written in. `admit` refuses
+        // a window that shares no version with this build's, so an admitted session has one.
+        let version = match open.agree(VERSIONS) {
+            Ok(version) => version,
+            Err(refusal) => {
+                self.pool.end(client);
+                self.watch.acted(deployment, || Input::Close(client));
+                return Err(refusal);
+            }
+        };
 
         let mut registers = Vec::with_capacity(open.schedulers.len());
         let mut descriptors = Vec::with_capacity(open.schedulers.len() * QueueDescriptors::COUNT);
@@ -1319,6 +1352,7 @@ impl Deployment {
                         .collect(),
                     pending: VecDeque::new(),
                     broken: false,
+                    version,
                 },
             ));
             registers.push(Registers { completed });
@@ -1352,8 +1386,7 @@ impl Deployment {
                 limits,
                 registers,
                 session: client,
-                // `admit` refused a layout of no common version, so this is the agreement.
-                version: open.agree(storage::runtime::VERSIONS).ok(),
+                version: Some(version),
                 // The server states its transports ([`super::super::Sessions::open`]).
                 transports: Vec::new(),
             },
@@ -1585,6 +1618,7 @@ impl Deployment {
                     .collect(),
                 pending: served.pending.iter().cloned().collect(),
                 broken: served.broken,
+                version: served.version,
             });
         }
         Ok((deployment.to_owned(), PoolRef(&self.pool), self.next, queues))
@@ -1639,9 +1673,13 @@ impl Deployment {
                         .collect(),
                     pending: queue.pending.into(),
                     broken: queue.broken,
+                    version: queue.version,
                 },
             );
         }
         Ok(hosted)
     }
 }
+
+#[cfg(test)]
+mod tests;

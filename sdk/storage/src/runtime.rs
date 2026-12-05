@@ -8,9 +8,9 @@
 use crate::{Error, Result};
 
 pub use hlse_core::storage::{
-    Cause, Class, Completion, Context, Demand, GROUPS, Group, GroupId, Groups, Lender, Location,
-    Medium, Open, Opened, OwnerId, Page, Region, Registers, Request, RequestId, Segments, Stamps,
-    TransportCode, VERSIONS, Versions, WireError, number,
+    Cause, Class, Completion, Context, Demand, FIXED_SINCE, GROUPS, Group, GroupId, Groups, Lender,
+    Location, Medium, Open, Opened, OwnerId, Page, Region, Registers, Request, RequestId, Segments,
+    Stamps, TransportCode, VERSIONS, Versions, WireError, number,
 };
 
 impl From<WireError> for Error {
