@@ -174,9 +174,13 @@ mod tests {
             },
             Request::Instance,
             Request::Owners,
-            Request::Keys {
+            Request::Take {
+                owner: OwnerId(1),
                 session: 3,
-                owner: OwnerId(9),
+                lent: OwnerId(9),
+                class: 2,
+                at: 4,
+                count: 6,
             },
             Request::Pin {
                 owner: OwnerId(1),
@@ -386,10 +390,10 @@ mod tests {
                 runs: vec![(2, OwnerId(5), 0, 0, 12), (2, OwnerId(5), 1, 4, 8)],
             },
             Completion::Owners { runs: Vec::new() },
-            Completion::Keys {
-                blocks: vec![(0, 0, Key([4; 32])), (1, 7, Key([5; 32]))],
+            Completion::Taken {
+                blocks: vec![vec![page(0, 2)], vec![page(0, 4), page(1, 9)]],
             },
-            Completion::Keys { blocks: Vec::new() },
+            Completion::Taken { blocks: Vec::new() },
         ];
 
         for completion in &completions {

@@ -513,12 +513,10 @@ fn a_recurrent_state_s_continuation_imports_the_checkpoint_its_commit_publishes(
 }
 
 /// P/D of a model that keeps a recurrent state, whose decode replica holds a cached prefix of the
-/// prompt: the continuation maps the prefix, takes the lent positions past it (the lend's committed
-/// blocks pinned in place, the rest imported), and its imported step's commit takes the checkpoint
-/// at the prompt's last block boundary as the one it holds. The import brought the state after the
-/// lent positions into its live page, so its first call, a decode of the sampled token, restores no
-/// checkpoint: neither the mapped prefix's, which the imported step superseded, nor the one the
-/// import brought.
+/// prompt in the same pool: the continuation skips the prefix cache, takes every committed block
+/// of its lent owner in place by position (`Request::Take`), imports only the tail block and the
+/// recurrent state's live value and checkpoint, and decodes from the imported state without
+/// restoring any checkpoint.
 #[test]
 fn a_recurrent_state_s_continuation_over_a_cached_prefix_decodes_from_the_imported_state() {
     // Five whole blocks and a partial one: the decode replica holds the prompt's first two
@@ -548,7 +546,7 @@ fn a_recurrent_state_s_continuation_over_a_cached_prefix_decodes_from_the_import
 
     // The decode replica forgets the prompt's blocks, then computes a request whose prompt is the
     // prompt's first two blocks and a token past them: it publishes those blocks and the
-    // checkpoint at their end, which the continuation maps.
+    // checkpoint at their end.
     let (reply, replied) = crossbeam_channel::bounded(1);
     harness.apply(Message::Flush(reply));
     replied.try_recv().unwrap();
@@ -562,29 +560,41 @@ fn a_recurrent_state_s_continuation_over_a_cached_prefix_decodes_from_the_import
     continuation.lend = Some(lend);
     let skip = harness.taken().len();
     let batches = resubmitted(&mut harness, continuation, generated);
-    // The appended context takes the blocks past the mapped prefix through the prompt's end from
-    // the lend: the lend lies in this pool, so its committed blocks are pinned in place and the
-    // import brings the rest; the mapped prefix comes from neither.
+    // A continuation of a lend in this pool skips the prefix cache (no Pin), takes all whole
+    // committed blocks from position 0 via Take, and imports only the tail block.
     let mut taken: Vec<u32> = Vec::new();
+    let mut imported: Vec<u32> = Vec::new();
+    let mut pinned = 0usize;
     for request in harness.taken().into_iter().skip(skip) {
         match request {
-            Request::Pin {
-                class: 0, at, keys, ..
-            } if at >= CACHED / BLOCK => {
-                taken.extend(at..at + keys.len() as u32);
+            Request::Pin { class: 0, .. } => pinned += 1,
+            Request::Take {
+                class: 0,
+                at,
+                count,
+                ..
+            } => {
+                taken.extend(at..at + count);
             }
             Request::Import { tables, .. } => {
                 let appended = tables.into_iter().filter(|(class, ..)| *class == 0);
-                taken.extend(appended.flat_map(|(_, at, count)| at..at + count));
+                imported.extend(appended.flat_map(|(_, at, count)| at..at + count));
             }
             _ => {}
         }
     }
     taken.sort_unstable();
-    let past: Vec<u32> = (CACHED / BLOCK..PROMPT.div_ceil(BLOCK)).collect();
+    imported.sort_unstable();
+    assert_eq!(pinned, 0, "same-pool lend skips the prefix cache");
     assert_eq!(
-        taken, past,
-        "the lent positions past the mapped prefix, each once"
+        taken,
+        (0..PROMPT / BLOCK).collect::<Vec<u32>>(),
+        "Take covers every whole committed block from position 0"
+    );
+    assert_eq!(
+        imported,
+        vec![PROMPT / BLOCK],
+        "Import brings only the uncommitted tail block"
     );
     continued(&harness, id, PROMPT, &batches, &[PROMPT as i32]);
 
@@ -597,6 +607,144 @@ fn a_recurrent_state_s_continuation_over_a_cached_prefix_decodes_from_the_import
         "the first decode continues from the imported state: {:?}",
         first.columns.state_copies
     );
+}
+
+/// Under target-side eviction pressure while a lend stands, a continuation's prefix blocks stay
+/// held by its lent owner and move directly into the continuation via `Take` (no prefix-cache
+/// lookup, no gap where neither owner holds them): the continuation completes its full decode
+/// budget with no missing blocks.
+#[test]
+fn a_lent_owner_s_prefix_blocks_complete_under_target_eviction_pressure() {
+    const PROMPT: u32 = 4 * BLOCK + 2;
+    let mut harness = Deployment::tokens()
+        .slots(2)
+        .kv_units(20)
+        .cache(&[
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
+        ])
+        .build();
+
+    // First request primes and caches the first two blocks so the lent request commits duplicates
+    // alongside unique blocks.
+    let primer = harness.submit(sharing(10, 1, 2 * BLOCK + 1, 1));
+    harness.run_until(50, |harness| harness.terminal(primer).is_some());
+    assert!(harness.finished_with(primer, FinishReason::MaxTokens));
+
+    // The request to hand off computes the same prefix with cache reads off so its first two
+    // commits hit Duplicate (committed private blocks), then commits two further shared blocks
+    // plus a tail, and lends its owner.
+    let mut request = sharing(1, 1, PROMPT, BUDGET);
+    request.cache.read = false;
+    request.transfer = true;
+    let id = harness.submit(request.clone());
+    harness.run_until(50, |harness| harness.terminal(id).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Handoff,
+        lend: Some(lend),
+        ..
+    }) = harness.terminal(id)
+    else {
+        panic!("{:?}", harness.events(id));
+    };
+    let generated = harness.tokens(id);
+    let commits: Vec<_> = harness
+        .responses()
+        .into_iter()
+        .filter(|(req, _)| matches!(req, Request::Commit { class: 0, .. }))
+        .collect();
+    let duplicate_keys: Vec<Key> = commits
+        .iter()
+        .filter_map(|(req, comp)| match (req, comp) {
+            (
+                Request::Commit {
+                    owner,
+                    class: 0,
+                    key,
+                    ..
+                },
+                Completion::Duplicate,
+            ) if owner.0 == lend.owner => Some(*key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        duplicate_keys.len(),
+        2,
+        "the lent owner ({}) holds two committed private duplicate blocks: {commits:?}",
+        lend.owner
+    );
+
+    // Target-side eviction pressure: flush the cache (evicting the primer's cached copies of the
+    // duplicate keys while the lent owner keeps its private copies and shared blocks) and churn
+    // unrelated requests that fill and evict the remaining pool capacity while the lend stands.
+    let pressure_start = harness.responses().len();
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    harness.apply(Message::Flush(reply));
+    replied.try_recv().unwrap();
+    harness.run(5);
+    for seq in 20u64..24 {
+        let filler = harness.submit(token(seq, 4 * BLOCK + 1, 2));
+        harness.run_until(50, |harness| harness.terminal(filler).is_some());
+        assert!(harness.finished_with(filler, FinishReason::MaxTokens));
+    }
+    let evicted: HashSet<Key> = harness
+        .responses()
+        .into_iter()
+        .skip(pressure_start)
+        .filter_map(|(_, comp)| match comp {
+            Completion::Evicted { keys } => Some(keys),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        duplicate_keys.iter().all(|key| evicted.contains(key)),
+        "eviction pressure removed the cached copies of the duplicate keys while the lend stood"
+    );
+
+    // Continuation arrives under that eviction pressure: Take moves all four committed blocks
+    // (both the two duplicate private blocks and the two shared blocks) directly from the lent
+    // owner, Import copies only the tail and recurrent state, and the request completes intact.
+    let mut continuation = request;
+    continuation.cache.read = true;
+    continuation.transfer = false;
+    continuation.lend = Some(lend);
+    let skip = harness.responses().len();
+    let batches = resubmitted(&mut harness, continuation, generated);
+
+    let mut taken_blocks = 0usize;
+    let mut pinned = 0usize;
+    let mut imported: Vec<u32> = Vec::new();
+    for (req, comp) in harness.responses().into_iter().skip(skip) {
+        match (req, comp) {
+            (Request::Pin { class: 0, .. }, _) => pinned += 1,
+            (Request::Take { class: 0, .. }, Completion::Taken { blocks }) => {
+                taken_blocks += blocks.len();
+            }
+            (Request::Import { tables, .. }, Completion::Imported { .. }) => {
+                imported.extend(
+                    tables
+                        .into_iter()
+                        .filter(|(class, ..)| *class == 0)
+                        .flat_map(|(_, at, count)| at..at + count),
+                );
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(pinned, 0, "same-pool lend skips the prefix cache");
+    assert_eq!(
+        taken_blocks,
+        (PROMPT / BLOCK) as usize,
+        "every committed prefix block (duplicate and shared) was taken in place"
+    );
+    assert_eq!(
+        imported,
+        vec![PROMPT / BLOCK],
+        "only the tail block was imported"
+    );
+    continued(&harness, id, PROMPT, &batches, &[PROMPT as i32]);
 }
 
 /// A request a drain evicts leaves as migratable only once the commits of its blocks completed:

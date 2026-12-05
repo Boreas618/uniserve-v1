@@ -1082,3 +1082,142 @@ fn a_store_to_the_remote_store_is_responded_to_when_the_connector_has_put_the_ke
         Some(Completion::Stored { keys: Vec::new() })
     );
 }
+
+/// Positional `Take` moves both shared blocks and committed private duplicate blocks directly from
+/// a lent owner to the continuation owner with no window where neither holds them, stops at an
+/// uncommitted tail, and keeps every taken block alive through cache eviction and the lend's end.
+#[test]
+fn a_take_moves_shared_and_duplicate_committed_blocks_without_eviction_gap() {
+    let mut fixture = Fixture::new();
+
+    // Owner 1 caches key 7 and detaches, leaving its block cached alone.
+    fixture.cached(1, 7);
+
+    // Owner 2 allocates three positions: pos 0 hits Duplicate (committed private), pos 1 commits
+    // shared under key 8, and pos 2 stays an uncommitted private tail.
+    fixture.attach(2, PREFILL);
+    let p0 = fixture.allocate(2, 0, 1)[0];
+    let p1 = fixture.allocate(2, 1, 1)[0];
+    let _p2 = fixture.allocate(2, 2, 1)[0];
+    assert_eq!(
+        fixture.commit(2, 0, 7, Vec::new()),
+        Some(Completion::Duplicate)
+    );
+    assert_eq!(
+        fixture.commit(2, 1, 8, Vec::new()),
+        Some(Completion::Committed)
+    );
+    assert_eq!(
+        fixture.ask(Request::Lend {
+            owner: OwnerId(2),
+            lease: 100,
+            after: Vec::new(),
+        }),
+        Some(Completion::Done)
+    );
+
+    // Target-side eviction pressure: key 7's cached copy is evicted, while owner 2's private
+    // committed copy at pos 0 and shared copy at pos 1 stay held by the lend.
+    assert_eq!(
+        fixture.ask(Request::Evict {
+            keys: vec![key(7), key(8)],
+        }),
+        Some(Completion::Evicted { keys: vec![key(7)] })
+    );
+
+    // Continuation owner 5 takes pos 0 (private duplicate) and pos 1 (shared), stopping at pos 2.
+    fixture.attach(5, PREFILL);
+    assert_eq!(
+        fixture.ask(Request::Take {
+            owner: OwnerId(5),
+            session: SERVING,
+            lent: OwnerId(2),
+            class: KV,
+            at: 0,
+            count: 3,
+        }),
+        Some(Completion::Taken {
+            blocks: vec![vec![page(p0)], vec![page(p1)]],
+        })
+    );
+    fixture.checked();
+
+    // Ending the lend frees only the uncommitted tail (p2); p0 and p1 belong to owner 5 now and
+    // survive eviction pressure.
+    assert!(fixture.pool.give_back(SERVING, OwnerId(2)));
+    fixture.checked();
+    assert_eq!(
+        fixture.ask(Request::Evict { keys: vec![key(8)] }),
+        Some(Completion::Evicted { keys: Vec::new() })
+    );
+    // p2 and owner 1's evicted block are free; p0 and p1 are still held by owner 5 (out of 4).
+    assert_eq!(fixture.free(UNITS), 2);
+
+    // Detaching owner 5 frees the private duplicate p0 immediately; shared p1 stays cached until
+    // evicted.
+    assert_eq!(fixture.detach(5, Vec::new()), Some(Completion::Done));
+    fixture.checked();
+    assert_eq!(fixture.free(UNITS), 3);
+    assert_eq!(
+        fixture.ask(Request::Evict { keys: vec![key(8)] }),
+        Some(Completion::Evicted { keys: vec![key(8)] })
+    );
+    assert_eq!(fixture.free(UNITS), 4);
+}
+
+/// `Take` refuses when a target position is already occupied in the asking owner's table and
+/// leaves the lent owner's table intact.
+#[test]
+fn a_take_refuses_occupied_target_positions() {
+    let mut fixture = Fixture::new();
+    fixture.attach(1, PREFILL);
+    let p0 = fixture.allocate(1, 0, 1)[0];
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    assert_eq!(
+        fixture.ask(Request::Lend {
+            owner: OwnerId(1),
+            lease: 100,
+            after: Vec::new(),
+        }),
+        Some(Completion::Done)
+    );
+
+    // Owner 2 already holds position 0: Take refuses with Cause::Position.
+    fixture.attach(2, PREFILL);
+    let _ = fixture.allocate(2, 0, 1);
+    assert_eq!(
+        fixture.ask(Request::Take {
+            owner: OwnerId(2),
+            session: SERVING,
+            lent: OwnerId(1),
+            class: KV,
+            at: 0,
+            count: 1,
+        }),
+        Some(Completion::Refused {
+            cause: Cause::Position,
+        })
+    );
+    fixture.checked();
+
+    // The lent block was not removed from owner 1: detaching owner 2 frees a slot row and
+    // owner 3 with a free table takes it.
+    assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
+    fixture.attach(3, PREFILL);
+    assert_eq!(
+        fixture.ask(Request::Take {
+            owner: OwnerId(3),
+            session: SERVING,
+            lent: OwnerId(1),
+            class: KV,
+            at: 0,
+            count: 1,
+        }),
+        Some(Completion::Taken {
+            blocks: vec![vec![page(p0)]],
+        })
+    );
+}

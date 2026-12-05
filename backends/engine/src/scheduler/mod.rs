@@ -347,14 +347,13 @@ pub struct Scheduler {
     adoptions: serving::Adoptions,
     /// The positions a continuation's owner holds of each class before its import, by owner,
     /// until the import is answered: those of a pre-copy holder it took and those its in-place
-    /// adoption pinned. The import names none of them, and a failed import releases them before
+    /// adoption took. The import names none of them, and a failed import releases them before
     /// the request computes its prompt.
     adopted: HashMap<OwnerId, std::collections::BTreeMap<u8, std::collections::BTreeSet<u32>>>,
-    /// The blocks a continuation's owner pinned in place of its lent owner's, `(class, position)`
-    /// with the key each was pinned under, by owner, until the request publishes them or the
-    /// owner leaves: cached under their keys already, they publish without a `Commit`
-    /// ([`Scheduler::publish`]).
-    in_place: HashMap<OwnerId, std::collections::BTreeMap<(u8, u32), storage::Key>>,
+    /// The blocks a continuation's owner took in place from its lent owner, `(class, position)`,
+    /// by owner, until the request publishes them or the owner leaves: committed on the
+    /// predecessor already, they publish without a `Commit` ([`Scheduler::publish`]).
+    in_place: HashMap<OwnerId, std::collections::BTreeSet<(u8, u32)>>,
     /// The pool's answer to the pre-copy's `Owners` listing while one is asked: `Some(None)` for a
     /// refusal.
     owners_listed: Option<Option<Vec<serving::OwnerRun>>>,

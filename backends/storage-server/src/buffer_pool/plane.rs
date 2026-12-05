@@ -133,6 +133,22 @@ fn fields(input: &Input) -> Option<Value> {
             let keys: Vec<String> = keys.iter().map(|key| key.hex()).collect();
             json!({ "k": "pin", "o": owner(o.0), "c": class, "at": at, "keys": keys })
         }
+        Request::Take {
+            owner: o,
+            session,
+            lent,
+            class,
+            at,
+            count,
+        } => json!({
+            "k": "take",
+            "o": owner(o.0),
+            "s": session,
+            "l": lent.0,
+            "c": class,
+            "at": at,
+            "n": count,
+        }),
         Request::Commit {
             owner: o,
             class,

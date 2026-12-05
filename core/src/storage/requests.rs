@@ -292,94 +292,6 @@ pub(super) fn read_owner_runs(
     Ok(runs)
 }
 
-pub(super) fn push_key_entries(out: &mut Vec<u8>, blocks: &[(u8, u32, Key)])
-    ensures
-        final(out)@ =~= old(out)@ + spec_u32_to_le_bytes(blocks@.len() as u32)
-            + spec_key_entries_body(blocks@),
-{
-    let ghost base = out@ + spec_u32_to_le_bytes(blocks@.len() as u32);
-    push_u32_le(out, blocks.len() as u32);
-    let mut i: usize = 0;
-    while i < blocks.len()
-        invariant
-            i <= blocks@.len(),
-            out@ =~= base + spec_key_entries_body(blocks@.subrange(0, i as int)),
-        decreases blocks@.len() - i,
-    {
-        let ghost prev = blocks@.subrange(0, i as int);
-        let ghost next = blocks@.subrange(0, (i + 1) as int);
-        let (class, at, key) = blocks[i];
-        out.push(class);
-        push_u32_le(out, at);
-        push_slice(out, &key.0);
-        proof {
-            assert(next.drop_last() =~= prev);
-            assert(next.last() == blocks@[i as int]);
-            assert(spec_key_entries_body(next)
-                =~= spec_key_entries_body(prev) + spec_encode_key_entry(blocks@[i as int]));
-            assert((base + spec_key_entries_body(prev)) + spec_encode_key_entry(blocks@[i as int])
-                =~= base + spec_key_entries_body(next));
-        }
-        i += 1;
-    }
-    proof {
-        assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
-    }
-}
-
-pub(super) fn read_key_entries(
-    reader: &mut Reader<'_>,
-) -> (res: Result<Vec<(u8, u32, Key)>, WireError>)
-    requires
-        old(reader).wf(),
-    ensures
-        final(reader).wf(),
-        final(reader).buf == old(reader).buf,
-        match res {
-            Ok(bs) => {
-                &&& bs@.len() <= u32::MAX
-                &&& old(reader).rem() =~= spec_u32_to_le_bytes(bs@.len() as u32)
-                    + spec_key_entries_body(bs@) + final(reader).rem()
-            }
-            Err(_) => true,
-        },
-{
-    let count = reader.length(37)?;
-    let ghost after_len = reader.rem();
-    let mut blocks: Vec<(u8, u32, Key)> = Vec::with_capacity(count);
-    let mut i: usize = 0;
-    while i < count
-        invariant
-            i <= count,
-            count <= u32::MAX,
-            reader.wf(),
-            reader.buf == old(reader).buf,
-            blocks@.len() == i,
-            after_len =~= spec_key_entries_body(blocks@) + reader.rem(),
-        decreases count - i,
-    {
-        let class = reader.byte()?;
-        let at = reader.word()?;
-        let key = reader.key()?;
-        let entry = (class, at, key);
-        let ghost prev = blocks@;
-        blocks.push(entry);
-        proof {
-            assert(blocks@.drop_last() =~= prev);
-            assert(blocks@.last() == entry);
-            assert(spec_key_entries_body(blocks@)
-                =~= spec_key_entries_body(prev) + spec_encode_key_entry(entry));
-            assert(after_len =~= spec_key_entries_body(blocks@) + reader.rem());
-        }
-        i += 1;
-    }
-    proof {
-        assert(old(reader).rem() =~= spec_u32_to_le_bytes(blocks@.len() as u32)
-            + spec_key_entries_body(blocks@) + reader.rem());
-    }
-    Ok(blocks)
-}
-
 pub(super) fn read_blocks(reader: &mut Reader<'_>) -> (res: Result<Vec<Vec<Page>>, WireError>)
     requires
         old(reader).wf(),
@@ -802,7 +714,7 @@ impl Request {
             matches!(
                 *self,
                 Self::Grow {.. } | Self::Reply {.. } | Self::Moved {.. } | Self::Instance | Self::Lease {.. }
-                    | Self::Owners | Self::Keys {.. }
+                    | Self::Owners | Self::Take {.. }
             ),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_request(id, *self),
@@ -842,10 +754,25 @@ impl Request {
             Self::Owners => {
                 record.push(26);
             }
-            Self::Keys { session, owner } => {
-                record.push(27);
-                push_u32_le(record, *session);
+            Self::Take { owner, session, lent, class, at, count } => {
+                let ghost base = record@;
+                record.push(28);
                 push_u64_le(record, owner.0);
+                push_u32_le(record, *session);
+                push_u64_le(record, lent.0);
+                record.push(*class);
+                push_u32_le(record, *at);
+                push_u32_le(record, *count);
+                proof {
+                    assert(record@ =~= base
+                        + seq![28u8]
+                        + spec_u64_to_le_bytes(owner.0)
+                        + spec_u32_to_le_bytes(*session)
+                        + spec_u64_to_le_bytes(lent.0)
+                        + seq![*class]
+                        + spec_u32_to_le_bytes(*at)
+                        + spec_u32_to_le_bytes(*count));
+                }
             }
             _ => {}
         }
@@ -881,7 +808,7 @@ impl Request {
             | Self::Instance
             | Self::Lease {.. }
             | Self::Owners
-            | Self::Keys {.. } => self.encode_part_d(id, record),
+            | Self::Take {.. } => self.encode_part_d(id, record),
         }
     }
 
@@ -1659,9 +1586,77 @@ impl Request {
         Ok(decoded)
     }
 
-    /// Decodes request variants 21 through 25 after the record's identity and tag.
+    pub(super) fn decode_take(
+        Ghost(id): Ghost<RequestId>,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<DecodedRequest, WireError>)
+        requires
+            old(reader).wf(),
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(decoded) => spec_u64_to_le_bytes(id.0) + seq![28u8] + old(reader).rem()
+                    =~= decoded.spec_encode(id) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        let ghost b0 = seq![28u8];
+        let ghost r0 = reader.rem();
+        let owner = OwnerId(reader.long()?);
+        let ghost r1 = reader.rem();
+        let ghost b1 = b0 + spec_u64_to_le_bytes(owner.0);
+        proof {
+            lemma_seq_step(b0, spec_u64_to_le_bytes(owner.0), r1, r0);
+        }
+        let session = reader.word()?;
+        let ghost r2 = reader.rem();
+        let ghost b2 = b1 + spec_u32_to_le_bytes(session);
+        proof {
+            lemma_seq_step(b1, spec_u32_to_le_bytes(session), r2, r1);
+        }
+        let lent = OwnerId(reader.long()?);
+        let ghost r3 = reader.rem();
+        let ghost b3 = b2 + spec_u64_to_le_bytes(lent.0);
+        proof {
+            lemma_seq_step(b2, spec_u64_to_le_bytes(lent.0), r3, r2);
+        }
+        let class = reader.byte()?;
+        let ghost r4 = reader.rem();
+        let ghost b4 = b3 + seq![class];
+        proof {
+            lemma_seq_step(b3, seq![class], r4, r3);
+        }
+        let at = reader.word()?;
+        let ghost r5 = reader.rem();
+        let ghost b5 = b4 + spec_u32_to_le_bytes(at);
+        proof {
+            lemma_seq_step(b4, spec_u32_to_le_bytes(at), r5, r4);
+        }
+        let count = reader.word()?;
+        let ghost r6 = reader.rem();
+        let ghost b6 = b5 + spec_u32_to_le_bytes(count);
+        let decoded = DecodedRequest::Ready(Self::Take {
+            owner,
+            session,
+            lent,
+            class,
+            at,
+            count,
+        });
+        proof {
+            lemma_seq_step(b5, spec_u32_to_le_bytes(count), r6, r5);
+            assert(b0 + r0 == b6 + r6);
+            assert(decoded.spec_encode(id) == spec_u64_to_le_bytes(id.0) + b6);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b6, r6, b6 + r6);
+        }
+        Ok(decoded)
+    }
+
+    /// Decodes request variants 21 through 28 after the record's identity and tag.
     ///
-    /// Every variant of three fields is decoded by its own function whose proof chains
+    /// Every variant of three or more fields is decoded by its own function whose proof chains
     /// [`lemma_seq_step`] over the fields read so far, as [`Self::decode_tag_b`] does.
     pub(super) fn decode_tag_d(
         Ghost(id): Ghost<RequestId>,
@@ -1670,7 +1665,7 @@ impl Request {
     ) -> (res: Result<DecodedRequest, WireError>)
         requires
             old(reader).wf(),
-            21 <= tag && tag <= 27,
+            21 <= tag && tag <= 28,
         ensures
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
@@ -1687,10 +1682,8 @@ impl Request {
             24 => Ok(DecodedRequest::Ready(Self::Instance)),
             25 => Ok(DecodedRequest::Ready(Self::Lease { arena: reader.word()? })),
             26 => Ok(DecodedRequest::Ready(Self::Owners)),
-            _ => Ok(DecodedRequest::Ready(Self::Keys {
-                session: reader.word()?,
-                owner: OwnerId(reader.long()?),
-            })),
+            27 => Err(wire_err("request variant 27 is of no version this build speaks")),
+            _ => Self::decode_take(Ghost(id), reader),
         }
     }
 
@@ -1712,13 +1705,13 @@ impl Request {
             Self::decode_tag_b(Ghost(id), tag, &mut reader)?
         } else if tag <= 20 {
             Self::decode_tag_c(Ghost(id), tag, &mut reader)?
-        } else if tag <= 27 {
+        } else if tag <= 28 {
             Self::decode_tag_d(Ghost(id), tag, &mut reader)?
         } else {
             return Err(wire_err_u8(
                 "request variant ",
                 tag,
-                " is of no version this build speaks (16 to 17)",
+                " is of no version this build speaks (16 to 18)",
             ));
         };
         reader.end()?;

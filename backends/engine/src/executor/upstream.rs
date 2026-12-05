@@ -727,7 +727,7 @@ mod tests {
     #[test]
     fn a_relayed_session_is_responded_to_with_what_the_peer_s_ranks_hold() {
         let open = Open {
-            oldest: VERSIONS.oldest(),
+            oldest: VERSIONS.newest(),
             newest: Some(VERSIONS.newest()),
             epoch: 3,
             trial: false,

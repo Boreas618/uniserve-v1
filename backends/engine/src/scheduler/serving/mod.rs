@@ -17,7 +17,7 @@
 //! | `Emit` | the client's events, the tokens being `Requests`' committed ones | — |
 //! | `Migrate` | `Request::Lend` of the old owner, `Attach` of a new one on the new group, its `Import` of every position, `Commit` of the copied shared blocks | their identities → `migrated` |
 //! | `Lend` | `Request::Lend` of the owner for the deployment's lease | `Done` → `taken`, a refusal → `refused` |
-//! | `Import` | for a lend of this pool, `Request::Keys` of the lent owner and `Request::Pin` of each run of its committed blocks the group reads in place ([`adoption`]); `Request::Import` of the lent positions the owner does not hold yet from the lender's owner | `Imported` → `imported`, a failure → `failed` |
+//! | `Import` | for a lend of this pool, `Request::Take` of each appended class's committed blocks the group reads in place ([`adoption`]); `Request::Import` of the lent positions the owner does not hold yet from the lender's owner | `Imported` → `imported`, a failure → `failed` |
 //! | `Forget` | `Request::Detach` (none for a lent owner); the entry leaves | — |
 //! | `Fault` | the schedule's fault ([`Scheduler::schedule_failed`]) | — |
 //!
@@ -1172,33 +1172,27 @@ impl Scheduler {
             }
             _ => {}
         }
-        // A pin's answer, whatever it is, ends the wait of its request's queued batches: the
-        // executor's tables now hold what the pin gave (a refusal ends the request instead).
-        let pinned = match &request {
-            runtime::Request::Pin { owner, .. } => self.request_of(*owner),
+        // A pin's or take's answer, whatever it is, ends the wait of its request's queued batches:
+        // the executor's tables now hold what the pool gave (a refusal ends the request instead).
+        let held = match &request {
+            runtime::Request::Pin { owner, .. } | runtime::Request::Take { owner, .. } => {
+                self.request_of(*owner)
+            }
             _ => None,
         };
-        if let Some(entry) = pinned.and_then(|id| self.cache.get_mut(&id)) {
+        if let Some(entry) = held.and_then(|id| self.cache.get_mut(&id)) {
             entry.unanswered = entry.unanswered.saturating_sub(1);
         }
         match (&request, completion) {
             (runtime::Request::Owners, completion) => self.owners_answered(completion),
-            (runtime::Request::Keys { session, owner }, completion)
-                if self.keys_asked(*session, *owner) =>
-            {
-                self.keys_answered(*session, *owner, completion);
-            }
-            // A pin of a continuation's in-place adoption of its lent blocks.
+            // A take of a continuation's in-place adoption of its lent blocks.
             (
-                runtime::Request::Pin {
-                    owner,
-                    class,
-                    at,
-                    keys,
+                runtime::Request::Take {
+                    owner, class, at, ..
                 },
                 completion,
-            ) if self.adoption_pinning(*owner) => {
-                self.adoption_pinned(*owner, *class, *at, keys, &completion);
+            ) if self.adoption_taking(*owner) => {
+                self.adoption_taken(*owner, *class, *at, &completion);
             }
             // A holder's import of a running owner's committed blocks (the pre-copy).
             (runtime::Request::Import { owner, .. }, completion)
@@ -1598,7 +1592,7 @@ impl Scheduler {
             }
             _ => {}
         }
-        if pinned.is_some() {
+        if held.is_some() {
             for index in 0..self.groups.len() {
                 self.submit_queued(index);
             }

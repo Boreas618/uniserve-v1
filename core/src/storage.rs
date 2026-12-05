@@ -352,7 +352,11 @@ impl Versions {
 }
 
 /// The versions of the buffer-pool runtime interface this build speaks: 16 through 19
-/// (17 adds [`Completion::Fixed`] via [`FIXED_SINCE`]; 19 adds temporary switch host attach/detach).
+/// (17 adds [`Completion::Fixed`] via [`FIXED_SINCE`]; 18 adds `Request::Take` /
+/// `Completion::Taken`; 19 adds temporary switch host attach/detach).
+/// An engine of this build opens its session in 19 alone; the pool also takes sessions of 16
+/// through 18 opened before the Storage Server passed itself on, writing no `Fixed` to 16 and
+/// writing `Taken` only in reply to `Take`.
 pub exec const VERSIONS: Versions
     ensures
         VERSIONS.wf(),
@@ -940,16 +944,27 @@ pub enum Request {
     /// class in the same region and of the same representation) is not listed: nothing needs
     /// copying.
     Owners,
-    /// The keys of the blocks owner `owner` of session `session` of this pool holds shared, lent
-    /// or running (`Completion::Keys`), when the asking session reads that owner's group in place
-    /// (the same device memory, and each class in the same region and of the same
-    /// representation); none otherwise. The continuation of a lent request pins them
-    /// (`Request::Pin`): its committed blocks then move no byte, and an update's target of
-    /// another build holds them under the predecessor's keys, which no request of the target
-    /// computes.
-    Keys {
-        session: u32,
+    /// Owner `owner` takes from the lent owner `lent` of session `session` of this pool its
+    /// committed blocks of class `class` at positions `at` to `at + count`, each at the same
+    /// position, by their places and with no byte copied (`Completion::Taken`): the continuation
+    /// of a lent request holds the blocks its group reads in place (the same device memory, every
+    /// class in the same region and of the same representation) as the lent owner held them. A
+    /// committed block is a shared one or a private one a commit left with the lent owner as a
+    /// duplicate of a cached key; either is full and keeps its bytes. The lend must stand. The
+    /// take stops at the first position the lent owner holds no committed block at, whose block
+    /// the asking group cannot read in place or whose page another queue pair's workers move;
+    /// a session that reads the lent owner's group in no place takes none. The taken positions
+    /// are the asking owner's from then on and the lent owner's no longer: neither the lend's
+    /// end nor the predecessor's exit releases them, and a block taken private stays private,
+    /// so at no moment does neither owner hold it. Every position taken must be free in the
+    /// asking owner's table.
+    Take {
         owner: OwnerId,
+        session: u32,
+        lent: OwnerId,
+        class: u8,
+        at: u32,
+        count: u32,
     },
 }
 
@@ -1064,11 +1079,10 @@ pub enum Completion {
     Owners {
         runs: Vec<(u32, OwnerId, u8, u32, u32)>,
     },
-    /// The response to `Request::Keys`: each shared block of the owner as `(class, position,
-    /// key)`, by class and ascending position; none for an owner the pool does not hold or one
-    /// the asking session does not read in place.
-    Keys {
-        blocks: Vec<(u8, u32, Key)>,
+    /// The response to `Request::Take`: the places of each block taken, from the run's first
+    /// position on, as `Pinned` states them.
+    Taken {
+        blocks: Vec<Vec<Page>>,
     },
 }
 
