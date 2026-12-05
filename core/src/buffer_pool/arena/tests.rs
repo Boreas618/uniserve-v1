@@ -81,6 +81,7 @@ fn place(
 ) -> Vec<Output> {
     arenas.take(Input::Step {
         stamp: stamp(seq),
+        queue: OWNER,
         demands,
     });
     let Some(Output::Allocate(question)) = arenas.next() else {
@@ -95,6 +96,7 @@ fn an_answer_or_a_report_the_ledger_did_not_ask_for_changes_nothing() {
     let mut arenas = ledger(1 << 20, 1 << 20);
     arenas.take(Input::Step {
         stamp: stamp(1),
+        queue: OWNER,
         demands: vec![demand(1, DEVICE, 4096, 4096)],
     });
     let Some(Output::Allocate(question)) = arenas.next() else {
@@ -253,6 +255,7 @@ fn a_move_repoints_its_block_only_when_it_ends_well() {
     );
     arenas.take(Input::Step {
         stamp: stamp(3),
+        queue: OWNER,
         demands: Vec::new(),
     });
 
@@ -464,6 +467,7 @@ fn replay(arenas: &mut Arenas, allocator: &mut FirstFit, requests: &[usize]) -> 
         }
         events.push_back(Input::Step {
             stamp: stamp(step),
+            queue: OWNER,
             demands,
         });
 
@@ -530,6 +534,7 @@ fn replay(arenas: &mut Arenas, allocator: &mut FirstFit, requests: &[usize]) -> 
                     }
                     Output::Refused(_) => {}
                     Output::Move(_) | Output::Repointed(_) => panic!("the allocator moves nothing"),
+                    Output::Fixed(_) => panic!("one queue pair names nothing"),
                 }
             }
         }
@@ -710,4 +715,130 @@ fn an_arena_grows_freely_and_shrinks_only_past_what_it_holds() {
     assert_eq!(bytes(&arenas), 8192);
     assert!(drain(&mut arenas).is_empty());
     assert_apart(&arenas);
+}
+
+/// Another session's queue pair, which maps the arenas without their lease.
+const OTHER: QueueId = (2, 0);
+
+/// The page of block 1, placed at offset 0 of the device arena.
+const PAGE: Page = Page {
+    arena: DEVICE,
+    offset: 0,
+    bytes: 4096,
+};
+
+/// A free page of the host arena, a move's destination.
+const AWAY: Page = Page {
+    arena: HOST,
+    offset: 0,
+    bytes: 4096,
+};
+
+/// A ledger of the lessee `OWNER` holding block 1's page at `PAGE`.
+fn placed_ledger() -> Arenas {
+    let mut arenas = ledger(1 << 20, 1 << 20);
+    place(
+        &mut arenas,
+        1,
+        vec![demand(1, DEVICE, 4096, 4096)],
+        vec![Some(0)],
+    );
+    arenas
+}
+
+/// The fixity statements among `outputs`, as their owner, pages and fixity.
+fn fixity(outputs: &[Output]) -> Vec<(QueueId, Vec<Page>, bool)> {
+    outputs
+        .iter()
+        .filter_map(|output| match output {
+            Output::Fixed(fixed) => Some((fixed.owner(), fixed.pages().to_vec(), fixed.fixed())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `migrate` question the end of a step of the lessee's client `client` asks.
+fn moves_asked(arenas: &mut Arenas, client: ClientId, completed: u64) -> Migrate {
+    arenas.take(Input::Advance {
+        client,
+        group: GROUP,
+        completed,
+    });
+    drain(arenas)
+        .into_iter()
+        .find_map(|output| match output {
+            Output::Migrate(question) => Some(question),
+            _ => None,
+        })
+        .expect("a step's end asks for moves")
+}
+
+/// Answers `question` with the move of `PAGE` to `AWAY`; returns whether the move started.
+fn move_page(arenas: &mut Arenas, question: Migrate) -> bool {
+    arenas.take(question.answer(vec![(PAGE, Location::Page(AWAY))]));
+    drain(arenas)
+        .iter()
+        .any(|output| matches!(output, Output::Move(moved) if moved.page() == PAGE))
+}
+
+#[test]
+fn a_block_live_at_a_lease_is_fixed_until_the_previous_lessee_closes() {
+    let mut arenas = placed_ledger();
+
+    // The previous lessee's tables name the page: the new lessee's allocator learns it is fixed.
+    arenas.take(Input::Lease { lessee: OTHER });
+    assert_eq!(fixity(&drain(&mut arenas)), [(OTHER, vec![PAGE], true)]);
+    let question = moves_asked(&mut arenas, OTHER.0, 1);
+    assert!(!move_page(&mut arenas, question));
+    assert_eq!(arenas.refusals(), 1);
+
+    // Its session closes: the page may move again, and the move starts.
+    arenas.take(Input::Close { client: OWNER.0 });
+    assert_eq!(fixity(&drain(&mut arenas)), [(OTHER, vec![PAGE], false)]);
+    let question = moves_asked(&mut arenas, OTHER.0, 2);
+    assert!(move_page(&mut arenas, question));
+    assert_eq!(arenas.refusals(), 1);
+}
+
+#[test]
+fn a_pin_by_another_queue_pair_fixes_a_block_until_its_session_closes() {
+    let mut arenas = placed_ledger();
+
+    arenas.take(Input::Pin {
+        queue: OTHER,
+        block: 1,
+    });
+    assert_eq!(fixity(&drain(&mut arenas)), [(OWNER, vec![PAGE], true)]);
+    let question = moves_asked(&mut arenas, OWNER.0, 1);
+    assert!(!move_page(&mut arenas, question));
+    assert_eq!(arenas.refusals(), 1);
+
+    arenas.take(Input::Close { client: OTHER.0 });
+    assert_eq!(fixity(&drain(&mut arenas)), [(OWNER, vec![PAGE], false)]);
+    let question = moves_asked(&mut arenas, OWNER.0, 2);
+    assert!(move_page(&mut arenas, question));
+    assert_eq!(arenas.refusals(), 1);
+}
+
+#[test]
+fn a_move_of_a_block_fixed_after_the_question_is_dropped_without_a_refusal() {
+    let mut arenas = placed_ledger();
+
+    // The allocator is asked for moves; the block is pinned before it answers.
+    let question = moves_asked(&mut arenas, OWNER.0, 1);
+    arenas.take(Input::Pin {
+        queue: OTHER,
+        block: 1,
+    });
+    assert_eq!(fixity(&drain(&mut arenas)), [(OWNER, vec![PAGE], true)]);
+    arenas.take(question.answer(vec![(PAGE, Location::Page(AWAY))]));
+    let outputs = drain(&mut arenas);
+    assert!(
+        !outputs
+            .iter()
+            .any(|output| matches!(output, Output::Move(_) | Output::Refused(_)))
+    );
+    assert_eq!(arenas.refusals(), 0);
+    assert_eq!(hold_at(&arenas, PAGE), Some(Hold::Live(1)));
+    assert_eq!(hold_at(&arenas, AWAY), None);
 }

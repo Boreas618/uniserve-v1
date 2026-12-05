@@ -6139,7 +6139,8 @@ impl BufferPool {
 
     /// The tables, or a copy, of queue pair `queue` name the pages of block `id` (a pin of its
     /// key, or a clone that reads it): when the block is paged and `queue` does not hold its
-    /// ledger's lease, the ledger makes it unmovable ([`arena::Input::Pin`]).
+    /// ledger's lease, `queue` names its page set, which fixes it until `queue`'s session closes
+    /// ([`arena::Input::Pin`]).
     pub(crate) fn pin_pages(&mut self, queue: QueueId, id: BlockId)
         requires
             old(self).inv(),

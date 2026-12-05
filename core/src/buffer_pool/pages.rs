@@ -15,12 +15,13 @@
 //! | --- | --- |
 //! | `Grow` | [`arena::Input::Step`] to the ledger that holds the group's arenas, whichever session's queue pair asks: one page set per item, the pages of the blocks the item's owner does not hold yet, placed whole or not at all |
 //! | `Lease` | [`arena::Input::Lease`] to the ledger that holds the arena, once the session maps every arena of it ([`BufferPool::lease`]) |
-//! | `Pin` of a paged block's key, or the `Clone` that copies it | [`arena::Input::Pin`] of its page set to the ledger that holds it, which makes it unmovable unless the queue pair holds the lease; neither takes a block a page of which another queue pair's workers move ([`arena::Arenas::isolated`]) |
+//! | `Pin` of a paged block's key, or the `Clone` that copies it | [`arena::Input::Pin`] of its page set to the ledger that holds it, whose queue pair then names it, which fixes it unless the queue pair holds the lease; neither takes a block a page of which another queue pair's workers move ([`arena::Arenas::isolated`]) |
 //! | an answer made by consuming [`Allocate`] or [`Migrate`], a move's end by consuming [`Move`] | the ledger's own [`arena::Allocate::answer`], [`arena::Migrate::answer`], [`arena::Move::finished`] |
 //! | the drop of a paged block's last reference ([`BufferPool::reclaim`]) | [`arena::Input::Release`] of its pages, its readers having ended |
 //! | `Advance` of any group | [`arena::Input::Advance`] to every ledger: a shared page's readers may be of another session |
 //! | the end of an input that gives up pages (a request, a tick, a task's end, a borrow's end, a roll-back, a session's end) | [`arena::Input::Advance`] of the pool's first group's word again, or with no group open of each ledger's own first word ([`BufferPool::return_due`]): the pages given up under stamps already reached return to the allocator before the next input |
 //! | `Instance` | [`arena::Input::Instance`] to the ledger the queue pair holds the lease of |
+//! | the close of a session | [`arena::Input::Close`] to every ledger before the session's ledgers retire: its queue pairs name no page set any more ([`BufferPool::retire_ledgers`]) |
 //! | `Resize` | [`arena::Input::Resize`], with the arena region's units, from the lessee alone; a shrink after the [`arena::Input::Release`] of each cached block past its new end that only the cache holds ([`BufferPool::evict_past`]) |
 //!
 //! # One ledger per arena, leased to one queue pair
@@ -35,16 +36,19 @@
 //! maps the arena; it is granted the lease at its admission once the lessee's session closed, and
 //! takes it by `Lease` when it is promoted; the ledger outlives a lessee's session that closes
 //! while such a session is open, even holding nothing. Its steps are placed by the lessee's
-//! allocator meanwhile, and the ledger makes their blocks unmovable, as it makes every block live
-//! when a lease passes and every block another queue pair pins or copies (`arena::Input::Pin`):
-//! only the tables of the lessee's workers are repointed at a move's end. For the same reason no
-//! queue pair pins or copies a block a page of which another queue pair's workers move.
+//! allocator meanwhile, and the step's queue pair names their page sets, which fixes them, as the
+//! previous lessee names every set live when a lease passes and a queue pair names every set it
+//! pins or copies (`arena::Input::Pin`): only the tables of the lessee's workers are repointed at
+//! a move's end, so no move of a fixed set starts. A session's names go at its close
+//! (`arena::Input::Close`). For the same reason no queue pair pins or copies a block a page of
+//! which another queue pair's workers move.
 //!
 //! The ledger's `Place` records the pages in their blocks and completes the `Grow` item with
 //! [`Completion::Place`]; `Repointed` repoints a block's record; `Shortage` gives up the set's
 //! blocks and completes the item with [`Completion::Shortage`]. `Allocate`, `Migrate` and `Move`
 //! leave as tokens ([`Output::Allocate`], [`Output::Migrate`], [`Output::Move`]); `Deallocate`
-//! leaves as [`Output::Freed`] and `Refused` as [`Output::Refused`].
+//! leaves as [`Output::Freed`], `Fixed` as [`Output::Fixed`] to the lessee's allocator, and
+//! `Refused` as [`Output::Refused`].
 //!
 //! # Only the pool makes effects
 //!
@@ -798,6 +802,10 @@ impl BufferPool {
                 arena::Output::Move(m) => forward.push(Output::Move(Move { ledger: queue, inner: m })),
                 arena::Output::Deallocate(d) => forward.push(Output::Freed { queue: lessee, pages: d.into_pages() }),
                 arena::Output::Refused(r) => forward.push(Output::Refused { queue: lessee, count: r.counted() }),
+                arena::Output::Fixed(f) => {
+                    let (pages, fixed) = f.into_parts();
+                    forward.push(Output::Fixed { queue: lessee, pages, fixed });
+                }
                 arena::Output::Place(pl) => {
                     let (set, pages) = pl.into_parts();
                     effects.push(Effect::Placed { set, pages });
@@ -2097,7 +2105,7 @@ impl BufferPool {
         }
         // Every shape's arena is the one ledger's (`shapes`), whichever session's queue pair asks.
         if demands.len() > 0 && shapes.len() > 0 {
-            let step = arena::Input::Step { stamp: (client, group, stamp), demands };
+            let step = arena::Input::Step { stamp: (client, group, stamp), queue, demands };
             let effects = self.ledger_take(shapes[0].ledger, step);
             self.apply(effects);
         }
@@ -2846,7 +2854,7 @@ impl BufferPool {
         }
         let ledger = shape.ledger;
         self.placing_insert_fresh(set as u64, Placing { queue, request, owner, blocks: listed, then });
-        let effects = self.ledger_take(ledger, arena::Input::Step { stamp: (client, group, 0), demands });
+        let effects = self.ledger_take(ledger, arena::Input::Step { stamp: (client, group, 0), queue, demands });
         Some((blocks, effects))
     }
 
@@ -3379,6 +3387,41 @@ impl BufferPool {
             final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
     {
+        // The closing session's queue pairs name no page set any more: every ledger hears it
+        // first, and states the sets only they fixed movable again to its lessee's allocator.
+        if let Some(c) = client {
+            let mut every: Vec<QueueId> = Vec::new();
+            let mut q: usize = 0;
+            while q < self.ledgers.len()
+                invariant
+                    self.inv(),
+                    0 <= q,
+                decreases self.ledgers.keys_spec().len() - q,
+            {
+                every.push(*self.ledgers.key_at(q));
+                q = q + 1;
+            }
+            let mut e: usize = 0;
+            while e < every.len()
+                invariant
+                    self.inv(),
+                    self.ghost_held@ == old(self).ghost_held@,
+                    self.ghost_priv@ == old(self).ghost_priv@,
+                    self.ghost_commit@ == old(self).ghost_commit@,
+                    keeps_outputs(*old(self), *self),
+                    self.now == old(self).now,
+                    self.regions@ == old(self).regions@,
+                    self.groups == old(self).groups,
+                    self.owners == old(self).owners,
+                    self.copies == old(self).copies,
+                    0 <= e <= every@.len(),
+                decreases every@.len() - e,
+            {
+                // A close makes no placement, move end or shortage.
+                let _ = self.ledger_take(every[e], arena::Input::Close { client: c });
+                e = e + 1;
+            }
+        }
         let mut queues: Vec<QueueId> = Vec::new();
         let mut q: usize = 0;
         while q < self.ledgers.len()
@@ -3387,6 +3430,12 @@ impl BufferPool {
                 self.ghost_held@ == old(self).ghost_held@,
                 self.ghost_priv@ == old(self).ghost_priv@,
                 self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@ == old(self).regions@,
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.copies == old(self).copies,
                 0 <= q,
             decreases self.ledgers.keys_spec().len() - q,
         {

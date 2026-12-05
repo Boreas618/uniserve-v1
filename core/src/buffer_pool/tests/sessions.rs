@@ -779,6 +779,12 @@ fn a_lease_withdraws_the_previous_lessee_s_question() {
         "{completions:?}"
     );
 
+    // The serving queue pair's tables name the owner's live page: the new lessee's allocator
+    // learns that it is fixed.
+    assert!(
+        matches!(fixture.pool.next_asked(), Some(Output::Fixed { queue, pages, fixed: true }) if queue == target && pages == [page(1)])
+    );
+
     // The previous allocator answers late: the ledger refuses it, and the page stays free.
     crate::machine::Machine::take(&mut fixture.pool, question.answer(vec![Some(2 * PAGE)]));
     assert!(
@@ -955,10 +961,14 @@ fn a_resumed_move_goes_to_the_queue_pair_whose_allocator_named_it() {
     );
 
     // The serving workers end it, their batch 1, which already ended, the last to read the old
-    // place: the old place is free with the end, and the lessee's allocator learns it.
+    // place: the serving tables name the new place, which the lessee's allocator learns is
+    // fixed; the old place is free with the end, and the lessee's allocator learns it.
     crate::machine::Machine::take(
         &mut fixture.pool,
         resumed.finished(true, vec![(GroupId(0), 1)]),
+    );
+    assert!(
+        matches!(fixture.pool.next_asked(), Some(Output::Fixed { queue, pages, fixed: true }) if queue == target && pages == [page(4)])
     );
     assert!(
         matches!(fixture.pool.next_asked(), Some(Output::Freed { queue, pages }) if queue == target && pages == [page(1)])
