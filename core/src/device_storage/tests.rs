@@ -1608,3 +1608,35 @@ fn restore_and_image_preserve_calibrated_device_room() {
     too_small.device_room = vec![(0, 5)];
     assert!(DeviceStorage::restore(too_small).is_none());
 }
+
+#[test]
+fn gpu_epoch_holders_and_shortfall_report_live_lost_and_exact_deficit() {
+    let mut m = claimed();
+    m.take(Input::Calibrate { gpu: 0, bytes: 100 });
+    outputs(&mut m);
+
+    // Epoch 1 sets deployment quota limit 80 and reserves 60 bytes; then disconnects so its 60
+    // bytes move to `lost`.
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: Some(80),
+        items: vec![(0, 60)],
+    });
+    outputs(&mut m);
+    m.take(Input::DisconnectProc { proc_id: 10 });
+    outputs(&mut m);
+
+    // Dead predecessor's lost reservation still appears in `gpu_epoch_holders(0)`.
+    assert_eq!(m.gpu_epoch_holders(0), vec![(1, 1)]);
+
+    // Epoch 2 wants 35 bytes inside quota: 60 + 35 = 95 -> quota limit 80 gives deficit 15 (while
+    // device room 100 has room).
+    assert_eq!(m.shortfall(Some(1), 0, 35, true), 15);
+    // Asking for 55 bytes inside quota: 60 + 55 = 115 -> max(115 - 80 = 35, 115 - 100 = 15) = 35.
+    assert_eq!(m.shortfall(Some(1), 0, 55, true), 35);
+    // Asking for 55 bytes outside quota (Item::Shadow): only device room 100 binds -> 115 - 100 = 15.
+    assert_eq!(m.shortfall(Some(1), 0, 55, false), 15);
+    // Transfer Server (deployment = None) checks both device room and deployment 1's quota limit 80.
+    assert_eq!(m.shortfall(None, 0, 35, true), 15);
+}

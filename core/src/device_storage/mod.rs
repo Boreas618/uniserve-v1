@@ -108,6 +108,7 @@ mod moves;
 mod ops;
 mod procs;
 mod queries;
+pub mod reclaim;
 mod retention;
 mod sessions;
 mod spec;
@@ -123,5 +124,9 @@ pub use ledger::*;
 #[cfg(verus_keep_ghost)]
 pub use ops::*;
 pub use queries::{Device, Quota};
+pub use reclaim::{
+    PendingEntry, PendingId, ReclaimDemand, ReclaimInput, ReclaimOutput, ReclaimQueue,
+    ReclaimRefusal, WindowOwner,
+};
 pub use spec::*;
 pub use types::*;

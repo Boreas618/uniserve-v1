@@ -612,4 +612,95 @@ impl DeviceStorage {
     pub fn take_changed(&mut self) -> Vec<StorageId> {
         std::mem::take(&mut self.changed)
     }
+
+    /// Every distinct `(deployment, epoch)` currently holding any storage or reservation (live
+    /// connected process or lost reservation) on `gpu`, sorted in deterministic order.
+    pub fn gpu_epoch_holders(&self, gpu: LocationId) -> Vec<(DeploymentId, EpochId)> {
+        let mut holders = std::collections::BTreeSet::new();
+        for ((_, loc), tensor) in self.list_tensors() {
+            if *loc == gpu {
+                for &(dep, _, epoch) in &tensor.retainers {
+                    holders.insert((dep, epoch));
+                }
+            }
+        }
+        for (_, storage) in self.list_storages() {
+            if storage.location == gpu {
+                let proc_id = match storage.state {
+                    StorageState::Allocating(StorageHolder::Proc(p) | StorageHolder::Derive(p))
+                    | StorageState::Allocated(StorageHolder::Proc(p) | StorageHolder::Derive(p)) => {
+                        Some(p)
+                    }
+                    _ => None,
+                };
+                if let Some(p) = proc_id {
+                    if let Some(st) = self.proc(p) {
+                        holders.insert((st.identity.deployment, st.epoch));
+                    }
+                }
+            }
+        }
+        for (_, st) in self.list_procs() {
+            if st.lifecycle == ProcLifecycle::Connected
+                && st
+                    .reservations
+                    .iter()
+                    .any(|((loc, _), bytes)| *loc == gpu && *bytes > 0)
+            {
+                holders.insert((st.identity.deployment, st.epoch));
+            }
+        }
+        for ((dep, _, epoch), items) in self.list_lost() {
+            if items
+                .iter()
+                .any(|((loc, _), bytes)| *loc == gpu && *bytes > 0)
+            {
+                holders.insert((*dep, *epoch));
+            }
+        }
+        holders.into_iter().collect()
+    }
+
+    /// Exact byte deficit on `gpu` to admit `add_bytes` additional bytes for `deployment` (or
+    /// `None` for the Transfer Server, whose reservations count against every deployment's quota
+    /// on `gpu`), taking both whole-device room and (when `in_quota`) deployment quota into
+    /// account.
+    pub fn shortfall(
+        &self,
+        deployment: Option<DeploymentId>,
+        gpu: LocationId,
+        add_bytes: u64,
+        in_quota: bool,
+    ) -> u64 {
+        let mut deficit: u128 = 0;
+        let dev = self.device(gpu);
+        if let (Some(room), Some(used)) = (dev.room, dev.usage()) {
+            let need = u128::from(used) + u128::from(add_bytes);
+            deficit = deficit.max(need.saturating_sub(u128::from(room)));
+        }
+        if in_quota {
+            match deployment {
+                Some(dep) => {
+                    let q = self.quota(dep, gpu);
+                    if let (Some(limit), Some(used)) = (q.limit, q.usage()) {
+                        let need = u128::from(used) + u128::from(add_bytes);
+                        deficit = deficit.max(need.saturating_sub(u128::from(limit)));
+                    }
+                }
+                None => {
+                    let mut seen = std::collections::BTreeSet::new();
+                    for &((dep, loc, _), _) in self.list_limits() {
+                        if loc == gpu && seen.insert(dep) {
+                            let q = self.quota(dep, gpu);
+                            if let (Some(limit), Some(used)) = (q.limit, q.usage()) {
+                                let need = u128::from(used) + u128::from(add_bytes);
+                                deficit = deficit.max(need.saturating_sub(u128::from(limit)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        u64::try_from(deficit).unwrap_or(u64::MAX)
+    }
 }
