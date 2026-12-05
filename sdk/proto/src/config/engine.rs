@@ -621,6 +621,7 @@ impl EngineConfig {
             copy_budget: _,
             host_threads,
             host_queue_depth,
+            device_check,
         } = worker;
         let KvCacheConfig {
             arena_bytes,
@@ -696,6 +697,7 @@ impl EngineConfig {
             processor_options,
             chat,
             counters: *counters,
+            device_check: *device_check,
         }
     }
 
@@ -797,11 +799,21 @@ pub struct BuildPart<'a> {
     /// option existed.
     #[serde(skip_serializing_if = "is_on")]
     pub counters: bool,
+    /// Whether the engine processes check their device interface (`worker_config.device_check`),
+    /// which a process starts only before its first device operation. Serialized only when on,
+    /// so a deployment that keeps the default keeps the identity it had before the option existed.
+    #[serde(skip_serializing_if = "is_off")]
+    pub device_check: bool,
 }
 
 /// Whether a switch is on: the default of [`BuildPart::counters`], which its identity omits.
 fn is_on(switch: &bool) -> bool {
     *switch
+}
+
+/// Whether a switch is off: the default of [`BuildPart::device_check`], which its identity omits.
+fn is_off(switch: &bool) -> bool {
+    !*switch
 }
 
 /// Encodes `value` as compact canonical JSON with every object's keys sorted lexicographically,

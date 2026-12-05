@@ -469,7 +469,7 @@ Effect: `generation`: the serving engines capture the new buckets beside the ser
 
 ### `worker_config`
 
-Effect: `step` for `watchdog_timeout`, `join_timeout` (read by the next process start), `compare_timeout`, `shadow`, `report_period` and `copy_budget`; `epoch` for `standby`, `standby_storage`, `host_threads` and `host_queue_depth`.
+Effect: `step` for `watchdog_timeout`, `join_timeout` (read by the next process start), `compare_timeout`, `shadow`, `report_period` and `copy_budget`; `epoch` for `standby`, `standby_storage`, `host_threads`, `host_queue_depth` and `device_check`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -488,6 +488,7 @@ Effect: `step` for `watchdog_timeout`, `join_timeout` (read by the next process 
 | `host_threads` | Half the CPUs the process may run on | Threads of a main process's host work: its media pool and condition media conversion |
 | `host_queue_depth` | `4` | Tasks one media pool thread has room for |
 | `standby` | `false` | Keep a parked standby beside every node's main process of the serving epoch, promoted in place when its failure domain fails; each holds its own CUDA context, graph pools and workspaces within `mem_fraction_static` |
+| `device_check` | `false` | Check every device operation of the epoch's engine processes, from each process's first one on, against the verified device model, and report what was checked and refused ([admin](admin.md#checking-the-device-interface)); a refused operation is counted and serving goes on. Off, the processes run no checker |
 | `standby_storage` | `"auto"` | How a parked standby keeps its graph pools, scratch, expert all-to-all workspaces and NCCL communicators: `resident`; `suspended`, released and restored at promotion; `auto`, resident while every device keeps a tenth of its storage free beside it |
 
 ### `compile_config`

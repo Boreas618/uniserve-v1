@@ -6,7 +6,10 @@
 //! writer of its own that every thread shares, so the file's order is an order of the operations
 //! every thread made. A process without the variable writes nothing and pays one load of a
 //! cached flag per operation. The trace is a verification instrument of GPU suites, end-to-end
-//! and live-matrix runs; serving does not trace.
+//! and live-matrix runs; serving does not trace. A serving deployment that states
+//! `worker_config.device_check` runs the live ledger alone in its engine processes
+//! ([`check_device_interface`]), which checks the same operations as they are made and reports what
+//! it refused ([`take_conformance`]).
 //!
 //! Each line is a record kind followed by `key=value` fields, the first `t`, the nanoseconds
 //! since the Unix epoch when the record was written (which joins the trace with the buffer
@@ -43,7 +46,7 @@ use std::fmt::{self, Write as _};
 use std::fs::{File, OpenOptions};
 use std::io::{LineWriter, Write as _};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -124,6 +127,8 @@ struct Trace {
     /// Optional live device-interface ledger checked under the same lock as the trace file so the
     /// ledger and the trace observe the exact same cross-thread total order.
     ledger: Option<crate::ledger::DeviceLedger>,
+    /// The ledger's inputs, refusals and kept refusals as [`take_conformance`] last stated them.
+    taken: (u64, u64, usize),
 }
 
 struct ProcessTrace {
@@ -132,9 +137,15 @@ struct ProcessTrace {
     state: Option<Mutex<Trace>>,
 }
 
+/// The process's trace and/or live ledger, initialized once at its first device operation.
+static PROCESS: OnceLock<ProcessTrace> = OnceLock::new();
+
+/// Set by [`check_device_interface`] before the process's first device operation: the process
+/// runs a reporting ledger whatever its environment states.
+static CHECKED: AtomicBool = AtomicBool::new(false);
+
 /// The process's trace and/or live ledger, initialized once at first use.
 fn process() -> &'static ProcessTrace {
-    static PROCESS: OnceLock<ProcessTrace> = OnceLock::new();
     PROCESS.get_or_init(|| {
         let file = std::env::var_os(DIRECTORY).and_then(|dir| {
             let directory = PathBuf::from(dir);
@@ -154,7 +165,18 @@ fn process() -> &'static ProcessTrace {
                 }
             }
         });
-        let ledger = crate::ledger::configured_enabled().then(crate::ledger::DeviceLedger::new);
+        // The environment's ledger enforces (a GPU suite's); a deployment's reports.
+        let ledger = if crate::ledger::configured_enabled() {
+            Some(crate::ledger::DeviceLedger::with_mode(
+                crate::ledger::Mode::Enforce,
+            ))
+        } else if CHECKED.load(Ordering::Acquire) {
+            Some(crate::ledger::DeviceLedger::with_mode(
+                crate::ledger::Mode::Report,
+            ))
+        } else {
+            None
+        };
         let file_enabled = file.is_some();
         let ledger_enabled = ledger.is_some();
         let state = (file_enabled || ledger_enabled).then(|| {
@@ -162,6 +184,7 @@ fn process() -> &'static ProcessTrace {
                 file,
                 mapped: HashMap::new(),
                 ledger,
+                taken: (0, 0, 0),
             })
         });
         ProcessTrace {
@@ -213,6 +236,71 @@ pub fn enabled() -> bool {
 /// Whether the process-wide live [`crate::ledger::DeviceLedger`] is active.
 pub(crate) fn ledger_enabled() -> bool {
     process().ledger_enabled
+}
+
+/// Checks every device operation of this process against the device interface's model from here
+/// on, in a ledger that reports ([`crate::ledger::Mode::Report`]): what a deployment that states
+/// `worker_config.device_check` asks of its engine processes. A ledger the environment activated
+/// already (`HLSE_DEVICE_LEDGER`, a full `HLSE_MEMORY_TRACE`) stays the one that enforces.
+///
+/// The ledger interns streams, ranges and leases as it first sees them, so it knows the process's
+/// device state only if it sees every operation: the call comes before the process's first
+/// device operation.
+///
+/// # Errors
+///
+/// [`crate::Error::InvalidArgument`] when the process already made a device operation without a
+/// ledger.
+pub fn check_device_interface() -> crate::Result<()> {
+    CHECKED.store(true, Ordering::Release);
+    if process().ledger_enabled {
+        return Ok(());
+    }
+    Err(crate::Error::invalid(
+        "the device interface is checked from a process's first device operation on, which this \
+         process made already",
+    ))
+}
+
+/// What one checker of the device interface found since the previous [`take_conformance`]: the
+/// operations it checked, those it refused, and the refused ones it keeps with their operations
+/// ([`crate::ledger::KEPT`] over the process's life).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Conformance {
+    /// The checker's name: `device_model` for the live ledger over the Verus `DeviceModel`.
+    pub checker: &'static str,
+    /// Operations checked since the previous take.
+    pub inputs: u64,
+    /// Operations refused since the previous take.
+    pub refusals: u64,
+    /// Refused operations kept since the previous take, in the order they came.
+    pub refused: Vec<crate::ledger::Refused>,
+}
+
+/// What each active checker of this process's device interface found since the previous call:
+/// empty when none is active. The process's metrics report call it once a period, so each
+/// report states its interval's counts and the kept refusals it has not stated before.
+pub fn take_conformance() -> Vec<Conformance> {
+    let Some(trace) = PROCESS.get().and_then(|process| process.state.as_ref()) else {
+        return Vec::new();
+    };
+    let mut trace = lock(trace);
+    let trace = &mut *trace;
+    let Some(ledger) = trace.ledger.as_ref() else {
+        return Vec::new();
+    };
+
+    let stats = ledger.stats();
+    let (inputs, refusals, kept) = (stats.inputs as u64, stats.refusals as u64, ledger.kept());
+    let (taken_inputs, taken_refusals, taken_kept) = trace.taken;
+    let conformance = Conformance {
+        checker: "device_model",
+        inputs: inputs.saturating_sub(taken_inputs),
+        refusals: refusals.saturating_sub(taken_refusals),
+        refused: kept.get(taken_kept..).unwrap_or_default().to_vec(),
+    };
+    trace.taken = (inputs, refusals, kept.len());
+    vec![conformance]
 }
 
 /// Whether this process writes file records of `kind` ([`RECORDS`]).
@@ -304,6 +392,7 @@ fn apply_model_checked(
             write_record(file, kind, fields);
         }
         let result = op(ledger);
+        let result = ledger.verdict(result);
         if let Some(refusal) = pending {
             return Err(crate::Error::Ledger(refusal));
         }
@@ -539,7 +628,8 @@ pub fn try_entry_batch(stream: usize, arena: u64, entries: &[EntryWrite]) -> cra
         }
     }
     if let Some(ledger) = trace.ledger.as_mut() {
-        ledger.entry_batch(stream, arena, entries)?;
+        let result = ledger.entry_batch(stream, arena, entries);
+        ledger.verdict(result)?;
     }
     Ok(())
 }
@@ -688,7 +778,8 @@ pub fn try_issue_batch(stream: usize, ops: &[IssueOp]) -> crate::Result<()> {
         }
     }
     if let Some(ledger) = trace.ledger.as_mut() {
-        ledger.issue_batch(stream, batch, ops)?;
+        let result = ledger.issue_batch(stream, batch, ops);
+        ledger.verdict(result)?;
     }
     Ok(())
 }
@@ -842,7 +933,8 @@ pub fn try_place_batch(ranges: &[Range]) -> crate::Result<()> {
         }
     }
     if let Some(ledger) = trace.ledger.as_mut() {
-        ledger.place_batch(ranges)?;
+        let result = ledger.place_batch(ranges);
+        ledger.verdict(result)?;
     }
     Ok(())
 }

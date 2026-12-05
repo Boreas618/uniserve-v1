@@ -14,7 +14,35 @@
 //!
 //! Set `HLSE_DEVICE_LEDGER=1` to activate the process-wide ledger on its own; full
 //! `HLSE_MEMORY_TRACE` runs (without a `HLSE_MEMORY_TRACE_RECORDS` filter) also run the
-//! ledger unless `HLSE_DEVICE_LEDGER=0` is set explicitly.
+//! ledger unless `HLSE_DEVICE_LEDGER=0` is set explicitly. A ledger the environment activates
+//! [enforces](Mode::Enforce) the model: a refused operation fails, which is what a GPU suite
+//! checks. A deployment that states `worker_config.device_check` activates it in its engine
+//! processes ([`crate::trace::check_device_interface`]) to [report](Mode::Report): a refused
+//! operation is counted and its first instances kept with the operation in the process's names
+//! ([`Refused`]), and serving goes on, so a live server is checked without being disturbed.
+
+/// What a refused operation does to the operation itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The operation fails with the refusal (`crate::Error::Ledger`).
+    Enforce,
+    /// The operation goes on; the refusal is only counted and kept.
+    Report,
+}
+
+/// How many refusals a ledger keeps with their operation: the first ones, which name the defect;
+/// the later ones are counted alone, since one defect on a serving path refuses again at every
+/// step and a kept record of each would grow without bound.
+pub const KEPT: usize = 16;
+
+/// A refusal kept with the operation it refused: the operation as the memory trace would record
+/// it, in the process's names (streams by driver handle, ranges by address or page, points and
+/// leases by their process numbers), so the record reads beside a trace of the same run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub refusal: Refusal,
+    pub input: String,
+}
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -199,9 +227,14 @@ pub struct DeviceLedger {
     /// Per-model-unit flag: whether the arena unit was already seen by an entry, map, or unmap
     /// (the startup `map` of an untouched held unit needs no `Grow`).
     units_seen: Vec<bool>,
-    /// All refusals recorded since creation.
-    refusals: Vec<Refusal>,
-    /// First refusal recorded by an infallible (`Drop`) site not yet surfaced to a fallible call.
+    /// What a refusal does to the operation it refuses.
+    mode: Mode,
+    /// The refusals since creation.
+    refused: usize,
+    /// The first [`KEPT`] refusals with the operations they refused.
+    kept: Vec<Refused>,
+    /// First refusal recorded by an infallible (`Drop`) site not yet surfaced to a fallible call
+    /// (enforcing ledgers only).
     pending_refusal: Option<Refusal>,
     inputs: usize,
     passes: usize,
@@ -218,8 +251,13 @@ impl Default for DeviceLedger {
 }
 
 impl DeviceLedger {
-    /// Creates an empty ledger with stream 0 reserved for untracked-content fills.
+    /// Creates an empty enforcing ledger with stream 0 reserved for untracked-content fills.
     pub fn new() -> Self {
+        Self::with_mode(Mode::Enforce)
+    }
+
+    /// Creates an empty ledger in `mode`, with stream 0 reserved for untracked-content fills.
+    pub fn with_mode(mode: Mode) -> Self {
         let model = DeviceModel::new(1, 0, &Vec::new(), 0, &Vec::new());
         Self {
             model,
@@ -237,7 +275,9 @@ impl DeviceLedger {
             mapped: FastMap::default(),
             range_flags: Vec::new(),
             units_seen: Vec::new(),
-            refusals: Vec::new(),
+            mode,
+            refused: 0,
+            kept: Vec::new(),
             pending_refusal: None,
             inputs: 0,
             passes: 0,
@@ -257,15 +297,171 @@ impl DeviceLedger {
         }
         if let Some(rule) = refused {
             let refusal = Refusal { op, rule };
-            self.refusals.push(refusal);
+            self.refuse(refusal, |ledger| ledger.describe(op, &input));
             return Err(refusal);
         }
         Ok(())
     }
 
+    /// Counts `refusal` and, while fewer than [`KEPT`] are kept, keeps it with the operation
+    /// `input` states. `input` runs only for a refusal that is kept, so a run past its first
+    /// refusals formats nothing more.
+    fn refuse(&mut self, refusal: Refusal, input: impl FnOnce(&Self) -> String) {
+        self.refused += 1;
+        if self.kept.len() < KEPT {
+            let input = input(self);
+            self.kept.push(Refused { refusal, input });
+        }
+    }
+
+    /// What a refusal does to the operation it refused: the refusal itself for an enforcing
+    /// ledger, nothing for a reporting one, which counted and kept it already.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of `result`, in [`Mode::Enforce`].
+    pub fn verdict(
+        &self,
+        result: std::result::Result<(), Refusal>,
+    ) -> std::result::Result<(), Refusal> {
+        match self.mode {
+            Mode::Enforce => result,
+            Mode::Report => Ok(()),
+        }
+    }
+
     fn record_infallible_refusal(&mut self, refusal: Refusal) {
-        if self.pending_refusal.is_none() {
+        // A reporting ledger fails no later operation for an earlier refusal.
+        if self.mode == Mode::Enforce && self.pending_refusal.is_none() {
             self.pending_refusal = Some(refusal);
+        }
+    }
+
+    /// The refused operation `input` named `op`, in the memory trace's terms and the process's
+    /// names: every model number is mapped back to the stream handle, rank, range, point, lease,
+    /// unit or table entry it interns. A number the ledger no longer maps (a forgotten point) is
+    /// stated as the model's.
+    fn describe(&self, op: &str, input: &DeviceInput) -> String {
+        let stream = |id: usize| -> String {
+            if id == UNTRACKED_STREAM {
+                return "untracked".to_owned();
+            }
+            self.streams
+                .iter()
+                .find(|&(_, &model)| model == id)
+                .map_or_else(|| format!("#{id}"), |(handle, _)| format!("{handle:#x}"))
+        };
+        let range = |id: usize| -> String {
+            let direct = self
+                .direct_ranges
+                .iter()
+                .find(|&(_, &model)| model == id)
+                .map(|(&address, _)| Range::Address(address));
+            let page = || {
+                self.page_ranges.iter().find_map(|(&(base, arena), table)| {
+                    table
+                        .iter()
+                        .find(|&(_, &model)| model == id)
+                        .map(|(&offset, _)| Range::Page {
+                            base,
+                            arena,
+                            offset,
+                        })
+                })
+            };
+            direct
+                .or_else(page)
+                .map_or_else(|| format!("#{id}"), |range| range.to_string())
+        };
+        let rank = |id: usize| -> String {
+            self.ranks
+                .iter()
+                .find(|&(_, &model)| model == id)
+                .map_or_else(|| format!("#{id}"), |(rank, _)| rank.to_string())
+        };
+        let point = |id: usize| -> String {
+            self.points
+                .iter()
+                .find(|&(_, &(model, _))| model == id)
+                .map_or_else(|| format!("#{id}"), |(point, _)| point.to_string())
+        };
+        let lease = |id: usize| -> String {
+            self.leases
+                .iter()
+                .find(|&(_, &model)| model == id)
+                .map_or_else(|| format!("#{id}"), |(lease, _)| lease.to_string())
+        };
+        let unit = |id: usize| -> String {
+            self.units
+                .iter()
+                .find(|&(_, &model)| model == id)
+                .map_or_else(
+                    || format!("#{id}"),
+                    |(&address, _)| Range::Address(address).to_string(),
+                )
+        };
+        let entry = |id: usize| -> String {
+            self.entries_by_slot
+                .iter()
+                .find_map(|(&(handle, arena, class, slot), positions)| {
+                    let position = positions.iter().position(|&model| model == id)?;
+                    Some(format!(
+                        "{handle:#x}/{}/{class}.{slot}.{position}",
+                        Range::Address(arena)
+                    ))
+                })
+                .unwrap_or_else(|| format!("#{id}"))
+        };
+        let flag = |set: bool| u8::from(set);
+
+        match *input {
+            DeviceInput::Issue {
+                stream: s,
+                rank: r,
+                batch,
+                range: x,
+                write,
+                fill,
+                moved,
+                lease: l,
+                tables,
+            } => format!(
+                "{op} s={} rank={} batch={batch} range={} w={} fill={} move={} lease={} tables={}",
+                stream(s),
+                r.map_or_else(|| "-".to_owned(), rank),
+                range(x),
+                flag(write),
+                flag(fill),
+                flag(moved),
+                l.map_or_else(|| "-".to_owned(), lease),
+                flag(tables),
+            ),
+            DeviceInput::Record { stream: s } => format!("{op} s={}", stream(s)),
+            DeviceInput::Wait {
+                stream: s,
+                point: p,
+            } => format!("{op} s={} p={}", stream(s), point(p)),
+            DeviceInput::Pass { stream: s } => format!("{op} s={}", stream(s)),
+            DeviceInput::Lose { stream: s } => format!("{op} s={}", stream(s)),
+            DeviceInput::Observe { point: p } => format!("{op} p={}", point(p)),
+            DeviceInput::Report { rank: r, batch } => {
+                format!("{op} rank={} batch={batch}", rank(r))
+            }
+            DeviceInput::Grant { range: x } => format!("{op} range={}", range(x)),
+            DeviceInput::Return { lease: l } => format!("{op} l={}", lease(l)),
+            DeviceInput::Map { range: x }
+            | DeviceInput::Release { range: x }
+            | DeviceInput::Unmap { range: x }
+            | DeviceInput::Remap { range: x }
+            | DeviceInput::Place { range: x } => format!("{op} range={}", range(x)),
+            DeviceInput::SetEntry { entry: e, unit: u } => format!(
+                "{op} e={} unit={}",
+                entry(e),
+                u.map_or_else(|| "-".to_owned(), unit)
+            ),
+            DeviceInput::GiveBack { unit: u } | DeviceInput::Grow { unit: u } => {
+                format!("{op} unit={}", unit(u))
+            }
         }
     }
 
@@ -283,7 +479,7 @@ impl DeviceLedger {
                 op: "stream",
                 rule: Rule::Capacity,
             };
-            self.refusals.push(refusal);
+            self.refuse(refusal, |_| format!("stream s={handle:#x}"));
             return Err(refusal);
         };
         self.streams.insert(handle, id);
@@ -300,7 +496,7 @@ impl DeviceLedger {
                 op: "rank",
                 rule: Rule::Capacity,
             };
-            self.refusals.push(refusal);
+            self.refuse(refusal, |_| format!("rank rank={rank}"));
             return Err(refusal);
         };
         self.ranks.insert(rank, id);
@@ -318,7 +514,7 @@ impl DeviceLedger {
                         op: "range",
                         rule: Rule::Capacity,
                     };
-                    self.refusals.push(refusal);
+                    self.refuse(refusal, |_| format!("range range={range}"));
                     return Err(refusal);
                 };
                 self.direct_ranges.insert(address, id);
@@ -339,7 +535,7 @@ impl DeviceLedger {
                         op: "range",
                         rule: Rule::Capacity,
                     };
-                    self.refusals.push(refusal);
+                    self.refuse(refusal, |_| format!("range range={range}"));
                     return Err(refusal);
                 };
                 table.insert(offset, id);
@@ -358,7 +554,9 @@ impl DeviceLedger {
                 op: "unit",
                 rule: Rule::Capacity,
             };
-            self.refusals.push(refusal);
+            self.refuse(refusal, |_| {
+                format!("unit unit={}", Range::Address(unit_address))
+            });
             return Err(refusal);
         };
         self.units.insert(unit_address, id);
@@ -389,7 +587,12 @@ impl DeviceLedger {
                 op: "entry",
                 rule: Rule::Capacity,
             };
-            self.refusals.push(refusal);
+            self.refuse(refusal, |_| {
+                format!(
+                    "entry s={stream_handle:#x} arena={} e={class}.{slot}.{position}",
+                    Range::Address(arena)
+                )
+            });
             return Err(refusal);
         };
         self.entry_streams.push(stream);
@@ -633,7 +836,7 @@ impl DeviceLedger {
                                     op: "range",
                                     rule: Rule::Capacity,
                                 };
-                                self.refusals.push(refusal);
+                                self.refuse(refusal, |_| format!("range range={range}"));
                                 return Err(refusal);
                             };
                             table.insert(offset, id);
@@ -1017,7 +1220,12 @@ impl DeviceLedger {
                                 op: "entry",
                                 rule: Rule::Capacity,
                             };
-                            self.refusals.push(refusal);
+                            self.refuse(refusal, |_| {
+                                format!(
+                                    "entry s={stream:#x} arena={} e={class}.{slot}.{position}",
+                                    Range::Address(arena)
+                                )
+                            });
                             return Err(refusal);
                         };
                         self.entry_streams.push(stream_id);
@@ -1057,8 +1265,9 @@ impl DeviceLedger {
         Ok(())
     }
 
-    /// Records the result of an operation invoked from an infallible site (such as `Drop`),
-    /// preserving the first refusal so the next fallible device call surfaces it as an error.
+    /// Records the result of an operation invoked from an infallible site (such as `Drop`): an
+    /// enforcing ledger keeps the first refusal so the next fallible device call surfaces it as an
+    /// error; a reporting one counted and kept it already.
     pub fn note_infallible(&mut self, result: std::result::Result<(), Refusal>) {
         if let Err(refusal) = result {
             self.record_infallible_refusal(refusal);
@@ -1070,12 +1279,22 @@ impl DeviceLedger {
         self.model.faulted()
     }
 
+    /// What a refusal does to the operation it refused.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// The first [`KEPT`] refusals, with the operations they refused, in the order they came.
+    pub fn kept(&self) -> &[Refused] {
+        &self.kept
+    }
+
     /// Counters and current compacted live sizes.
     pub fn stats(&self) -> LedgerStats {
         let (pending_items, live_points, live_uses, live_leases) = self.model.live_counts();
         LedgerStats {
             inputs: self.inputs,
-            refusals: self.refusals.len(),
+            refusals: self.refused,
             passes: self.passes,
             untracked_maps: self.untracked_maps,
             untracked_fills: self.untracked_fills,
@@ -1753,5 +1972,73 @@ mod tests {
             }
             assert_eq!(ledger.stats().live_uses, 0);
         }
+    }
+
+    /// A reporting ledger lets a refused operation go on, counts it and keeps it with the
+    /// operation in the process's names; an enforcing one fails the operation.
+    #[test]
+    fn a_reporting_ledger_counts_and_keeps_a_refusal_an_enforcing_one_fails() {
+        let va = Range::Address(0x6000_0000);
+        let unmap_leased = |ledger: &mut DeviceLedger| {
+            assert_eq!(ledger.map(va), Ok(()));
+            assert_eq!(ledger.grant(1, va), Ok(()));
+            assert_eq!(ledger.release(va), Ok(()));
+            let refused = ledger.unmap(va, false);
+            ledger.verdict(refused)
+        };
+
+        let mut reporting = DeviceLedger::with_mode(Mode::Report);
+        assert_eq!(unmap_leased(&mut reporting), Ok(()));
+        assert_eq!(reporting.stats().refusals, 1);
+        assert_eq!(
+            reporting.kept(),
+            [Refused {
+                refusal: Refusal {
+                    op: "unmap",
+                    rule: Rule::Leased,
+                },
+                input: "unmap range=addr:0x60000000".to_owned(),
+            }]
+        );
+        // A refusal at an infallible site fails no later operation of a reporting ledger.
+        reporting.note_infallible(Err(Refusal {
+            op: "return",
+            rule: Rule::Return,
+        }));
+        assert_eq!(reporting.take_pending_refusal(), None);
+
+        let mut enforcing = DeviceLedger::with_mode(Mode::Enforce);
+        assert_eq!(
+            unmap_leased(&mut enforcing),
+            Err(Refusal {
+                op: "unmap",
+                rule: Rule::Leased,
+            })
+        );
+        assert_eq!(enforcing.stats().refusals, 1);
+    }
+
+    /// Past its first [`KEPT`] refusals a ledger counts each refusal without keeping it.
+    #[test]
+    fn a_ledger_keeps_its_first_refusals_and_counts_the_rest() {
+        let mut ledger = DeviceLedger::with_mode(Mode::Report);
+        let va = Range::Address(0x7000_0000);
+        assert_eq!(ledger.map(va), Ok(()));
+
+        // Every map of a mapped range is refused by the address rule.
+        let refused = KEPT + 3;
+        for _ in 0..refused {
+            let result = ledger.map(va);
+            assert_eq!(ledger.verdict(result), Ok(()));
+        }
+        assert_eq!(ledger.stats().refusals, refused);
+        assert_eq!(ledger.kept().len(), KEPT);
+        assert!(
+            ledger
+                .kept()
+                .iter()
+                .all(|kept| kept.refusal.rule == Rule::Address
+                    && kept.input == "map range=addr:0x70000000")
+        );
     }
 }

@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use proto::admin::{ManagedProcess, Rates};
 use proto::report::{DomainSchedulerStats, ForwardStats, Sample, SchedulerStats};
-use proto::request::wire::{DeviceMemory, WeightLoad};
+use proto::request::wire::{Conformance, DeviceMemory, WeightLoad};
 use proto::request::{Event, FinishReason};
 use tracing::warn;
 
@@ -637,6 +637,61 @@ impl Recorder {
         );
     }
 
+    /// Records what each checker of the device interface engine `replica`'s main process runs
+    /// (`worker_config.device_check`) found in an interval: the operations it checked into
+    /// `hlse_conformance_inputs_total` and those it refused into
+    /// `hlse_conformance_refusals_total`, labelled by replica, epoch and checker (both written
+    /// every interval, so an active checker's refusal series stands at zero), and each refused
+    /// operation it kept as a `log` event of source `conformance` naming the operation, the rule
+    /// it broke and the operation's fields.
+    ///
+    /// The `epoch` label tells an update's target engines apart from the engines they replace,
+    /// which report under the same replica and, until the update commits, the same revision.
+    pub(crate) fn conformance(&self, replica: u32, epoch: u64, checked: &[Conformance]) {
+        let revision = self.revision();
+        for checker in checked {
+            let labels: Labels = [
+                ("replica".to_owned(), replica.to_string()),
+                ("epoch".to_owned(), epoch.to_string()),
+                ("checker".to_owned(), checker.checker.clone()),
+            ]
+            .into();
+            self.add(
+                "hlse_conformance_inputs_total",
+                &labels,
+                revision,
+                checker.inputs as f64,
+            );
+            self.add(
+                "hlse_conformance_refusals_total",
+                &labels,
+                revision,
+                checker.refusals as f64,
+            );
+            for refused in &checker.refused {
+                let mut labels = labels.clone();
+                labels.insert("source".to_owned(), "conformance".to_owned());
+                let fields: Fields = [
+                    ("operation", refused.operation.as_str()),
+                    ("rule", refused.rule.as_str()),
+                    ("input", refused.input.as_str()),
+                ]
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.into()))
+                .chain(std::iter::once((
+                    "message".to_owned(),
+                    format!(
+                        "the {} checker refused {} by the {} rule",
+                        checker.checker, refused.input, refused.rule
+                    )
+                    .into(),
+                )))
+                .collect();
+                self.inner.store.append(Kind::Log, labels, fields, revision);
+            }
+        }
+    }
+
     /// Adds the requests that ended on an update's trial since its previous reading, and those
     /// of them that failed, to the trial's counters (`hlse::controller::TRIAL_REQUESTS_ENDED`,
     /// `TRIAL_REQUESTS_FAILED`), which the trial controller reads over the trial.
@@ -1094,6 +1149,51 @@ mod tests {
             .window(span)
             .sum();
         assert_eq!(moved, None);
+    }
+
+    /// A checker's reports become counters of the operations it checked and refused, labelled
+    /// by replica, epoch and checker, and each refusal it kept becomes a `log` event of source
+    /// `conformance` that names the operation, the rule and the operation's fields.
+    #[test]
+    fn conformance_reports_become_counters_and_refusal_events() {
+        use proto::request::wire::ConformanceRefusal;
+
+        let recorder = recorder();
+        let report = |inputs, refused: Vec<ConformanceRefusal>| Conformance {
+            checker: "device_model".to_owned(),
+            inputs,
+            refusals: refused.len() as u64,
+            refused,
+        };
+        recorder.conformance(1, 4, &[report(40, Vec::new())]);
+        let unmap = ConformanceRefusal {
+            operation: "unmap".to_owned(),
+            rule: "Leased".to_owned(),
+            input: "unmap range=addr:0x60000000".to_owned(),
+        };
+        recorder.conformance(1, 4, &[report(2, vec![unmap])]);
+
+        let stats = recorder.store().stats();
+        let span = Duration::from_secs(60);
+        let total = |name| {
+            stats
+                .series(name)
+                .label("replica", "1")
+                .label("epoch", "4")
+                .label("checker", "device_model")
+                .revision(7)
+                .window(span)
+                .sum()
+        };
+        assert_eq!(total("hlse_conformance_inputs_total"), Some(42.0));
+        assert_eq!(total("hlse_conformance_refusals_total"), Some(1.0));
+
+        let events = recorder.store().events().kind(Kind::Log);
+        let refusal = events.last().unwrap();
+        assert_eq!(refusal.labels["source"], "conformance");
+        assert_eq!(refusal.labels["epoch"], "4");
+        assert_eq!(refusal.fields["rule"], "Leased");
+        assert_eq!(refusal.fields["input"], "unmap range=addr:0x60000000");
     }
 
     /// vLLM's queue gauges read the scheduler as its last report states it: a report of an idle
