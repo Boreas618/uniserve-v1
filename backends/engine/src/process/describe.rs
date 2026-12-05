@@ -141,14 +141,18 @@ pub(crate) fn describe(describing: &Describing) -> Result<Description> {
 
 /// The weights the epochs of the launch's deployment retain on this host that a process of the
 /// target's epoch maps, as the copy manifest's source epoch, for a model of the weights whose
-/// tensors have `fingerprints`; `None` when no epoch retains any. Read as an operator of the
-/// host's Storage Server, which retains nothing for the reader.
+/// tensors have `fingerprints`; `None` when no epoch retains any, as on a host where no Storage
+/// Server serves. Read as an operator of the host's Storage Server, which retains nothing for the
+/// reader.
 fn retained(
     describing: &Describing,
     fingerprints: &BTreeMap<String, String>,
 ) -> Result<Option<storage::manifest::weights::Sources>> {
     let launch = &describing.launch;
-    let socket = std::path::Path::new(&describing.socket);
+    let Some(socket) = &describing.socket else {
+        return Ok(None);
+    };
+    let socket = std::path::Path::new(socket);
     let mut operator = storage::Client::connect(socket, storage::Role::Operator)
         .with_context(|| format!("connecting to the Storage Server at {}", socket.display()))?;
     let mut listing = operator
@@ -182,9 +186,10 @@ mod tests {
     use super::*;
 
     /// A target of two tensor ranks whose host places rank 0 on GPU 1 and rank 1 on GPU 0, at
-    /// a Storage Server that retains no epoch's weights: its description opens the model on the
-    /// meta device for both ranks, states each rank's GPU in rank order, and no GPU holds bytes
-    /// of either rank, so no placement of them keeps any. No GPU is touched.
+    /// a Storage Server that retains no epoch's weights, or on a host where none serves: its
+    /// description opens the model on the meta device for both ranks, states each rank's GPU in
+    /// rank order, and no GPU holds bytes of either rank, so no placement of them keeps any. No
+    /// GPU is touched.
     #[test]
     fn a_host_retaining_no_weights_describes_its_ranks_holding_nothing() {
         let server = StorageServer::start();
@@ -200,13 +205,15 @@ mod tests {
         target.devices = vec![1, 0];
         target.world_size = 2;
 
-        let description = describe(&Describing {
-            launch: target,
-            socket: server.socket.to_string_lossy().into_owned(),
-        })
-        .unwrap();
-        assert_eq!(description.devices, [1, 0]);
-        assert_eq!(description.local, [[0, 0], [0, 0]]);
-        assert_eq!(description.seconds, [[0.0, 0.0], [0.0, 0.0]]);
+        for socket in [Some(server.socket.to_string_lossy().into_owned()), None] {
+            let description = describe(&Describing {
+                launch: target.clone(),
+                socket,
+            })
+            .unwrap();
+            assert_eq!(description.devices, [1, 0]);
+            assert_eq!(description.local, [[0, 0], [0, 0]]);
+            assert_eq!(description.seconds, [[0.0, 0.0], [0.0, 0.0]]);
+        }
     }
 }

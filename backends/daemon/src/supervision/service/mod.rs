@@ -383,7 +383,9 @@ impl Local {
     }
 
     /// Starts the description `describe` asks for, request `id` of `asker`: the target's launch
-    /// it carries, which reads the weights this node's Storage Server retains.
+    /// it carries, which reads the weights this node's Storage Server retains. A node whose
+    /// Storage Server does not serve (no engine of it claimed yet, as on a host the target joins)
+    /// retains no weights, and its description reads none; nothing starts the server for it.
     fn describe(
         &mut self,
         (asker, id): (Asker, u64),
@@ -391,11 +393,13 @@ impl Local {
     ) -> Result<(), String> {
         let launch: proto::config::EngineArgs = serde_json::from_slice(&describe.launch)
             .map_err(|error| format!("reading the target's launch: {error}"))?;
-        let socket = self.claims.socket().map_err(|error| format!("{error:#}"))?;
-        let describing = proto::config::Describing {
-            launch,
-            socket: socket.to_string_lossy().into_owned(),
+        let socket = if self.claims.serving() {
+            let socket = self.claims.socket().map_err(|error| format!("{error:#}"))?;
+            Some(socket.to_string_lossy().into_owned())
+        } else {
+            None
         };
+        let describing = proto::config::Describing { launch, socket };
         let image = self.supervisor.image().to_path_buf();
         self.descriptions.start(&image, (asker, id), &describing)
     }
