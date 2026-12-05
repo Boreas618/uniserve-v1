@@ -60,9 +60,9 @@ pub(super) fn described(rank: &Rank, class: u8) -> Option<&ArenaClass> {
         .find(|described| described.class == class)
 }
 
-/// The spans that copy `blocks` from the lender's ranks `source` into the importer's ranks
-/// `destination`, by part, each end of another host reached over `transport`, every rank of
-/// both sides describing each block's class, planned by this host's `calibration`. `top` is the
+/// The copy plan of `blocks` from the lender's ranks `source` into the importer's ranks
+/// `destination` ([`Plan`]): its spans, by part, each end of another host reached over
+/// `transport`, every rank of both sides describing each block's class, planned by this host's `calibration`. `top` is the
 /// request position past the last one the import brings: each side's appended blocks hold, as
 /// storages of the manifest, exactly the entries of the positions below it, so a last page's
 /// padding is neither read nor written.
@@ -75,13 +75,13 @@ pub(super) fn described(rank: &Rank, class: u8) -> Option<&ArenaClass> {
 /// entries do not divide; a byte no run of its rank holds; a region of a destination part no
 /// lender's rank holds over a measured link (stated with both layouts); a part whose encoding
 /// converts between the two sides.
-pub(super) fn spans(
+pub(super) fn plan(
     source: &BTreeMap<u32, Rank>,
     destination: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
     (top, transport): (u32, Transport),
     calibration: Calibration<'_>,
-) -> Result<Vec<Span>, String> {
+) -> Result<Plan, String> {
     let source_epoch = epoch(source, blocks, Side::Lent, top)?;
     let target_epoch = epoch(destination, blocks, Side::Imported, top)?;
     let gpus = target_epoch
@@ -166,7 +166,52 @@ pub(super) fn spans(
             span.destination_offset,
         )
     });
-    Ok(handoff::merge(placed))
+
+    // Every byte of the importer's storages arrives once at least, but for the chunks the
+    // manifest maps from storage the importing GPU already retains.
+    let mapped: std::collections::HashSet<(u32, u32, u32)> = manifest
+        .mappings
+        .iter()
+        .map(|mapping| (mapping.rank, mapping.storage, mapping.chunk))
+        .collect();
+    let mut minimum = 0;
+    for (rank, stated) in (0..).zip(&request.target.ranks) {
+        for (storage, held) in (0..).zip(&stated.storages) {
+            for (chunk, piece) in (0..).zip(&held.chunks) {
+                if !mapped.contains(&(rank, storage, chunk)) {
+                    minimum += piece.length;
+                }
+            }
+        }
+    }
+    Ok(Plan {
+        spans: handoff::merge(placed),
+        moved: manifest
+            .copies
+            .iter()
+            .map(storage::manifest::Copy::bytes)
+            .sum(),
+        minimum,
+        bound: manifest.makespan,
+    })
+}
+
+/// The copies of an import's blocks between the lender's ranks and the importer's ([`plan`]),
+/// with what they cost: what every cross-layout move of a running request records.
+#[derive(Debug)]
+pub(super) struct Plan {
+    /// The copies, joined where they continue one another.
+    pub(super) spans: Vec<Span>,
+    /// The bytes the copies move.
+    pub(super) moved: u64,
+    /// The fewest bytes any copies could move: every byte of the importer's blocks once, but for
+    /// what the manifest maps from storage the importing GPU already retains. A region several
+    /// lender's ranks hold arrives once; `moved` exceeds it only where the manifest copies a byte
+    /// to two of the importer's storages that each need it.
+    pub(super) minimum: u64,
+    /// The seconds the copies take at least at the rates this host's Transfer Server measured
+    /// ([`storage::manifest::Manifest::makespan`]).
+    pub(super) bound: f64,
 }
 
 /// Both sides' layouts of the classes of `blocks`, as a refusal states them: per side, its
@@ -436,7 +481,7 @@ struct Located<'a> {
 impl Located<'_> {
     /// How the manifest binds storage at `location` of this rank: a lender's rank of another
     /// host by its server, every other as local storage (an importing rank of another host is
-    /// named by its server once the copies are placed, [`spans`]).
+    /// named by its server once the copies are placed, [`plan`]).
     fn binding(&self, location: Location) -> Binding {
         match (self.side, self.endpoint) {
             (Side::Lent, Some(endpoint)) => Binding::Remote {
@@ -911,6 +956,15 @@ mod tests {
         (lent, imported): (Placed<'_>, Placed<'_>),
         top: u32,
     ) -> Result<Vec<Span>, String> {
+        costed((from, to), (lent, imported), top).map(|plan| plan.spans)
+    }
+
+    /// The copy plan of [`plan`]'s handoff, with its costs.
+    fn costed(
+        (from, to): (&[ArenaClass], &[ArenaClass]),
+        (lent, imported): (Placed<'_>, Placed<'_>),
+        top: u32,
+    ) -> Result<super::Plan, String> {
         let (lent_pages, imported_pages) = (
             named(lent.1, from[0].pages[0].bytes),
             named(imported.1, to[0].pages[0].bytes),
@@ -931,7 +985,7 @@ mod tests {
                 .collect(),
         };
         let measured = Measured::of(to.len() as u32);
-        spans(
+        super::plan(
             &side(1, Some("lender:1"), from),
             &side(2, None, to),
             &[blocks],
@@ -1047,6 +1101,47 @@ mod tests {
         transfer((&four, &one), pages);
         transfer((&one, &four), pages);
         transfer((&four, &four), pages);
+    }
+
+    /// Every byte of the importer's blocks arrives once: between layouts that replicate heads
+    /// over more ranks than they hold, on either side, the copies move exactly the fewest bytes
+    /// the importer's blocks need, in a positive time the calibrated rates bound.
+    #[test]
+    fn a_plan_moves_the_fewest_bytes_its_importer_needs() {
+        let two_heads = |rank: u32, ranks: u32| {
+            let mut class = attention(rank, ranks, 4, false);
+            for page in &mut class.pages {
+                for part in &mut page.parts {
+                    let span = match ranks {
+                        4 => Indices::range(u64::from(rank) / 2, 1),
+                        _ => Indices::range(0, 2),
+                    };
+                    part.entry_bytes = span.count * HEAD_DIM * BF16;
+                    part.fields[0].entry = vec![2, HEAD_DIM];
+                    part.fields[0].held[0] = vec![Segment { span, local: 0 }];
+                }
+            }
+            class
+        };
+        let four: Vec<ArenaClass> = (0..4).map(|rank| two_heads(rank, 4)).collect();
+        let one = vec![two_heads(0, 1)];
+        let (lent, imported) = (blocks(&[0, 1024]), blocks(&[2048, 3072]));
+        let pages = (
+            (&lent.0[..], &lent.1[..]),
+            (&imported.0[..], &imported.1[..]),
+        );
+        for (from, to) in [(&four, &one), (&one, &four), (&four, &four)] {
+            let plan = costed((from, to), pages, u32::MAX).unwrap();
+            assert!(plan.minimum > 0);
+            assert_eq!(
+                plan.moved,
+                plan.minimum,
+                "{} ranks into {}",
+                from.len(),
+                to.len()
+            );
+            assert!(plan.bound > 0.0);
+        }
     }
 
     /// A convolution window's row holds the rank's query, key and value channels side by side,
@@ -1228,7 +1323,7 @@ mod tests {
         };
         let mut measured = Measured::of(1);
         measured.reads.clear();
-        let Err(refused) = spans(
+        let Err(refused) = super::plan(
             &side(1, Some("lender:1"), &attention_ranks(1, 4, false)),
             &side(2, None, &attention_ranks(1, 4, false)),
             &[blocks],

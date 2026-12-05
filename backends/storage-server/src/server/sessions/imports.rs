@@ -79,10 +79,23 @@ pub(super) struct ImportClock {
     planned: Option<Duration>,
     /// The spans planned.
     spans: usize,
+    /// What the planned copies cost.
+    cost: Cost,
     /// When the spans were submitted.
     submitted: Option<Duration>,
     /// When every part's copies ended.
     copied: Option<Duration>,
+}
+
+/// What an import's copies cost, summed over its pairs of regions ([`arena::Plan`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Cost {
+    /// The bytes the copies move.
+    moved: u64,
+    /// The fewest bytes any copies could move.
+    minimum: u64,
+    /// The seconds the copies take at least at the calibrated rates.
+    bound: f64,
 }
 
 /// `duration` in whole milliseconds; `None` for a stage that did not take place.
@@ -97,6 +110,7 @@ impl ImportClock {
             borrowed: None,
             planned: None,
             spans: 0,
+            cost: Cost::default(),
             submitted: None,
             copied: None,
         }
@@ -107,10 +121,11 @@ impl ImportClock {
         self.borrowed = Some(self.started.elapsed());
     }
 
-    /// The import's spans were planned in `duration`.
-    fn mark_planned(&mut self, duration: Duration, spans: usize) {
+    /// The import's spans were planned in `duration`, their copies costing `cost`.
+    fn mark_planned(&mut self, duration: Duration, spans: usize, cost: Cost) {
         self.planned = Some(duration);
         self.spans = spans;
+        self.cost = cost;
     }
 
     /// The spans were submitted: logs the stages so far of the import `number` of
@@ -134,13 +149,23 @@ impl ImportClock {
     }
 
     /// The import `number` of `deployment` ended, having copied everything when `ok`: logs
-    /// each stage's end since its start.
+    /// each stage's end since its start, and what its copies cost against their bounds: the
+    /// bytes moved and the fewest any copies could move, the copies' duration from their
+    /// submission to their end and the least the calibrated rates allow.
     pub(super) fn ended(&self, deployment: &str, number: u64, ok: bool) {
+        let copy = self
+            .copied
+            .zip(self.submitted)
+            .map(|(copied, submitted)| copied.saturating_sub(submitted));
         tracing::info!(
             deployment,
             import = number,
             ok,
             spans = self.spans,
+            moved_bytes = self.cost.moved,
+            minimum_bytes = self.cost.minimum,
+            copy_ms = copy.map(|copy| copy.as_secs_f64() * 1e3),
+            bound_ms = self.cost.bound * 1e3,
             borrowed_ms = ms(self.borrowed),
             plan_ms = ms(self.planned),
             submitted_ms = ms(self.submitted),
@@ -365,36 +390,37 @@ impl Sessions {
         (lender, calibration): (Option<&str>, Calibration<'_>),
     ) -> std::result::Result<Tasks, String> {
         let planning = Instant::now();
-        let tasks = self.import_tasks(session, work, (source, pages), (lender, calibration))?;
+        let (tasks, cost) =
+            self.import_tasks(session, work, (source, pages), (lender, calibration))?;
         if let Some(clock) = self
             .running
             .get_mut(&number)
             .and_then(|running| running.import.as_mut())
         {
-            clock.mark_planned(planning.elapsed(), tasks.values().map(Vec::len).sum());
+            clock.mark_planned(planning.elapsed(), tasks.values().map(Vec::len).sum(), cost);
         }
         Ok(tasks)
     }
 
-    /// The spans of an import, by the host that runs them: a read on each destination's host, a
-    /// push on each source's. `pages` are the import's blocks; `source` the lender's ranks by
+    /// The spans of an import, by the host that runs them, with what their copies cost: a read
+    /// on each destination's host, a push on each source's. `pages` are the import's blocks; `source` the lender's ranks by
     /// region and part; `lender` the host of the lender's server, `None` for this one.
     ///
     /// The blocks of each pair of regions, the lender's and the importer's, are copied through
     /// one copy manifest of the two sides' layouts, which every rank of both states of each
-    /// class (`UnitLayout::paged`, [`arena::spans`]), planned by this host's `calibration`.
+    /// class (`UnitLayout::paged`, [`arena::plan`]), planned by this host's `calibration`.
     ///
     /// # Errors
     ///
     /// A region a side placed no unit of; a class a rank of either side does not describe;
-    /// whatever [`arena::spans`] refuses.
+    /// whatever [`arena::plan`] refuses.
     fn import_tasks(
         &self,
         session: &Session,
         work: &ImportWork,
         (source, pages): (&Sources, &[ImportPage]),
         (lender, calibration): (Option<&str>, Calibration<'_>),
-    ) -> std::result::Result<Tasks, String> {
+    ) -> std::result::Result<(Tasks, Cost), String> {
         // The blocks of each pair of regions, the lender's and the importer's.
         let mut regions: BTreeMap<(String, String), Vec<&ImportPage>> = BTreeMap::new();
         for page in pages {
@@ -405,6 +431,7 @@ impl Sessions {
 
         let transport = storage::runtime::transport_from_code(work.transport);
         let mut placed = Vec::new();
+        let mut cost = Cost::default();
         for ((from_region, to_region), pages) in regions {
             let from_ranks = source
                 .get(&from_region)
@@ -446,13 +473,17 @@ impl Sessions {
             }
             let blocks: Vec<arena::Blocks<'_>> = blocks.into_values().collect();
             // The import brings every position its blocks hold.
-            placed.extend(arena::spans(
+            let plan = arena::plan(
                 from_ranks,
                 &to_ranks,
                 &blocks,
                 (u32::MAX, transport),
                 calibration,
-            )?);
+            )?;
+            cost.moved += plan.moved;
+            cost.minimum += plan.minimum;
+            cost.bound += plan.bound;
+            placed.extend(plan.spans);
         }
 
         let mut tasks = Tasks::new();
@@ -493,7 +524,7 @@ impl Sessions {
             span.destination = name(span.destination, true);
             tasks.entry(runs_on).or_default().push((span, here));
         }
-        Ok(tasks)
+        Ok((tasks, cost))
     }
 
     /// See [`storage::protocol::Request::Borrow`], from the peer `id`.
