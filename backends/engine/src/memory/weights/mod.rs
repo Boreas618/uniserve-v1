@@ -427,7 +427,17 @@ impl WeightStore {
             .map_err(Error::from)
             .and_then(|lease| work(&lease, &self.stream));
         let passed = self.stream.synchronize();
-        drop(mapped);
+        // Once the stream passed every access, the mapping goes at once rather than through the
+        // reclaimer, so the storage has left the GPU when the server's free returns: the load's
+        // next allocation finds it free, as the load's peak of device storage counts it
+        // (`derive::peak`). A stream that failed leaves the mapping to the reclaimer.
+        let unmapped = match &passed {
+            Ok(()) => mapped.release_mapping(),
+            Err(_) => {
+                drop(mapped);
+                Ok(())
+            }
+        };
         // A put that names the storage and places no tensor in it frees it
         // (`storage::protocol::Request::Put`).
         let freed = self.client.call("freeing a scratch storage", |client| {
@@ -435,6 +445,7 @@ impl WeightStore {
         });
         let worked = worked?;
         passed?;
+        unmapped?;
         freed?;
         Ok(worked)
     }
@@ -445,9 +456,14 @@ impl WeightStore {
     /// completion of every device read `read` issued before it returns, since the mapping ends
     /// with the call.
     ///
+    /// The mapping is released on this thread before the retention ends, so a record no one
+    /// else retains has left the GPU once this returns: a conversion's staging, whose release
+    /// the next conversion's allocation counts on (`derive::peak`).
+    ///
     /// # Errors
     ///
-    /// When the record cannot be mapped, or as `read` fails.
+    /// When the record cannot be mapped, as `read` fails, or the mapping or the retention
+    /// cannot be released.
     pub(crate) fn with_record<T>(
         &self,
         key: Key,
@@ -459,7 +475,12 @@ impl WeightStore {
         let lease = mapping.lease()?;
         let read = read(&lease);
         drop(lease);
-        drop(mapping);
+        // A read that failed may have left device work behind: its mapping goes through the
+        // reclaimer, which a drop defers to, and only a completed read's goes at once.
+        match &read {
+            Ok(_) => mapping.storage.release_mapping()?,
+            Err(_) => drop(mapping),
+        }
         self.client
             .end_retention(&BTreeSet::from([key]), "releasing a record read once")?;
         read.map(Some)

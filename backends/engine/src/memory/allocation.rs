@@ -383,6 +383,32 @@ impl Storage {
         }))
     }
 
+    /// Unmaps a mapping of a retained device allocation ([`Storage::map_device`]) and releases
+    /// this process's references to its physical storage on the calling thread, not through the
+    /// reclaimer: once this returns, the allocation leaves its GPU as soon as the Storage Server
+    /// frees it, which a load relies on before it ends its retention of a record it read once.
+    /// The caller holds the storage's only handle and has observed the completion of every
+    /// device access to it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::State`] when another handle or lease of the storage is held, or it is not a
+    /// mapping of a retained device allocation; the driver's refusal.
+    pub(crate) fn release_mapping(self: Arc<Self>) -> Result<()> {
+        let storage = Arc::try_unwrap(self).map_err(|_| {
+            Error::State("a mapping released at once is held by another handle or lease")
+        })?;
+        match storage.kind {
+            Kind::Mapped(mapping) => Ok(mapping
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release()?),
+            _ => Err(Error::State(
+                "only a mapping of a retained device allocation is released at once",
+            )),
+        }
+    }
+
     /// Maps host storage the Storage Server keeps, `bytes` long, through its `descriptor`,
     /// writable or read-only, registered in `device`'s context: a rank's part of a host region,
     /// which the rank's copies write and read.

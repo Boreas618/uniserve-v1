@@ -686,8 +686,12 @@ fn create_local_allocation(device: DeviceId, bytes: usize) -> Result<OwnedAlloca
     Ok(unsafe { OwnedAllocationHandle::from_raw(handle) })
 }
 
-impl Drop for VirtualRange {
-    fn drop(&mut self) {
+impl VirtualRange {
+    /// Takes everything the range holds out of it (its mapped segments, its reserved addresses
+    /// and its handles) as one teardown that releases them in that order; `None` when it holds
+    /// nothing, or when the process discards its releases for exit. The range holds nothing
+    /// afterwards.
+    fn take_teardown(&mut self) -> Option<impl FnOnce() -> Result<()> + Send + 'static> {
         let context = self.context.clone();
         let device = context.device();
         let (address, reserved) = (self.address, self.reserved);
@@ -695,13 +699,15 @@ impl Drop for VirtualRange {
         let handles = std::mem::take(&mut self.handles);
         let created_bytes = std::mem::take(&mut self.created_bytes);
         let private_reservations = std::mem::take(&mut self.private_reservations);
+        self.address = 0;
+        self.reserved = 0;
         if (address == 0
             && handles.is_empty()
             && created_bytes == 0
             && private_reservations.is_empty())
             || reclaim::discarding()
         {
-            return;
+            return None;
         }
         // The owner's last share dropped, so no lease of the range is held: the permission map
         // grants its unmap. A refused one leaves the range mapped and its handles held, leaking
@@ -712,9 +718,9 @@ impl Drop for VirtualRange {
             if !private_reservations.is_empty() {
                 reclaim::quarantine(private_reservations);
             }
-            return;
+            return None;
         }
-        reclaim::defer(move || {
+        Some(move || {
             if reclaim::discarding() {
                 return Ok(());
             }
@@ -747,8 +753,8 @@ impl Drop for VirtualRange {
                     let status = unsafe { (driver.mem_release)(handle) };
                     result = result.and(driver.check(status, "cuMemRelease"));
                 }
-                // Decrement `CREATED` only after `cuMemRelease` has executed on
-                // the reclaimer thread, preventing drift against NVML accounting.
+                // Decrement `CREATED` only after `cuMemRelease` has executed,
+                // preventing drift against NVML accounting.
                 if created_bytes > 0 {
                     count_created(device, created_bytes, false);
                 }
@@ -756,7 +762,31 @@ impl Drop for VirtualRange {
             });
             drop(private_reservations);
             result
-        });
+        })
+    }
+
+    /// Unmaps the range, frees its addresses and releases its handles on the calling thread, in
+    /// relaxed capture mode, so another thread's graph capture is not disturbed: once this
+    /// returns, this process holds no reference to the physical storage the range mapped. The
+    /// owner guarantees, as for a drop, that no queued or replayable device work still
+    /// addresses the range.
+    ///
+    /// # Errors
+    ///
+    /// The driver's first refusal; every step runs whatever an earlier one reported.
+    pub(crate) fn release(mut self) -> Result<()> {
+        match self.take_teardown() {
+            Some(teardown) => reclaim::relaxed(teardown),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for VirtualRange {
+    fn drop(&mut self) {
+        if let Some(teardown) = self.take_teardown() {
+            reclaim::defer(teardown);
+        }
     }
 }
 
