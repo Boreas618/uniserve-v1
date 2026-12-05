@@ -170,7 +170,7 @@ fn a_rollback_promotion_shrinks_the_region_off_the_targets_own_segments() {
         ordinal: 2,
     };
     lock(&target.head)
-        .grant("kv", created, 2 * SEGMENT_UNITS, SEGMENT_UNITS)
+        .grant("kv", &[(created, 2 * SEGMENT_UNITS, SEGMENT_UNITS)])
         .unwrap();
     promote(
         &target.schedulers,
@@ -195,7 +195,7 @@ fn a_rollback_promotion_shrinks_the_region_off_the_targets_own_segments() {
         ordinal: 2,
     };
     lock(&node.head)
-        .grant("kv", own, 2 * SEGMENT_UNITS, SEGMENT_UNITS)
+        .grant("kv", &[(own, 2 * SEGMENT_UNITS, SEGMENT_UNITS)])
         .unwrap();
     assert_eq!(
         node.segments_seen(READER),

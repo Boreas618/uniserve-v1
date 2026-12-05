@@ -86,12 +86,12 @@ pub enum Input {
     Hold { holder: u64, keys: Vec<Key> },
     /// Release all host copies held by `holder`.
     ReleaseHolds(u64),
-    /// Grant segment `segment` at `[first, first + units)` to `region`.
-    GrantSegment {
+    /// Grant `region` the run of consecutive segments `segments`, each with its units, the
+    /// first from unit `first`: all of them, or none.
+    GrantSegments {
         region: u8,
-        segment: Segment,
         first: u32,
-        units: u32,
+        segments: Vec<(Segment, u32)>,
     },
     /// Withdraw `segment` from `region`.
     WithdrawSegment { region: u8, segment: Segment },
@@ -137,7 +137,7 @@ pub enum Output {
     Span(SpanEvent),
     /// Result of [`Input::Admit`].
     Admitted(Result<Vec<(u8, u32)>, String>),
-    /// Result of [`Input::GrantSegment`] or [`Input::WithdrawSegment`].
+    /// Result of [`Input::GrantSegments`] or [`Input::WithdrawSegment`].
     Segment(Result<(), String>),
     /// Places held by [`Input::Hold`].
     Held(Vec<(Key, Page)>),
@@ -228,7 +228,7 @@ pub open spec fn spec_revokes(pre: Seq<Output>, post: Seq<Output>) -> bool {
 ///   order with any new ones after it, except that closing a session drops its own undelivered
 ///   completions (its queue pairs are gone); the same holds for the tasks to start and to stop,
 ///   the span events, and the allocators' questions, moves, freed places and refusals. A control
-///   input (`Admit`, `Tick`, `Hold`, `ReleaseHolds`, `GrantSegment`,
+///   input (`Admit`, `Tick`, `Hold`, `ReleaseHolds`, `GrantSegments`,
 ///   `WithdrawSegment`, `Borrow`, `GiveBack`, `ReleaseBorrows`, `Revoked`, `RetireRegion`) queues exactly one
 ///   control response, of its own kind, after those already queued; `BorrowerGone` queues one
 ///   revocation for each borrow of the closed connection, and nothing else; every other input
@@ -270,7 +270,7 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
         | Input::RetireRegion(_) => spec_responds(pre, post, |o: Output| o is Changed),
         Input::BorrowerGone { .. } => spec_revokes(pre.responses, post.responses),
         Input::Hold { .. } => spec_responds(pre, post, |o: Output| o is Held),
-        Input::GrantSegment { .. } | Input::WithdrawSegment { .. } => spec_responds(
+        Input::GrantSegments { .. } | Input::WithdrawSegment { .. } => spec_responds(
             pre,
             post,
             |o: Output| o is Segment,
@@ -444,13 +444,12 @@ impl Machine for BufferPool {
                 let changed = self.release_holds(holder);
                 self.respond(Output::Changed(changed));
             }
-            Input::GrantSegment {
+            Input::GrantSegments {
                 region,
-                segment,
                 first,
-                units,
+                segments,
             } => {
-                let result = self.grant_segment(region, segment, first, units);
+                let result = self.grant_segments(region, first, segments.as_slice());
                 self.respond(Output::Segment(result));
             }
             Input::WithdrawSegment { region, segment } => {

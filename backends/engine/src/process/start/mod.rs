@@ -802,9 +802,7 @@ pub(crate) fn start(
         stated_by_peers.extend(capacities);
     }
     for (region, segments) in &created {
-        for &(segment, first, units) in segments {
-            head.grant(region, segment, first, units)?;
-        }
+        head.grant(region, segments)?;
     }
 
     // What fills each share last, settled from the warm processes: the slots a media group

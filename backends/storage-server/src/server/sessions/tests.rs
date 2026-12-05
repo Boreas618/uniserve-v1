@@ -8,7 +8,10 @@ use storage::ServerSettings;
 use storage::protocol::Segment;
 use storage::runtime::{Class, Context, Group, GroupId, Medium, Open, Region, VERSIONS};
 
-use super::{Engine, SegmentHolders, Sessions, StorageId};
+use std::sync::{Arc, Mutex};
+
+use super::super::holders::{SegmentHolders, SegmentIndex};
+use super::{Engine, Sessions, StorageId};
 
 const DEPLOYMENT: &str = "deployment";
 
@@ -189,16 +192,14 @@ fn segment(ordinal: u32) -> Segment {
     Segment { epoch: 1, ordinal }
 }
 
-/// What the server's ledger records as holding the pool tables' memory: epoch 1 is live and
-/// holds storage for `held`.
-fn held_by_epoch_1(held: &[u32]) -> SegmentHolders {
-    SegmentHolders {
-        live: [1].into(),
-        holders: held
-            .iter()
-            .map(|&ordinal| (segment(ordinal), [1].into()))
-            .collect(),
+/// What the server's ledger records as holding the memory of the pool tables of the
+/// deployment the ledger numbers `deployment`: epoch 1 is live and holds storage for `held`.
+fn held_by_epoch_1(deployment: u32, held: &[u32]) -> SegmentHolders {
+    let mut index = SegmentIndex::default();
+    for &ordinal in held {
+        index.add(deployment, segment(ordinal), &[1]);
     }
+    SegmentHolders::new([1].into(), deployment, Arc::new(Mutex::new(index)))
 }
 
 /// A Storage Server whose predecessor image recorded no granters takes over two pools: one of a
@@ -219,21 +220,13 @@ fn a_takeover_without_granters_reclaims_only_entries_whose_storage_this_host_see
 
     // Both heads grant two segments; only the local deployment's are this host's storage.
     for (id, deployment, holders) in [
-        (1, remote, held_by_epoch_1(&[])),
-        (2, local, held_by_epoch_1(&[0, 1])),
+        (1, remote, held_by_epoch_1(1, &[])),
+        (2, local, held_by_epoch_1(2, &[0, 1])),
     ] {
-        for (ordinal, first) in [(0, 0), (1, 4)] {
-            sessions
-                .grant(
-                    id,
-                    (deployment, 1),
-                    region,
-                    segment(ordinal),
-                    (first, 4),
-                    holders.clone(),
-                )
-                .unwrap();
-        }
+        let run = vec![(segment(0), 4), (segment(1), 4)];
+        sessions
+            .grant(id, (deployment, 1), region, (0, run), holders)
+            .unwrap();
     }
 
     // The next image takes the pools over from a predecessor that recorded no granters.
@@ -244,8 +237,8 @@ fn a_takeover_without_granters_reclaims_only_entries_whose_storage_this_host_see
 
     // This host's ledger holds none of the remote deployment's storage, and only the local
     // deployment's first segment: the local engine's second segment ended without its withdrawal.
-    sessions.reclaim(remote, held_by_epoch_1(&[]));
-    sessions.reclaim(local, held_by_epoch_1(&[0]));
+    sessions.reclaim(remote, held_by_epoch_1(1, &[]));
+    sessions.reclaim(local, held_by_epoch_1(2, &[0]));
 
     for ordinal in [1, 0] {
         sessions

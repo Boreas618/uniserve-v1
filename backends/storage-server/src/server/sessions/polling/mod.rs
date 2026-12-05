@@ -90,10 +90,11 @@ use self::deployment::{Deployment, QueueHandoff};
 use crate::buffer_pool::BufferPool;
 use crate::buffer_pool::serde_image::PoolOwned;
 use crate::buffer_pool::{ClientId, LentBlocks, QueueId, Revoke};
+use crate::server::holders::Holders;
 use crate::timer::monotonic;
 
+pub(in crate::server) use self::deployment::Grant;
 pub(super) use self::deployment::{Copy, Granters, HostPart, Notice, Seen};
-pub(in crate::server) use self::deployment::{Grant, SegmentHolders};
 
 /// Work the main loop sends the thread, run with the thread's state.
 pub(super) type Work = Box<dyn FnOnce(&mut Pools) + Send>;
@@ -403,7 +404,7 @@ impl Pools {
         deployment: &str,
         region: &str,
         grant: Grant,
-        holders: &SegmentHolders,
+        holders: &Holders<'_>,
     ) -> Result<(), String> {
         let hosted = self
             .deployments
@@ -467,7 +468,7 @@ impl Pools {
     }
 
     /// See [`Deployment::reclaim`], for the pool of `deployment`.
-    pub(super) fn reclaim(&mut self, deployment: &str, holders: &SegmentHolders) {
+    pub(super) fn reclaim(&mut self, deployment: &str, holders: &Holders<'_>) {
         if let Some(hosted) = self.deployments.get_mut(deployment) {
             hosted.reclaim(deployment, holders);
         }

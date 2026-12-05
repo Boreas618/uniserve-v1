@@ -26,7 +26,9 @@
 //! holds hundreds of thousands of tensors, and every worker, the Transfer Server and the daemon's
 //! status sampler ask for quotas while the engines serve. The ledger notes each storage its
 //! changes touch ([`DeviceStorage::take_changed`]), and the server recounts those alone after
-//! each input, so an answer costs its entries and the processes' reservations.
+//! each input, so an answer costs its entries and the processes' reservations. The same count
+//! keeps who holds each KV cache segment's storage ([`SegmentIndex`]), which the buffer pools'
+//! tables ask at every grant.
 //!
 //! The limit of a deployment's quota is `⌊total × fraction⌋` of the whole GPU, which its workers
 //! state with their reservations; while two epochs that state different fractions hold storage
@@ -37,6 +39,7 @@
 //! [`DeviceStorage::take_changed`]: hlse_core::device_storage::DeviceStorage::take_changed
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 
 use ::storage::protocol::{ErrorKind, Item, Quota, Reservation, STAGING_BYTES, Scope, Segment};
 use hlse_core::device_storage::{
@@ -45,6 +48,7 @@ use hlse_core::device_storage::{
 };
 
 use super::Server;
+use super::holders::SegmentIndex;
 use super::ledger::{item_id, item_of, refused};
 use crate::ClientId;
 
@@ -71,6 +75,9 @@ pub(super) struct Tally {
     /// yet) they are, by process: they move to another entry when the ledger forgets the process
     /// ([`Server::count_changes`]), which changes no storage.
     held: BTreeMap<ProcId, BTreeSet<StorageId>>,
+    /// Who holds each segment's storage, from the storages counted here whose backing names a
+    /// segment: shared with the buffer pools' thread, which reads it while the main loop waits.
+    pub(super) segments: Arc<Mutex<SegmentIndex>>,
 }
 
 /// Where one storage is counted.
@@ -82,6 +89,8 @@ pub(super) struct Place {
     /// The process whose allocation it is, while the ledger knows the process and the storage
     /// holds no tensor yet.
     holder: Option<ProcId>,
+    /// The KV cache segment its backing was created for, whatever its entry's item.
+    segment: Option<Segment>,
 }
 
 impl Tally {
@@ -99,6 +108,9 @@ impl Tally {
         sum.1 += 1;
         if let Some(holder) = place.holder {
             self.held.entry(holder).or_default().insert(storage);
+        }
+        if let Some(segment) = place.segment {
+            ::service::lock(&self.segments).add(place.quota.0, segment, &place.entry.2);
         }
         self.counted.insert(storage, place);
     }
@@ -127,6 +139,9 @@ impl Tally {
             if storages.is_empty() {
                 self.held.remove(&holder);
             }
+        }
+        if let Some(segment) = place.segment {
+            ::service::lock(&self.segments).remove(place.quota.0, segment, &place.entry.2);
         }
     }
 }
@@ -184,6 +199,7 @@ impl Server {
             ),
             bytes: storage.size,
             holder,
+            segment,
         })
     }
 

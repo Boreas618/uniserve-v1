@@ -119,9 +119,9 @@
 //! units lies ([`Request::Place`]), or the head states it for a rank of
 //! another host ([`Request::PlaceRemote`]), and each rank takes its part of
 //! a host region, which the server creates ([`Request::HostPart`]). The
-//! head grants a device region's memory space each segment its ranks
-//! created ([`Request::Grant`]) and withdraws one before they release it
-//! ([`Request::Withdraw`]). A rank of another host has its part of a host
+//! head grants a device region's memory space the segments its ranks
+//! created, a run of consecutive ones per request ([`Request::Grant`]), and
+//! withdraws one before they release it ([`Request::Withdraw`]). A rank of another host has its part of a host
 //! region on its own host, so a put or a prefetch of the session's that
 //! touches it runs on that host: its Transfer Server copies into the part
 //! ([`Request::Submit`]) and its connector moves the part's pages
@@ -228,8 +228,10 @@ use crate::runtime::{Open, Opened};
 /// another host's GPUs. In version 48 a listing states the epoch that published each tensor and
 /// whether that epoch is private to the server ([`TensorListing::publisher`],
 /// [`TensorListing::private`]), so a worker counts as retained only what its own epoch maps.
+/// In version 49 a grant states a run of consecutive segments, which the server grants together
+/// or refuses whole ([`Request::Grant`]'s `following`).
 /// Version 39 is the oldest spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 48);
+pub const VERSIONS: service::Versions = service::Versions::new(39, 49);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
@@ -673,22 +675,27 @@ pub enum Request {
         layout: Option<UnitLayout>,
     },
     /// From the connection that opened its engine's session, on the host,
-    /// under its deployment's current claim: the
-    /// engine's ranks created the storages of `segment` of the device
-    /// region `region`, units `first` to `first + units` of its memory
-    /// space, on every rank that maps the region. The units the region
-    /// may allocate among them join the space's free ranges, from which a
-    /// resize grows its regions, and the segment joins the space's table,
-    /// which [`Response::Opened`] states to every later session. Responded
-    /// with [`Response::Granted`]; refused, changing nothing, when the
-    /// region is no device region of the deployment's buffer pool, the
-    /// units lie past its numbering, or the segment or a unit of it is in
-    /// the table, the free ranges or a region already.
+    /// under its deployment's current claim: the engine's ranks created the
+    /// storages of a run of consecutive segments of the device region
+    /// `region`, on every rank that maps the region. The run starts with
+    /// `segment`, units `first` to `first + units` of the region's memory
+    /// space, and goes on with each of `following` (from version 49) with
+    /// its units, each from the unit after the segment before it. The
+    /// units the region may allocate among them join the space's free
+    /// ranges, from which a resize grows its regions, and the segments join
+    /// the space's table, which [`Response::Opened`] states to every later
+    /// session. Responded with [`Response::Granted`]; refused, changing
+    /// nothing, when the region is no device region of the deployment's
+    /// buffer pool, a unit lies past its numbering, a segment is named
+    /// twice in the run, or a segment or a unit of the run is in the table,
+    /// the free ranges or a region already.
     Grant {
         region: String,
         segment: Segment,
         first: u32,
         units: u32,
+        #[serde(default)]
+        following: Vec<(Segment, u32)>,
     },
     /// From the connection that opened its engine's session, on the host:
     /// the engine's ranks are to release the storages of `segment` of the

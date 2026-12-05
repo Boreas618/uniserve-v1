@@ -57,10 +57,11 @@
 //!   stores that only the server's Transfer Server writes. Neither exists. The
 //!   whole storages that hold published content alone, the host copies of an
 //!   epoch's weights, are sealed read-only ([`super::moves`]).
-//! - **Segments.** The head grants a device region's memory space each
-//!   segment the engine's ranks created ([`Request::Grant`]), and withdraws
-//!   one before they release it ([`Request::Withdraw`]); `Open`'s response
-//!   states each region's segment table.
+//! - **Segments.** The head grants a device region's memory space the
+//!   segments the engine's ranks created, a run of consecutive ones at once
+//!   ([`Request::Grant`]), and withdraws one before they release it
+//!   ([`Request::Withdraw`]); `Open`'s response states each region's segment
+//!   table.
 //! - **Tasks.** A transfer between worker groups goes to the Transfer
 //!   Server as one task of spans, field by field and rank by rank, from each
 //!   rank of the memory the content is in to the rank of the same index of
@@ -92,8 +93,8 @@ mod handoff;
 mod hosts;
 mod imports;
 mod polling;
+pub(in crate::server) use polling::Grant;
 use polling::Notice;
-pub(in crate::server) use polling::{Grant, SegmentHolders};
 use polling::{Granters, Seen};
 #[cfg(test)]
 mod tests;
@@ -113,6 +114,7 @@ use storage::protocol::{
 };
 use storage::runtime::{Medium, Open, RequestId};
 
+use super::holders::SegmentHolders;
 use super::{Handling, StorageId, invalid, resource};
 use crate::ClientId;
 use crate::Secrets;
@@ -559,7 +561,7 @@ impl Sessions {
         let named = deployment.to_owned();
         let reclaimed = self
             .thread
-            .call(move |pools| pools.reclaim(&named, &holders));
+            .call(move |pools| pools.reclaim(&named, &holders.read()));
         if let Err(error) = reclaimed {
             tracing::error!(%error, "the buffer pools' thread reclaimed no table entry");
         }
@@ -850,36 +852,31 @@ impl Sessions {
         self.rolled.remove(&session)
     }
 
-    /// See [`Request::Grant`], from the local head `id` of `epoch` of `deployment`.
+    /// See [`Request::Grant`], from the local head `id` of `epoch` of `deployment`: the run of
+    /// consecutive segments from unit `first`, each with its units.
     pub(super) fn grant(
         &mut self,
         id: ClientId,
         (deployment, epoch): (&str, u64),
         region: &str,
-        segment: Segment,
-        (first, units): (u32, u32),
+        (first, run): (u32, Vec<(Segment, u32)>),
         holders: SegmentHolders,
     ) -> Result<Handling, (ErrorKind, String)> {
         self.session_head(id, deployment, epoch)?;
         let (named, region_name) = (deployment.to_owned(), region.to_owned());
-        let granted = Grant {
-            epoch,
-            segment,
-            first,
-            units,
-        };
+        let segments = run.len();
+        let granted = Grant { epoch, first, run };
         self.thread
-            .call(move |pools| pools.grant(&named, &region_name, granted, &holders))
+            .call(move |pools| pools.grant(&named, &region_name, granted, &holders.read()))
             .map_err(resource)?
             .map_err(|refusal| invalid(&format!("{region}: {refusal}")))?;
         tracing::debug!(
             deployment,
             region,
-            epoch = segment.epoch,
-            ordinal = segment.ordinal,
+            epoch,
             first,
-            units,
-            "a segment joined a memory space"
+            segments,
+            "a run of segments joined a memory space"
         );
         Ok(Handling::Response(Response::Granted, Vec::new()))
     }

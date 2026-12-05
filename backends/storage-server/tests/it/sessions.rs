@@ -1703,13 +1703,15 @@ pub(crate) fn grow_into_segments(server: &Running) {
     // The arena grows only into units whose segments exist: a grant of
     // the next segment lets it.
     assert_eq!(prefill.ask(resize(7)), resized(4));
-    engine.grant(units.clone(), segment(0, 1), 4, 4).unwrap();
+    engine
+        .grant(units.clone(), 4, &[(segment(0, 1), 4)])
+        .unwrap();
     assert_eq!(prefill.ask(resize(7)), resized(7));
 
     // A segment is granted once, and none shares a unit with another.
-    let again = engine.grant(units.clone(), segment(0, 1), 4, 4);
+    let again = engine.grant(units.clone(), 4, &[(segment(0, 1), 4)]);
     assert_eq!(server_error(again), ErrorKind::Invalid);
-    let overlapping = engine.grant(units.clone(), segment(0, 2), 6, 3);
+    let overlapping = engine.grant(units.clone(), 6, &[(segment(0, 2), 3)]);
     assert_eq!(server_error(overlapping), ErrorKind::Invalid);
 
     // Its units are in the arena: it is not withdrawn until a shrink has
@@ -1720,13 +1722,30 @@ pub(crate) fn grow_into_segments(server: &Running) {
     engine.withdraw(units.clone(), segment(0, 1)).unwrap();
     assert_eq!(prefill.ask(resize(7)), resized(4));
 
+    // A run of segments is granted whole or refused whole: one whose second segment is in the
+    // table already, or that names a segment twice, leaves the table and the free units as they
+    // were, so the arena grows no further and the run's first segment is granted alone after.
+    let in_table = engine.grant(units.clone(), 4, &[(segment(0, 5), 2), (segment(0, 0), 2)]);
+    assert_eq!(server_error(in_table), ErrorKind::Invalid);
+    let twice = engine.grant(units.clone(), 4, &[(segment(0, 5), 2), (segment(0, 5), 2)]);
+    assert_eq!(server_error(twice), ErrorKind::Invalid);
+    assert_eq!(prefill.ask(resize(7)), resized(4));
+    engine
+        .grant(units.clone(), 4, &[(segment(0, 5), 2)])
+        .unwrap();
+    assert_eq!(prefill.ask(resize(7)), resized(6));
+    assert_eq!(prefill.ask(resize(4)), resized(4));
+    engine.withdraw(units.clone(), segment(0, 5)).unwrap();
+
     // Sleep: the arena shrunk to nothing, its last segment withdrawn.
     assert_eq!(prefill.ask(resize(0)), resized(0));
     engine.withdraw(units.clone(), segment(0, 0)).unwrap();
 
-    // Wake: the ranks create the segments again, the head grants them, and the arena grows.
-    engine.grant(units.clone(), segment(0, 3), 0, 4).unwrap();
-    engine.grant(units, segment(0, 4), 4, 4).unwrap();
+    // Wake: the ranks create the segments again, the head grants them as one run, and the arena
+    // grows.
+    engine
+        .grant(units, 0, &[(segment(0, 3), 4), (segment(0, 4), 4)])
+        .unwrap();
     assert_eq!(prefill.ask(resize(7)), resized(7));
 }
 
@@ -1791,8 +1810,9 @@ fn a_retired_epoch_s_segments_leave_the_table_unless_a_successor_maps_them() {
     let mut target = engine_head(&server.socket, 2, claim);
     let (opened, _) = target.open_pool(shared_layout(2)).unwrap();
     assert!(opened.segments[UNITS].is_empty());
-    target.grant(units.clone(), segment(2, 0), 0, 4).unwrap();
-    target.grant(units.clone(), segment(2, 1), 4, 4).unwrap();
+    target
+        .grant(units.clone(), 0, &[(segment(2, 0), 4), (segment(2, 1), 4)])
+        .unwrap();
     target.close_pool().unwrap();
     rank.close().unwrap();
     daemon
@@ -1809,7 +1829,9 @@ fn a_retired_epoch_s_segments_leave_the_table_unless_a_successor_maps_them() {
     let mut target = engine_head(&server.socket, 3, claim);
     let (opened, _) = target.open_pool(shared_layout(3)).unwrap();
     assert!(opened.segments[UNITS].is_empty(), "{:?}", opened.segments);
-    target.grant(units.clone(), segment(3, 0), 0, 4).unwrap();
+    target
+        .grant(units.clone(), 0, &[(segment(3, 0), 4)])
+        .unwrap();
 
     // Epoch 3 is committed; its successor, epoch 4, maps its segment, which outlives epoch 3's
     // retirement in the table.
@@ -1853,10 +1875,10 @@ fn an_abandoned_update_s_grants_leave_the_table(exec: bool) {
     let mut predecessor = engine_head(&server.socket, 1, claim);
     predecessor.open_pool(shared_layout(1)).unwrap();
     predecessor
-        .grant(units.clone(), segment(1, 0), 0, 4)
+        .grant(units.clone(), 0, &[(segment(1, 0), 4)])
         .unwrap();
     predecessor
-        .grant(units.clone(), segment(1, 1), 4, 4)
+        .grant(units.clone(), 4, &[(segment(1, 1), 4)])
         .unwrap();
 
     // The target, epoch 2, starts beside it: the predecessor gives back its last segment, and
@@ -1871,7 +1893,9 @@ fn an_abandoned_update_s_grants_leave_the_table(exec: bool) {
     let mut target = engine_head(&server.socket, 2, target_claim);
     let (opened, _) = target.open_pool(shared_layout(2)).unwrap();
     assert_eq!(opened.segments[UNITS], [(segment(1, 0), 0, 4)]);
-    target.grant(units.clone(), segment(1, 1), 4, 4).unwrap();
+    target
+        .grant(units.clone(), 4, &[(segment(1, 1), 4)])
+        .unwrap();
 
     // The target's update is abandoned mid-prepare: its session closes with the entry still in
     // the table, and the deployment returns to the predecessor, which retires the target.
@@ -1888,7 +1912,7 @@ fn an_abandoned_update_s_grants_leave_the_table(exec: bool) {
     // grants it at the units it held.
     create_segments(&mut rank, &[(segment(1, 1), 12)]);
     predecessor
-        .grant(units.clone(), segment(1, 1), 4, 4)
+        .grant(units.clone(), 4, &[(segment(1, 1), 4)])
         .unwrap();
 }
 
@@ -1900,4 +1924,111 @@ fn an_abandoned_update_s_grants_leave_the_table_and_the_predecessor_grows_again(
 #[test]
 fn an_abandoned_update_s_grants_leave_the_table_across_an_exec() {
     an_abandoned_update_s_grants_leave_the_table(true);
+}
+
+/// The tables a deployment's sessions open with as its epochs change, with the Storage Server
+/// passing itself on to its next image before each change when `exec`: the next image counts who
+/// holds each segment's storage afresh from the ledger it restores, where the server that goes on
+/// keeps it as the ledger changes. Each stage's table is what the holders decided.
+fn tables_through_changes(exec: bool) -> Vec<Vec<(Segment, u32, u32)>> {
+    let mut server = with_stand_in();
+    let pass_on = |server: &mut Running| {
+        if exec {
+            server.exec(Some(stand_in_program()));
+        }
+    };
+    let ranks = vec![scope("text", 0)];
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, ranks.clone(), Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    let units = arena("prefill", 0);
+    let mut tables = Vec::new();
+
+    // Epoch 1 serves three segments of two units, granted as one run.
+    let mut rank = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    create_segments(
+        &mut rank,
+        &[
+            (segment(1, 0), 10),
+            (segment(1, 1), 11),
+            (segment(1, 2), 12),
+        ],
+    );
+    let mut serving = engine_head(&server.socket, 1, claim);
+    serving.open_pool(shared_layout(1)).unwrap();
+    let run = [(segment(1, 0), 2), (segment(1, 1), 2), (segment(1, 2), 2)];
+    serving.grant(units.clone(), 0, &run).unwrap();
+
+    // Its target, epoch 2, maps the middle segment's storage and allocates a segment of its
+    // own that it has not put yet, which its head grants past epoch 1's.
+    pass_on(&mut server);
+    let target_claim = daemon
+        .claim(Claimant::Head, 2, ranks.clone(), Vec::new())
+        .unwrap();
+    let mut target_rank = epoch_worker(&server.socket, scope("text", 0), 2, target_claim);
+    target_rank
+        .get(vec![key(11)], Mode::Standby, Vec::new())
+        .unwrap();
+    let own = device(10, Some(segment(2, 0)));
+    target_rank
+        .allocate(own.location, own.bytes, own.segment)
+        .unwrap();
+    let mut target = engine_head(&server.socket, 2, target_claim);
+    let (opened, _) = target.open_pool(shared_layout(2)).unwrap();
+    tables.push(opened.segments[UNITS].clone());
+    target
+        .grant(units.clone(), 6, &[(segment(2, 0), 2)])
+        .unwrap();
+
+    // Epoch 1's engine and ranks end, and the commit retires it: what only epoch 1 held leaves
+    // the table, the segment epoch 2 maps and the one it granted stay.
+    pass_on(&mut server);
+    serving.close_pool().unwrap();
+    rank.close().unwrap();
+    pass_on(&mut server);
+    daemon
+        .claim(Claimant::Head, 2, ranks.clone(), vec![1])
+        .unwrap();
+    // The table each later session of epoch 2 opens with: its head closes its session and opens
+    // the next.
+    let mut reopened = |target: &mut Client| {
+        target.close_pool().unwrap();
+        let (opened, _) = target.open_pool(shared_layout(2)).unwrap();
+        opened.segments[UNITS].clone()
+    };
+    tables.push(reopened(&mut target));
+
+    // Epoch 2's head grants a run over the units epoch 1's segments left.
+    pass_on(&mut server);
+    target.grant(units, 0, &[(segment(2, 1), 2)]).unwrap();
+    tables.push(reopened(&mut target));
+    tables
+}
+
+/// Who holds each segment's storage, as the server keeps it while storages are created, mapped
+/// by a successor, allocated and not put, and retired with their epoch, decides the pool's tables
+/// as a count afresh from the ledger does: the tables match, stage by stage, those of the same
+/// changes with an exec of the Storage Server before each.
+#[test]
+fn a_pool_s_holders_kept_as_storages_change_decide_its_tables_as_a_count_afresh() {
+    let kept = tables_through_changes(false);
+    assert_eq!(
+        kept,
+        [
+            vec![
+                (segment(1, 0), 0, 2),
+                (segment(1, 1), 2, 2),
+                (segment(1, 2), 4, 2),
+            ],
+            vec![(segment(1, 1), 2, 2), (segment(2, 0), 6, 2)],
+            vec![
+                (segment(2, 1), 0, 2),
+                (segment(1, 1), 2, 2),
+                (segment(2, 0), 6, 2),
+            ],
+        ]
+    );
+    assert_eq!(kept, tables_through_changes(true));
 }

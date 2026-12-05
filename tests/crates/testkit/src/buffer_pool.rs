@@ -552,16 +552,15 @@ impl InProcessPool {
         &self.written
     }
 
-    /// Grants `count` units of `segment` starting at `start` to `region`, as the head does after
-    /// ranks create segments for a short device region.
-    pub fn grant_segment(
+    /// Grants `region` the run of consecutive segments `run`, each with its units, the first
+    /// from unit `first`, as the head does after ranks create segments for a short device region.
+    pub fn grant_segments(
         &mut self,
         region: u8,
-        segment: storage::protocol::Segment,
-        start: u32,
-        count: u32,
+        first: u32,
+        run: &[(storage::protocol::Segment, u32)],
     ) -> Result<(), String> {
-        self.pool.grant_segment(region, segment, start, count)
+        self.pool.grant_segments(region, first, run)
     }
 
     /// The region number assigned to `name` (`kv-0`, `slots-0`, `buffers`, `host`, `latents`).

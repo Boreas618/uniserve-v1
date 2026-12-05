@@ -27,6 +27,7 @@ use crate::buffer_pool::{
     BufferPool, ClientId, ImportWork, Input as PoolInput, LentBlocks, NamedPage, Output, QueueId,
     Revoke, SpanEvent, Validity,
 };
+use crate::server::holders::Holders;
 
 /// The bytes of each ring of a queue pair. The largest record a ring takes
 /// is a little less; a scheduler keeps room for everything outstanding.
@@ -159,28 +160,17 @@ pub(in crate::server) type Granters = Vec<((String, Segment), u64)>;
 /// ([`Deployment::seen`]).
 pub(in crate::server) type Seen = Vec<(String, Segment)>;
 
-/// One segment a session's head grants its pool's memory space ([`Deployment::grant`]).
-#[derive(Clone, Copy, Debug)]
+/// A run of consecutive segments a session's head grants its pool's memory space
+/// ([`Deployment::grant`]).
+#[derive(Clone, Debug)]
 pub(in crate::server) struct Grant {
     /// The epoch of the granting head.
     pub(in crate::server) epoch: u64,
-    /// The segment, named by the epoch that numbered it.
-    pub(in crate::server) segment: Segment,
-    /// Its first unit in the region's numbering.
+    /// The first unit of the run's first segment in the region's numbering.
     pub(in crate::server) first: u32,
-    /// Its units.
-    pub(in crate::server) units: u32,
-}
-
-/// Who holds the memory of a deployment's pool tables, as the server's ledger records it
-/// (`Server::segment_holders`): what decides whether a table entry is held by anything live.
-#[derive(Clone, Debug, Default)]
-pub(in crate::server) struct SegmentHolders {
-    /// The live epochs: those the deployment's claim names, and those with a session of the
-    /// pool open or waiting for its engine's processes.
-    pub(in crate::server) live: BTreeSet<u64>,
-    /// The epochs that hold storage for each KV cache segment the server still holds.
-    pub(in crate::server) holders: BTreeMap<Segment, BTreeSet<u64>>,
+    /// The run's segments in the order of their units, each named by the epoch that numbered it
+    /// and with its units: each starts at the unit after the one before it ends.
+    pub(in crate::server) run: Vec<(Segment, u32)>,
 }
 
 /// How often a pool's thread reports what its pool's inputs cost, while it takes any.
@@ -1081,43 +1071,45 @@ impl Deployment {
         self.pool.next_deadline()
     }
 
-    /// Grants `grant` to the memory space of the region `region` ([`BufferPool::grant_segment`])
-    /// and records its epoch as the entry's granter, and whether this host's ledger holds the
-    /// granting epoch's storage for it.
+    /// Grants the run of segments `grant` states to the memory space of the region `region`
+    /// ([`BufferPool::grant_segments`]), all of them or none, and records its epoch as each
+    /// entry's granter, and whether this host's ledger holds the granting epoch's storage for it.
     ///
-    /// Entries in the way of the grant, of the same segment or over any of its units, that
+    /// Entries in the way of the run, of one of its segments or over any of its units, that
     /// nothing live holds leave the space first ([`Self::orphaned`]): an engine that ended without
     /// withdrawing what it granted leaves such entries, and a grant over them is the first to
     /// meet them. The granting epoch's own storage does not hold them: its ranks created the
-    /// segment's storage before the grant, under the segment's name. An entry a live epoch
-    /// granted or holds storage for stays, and the pool refuses the grant naming it.
+    /// segments' storage before the grant, under the segments' names. An entry a live epoch
+    /// granted or holds storage for stays, and the pool refuses the run naming it.
+    ///
+    /// The region's table is read once for the whole run, so a run of `k` segments into a table
+    /// of `n` entries costs `O(n + k log k)` here besides the pool's own grant.
     pub(super) fn grant(
         &mut self,
         deployment: &str,
         region: &str,
         grant: Grant,
-        holders: &SegmentHolders,
+        holders: &Holders<'_>,
     ) -> Result<(), String> {
-        let Grant {
-            epoch,
-            segment,
-            first,
-            units,
-        } = grant;
+        let Grant { epoch, first, run } = grant;
         let number = self
             .pool
             .region_number(region)
             .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
 
-        let end = first.saturating_add(units);
-        let sees = self.sees(number, holders);
-        let in_way: Vec<Segment> = self
-            .pool
-            .segments_of(number)
+        // The run covers its units from `first` to `end`; a run past the numbering's u32 the
+        // pool refuses, and the entries up to its end are those in its way.
+        let end = run
+            .iter()
+            .fold(first, |end, &(_, units)| end.saturating_add(units));
+        let named: BTreeSet<Segment> = run.iter().map(|&(segment, _)| segment).collect();
+        let table = self.pool.segments_of(number);
+        let sees = Self::sees(&table, holders);
+        let in_way: Vec<Segment> = table
             .iter()
             .rev()
             .filter(|&&(other, from, count)| {
-                other == segment || (from < end && first < from.saturating_add(count))
+                named.contains(&other) || (from < end && first < from.saturating_add(count))
             })
             .map(|&(other, _, _)| other)
             .filter(|&other| self.orphaned((region, sees), other, holders, Some(epoch)))
@@ -1126,20 +1118,18 @@ impl Deployment {
             self.reclaim_entry(deployment, region, other);
         }
 
-        let granted = self.pool.grant_segment(number, segment, first, units);
+        let granted = self.pool.grant_segments(number, first, &run);
         // The trace states the pool's response, which a replay holds its own to.
-        let input = || Input::Grant(region.to_owned(), segment, first, units, granted.clone());
+        let input = || Input::Grant(region.to_owned(), first, run.clone(), granted.clone());
         self.watch.acted(deployment, input);
         if granted.is_ok() {
-            let entry = (region.to_owned(), segment);
-            let held_here = holders
-                .holders
-                .get(&segment)
-                .is_some_and(|epochs| epochs.contains(&epoch));
-            if held_here {
-                self.seen.insert(entry.clone());
+            for &(segment, _) in &run {
+                let entry = (region.to_owned(), segment);
+                if holders.holds(segment, epoch) {
+                    self.seen.insert(entry.clone());
+                }
+                self.granted.insert(entry, epoch);
             }
-            self.granted.insert(entry, epoch);
         }
         granted
     }
@@ -1166,16 +1156,13 @@ impl Deployment {
         withdrawn
     }
 
-    /// Whether this host's ledger sees the storage of the region numbered `number`: it holds
-    /// storage for an entry of the region's table. Every rank that maps a region holds its part
-    /// of each entry's segment, so a host with a rank of the region sees the storage of every
-    /// entry something holds; a host whose ledger holds none of them has no rank of the region,
-    /// and the region's storage lies in other hosts' ledgers.
-    fn sees(&self, number: u8, holders: &SegmentHolders) -> bool {
-        self.pool
-            .segments_of(number)
-            .iter()
-            .any(|(segment, _, _)| holders.holders.contains_key(segment))
+    /// Whether this host's ledger sees the storage of the region whose table is `table`: it
+    /// holds storage for an entry of the table. Every rank that maps a region holds its part of
+    /// each entry's segment, so a host with a rank of the region sees the storage of every entry
+    /// something holds; a host whose ledger holds none of them has no rank of the region, and
+    /// the region's storage lies in other hosts' ledgers.
+    fn sees(table: &[(Segment, u32, u32)], holders: &Holders<'_>) -> bool {
+        table.iter().any(|&(segment, _, _)| holders.stored(segment))
     }
 
     /// Whether nothing live holds the entry `segment` of the region `region`'s table, `sees`
@@ -1192,21 +1179,18 @@ impl Deployment {
         &self,
         (region, sees): (&str, bool),
         segment: Segment,
-        holders: &SegmentHolders,
+        holders: &Holders<'_>,
         except: Option<u64>,
     ) -> bool {
         let entry = (region.to_owned(), segment);
         if !sees && !self.seen.contains(&entry) {
             return false;
         }
-        let granter = self.granted.get(&entry);
-        let granted_live = granter.is_some_and(|epoch| holders.live.contains(epoch));
-        let held_live = holders.holders.get(&segment).is_some_and(|epochs| {
-            epochs
-                .iter()
-                .any(|epoch| holders.live.contains(epoch) && Some(*epoch) != except)
-        });
-        !granted_live && !held_live
+        let granted_live = self
+            .granted
+            .get(&entry)
+            .is_some_and(|epoch| holders.live(*epoch));
+        !granted_live && !holders.held_live(segment, except)
     }
 
     /// Withdraws the entry `segment` of the region `region`'s table that nothing live holds
@@ -1242,7 +1226,7 @@ impl Deployment {
     /// in the table, where a later session of the layout would map memory nothing backs and be
     /// refused its own grants over their units. An entry a live epoch granted or holds storage
     /// for stays: a successor that maps a retired epoch's segment retains it.
-    pub(super) fn reclaim(&mut self, deployment: &str, holders: &SegmentHolders) {
+    pub(super) fn reclaim(&mut self, deployment: &str, holders: &Holders<'_>) {
         // The pool numbers its regions from 0 without gaps; a number it gives no region names
         // none. Each region's table is read after the withdrawals of the regions before it, so a
         // space two regions share is withdrawn from once.
@@ -1251,10 +1235,9 @@ impl Deployment {
             if region.is_empty() {
                 return;
             }
-            let sees = self.sees(number, holders);
-            let stale: Vec<Segment> = self
-                .pool
-                .segments_of(number)
+            let table = self.pool.segments_of(number);
+            let sees = Self::sees(&table, holders);
+            let stale: Vec<Segment> = table
                 .iter()
                 .rev()
                 .map(|&(segment, _, _)| segment)
