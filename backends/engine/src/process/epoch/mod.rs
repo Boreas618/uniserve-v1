@@ -628,6 +628,10 @@ pub(crate) fn settle(
         binding
             .set_fractions(&settle.fractions, 0.0)
             .context("stating the deployment's own share, the lend returned")?;
+        tracing::info!(
+            predecessor = settle.predecessor,
+            "the target returned the lend as it settled: its KV cache fits its share"
+        );
     }
     Ok(Some(exited))
 }

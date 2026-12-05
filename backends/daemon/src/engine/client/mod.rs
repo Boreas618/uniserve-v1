@@ -102,8 +102,8 @@ struct Shared {
     state: watch::Sender<EngineState>,
     /// Whether the engine serves with its schedulers held, as its last announced state said
     /// (`wire::State::held`): an epoch update's target from its promotion until it settled its
-    /// memory and admits. False for every other state, and for an engine of a version before
-    /// [`proto::LEND`], which states no hold.
+    /// memory and admits, whatever version the link agreed on. False for every other state, and
+    /// for an engine of a build that knows no hold, which states none.
     held: watch::Sender<bool>,
     next_id: AtomicU64,
     /// The engine commands awaiting their response, by identity.

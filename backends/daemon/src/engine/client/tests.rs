@@ -1369,16 +1369,12 @@ async fn an_earlier_engine_s_step_is_the_events_already_received() {
     drop(stepping.join().unwrap());
 }
 
-/// The fractions an engine is sent for an epoch update's lend, as `engine` receives them over a
-/// client that agreed on `version` (`None`: this build's newest): the deployment's share, and
-/// the lend the command states.
-async fn stated_shares(version: Option<u32>) -> (f64, f64) {
+/// The fractions an engine is sent for an epoch update's lend of `lent` beside the deployment's
+/// share `share`, as `engine` receives them: the deployment's limit, and the lend the command
+/// states.
+async fn stated_shares(share: f64, lent: f64) -> (f64, f64) {
     let supervision = Supervision::serve(|_| Ok(()));
     let (client, mut engine) = linked(supervised(7, &supervision));
-    let client = match version {
-        Some(version) => client.speaking(version),
-        None => client,
-    };
     let answering = std::thread::spawn(move || {
         let (frame, _) = engine.recv_next_with::<wire::ToEngine>().unwrap();
         let Some(to_engine::Kind::Engine(wire::EngineCommand {
@@ -1400,22 +1396,27 @@ async fn stated_shares(version: Option<u32>) -> (f64, f64) {
     });
     client
         .operate(EngineOp::LowerFractions {
-            deployment: 0.85,
+            deployment: share,
             groups: std::collections::BTreeMap::new(),
-            lent: 0.125,
+            lent,
         })
         .await
         .unwrap();
     answering.join().unwrap()
 }
 
-/// An engine of `LEND` or later is sent its share and the update's lend apart, so its KV cache
-/// keeps to the share; an earlier engine, which knows no lend, is sent the share with the lend
-/// added, as every raise was stated before.
+/// Every engine is sent its limit whole, the share with the update's lend added, which an engine
+/// that knows no lend reads as its share, and the lend apart, which an engine that knows it keeps
+/// its KV cache out of; a lend that passes the GPU beside the share lends only what fits.
 #[tokio::test]
-async fn a_lend_is_stated_apart_only_to_an_engine_that_knows_it() {
-    assert_eq!(stated_shares(None).await, (0.85, 0.125));
-    assert_eq!(stated_shares(Some(proto::STEP_EVENTS)).await, (0.975, 0.0));
+async fn a_lend_is_stated_inside_the_limit_and_apart() {
+    let close = |(limit, lent): (f64, f64), expected: (f64, f64)| {
+        (limit - expected.0).abs() < 1e-12 && (lent - expected.1).abs() < 1e-12
+    };
+    let stated = stated_shares(0.85, 0.125).await;
+    assert!(close(stated, (0.975, 0.125)), "{stated:?}");
+    let stated = stated_shares(0.95, 0.125).await;
+    assert!(close(stated, (1.0, 0.05)), "{stated:?}");
 }
 
 /// An engine that serves with its schedulers held (an epoch update's target before it settled)
