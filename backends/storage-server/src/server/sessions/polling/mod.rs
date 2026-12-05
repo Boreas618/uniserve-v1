@@ -88,8 +88,8 @@ use storage::runtime::{Open, Opened, OwnerId, RequestId};
 use self::deployment::{Deployment, QueueHandoff};
 #[cfg(doc)]
 use crate::buffer_pool::BufferPool;
-use crate::buffer_pool::serde_image::PoolOwned;
-use crate::buffer_pool::{ClientId, LentBlocks, QueueId, Revoke};
+use crate::buffer_pool::serde_image::{PoolOwned, PoolOwnedFormat13};
+use crate::buffer_pool::{ClientId, FORMATS, LentBlocks, QueueId, Revoke};
 use crate::server::holders::Holders;
 use crate::timer::monotonic;
 
@@ -155,8 +155,8 @@ pub(super) struct Thread {
 impl Thread {
     /// Starts the thread: with no pool, or going on with the state a
     /// predecessor passed on (`image`, the bytes of [`Pools::hand_over`] in
-    /// this build's image format, with the queue pairs' descriptors in its
-    /// order). `limits` is how long a transfer and a put to the remote store
+    /// an image format this build reads, that format, and the queue pairs'
+    /// descriptors in its order). `limits` is how long a transfer and a put to the remote store
     /// may take, in nanoseconds.
     ///
     /// # Errors
@@ -165,7 +165,7 @@ impl Thread {
     /// passed on cannot be made again.
     pub(super) fn start(
         limits: (u64, u64),
-        image: Option<(Vec<u8>, Vec<OwnedFd>)>,
+        image: Option<(Vec<u8>, u32, Vec<OwnedFd>)>,
     ) -> io::Result<Self> {
         use rustix::pipe::{PipeFlags, pipe_with};
 
@@ -184,7 +184,9 @@ impl Thread {
             .name("buffer-pool".into())
             .spawn(move || {
                 let pools = match image {
-                    Some((bytes, descriptors)) => Pools::resume(&bytes, descriptors, limits),
+                    Some((bytes, format, descriptors)) => {
+                        Pools::resume(&bytes, format, descriptors, limits)
+                    }
                     None => Ok(BTreeMap::new()),
                 };
                 let deployments = match pools {
@@ -698,19 +700,42 @@ impl Pools {
         Ok((bytes, descriptors))
     }
 
-    /// The pools a predecessor passed on in this build's image format,
-    /// each checked, with their queue pairs, which go on from the indices
-    /// the predecessor published.
+    /// The pools a predecessor passed on in image format `format`, which
+    /// this build reads ([`FORMATS`]: the state's reader checked it), each
+    /// checked, with their queue pairs, which go on from the indices the
+    /// predecessor published.
     fn resume(
         bytes: &[u8],
+        format: u32,
         descriptors: Vec<OwnedFd>,
         limits: (u64, u64),
     ) -> io::Result<BTreeMap<String, Deployment>> {
-        let handoff: Handoff<PoolOwned> =
-            rmp_serde::from_slice(bytes).map_err(io::Error::other)?;
+        let passed: Vec<(String, PoolOwned, ClientId, Vec<QueueHandoff>)> = match format {
+            13 => {
+                let handoff: Handoff<PoolOwnedFormat13> =
+                    rmp_serde::from_slice(bytes).map_err(io::Error::other)?;
+                handoff
+                    .deployments
+                    .into_iter()
+                    .map(|(deployment, PoolOwnedFormat13(pool), next, queues)| {
+                        (deployment, pool, next, queues)
+                    })
+                    .collect()
+            }
+            newest if newest == FORMATS.newest() => {
+                let handoff: Handoff<PoolOwned> =
+                    rmp_serde::from_slice(bytes).map_err(io::Error::other)?;
+                handoff.deployments
+            }
+            other => {
+                return Err(io::Error::other(format!(
+                    "the buffer pools' image is of format {other}; this build reads formats {FORMATS}"
+                )));
+            }
+        };
         let mut descriptors = descriptors.into_iter();
         let mut deployments = BTreeMap::new();
-        for (deployment, pool_owned, next, queues) in handoff.deployments {
+        for (deployment, pool_owned, next, queues) in passed {
             let hosted = Deployment::resume(
                 &deployment,
                 pool_owned,

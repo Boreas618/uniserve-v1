@@ -6,7 +6,7 @@
 //! the shared [`hlse_core::harness`].
 
 pub(crate) mod serde_image {
-    use hlse_core::buffer_pool::image::PoolImage;
+    use hlse_core::buffer_pool::image::{PoolImage, format_13};
     use hlse_core::buffer_pool::{BufferPool, Output};
     use serde::de::Error as _;
     use serde::ser::Error as _;
@@ -34,6 +34,20 @@ pub(crate) mod serde_image {
             let image = PoolImage::deserialize(deserializer)?;
             BufferPool::resume(image)
                 .map(|(pool, outstanding)| PoolOwned(pool, outstanding))
+                .map_err(D::Error::custom)
+        }
+    }
+
+    /// Owned wrapper deserializing a [`BufferPool`] from an image of format 13, which reads as
+    /// one of format 14 and has every ledger state its fixity to its lessee's allocator
+    /// ([`BufferPool::resume_format_13`]).
+    pub(crate) struct PoolOwnedFormat13(pub(crate) PoolOwned);
+
+    impl<'de> Deserialize<'de> for PoolOwnedFormat13 {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let image = format_13::PoolImage::deserialize(deserializer)?;
+            BufferPool::resume_format_13(image)
+                .map(|(pool, outstanding)| PoolOwnedFormat13(PoolOwned(pool, outstanding)))
                 .map_err(D::Error::custom)
         }
     }

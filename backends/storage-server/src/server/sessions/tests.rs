@@ -233,7 +233,13 @@ fn a_takeover_without_granters_reclaims_only_entries_whose_storage_this_host_see
     let (mut handoff, queues) = sessions.hand_over().unwrap();
     handoff.granters.clear();
     handoff.seen.clear();
-    let mut sessions = Sessions::resume(handoff, queues, &ServerSettings::default()).unwrap();
+    let mut sessions = Sessions::resume(
+        handoff,
+        crate::buffer_pool::FORMATS.newest(),
+        queues,
+        &ServerSettings::default(),
+    )
+    .unwrap();
 
     // This host's ledger holds none of the remote deployment's storage, and only the local
     // deployment's first segment: the local engine's second segment ended without its withdrawal.
