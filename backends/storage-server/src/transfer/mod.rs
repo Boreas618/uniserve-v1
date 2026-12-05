@@ -106,7 +106,7 @@ use std::time::Duration;
 use ::storage::client::Client;
 use ::storage::protocol::{
     Allocation, Event, FabricHandle, Link, LinkEnd, Move, Priority, Registration, Request,
-    Response, Role, TaskFailure, TaskStatus,
+    Response, Role, Rounds, TaskFailure, TaskStatus,
 };
 use ::storage::settings::Transports;
 use platform::{DeviceId, PhysicalAllocation};
@@ -679,7 +679,8 @@ impl TransferServer {
                 task,
                 priority,
                 moves,
-            } => self.transfer(task, priority, &moves),
+                rounds,
+            } => self.transfer(task, priority, &moves, &rounds),
             Event::Session { session, gpus } => {
                 if gpus.is_empty() {
                     if let Some(holds) = self.sessions.remove(&session) {
@@ -771,10 +772,19 @@ impl TransferServer {
         }
     }
 
-    /// Queue task `task`'s moves on their copy threads, or fail it whole when one
-    /// cannot run here. A task with moves from other hosts queues once a
-    /// helper had those hosts expose their sources.
-    fn transfer(&mut self, task: u64, priority: Priority, moves: &[Move]) {
+    /// Queue task `task`'s moves on their copy threads, in `rounds` ([`threads::Threads::submit`]),
+    /// or fail it whole when one cannot run here. A task with moves from other hosts queues once
+    /// a helper had those hosts expose their sources.
+    fn transfer(&mut self, task: u64, priority: Priority, moves: &[Move], rounds: &Rounds) {
+        let rounds = match rounds.of(moves.len()) {
+            Ok(rounds) => rounds,
+            Err(message) => {
+                let failure = TaskFailure::Copy;
+                self.threads
+                    .end(task, TaskStatus::Failed { failure, message });
+                return;
+            }
+        };
         // How long this host's pieces take to prepare: mapping the given allocations and holding
         // the GPUs that copy them, whose first hold of a GPU retains its context.
         let preparing = std::time::Instant::now();
@@ -785,7 +795,7 @@ impl TransferServer {
         // held once per task, whatever number of its pieces need it.
         let mut imports = HashMap::new();
         let mut holds = TaskHolds::new();
-        for copy in moves {
+        for (copy, round) in moves.iter().zip(rounds) {
             let taken = match &copy.source {
                 Allocation::Remote {
                     endpoint,
@@ -812,6 +822,7 @@ impl TransferServer {
                         rows: copy.rows,
                         remote_pitch: copy.source_pitch,
                         local_pitch: copy.destination_pitch,
+                        round,
                     });
                     Ok(())
                 }),
@@ -846,13 +857,14 @@ impl TransferServer {
                             rows: copy.rows,
                             remote_pitch: copy.destination_pitch,
                             local_pitch: copy.source_pitch,
+                            round,
                         });
                         Ok(())
                     })
                 }
                 _ => self
                     .piece(task, copy, &mut imports, &mut holds)
-                    .map(|piece| pieces.push(piece)),
+                    .map(|(thread, piece)| pieces.push((thread, Piece { round, ..piece }))),
             };
             if let Err(message) = taken {
                 let failure = TaskFailure::Copy;
@@ -1229,6 +1241,7 @@ impl TransferServer {
             rows: copy.rows,
             source_pitch: copy.source_pitch,
             destination_pitch: copy.destination_pitch,
+            round: 0,
         };
         Ok((ThreadKey { link, runner, path }, piece))
     }

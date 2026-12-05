@@ -82,6 +82,44 @@ pub struct Span {
     pub destination_pitch: u64,
 }
 
+/// The rounds a task's spans copy in, in their order: the index of the first span of each round
+/// after the first, increasing and within the spans. A round starts once every copy of the round
+/// before it completed, so a copy plan whose rounds each give every link end one partner (the
+/// rounds of a permutation decomposition) runs as planned instead of contending at an end the
+/// free-running copies of several sources crowd. No index: one round, every span copying at once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rounds(pub Vec<u32>);
+
+impl Rounds {
+    /// The round of each of `spans` spans: 0 before the first index, then one more at each.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the indices do not increase strictly, or one is 0 or past the spans.
+    pub fn of(&self, spans: usize) -> std::result::Result<Vec<u32>, String> {
+        let increasing = self.0.windows(2).all(|pair| pair[0] < pair[1]);
+        let within = self
+            .0
+            .iter()
+            .all(|&start| start > 0 && (start as usize) < spans);
+        if !increasing || !within {
+            return Err(format!(
+                "rounds starting at spans {:?} of {spans} do not increase within the spans",
+                self.0
+            ));
+        }
+        let mut rounds = Vec::with_capacity(spans);
+        let mut round = 0;
+        for index in 0..spans {
+            if self.0.get(round as usize) == Some(&(index as u32)) {
+                round += 1;
+            }
+            rounds.push(round);
+        }
+        Ok(rounds)
+    }
+}
+
 impl Span {
     /// The bytes the span copies: its rows' bytes.
     pub fn copied(&self) -> u64 {
@@ -929,4 +967,20 @@ pub struct RetainedWeights {
     /// The UTF-8 texts of the deployment's retained weights manifests on that host, each keyed
     /// by its tensor key.
     pub manifests: Vec<WeightsManifest>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Rounds;
+
+    /// Each span takes the round its index falls in; no index is one round; indices that do not
+    /// increase strictly within the spans are refused.
+    #[test]
+    fn spans_take_the_round_their_index_falls_in() {
+        assert_eq!(Rounds::default().of(3).unwrap(), vec![0, 0, 0]);
+        assert_eq!(Rounds(vec![1, 3]).of(5).unwrap(), vec![0, 1, 1, 2, 2]);
+        for refused in [vec![0], vec![2, 2], vec![3, 1], vec![5]] {
+            assert!(Rounds(refused.clone()).of(5).is_err(), "{refused:?}");
+        }
+    }
 }

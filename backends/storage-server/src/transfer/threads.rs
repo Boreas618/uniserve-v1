@@ -38,6 +38,12 @@
 //!   the mappings and holds of its ends stay with the process for its life
 //!   ([`Copied::Lost`]), so the transport never writes storage released or
 //!   mapped anew.
+//! - **Rounds.** A task's pieces copy in the rounds its submission states
+//!   (`storage::protocol::Rounds`): only the pieces of its earliest round left are queued, and
+//!   once every chunk of them completed the next round's are queued, on the copy threads of
+//!   their links, starting those that do not run. A plan whose rounds each give every end one
+//!   partner so runs as planned, instead of crowding an end that several free-running sources
+//!   copy into at once. A cancelled or failed task's later rounds leave with its queued pieces.
 //! - **Links from other hosts.** The calibration states the rate of copies from
 //!   another host into each end of this host, over the NVLink fabric and by READ;
 //!   the first copy thread of such a link reports the link at that rate, so the
@@ -58,7 +64,7 @@
 //! task it held and starts a new Transfer Server. A failed READ (another
 //! host or the network failed) fails its task alone.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -215,6 +221,8 @@ pub(super) struct Piece {
     pub(super) rows: u64,
     pub(super) source_pitch: u64,
     pub(super) destination_pitch: u64,
+    /// The round of its task the piece copies in ([`Threads::submit`]).
+    pub(super) round: u32,
 }
 
 impl Piece {
@@ -246,6 +254,9 @@ struct TaskState {
     queued_pieces: usize,
     /// The links its pieces copy over, which a halving of its tasks names.
     links: HashSet<Link>,
+    /// The pieces of its rounds after the one queued, by round, and the priority they queue at.
+    later: BTreeMap<u32, Vec<(ThreadKey, Piece)>>,
+    priority: Priority,
 }
 
 /// A link's byte budget: a share of its bandwidth, and the token bucket
@@ -339,6 +350,9 @@ struct State {
     queues: HashMap<ThreadKey, Queue>,
     /// The copy threads whose thread runs.
     running: HashSet<ThreadKey>,
+    /// Copy threads a task's next round queued pieces on while they did not run, which the
+    /// Transfer Server's main thread starts ([`Threads::reports`]).
+    starting: Vec<ThreadKey>,
     budgets: HashMap<Link, Budget>,
     /// Each report: the task, the bytes it copied, and its end once it
     /// ended.
@@ -416,8 +430,30 @@ impl State {
         }
         if let Some(state) = self.tasks.get_mut(&task) {
             state.pieces = 0;
+            let later = std::mem::take(&mut state.later);
+            dequeued.extend(later.into_values().flatten().map(|(_, piece)| piece));
         }
         dequeued
+    }
+
+    /// Queue the pieces of `task`'s next round on their copy threads, noting the threads that do
+    /// not run for the main thread to start; false when it has no round left.
+    fn next_round(&mut self, task: u64) -> bool {
+        let Some(state) = self.tasks.get_mut(&task) else {
+            return false;
+        };
+        let Some((_, pieces)) = state.later.pop_first() else {
+            return false;
+        };
+        state.pieces = pieces.len();
+        let level = state.priority.rank();
+        for (thread, piece) in pieces {
+            if self.running.insert(thread.clone()) {
+                self.starting.push(thread.clone());
+            }
+            self.queues.entry(thread).or_default().levels[level].push_back(piece);
+        }
+        true
     }
 
     /// Whether `task` ended or its end is decided: a chunk of it waiting for
@@ -432,6 +468,14 @@ impl State {
     /// progress when it last reported at least `progress` ago. Returns
     /// whether a report was made.
     fn report(&mut self, task: u64, now: Instant, progress: Duration) -> bool {
+        let Some(state) = self.tasks.get_mut(&task) else {
+            return false;
+        };
+        // A round ended: the next one queues, unless the task's end is decided.
+        if state.pieces == 0 && state.running == 0 && state.end.is_none() && self.next_round(task) {
+            self.reports.push((task, self.tasks[&task].copied, None));
+            return true;
+        }
         let Some(state) = self.tasks.get_mut(&task) else {
             return false;
         };
@@ -744,6 +788,7 @@ impl CopyThreads {
                     running: HashSet::new(),
                     budgets: HashMap::new(),
                     reports: Vec::new(),
+                    starting: Vec::new(),
                     remote_links: Vec::new(),
                     reported_links: HashSet::new(),
                     stranded: Vec::new(),
@@ -764,6 +809,8 @@ impl CopyThreads {
 
     /// Queue task `task`'s pieces, each for its copy thread, at `priority`,
     /// and start every copy thread that does not run.
+    /// Queue task `task`'s pieces at `priority`, the pieces of its earliest round first: each
+    /// later round's queue once every chunk of the round before it completed.
     pub(super) fn submit(
         &mut self,
         task: u64,
@@ -771,31 +818,34 @@ impl CopyThreads {
         pieces: Vec<(ThreadKey, Piece)>,
     ) {
         self.reap_finished();
-        let mut started = Vec::new();
         let mut state = self.shared.lock();
         let now = Instant::now();
+        let queued_pieces = pieces.len();
+        let links = pieces
+            .iter()
+            .map(|(thread, _)| thread.link.clone())
+            .collect();
+        let mut later: BTreeMap<u32, Vec<(ThreadKey, Piece)>> = BTreeMap::new();
+        for (thread, piece) in pieces {
+            later.entry(piece.round).or_default().push((thread, piece));
+        }
         state.tasks.insert(
             task,
             TaskState {
-                pieces: pieces.len(),
+                pieces: 0,
                 running: 0,
                 copied: 0,
                 end: None,
                 reported: now,
                 queued: now,
-                queued_pieces: pieces.len(),
-                links: pieces
-                    .iter()
-                    .map(|(thread, _)| thread.link.clone())
-                    .collect(),
+                queued_pieces,
+                links,
+                later,
+                priority,
             },
         );
-        for (thread, piece) in pieces {
-            if state.running.insert(thread.clone()) {
-                started.push(thread.clone());
-            }
-            state.queues.entry(thread).or_default().levels[priority.rank()].push_back(piece);
-        }
+        state.next_round(task);
+        let started = std::mem::take(&mut state.starting);
         drop(state);
         for thread in started {
             self.spawn(thread);
@@ -876,7 +926,18 @@ impl CopyThreads {
     /// The reports made since the last call.
     pub(super) fn reports(&mut self) -> Vec<(u64, u64, Option<TaskStatus>)> {
         self.reap_finished();
-        std::mem::take(&mut self.shared.lock().reports)
+        let (reports, starting) = {
+            let mut state = self.shared.lock();
+            (
+                std::mem::take(&mut state.reports),
+                std::mem::take(&mut state.starting),
+            )
+        };
+        // The copy threads a task's next round queued pieces on while they did not run.
+        for thread in starting {
+            self.spawn(thread);
+        }
+        reports
     }
 
     /// The links from other hosts copy threads started on since the last
@@ -1392,6 +1453,7 @@ fn build_pieces(
                     rows: copy.rows,
                     source_pitch: copy.local_pitch,
                     destination_pitch: copy.remote_pitch,
+                    round: copy.round,
                 },
             ));
             continue;
@@ -1406,6 +1468,7 @@ fn build_pieces(
             rows: copy.rows,
             source_pitch: copy.remote_pitch,
             destination_pitch: copy.local_pitch,
+            round: copy.round,
         };
         let End::Given { mapped, hold } = &read.destination else {
             unreachable!("a READ's destination is this host's allocation");

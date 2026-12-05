@@ -403,6 +403,8 @@ pub(super) struct Inbound {
     pub(super) rows: u64,
     pub(super) remote_pitch: u64,
     pub(super) local_pitch: u64,
+    /// The round of its task the move copies in.
+    pub(super) round: u32,
 }
 
 /// An exposure of another host a task READs or WRITEs, which it ends when it ends: its bytes,
