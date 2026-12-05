@@ -862,8 +862,8 @@ impl Scheduler {
 
     /// `Lend` (P/D's prefill side, or a drain's lend): the owner's `Lend` for the replica that
     /// continues the request, stamped behind the batches that may still write its pages, for the
-    /// deployment's lease; a drain's lend for no longer than the drain's span, so that the pages
-    /// of a continuation that never imports return within the drain's own time.
+    /// deployment's lease. The machine lends only once the request's steps in flight landed, so
+    /// a drain's lend marks the request's last step on this engine.
     pub(super) fn lend(&mut self, lend: hlse_core::serving::Lend) {
         let id = RequestId(lend.request());
         // A drain does not lend a request whose positions are still being copied to another
@@ -887,6 +887,14 @@ impl Scheduler {
             lease,
             after: Vec::new(),
         });
+        // The wall clock in milliseconds places the stage on an epoch switch's timeline, which
+        // the log's whole-second stamps cannot.
+        tracing::info!(
+            request = id.0,
+            drains = lend.drains(),
+            realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
+            "a request lends its committed positions to its continuation"
+        );
         self.lending.insert(owner, lend);
     }
 
@@ -960,6 +968,7 @@ impl Scheduler {
             owner = lend.owner,
             positions = ?(base, top),
             transport = ?runtime::transport_from_code(transport),
+            realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
             "a handoff's import starts"
         );
         let request = runtime::Request::Import {

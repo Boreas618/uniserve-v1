@@ -109,10 +109,9 @@ impl Phases {
             Input::Steer {
                 keeps,
                 recompute,
-                drain_ms,
                 share,
                 now_ns,
-            } => self.steer(keeps, recompute, drain_ms, share, now_ns),
+            } => self.steer(keeps, recompute, share, now_ns),
             Input::Retain {
                 engines,
                 ended,

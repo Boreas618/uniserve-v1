@@ -520,8 +520,8 @@ pub const JOIN_PORT: u16 = 29700;
 
 /// How the deployment moves to a new configuration in a generation or another epoch
 /// (`update_config`): how long the trial lasts before it commits, what of the previous epoch it
-/// keeps for a rollback, how the transfers yield to the serving epoch, how long the switch lets
-/// the requests in flight run on, and how they continue. When a trial rolls back by itself is the
+/// keeps for a rollback, how the transfers yield to the serving epoch, and how the requests in
+/// flight continue across the switch. When a trial rolls back by itself is the
 /// deployment's `trial` controller's decision (`packages/controllers/trial`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -533,9 +533,8 @@ pub struct UpdateConfig {
     /// How the requests an epoch's switch migrates continue on the target: `keep`, finding
     /// their committed blocks by their keys, or `recompute`, computing their state again.
     pub in_flight: InFlight,
-    /// What the previous epoch keeps while the new one is on trial, once its processes exited
-    /// (an epoch update's targets settle only then): its weights on the GPUs (`weights`, the
-    /// default) or in host storage (`host`).
+    /// What the previous epoch keeps while the new one is on trial, once its processes exited:
+    /// its weights on the GPUs (`weights`, the default) or in host storage (`host`).
     pub previous_epoch: PreviousEpoch,
     /// How much longer than before the change a serving scheduler's step
     /// may take while the next image prepares, as a fraction (`0.1` for
@@ -555,16 +554,11 @@ pub struct UpdateConfig {
     /// baseline step time in that range, so that a range the load visited
     /// for a few steps sets none.
     pub baseline_batches: NonZeroU32,
-    /// Seconds a draining engine steps its running requests beside the
-    /// engine promoted before it, after which it ends the ones still running
-    /// as migratable: it bounds the time two epochs share each GPU.
-    pub drain_s: f64,
     /// The fraction of the new requests of the replicas an epoch update moves that its targets
     /// take, in `[0, 1]`: `1` routes every new request to the targets once they serve, and the
     /// previous epoch drains (`hlse_core::updater::EpochPlan::share`). Every update refuses a
-    /// share below `1`: a generation's update moves every request at once, and an epoch
-    /// update's targets settle only once the previous epoch's processes exited, which a previous
-    /// epoch that serves on beside them never does (`crate::leader::updates::beside_refusal`).
+    /// share below `1`: a generation's update moves every request at once, and an epoch update
+    /// hands every request over at one step boundary (`crate::leader::updates::beside_refusal`).
     pub share: f64,
     /// A directory the leader's daemon records its trace of convergence in: every input its
     /// updater and the deployment's revisions act on, with what it sent and the state it left,
@@ -576,10 +570,6 @@ pub struct UpdateConfig {
 /// The default `update_config.trial`: half a minute of serving on the new, within which a fault
 /// or a threshold of the deployment's trial controller rolls it back.
 pub const TRIAL: Duration = Duration::from_secs(30);
-
-/// The default `update_config.drain_s`: the seconds a switch lets the
-/// requests in flight end by themselves.
-pub const DRAIN_S: f64 = 5.0;
 
 /// The default `update_config.baseline`: a minute of a serving epoch's steps,
 /// which holds every scheduler's steps of the batch sizes its load visits.
@@ -598,7 +588,6 @@ impl Default for UpdateConfig {
             transfer_slowdown: None,
             baseline: BASELINE,
             baseline_batches: BASELINE_BATCHES,
-            drain_s: DRAIN_S,
             share: 1.0,
             trace: None,
         }
@@ -900,11 +889,6 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
     anyhow::ensure!(
         !config.update_config.baseline.is_zero(),
         "invalid `update_config.baseline`: a baseline spans some time"
-    );
-    let drain = config.update_config.drain_s;
-    anyhow::ensure!(
-        drain.is_finite() && drain >= 0.0,
-        "invalid `update_config.drain_s`: {drain} must be a number of seconds, zero or more"
     );
     let share = config.update_config.share;
     anyhow::ensure!(

@@ -391,16 +391,15 @@ pub(crate) fn lendable(reports: &[proto::admin::NodeUsage], deployment: &str, ta
     lent.map_or(0.0, |lent| (lent * 1000.0).floor() / 1000.0)
 }
 
-/// Why an epoch update cannot take `options`, by the option's name: its targets instantiate
-/// their graphs and create their KV cache only once their predecessors exited
-/// (`docs/admin.md`, "The KV cache's storage and the weights"), so a previous epoch that never
-/// exits would hold them unsettled. A share below one has the previous epoch serve on beside the
-/// targets into the trial. `None` when the update takes them.
+/// Why an epoch update cannot take `options`, by the option's name: the switch hands every
+/// request of the previous epoch over to its targets at one step boundary (`docs/admin.md`,
+/// "Switching"), and a share below one would have the previous epoch serve on beside the targets
+/// into the trial. `None` when the update takes them.
 pub(crate) fn beside_refusal(options: &crate::config::UpdateConfig) -> Option<String> {
     if options.share < 1.0 {
         return Some(format!(
             "update_config.share = {} has the previous epoch serve on beside the targets, and an \
-             epoch update's targets settle only once its processes exited: state 1",
+             epoch update hands every request over at one step boundary: state 1",
             options.share
         ));
     }
@@ -1507,7 +1506,6 @@ impl Leader {
                 launches,
                 keeps: options.previous_epoch,
                 recompute: options.in_flight == InFlight::Recompute,
-                drain: Duration::from_secs_f64(options.drain_s),
                 complete: processes_otherwise,
                 share: share_thousandths(options.share),
                 relaunch,

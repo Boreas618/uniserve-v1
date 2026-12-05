@@ -613,10 +613,9 @@ message Command {
     // prepared one that never executed; the generation left is released once
     // no batch uses it. Acknowledged with `RolledBack`.
     Rollback rollback = 4;
-    // Stop admitting and step the requests in flight until each ends by
-    // itself or the deadline ends it as migratable, beside another epoch that
-    // steps too. The engine keeps its storage and is parked afterwards.
-    // Acknowledged with `Drained`.
+    // Stop admitting and end the requests in flight as migratable at the next
+    // step boundary, beside another epoch that steps too. The engine keeps its
+    // storage and is parked afterwards. Acknowledged with `Drained`.
     Drain drain = 5;
     // A parked engine opens admission and serves. Acknowledged with
     // `Serving`.
@@ -698,14 +697,15 @@ message Rollback {
   uint64 update = 2;
 }
 
+// The engine stops at its next step boundary: it admits nothing more, and a
+// token request it runs ends as migratable with its blocks committed under
+// their keys, the partial last one too, and a video request at its next
+// denoising step boundary with its trajectory saved.
 message Drain {
+  reserved 2;
+  reserved "deadline_ms";
   // The epoch the engine executes.
   uint64 epoch = 1;
-  // The drain's deadline, in milliseconds after the engine receives the
-  // command: a token request still running then ends as migratable with its
-  // blocks committed under their keys, the partial last one too, and a video
-  // request at its next denoising step boundary with its trajectory saved.
-  uint64 deadline_ms = 2;
   // The epoch that serves next has another layout: the engine gives its
   // device regions back to the quota by `Resize` as its requests end, and
   // responds with `Drained` once its regions responded to the last one.
@@ -713,15 +713,16 @@ message Drain {
   // The epoch that serves next processes requests otherwise (other model
   // files): no request this engine holds can continue there, so the engine
   // runs every one to its end, admitting the queued ones in their turn, and
-  // ends none as migratable; `deadline_ms` is not read.
+  // ends none as migratable.
   bool complete = 4;
-  // The epoch that serves next holds its pages in other regions and keeps the
-  // state of the requests in flight (no `Promote.recompute`): a token request
-  // still running at the deadline is not evicted; it computes no step more,
-  // and once its steps in flight landed it lends its committed positions for
-  // the KV cache's lease, ending as migratable with the lend, which its
-  // continuation imports. The engine's `Drained` waits for each such lend's
-  // return, at most one lease.
+  // The epoch that serves next keeps the state of the requests in flight (no
+  // `Promote.recompute`): a running token request is not evicted; it computes
+  // no step more, and once its steps in flight landed it lends its committed
+  // positions for the KV cache's lease, ending as migratable with the lend.
+  // Its continuation finds the full blocks by their keys where it shares this
+  // engine's regions and imports the rest, the partial last block and the
+  // recurrent state, from the lend. The engine's `Drained` waits for each such
+  // lend's return, at most one lease.
   bool lend = 5;
 }
 

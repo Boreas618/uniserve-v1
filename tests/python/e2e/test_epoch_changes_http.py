@@ -6,14 +6,14 @@ when it commits by itself, or until a fault on trial rolls it back.
 Qwen3-MoE streams a long greedy count. While it streams, ``hlse
 serve`` run again changes what only a new epoch executes: the target's engines
 start beside the serving ones on the same GPUs, open their sessions with the
-host's buffer pool, map the weights they share and park. At the switch the
-target is promoted and holds every new request, and the serving engines
-drain, stepping their running requests until each ends or the drain's
-deadline (``update_config.drain_s``) ends it as migratable, its blocks
-committed under their keys, the partial last one too. Once the serving
-engines' processes exited, the target instantiates its graphs, creates its KV
-cache and admits; the daemon submits the migrated request again to the target
-with the tokens it generated. The client reads one uninterrupted
+host's buffer pool, map the weights they share, instantiate their graphs,
+create their KV caches and park. At the switch the target is promoted and
+admits every new request at once, and each serving engine stops at its next
+step boundary: once its steps in flight landed, each running request ends as
+migratable, its blocks committed under their keys and its committed positions
+lent to its continuation. The daemon submits the migrated request again to
+the target with the tokens it generated, and the target imports what its keys
+do not find. The client reads one uninterrupted
 stream, equal to the count the committed epoch decodes for the same request
 alone, with the same usage.
 
@@ -27,8 +27,8 @@ alone, with the same usage.
   (``data_parallel_size = 2`` with expert parallelism), or as
   attention and expert workers exchanging through DeepEP.
 - A change of the request slots (``max_running_requests``) is another
-  layout (``shrink``): the target opens regions of its own, creates its KV
-  cache in the memory the serving engines freed once they exited, and grows
+  layout (``shrink``): the target opens regions of its own, grows its KV
+  cache into the memory the serving engines give back as they drain, and
   into the rest at the commit, so no segment is ever held by both epochs. A
   cached prompt reaches the target through the host tier, where the write
   policy stored its blocks.
@@ -945,13 +945,12 @@ def test_a_change_of_layout_moves_device_memory_and_reaches_the_host_tier(
     deployments: Deployments,
 ):
     """A change of the request slots is another layout. The target opens
-    regions of its own and creates its KV cache in the device memory the
-    serving engines freed once they drained and exited, so no segment is held
-    by the two epochs at once (R10). The
-    streaming request migrates at the drain's deadline and computes on the
-    target what it reaches through the host tier. A prompt the serving epoch
-    cached is found as deep as before, every block of it loaded from the host
-    tier, where the write policy stored it.
+    regions of its own and grows its KV cache into the device memory the
+    serving engines give back as they drain, so no segment is held by the two
+    epochs at once (R10). The streaming request migrates at the serving
+    engine's next step boundary and imports its lent positions on the target.
+    A prompt the serving epoch cached is found as deep as before, every block
+    of it loaded from the host tier, where the write policy stored it.
     """  # noqa: D205
     with _serve(deployments, READ_TRIAL) as server:
         serving = _executing(server)
@@ -1398,7 +1397,7 @@ def test_a_change_of_model_files_loads_the_targets_weights(
     target's changed weights from them beside the serving epoch's and maps
     the tensors both checkpoints hold alike. A switch to other model files
     migrates no request: the draining side runs every request it holds to
-    its end (``update_config.drain_s`` reads none of it), so the count the
+    its end, so the count the
     previous epoch admitted before the promotion streams on there past the
     promotion, uninterrupted, to its own length with its full usage, and the
     trial begins once it ended; a count started after the promotion streams

@@ -294,7 +294,6 @@ fn faulting(
 fn undefined_state() -> wire::from_engine::Kind {
     wire::from_engine::Kind::State(wire::State {
         state: 99,
-        held: false,
         info: None,
         error: String::new(),
     })
@@ -422,7 +421,6 @@ async fn an_engine_that_states_its_failure_has_ended_only_once_its_process_was_r
     *lock(&process) = Some(std::thread::spawn(move || {
         let failed = wire::State {
             state: wire::EngineState::Failed as i32,
-            held: false,
             info: None,
             error: "a fatal worker error".to_owned(),
         };
@@ -601,7 +599,6 @@ async fn the_page_seeds_an_engine_states_again_replace_the_ones_it_started_with(
     let info = engine_info();
     let switched = wire::State {
         state: wire::EngineState::Serving as i32,
-        held: false,
         info: Some(wire::EngineInfo {
             limits: Some((&info.limits).into()),
             schedulers: info.schedulers,
@@ -1417,39 +1414,4 @@ async fn a_lend_is_stated_inside_the_limit_and_apart() {
     assert!(close(stated, (0.975, 0.125)), "{stated:?}");
     let stated = stated_shares(0.95, 0.125).await;
     assert!(close(stated, (1.0, 0.05)), "{stated:?}");
-}
-
-/// An engine that serves with its schedulers held (an epoch update's target before it settled)
-/// is seen held until it states that it serves without the hold; any other state holds nothing.
-#[tokio::test]
-async fn a_target_is_held_until_it_states_that_it_admits() {
-    let supervision = Supervision::serve(|_| Ok(()));
-    let (client, mut engine) = linked(supervised(7, &supervision));
-    let mut held = client.held();
-    assert!(!*held.borrow_and_update());
-
-    let serving = |held: bool| wire::FromEngine {
-        kind: Some(from_engine::Kind::State(wire::State {
-            state: wire::EngineState::Serving as i32,
-            held,
-            ..wire::State::default()
-        })),
-    };
-    let within = std::time::Duration::from_secs(10);
-
-    engine.deliver(&serving(true)).unwrap();
-    tokio::time::timeout(within, held.changed())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(*held.borrow_and_update());
-    assert_eq!(client.state(), EngineState::Serving);
-
-    engine.deliver(&serving(false)).unwrap();
-    tokio::time::timeout(within, held.changed())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!*held.borrow_and_update());
-    assert_eq!(client.state(), EngineState::Serving);
 }

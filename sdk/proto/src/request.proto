@@ -206,17 +206,13 @@ message ToEngine {
 
 // The engine's state changes.
 message State {
+  reserved 4;
+  reserved "held";
   EngineState state = 1;
   // What the engine serves, once it is ready.
   EngineInfo info = 2;
   // Why the engine failed, when it did.
   string error = 3;
-  // With `ENGINE_STATE_SERVING`: the engine serves with its schedulers held
-  // and admits no request yet. An epoch update's target serves so from its
-  // promotion until it settled its memory once its predecessor exited, and
-  // states `Serving` again without it once it admits. A daemon that knows no
-  // hold reads none and takes the target as admitting once it serves.
-  bool held = 4;
 }
 
 // Where an engine is in its life, as it announces it on every request link.

@@ -43,23 +43,9 @@ impl MainProcess {
             state: self.lifecycle.state() as i32,
             info,
             error: String::new(),
-            held: self.held(),
         };
         tracing::info!(state = ?self.lifecycle.state(), "stating what this engine is");
         self.broadcast(&from_engine::Kind::State(state));
-    }
-
-    /// Whether the engine serves with its schedulers held: an epoch update's target from its
-    /// promotion until it settled its memory (`epoch::settle`). Stated whatever version the link
-    /// agreed on: an epoch update from an earlier build narrows its daemon's link to that build's
-    /// version, and that daemon still holds the commit until the target admits. A daemon that knows
-    /// no hold reads none.
-    fn held(&self) -> bool {
-        matches!(self.lifecycle, super::Lifecycle::Serving)
-            && self
-                .engine
-                .as_ref()
-                .is_some_and(|engine| engine.settle.is_some())
     }
 
     /// What the daemon records of this engine: the limits every request is checked against, its
@@ -280,7 +266,6 @@ impl MainProcess {
             state: wire::EngineState::Failed as i32,
             info: None,
             error: reason.clone(),
-            held: false,
         }));
         self.lose();
         self.report(report);
@@ -900,7 +885,6 @@ impl MainProcess {
             state: self.lifecycle.state() as i32,
             info: self.announced.clone(),
             error: String::new(),
-            held: self.held(),
         };
         self.send(front, from_engine::Kind::State(state), None);
         tracing::info!(daemon = address, front, "a daemon attached to this engine");

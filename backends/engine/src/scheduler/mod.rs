@@ -115,13 +115,13 @@ pub enum Message {
     Failed(Error),
     /// Form no batch; the reply is sent once nothing is in flight.
     Pause(Sender<()>),
-    /// Form no batch, and admit the waiting requests into the machine as slots allow: an epoch
-    /// update's target that serves before it settled its memory, which steps nothing until its
-    /// predecessor exited and its graphs are instantiated, while the imports of what a draining
-    /// predecessor lent its requests run into the segments it created at its start. `Resume`
-    /// ends it.
-    Hold,
     Resume,
+    /// The predecessor whose regions this scheduler shares is retired and publishes nothing
+    /// more: the scheduler learns the buffer pool's catalogue again, forgetting the blocks the
+    /// pool no longer holds, with no request waiting for the listing
+    /// ([`Scheduler::list_catalogue`]). The catalogue learned at the start lacks the blocks the
+    /// predecessor committed after it, and may name blocks the predecessor's evictions took.
+    Relist,
     /// Admit nothing new; running requests end or migrate for the cause by the deadline, and with
     /// no deadline every request held runs to its end, the queued ones admitted in their turn;
     /// with `true`, give device memory back by `Resize`. With the second `true`, a request still
@@ -551,9 +551,6 @@ pub struct Scheduler {
     /// under the earlier numerics is mapped again.
     numerics: Numerics,
     paused: bool,
-    /// Whether the scheduler holds its steps (`Message::Hold`): it admits its waiting requests,
-    /// whose imports then start, and forms no batch.
-    held: bool,
     /// Whether the scheduler stopped: it takes no message and no step from then on.
     stopped: bool,
     /// The replies owed to `Pause` once nothing is in flight.
@@ -873,7 +870,6 @@ impl Scheduler {
             generations,
             numerics,
             paused: false,
-            held: false,
             stopped: false,
             boundary: Vec::new(),
             draining: None,
@@ -1035,8 +1031,8 @@ impl Scheduler {
                 self.paused = true;
                 self.boundary.push(reply);
             }
-            Message::Hold => self.held = true,
             Message::Resume => self.resume(),
+            Message::Relist => self.list_catalogue(true),
             Message::Drain(cause, deadline, shrink, lend, reply) => {
                 self.relist = true;
                 self.draining = Some(Drain {
@@ -1266,11 +1262,7 @@ impl Scheduler {
         self.pending_carriers.extend(moving);
 
         let submitted = self.submitted();
-        if !self.paused && self.held {
-            // A held scheduler's arrivals enter the machine, which starts the import of each
-            // that names a lend; the machine is asked for no step.
-            self.admit();
-        } else if !self.paused {
+        if !self.paused {
             self.step += 1;
             self.preempt_yielding();
             // The loads that wait and the preempted requests the decision names start, in turn,
@@ -1427,14 +1419,7 @@ impl Scheduler {
     /// `Resume`: the scheduler forms batches again and admits again; the placements it was given
     /// while paused launch their answer now.
     fn resume(&mut self) {
-        // A held scheduler's predecessor published into the regions they share until it ended:
-        // the catalogue learned at the start lacks what it published since, and may name blocks
-        // its evictions took, so it is learned again (no arrival waits for it).
-        if self.held {
-            self.list_catalogue(true);
-        }
         self.paused = false;
-        self.held = false;
         self.draining = None;
         self.take(Input::Uncordon);
         for grow in std::mem::take(&mut self.deferred_places) {

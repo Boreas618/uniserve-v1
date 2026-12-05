@@ -93,8 +93,6 @@ pub struct EpochSwitchReport {
     /// The engine build the target epoch runs.
     pub build: String,
     pub engines: EngineCounts,
-    /// The seconds the switch lets the serving engines' requests run on.
-    pub drain_s: f64,
     /// Whether the serving epoch's layout differs, so its device memory moves to the target's.
     pub shrink: bool,
     /// What the previous epoch keeps during the trial.

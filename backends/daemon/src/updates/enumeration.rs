@@ -23,7 +23,7 @@ use proto::process::{self, report};
 use serde_json::Value;
 use testkit::process::Refusals;
 
-use crate::config::{Config, UpdateConfig};
+use crate::config::Config;
 use crate::epoch::{Epoch, EpochRecord, Epochs};
 use crate::package::trace::Trace;
 use crate::supervision::processes::Processes;
@@ -427,7 +427,6 @@ impl Deployment {
                     launches,
                     keeps: configuration.keeps,
                     recompute: configuration.recompute,
-                    drain: Duration::from_secs_f64(UpdateConfig::default().drain_s),
                     complete: false,
                     share: configuration.share,
                     relaunch: configuration.relaunch.is_some_and(|(previous, _)| {
@@ -530,12 +529,7 @@ impl Deployment {
                 );
             }
             Input::Steer => {
-                self.updater.steer(
-                    configuration.keeps,
-                    false,
-                    Duration::from_secs_f64(UpdateConfig::default().drain_s),
-                    WHOLE,
-                );
+                self.updater.steer(configuration.keeps, false, WHOLE);
             }
             Input::Relaunched(previous, launch) => {
                 // The owner of the previous epoch, or the leader of a lost target, starts again

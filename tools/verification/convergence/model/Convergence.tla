@@ -49,9 +49,9 @@
 (*   Requests are routed to the epoch their replica serves and keep it     *)
 (*   (E3); a drain ends a request or migrates it to the target, which with *)
 (*   `in_flight = keep` reads its committed page as it is. A drain that    *)
-(*   lends (`lend`: the target holds its pages in other regions and keeps  *)
-(*   the requests' state) holds each running request's page for its       *)
-(*   continuation to import, which returns it; the lend's lease may end    *)
+(*   lends (`lend`: the update keeps the requests' state) holds each       *)
+(*   running request's page for its continuation to import, which         *)
+(*   returns it; the lend's lease may end                                  *)
 (*   first, and the continuation then reads what was committed. Hazard     *)
 (*   `LendReleased`: the lent page is not held.                            *)
 (* - Weights: a host's retained weight records are pages keyed as weights, *)
@@ -922,9 +922,10 @@ Finish(q) ==
                                                          THEN None ELSE Content(x.epoch)]
        /\ UNCHANGED <<daemonVars, engineVars, effectVars, batchVars, route, served, role, misread, late, rolled>>
 
-\* The drain's deadline ends a request as migratable, its page committed under its key, or, by a
-\* drain that lends, lent: its page stays held for its continuation to import. The daemon
-\* resubmits it to the epoch that serves. Hazard `LendReleased`: the lent page is not held.
+\* The drain ends a request as migratable at the engine's step boundary, its page committed under
+\* its key, or, by a drain that lends, lent: its page stays held for its continuation to import.
+\* The daemon resubmits it to the epoch that serves. Hazard `LendReleased`: the lent page is not
+\* held.
 Migrate(q) ==
     LET x == req[q]
     IN /\ x.st = "running" /\ eng[x.engine].life = "draining" /\ ~d.u.complete

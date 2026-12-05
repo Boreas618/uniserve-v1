@@ -1585,7 +1585,6 @@ impl Node {
             share = options.share,
             previous_epoch = ?options.previous_epoch,
             in_flight = ?options.in_flight,
-            drain_s = options.drain_s,
             "the update in flight was steered"
         );
         Ok(Some(number))

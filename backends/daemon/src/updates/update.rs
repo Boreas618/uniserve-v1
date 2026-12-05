@@ -80,7 +80,6 @@ pub(crate) struct EpochSwitch {
     pub(crate) launches: Vec<(proto::config::EngineArgs, Vec<u64>)>,
     pub(crate) keeps: PreviousEpoch,
     pub(crate) recompute: bool,
-    pub(crate) drain: Duration,
     pub(crate) complete: bool,
     /// The thousandths of new requests the targets take while the previous epoch serves the
     /// rest beside them ([`core::WHOLE`]: every one).
@@ -310,7 +309,6 @@ impl Update {
                     launches: target_launches,
                     keeps: previous_to_keep(switch.keeps),
                     recompute: switch.recompute,
-                    drain_ms: u64::try_from(switch.drain.as_millis()).unwrap_or(u64::MAX),
                     complete: switch.complete,
                     share: switch.share,
                     relaunch: switch.relaunch,
@@ -547,13 +545,11 @@ pub(crate) fn command_from_core(
         }
         core::EngineCommand::Drain {
             epoch,
-            deadline_ms,
             shrink,
             lend,
             complete,
         } => command::Kind::Drain(process::Drain {
             epoch,
-            deadline_ms,
             shrink,
             complete,
             lend,
@@ -590,7 +586,6 @@ pub(crate) fn snapshot_to_report(
             serving: snap.serving_count,
             target: snap.target_launch_count,
         },
-        drain_s: snap.drain_ms as f64 / 1000.0,
         shrink: snap.shrink,
         previous_epoch_kept: keep_to_previous(kept),
         host_refused: snap.host_refused.clone(),
@@ -1008,7 +1003,6 @@ fn engine_command_json(launch: u64, command: &core::EngineCommand) -> Value {
             shrink,
             lend,
             complete,
-            ..
         } => json!({
             "k": "drain", "to": launch, "epoch": epoch, "shrink": shrink, "lend": lend,
             "complete": complete,
