@@ -29,9 +29,10 @@ THEOREM StepDerive ==
                       reaped |-> FALSE, dkey |-> k, dsto |-> s, dst |-> "copying"]
   <1>1. /\ task[t].st = "free" /\ ~sto[s].on
         /\ Admits(d, l, b, 0)
+        /\ DeviceAdmits(l, b, 0)
         /\ task' = [task EXCEPT ![t] = trec]
         /\ sto' = [sto EXCEPT ![s] = rec]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, rs, room>>
     BY DesignOff DEF Derive
   <1>2. d \in Deployments /\ b \in Nat /\ prio \in Nat /\ Chunks \in Nat
     BY ProcOfTypes
@@ -79,6 +80,17 @@ THEOREM StepDerive ==
       BY <1>1, <1>2, <1>3 DEF Admits
     <2> QED
       BY <1>0, <1>1, <1>4, <2>1, <2>2, QuotaStorages
+  <1>10. DeviceInv'
+    <2>1. \A u \in Storages \ {s} : sto'[u] = sto[u] \/ ~sto'[u].on
+      BY <1>3
+    <2>2. sto'[s].on => /\ sto'[s].dep \in Deployments /\ sto'[s].loc \in Locs
+                        /\ (sto[s].on => sto[s].dep = sto'[s].dep /\ sto[s].loc = sto'[s].loc)
+                        /\ (sto'[s].loc \in Gpus /\ room[sto'[s].loc].on) =>
+                             DeviceUsage(sto'[s].loc) + sto'[s].size
+                               <= room[sto'[s].loc].bytes + (IF sto[s].on THEN sto[s].size ELSE 0)
+      BY <1>1, <1>2, <1>3 DEF DeviceAdmits
+    <2> QED
+      BY <1>0, <1>1, <1>4, <2>1, <2>2, DeviceStorages DEF IndInv, CoreInv
   <1>7. TaskInv'
     <2>1. task'[t].st = "run" /\ ~task'[t].reaped /\ ~task'[t].inflight
       BY <1>3
@@ -132,7 +144,7 @@ THEOREM StepDerive ==
     <2> QED
       BY <2>3, <2>4, <2>5 DEF DeriveInv
   <1> QED
-    BY <1>1, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv, DepInv
+    BY <1>1, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF IndInv, CoreInv, DepInv
 
 (* A derivation's start ends none: its task was free, so not copying.       *)
 LEMMA DeriveDst ==
@@ -168,7 +180,7 @@ THEOREM StepDeriveEnd ==
         /\ ten' = IF ok THEN [ten EXCEPT ![id] = trec] ELSE ten
         /\ sto' = IF ok THEN [sto EXCEPT ![s] = srec] ELSE [sto EXCEPT ![s] = NoStorage]
         /\ task' = [task EXCEPT ![t].dst = IF ok THEN "published" ELSE "failed", ![t].dsto = 0]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, limits, res, lost, wonly, ts, rs, room>>
     BY DEF DeriveEnd
   <1>2. /\ s \in Storages /\ sto[s].on /\ sto[s].holder = "derive" /\ sto[s].st = "allocating"
         /\ p \in Procs /\ sto[s].dep = Dep(p) /\ task[t].dkey \in Keys
@@ -240,7 +252,8 @@ THEOREM StepDeriveEnd ==
   <1>10. CASE ok
     <2>1. /\ Connected(p) /\ ~ten[id].on
           /\ Admits(sto[s].dep, sto[s].loc, b, sto[s].size)
-      BY <1>10 DEF DeriveOK, Exists
+          /\ DeviceAdmits(sto[s].loc, b, sto[s].size)
+      BY <1>10, DesignOff DEF DeriveOK, Exists
     <2>2. /\ sto' = [sto EXCEPT ![s] = srec] /\ ten' = [ten EXCEPT ![id] = trec]
       BY <1>1, <1>10
     <2>3. /\ sto'[s] = srec /\ ten'[id] = trec /\ \A x \in Ids \ {id} : ten'[x] = ten[x]
@@ -331,8 +344,19 @@ THEOREM StepDeriveEnd ==
         BY <1>2, <1>3, <2>1, <2>3, <2>5 DEF Admits
       <3> QED
         BY <1>0, <1>1, <1>2, <2>7, <3>1, <3>2, QuotaStorages
+    <2>10. DeviceInv'
+      <3>1. \A u \in Storages \ {s} : sto'[u] = sto[u] \/ ~sto'[u].on
+        BY <1>8
+      <3>2. sto'[s].on => /\ sto'[s].dep \in Deployments /\ sto'[s].loc \in Locs
+                          /\ (sto[s].on => sto[s].dep = sto'[s].dep /\ sto[s].loc = sto'[s].loc)
+                          /\ (sto'[s].loc \in Gpus /\ room[sto'[s].loc].on) =>
+                               DeviceUsage(sto'[s].loc) + sto'[s].size
+                                 <= room[sto'[s].loc].bytes + (IF sto[s].on THEN sto[s].size ELSE 0)
+        BY <1>2, <1>3, <2>1, <2>3, <2>5 DEF DeviceAdmits
+      <3> QED
+        BY <1>0, <1>1, <1>2, <2>7, <3>1, <3>2, DeviceStorages DEF IndInv, CoreInv
     <2> QED
-      BY <1>1, <1>6, <1>7, <1>9, <2>7, <2>8, <2>9 DEF IndInv, CoreInv, DepInv
+      BY <1>1, <1>6, <1>7, <1>9, <2>7, <2>8, <2>9, <2>10 DEF IndInv, CoreInv, DepInv
   (* The derivation fails: its storage is freed and nothing is published.   *)
   <1>11. CASE ~ok
     <2>1. sto' = [sto EXCEPT ![s] = NoStorage] /\ UNCHANGED ten
@@ -359,8 +383,13 @@ THEOREM StepDeriveEnd ==
         BY <1>8
       <3> QED
         BY <1>0, <1>1, <1>2, <2>2, <2>3, <3>1, QuotaStorages
+    <2>6. DeviceInv'
+      <3>1. \A u \in Storages \ {s} : sto'[u] = sto[u] \/ ~sto'[u].on
+        BY <1>8
+      <3> QED
+        BY <1>0, <1>1, <1>2, <2>2, <2>3, <3>1, DeviceStorages DEF IndInv, CoreInv
     <2> QED
-      BY <1>1, <1>6, <1>7, <1>9, <2>3, <2>4, <2>5 DEF IndInv, CoreInv, DepInv
+      BY <1>1, <1>6, <1>7, <1>9, <2>3, <2>4, <2>5, <2>6 DEF IndInv, CoreInv, DepInv
   <1> QED
     BY <1>10, <1>11
 
@@ -389,12 +418,14 @@ LEMMA DeriveUnchanged ==
          \/ TsStart
          \/ \E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>})
          \/ BeginRestart \/ Agree \/ GiveUp
+         \/ \E g \in Gpus, b \in DeviceRooms : Calibrate(g, b)
          \/ UNCHANGED vars
   PROVE  DeriveInv' /\ DstKept
   <1>1. UNCHANGED <<task, sto>>
     BY DEF HeadConnect, ClaimWait, Publish, OpenSession, CloseSession, Launch, Connect, Die,
            ShootDone, Kill, Fenced, ShootFail, Prune, GetWait, Get, PromoteWait, Promote,
-           ReleaseWrite, Reserve, SessionEnd, TsStart, TsReserve, BeginRestart, Agree, GiveUp, vars
+           ReleaseWrite, Reserve, SessionEnd, TsStart, TsReserve, BeginRestart, Agree, GiveUp,
+           Calibrate, vars
   <1> QED
     BY <1>1, DeriveKept DEF IndInv, DstKept
 
@@ -865,6 +896,8 @@ THEOREM DeriveInvStep ==
     BY <1>10, DeriveUnchanged, DeriveTaskSteps
   <1>11. CASE UNCHANGED vars
     BY <1>11, DeriveUnchanged
+  <1>12. CASE \E g \in Gpus, b \in DeviceRooms : Calibrate(g, b)
+    BY <1>12, DeriveUnchanged
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11 DEF Next
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 =============================================================================

@@ -43,8 +43,11 @@ pub(crate) proof fn lemma_step_allocate_preserves(
     assert(post.reserved_live());
     // The quota of `d` at `location` holds the new storage by the action's guard; every other
     // usage is unchanged.
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && (location != g ==> post.shrinks_at(pre, dd, g)) by {
         if dd != d || g != location {
             assert forall|s: StorageId| #[trigger] post.storages_of(dd, g).contains(s) implies
                 pre.storages_of(dd, g).contains(s) && post.storages[s].size <= pre.storages[s].size
@@ -55,6 +58,7 @@ pub(crate) proof fn lemma_step_allocate_preserves(
             assert(pre.fits(dd, g));
         }
     };
+    lemma_device_kept(pre, post, Some(location));
 }
 
 pub(crate) proof fn lemma_step_allocated_preserves(
@@ -94,8 +98,11 @@ pub(crate) proof fn lemma_step_allocated_preserves(
     assert(post.reserved_live());
     // The quota of the owner at the location holds the observed size by the action's guard;
     // every other usage is unchanged.
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && (loc != g ==> post.shrinks_at(pre, dd, g)) by {
         if dd != d || g != loc {
             assert forall|s: StorageId| #[trigger] post.storages_of(dd, g).contains(s) implies
                 pre.storages_of(dd, g).contains(s) && post.storages[s].size <= pre.storages[s].size
@@ -106,6 +113,7 @@ pub(crate) proof fn lemma_step_allocated_preserves(
             assert(pre.fits(dd, g));
         }
     };
+    lemma_device_kept(pre, post, Some(loc));
 }
 
 pub(crate) proof fn lemma_step_unallocate_preserves(
@@ -135,11 +143,15 @@ pub(crate) proof fn lemma_step_unallocate_preserves(
     assert(post.tensor_inv());
     assert(post.task_inv());
     assert(post.reserved_live());
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
         lemma_usage_le_frame(pre, post, dd, g);
         assert(pre.fits(dd, g));
     };
+    lemma_device_kept(pre, post, None);
 }
 
 pub(crate) proof fn lemma_step_derive_preserves(
@@ -174,8 +186,11 @@ pub(crate) proof fn lemma_step_derive_preserves(
     assert(post.reserved_live());
     // The quota of `d` at `location` holds the new storage by the action's guard; every other
     // usage is unchanged.
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && (location != g ==> post.shrinks_at(pre, dd, g)) by {
         if dd != d || g != location {
             assert forall|s: StorageId| #[trigger] post.storages_of(dd, g).contains(s) implies
                 pre.storages_of(dd, g).contains(s) && post.storages[s].size <= pre.storages[s].size
@@ -186,6 +201,7 @@ pub(crate) proof fn lemma_step_derive_preserves(
             assert(pre.fits(dd, g));
         }
     };
+    lemma_device_kept(pre, post, Some(location));
 }
 
 pub(crate) proof fn lemma_step_derived_preserves(
@@ -228,11 +244,15 @@ pub(crate) proof fn lemma_step_derived_preserves(
         assert(post.tensor_inv());
         assert(post.task_inv());
         assert(post.reserved_live());
-        assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-        implies post.fits(dd, g) by {
+        assert forall|dd: DeploymentId, g: LocationId|
+            #![trigger post.fits(dd, g)]
+            #![trigger post.shrinks_at(pre, dd, g)]
+            post.gpu_locations.contains(g)
+        implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
             lemma_usage_le_frame(pre, post, dd, g);
             assert(pre.fits(dd, g));
         };
+        lemma_device_kept(pre, post, None);
     } else {
         // The derivation publishes: its key lies, read-only, in its storage, retained at the
         // observed size; every other copy and storage keeps its record.
@@ -277,8 +297,11 @@ pub(crate) proof fn lemma_step_derived_preserves(
         assert(post.tensor_inv());
         assert(post.task_inv());
         assert(post.reserved_live());
-        assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-        implies post.fits(dd, g) by {
+        assert forall|dd: DeploymentId, g: LocationId|
+            #![trigger post.fits(dd, g)]
+            #![trigger post.shrinks_at(pre, dd, g)]
+            post.gpu_locations.contains(g)
+        implies post.fits(dd, g) && (st.location != g ==> post.shrinks_at(pre, dd, g)) by {
             if dd != st.owner || g != st.location {
                 assert forall|s: StorageId| #[trigger] post.storages_of(dd, g).contains(s) implies
                     pre.storages_of(dd, g).contains(s) && post.storages[s].size <= pre.storages[s].size
@@ -289,6 +312,7 @@ pub(crate) proof fn lemma_step_derived_preserves(
                 assert(pre.fits(dd, g));
             }
         };
+        lemma_device_kept(pre, post, Some(st.location));
         // The one retainer the step grants is the worker's, which reads what its epoch published.
         assert(pre.procs.contains_key(p));
         assert(spec_grant_ok(pre, p, t));
@@ -390,11 +414,15 @@ pub(crate) proof fn lemma_step_retain_preserves(
     assert(post.proc_inv());
     assert(post.task_inv());
     assert(post.reserved_live());
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
         lemma_usage_le_frame(pre, post, dd, g);
         assert(pre.fits(dd, g));
     };
+    lemma_device_kept(pre, post, None);
 
     // The only retainer the step adds is `proc_id`'s, on a copy it sees; writers and standbys
     // stay.
@@ -478,11 +506,15 @@ pub(crate) proof fn lemma_step_shoot_failed_preserves(
     assert(post.tensor_inv());
     assert(post.task_inv());
     assert(post.reserved_live());
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
         lemma_usage_le_frame(pre, post, dd, g);
         assert(pre.fits(dd, g));
     };
+    lemma_device_kept(pre, post, None);
 }
 
 pub(crate) proof fn lemma_step_move_begin_preserves(
@@ -534,6 +566,7 @@ pub(crate) proof fn lemma_step_move_begin_preserves(
             assert(spec_fits_at(post, d, g));
         }
     };
+    assert(post.device_bound());
 }
 
 pub(crate) proof fn lemma_step_relocate_preserves(
@@ -702,8 +735,11 @@ pub(crate) proof fn lemma_step_relocate_preserves(
 
     // The quota of `d` at `loc` holds `target` by the action's guard; elsewhere the storages
     // only shrink.
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && (loc != g ==> post.shrinks_at(pre, dd, g)) by {
         if dd != d || g != loc {
             assert forall|s: StorageId| #[trigger] post.storages_of(dd, g).contains(s) implies
                 pre.storages_of(dd, g).contains(s) && post.storages[s].size <= pre.storages[s].size
@@ -714,6 +750,7 @@ pub(crate) proof fn lemma_step_relocate_preserves(
             assert(pre.fits(dd, g));
         }
     };
+    lemma_device_kept(pre, post, Some(loc));
 
     // A retainer a copy gains is carried from the copy of its key the move took away.
     assert(spec_scoped_step(pre, post)) by {
@@ -757,11 +794,15 @@ pub(crate) proof fn lemma_step_sessions_preserves(
     assert(post.tensor_inv());
     assert(post.task_inv());
     assert(post.reserved_live());
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
         lemma_usage_le_frame(pre, post, dd, g);
         assert(pre.fits(dd, g));
     };
+    lemma_device_kept(pre, post, None);
     if exists|h: HeadId, e: EpochId, g: u64, c: nat| spec_open_session(pre, post, h, e, g, c) {
         let (h, e, generation, c) = choose|h: HeadId, e: EpochId, g: u64, c: nat|
             spec_open_session(pre, post, h, e, g, c);
@@ -821,11 +862,15 @@ pub(crate) proof fn lemma_step_prune_preserves(
     assert(post.task_inv());
     assert(post.reserved_live());
     // A forgotten process is closed, so it reserves nothing.
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
         lemma_usage_le_frame(pre, post, dd, g);
         assert(pre.fits(dd, g));
     };
+    lemma_device_kept(pre, post, None);
 }
 
 } // verus!

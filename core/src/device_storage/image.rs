@@ -78,6 +78,7 @@ pub closed spec fn image_state(image: Image) -> DeviceStorageSpec {
         },
         tasks: Map::empty(),
         gpu_locations: image.gpu_locations@.to_set(),
+        device_room: room_view(image.device_room@),
         sessions: kv_map(image.sessions@),
     }
 }
@@ -824,10 +825,25 @@ impl DeviceStorage {
             }
             k += 1;
         }
+        let mut r: usize = 0;
+        while r < self.device_room.len()
+            invariant
+                self.wf_struct(),
+                sv == self.spec_view(),
+                0 <= r <= self.device_room@.len(),
+                forall|j: int| 0 <= j < r ==> sv.gpu_locations.contains((#[trigger] self.device_room@[j]).0),
+            decreases self.device_room@.len() - r,
+        {
+            if !set_u32_contains(&self.gpu_locations, self.device_room[r].0) {
+                return false;
+            }
+            r += 1;
+        }
         proof {
             lemma_kv_dom_finite(self.deployments@);
             lemma_kv_dom_finite(self.limits@);
             lemma_kv_dom_finite(self.lost@);
+            lemma_kv_dom_finite(self.device_room@);
             assert forall|d: DeploymentId| #[trigger] sv.deployments.contains_key(d) implies {
                 &&& sv.deployments[d].published.subset_of(sv.deployments[d].epochs)
                 &&& sv.deployments[d].epochs.disjoint(sv.deployments[d].discarded)
@@ -855,6 +871,10 @@ impl DeviceStorage {
             assert forall|slot: (LocationId, ItemId)| #[trigger] sv.ts.res.contains_key(slot) implies sv.ts.res[slot] > 0 by {
                 lemma_kv_dom_finite(self.ts_reservations@);
                 let m = lemma_kv_index(self.ts_reservations@, slot);
+            };
+            assert forall|g: LocationId| #[trigger] sv.device_room.contains_key(g) implies sv.gpu_locations.contains(g) by {
+                let m = lemma_kv_index(self.device_room@, g);
+                assert(sv.gpu_locations.contains(self.device_room@[m].0));
             };
         }
         true
@@ -977,6 +997,53 @@ impl DeviceStorage {
         true
     }
 
+    /// Whether every calibrated GPU's room holds what the ledger counts there (`device_bound`).
+    pub(crate) fn devices_ok(&self) -> (res: bool)
+        requires
+            self.wf_struct(),
+            self.spec_view().tensor_inv(),
+            self.spec_view().proc_inv(),
+            self.spec_view().dep_and_quota_inv(),
+        ensures
+            res ==> self.spec_view().device_bound(),
+    {
+        let ghost sv = self.spec_view();
+        let mut i: usize = 0;
+        while i < self.device_room.len()
+            invariant
+                self.wf_struct(),
+                sv == self.spec_view(),
+                sv.tensor_inv(),
+                sv.proc_inv(),
+                sv.dep_and_quota_inv(),
+                0 <= i <= self.device_room@.len(),
+                forall|j: int| 0 <= j < i ==>
+                    sv.device_usage((#[trigger] self.device_room@[j]).0) <= self.device_room@[j].1 as nat,
+            decreases self.device_room@.len() - i,
+        {
+            let (gpu, room) = self.device_room[i];
+            match self.device_usage_checked_with(gpu, &self.procs, &self.lost, &self.ts_reservations, Ghost(sv)) {
+                Some(u) => {
+                    if u > room {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+            i += 1;
+        }
+        proof {
+            lemma_kv_dom_finite(self.device_room@);
+            assert forall|g: LocationId| #[trigger] sv.device_fits(g) by {
+                if sv.device_room.contains_key(g) {
+                    let j = lemma_kv_index(self.device_room@, g);
+                    assert(self.device_room@[j].0 == g);
+                }
+            };
+        }
+        true
+    }
+
     /// The machine as plain data: everything it holds but the outputs not taken yet.
     pub fn image(&self) -> (res: Image)
         requires
@@ -1088,6 +1155,7 @@ impl DeviceStorage {
             weights_only: copy_vec(&self.weights_only),
             ts_reservations: clone_slot_map(&self.ts_reservations),
             gpu_locations: clone_vec_u32(&self.gpu_locations),
+            device_room: copy_vec(&self.device_room),
             locations: clone_vec_u32(&self.locations),
             sessions: copy_vec(&self.sessions),
             next_storage: self.next_storage,
@@ -1146,13 +1214,15 @@ impl DeviceStorage {
         let weights_only = image.weights_only;
         let ts_reservations = image.ts_reservations;
         let gpu_locations = image.gpu_locations;
+        let device_room = image.device_room;
         let locations = image.locations;
         let sessions = image.sessions;
         let next_storage = image.next_storage;
         // The small maps are well formed (`wf_small`).
         if !keys_unique(&heads) || !keys_unique(&deployments) || !keys_unique(&procs) || !keys_unique(&limits)
             || !keys_unique(&lost) || !items_unique(&weights_only) || !slot_map_ok(&ts_reservations)
-            || !items_unique(&gpu_locations) || !items_unique(&locations) || !keys_unique(&sessions) {
+            || !items_unique(&gpu_locations) || !keys_unique(&device_room) || !items_unique(&locations)
+            || !keys_unique(&sessions) {
             return None;
         }
         let mut i: usize = 0;
@@ -1235,6 +1305,7 @@ impl DeviceStorage {
             weights_only,
             ts_reservations,
             gpu_locations,
+            device_room,
             locations,
             sessions,
             next_storage,
@@ -1280,6 +1351,7 @@ impl DeviceStorage {
                 m.weights_only@ == given.weights_only@,
                 m.ts_reservations@ == given.ts_reservations@,
                 m.gpu_locations@ == given.gpu_locations@,
+                m.device_room@ == given.device_room@,
                 m.locations@ == given.locations@,
                 m.sessions@ == given.sessions@,
                 m.next_storage == given.next_storage,
@@ -1355,6 +1427,7 @@ impl DeviceStorage {
                 m.weights_only@ == given.weights_only@,
                 m.ts_reservations@ == given.ts_reservations@,
                 m.gpu_locations@ == given.gpu_locations@,
+                m.device_room@ == given.device_room@,
                 m.locations@ == given.locations@,
                 m.sessions@ == given.sessions@,
                 m.queued().len() == 0,
@@ -1409,7 +1482,7 @@ impl DeviceStorage {
         if !m.deps_ok() || !m.procs_ok() || !m.tensors_ok() {
             return None;
         }
-        if !m.quotas_ok() {
+        if !m.quotas_ok() || !m.devices_ok() {
             return None;
         }
         proof {

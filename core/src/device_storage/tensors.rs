@@ -370,51 +370,10 @@ pub(crate) proof fn lemma_usage_storages(pre: DeviceStorageSpec, post: DeviceSto
     ensures
         post.usage(d, g) + pre.storage_bytes(d, g) == pre.usage(d, g) + post.storage_bytes(d, g),
         post.worker_bytes(d, g) == pre.worker_bytes(d, g),
+        post.worker_all_bytes(d, g) == pre.worker_all_bytes(d, g),
         post.ts_bytes(g) == pre.ts_bytes(g),
 {
-    // The reservations are those before: each reservation's candidates are the same.
-    assert forall|k: (ScopeId, EpochId, ItemId)| post.worker_res(d, g, k.0, k.1, k.2) == pre.worker_res(d, g, k.0, k.1, k.2) by {
-        let slot = (g, k.2);
-        let pre_ps = pre.procs.dom().filter(|p: ProcId|
-            pre.procs[p].lifecycle == ProcLifecycle::Connected
-            && pre.procs[p].identity.deployment == d
-            && pre.procs[p].identity.scope == k.0
-            && pre.procs[p].epoch == k.1
-            && pre.procs[p].reservations.contains_key(slot)
-            && pre.procs[p].reservations[slot] > 0);
-        let post_ps = post.procs.dom().filter(|p: ProcId|
-            post.procs[p].lifecycle == ProcLifecycle::Connected
-            && post.procs[p].identity.deployment == d
-            && post.procs[p].identity.scope == k.0
-            && post.procs[p].epoch == k.1
-            && post.procs[p].reservations.contains_key(slot)
-            && post.procs[p].reservations[slot] > 0);
-        assert(post_ps =~= pre_ps);
-        assert(post_ps.map(|p: ProcId| post.procs[p].reservations[slot])
-            =~= pre_ps.map(|p: ProcId| pre.procs[p].reservations[slot]));
-        assert(post.worker_res_values(d, g, k.0, k.1, k.2) =~= pre.worker_res_values(d, g, k.0, k.1, k.2));
-    };
-    assert(post.worker_keys(d, g) =~= pre.worker_keys(d, g)) by {
-        assert forall|k: (ScopeId, EpochId, ItemId)| post.worker_keys(d, g).contains(k) <==> pre.worker_keys(d, g).contains(k) by {
-            lemma_worker_keys_iff(post, d, g, k);
-            lemma_worker_keys_iff(pre, d, g, k);
-        };
-    };
-    assert(post.ts_bytes(g) == pre.ts_bytes(g)) by {
-        assert(post.ts_keys(g) =~= pre.ts_keys(g)) by {
-            assert(post.ts_key_slots(g) =~= pre.ts_key_slots(g));
-        };
-        lemma_set_sum_eq(post.ts_keys(g), pre.ts_keys(g), |item: ItemId| post.ts.res[(g, item)], |item: ItemId| pre.ts.res[(g, item)]);
-    };
-    assert(post.worker_bytes(d, g) == pre.worker_bytes(d, g)) by {
-        lemma_finite_product_union_worker_keys(pre, d, g);
-        lemma_set_sum_eq(
-            post.worker_keys(d, g),
-            pre.worker_keys(d, g),
-            |k: (ScopeId, EpochId, ItemId)| post.worker_res(d, g, k.0, k.1, k.2),
-            |k: (ScopeId, EpochId, ItemId)| pre.worker_res(d, g, k.0, k.1, k.2),
-        );
-    };
+    lemma_res_unchanged_by_sto(pre, post, d, g);
 }
 
 /// Whether `id` is an exclusive tensor whose writer, another process than `p`, is not out yet:
@@ -591,8 +550,8 @@ pub(crate) proof fn lemma_pending_empty(m: DeviceStorage, s: StorageId)
 }
 
 /// Storage `s` (new, or of `old_size` bytes before) takes record `st`, every other part of the
-/// state kept: its owner's storage bytes at its location change by the difference, and its quota
-/// holds when the usage it admitted holds every limit.
+/// state kept: its owner's storage bytes and the GPU's device usage at its location change by
+/// the difference, and both its quota and the GPU's room hold when admitted.
 pub(crate) proof fn lemma_storage_fits(pre: DeviceStorageSpec, post: DeviceStorageSpec, s: StorageId, st: SpecStorage, old_size: nat)
     requires
         pre.spec_inv(),
@@ -606,9 +565,13 @@ pub(crate) proof fn lemma_storage_fits(pre: DeviceStorageSpec, post: DeviceStora
         pre.gpu_locations.contains(st.location) ==> forall|e: EpochId|
             #[trigger] pre.limits.contains_key((st.owner, st.location, e)) && pre.limits[(st.owner, st.location, e)] > 0
                 ==> pre.usage(st.owner, st.location) - old_size + st.size <= pre.limits[(st.owner, st.location, e)],
+        pre.device_room.contains_key(st.location) ==>
+            pre.device_usage(st.location) - old_size + st.size <= pre.device_room[st.location],
     ensures
         spec_fits_at(post, st.owner, st.location),
+        post.device_fits(st.location),
         post.storage_bytes(st.owner, st.location) + old_size == pre.storage_bytes(st.owner, st.location) + st.size,
+        post.device_usage(st.location) + old_size == pre.device_usage(st.location) + st.size,
 {
     let d = st.owner;
     let g = st.location;
@@ -623,6 +586,16 @@ pub(crate) proof fn lemma_storage_fits(pre: DeviceStorageSpec, post: DeviceStora
     assert(pre.storages_of(d, g) =~= owned(pre.storages, d, g));
     assert(post.storages_of(d, g) =~= owned(post.storages, d, g));
     lemma_usage_storages(pre, post, d, g);
+    assert forall|dd: DeploymentId| dd != d implies #[trigger] post.storage_bytes(dd, g) == pre.storage_bytes(dd, g) by {
+        assert(post.storages_of(dd, g) =~= pre.storages_of(dd, g));
+        lemma_set_sum_eq(
+            post.storages_of(dd, g),
+            pre.storages_of(dd, g),
+            |t: StorageId| post.storages[t].size,
+            |t: StorageId| pre.storages[t].size,
+        );
+    };
+    lemma_device_usage_one_dep(pre, post, d, g, old_size, st.size);
 }
 
 /// A step that creates storage `a.storage` for a worker, frees none and starts no fence,
@@ -709,6 +682,68 @@ pub(crate) proof fn lemma_effects_grant(pre: DeviceStorageSpec, post: DeviceStor
     assert forall|p: ProcId| !newly_killing(pre, post, p) by {};
 }
 
+/// Proves an allocation step's invariant, effects, and `spec_take` from pure spec states.
+proof fn lemma_do_allocate_step(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    proc_id: ProcId,
+    d: DeploymentId,
+    s: StorageId,
+    location: LocationId,
+    bytes: u64,
+    tag: u64,
+    q0: Seq<Output>,
+    q1: Seq<Output>,
+)
+    requires
+        pre.spec_inv(),
+        pre.is_connected(proc_id),
+        pre.is_held(proc_id),
+        pre.procs[proc_id].identity.deployment == d,
+        !pre.storages.contains_key(s),
+        pre.gpu_locations.contains(location) ==> forall|e: EpochId|
+            #[trigger] pre.limits.contains_key((d, location, e)) && pre.limits[(d, location, e)] > 0
+                ==> pre.usage(d, location) + bytes <= pre.limits[(d, location, e)],
+        pre.device_room.contains_key(location) ==>
+            pre.device_usage(location) + bytes <= pre.device_room[location],
+        post == (DeviceStorageSpec {
+            storages: pre.storages.insert(s, SpecStorage {
+                location,
+                size: bytes as nat,
+                owner: d,
+                state: StorageState::Allocating(StorageHolder::Proc(proc_id)),
+                origin: None,
+                derive: None,
+            }),
+            ..pre
+        }),
+        q1 == q0.push(Output::Allocate(Allocate { storage: s, location, bytes, tag })),
+    ensures
+        post.spec_inv(),
+        grew(q0, q1),
+        spec_effects(pre, post, appended(q0, q1)),
+        spec_take(pre, post, Input::Allocate { proc_id, location, bytes, tag }),
+{
+    let st = SpecStorage {
+        location,
+        size: bytes as nat,
+        owner: d,
+        state: StorageState::Allocating(StorageHolder::Proc(proc_id)),
+        origin: None,
+        derive: None,
+    };
+    let out0 = Output::Allocate(Allocate { storage: s, location, bytes, tag });
+    lemma_storage_fits(pre, post, s, st, 0);
+    assert(spec_allocate(pre, post, proc_id, s, location, bytes as nat));
+    lemma_step_allocate_preserves(pre, post, proc_id, s, location, bytes as nat);
+    lemma_grew_refl(q0);
+    lemma_grew_push(q0, q0, out0);
+    let out = appended(q0, q1);
+    assert(out =~= seq![out0]);
+    lemma_effects_allocate(pre, post, out, Allocate { storage: s, location, bytes, tag });
+    lemma_take_allocate(pre, post, proc_id, s, location, bytes, tag);
+}
+
 impl DeviceStorage {
     /// Whether `d`'s quota on `g` holds its usage once a storage of `old` bytes there takes `new`
     /// (every quota holds when `g` is no GPU or `d` states no limit there).
@@ -772,6 +807,10 @@ impl DeviceStorage {
             self.refuse(Refusal::QuotaExceeded);
             return;
         }
+        if !self.device_admits(location, 0, bytes) {
+            self.refuse(Refusal::DeviceExceeded);
+            return;
+        }
         let s = match self.fresh_storage() {
             Some(s) => s,
             None => {
@@ -789,7 +828,6 @@ impl DeviceStorage {
         // The copies of a key are looked for at every location a storage was asked for at.
         self.ensure_location(location);
         self.add_storage(s, location, bytes, d, StorageState::Allocating(StorageHolder::Proc(proc_id)), None, None);
-        let ghost out0 = Output::Allocate(Allocate { storage: s, location, bytes, tag });
         self.outputs.push_back(Output::Allocate(Allocate { storage: s, location, bytes, tag }));
         proof {
             let post = self.spec_view();
@@ -803,17 +841,111 @@ impl DeviceStorage {
             };
             assert(post.storages =~= pre.storages.insert(s, st));
             assert(post == (DeviceStorageSpec { storages: post.storages, ..pre }));
-            lemma_storage_fits(pre, post, s, st, 0);
-            assert(spec_allocate(pre, post, proc_id, s, location, bytes as nat));
-            lemma_step_allocate_preserves(pre, post, proc_id, s, location, bytes as nat);
-            lemma_grew_refl(q0);
-            lemma_grew_push(q0, q0, out0);
-            let out = appended(q0, self.queued());
-            assert(out =~= seq![out0]);
-            lemma_effects_allocate(pre, post, out, Allocate { storage: s, location, bytes, tag });
-            lemma_take_allocate(pre, post, proc_id, s, location, bytes, tag);
+            lemma_do_allocate_step(pre, post, proc_id, d, s, location, bytes, tag, q0, self.queued());
         }
     }
+
+/// Proves the refusal (unallocate) branch of `do_allocated` from pure spec states.
+proof fn lemma_do_allocated_refuse(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    s: StorageId,
+    holder: ProcId,
+    rel: Seq<StorageId>,
+    out: Seq<Output>,
+)
+    requires
+        pre.spec_inv(),
+        pre.storages.contains_key(s),
+        pre.storages[s].state == StorageState::Allocating(StorageHolder::Proc(holder)),
+        forall|id: (TensorKey, LocationId)|
+            #[trigger] pre.tensors.contains_key(id) ==> pre.tensors[id].storage != s,
+        post.storages == pre.storages.remove(s),
+        post == (DeviceStorageSpec { storages: post.storages, ..pre }),
+        rel == seq![s],
+        out.len() == 2,
+        out[0] is Refused,
+        match out[1] {
+            Output::Release(r) => r.storages@ == rel,
+            _ => false,
+        },
+    ensures
+        post.spec_inv(),
+        spec_unallocate(pre, post, s),
+        spec_effects(pre, post, out),
+{
+    assert(spec_unallocate(pre, post, s));
+    lemma_step_unallocate_preserves(pre, post, s);
+    assert(released_ok(pre, post, rel, 0)) by {
+        assert(rel[0] == s);
+        assert forall|t: StorageId| pre.storages.contains_key(t) && !post.storages.contains_key(t) implies
+            exists|i: int| 0 <= i < rel.len() && #[trigger] rel[i] == t by {
+            assert(rel[0] == t);
+        };
+    };
+    lemma_effects_released(pre, post, pre, rel, out);
+}
+
+/// Proves the grant branch of `do_allocated` from pure spec states.
+proof fn lemma_do_allocated_grant(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    s: StorageId,
+    holder: ProcId,
+    owner: DeploymentId,
+    location: LocationId,
+    size: u64,
+    observed: u64,
+    q0: Seq<Output>,
+    q1: Seq<Output>,
+)
+    requires
+        pre.spec_inv(),
+        pre.storages.contains_key(s),
+        pre.storages[s].location == location,
+        pre.storages[s].owner == owner,
+        pre.storages[s].size == size as nat,
+        pre.storages[s].state == StorageState::Allocating(StorageHolder::Proc(holder)),
+        pre.is_connected(holder),
+        size <= observed,
+        pre.gpu_locations.contains(location) ==> forall|e: EpochId|
+            #[trigger] pre.limits.contains_key((owner, location, e))
+            && pre.limits[(owner, location, e)] > 0
+                ==> pre.usage(owner, location) - size + observed <= pre.limits[(owner, location, e)],
+        pre.device_room.contains_key(location) ==>
+            pre.device_usage(location) - size + observed <= pre.device_room[location],
+        post.storages == pre.storages.insert(
+            s,
+            SpecStorage {
+                size: observed as nat,
+                state: StorageState::Allocated(StorageHolder::Proc(holder)),
+                ..pre.storages[s]
+            },
+        ),
+        post == (DeviceStorageSpec { storages: post.storages, ..pre }),
+        q1 == q0.push(Output::Granting(Granting { storage: s, location, bytes: observed })),
+    ensures
+        post.spec_inv(),
+        spec_allocated(pre, post, s, observed as nat),
+        grew(q0, q1),
+        spec_effects(pre, post, appended(q0, q1)),
+{
+    let st = SpecStorage {
+        size: observed as nat,
+        state: StorageState::Allocated(StorageHolder::Proc(holder)),
+        ..pre.storages[s]
+    };
+    lemma_storage_fits(pre, post, s, st, size as nat);
+    assert(spec_allocated(pre, post, s, observed as nat));
+    lemma_step_allocated_preserves(pre, post, s, observed as nat);
+    let out0 = Output::Granting(Granting { storage: s, location, bytes: observed });
+    lemma_grew_refl(q0);
+    lemma_grew_push(q0, q0, out0);
+    let out = appended(q0, q1);
+    assert(out =~= seq![out0]);
+    assert(post.storages.dom() =~= pre.storages.dom());
+    lemma_effects_granting(pre, post, out, Granting { storage: s, location, bytes: observed });
+}
 
     pub(crate) fn do_allocated(&mut self, a: Allocated)
         requires
@@ -840,10 +972,12 @@ impl DeviceStorage {
             }
         };
         let ghost pre = old(self).spec_view();
+        let ghost q0 = self.queued();
         proof {
             assert(pre.storages.contains_key(s));
             assert(pre.storages[s].state == StorageState::Allocating(StorageHolder::Proc(holder)));
             lemma_storage_bytes_member(pre, s);
+            lemma_storage_device_member(pre, s);
         }
         let refusal = self.allocation_refusal(holder, owner, location, size, a.bytes);
         match refusal {
@@ -861,16 +995,8 @@ impl DeviceStorage {
                     let post = self.spec_view();
                     assert(post.storages =~= pre.storages.remove(s));
                     assert(post == (DeviceStorageSpec { storages: post.storages, ..pre }));
-                    assert(spec_unallocate(pre, post, s));
-                    lemma_step_unallocate_preserves(pre, post, s);
-                    assert(released_ok(pre, post, rel, 0)) by {
-                        assert(rel[0] == s);
-                        assert forall|t: StorageId| pre.storages.contains_key(t) && !post.storages.contains_key(t) implies
-                            exists|i: int| 0 <= i < rel.len() && #[trigger] rel[i] == t by {
-                            assert(rel[0] == t);
-                        };
-                    };
-                    lemma_effects_released(pre, post, pre, rel, appended(old(self).queued(), self.queued()));
+                    assert(rel =~= seq![s]);
+                    Self::lemma_do_allocated_refuse(pre, post, s, holder, rel, appended(q0, self.queued()));
                 }
             }
             None => {
@@ -882,21 +1008,13 @@ impl DeviceStorage {
                     }
                 };
                 self.update_storage(s, observed, StorageState::Allocated(StorageHolder::Proc(holder)));
-                let ghost out0 = Output::Granting(Granting { storage: s, location, bytes: observed });
                 self.outputs.push_back(Output::Granting(Granting { storage: s, location, bytes: observed }));
                 proof {
                     let post = self.spec_view();
                     let st = SpecStorage { size: observed as nat, state: StorageState::Allocated(StorageHolder::Proc(holder)), ..pre.storages[s] };
                     assert(post.storages =~= pre.storages.insert(s, st));
                     assert(post == (DeviceStorageSpec { storages: post.storages, ..pre }));
-                    lemma_storage_fits(pre, post, s, st, size as nat);
-                    assert(spec_allocated(pre, post, s, observed as nat));
-                    lemma_step_allocated_preserves(pre, post, s, observed as nat);
-                    lemma_grew_refl(old(self).queued());
-                    lemma_grew_push(old(self).queued(), old(self).queued(), out0);
-                    let out = appended(old(self).queued(), self.queued());
-                    assert(out =~= seq![out0]);
-                    lemma_effects_granting(pre, post, out, Granting { storage: s, location, bytes: observed });
+                    Self::lemma_do_allocated_grant(pre, post, s, holder, owner, location, size, observed, q0, self.queued());
                 }
             }
         }
@@ -917,6 +1035,7 @@ impl DeviceStorage {
             self.wf_struct(),
             self.spec_view().spec_inv(),
             size as nat <= self.spec_view().storage_bytes(owner, location),
+            size as nat <= self.spec_view().device_usage(location),
         ensures
             res is None ==> match bytes {
                 Some(observed) => {
@@ -927,6 +1046,8 @@ impl DeviceStorage {
                         #[trigger] self.spec_view().limits.contains_key((owner, location, e))
                         && self.spec_view().limits[(owner, location, e)] > 0
                             ==> self.spec_view().usage(owner, location) - size + observed <= self.spec_view().limits[(owner, location, e)]
+                    &&& self.spec_view().device_room.contains_key(location) ==>
+                        self.spec_view().device_usage(location) - size + observed <= self.spec_view().device_room[location]
                 }
                 None => false,
             },
@@ -940,6 +1061,8 @@ impl DeviceStorage {
                     Some(Refusal::NotAllocated)
                 } else if !self.admits(owner, location, size, observed) {
                     Some(Refusal::QuotaExceeded)
+                } else if !self.device_admits(location, size, observed) {
+                    Some(Refusal::DeviceExceeded)
                 } else {
                     None
                 }

@@ -155,13 +155,36 @@ def numbered(names: Any, first: int = 1) -> dict[Any, int]:
     return {n: i for i, n in enumerate(sorted(names), start=first)}
 
 
+# The machine's item outside its deployment's quota, on the device alone: the shadow
+# sandbox's (`SHADOW_ITEM` of `core/src/device_storage`).
+SHADOW_ITEM = 4
+
+
+def item_numbers(items: Any, outside: Any) -> dict[Any, int]:
+    """The machine's item of each model item.
+
+    The outside item is the shadow sandbox's; the others are numbered from 1 past it, so
+    that the machine counts an item outside its quota exactly when the model does.
+    """
+    outside = set(outside)
+    if len(outside) > 1:
+        raise ValueError(
+            f"more than one item outside the quota: {sorted(outside)}"
+        )
+    numbers = dict.fromkeys(outside, SHADOW_ITEM)
+    free = (n for n in range(1, len(items) + 2) if n != SHADOW_ITEM)
+    for i in sorted(set(items) - outside):
+        numbers[i] = next(free)
+    return numbers
+
+
 @dataclass(frozen=True)
 class Symbols:
     """The constants of a configuration, numbered for the machine.
 
     As `Sim_<cfg>` printed them: deployments, heads, processes, scopes, keys, locations
-    (GPUs first) and items from 1, claimants from 0; epochs and generations are numbers
-    already.
+    (GPUs first) and items from 1 (the item outside the quota the shadow sandbox's,
+    `item_numbers`), claimants from 0; epochs and generations are numbers already.
     """
 
     dep: dict[Any, int]
@@ -180,6 +203,7 @@ class Symbols:
     loc: dict[Any, int]
     gpus: frozenset[Any]
     item: dict[Any, int]
+    outside: frozenset[Any]
     tasks: list[Any]
     chunks: Any
     env: Any
@@ -220,7 +244,8 @@ def symbols_of(meta: dict[str, Any]) -> Symbols:
         offset=fn(meta["offsets"]),
         loc=loc,
         gpus=frozenset(meta["gpus"]),
-        item=numbered(meta["items"]),
+        item=item_numbers(meta["items"], meta["outside"]),
+        outside=frozenset(meta["outside"]),
         tasks=sorted(meta["tasks"]),
         chunks=meta["chunks"],
         env=meta["env"],
@@ -263,6 +288,7 @@ class Tla:
     ts: Any
     task: dict[Any, Any]
     rs: Any
+    room: dict[Any, Any]
 
     @classmethod
     def from_state(cls, sym: Symbols, st: dict[str, Any]) -> Tla:
@@ -282,6 +308,7 @@ class Tla:
             ts=st["ts"],
             task=fn(st["task"]),
             rs=st["rs"],
+            room=fn(st["room"]),
         )
 
     def dep_of(self, p: Any) -> Any:
@@ -365,6 +392,11 @@ class Tla:
         )
 
     def usage_parts(self, d: Any, g: Any) -> tuple[int, int, int]:
+        """`Usage(d, g)` by part.
+
+        The storages, the worker reservations of the items inside the quota (the
+        largest per scope, epoch and item) and the Transfer Server's reservations.
+        """
         storages = sum(
             s["size"]
             for s in self.sto.values()
@@ -374,7 +406,7 @@ class Tla:
         for p in self.proc:
             if self.connected(p) and self.dep_of(p) == d:
                 for (gg, item), b in fn(self.res[p]).items():
-                    if gg == g and b > 0:
+                    if gg == g and b > 0 and item not in self.sym.outside:
                         key = (
                             self.sym.proc_of[p]["s"],
                             self.proc[p]["e"],
@@ -384,7 +416,7 @@ class Tla:
         for (dd, s, e), slots in self.lost.items():
             if dd == d:
                 for (gg, item), b in fn(slots).items():
-                    if gg == g and b > 0:
+                    if gg == g and b > 0 and item not in self.sym.outside:
                         best[(s, e, item)] = max(best.get((s, e, item), 0), b)
         transfer = sum(
             b for (gg, _), b in fn(self.ts["res"]).items() if gg == g
@@ -520,6 +552,9 @@ class Tla:
         view["gpu_locations"] = frozenset(
             self.sym.loc[g] for g in self.sym.gpus
         )
+        view["device_room"] = {
+            self.sym.loc[g]: r["bytes"] for g, r in self.room.items() if r["on"]
+        }
         return view
 
 
@@ -631,6 +666,7 @@ def machine_view(img: dict[str, Any]) -> dict[str, Any]:
     view["ts_reservations"] = dict(img["ts_reservations"])
     view["sessions"] = dict(img["sessions"])
     view["gpu_locations"] = frozenset(img["gpu_locations"])
+    view["device_room"] = dict(img["device_room"])
     return view
 
 

@@ -7,14 +7,14 @@ shipped machine by changing the guard the design puts against it, found verbatim
 shipped source, and the run shows the property of `properties/StorageSafety.tla` the
 change breaks. The workspace is never modified.
 
-  Sixteen hazards of the machine itself: a harness (`HARNESS_RS`) drives the machine
+  Seventeen hazards of the machine itself: a harness (`HARNESS_RS`) drives the machine
   through its public API only, as a backend does: it answers each output by consuming it
   (`Allocate::done`, `Move::done`, ...), records the size its allocator made each storage,
   and after every input checks on the machine's images the properties
   `StorageSafety.tla` states: of steps, `Scoped`, `SessionScoped`, `CopyKept` and
-  `MergeSeen` (S2) and `Retired` (S5); of states, `QuotaBound` (S1, every storage counted at the size its
-  allocator made it), `OneWriter` (S2), `ReservedLive` (S3) and `Layout`'s `WithinStorage`,
-  `OwnStorage`, `ExclusiveAlone` and `StorageHeld` (S8). It prints
+  `MergeSeen` (S2) and `Retired` (S5); of states, `QuotaBound` (S1) and `DeviceBound` (S10),
+  every storage counted at the size its allocator made it, `OneWriter` (S2), `ReservedLive` (S3)
+  and `Layout`'s `WithinStorage`, `OwnStorage`, `ExclusiveAlone` and `StorageHeld` (S8). It prints
   `VIOLATED:<property>` at the first property that fails. Each hazard has a scenario: the
   unchanged machine runs every scenario with no property violated; the changed machine
   runs its hazard's scenario and must violate the property `suite.sh` states for it.
@@ -39,6 +39,8 @@ change breaks. The workspace is never modified.
     - `ForeignMerge`         -> `OwnStorage`    (a relocation merges into another
                                                  deployment's copy)
     - `UnclaimedSession`     -> `SessionScoped` (a session opens without the claim)
+    - `DiscardedReuse`       -> `PublishedReadable` (reclaiming a discarded trial epoch)
+    - `NoDeviceAdmission`    -> `DeviceBound`   (an allocation past a calibrated GPU's room)
 
   Three hazards of the Transfer Server's tasks and of the restart in place, which the
   server carries out (`backends/storage-server/src/`) and the machine states in its spec
@@ -358,6 +360,18 @@ HAZARDS: tuple[Hazard, ...] = (
                 "claims.rs",
                 "            set_u64_remove(&mut dep_pair.1.discarded, epochs[k]);",
                 "            // DiscardedReuse: set_u64_remove(&mut dep_pair.1.discarded, epochs[k]);",
+            ),
+        ),
+    ),
+    # An allocation on a calibrated GPU checks the whole-device room besides the deployment's quota.
+    Hazard(
+        "NoDeviceAdmission",
+        "DeviceBound",
+        (
+            mutation(
+                "tensors.rs",
+                "if !self.device_admits(location, 0, bytes) {",
+                "if false && !self.device_admits(location, 0, bytes) {",
             ),
         ),
     ),

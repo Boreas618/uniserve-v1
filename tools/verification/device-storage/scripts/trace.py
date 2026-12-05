@@ -30,10 +30,13 @@ from pathlib import Path
 # (`backends/storage-server/src/server/ledger.rs`, `GPUS`).
 GPUS = 64
 # The items of a reservation by the ledger's number (`ledger::item_id`): what a
-# worker reserves (graph pool, process storage, staging) and what the Transfer
-# Server reserves (staging, its context), as `Server::reserve` admits them.
-WORKER_ITEMS = {0, 1, 2}
+# worker reserves (graph pool, process storage, staging, its shadow sandbox) and
+# what the Transfer Server reserves (staging, its context), as `Server::reserve`
+# admits them. The shadow sandbox's item (`SHADOW_ITEM`) lies outside its
+# deployment's quota and counts on its GPU's room alone.
+WORKER_ITEMS = {0, 1, 2, 4}
 TRANSFER_ITEMS = {2, 3}
+OUTSIDE_ITEMS = {4}
 # A refused submit whose reason is the byte bounds of its spans, which the model
 # leaves out (README, `Not established`): the model has no bytes of a span.
 SPAN_BOUNDS = (
@@ -300,6 +303,12 @@ class Run:
         self.unit = math.gcd(*nonzero) if nonzero else 1
         if max(nonzero, default=0) // self.unit * max(1, len(nonzero)) >= 2**31:
             raise Outside("bytes past TLC's integers in any common unit")
+        # A GPU's room is no multiple of the unit: what the server counts on a
+        # GPU is, so the room's whole units compare with it as its bytes do.
+        # No count exceeds every byte value of the run together, so a room
+        # past that sum compares as the sum plus one unit does, which keeps
+        # it within TLC's integers.
+        self.room_cap = sum(nonzero) // self.unit + 1
 
     # Names
     def key(self, hexkey):
@@ -518,6 +527,10 @@ class Run:
         elif name in ("OpenSession", "CloseSession"):
             self.epochs.add(m["epoch"])
             self.gens.add(m["generation"])
+        elif name == "Calibrate":
+            # The room's bytes are scaled down to whole units (`room`), not
+            # counted in the unit.
+            self.locs.add(self.loc(m["gpu"]))
 
     # Values
     def b(self, value):
@@ -537,6 +550,10 @@ class Run:
             for g in sorted(self.gpus)
             for i in sorted(self.items)
         ]
+
+    def room(self, value):
+        """A GPU's room in whole units, at most `room_cap`."""
+        return min(value // self.unit, self.room_cap)
 
     def slotted(self, pairs):
         got = {
@@ -731,6 +748,10 @@ class Run:
         for (d, s, e), slots in image["lost"]:
             lost[(self.dep(d), self.scope(s), e)] = slots
         sessions = {tuple(k): value for k, value in image["sessions"]}
+        rooms = {
+            self.loc(location): value
+            for location, value in image["device_room"]
+        }
         sess = []
         for d in sorted(self.deployments):
             for e in sorted(self.epochs):
@@ -771,6 +792,15 @@ class Run:
             ),
             "sess": Fn(sess),
             "tsres": self.slotted(image["ts_reservations"]),
+            "room": Fn(
+                (
+                    g,
+                    {"on": True, "bytes": self.room(rooms[g])}
+                    if g in rooms
+                    else {"on": False, "bytes": 0},
+                )
+                for g in sorted(self.gpus)
+            ),
         }
 
     def view(self, st, incarnation, ended):
@@ -1061,6 +1091,10 @@ class Run:
                     "items": items,
                 }
             ]
+        if name == "Calibrate":
+            return step(
+                "Calibrate", g=self.loc(m["gpu"]), b=self.room(m["bytes"])
+            )
         if name == "TransferServerReset":
             # Outside an exec, the Transfer Server's connection closed
             # (`transfer_server_gone`): the model's `TsClose`, which ends its
@@ -1343,6 +1377,7 @@ def module(run, start, steps):
         "TItems": tla(frozenset(run.item(i) for i in run.items)),
         "TWorkerItems": tla(frozenset(run.item(i) for i in WORKER_ITEMS)),
         "TTransferItems": tla(frozenset(run.item(i) for i in TRANSFER_ITEMS)),
+        "TOutsideItems": tla(frozenset(run.item(i) for i in OUTSIDE_ITEMS)),
         "TGens": tla(frozenset(run.gens)),
         "TTasks": tla(frozenset(run.tasks)),
         "TMaxClaims": str(run.claims),
@@ -1391,6 +1426,7 @@ def module(run, start, steps):
         "Items": "TItems",
         "WorkerItems": "TWorkerItems",
         "TransferItems": "TTransferItems",
+        "OutsideItems": "TOutsideItems",
         "Gens": "TGens",
         "Tasks": "TTasks",
         "MaxClaims": "TMaxClaims",
@@ -1407,6 +1443,7 @@ def module(run, start, steps):
     cfg += [
         "    Sizes = {}",
         "    Limits = {}",
+        "    DeviceRooms = {}",
         "    Bytes = {}",
         "    Priorities = {}",
         "    Chunks = 1",

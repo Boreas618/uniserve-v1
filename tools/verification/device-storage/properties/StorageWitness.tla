@@ -40,4 +40,11 @@ NoRemoteDerived == ~\E t \in Tasks : task[t].dst = "published" /\ task[t].region
 NoLostDerive == ~\E t \in Tasks : task[t].dst = "failed" /\ task[t].left > 0 /\ ~task[t].cancel
 \* A session opened under the claim closes after its opener's connection closed.
 NoSessionClosing == ~\E k \in Sessions : sess[k].on /\ sess[k].closing /\ ~hconn[sess[k].opener]
+\* What the server counts on a calibrated GPU reaches its room.
+NoFullRoom == \A g \in Gpus : room[g].on => DeviceUsage(g) < room[g].bytes
+\* A process reserves an item outside its quota beside a quota its limit already fills: the
+\* outside item lies in the GPU's room alone.
+NoOutsideBeside == ~\E p \in Procs, g \in Gpus, i \in OutsideItems :
+                       /\ res[p][<<g, i>>] > 0 /\ HasLimit(Dep(p), g)
+                       /\ Usage(Dep(p), g) + res[p][<<g, i>>] > Limit(Dep(p), g)
 =============================================================================

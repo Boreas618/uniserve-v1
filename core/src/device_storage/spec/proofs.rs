@@ -157,6 +157,7 @@ pub(crate) proof fn lemma_usage_monotone(
             post.ts.res[(g, it)] <= pre.ts.res[(g, it)],
     ensures
         post.usage(d, g) <= pre.usage(d, g),
+        post.shrinks_at(pre, d, g),
 {
     lemma_set_sum_subset_le(
         post.storages_of(d, g),
@@ -175,6 +176,14 @@ pub(crate) proof fn lemma_usage_monotone(
     lemma_set_sum_subset_le(
         post.worker_keys(d, g),
         pre.worker_keys(d, g),
+        |k: (ScopeId, EpochId, ItemId)| post.worker_res(d, g, k.0, k.1, k.2),
+        |k: (ScopeId, EpochId, ItemId)| pre.worker_res(d, g, k.0, k.1, k.2),
+    );
+    // The quota counts the keys of the items inside it, a subset of the same keys before.
+    assert(post.inside_keys(d, g).subset_of(pre.inside_keys(d, g)));
+    lemma_set_sum_subset_le(
+        post.inside_keys(d, g),
+        pre.inside_keys(d, g),
         |k: (ScopeId, EpochId, ItemId)| post.worker_res(d, g, k.0, k.1, k.2),
         |k: (ScopeId, EpochId, ItemId)| pre.worker_res(d, g, k.0, k.1, k.2),
     );
@@ -233,6 +242,7 @@ pub(crate) proof fn lemma_same_usage_if_same_res_and_sto(
         post.ts.res == pre.ts.res,
     ensures
         post.usage(d, g) == pre.usage(d, g),
+        post.shrinks_at(pre, d, g),
 {
     lemma_usage_monotone(pre, post, d, g);
     lemma_usage_monotone(post, pre, d, g);
@@ -266,6 +276,7 @@ pub(crate) proof fn lemma_usage_le_frame(
             },
     ensures
         post.usage(d, g) <= pre.usage(d, g),
+        post.shrinks_at(pre, d, g),
 {
     assert forall|sc: ScopeId, ep: EpochId, it: ItemId|
         post.worker_res(d, g, sc, ep, it) <= pre.worker_res(d, g, sc, ep, it)
@@ -308,6 +319,394 @@ pub(crate) proof fn lemma_usage_le_frame(
     lemma_usage_monotone(pre, post, d, g);
 }
 
+/// A sum over a set is the sum over any larger set whose extra elements count nothing.
+pub(crate) proof fn lemma_set_sum_zero_extend<K>(a: Set<K>, b: Set<K>, f: spec_fn(K) -> nat)
+    requires
+        b.finite(),
+        a.subset_of(b),
+        forall|x: K| #[trigger] b.contains(x) && !a.contains(x) ==> f(x) == 0,
+    ensures
+        set_sum(a, f) == set_sum(b, f),
+    decreases b.len(),
+{
+    vstd::set_lib::lemma_len_subset(a, b);
+    if b.difference(a).is_empty() {
+        assert(a =~= b) by {
+            assert forall|x: K| b.contains(x) implies a.contains(x) by {
+                assert(!b.difference(a).contains(x));
+            };
+        };
+        lemma_set_sum_eq(a, b, f, f);
+    } else {
+        let x = b.difference(a).choose();
+        assert(b.difference(a).contains(x));
+        lemma_set_sum_remove(b, x, f);
+        vstd::set_lib::lemma_len_subset(b.remove(x), b);
+        lemma_set_sum_zero_extend(a, b.remove(x), f);
+    }
+}
+
+/// The deployments that may hold anything on a device form a finite set.
+pub(crate) proof fn lemma_holders_finite(s: DeviceStorageSpec)
+    requires
+        s.procs.dom().finite(),
+        s.lost.dom().finite(),
+        s.storages.dom().finite(),
+    ensures
+        s.holders().finite(),
+{
+    lemma_map_finite(s.procs.dom(), |p: ProcId| s.procs[p].identity.deployment);
+    lemma_map_finite(s.lost.dom(), |r: Retainer| r.0);
+    lemma_map_finite(s.storages.dom(), |t: StorageId| s.storages[t].owner);
+}
+
+/// A deployment no process, lost reservation or storage names holds nothing on any device.
+pub(crate) proof fn lemma_device_part_zero(s: DeviceStorageSpec, d: DeploymentId, g: LocationId)
+    requires
+        !s.holders().contains(d),
+    ensures
+        s.device_part(d, g) == 0,
+{
+    assert(s.storages_of(d, g) =~= Set::<StorageId>::empty()) by {
+        assert forall|x: StorageId| !s.storages_of(d, g).contains(x) by {
+            if s.storages_of(d, g).contains(x) {
+                assert(s.storages.dom().map(|t: StorageId| s.storages[t].owner).contains(d));
+            }
+        };
+    };
+    assert(s.dep_connected_procs(d) =~= Set::<ProcId>::empty()) by {
+        assert forall|p: ProcId| !s.dep_connected_procs(d).contains(p) by {
+            if s.dep_connected_procs(d).contains(p) {
+                assert(s.procs.dom().map(|q: ProcId| s.procs[q].identity.deployment).contains(d));
+            }
+        };
+    };
+    assert(s.dep_lost_retainers(d) =~= Set::<Retainer>::empty()) by {
+        assert forall|r: Retainer| !s.dep_lost_retainers(d).contains(r) by {
+            if s.dep_lost_retainers(d).contains(r) {
+                assert(s.lost.dom().map(|rr: Retainer| rr.0).contains(d));
+            }
+        };
+    };
+    assert(s.worker_proc_keys(d, g) =~= Set::<(ScopeId, EpochId, ItemId)>::empty()) by {
+        assert(s.dep_connected_procs(d).map(|p: ProcId| s.proc_res_keys(p, g))
+            =~= Set::<Set<(ScopeId, EpochId, ItemId)>>::empty());
+    };
+    assert(s.worker_lost_keys(d, g) =~= Set::<(ScopeId, EpochId, ItemId)>::empty()) by {
+        assert(s.dep_lost_retainers(d).map(|r: Retainer| s.lost_res_keys(r, g))
+            =~= Set::<Set<(ScopeId, EpochId, ItemId)>>::empty());
+    };
+    assert(s.worker_keys(d, g) =~= Set::<(ScopeId, EpochId, ItemId)>::empty());
+    lemma_set_sum_empty(|x: StorageId| s.storages[x].size);
+    lemma_set_sum_empty(|k: (ScopeId, EpochId, ItemId)| s.worker_res(d, g, k.0, k.1, k.2));
+}
+
+/// What the ledger counts on `g` does not grow across a step where nothing any deployment holds
+/// there, nor the Transfer Server's reservations there, grows.
+pub(crate) proof fn lemma_device_usage_le(pre: DeviceStorageSpec, post: DeviceStorageSpec, g: LocationId)
+    requires
+        pre.procs.dom().finite(),
+        pre.lost.dom().finite(),
+        pre.storages.dom().finite(),
+        post.procs.dom().finite(),
+        post.lost.dom().finite(),
+        post.storages.dom().finite(),
+        forall|d: DeploymentId| #[trigger] post.shrinks_at(pre, d, g),
+    ensures
+        post.device_usage(g) <= pre.device_usage(g),
+{
+    lemma_holders_finite(pre);
+    lemma_holders_finite(post);
+    let u = pre.holders().union(post.holders());
+    let fpost = |d: DeploymentId| post.device_part(d, g);
+    let fpre = |d: DeploymentId| pre.device_part(d, g);
+    assert forall|d: DeploymentId| #[trigger] u.contains(d) && !post.holders().contains(d) implies fpost(d) == 0 by {
+        lemma_device_part_zero(post, d, g);
+    };
+    assert forall|d: DeploymentId| #[trigger] u.contains(d) && !pre.holders().contains(d) implies fpre(d) == 0 by {
+        lemma_device_part_zero(pre, d, g);
+    };
+    lemma_set_sum_zero_extend(post.holders(), u, fpost);
+    lemma_set_sum_zero_extend(pre.holders(), u, fpre);
+    assert forall|d: DeploymentId| u.contains(d) implies fpost(d) <= fpre(d) by {
+        assert(post.shrinks_at(pre, d, g));
+    };
+    lemma_set_sum_le(u, fpost, fpre);
+    assert(post.shrinks_at(pre, 0, g));
+}
+
+/// Changing only the tensors and the storages keeps every deployment's reservations (inside and
+/// outside its quota) and the Transfer Server's reservations unchanged.
+pub(crate) proof fn lemma_res_unchanged_by_sto(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    d: DeploymentId,
+    g: LocationId,
+)
+    requires
+        pre.proc_inv(),
+        pre.dep_and_quota_inv(),
+        post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..pre }),
+    ensures
+        post.worker_bytes(d, g) == pre.worker_bytes(d, g),
+        post.worker_all_bytes(d, g) == pre.worker_all_bytes(d, g),
+        post.ts_bytes(g) == pre.ts_bytes(g),
+{
+    assert forall|k: (ScopeId, EpochId, ItemId)| post.worker_res(d, g, k.0, k.1, k.2) == pre.worker_res(d, g, k.0, k.1, k.2) by {
+        let slot = (g, k.2);
+        let pre_ps = pre.procs.dom().filter(|p: ProcId|
+            pre.procs[p].lifecycle == ProcLifecycle::Connected
+            && pre.procs[p].identity.deployment == d
+            && pre.procs[p].identity.scope == k.0
+            && pre.procs[p].epoch == k.1
+            && pre.procs[p].reservations.contains_key(slot)
+            && pre.procs[p].reservations[slot] > 0);
+        let post_ps = post.procs.dom().filter(|p: ProcId|
+            post.procs[p].lifecycle == ProcLifecycle::Connected
+            && post.procs[p].identity.deployment == d
+            && post.procs[p].identity.scope == k.0
+            && post.procs[p].epoch == k.1
+            && post.procs[p].reservations.contains_key(slot)
+            && post.procs[p].reservations[slot] > 0);
+        assert(post_ps =~= pre_ps);
+        assert(post_ps.map(|p: ProcId| post.procs[p].reservations[slot])
+            =~= pre_ps.map(|p: ProcId| pre.procs[p].reservations[slot]));
+        assert(post.worker_res_values(d, g, k.0, k.1, k.2) =~= pre.worker_res_values(d, g, k.0, k.1, k.2));
+    };
+    assert(post.worker_keys(d, g) =~= pre.worker_keys(d, g)) by {
+        assert forall|k: (ScopeId, EpochId, ItemId)| post.worker_keys(d, g).contains(k) <==> pre.worker_keys(d, g).contains(k) by {
+            lemma_worker_keys_iff(post, d, g, k);
+            lemma_worker_keys_iff(pre, d, g, k);
+        };
+    };
+    assert(post.inside_keys(d, g) =~= pre.inside_keys(d, g));
+    assert(post.ts_bytes(g) == pre.ts_bytes(g)) by {
+        assert(post.ts_keys(g) =~= pre.ts_keys(g)) by {
+            assert(post.ts_key_slots(g) =~= pre.ts_key_slots(g));
+        };
+        lemma_set_sum_eq(post.ts_keys(g), pre.ts_keys(g), |item: ItemId| post.ts.res[(g, item)], |item: ItemId| pre.ts.res[(g, item)]);
+    };
+    lemma_finite_product_union_worker_keys(pre, d, g);
+    assert(post.worker_all_bytes(d, g) == pre.worker_all_bytes(d, g)) by {
+        lemma_set_sum_eq(
+            post.worker_keys(d, g),
+            pre.worker_keys(d, g),
+            |k: (ScopeId, EpochId, ItemId)| post.worker_res(d, g, k.0, k.1, k.2),
+            |k: (ScopeId, EpochId, ItemId)| pre.worker_res(d, g, k.0, k.1, k.2),
+        );
+    };
+    assert(post.worker_bytes(d, g) == pre.worker_bytes(d, g)) by {
+        vstd::set_lib::lemma_len_subset(post.inside_keys(d, g), post.worker_keys(d, g));
+        lemma_set_sum_eq(
+            post.inside_keys(d, g),
+            pre.inside_keys(d, g),
+            |k: (ScopeId, EpochId, ItemId)| post.worker_res(d, g, k.0, k.1, k.2),
+            |k: (ScopeId, EpochId, ItemId)| pre.worker_res(d, g, k.0, k.1, k.2),
+        );
+    };
+}
+
+/// What a GPU counts is at least the size of any storage on it.
+pub(crate) proof fn lemma_storage_device_member(pre: DeviceStorageSpec, s: StorageId)
+    requires
+        pre.spec_inv(),
+        pre.storages.contains_key(s),
+    ensures
+        pre.storages[s].size <= pre.device_usage(pre.storages[s].location),
+{
+    let d = pre.storages[s].owner;
+    let g = pre.storages[s].location;
+    assert(pre.storages_of(d, g).contains(s));
+    lemma_set_sum_remove(pre.storages_of(d, g), s, |t: StorageId| pre.storages[t].size);
+    lemma_holders_finite(pre);
+    assert(pre.storages.dom().map(|t: StorageId| pre.storages[t].owner).contains(d));
+    assert(pre.holders().contains(d));
+    lemma_set_sum_remove(pre.holders(), d, |dd: DeploymentId| pre.device_part(dd, g));
+}
+
+/// Changing only the tensors and the storages, with only deployment `d`'s storage bytes at `g`
+/// changing by `new_b - old_b`, changes `device_usage(g)` by the same difference.
+pub(crate) proof fn lemma_device_usage_one_dep(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    d: DeploymentId,
+    g: LocationId,
+    old_b: nat,
+    new_b: nat,
+)
+    requires
+        pre.spec_inv(),
+        post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..pre }),
+        post.storages.dom().finite(),
+        post.storage_bytes(d, g) + old_b == pre.storage_bytes(d, g) + new_b,
+        forall|dd: DeploymentId| dd != d ==> #[trigger] post.storage_bytes(dd, g) == pre.storage_bytes(dd, g),
+    ensures
+        post.device_usage(g) + old_b == pre.device_usage(g) + new_b,
+{
+    lemma_holders_finite(pre);
+    lemma_holders_finite(post);
+    let u = pre.holders().union(post.holders()).insert(d);
+    let fpre = |dd: DeploymentId| pre.device_part(dd, g);
+    let fpost = |dd: DeploymentId| post.device_part(dd, g);
+    assert forall|dd: DeploymentId| #[trigger] u.contains(dd) && !pre.holders().contains(dd) implies fpre(dd) == 0 by {
+        lemma_device_part_zero(pre, dd, g);
+    };
+    assert forall|dd: DeploymentId| #[trigger] u.contains(dd) && !post.holders().contains(dd) implies fpost(dd) == 0 by {
+        lemma_device_part_zero(post, dd, g);
+    };
+    lemma_set_sum_zero_extend(pre.holders(), u, fpre);
+    lemma_set_sum_zero_extend(post.holders(), u, fpost);
+    lemma_set_sum_remove(u, d, fpre);
+    lemma_set_sum_remove(u, d, fpost);
+    assert forall|dd: DeploymentId| u.remove(d).contains(dd) implies fpost(dd) == fpre(dd) by {
+        assert(dd != d);
+        lemma_res_unchanged_by_sto(pre, post, dd, g);
+    };
+    lemma_set_sum_eq(u.remove(d), u.remove(d), fpost, fpre);
+    lemma_res_unchanged_by_sto(pre, post, d, g);
+}
+
+/// If every deployment outside finite `hs` holds nothing on `g`, summing `device_part` over `hs`
+/// matches `device_usage(g)` less the Transfer Server's reservations.
+pub(crate) proof fn lemma_device_holders_sum(
+    s: DeviceStorageSpec,
+    hs: Set<DeploymentId>,
+    g: LocationId,
+    f: spec_fn(DeploymentId) -> nat,
+)
+    requires
+        s.procs.dom().finite(),
+        s.lost.dom().finite(),
+        s.storages.dom().finite(),
+        hs.finite(),
+        forall|d: DeploymentId| f(d) == s.device_part(d, g),
+        forall|d: DeploymentId| !hs.contains(d) ==> s.device_part(d, g) == 0,
+    ensures
+        set_sum(hs, f) + s.ts_bytes(g) == s.device_usage(g),
+{
+    lemma_holders_finite(s);
+    let g_fn = |d: DeploymentId| s.device_part(d, g);
+    let u = s.holders().union(hs);
+    assert forall|d: DeploymentId| #[trigger] u.contains(d) && !s.holders().contains(d) implies g_fn(d) == 0 by {
+        lemma_device_part_zero(s, d, g);
+    };
+    assert forall|d: DeploymentId| #[trigger] u.contains(d) && !hs.contains(d) implies g_fn(d) == 0 by {};
+    lemma_set_sum_zero_extend(s.holders(), u, g_fn);
+    lemma_set_sum_zero_extend(hs, u, g_fn);
+    lemma_set_sum_eq(hs, hs, f, g_fn);
+}
+
+/// Two states with the same processes, lost reservations, storages and Transfer Server
+/// reservations count the same bytes on `g`.
+pub(crate) proof fn lemma_same_device_usage(
+    a: DeviceStorageSpec,
+    b: DeviceStorageSpec,
+    g: LocationId,
+)
+    requires
+        a.proc_inv(),
+        a.dep_and_quota_inv(),
+        a.storages.dom().finite(),
+        b.proc_inv(),
+        b.dep_and_quota_inv(),
+        b.storages.dom().finite(),
+        a.procs == b.procs,
+        a.lost == b.lost,
+        a.storages == b.storages,
+        a.ts.res == b.ts.res,
+    ensures
+        a.device_usage(g) == b.device_usage(g),
+{
+    assert forall|d: DeploymentId| #[trigger] a.shrinks_at(b, d, g) by {
+        assert(a.storages_of(d, g) =~= b.storages_of(d, g));
+        assert forall|sc: ScopeId, ep: EpochId, it: ItemId|
+            a.worker_res_values(d, g, sc, ep, it) =~= b.worker_res_values(d, g, sc, ep, it)
+        by {};
+        lemma_same_usage_if_same_res_and_sto(b, a, d, g);
+    };
+    assert forall|d: DeploymentId| #[trigger] b.shrinks_at(a, d, g) by {
+        assert(b.storages_of(d, g) =~= a.storages_of(d, g));
+        assert forall|sc: ScopeId, ep: EpochId, it: ItemId|
+            b.worker_res_values(d, g, sc, ep, it) =~= a.worker_res_values(d, g, sc, ep, it)
+        by {};
+        lemma_same_usage_if_same_res_and_sto(a, b, d, g);
+    };
+    lemma_device_usage_le(b, a, g);
+    lemma_device_usage_le(a, b, g);
+}
+
+/// A step keeps `device_bound` when it keeps every GPU's room and, at every GPU but `grown`,
+/// nothing any deployment holds grows; at `grown`, if any, the step states the GPU's room holds
+/// what the ledger counts there.
+pub(crate) proof fn lemma_device_kept(pre: DeviceStorageSpec, post: DeviceStorageSpec, grown: Option<LocationId>)
+    requires
+        pre.spec_inv(),
+        post.dep_and_quota_inv(),
+        post.proc_inv(),
+        post.tensor_inv(),
+        post.device_room == pre.device_room,
+        forall|d: DeploymentId, g: LocationId| post.gpu_locations.contains(g) && grown != Some(g)
+            ==> #[trigger] post.shrinks_at(pre, d, g),
+        match grown {
+            Some(g) => post.device_fits(g),
+            None => true,
+        },
+    ensures
+        post.device_bound(),
+{
+    assert forall|g: LocationId| #[trigger] post.device_fits(g) by {
+        if post.device_room.contains_key(g) && grown != Some(g) {
+            assert(post.gpu_locations.contains(g));
+            assert forall|d: DeploymentId| #[trigger] post.shrinks_at(pre, d, g) by {};
+            lemma_device_usage_le(pre, post, g);
+            assert(pre.device_fits(g));
+        }
+    };
+}
+
+/// `Calibrate(g, b)` keeps the invariant: it sets the room of a GPU that had none, at no less
+/// than what the ledger counts there, and changes nothing else.
+pub(crate) proof fn lemma_step_calibrate_preserves(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    gpu: LocationId,
+    bytes: nat,
+)
+    requires
+        pre.spec_inv(),
+        spec_calibrate(pre, post, gpu, bytes),
+    ensures
+        post.spec_inv(),
+        spec_scoped_step(pre, post),
+        spec_hands_over_step(pre, post),
+        spec_retired_step(pre, post),
+        spec_priority_order_step(pre, post),
+{
+    assert(post.dep_and_quota_inv());
+    assert(post.proc_inv());
+    assert(post.tensor_inv());
+    assert(post.task_inv());
+    assert(post.reserved_live());
+    // Nothing any deployment or the Transfer Server holds changes.
+    assert forall|d: DeploymentId, g: LocationId| #[trigger] post.shrinks_at(pre, d, g) && post.usage(d, g) == pre.usage(d, g) by {
+        assert(post.storages_of(d, g) =~= pre.storages_of(d, g));
+        assert forall|sc: ScopeId, ep: EpochId, it: ItemId|
+            post.worker_res_values(d, g, sc, ep, it) =~= pre.worker_res_values(d, g, sc, ep, it)
+        by {};
+        lemma_same_usage_if_same_res_and_sto(pre, post, d, g);
+    };
+    assert forall|d: DeploymentId, g: LocationId| post.gpu_locations.contains(g) implies post.fits(d, g) by {
+        assert(post.shrinks_at(pre, d, g));
+        assert(pre.fits(d, g));
+    };
+    assert forall|g: LocationId| #[trigger] post.device_fits(g) by {
+        lemma_device_usage_le(pre, post, g);
+        if g != gpu {
+            assert(pre.device_fits(g));
+        }
+    };
+}
+
 /// Initiation: `spec_init(s) ==> spec_inv(s)`.
 pub proof fn lemma_spec_init_implies_inv(s: DeviceStorageSpec)
     requires
@@ -316,6 +715,7 @@ pub proof fn lemma_spec_init_implies_inv(s: DeviceStorageSpec)
         s.spec_inv(),
 {
     assert forall|d: DeploymentId, g: LocationId| s.gpu_locations.contains(g) implies s.fits(d, g) by {};
+    assert forall|g: LocationId| #[trigger] s.device_fits(g) by {};
 }
 
 /// Safety implication: `spec_inv(s)` implies all state safety invariants S1, S2 (`OneWriter`,
@@ -456,8 +856,11 @@ pub(crate) proof fn lemma_step_claim_preserves(
     assert(post.task_inv());
     assert(post.reserved_live());
 
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
         assert forall|sc: ScopeId, ep: EpochId, it: ItemId|
             post.worker_res(dd, g, sc, ep, it) <= pre.worker_res(dd, g, sc, ep, it)
         by {
@@ -483,6 +886,7 @@ pub(crate) proof fn lemma_step_claim_preserves(
             assert(pre.fits(dd, g));
         };
     };
+    lemma_device_kept(pre, post, None);
 
     assert(spec_scoped_step(pre, post)) by {
         assert forall|id: (TensorKey, LocationId)| #[trigger] post.tensors.contains_key(id) implies {
@@ -552,8 +956,11 @@ pub(crate) proof fn lemma_step_unclaim_or_keep_weights_preserves(
         lemma_drop_settle_preserves_tensor_inv(pre, post, gone);
     }
     assert(post.dep_and_quota_inv());
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
         assert forall|sc: ScopeId, ep: EpochId, it: ItemId|
             post.worker_res(dd, g, sc, ep, it) <= pre.worker_res(dd, g, sc, ep, it)
         by {
@@ -574,6 +981,7 @@ pub(crate) proof fn lemma_step_unclaim_or_keep_weights_preserves(
         lemma_usage_monotone(pre, post, dd, g);
         assert(pre.fits(dd, g));
     };
+    lemma_device_kept(pre, post, None);
 }
 
 /// Freeing a process's pending allocations keeps the invariant: no tensor lies in them, and a
@@ -599,11 +1007,15 @@ pub(crate) proof fn lemma_drop_allocated_preserves(pre: DeviceStorageSpec, proc_
     assert(post.tensor_inv());
     assert(post.task_inv());
     assert(post.reserved_live());
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
         lemma_usage_le_frame(pre, post, dd, g);
         assert(pre.fits(dd, g));
     };
+    lemma_device_kept(pre, post, None);
 }
 
 pub(crate) proof fn lemma_step_disconnect_preserves(
@@ -655,8 +1067,11 @@ pub(crate) proof fn lemma_step_close_preserves(
     assert(post.task_inv());
     assert(post.reserved_live());
 
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
         assert(post.storages_of(dd, g) =~= pre.storages_of(dd, g));
         assert forall|sc: ScopeId, ep: EpochId, it: ItemId|
             post.worker_res(dd, g, sc, ep, it) <= pre.worker_res(dd, g, sc, ep, it)
@@ -715,6 +1130,7 @@ pub(crate) proof fn lemma_step_close_preserves(
         lemma_usage_monotone(pre, post, dd, g);
         assert(pre.fits(dd, g));
     };
+    lemma_device_kept(pre, post, None);
 }
 
 pub(crate) proof fn lemma_step_put_preserves(
@@ -831,11 +1247,15 @@ pub(crate) proof fn lemma_step_put_preserves(
     assert(post.task_inv());
     assert(post.reserved_live());
 
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
         lemma_usage_le_frame(pre, post, dd, g);
         assert(pre.fits(dd, g));
     };
+    lemma_device_kept(pre, post, None);
 
     assert(spec_scoped_step(pre, post)) by {
         assert forall|id: (TensorKey, LocationId)| #[trigger] post.tensors.contains_key(id) && puts.contains_key(id)
@@ -990,11 +1410,15 @@ pub(crate) proof fn lemma_step_get_or_promote_preserves(
     }
 
     // The step keeps every storage and every reservation, so it keeps every usage.
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
         lemma_usage_le_frame(pre, post, dd, g);
         assert(pre.fits(dd, g));
     };
+    lemma_device_kept(pre, post, None);
 }
 
 pub(crate) proof fn lemma_step_reserve_preserves(
@@ -1034,8 +1458,11 @@ pub(crate) proof fn lemma_step_reserve_preserves(
     assert(post.task_inv());
     assert(post.reserved_live());
 
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && (gpu != g ==> post.shrinks_at(pre, dd, g)) by {
         if dd == d0 && g == gpu {
             assert(post.fits(d0, gpu));
         } else {
@@ -1113,6 +1540,7 @@ pub(crate) proof fn lemma_step_reserve_preserves(
             assert(pre.fits(dd, g));
         }
     };
+    lemma_device_kept(pre, post, Some(gpu));
 }
 
 pub(crate) proof fn lemma_step_ts_reserve_or_reset_preserves(
@@ -1147,8 +1575,11 @@ pub(crate) proof fn lemma_step_ts_reserve_or_reset_preserves(
                 assert(!post.ts.res.dom().is_empty());
             };
         };
-        assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-        implies post.fits(dd, g) by {
+        assert forall|dd: DeploymentId, g: LocationId|
+            #![trigger post.fits(dd, g)]
+            #![trigger post.shrinks_at(pre, dd, g)]
+            post.gpu_locations.contains(g)
+        implies post.fits(dd, g) && (gpu != g ==> post.shrinks_at(pre, dd, g)) by {
             if g == gpu {
                 assert(post.fits(dd, gpu));
             } else {
@@ -1166,6 +1597,7 @@ pub(crate) proof fn lemma_step_ts_reserve_or_reset_preserves(
                 assert(pre.fits(dd, g));
             }
         };
+        lemma_device_kept(pre, post, Some(gpu));
     } else {
         assert(post.dep_and_quota_inv());
         assert(post.proc_inv());
@@ -1179,8 +1611,11 @@ pub(crate) proof fn lemma_step_ts_reserve_or_reset_preserves(
                 assert(!post.ts.res.dom().is_empty());
             };
         };
-        assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-        implies post.fits(dd, g) by {
+        assert forall|dd: DeploymentId, g: LocationId|
+            #![trigger post.fits(dd, g)]
+            #![trigger post.shrinks_at(pre, dd, g)]
+            post.gpu_locations.contains(g)
+        implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
             assert(post.storages_of(dd, g) =~= pre.storages_of(dd, g));
             assert forall|sc: ScopeId, ep: EpochId, it: ItemId|
                 post.worker_res_values(dd, g, sc, ep, it) =~= pre.worker_res_values(dd, g, sc, ep, it)
@@ -1189,6 +1624,7 @@ pub(crate) proof fn lemma_step_ts_reserve_or_reset_preserves(
             lemma_usage_monotone(pre, post, dd, g);
             assert(pre.fits(dd, g));
         };
+        lemma_device_kept(pre, post, None);
     }
 }
 
@@ -1226,8 +1662,11 @@ pub(crate) proof fn lemma_step_misc_preserves(
     assert(post.tensor_inv());
     assert(post.task_inv());
     assert(post.reserved_live());
-    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
-    implies post.fits(dd, g) by {
+    assert forall|dd: DeploymentId, g: LocationId|
+        #![trigger post.fits(dd, g)]
+        #![trigger post.shrinks_at(pre, dd, g)]
+        post.gpu_locations.contains(g)
+    implies post.fits(dd, g) && post.shrinks_at(pre, dd, g) by {
         assert(post.storages_of(dd, g) =~= pre.storages_of(dd, g));
         assert forall|sc: ScopeId, ep: EpochId, it: ItemId|
             post.worker_res_values(dd, g, sc, ep, it) =~= pre.worker_res_values(dd, g, sc, ep, it)
@@ -1262,6 +1701,7 @@ pub(crate) proof fn lemma_step_misc_preserves(
         }
         assert(pre.fits(dd, g));
     };
+    lemma_device_kept(pre, post, None);
 }
 
 /// Inductive step theorem: `spec_inv(pre) && spec_next(pre, post)` preserves `spec_inv`
@@ -1361,6 +1801,9 @@ pub proof fn lemma_spec_next_preserves_inv_and_safety(
     } else if exists|sto: StorageId, b: Option<nat>| spec_derived(pre, post, sto, b) {
         let (sto, b) = choose|sto: StorageId, b: Option<nat>| spec_derived(pre, post, sto, b);
         lemma_step_derived_preserves(pre, post, sto, b);
+    } else if exists|g: LocationId, b: nat| spec_calibrate(pre, post, g, b) {
+        let (g, b) = choose|g: LocationId, b: nat| spec_calibrate(pre, post, g, b);
+        lemma_step_calibrate_preserves(pre, post, g, b);
     } else {
         lemma_step_misc_preserves(pre, post);
     }

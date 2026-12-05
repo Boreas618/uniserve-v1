@@ -19,8 +19,16 @@ TypeOK ==
 
 (* S1 Quota: usage never exceeds a quota. A quota counts every storage its  *)
 (* deployment owns on the GPU, a pending allocation at the size its         *)
-(* allocator observed (or the size asked while it is created).              *)
+(* allocator observed (or the size asked while it is created), the         *)
+(* reservations of the items inside the quota and the Transfer Server's.   *)
 QuotaBound == \A d \in Deployments, g \in Gpus : Fits(d, g)
+
+(* S10 Device: what the server counts on a GPU never exceeds the room it    *)
+(* found free there at its start: every storage of each deployment, the     *)
+(* largest reservation of every item of each scope and epoch, inside its    *)
+(* deployment's quota and outside it, and the Transfer Server's            *)
+(* reservations, once.                                                      *)
+DeviceBound == \A g \in Gpus : DeviceFits(g)
 
 (* S2 Claim: a claim's storage is reached only through its claim. Stated of *)
 (* each step by what it grants: a retainer a tensor gains is borne by a     *)
@@ -150,5 +158,6 @@ DeriveComplete == [][DeriveStep]_vars
 
 (* The invariants; `Scoped`, `SessionScoped`, `Retired`, `PriorityOrder`,   *)
 (* `HandsOver` and `DeriveComplete` are stated of steps.                    *)
-Safety == QuotaBound /\ OneWriter /\ PublishedReadable /\ ReservedLive /\ TaskEnd /\ Layout /\ DeriveHidden
+Safety == QuotaBound /\ DeviceBound /\ OneWriter /\ PublishedReadable /\ ReservedLive /\ TaskEnd /\ Layout
+          /\ DeriveHidden
 =============================================================================

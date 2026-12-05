@@ -15,11 +15,11 @@ LEMMA DesignOff ==
   /\ ~EarlyEnd /\ ~ShrinkingLimit /\ ~UnadmittedReplace /\ ~StaleAccess
   /\ ~ForeignRead /\ ~KeptChildReservation /\ ~UnheldEpoch /\ ~BlindPromote
   /\ ~NoAdmission /\ ~UnfencedWriter /\ ~PriorityBlind /\ ~TrialVisible /\ ~BusyHandover
-  /\ ~StatedAdmission /\ ~ForeignMerge /\ ~UnclaimedSession /\ ~EarlyPublish /\ ~DiscardedReuse
+  /\ ~StatedAdmission /\ ~ForeignMerge /\ ~UnclaimedSession /\ ~EarlyPublish /\ ~DiscardedReuse /\ ~NoDeviceAdmission
   BY Assumptions DEF Design, H, EarlyEnd, ShrinkingLimit, UnadmittedReplace, StaleAccess,
                      ForeignRead, KeptChildReservation, UnheldEpoch, BlindPromote,
                      NoAdmission, UnfencedWriter, PriorityBlind, TrialVisible, BusyHandover,
-                     StatedAdmission, ForeignMerge, UnclaimedSession, EarlyPublish, DiscardedReuse
+                     StatedAdmission, ForeignMerge, UnclaimedSession, EarlyPublish, DiscardedReuse, NoDeviceAdmission
 
 LEMMA HeldIffHolds == \A p \in Procs : Held(p) <=> Holds(p)
   BY DesignOff DEF Held, Holds
@@ -69,38 +69,48 @@ LEMMA NoSessionType == NoSession \in SessRec
 
 -----------------------------------------------------------------------------
 (* Quota finiteness, typing, equality and monotonicity.                     *)
+(* The worker items' sums run over scopes, epochs and a set of items.       *)
+LEMMA ProductFinite ==
+  ASSUME NEW I \in SUBSET Items
+  PROVE  IsFiniteSet(Scopes \X Epochs \X I)
+  <1> DEFINE Op(x) == <<x[1][1], x[1][2], x[2]>>
+             Dom == (Scopes \X Epochs) \X I
+  <1>1. IsFiniteSet(Dom)
+    <2>1. IsFiniteSet(Scopes \X Epochs) /\ IsFiniteSet(I)
+      BY Assumptions, FS_Product, FS_Subset DEF WellFormed
+    <2> QED
+      BY <2>1, FS_Product DEF Dom
+  <1>2. IsFiniteSet({Op(x) : x \in Dom})
+    <2> HIDE DEF Op
+    <2> QED
+      BY <1>1, FS_Image, Isa
+  <1>3. {Op(x) : x \in Dom} = Scopes \X Epochs \X I
+    <2>1. \A y : y \in {Op(x) : x \in Dom} <=> y \in Scopes \X Epochs \X I
+      <3> SUFFICES ASSUME NEW y PROVE y \in {Op(x) : x \in Dom} <=> y \in Scopes \X Epochs \X I
+        OBVIOUS
+      <3>1. y \in {Op(x) : x \in Dom} => y \in Scopes \X Epochs \X I
+        BY DEF Op, Dom
+      <3>2. ASSUME y \in Scopes \X Epochs \X I PROVE y \in {Op(x) : x \in Dom}
+        <4>1. << <<y[1], y[2]>>, y[3] >> \in Dom /\ y = Op(<< <<y[1], y[2]>>, y[3] >>)
+          BY <3>2 DEF Op, Dom
+        <4> QED
+          BY <4>1
+      <3> QED
+        BY <3>1, <3>2
+    <2> QED
+      BY <2>1, SetExtensionality
+  <1> QED
+    BY <1>2, <1>3
+
 LEMMA QuotaFiniteness ==
+  /\ IsFiniteSet(Scopes \X Epochs \X InsideItems)
   /\ IsFiniteSet(Scopes \X Epochs \X Items)
   /\ \A d \in Deployments, g \in Gpus : IsFiniteSet(StoragesOf(d, g))
-  <1>1. IsFiniteSet(Scopes \X Epochs \X Items)
-    <2> DEFINE Op(x) == <<x[1][1], x[1][2], x[2]>>
-               Dom == (Scopes \X Epochs) \X Items
-    <2>1. IsFiniteSet(Dom)
-      <3>1. IsFiniteSet(Scopes \X Epochs)
-        BY Assumptions, FS_Product DEF WellFormed
-      <3> QED
-        BY <3>1, Assumptions, FS_Product DEF WellFormed, Dom
-    <2>2. IsFiniteSet({Op(x) : x \in Dom})
-      <3> HIDE DEF Op
-      <3> QED
-        BY <2>1, FS_Image, Isa
-    <2>3. {Op(x) : x \in Dom} = Scopes \X Epochs \X Items
-      <3>1. \A y : y \in {Op(x) : x \in Dom} <=> y \in Scopes \X Epochs \X Items
-        <4> SUFFICES ASSUME NEW y PROVE y \in {Op(x) : x \in Dom} <=> y \in Scopes \X Epochs \X Items
-          OBVIOUS
-        <4>1. y \in {Op(x) : x \in Dom} => y \in Scopes \X Epochs \X Items
-          BY DEF Op, Dom
-        <4>2. ASSUME y \in Scopes \X Epochs \X Items PROVE y \in {Op(x) : x \in Dom}
-          <5>1. << <<y[1], y[2]>>, y[3] >> \in Dom /\ y = Op(<< <<y[1], y[2]>>, y[3] >>)
-            BY <4>2 DEF Op, Dom
-          <5> QED
-            BY <5>1
-        <4> QED
-          BY <4>1, <4>2
-      <3> QED
-        BY <3>1, SetExtensionality
+  <1>1. IsFiniteSet(Scopes \X Epochs \X InsideItems) /\ IsFiniteSet(Scopes \X Epochs \X Items)
+    <2>1. InsideItems \in SUBSET Items /\ Items \in SUBSET Items
+      BY DEF InsideItems
     <2> QED
-      BY <2>2, <2>3
+      BY <2>1, ProductFinite
   <1>2. \A d \in Deployments, g \in Gpus : IsFiniteSet(StoragesOf(d, g))
     <2> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus PROVE IsFiniteSet(StoragesOf(d, g))
       OBVIOUS
@@ -183,8 +193,8 @@ LEMMA UsageOfNat ==
          NEW lost1 \in [Deployments \X Scopes \X Epochs -> [Slots -> Nat]],
          NEW tsres \in [Slots -> Nat]
   PROVE  /\ SumOf(StoragesOf(d, g), [s \in Storages |-> sto[s].size]) \in Nat
-         /\ SumOf(Scopes \X Epochs \X Items,
-                  [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res1, lost1)]) \in Nat
+         /\ SumOf(Scopes \X Epochs \X InsideItems,
+                  [y \in Scopes \X Epochs \X InsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res1, lost1)]) \in Nat
          /\ SumOf(Items, [i \in Items |-> tsres[<<g, i>>]]) \in Nat
          /\ UsageOf(d, g, res1, lost1, tsres) \in Nat
   <1>1. SumOf(StoragesOf(d, g), [s \in Storages |-> sto[s].size]) \in Nat
@@ -192,15 +202,15 @@ LEMMA UsageOfNat ==
       BY DEF StoType, StoRec, StoragesOf
     <2> QED
       BY <2>1, QuotaFiniteness, SumOfNat
-  <1>2. SumOf(Scopes \X Epochs \X Items,
-              [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res1, lost1)]) \in Nat
-    <2>1. \A y \in Scopes \X Epochs \X Items :
-            [z \in Scopes \X Epochs \X Items |-> WorkerRes(d, z[1], z[2], <<g, z[3]>>, res1, lost1)][y] \in Nat
-      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X Items
+  <1>2. SumOf(Scopes \X Epochs \X InsideItems,
+              [y \in Scopes \X Epochs \X InsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res1, lost1)]) \in Nat
+    <2>1. \A y \in Scopes \X Epochs \X InsideItems :
+            [z \in Scopes \X Epochs \X InsideItems |-> WorkerRes(d, z[1], z[2], <<g, z[3]>>, res1, lost1)][y] \in Nat
+      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X InsideItems
                    PROVE  WorkerRes(d, y[1], y[2], <<g, y[3]>>, res1, lost1) \in Nat
         OBVIOUS
       <3>1. y[1] \in Scopes /\ y[2] \in Epochs /\ <<g, y[3]>> \in Slots
-        BY DEF Slots
+        BY DEF Slots, InsideItems
       <3> QED
         BY <3>1, WorkerResSetProps
     <2> QED
@@ -221,8 +231,8 @@ LEMMA UsageNat ==
 LEMMA UsageNatP ==
   ASSUME TypeInv', NEW d \in Deployments, NEW g \in Gpus
   PROVE  /\ SumOf(StoragesOf(d, g)', [s \in Storages |-> sto'[s].size]) \in Nat
-         /\ SumOf(Scopes \X Epochs \X Items,
-                  [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']) \in Nat
+         /\ SumOf(Scopes \X Epochs \X InsideItems,
+                  [y \in Scopes \X Epochs \X InsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']) \in Nat
          /\ SumOf(Items, [i \in Items |-> ts'.res[<<g, i>>]]) \in Nat
          /\ Usage(d, g)' \in Nat
   <1>1. SumOf(StoragesOf(d, g)', [s \in Storages |-> sto'[s].size]) \in Nat
@@ -230,15 +240,15 @@ LEMMA UsageNatP ==
       BY DEF TypeInv, StoType, StoRec, StoragesOf
     <2> QED
       BY <2>1, QuotaFinitenessP, SumOfNat
-  <1>2. SumOf(Scopes \X Epochs \X Items,
-              [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']) \in Nat
-    <2>1. \A y \in Scopes \X Epochs \X Items :
-            [z \in Scopes \X Epochs \X Items |-> WorkerRes(d, z[1], z[2], <<g, z[3]>>, res, lost)'][y] \in Nat
-      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X Items
+  <1>2. SumOf(Scopes \X Epochs \X InsideItems,
+              [y \in Scopes \X Epochs \X InsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']) \in Nat
+    <2>1. \A y \in Scopes \X Epochs \X InsideItems :
+            [z \in Scopes \X Epochs \X InsideItems |-> WorkerRes(d, z[1], z[2], <<g, z[3]>>, res, lost)'][y] \in Nat
+      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X InsideItems
                    PROVE  WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)' \in Nat
         OBVIOUS
       <3>1. y[1] \in Scopes /\ y[2] \in Epochs /\ <<g, y[3]>> \in Slots
-        BY DEF Slots
+        BY DEF Slots, InsideItems
       <3> QED
         BY <3>1, WorkerResSetPropsP DEF TypeInv
     <2> QED
@@ -250,6 +260,72 @@ LEMMA UsageNatP ==
       BY <2>1, Assumptions, SumOfNat DEF WellFormed
   <1> QED
     BY <1>1, <1>2, <1>3 DEF Usage, UsageOf
+
+(* A worker items' sum over any set of items is a number.                  *)
+LEMMA WorkerSumNat ==
+  ASSUME NEW d \in Deployments, NEW g \in Gpus, NEW I \in SUBSET Items,
+         NEW res1 \in [Procs -> [Slots -> Nat]],
+         NEW lost1 \in [Deployments \X Scopes \X Epochs -> [Slots -> Nat]]
+  PROVE  SumOf(Scopes \X Epochs \X I,
+               [y \in Scopes \X Epochs \X I |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res1, lost1)]) \in Nat
+  <1>1. \A y \in Scopes \X Epochs \X I :
+          [z \in Scopes \X Epochs \X I |-> WorkerRes(d, z[1], z[2], <<g, z[3]>>, res1, lost1)][y] \in Nat
+    <2> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X I
+                 PROVE  WorkerRes(d, y[1], y[2], <<g, y[3]>>, res1, lost1) \in Nat
+      OBVIOUS
+    <2>1. y[1] \in Scopes /\ y[2] \in Epochs /\ <<g, y[3]>> \in Slots
+      BY DEF Slots
+    <2> QED
+      BY <2>1, WorkerResSetProps
+  <1> QED
+    BY <1>1, ProductFinite, SumOfNat
+
+LEMMA WorkerSumNatP ==
+  ASSUME ResType', LostType', NEW d \in Deployments, NEW g \in Gpus, NEW I \in SUBSET Items
+  PROVE  SumOf(Scopes \X Epochs \X I,
+               [y \in Scopes \X Epochs \X I |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']) \in Nat
+  <1>1. \A y \in Scopes \X Epochs \X I :
+          [z \in Scopes \X Epochs \X I |-> WorkerRes(d, z[1], z[2], <<g, z[3]>>, res, lost)'][y] \in Nat
+    <2> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X I
+                 PROVE  WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)' \in Nat
+      OBVIOUS
+    <2>1. y[1] \in Scopes /\ y[2] \in Epochs /\ <<g, y[3]>> \in Slots
+      BY DEF Slots
+    <2> QED
+      BY <2>1, WorkerResSetPropsP
+  <1> QED
+    BY <1>1, ProductFinite, SumOfNat
+
+(* A deployment's share of a GPU is a number.                               *)
+LEMMA ShareNat ==
+  ASSUME StoType, NEW d \in Deployments, NEW g \in Gpus,
+         NEW res1 \in [Procs -> [Slots -> Nat]],
+         NEW lost1 \in [Deployments \X Scopes \X Epochs -> [Slots -> Nat]]
+  PROVE  DeviceShare(d, g, res1, lost1) \in Nat
+  <1>1. \A s \in StoragesOf(d, g) : [s0 \in Storages |-> sto[s0].size][s] \in Nat
+    BY DEF StoType, StoRec, StoragesOf
+  <1>2. SumOf(StoragesOf(d, g), [s \in Storages |-> sto[s].size]) \in Nat
+    BY <1>1, QuotaFiniteness, SumOfNat
+  <1>3. Items \in SUBSET Items
+    OBVIOUS
+  <1> QED
+    BY <1>2, <1>3, WorkerSumNat DEF DeviceShare
+
+LEMMA ShareNatP ==
+  ASSUME TypeInv', NEW d \in Deployments, NEW g \in Gpus
+  PROVE  DeviceShare(d, g, res, lost)' \in Nat
+  <1>1. \A s \in StoragesOf(d, g)' : [s0 \in Storages |-> sto'[s0].size][s] \in Nat
+    BY DEF TypeInv, StoType, StoRec, StoragesOf
+  <1>2. SumOf(StoragesOf(d, g)', [s \in Storages |-> sto'[s].size]) \in Nat
+    BY <1>1, QuotaFinitenessP, SumOfNat
+  <1>3. SumOf(Scopes \X Epochs \X Items,
+              [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']) \in Nat
+    <2>1. Items \in SUBSET Items
+      OBVIOUS
+    <2> QED
+      BY <2>1, WorkerSumNatP DEF TypeInv
+  <1> QED
+    BY <1>2, <1>3 DEF DeviceShare
 
 LEMMA StatedSubsetNat ==
   ASSUME NEW d \in Deployments, NEW g \in Gpus,
@@ -273,7 +349,8 @@ LEMMA LimitNatP ==
   <1> QED
     BY <1>1, MinProps DEF Limit
 
-(* Usage equality when all three summands agree.                            *)
+(* Usage equality when all three summands agree; the deployment's share of *)
+(* the GPU agrees too.                                                      *)
 LEMMA UsageEq ==
   ASSUME TypeInv, TypeInv', NEW d \in Deployments, NEW g \in Gpus,
          StoragesOf(d, g)' = StoragesOf(d, g),
@@ -281,24 +358,26 @@ LEMMA UsageEq ==
          \A s \in Scopes, e \in Epochs, i \in Items :
             WorkerRes(d, s, e, <<g, i>>, res, lost)' = WorkerRes(d, s, e, <<g, i>>, res, lost),
          \A i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
-  PROVE  Usage(d, g)' = Usage(d, g)
+  PROVE  Usage(d, g)' = Usage(d, g) /\ DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost)
   <1> DEFINE fSto == [s \in Storages |-> sto[s].size]
              fStoP == [s \in Storages |-> sto'[s].size]
-             fW == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
-             fWP == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']
+             fW == [y \in Scopes \X Epochs \X InsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
+             fWP == [y \in Scopes \X Epochs \X InsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']
              fTs == [i \in Items |-> ts.res[<<g, i>>]]
              fTsP == [i \in Items |-> ts'.res[<<g, i>>]]
+             fA == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
+             fAP == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']
   <1>1. SumOf(StoragesOf(d, g)', fStoP) = SumOf(StoragesOf(d, g), fSto)
     <2>1. \A s \in StoragesOf(d, g) : fStoP[s] \in Nat /\ fStoP[s] = fSto[s]
       BY DEF TypeInv, StoType, StoRec, StoragesOf
     <2> QED
       BY <2>1, QuotaFiniteness, SumOfEq
-  <1>2. SumOf(Scopes \X Epochs \X Items, fWP) = SumOf(Scopes \X Epochs \X Items, fW)
-    <2>1. \A y \in Scopes \X Epochs \X Items : fWP[y] \in Nat /\ fWP[y] = fW[y]
-      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X Items PROVE fWP[y] \in Nat /\ fWP[y] = fW[y]
+  <1>2. SumOf(Scopes \X Epochs \X InsideItems, fWP) = SumOf(Scopes \X Epochs \X InsideItems, fW)
+    <2>1. \A y \in Scopes \X Epochs \X InsideItems : fWP[y] \in Nat /\ fWP[y] = fW[y]
+      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X InsideItems PROVE fWP[y] \in Nat /\ fWP[y] = fW[y]
         OBVIOUS
       <3>1. y[1] \in Scopes /\ y[2] \in Epochs /\ y[3] \in Items /\ <<g, y[3]>> \in Slots
-        BY DEF Slots
+        BY DEF Slots, InsideItems
       <3>2. fWP[y] \in Nat
         BY <3>1, WorkerResSetPropsP DEF TypeInv
       <3> QED
@@ -310,10 +389,23 @@ LEMMA UsageEq ==
       BY DEF TypeInv, TsType, TsRec, Slots
     <2> QED
       BY <2>1, Assumptions, SumOfEq DEF WellFormed
+  <1>4. SumOf(Scopes \X Epochs \X Items, fAP) = SumOf(Scopes \X Epochs \X Items, fA)
+    <2>1. \A y \in Scopes \X Epochs \X Items : fAP[y] \in Nat /\ fAP[y] = fA[y]
+      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X Items PROVE fAP[y] \in Nat /\ fAP[y] = fA[y]
+        OBVIOUS
+      <3>1. y[1] \in Scopes /\ y[2] \in Epochs /\ y[3] \in Items /\ <<g, y[3]>> \in Slots
+        BY DEF Slots
+      <3>2. fAP[y] \in Nat
+        BY <3>1, WorkerResSetPropsP DEF TypeInv
+      <3> QED
+        BY <3>1, <3>2
+    <2> QED
+      BY <2>1, QuotaFiniteness, SumOfEq
   <1> QED
-    BY <1>1, <1>2, <1>3 DEF Usage, UsageOf
+    BY <1>1, <1>2, <1>3, <1>4 DEF Usage, UsageOf, DeviceShare
 
-(* Usage monotonicity across a step.                                        *)
+(* Usage monotonicity across a step; the deployment's share of the GPU     *)
+(* does not grow either.                                                    *)
 LEMMA UsageLe ==
   ASSUME TypeInv, TypeInv', NEW d \in Deployments, NEW g \in Gpus,
          StoragesOf(d, g)' \subseteq StoragesOf(d, g),
@@ -321,13 +413,15 @@ LEMMA UsageLe ==
          \A s \in Scopes, e \in Epochs, i \in Items :
             WorkerRes(d, s, e, <<g, i>>, res, lost)' <= WorkerRes(d, s, e, <<g, i>>, res, lost),
          \A i \in Items : ts'.res[<<g, i>>] <= ts.res[<<g, i>>]
-  PROVE  Usage(d, g)' <= Usage(d, g)
+  PROVE  Usage(d, g)' <= Usage(d, g) /\ DeviceShare(d, g, res, lost)' <= DeviceShare(d, g, res, lost)
   <1> DEFINE fSto == [s \in Storages |-> sto[s].size]
              fStoP == [s \in Storages |-> sto'[s].size]
-             fW == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
-             fWP == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']
+             fW == [y \in Scopes \X Epochs \X InsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
+             fWP == [y \in Scopes \X Epochs \X InsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']
              fTs == [i \in Items |-> ts.res[<<g, i>>]]
              fTsP == [i \in Items |-> ts'.res[<<g, i>>]]
+             fA == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
+             fAP == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']
   <1>1. SumOf(StoragesOf(d, g)', fStoP) <= SumOf(StoragesOf(d, g), fSto)
     <2>1. IsFiniteSet(StoragesOf(d, g)) /\ IsFiniteSet(StoragesOf(d, g)')
       BY QuotaFiniteness, QuotaFinitenessP
@@ -344,13 +438,13 @@ LEMMA UsageLe ==
       BY <2>1, <2>2, <2>4, SumOfNat
     <2> QED
       BY <2>3, <2>5, <2>6
-  <1>2. SumOf(Scopes \X Epochs \X Items, fWP) <= SumOf(Scopes \X Epochs \X Items, fW)
-    <2>1. \A y \in Scopes \X Epochs \X Items : fWP[y] \in Nat /\ fW[y] \in Nat /\ fWP[y] <= fW[y]
-      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X Items
+  <1>2. SumOf(Scopes \X Epochs \X InsideItems, fWP) <= SumOf(Scopes \X Epochs \X InsideItems, fW)
+    <2>1. \A y \in Scopes \X Epochs \X InsideItems : fWP[y] \in Nat /\ fW[y] \in Nat /\ fWP[y] <= fW[y]
+      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X InsideItems
                    PROVE  fWP[y] \in Nat /\ fW[y] \in Nat /\ fWP[y] <= fW[y]
         OBVIOUS
       <3>1. y[1] \in Scopes /\ y[2] \in Epochs /\ y[3] \in Items /\ <<g, y[3]>> \in Slots
-        BY DEF Slots
+        BY DEF Slots, InsideItems
       <3>2. fW[y] \in Nat /\ fWP[y] \in Nat
         BY <3>1, WorkerResSetProps, WorkerResSetPropsP DEF TypeInv, ResType, LostType
       <3> QED
@@ -363,11 +457,25 @@ LEMMA UsageLe ==
     <2> QED
       BY <2>1, Assumptions, SumOfLe DEF WellFormed
   <1>4. /\ SumOf(StoragesOf(d, g)', fStoP) \in Nat /\ SumOf(StoragesOf(d, g), fSto) \in Nat
-        /\ SumOf(Scopes \X Epochs \X Items, fWP) \in Nat /\ SumOf(Scopes \X Epochs \X Items, fW) \in Nat
+        /\ SumOf(Scopes \X Epochs \X InsideItems, fWP) \in Nat /\ SumOf(Scopes \X Epochs \X InsideItems, fW) \in Nat
         /\ SumOf(Items, fTsP) \in Nat /\ SumOf(Items, fTs) \in Nat
     BY UsageOfNat, UsageNatP DEF TypeInv, ResType, LostType, TsType, TsRec
+  <1>5. /\ SumOf(Scopes \X Epochs \X Items, fAP) <= SumOf(Scopes \X Epochs \X Items, fA)
+        /\ SumOf(Scopes \X Epochs \X Items, fAP) \in Nat /\ SumOf(Scopes \X Epochs \X Items, fA) \in Nat
+    <2>1. \A y \in Scopes \X Epochs \X Items : fAP[y] \in Nat /\ fA[y] \in Nat /\ fAP[y] <= fA[y]
+      <3> SUFFICES ASSUME NEW y \in Scopes \X Epochs \X Items
+                   PROVE  fAP[y] \in Nat /\ fA[y] \in Nat /\ fAP[y] <= fA[y]
+        OBVIOUS
+      <3>1. y[1] \in Scopes /\ y[2] \in Epochs /\ y[3] \in Items /\ <<g, y[3]>> \in Slots
+        BY DEF Slots
+      <3>2. fA[y] \in Nat /\ fAP[y] \in Nat
+        BY <3>1, WorkerResSetProps, WorkerResSetPropsP DEF TypeInv, ResType, LostType
+      <3> QED
+        BY <3>1, <3>2
+    <2> QED
+      BY <2>1, QuotaFiniteness, SumOfLe, SumOfNat
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4 DEF Usage, UsageOf
+    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF Usage, UsageOf, DeviceShare
 
 LEMMA QuotaMonotone ==
   ASSUME TypeInv, TypeInv', QuotaBound,
@@ -809,23 +917,41 @@ LEMMA UsageStorages ==
              /\ SumOf(StoragesOf(d, g)', fP) \in Nat
              /\ Usage(d, g) \in Nat /\ Usage(d, g)' \in Nat
              /\ Usage(d, g)' + SumOf(StoragesOf(d, g), f) = Usage(d, g) + SumOf(StoragesOf(d, g)', fP)
+             /\ DeviceShare(d, g, res, lost) \in Nat /\ DeviceShare(d, g, res, lost)' \in Nat
+             /\ DeviceShare(d, g, res, lost)' + SumOf(StoragesOf(d, g), f)
+                  = DeviceShare(d, g, res, lost) + SumOf(StoragesOf(d, g)', fP)
   <1> DEFINE f == [s \in Storages |-> sto[s].size]
              fP == [s \in Storages |-> sto'[s].size]
-             fW == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
-             fWP == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']
+             fW == [y \in Scopes \X Epochs \X InsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
+             fWP == [y \in Scopes \X Epochs \X InsideItems |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']
              fTs == [i \in Items |-> ts.res[<<g, i>>]]
              fTsP == [i \in Items |-> ts'.res[<<g, i>>]]
   <1>1. fWP = fW /\ fTsP = fTs
     BY DEF WorkerRes, Connected
   <1>2. /\ SumOf(StoragesOf(d, g), f) \in Nat /\ SumOf(StoragesOf(d, g)', fP) \in Nat
-        /\ SumOf(Scopes \X Epochs \X Items, fW) \in Nat /\ SumOf(Items, fTs) \in Nat
+        /\ SumOf(Scopes \X Epochs \X InsideItems, fW) \in Nat /\ SumOf(Items, fTs) \in Nat
     BY UsageOfNat, UsageNatP DEF TypeInv, ResType, LostType, TsType, TsRec
-  <1>3. Usage(d, g) = SumOf(StoragesOf(d, g), f) + SumOf(Scopes \X Epochs \X Items, fW) + SumOf(Items, fTs)
+  <1>3. Usage(d, g) = SumOf(StoragesOf(d, g), f) + SumOf(Scopes \X Epochs \X InsideItems, fW) + SumOf(Items, fTs)
     BY DEF Usage, UsageOf
-  <1>4. Usage(d, g)' = SumOf(StoragesOf(d, g)', fP) + SumOf(Scopes \X Epochs \X Items, fWP) + SumOf(Items, fTsP)
+  <1>4. Usage(d, g)' = SumOf(StoragesOf(d, g)', fP) + SumOf(Scopes \X Epochs \X InsideItems, fWP) + SumOf(Items, fTsP)
     BY DEF Usage, UsageOf
+  <1>5. DeviceShare(d, g, res, lost)' + SumOf(StoragesOf(d, g), f)
+          = DeviceShare(d, g, res, lost) + SumOf(StoragesOf(d, g)', fP)
+    <2> DEFINE fA == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)]
+               fAP == [y \in Scopes \X Epochs \X Items |-> WorkerRes(d, y[1], y[2], <<g, y[3]>>, res, lost)']
+    <2>1. fAP = fA
+      BY DEF WorkerRes, Connected
+    <2>2. SumOf(Scopes \X Epochs \X Items, fA) \in Nat
+      BY WorkerSumNat DEF TypeInv, ResType, LostType
+    <2>3. DeviceShare(d, g, res, lost) = SumOf(StoragesOf(d, g), f) + SumOf(Scopes \X Epochs \X Items, fA)
+          /\ DeviceShare(d, g, res, lost)' = SumOf(StoragesOf(d, g)', fP) + SumOf(Scopes \X Epochs \X Items, fAP)
+      BY DEF DeviceShare
+    <2> QED
+      BY <1>2, <2>1, <2>2, <2>3
+  <1>6. DeviceShare(d, g, res, lost) \in Nat /\ DeviceShare(d, g, res, lost)' \in Nat
+    BY ShareNat, ShareNatP DEF TypeInv, ResType, LostType
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6
 
 (* The storages of a quota once a step adds storage s to them.               *)
 LEMMA StoSumAdd ==
@@ -919,6 +1045,162 @@ LEMMA FitsAdmitted ==
     BY <1>1, <1>2
 
 -----------------------------------------------------------------------------
+(* The rooms. What the server counts on a GPU is every deployment's share   *)
+(* and the Transfer Server's reservations: a step keeps a calibrated room's *)
+(* bound when no share and no Transfer Server reservation on the GPU grows, *)
+(* and a step that grows one is admitted against the room.                 *)
+LEMMA DeviceOfNat ==
+  ASSUME StoType, NEW g \in Gpus,
+         NEW res1 \in [Procs -> [Slots -> Nat]],
+         NEW lost1 \in [Deployments \X Scopes \X Epochs -> [Slots -> Nat]],
+         NEW tsres \in [Slots -> Nat]
+  PROVE  /\ SumOf(Deployments, [d \in Deployments |-> DeviceShare(d, g, res1, lost1)]) \in Nat
+         /\ SumOf(Items, [i \in Items |-> tsres[<<g, i>>]]) \in Nat
+         /\ DeviceUsageOf(g, res1, lost1, tsres) \in Nat
+  <1>1. SumOf(Deployments, [d \in Deployments |-> DeviceShare(d, g, res1, lost1)]) \in Nat
+    <2>1. \A d \in Deployments : [d0 \in Deployments |-> DeviceShare(d0, g, res1, lost1)][d] \in Nat
+      BY ShareNat
+    <2> QED
+      BY <2>1, Assumptions, SumOfNat DEF WellFormed
+  <1>2. SumOf(Items, [i \in Items |-> tsres[<<g, i>>]]) \in Nat
+    <2>1. \A i \in Items : [j \in Items |-> tsres[<<g, j>>]][i] \in Nat
+      BY DEF Slots
+    <2> QED
+      BY <2>1, Assumptions, SumOfNat DEF WellFormed
+  <1> QED
+    BY <1>1, <1>2 DEF DeviceUsageOf
+
+LEMMA DeviceNat ==
+  ASSUME TypeInv, NEW g \in Gpus
+  PROVE  DeviceUsage(g) \in Nat
+  BY DeviceOfNat DEF TypeInv, ResType, LostType, TsType, TsRec, DeviceUsage
+
+LEMMA DeviceNatP ==
+  ASSUME TypeInv', NEW g \in Gpus
+  PROVE  /\ SumOf(Deployments, [d \in Deployments |-> DeviceShare(d, g, res, lost)']) \in Nat
+         /\ SumOf(Items, [i \in Items |-> ts'.res[<<g, i>>]]) \in Nat
+         /\ DeviceUsage(g)' \in Nat
+  <1>1. SumOf(Deployments, [d \in Deployments |-> DeviceShare(d, g, res, lost)']) \in Nat
+    <2>1. \A d \in Deployments : [d0 \in Deployments |-> DeviceShare(d0, g, res, lost)'][d] \in Nat
+      BY ShareNatP
+    <2> QED
+      BY <2>1, Assumptions, SumOfNat DEF WellFormed
+  <1>2. SumOf(Items, [i \in Items |-> ts'.res[<<g, i>>]]) \in Nat
+    <2>1. \A i \in Items : [j \in Items |-> ts'.res[<<g, j>>]][i] \in Nat
+      BY DEF TypeInv, TsType, TsRec, Slots
+    <2> QED
+      BY <2>1, Assumptions, SumOfNat DEF WellFormed
+  <1> QED
+    BY <1>1, <1>2 DEF DeviceUsage, DeviceUsageOf
+
+LEMMA DeviceKept ==
+  ASSUME DeviceInv, UNCHANGED <<sto, proc, res, lost, ts, room>>
+  PROVE  DeviceInv'
+  BY DEF DeviceInv, RoomType, DeviceBound, DeviceFits, DeviceUsage, DeviceUsageOf, DeviceShare,
+         StoragesOf, WorkerRes, Connected
+
+(* A step that keeps the rooms keeps their bounds when every calibrated     *)
+(* room holds what the server counts on its GPU after the step.            *)
+LEMMA DeviceEach ==
+  ASSUME DeviceInv, UNCHANGED room,
+         \A g \in Gpus : room[g].on => DeviceUsage(g)' <= room[g].bytes
+  PROVE  DeviceInv'
+  BY DEF DeviceInv, RoomType, DeviceBound, DeviceFits
+
+(* What the server counts on g does not grow when no deployment's share of *)
+(* g and no Transfer Server reservation on g grows.                        *)
+LEMMA DeviceLe ==
+  ASSUME TypeInv, TypeInv', NEW g \in Gpus,
+         \A d \in Deployments : DeviceShare(d, g, res, lost)' <= DeviceShare(d, g, res, lost),
+         \A i \in Items : ts'.res[<<g, i>>] <= ts.res[<<g, i>>]
+  PROVE  DeviceUsage(g)' <= DeviceUsage(g)
+  <1> DEFINE f == [d \in Deployments |-> DeviceShare(d, g, res, lost)]
+             fP == [d \in Deployments |-> DeviceShare(d, g, res, lost)']
+             t == [i \in Items |-> ts.res[<<g, i>>]]
+             tP == [i \in Items |-> ts'.res[<<g, i>>]]
+  <1>1. SumOf(Deployments, fP) <= SumOf(Deployments, f)
+    <2>1. \A d \in Deployments : fP[d] \in Nat /\ f[d] \in Nat /\ fP[d] <= f[d]
+      BY ShareNat, ShareNatP DEF TypeInv, ResType, LostType
+    <2> QED
+      BY <2>1, Assumptions, SumOfLe DEF WellFormed
+  <1>2. SumOf(Items, tP) <= SumOf(Items, t)
+    <2>1. \A i \in Items : tP[i] \in Nat /\ t[i] \in Nat /\ tP[i] <= t[i]
+      BY DEF TypeInv, TsType, TsRec, Slots
+    <2> QED
+      BY <2>1, Assumptions, SumOfLe DEF WellFormed
+  <1>3. /\ SumOf(Deployments, f) \in Nat /\ SumOf(Items, t) \in Nat
+        /\ SumOf(Deployments, fP) \in Nat /\ SumOf(Items, tP) \in Nat
+    BY DeviceOfNat, DeviceNatP DEF TypeInv, ResType, LostType, TsType, TsRec
+  <1> QED
+    BY <1>1, <1>2, <1>3 DEF DeviceUsage, DeviceUsageOf
+
+LEMMA DeviceEq ==
+  ASSUME TypeInv, TypeInv', NEW g \in Gpus,
+         \A d \in Deployments : DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost),
+         \A i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
+  PROVE  DeviceUsage(g)' = DeviceUsage(g)
+  <1> DEFINE f == [d \in Deployments |-> DeviceShare(d, g, res, lost)]
+             fP == [d \in Deployments |-> DeviceShare(d, g, res, lost)']
+             t == [i \in Items |-> ts.res[<<g, i>>]]
+             tP == [i \in Items |-> ts'.res[<<g, i>>]]
+  <1>1. SumOf(Deployments, fP) = SumOf(Deployments, f)
+    <2>1. \A d \in Deployments : fP[d] \in Nat /\ fP[d] = f[d]
+      BY ShareNatP
+    <2> QED
+      BY <2>1, Assumptions, SumOfEq DEF WellFormed
+  <1>2. SumOf(Items, tP) = SumOf(Items, t)
+    <2>1. \A i \in Items : tP[i] \in Nat /\ tP[i] = t[i]
+      BY DEF TypeInv, TsType, TsRec, Slots
+    <2> QED
+      BY <2>1, Assumptions, SumOfEq DEF WellFormed
+  <1> QED
+    BY <1>1, <1>2 DEF DeviceUsage, DeviceUsageOf
+
+LEMMA DeviceMonotone ==
+  ASSUME TypeInv, TypeInv', DeviceInv, UNCHANGED room,
+         \A d \in Deployments, g \in Gpus : DeviceShare(d, g, res, lost)' <= DeviceShare(d, g, res, lost),
+         \A g \in Gpus, i \in Items : ts'.res[<<g, i>>] <= ts.res[<<g, i>>]
+  PROVE  DeviceInv'
+  <1> SUFFICES ASSUME NEW g \in Gpus, room[g].on PROVE DeviceUsage(g)' <= room[g].bytes
+    BY DeviceEach
+  <1>2. DeviceUsage(g)' <= DeviceUsage(g)
+    BY DeviceLe
+  <1>3. DeviceUsage(g) <= room[g].bytes /\ room[g].bytes \in Nat
+    BY DEF DeviceInv, DeviceBound, DeviceFits, RoomType
+  <1> QED
+    BY <1>2, <1>3, DeviceNat, DeviceNatP
+
+LEMMA DeviceSame ==
+  ASSUME TypeInv, TypeInv', DeviceInv, UNCHANGED room,
+         \A d \in Deployments, g \in Gpus : DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost),
+         \A g \in Gpus, i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
+  PROVE  DeviceInv'
+  <1> SUFFICES ASSUME NEW g \in Gpus, room[g].on PROVE DeviceUsage(g)' <= room[g].bytes
+    BY DeviceEach
+  <1>2. DeviceUsage(g)' = DeviceUsage(g)
+    BY DeviceEq
+  <1> QED
+    BY <1>2 DEF DeviceInv, DeviceBound, DeviceFits
+
+(* The quotas and the rooms across a step under which no quota's usage, no  *)
+(* deployment's share of a GPU and no Transfer Server reservation grows,    *)
+(* and no limit is lowered.                                                 *)
+LEMMA BoundsMonotone ==
+  ASSUME TypeInv, TypeInv', QuotaBound, DeviceInv, UNCHANGED room,
+         \A d \in Deployments, g \in Gpus :
+            /\ Usage(d, g)' <= Usage(d, g)
+            /\ Stated(d, g, limits') \subseteq Stated(d, g, limits)
+            /\ DeviceShare(d, g, res, lost)' <= DeviceShare(d, g, res, lost),
+         \A g \in Gpus, i \in Items : ts'.res[<<g, i>>] <= ts.res[<<g, i>>]
+  PROVE  QuotaBound' /\ DeviceInv'
+  <1>1. QuotaBound'
+    BY QuotaMonotone
+  <1>2. DeviceInv'
+    BY DeviceMonotone
+  <1> QED
+    BY <1>1, <1>2
+
+-----------------------------------------------------------------------------
 (* Initiation: Init implies IndInv.                                         *)
 THEOREM InitInv == Init => IndInv
   <1> SUFFICES ASSUME Init PROVE IndInv
@@ -949,12 +1231,15 @@ THEOREM InitInv == Init => IndInv
     BY DEF DeriveInv, NoTask, NoStorage
   <1>8. DepInv
     BY DEF DepInv
+  <1>9. DeviceInv
+    BY DEF DeviceInv, RoomType, DeviceBound, DeviceFits
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF IndInv, CoreInv
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
-(* Safety from IndInv: TypeOK and the invariants of S1 to S4, S8 and S9    *)
-(* (QuotaBound, OneWriter, ReservedLive, TaskEnd, Layout, DeriveHidden).    *)
+(* Safety from IndInv: TypeOK and the invariants of S1 to S4 and S8 to S10 *)
+(* (QuotaBound, OneWriter, ReservedLive, TaskEnd, Layout, DeriveHidden,     *)
+(* DeviceBound).                                                            *)
 THEOREM InvSafe == IndInv => TypeOK /\ Safety
   <1> SUFFICES ASSUME IndInv PROVE TypeOK /\ Safety
     OBVIOUS
@@ -975,8 +1260,8 @@ THEOREM InvSafe == IndInv => TypeOK /\ Safety
       BY DEF IndInv, CoreInv, TypeInv, TaskType, TaskRec
     <2> QED
       BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7 DEF TypeOK
-  <1>2. QuotaBound /\ ReservedLive
-    BY DEF IndInv, CoreInv
+  <1>2. QuotaBound /\ ReservedLive /\ DeviceBound
+    BY DEF IndInv, CoreInv, DeviceInv
   <1>3. TaskEnd
     BY DEF IndInv, CoreInv, TaskInv, TaskEnd
   <1>4. OneWriter

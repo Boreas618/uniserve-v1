@@ -1342,3 +1342,269 @@ fn a_restore_that_meets_a_held_epochs_unpublished_copy_merges_nothing() {
     );
     assert_eq!(m.tensor(key(0), HOST).map(|t| t.storage), Some(host));
 }
+
+/// Calibrating a GPU sets its whole-device room once, refuses a non-GPU, a second calibration,
+/// or a room below current usage, and enforces the room across all deployments, outside-quota
+/// items (`SHADOW_ITEM`), and Transfer Server reservations while preserving deployment-quota
+/// precedence (`QuotaExceeded` before `DeviceExceeded`).
+#[test]
+fn calibrate_enforces_whole_gpu_room_beside_deployment_quotas() {
+    let mut m = claimed();
+
+    // Non-GPU location is refused.
+    m.take(Input::Calibrate {
+        gpu: HOST,
+        bytes: 100,
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::NotAllocated
+        }]
+    );
+
+    // Reserve 50 inside-quota bytes and 40 outside-quota shadow bytes under a 100-byte quota.
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: Some(100),
+        items: vec![(1, 50), (SHADOW_ITEM, 40)],
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Done(Done::Reserved {
+            gpu: 0,
+            deployment: Some(1)
+        })]
+    );
+    assert_eq!(m.quota(1, 0).usage(), Some(50));
+    assert_eq!(m.device(0).usage(), Some(90));
+
+    // Calibrating below current whole-device usage (90) is refused.
+    m.take(Input::Calibrate { gpu: 0, bytes: 80 });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::DeviceExceeded
+        }]
+    );
+    assert_eq!(m.device(0).room, None);
+
+    // Calibrating at 150 succeeds once; a second calibration is refused as `Repeated`.
+    m.take(Input::Calibrate { gpu: 0, bytes: 150 });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Calibrated)]);
+    assert_eq!(m.device(0).room, Some(150));
+    assert_eq!(m.device_rooms().as_slice(), &[(0, 150)]);
+    m.take(Input::Calibrate { gpu: 0, bytes: 200 });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::Repeated
+        }]
+    );
+
+    // Shadow bytes sit outside the deployment's 100-byte quota (deployment usage stays 50,
+    // quota can reach 100 while total device usage reaches 140), yet cannot cross the 150-byte
+    // GPU room.
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: Some(100),
+        items: vec![(1, 100), (SHADOW_ITEM, 40)],
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Done(Done::Reserved {
+            gpu: 0,
+            deployment: Some(1)
+        })]
+    );
+    assert_eq!(m.quota(1, 0).usage(), Some(100));
+    assert_eq!(m.device(0).usage(), Some(140));
+
+    // A second deployment on the same GPU shares the 150-byte GPU room even with its own quota.
+    m.take(Input::HeadConnect {
+        head: 2,
+        deployment: 2,
+    });
+    m.take(Input::Claim {
+        head: 2,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 1,
+        retire: vec![],
+        secret: 0xdead,
+    });
+    outputs(&mut m);
+    m.take(Input::LaunchProc {
+        proc_id: 20,
+        identity: ProcIdentity {
+            deployment: 2,
+            scope: 1,
+            generation: 1,
+        },
+        epoch: 1,
+        token: Some(0xdead),
+    });
+    m.take(Input::ConnectProc { proc_id: 20 });
+    outputs(&mut m);
+
+    // Deployment 2 asking for 20 bytes fits its unlimited quota, but exceeds the 150-byte GPU room.
+    let err = allocate(&mut m, 20, 0, 20, 20).expect_err("past device room");
+    assert_eq!(
+        err,
+        vec![Output::Refused {
+            reason: Refusal::DeviceExceeded
+        }]
+    );
+
+    // Asking for 10 fits initially, but if the allocator observes 15 bytes it is refused with
+    // `DeviceExceeded` and its storage is released.
+    let err = allocate(&mut m, 20, 0, 10, 15).expect_err("observed past device room");
+    assert!(matches!(
+        err.as_slice(),
+        [
+            Output::Refused {
+                reason: Refusal::DeviceExceeded
+            },
+            Output::Release(_)
+        ]
+    ));
+    assert_eq!(m.device(0).usage(), Some(140));
+
+    // Quota is checked before device room: deployment 1 asking for 10 bytes exceeds both its
+    // 100-byte quota and (if larger) the GPU room, and gets `QuotaExceeded`.
+    let err = allocate(&mut m, 10, 0, 20, 20).expect_err("past quota and device");
+    assert_eq!(
+        err,
+        vec![Output::Refused {
+            reason: Refusal::QuotaExceeded
+        }]
+    );
+
+    // Transfer Server reservation past the remaining 10 bytes on GPU 0 fails with `DeviceExceeded`
+    // once deployment 1's quota allows it.
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: Some(100),
+        items: vec![(1, 50), (SHADOW_ITEM, 90)],
+    });
+    outputs(&mut m);
+    m.take(Input::TransferServerReserve {
+        gpu: 0,
+        items: vec![(2, 20)],
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::DeviceExceeded
+        }]
+    );
+    m.take(Input::TransferServerReserve {
+        gpu: 0,
+        items: vec![(2, 10)],
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Done(Done::Reserved {
+            gpu: 0,
+            deployment: None
+        })]
+    );
+    let dev = m.device(0);
+    assert_eq!(dev.room, Some(150));
+    assert_eq!(dev.storages, Some(0));
+    assert_eq!(dev.reservations, Some(140));
+    assert_eq!(dev.transfer, Some(10));
+    assert_eq!(dev.usage(), Some(150));
+}
+
+/// Restoring an offloaded tensor to a calibrated GPU enforces the whole-GPU room at both
+/// `Restore` (`MoveBegin`) and `Moved` (`Relocate`), and `image()`/`restore()` preserves
+/// calibrated rooms while rejecting tampered rooms.
+#[test]
+fn restore_and_image_preserve_calibrated_device_room() {
+    let mut m = claimed();
+    put_shared(&mut m, 0..1, 40);
+    m.take(Input::Offload {
+        head: 1,
+        epoch: 1,
+        host: HOST,
+        tag: 1,
+    });
+    let Some(Output::Move(mv)) = outputs(&mut m).pop() else {
+        panic!("offload move")
+    };
+    m.take(mv.done(40));
+    outputs(&mut m);
+
+    // Calibrate GPU 0 to 50 bytes and hold 20 shadow bytes: restoring 40 bytes exceeds the 50-byte
+    // room even though deployment 1 has no quota limit.
+    m.take(Input::Calibrate { gpu: 0, bytes: 50 });
+    outputs(&mut m);
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: None,
+        items: vec![(SHADOW_ITEM, 20)],
+    });
+    outputs(&mut m);
+    m.take(Input::Restore {
+        head: 1,
+        epoch: 1,
+        tag: 2,
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::DeviceExceeded
+        }]
+    );
+
+    // Lower shadow to 10 bytes: Restore admits 40 bytes, then an observed target of 45 bytes is
+    // refused with `DeviceExceeded` and freed.
+    m.take(Input::Reserve {
+        proc_id: 10,
+        gpu: 0,
+        limit: None,
+        items: vec![(SHADOW_ITEM, 10)],
+    });
+    outputs(&mut m);
+    m.take(Input::Restore {
+        head: 1,
+        epoch: 1,
+        tag: 3,
+    });
+    let Some(Output::Move(mv)) = outputs(&mut m).pop() else {
+        panic!("restore move")
+    };
+    m.take(mv.done(45));
+    assert!(matches!(
+        outputs(&mut m).as_slice(),
+        [
+            Output::Refused {
+                reason: Refusal::DeviceExceeded
+            },
+            Output::Release(_)
+        ]
+    ));
+
+    // Image round-trip preserves `device_room`, and tampered images are rejected.
+    let img = m.image();
+    assert_eq!(img.device_room, vec![(0, 50)]);
+    let restored = DeviceStorage::restore(img).expect("valid image");
+    assert_eq!(restored.device(0).room, Some(50));
+
+    let mut non_gpu = m.image();
+    non_gpu.device_room.push((HOST, 100));
+    assert!(DeviceStorage::restore(non_gpu).is_none());
+
+    let mut dup_gpu = m.image();
+    dup_gpu.device_room.push((0, 50));
+    assert!(DeviceStorage::restore(dup_gpu).is_none());
+
+    let mut too_small = m.image();
+    too_small.device_room = vec![(0, 5)];
+    assert!(DeviceStorage::restore(too_small).is_none());
+}
