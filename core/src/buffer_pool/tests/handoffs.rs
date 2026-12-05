@@ -460,6 +460,60 @@ fn owners_whose_blocks_a_session_reads_in_place_are_not_listed() {
     );
 }
 
+/// A target of another parallel configuration on the same GPUs (a TP2 group on two of a TP4
+/// group's GPUs, or one group over the GPUs of two) names its device memory by another list of
+/// the same devices: `Owners` lists it the running owners of every group whose devices its own
+/// group shares, and none of a group on other devices.
+#[test]
+fn a_target_of_another_parallel_configuration_is_listed_the_owners_on_its_devices() {
+    let mut fixture = Fixture::new();
+    fixture.attach(2, PREFILL);
+    fixture.allocate(2, 0, 2);
+    assert_eq!(
+        fixture.commit(2, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+
+    // The serving session's groups address the memories named `prefill` and `decode`; the
+    // target's one group addresses both devices, under a name of its own. The fixture's four
+    // memories keep their numbers.
+    let mut reserved = Memories::one(0) | Memories::one(1) | PART | OTHER_PART;
+    let across = fixture
+        .pool
+        .number_memory(("prefill,decode".to_owned(), None), &mut reserved);
+    let elsewhere = fixture
+        .pool
+        .number_memory(("other,devices".to_owned(), None), &mut reserved);
+    let regions = vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]];
+    fixture.pool.open(
+        2,
+        2,
+        false,
+        laid_out([9; 32]),
+        vec![(GroupId(0), group(across, 1, regions.clone(), PART))],
+    );
+    let id = fixture.submit((2, 0), Request::Owners);
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Owners {
+            runs: vec![(SERVING, OwnerId(2), KV, 0, 1)]
+        })
+    );
+
+    fixture.pool.open(
+        3,
+        3,
+        false,
+        laid_out([9; 32]),
+        vec![(GroupId(0), group(elsewhere, 1, regions, PART))],
+    );
+    let id = fixture.submit((3, 0), Request::Owners);
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Owners { runs: Vec::new() })
+    );
+}
+
 #[test]
 fn a_borrow_holds_the_lent_blocks_until_its_peer_releases_them() {
     let mut fixture = Fixture::new();

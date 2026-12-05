@@ -3,8 +3,9 @@
 //! serves, so that each request's move at the switch carries only its tail and its recurrent
 //! state.
 //!
-//! The pool lists the predecessor's running owners whose committed blocks this session cannot
-//! read in place (`Request::Owners`: another region, or another representation of the class).
+//! The pool lists the predecessor's running owners on the devices this session's groups address
+//! whose committed blocks this session cannot read in place (`Request::Owners`: another parallel
+//! configuration, another region, or another representation of the class).
 //! For each, the scheduler attaches a holder owner on one of its groups and imports the listed
 //! positions of every appended class from the running owner (`Request::Import` of a lender that
 //! holds no lend): the copy manifest converts them, and the pool holds the blocks it reads until

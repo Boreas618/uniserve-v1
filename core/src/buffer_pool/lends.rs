@@ -42,7 +42,7 @@ use crate::storage::{
 };
 
 use super::pages::{Continuation, Effect};
-use super::util::{bytes32_eq, clone_lender, sat_add_u32, sat_add_u64, str_eq};
+use super::util::{bytes32_eq, clone_lender, devices_meet, sat_add_u32, sat_add_u64, str_eq};
 use super::{
     BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Held, QueueId, Taken, Target, Validity,
 };
@@ -776,9 +776,10 @@ impl BufferPool {
     }
 
     /// See [`crate::storage::Request::Owners`]: the owners of the other sessions whose groups
-    /// address a device memory one of `client`'s groups addresses, whose blocks no group of
-    /// `client` reads in place ([`Self::reads_in_place`]), neither lent nor importing, each run
-    /// of consecutive positions of a class it holds shared blocks at.
+    /// address a device memory that shares a device with a memory one of `client`'s groups
+    /// addresses ([`devices_meet`]), whose blocks no group of `client` reads in place
+    /// ([`Self::reads_in_place`]), neither lent nor importing, each run of consecutive positions
+    /// of a class it holds shared blocks at.
     pub(crate) fn owners_of(&self, client: ClientId) -> (res: Completion)
         requires
             self.inv(),
@@ -801,6 +802,38 @@ impl BufferPool {
             gi = gi + 1;
         }
 
+        // The device memories that share a device with one of those, a bit each: a target of
+        // another parallel configuration on the same GPUs names its memory by another list of
+        // the same devices. A host part shares no device.
+        let mut reached: u64 = 0;
+        let mut j: usize = 0;
+        while j < self.memories.len() && j < 64
+            invariant
+                0 <= j <= self.memories@.len(),
+            decreases self.memories@.len() - j,
+        {
+            if self.memories[j].1.is_none() {
+                let mut i: usize = 0;
+                while i < self.memories.len() && i < 64
+                    invariant
+                        0 <= i <= self.memories@.len(),
+                        j < self.memories@.len(),
+                        j < 64,
+                    decreases self.memories@.len() - i,
+                {
+                    let asked = (memories >> (i as u64)) & 1u64 == 1u64;
+                    if asked && self.memories[i].1.is_none()
+                        && devices_meet(self.memories[i].0.as_str(), self.memories[j].0.as_str())
+                    {
+                        reached = reached | (1u64 << (j as u64));
+                        break;
+                    }
+                    i = i + 1;
+                }
+            }
+            j = j + 1;
+        }
+
         let mut runs: Vec<(u32, OwnerId, u8, u32, u32)> = Vec::new();
         let mut oi: usize = 0;
         while oi < self.owners.len()
@@ -814,7 +847,7 @@ impl BufferPool {
             let addressed = match self.groups_find(session, found.group) {
                 Some(g) => {
                     let memory = self.groups.val_at(g).memory;
-                    memory < 64 && (memories & (1u64 << memory)) != 0
+                    memory < 64 && (reached & (1u64 << memory)) != 0
                 }
                 None => false,
             };

@@ -929,8 +929,9 @@ pub enum Request {
         arena: u32,
     },
     /// The owners an `Import` may read while they run: those of the pool's other sessions whose
-    /// groups address a device memory one of the asking session's groups addresses, neither lent
-    /// nor importing, with the blocks they hold shared (`Completion::Owners`). A shared block is
+    /// groups address a device memory sharing a device with a memory one of the asking session's
+    /// groups addresses (a target of another parallel configuration on the same GPUs names its
+    /// memory by another list of those devices), neither lent nor importing, with the blocks they hold shared (`Completion::Owners`). A shared block is
     /// committed and keeps its bytes, so an update's target copies a running request's committed
     /// blocks into its own representation while the request still runs on its predecessor. An
     /// owner whose blocks a group of the asking session reads in place (the same memory, every
