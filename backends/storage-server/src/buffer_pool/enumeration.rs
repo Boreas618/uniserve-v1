@@ -26,7 +26,8 @@ use storage::runtime::{
     Stamps, VERSIONS,
 };
 
-use super::replay::{Held, SessionNames, apply, copies_asked, stated_input};
+use super::log::{Held, apply};
+use super::replay::{SessionNames, copies_asked, stated_input};
 use super::trace::Input;
 use super::{BufferPool, Class, Memories};
 use hlse_core::{Machine, harness};

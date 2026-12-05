@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use hlse_core::Machine;
 use hlse_core::machine::{Backend, run};
 use serde::{Deserialize, Serialize};
-use storage::protocol::{BufferPoolListing, ErrorKind, Holding, Key, Lent, RetainedWeights, Segment};
+use storage::protocol::{
+    BufferPoolListing, ErrorKind, Holding, Key, Lent, RetainedWeights, Segment,
+};
 use storage::runtime::{
     Cause, Completion, FIXED_SINCE, GroupId, Open, Opened, OwnerId, Registers, Request, RequestId,
     VERSIONS,
@@ -19,6 +21,7 @@ use storage::runtime::{
 use storage::{Interest, QueueDescriptors, QueuePair, Signals};
 
 use super::super::{PoolTask, Session};
+use crate::buffer_pool::log::Log;
 use crate::buffer_pool::outstanding::Outstanding;
 use crate::buffer_pool::serde_image::{PoolOwned, PoolRef};
 use crate::buffer_pool::trace::Input;
@@ -279,18 +282,25 @@ fn unstated_version() -> u32 {
     16
 }
 
-/// What sees one pool's inputs: its trace when built with the `verification` feature, or a
-/// zero-sized no-op stub in production builds.
-#[cfg(feature = "verification")]
+/// What sees one pool's inputs at the thread's entry into the pool: the pool's log while an exec
+/// carries the pool to a successor (`crate::buffer_pool::log`), and, in a build with the
+/// `verification` feature, its trace.
 struct Watch {
+    /// The inputs since the snapshot an exec's successor restores, from the snapshot to the
+    /// boundary ([`Deployment::snapshot`], [`Deployment::close_log`]).
+    log: Option<Log>,
+    /// A log that could not record an input: the boundary cannot be placed on it.
+    log_failed: bool,
+    #[cfg(feature = "verification")]
     trace: Option<Trace>,
 }
 
-#[cfg(feature = "verification")]
 impl Watch {
-    /// The watch of the pool of `deployment`: a trace in `trace`, from the
-    /// pool's image on. A trace that cannot be started is logged and left out.
+    /// The watch of the pool of `deployment`: no log, and a trace in `trace`, from the pool's
+    /// image on, when the build records traces. A trace that cannot be started is logged and left
+    /// out.
     fn new(deployment: &str, pool: &BufferPool, trace: Option<&Path>) -> Self {
+        #[cfg(feature = "verification")]
         let trace = trace.and_then(|directory| match Trace::start(directory, deployment, pool) {
             Ok(trace) => Some(trace),
             Err(error) => {
@@ -298,27 +308,67 @@ impl Watch {
                 None
             }
         });
-        Self { trace }
+        #[cfg(not(feature = "verification"))]
+        if let Some(directory) = trace {
+            let _ = pool;
+            tracing::warn!(
+                deployment,
+                path = %directory.display(),
+                "buffer_pool_trace is configured, but this build omits the `verification` feature; trace recording is disabled"
+            );
+        }
+        Self {
+            log: None,
+            log_failed: false,
+            #[cfg(feature = "verification")]
+            trace,
+        }
+    }
+
+    /// Whether anything records the pool's inputs.
+    fn watching(&self) -> bool {
+        #[cfg(feature = "verification")]
+        if self.trace.is_some() {
+            return true;
+        }
+        self.log.is_some()
     }
 
     /// The pool's holdings were read for the cluster directory: the trace marks where, among
     /// its inputs, the node's report states the pool.
+    #[cfg_attr(
+        not(feature = "verification"),
+        expect(clippy::unused_self, reason = "only a trace marks reports")
+    )]
     fn reported(&mut self, deployment: &str) {
-        let Some(trace) = &mut self.trace else {
-            return;
-        };
-        if let Err(error) = trace.reported() {
+        #[cfg(feature = "verification")]
+        if let Some(trace) = &mut self.trace
+            && let Err(error) = trace.reported()
+        {
             self.stop(deployment, &error);
         }
+        #[cfg(not(feature = "verification"))]
+        let _ = deployment;
     }
 
-    /// The pool acted on an input: the trace records it. `input` is made only while the pool is
-    /// traced.
+    /// The pool acted on an input: the log and the trace record it. `input` is made only while
+    /// something records the pool's inputs.
     fn acted(&mut self, deployment: &str, input: impl FnOnce() -> Input) {
-        let Some(trace) = &mut self.trace else {
+        if !self.watching() {
             return;
-        };
-        if let Err(error) = trace.record(&input()) {
+        }
+        let input = input();
+        if let Some(log) = &mut self.log
+            && let Err(error) = log.record(&input)
+        {
+            tracing::error!(deployment, %error, "the buffer pool's log cannot record an input; no exec boundary is placed on it");
+            self.log = None;
+            self.log_failed = true;
+        }
+        #[cfg(feature = "verification")]
+        if let Some(trace) = &mut self.trace
+            && let Err(error) = trace.record(&input)
+        {
             self.stop(deployment, &error);
         }
     }
@@ -328,21 +378,38 @@ impl Watch {
     fn ticked(&mut self, deployment: &str, now: u64, late: bool) {
         if late {
             self.acted(deployment, || Input::Tick(now));
-        } else if let Some(trace) = &mut self.trace {
+            return;
+        }
+        if let Some(log) = &mut self.log {
+            log.clock(now);
+        }
+        #[cfg(feature = "verification")]
+        if let Some(trace) = &mut self.trace {
             trace.clock(now);
         }
     }
 
     /// The trace keeps the completions the pool produced.
+    #[cfg_attr(
+        not(feature = "verification"),
+        expect(clippy::unused_self, reason = "only a trace keeps completions")
+    )]
     fn completed(&mut self, deployment: &str, produced: &[(QueueId, RequestId, Completion)]) {
-        let written = self.trace.as_mut().map(|trace| trace.completed(produced));
-        if let Some(Err(error)) = written {
+        #[cfg(feature = "verification")]
+        if let Some(Err(error)) = self.trace.as_mut().map(|trace| trace.completed(produced)) {
             self.stop(deployment, &error);
         }
+        #[cfg(not(feature = "verification"))]
+        let _ = (deployment, produced);
     }
 
     /// The trace keeps a task the pool passed to whoever runs it.
+    #[cfg_attr(
+        not(feature = "verification"),
+        expect(clippy::unused_self, reason = "only a trace keeps started tasks")
+    )]
     fn started(&mut self, deployment: &str, task: (QueueId, RequestId)) {
+        #[cfg(feature = "verification")]
         if let Some(Err(error)) = self
             .trace
             .as_mut()
@@ -350,55 +417,30 @@ impl Watch {
         {
             self.stop(deployment, &error);
         }
+        #[cfg(not(feature = "verification"))]
+        let _ = (deployment, task);
     }
 
     /// The trace writes out what it buffers.
+    #[cfg_attr(
+        not(feature = "verification"),
+        expect(clippy::unused_self, reason = "only a trace buffers")
+    )]
     fn flush(&mut self, deployment: &str) {
+        #[cfg(feature = "verification")]
         if let Some(Err(error)) = self.trace.as_mut().map(Trace::flush) {
             self.stop(deployment, &error);
         }
+        #[cfg(not(feature = "verification"))]
+        let _ = deployment;
     }
 
     /// The trace failed: it records no more, and the pool goes on.
+    #[cfg(feature = "verification")]
     fn stop(&mut self, deployment: &str, error: &io::Error) {
         tracing::error!(deployment, %error, "the buffer pool's trace failed; it records no more");
         self.trace = None;
     }
-}
-
-#[cfg(not(feature = "verification"))]
-struct Watch;
-
-#[cfg(not(feature = "verification"))]
-impl Watch {
-    fn new(deployment: &str, _pool: &BufferPool, trace: Option<&Path>) -> Self {
-        if let Some(directory) = trace {
-            tracing::warn!(
-                deployment,
-                path = %directory.display(),
-                "buffer_pool_trace is configured, but this build omits the `verification` feature; trace recording is disabled"
-            );
-        }
-        Self
-    }
-
-    #[inline(always)]
-    fn reported(&mut self, _deployment: &str) {}
-
-    #[inline(always)]
-    fn acted(&mut self, _deployment: &str, _input: impl FnOnce() -> Input) {}
-
-    #[inline(always)]
-    fn ticked(&mut self, _deployment: &str, _now: u64, _late: bool) {}
-
-    #[inline(always)]
-    fn completed(&mut self, _deployment: &str, _produced: &[(QueueId, RequestId, Completion)]) {}
-
-    #[inline(always)]
-    fn started(&mut self, _deployment: &str, _task: (QueueId, RequestId)) {}
-
-    #[inline(always)]
-    fn flush(&mut self, _deployment: &str) {}
 }
 
 impl Deployment {
@@ -1041,6 +1083,47 @@ impl Deployment {
         self.watch.flush(deployment);
     }
 
+    /// The snapshot an exec's successor restores while this process goes on serving: the pool's
+    /// image, from which the pool's log records every input the thread acts on until the log is
+    /// closed at the boundary ([`Deployment::close_log`]). A snapshot taken again starts the log
+    /// again from it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the pool has no image ([`BufferPool::to_image`]).
+    pub(super) fn snapshot(&mut self) -> io::Result<Vec<u8>> {
+        let image =
+            crate::buffer_pool::serde_image::to_vec(&self.pool).map_err(io::Error::other)?;
+        self.watch.log = Some(Log::start(&self.pool));
+        self.watch.log_failed = false;
+        Ok(image)
+    }
+
+    /// The inputs the pool's log recorded since the snapshot or the last batch taken; empty while
+    /// no snapshot started a log.
+    pub(super) fn take_log(&mut self) -> Vec<u8> {
+        self.watch.log.as_mut().map(Log::take).unwrap_or_default()
+    }
+
+    /// Closes the pool's log at the boundary: the inputs since the last batch taken, the tick the
+    /// pool was told last among them ([`Log::close`]). The pool is recorded no more.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no snapshot started a log, or the log could not record an input.
+    pub(super) fn close_log(&mut self, deployment: &str) -> io::Result<Vec<u8>> {
+        let failed = std::mem::take(&mut self.watch.log_failed);
+        match self.watch.log.take() {
+            Some(log) => log.close(),
+            None if failed => Err(io::Error::other(format!(
+                "the log of {deployment}'s buffer pool failed to record an input"
+            ))),
+            None => Err(io::Error::other(format!(
+                "no snapshot of {deployment}'s buffer pool started a log"
+            ))),
+        }
+    }
+
     /// Bounds the tasks this deployment's pool starts from now on ([`BufferPool::set_deadlines`]).
     pub(super) fn set_deadlines(&mut self, transfer: Duration, put: Duration) {
         self.pool.set_deadlines(transfer, put);
@@ -1580,8 +1663,7 @@ impl Deployment {
     pub(super) fn revoked(&mut self, deployment: &str, revoke: Revoke) {
         let (peer, lend) = (revoke.peer(), revoke.lend());
         self.pool.revoked(revoke.revoked());
-        self.watch
-            .acted(deployment, || Input::Revoked(peer, lend));
+        self.watch.acted(deployment, || Input::Revoked(peer, lend));
     }
 
     /// Borrows the blocks of `session`'s owner `owner` for `peer` ([`BufferPool::borrow`]).
@@ -1674,7 +1756,12 @@ impl Deployment {
                 version: served.version,
             });
         }
-        Ok((deployment.to_owned(), PoolRef(&self.pool), self.next, queues))
+        Ok((
+            deployment.to_owned(),
+            PoolRef(&self.pool),
+            self.next,
+            queues,
+        ))
     }
 
     /// Reconstructs a deployment's pool and queue pairs from a predecessor's exec handoff.

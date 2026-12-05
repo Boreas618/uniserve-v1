@@ -70,6 +70,7 @@ pub(crate) mod serde_image {
 }
 #[cfg(feature = "verification")]
 pub mod enumeration;
+pub(crate) mod log;
 pub(crate) mod outstanding;
 #[cfg(feature = "verification")]
 pub mod plane;
