@@ -27,9 +27,9 @@ use crate::error::{Error, Result};
 use crate::protocol::{
     Claim, Claimant, ClientMessage, Event, Extent, Hello, Item, Key, KvProgram, Lent, Link,
     Listing, Location, Mode, PeerSecret, Priority, ProgramRecord, ProgramStart, Quota, RESPONSE,
-    Refusal, Registration, Request, Response, RetainedWeights, Role, Scope, Segment, ServerMessage,
-    Span, StorageRecord, TaskStatus, TensorRecord, Tensors, Throttle, UnitLayout, UnitRun, Usage,
-    VERSIONS, Welcome,
+    Refusal, Registration, Request, Response, RetainedWeights, Role, Rounds, Scope, Segment,
+    ServerMessage, Span, StorageRecord, TaskStatus, TensorRecord, Tensors, Throttle, UnitLayout,
+    UnitRun, Usage, VERSIONS, Welcome,
 };
 use crate::queue::QueueDescriptors;
 use crate::runtime::{Open, Opened};
@@ -567,18 +567,21 @@ impl Client {
         }
     }
 
-    /// See [`Request::Derive`]: derive `tensor` at `location` from the tensors `spans` copy.
-    /// Blocks until every copy landed and the tensor is published; returns its storage's size.
+    /// See [`Request::Derive`]: derive `tensors` at `location` from the tensors `spans` copy,
+    /// in `rounds` over the spans. Blocks until every copy landed and the tensors are published;
+    /// returns the size of their storages in all.
     pub fn derive(
         &mut self,
         location: Location,
-        tensor: TensorRecord,
+        tensors: Vec<TensorRecord>,
         spans: Vec<Span>,
+        rounds: Rounds,
     ) -> Result<u64> {
         let request = Request::Derive {
             location,
-            tensor,
+            tensors,
             spans,
+            rounds,
         };
         match self.request(&request, &[])?.0 {
             Response::Derived { bytes } => Ok(bytes),

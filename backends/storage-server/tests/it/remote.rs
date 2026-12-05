@@ -1166,7 +1166,12 @@ mod device {
             bytes as u64,
         );
         let observed = destination_worker
-            .derive(target, derived, vec![read])
+            .derive(
+                target,
+                vec![derived],
+                vec![read],
+                ::storage::protocol::Rounds::default(),
+            )
             .unwrap();
         assert!(observed >= bytes as u64, "{observed}");
         let (held, access) = mapped(&mut destination_worker, key(9), target);

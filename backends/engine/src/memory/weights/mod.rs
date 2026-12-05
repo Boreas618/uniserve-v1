@@ -358,10 +358,11 @@ impl WeightStore {
         Ok(Some(self.converter.get_or_init(|| Arc::new(converter))))
     }
 
-    /// Has the Storage Server derive `tensor` of `bytes` bytes on the store's GPU from the copies
-    /// `spans` ([`storage::Client::derive`]), doing `what`. A refusal for want of the GPU's quota
-    /// asks the store's [`RoomAsk`] for the tensor's bytes, and the derivation is asked again,
-    /// as a publication the quota refuses is ([`Self::allocate`]). Returns the bytes derived.
+    /// Has the Storage Server derive `tensors` on the store's GPU from the copies `spans`, in
+    /// `rounds` over them ([`storage::Client::derive`]), doing `what`: all of them are published
+    /// once every copy landed, or none. A refusal for want of the GPU's quota asks the store's
+    /// [`RoomAsk`] for the tensors' bytes, and the derivation is asked again, as a publication
+    /// the quota refuses is ([`Self::allocate`]). Returns the bytes derived.
     ///
     /// # Errors
     ///
@@ -369,13 +370,14 @@ impl WeightStore {
     pub(crate) fn derive_within_room(
         &self,
         what: &str,
-        tensor: TensorRecord,
-        spans: Vec<storage::protocol::Span>,
+        tensors: Vec<TensorRecord>,
+        (spans, rounds): (Vec<storage::protocol::Span>, storage::protocol::Rounds),
     ) -> Result<u64> {
         let location = Location::Device { gpu: self.gpu };
-        let bytes = tensor.bytes;
-        let derive =
-            |client: &mut storage::Client| client.derive(location, tensor.clone(), spans.clone());
+        let bytes: u64 = tensors.iter().map(|tensor| tensor.bytes).sum();
+        let derive = |client: &mut storage::Client| {
+            client.derive(location, tensors.clone(), spans.clone(), rounds.clone())
+        };
         // The derived storage counts on the GPU's quota as an allocation does, against the
         // remaining load the store planned ([`Self::ask_room`]).
         let consume = || {

@@ -14,8 +14,7 @@
 //!   weights that move, and an epoch whose weights did not change computes none;
 //! - copied: every byte of the weight comes from copies of source chunks, which the Storage
 //!   Server performs into storage it creates for the weight and publishes, read-only, under the
-//!   weight's record only once every copy landed ([`storage::Client::derive`]); the load then
-//!   maps it as any retained weight;
+//!   weight's record only once every copy landed; the load then maps it as any retained weight;
 //! - converted: the weight is an encoding of regions some sources hold in another encoding (its
 //!   partition cuts through their matrices), or holds padding: the rank stages the source bytes
 //!   it reads on its GPU and gathers the weight from them ([`converted`]), publishing it once
@@ -25,6 +24,11 @@
 //!   as it would without a source, or computes a computed weight again (one the model computes
 //!   at its open, which an epoch of another layout may not have computed), and the rank states
 //!   how many and how many bytes, naming each weight it reads.
+//!
+//! The rank derives every copied weight and every conversion's staging in one request
+//! ([`storage::Client::derive`]): the Storage Server runs their copies as one task in the rounds
+//! of the manifest, in which each GPU sends to one GPU and receives from one, and publishes all
+//! of them once every copy landed, or none.
 //!
 //! Nothing else falls back to the checkpoint: a derivation the server refuses, or a conversion
 //! that fails, fails the rank's load with its first error.
@@ -42,7 +46,7 @@ use std::os::unix::fs::FileExt as _;
 use nn::WeightKey;
 use platform::{Event, EventFlags};
 use storage::manifest::{Epoch, Manifest, Rank, Reason, Request, Space};
-use storage::protocol::{Region, Sharing, Span};
+use storage::protocol::{Region, Rounds, Sharing, Span, TensorRecord};
 use storage::{Key, Location, Mode};
 
 use super::client::byte_tensor;
@@ -185,8 +189,8 @@ pub(crate) fn derive(
         links: sources.links,
         ends: sources.ends,
         task_ns: sources.task_ns,
-        pools: Vec::new(),
-        rows: Vec::new(),
+        pools: sources.pools,
+        rows: sources.rows,
     };
     let plan = Manifest::compute(&request).map_err(|error| {
         Error::Invalid(format!("computing the weights' copy manifest: {error}"))
@@ -290,33 +294,49 @@ pub(crate) fn derive(
         conversions
     };
 
-    // Each derivable weight's spans, by the record its destination names.
+    // The derivable weights' spans, each with the round of its copy, by the record its
+    // destination names: the manifest's rounds do not decrease along its spans, so the kept
+    // spans keep the order of their rounds.
     let index: BTreeMap<Key, usize> = targets
         .iter()
         .enumerate()
         .map(|(position, (_, record, _))| (*record, position))
         .collect();
-    let mut spans: BTreeMap<usize, Vec<Span>> = BTreeMap::new();
-    for span in plan.bind(&request, &request.source).spans() {
-        let (_, span) =
-            span.map_err(|error| Error::Invalid(format!("binding the weights' copies: {error}")))?;
+    let mut derived: BTreeSet<usize> = BTreeSet::new();
+    let mut spans: Vec<(u32, Span)> = Vec::new();
+    for spanned in plan.bind(&request, &request.source).spans() {
+        let (round, span) = spanned
+            .map_err(|error| Error::Invalid(format!("binding the weights' copies: {error}")))?;
         if let Region::Tensor { key, .. } = &span.destination
             && let Some(&position) = index.get(key)
             && derivable[position]
         {
-            spans.entry(position).or_default().push(span);
+            derived.insert(position);
+            spans.push((round, span));
         }
     }
+    // Each conversion's staging, read in the round after the manifest's last: its reads compose
+    // source ranges the manifest's copies into staging spaces state, which the rounds do not
+    // schedule.
+    let here = Location::Device { gpu };
+    let after = spans.last().map_or(0, |(round, _)| round + 1);
+    let stagings: Vec<(Key, TensorRecord, Vec<Span>)> = conversions
+        .iter()
+        .map(|weight| {
+            let record = targets[weight.storage as usize].1;
+            staging(weight, record, here)
+        })
+        .collect();
+    spans.extend(
+        stagings
+            .iter()
+            .flat_map(|(_, _, reads)| reads.iter().map(|read| (after, read.clone()))),
+    );
 
     // The rank's epoch retains every source record its copies read, at the source's location.
     let mut read: BTreeMap<Location, BTreeSet<Key>> = BTreeMap::new();
-    let sources = spans.values().flatten().map(|span| &span.source).chain(
-        conversions
-            .iter()
-            .flat_map(|weight| weight.reads.iter().map(|read| &read.source)),
-    );
-    for source in sources {
-        if let Region::Tensor { key, at: Some(at) } = *source {
+    for (_, span) in &spans {
+        if let Region::Tensor { key, at: Some(at) } = span.source {
             read.entry(at).or_default().insert(key);
         }
     }
@@ -347,36 +367,56 @@ pub(crate) fn derive(
         client.record_retained_at(keys.iter().copied(), *at);
     }
 
-    for (position, spans) in spans {
-        let (key, record, storage) = &targets[position];
-        let length = storage.layout.bytes;
-        let tensor = byte_tensor(
-            *record,
-            format!("weight-{}", record.hex()),
-            0,
-            length,
-            Sharing::Shared,
-        );
+    // Every derivable weight and every conversion's staging in one derivation: one task of
+    // rounds on the Storage Server's Transfer Server, which publishes all of them once every
+    // copy landed, or none.
+    let tensors: Vec<TensorRecord> = derived
+        .iter()
+        .map(|position| {
+            let (_, record, storage) = &targets[*position];
+            byte_tensor(
+                *record,
+                format!("weight-{}", record.hex()),
+                0,
+                storage.layout.bytes,
+                Sharing::Shared,
+            )
+        })
+        .chain(stagings.iter().map(|(_, tensor, _)| tensor.clone()))
+        .collect();
+    if !tensors.is_empty() {
+        let rounds: Rounds = spans.iter().map(|(round, _)| *round).collect();
+        let spans: Vec<Span> = spans.into_iter().map(|(_, span)| span).collect();
         // A derivation the GPU's quota refuses asks the serving epoch for room, as a publication
         // of the load does.
         store
             .derive_within_room(
-                "deriving a weight from another epoch's copies",
-                tensor,
-                spans,
+                "deriving the rank's weights from another epoch's copies",
+                tensors,
+                (spans.clone(), rounds),
             )
             .map_err(|error| {
-                Error::Invalid(format!("deriving {key}: {}", crate::error::report(&error)))
+                Error::Invalid(format!(
+                    "deriving {} weights and {} conversion stagings: {}; their sources: {}",
+                    derived.len(),
+                    stagings.len(),
+                    crate::error::report(&error),
+                    held(store, &spans)
+                ))
             })?;
+    }
+    for position in &derived {
+        let (_, record, storage) = &targets[*position];
         outcome.derived += 1;
-        outcome.bytes += length;
-        store.note_derived(length);
+        outcome.bytes += storage.layout.bytes;
+        store.note_derived(storage.layout.bytes);
         client.record_retained([*record]);
     }
-    for weight in &conversions {
+    for (weight, (staging, ..)) in conversions.iter().zip(&stagings) {
+        store.client().record_retained([*staging]);
         let (key, record, storage) = &targets[weight.storage as usize];
         let length = storage.layout.bytes;
-        convert(store, weight, *record, length, key).map_err(|error| {
+        convert(store, weight, (*staging, *record), length, key).map_err(|error| {
             Error::Invalid(format!(
                 "converting {key} between layouts: {}",
                 crate::error::report(&error)
@@ -405,27 +445,14 @@ pub(crate) fn derive(
     Ok(outcome)
 }
 
-/// Gives the weight `key` (retained under `record`, `length` bytes) on the store's GPU by the
-/// conversion `weight`: the Storage Server derives its staging, the encoded copies of the source
-/// ranges it reads, and one gather of runs writes the weight from the staging on the store's
-/// stream before it is published.
-///
-/// The order: the staging is readable once every copy into it landed (a derivation publishes
-/// nothing before); the gather's completion is a point recorded on the stream behind it and
-/// observed before the weight is put read-only and before the staging's retention ends, so no
-/// reader maps partial bytes and no copy reads a staging the server frees.
-fn convert(
-    store: &WeightStore,
+/// The staging of the conversion `weight` of the weight retained under `record`: the key it is
+/// retained under on the rank's GPU `here`, its tensor and the copies of the encoded source
+/// ranges it holds.
+fn staging(
     weight: &converted::Converted,
     record: Key,
-    length: u64,
-    key: &WeightKey,
-) -> Result<()> {
-    let converter = store.converter()?.ok_or_else(|| {
-        Error::Invariant("a conversion was planned on a store that compiles no kernel".into())
-    })?;
-    let here = Location::Device { gpu: store.gpu() };
-
+    here: Location,
+) -> (Key, TensorRecord, Vec<Span>) {
     // The staging: a record of the rank's epoch on its GPU, named by the weight it gives.
     let mut digest = storage::key::Digest::new(b"hlse/conversion-staging");
     digest.bytes(&record.0);
@@ -454,48 +481,66 @@ fn convert(
         weight.staging,
         Sharing::Shared,
     );
-    if let Err(error) = store.derive_within_room(
-        "staging a weight's conversion between layouts",
-        tensor,
-        spans,
-    ) {
-        // What the server holds of the staging's sources, beside the refusal: whether each is
-        // listed, read-only, and retained by this rank's epoch.
-        let listing = store
-            .client()
-            .call("listing a refused staging's sources", |client| {
-                client.list()
-            });
-        let held: Vec<String> = weight
-            .reads
-            .iter()
-            .map(|read| match (&read.source, &listing) {
-                (Region::Tensor { key, at }, Ok(listing)) => {
-                    let found = listing
-                        .tensors
-                        .iter()
-                        .find(|tensor| tensor.key == *key && Some(tensor.location) == *at);
-                    match found {
-                        Some(tensor) => format!(
-                            "{} at {at:?}: {:?}, retained by {:?}",
-                            key.hex(),
-                            tensor.access,
-                            tensor.retainers
-                        ),
-                        None => format!("{} at {at:?}: not listed", key.hex()),
-                    }
-                }
-                (source, _) => format!("{source:?}"),
-            })
-            .collect();
-        return Err(Error::Invalid(format!(
-            "{}; its sources: {}",
-            crate::error::report(&error),
-            held.join("; ")
-        )));
-    }
-    store.client().record_retained([staging]);
+    (staging, tensor, spans)
+}
 
+/// What the server holds of the local sources `spans` read, for a refused derivation's error:
+/// whether each is listed, read-only, and retained by this rank's epoch.
+fn held(store: &WeightStore, spans: &[Span]) -> String {
+    let listing = store
+        .client()
+        .call("listing a refused derivation's sources", |client| {
+            client.list()
+        });
+    let sources: BTreeSet<(Key, Location)> = spans
+        .iter()
+        .filter_map(|span| match span.source {
+            Region::Tensor { key, at: Some(at) } => Some((key, at)),
+            _ => None,
+        })
+        .collect();
+    let held: Vec<String> = sources
+        .iter()
+        .map(|(key, at)| match &listing {
+            Ok(listing) => {
+                let found = listing
+                    .tensors
+                    .iter()
+                    .find(|tensor| tensor.key == *key && tensor.location == *at);
+                match found {
+                    Some(tensor) => format!(
+                        "{} at {at:?}: {:?}, retained by {:?}",
+                        key.hex(),
+                        tensor.access,
+                        tensor.retainers
+                    ),
+                    None => format!("{} at {at:?}: not listed", key.hex()),
+                }
+            }
+            Err(error) => format!("{} at {at:?}: {error}", key.hex()),
+        })
+        .collect();
+    held.join("; ")
+}
+
+/// Gives the weight `key` (retained under `record`, `length` bytes) on the store's GPU by the
+/// conversion `weight` from its derived staging, retained under `staging`: one gather of runs
+/// writes the weight from the staging on the store's stream before it is published.
+///
+/// The order: the staging is readable once every copy into it landed (its derivation publishes
+/// nothing before); the gather's completion is a point recorded on the stream behind it and
+/// observed before the weight is put read-only and before the staging's retention ends, so no
+/// reader maps partial bytes and no copy reads a staging the server frees.
+fn convert(
+    store: &WeightStore,
+    weight: &converted::Converted,
+    (staging, record): (Key, Key),
+    length: u64,
+    key: &WeightKey,
+) -> Result<()> {
+    let converter = store.converter()?.ok_or_else(|| {
+        Error::Invariant("a conversion was planned on a store that compiles no kernel".into())
+    })?;
     let converted = store.with_record(staging, |source| {
         if source.bytes() < weight.staging {
             return Err(Error::Interface(format!(
@@ -515,7 +560,10 @@ fn convert(
         })
     })?;
     converted.ok_or_else(|| {
-        Error::Interface("the derived staging of a conversion is not retained".into())
+        Error::Interface(format!(
+            "the derived staging of {} is not retained",
+            record.hex()
+        ))
     })
 }
 

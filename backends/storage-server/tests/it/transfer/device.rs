@@ -5,8 +5,8 @@ use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 use ::storage::protocol::{
-    ErrorKind, Event, Link, LinkEnd, Location, Priority, Region, StorageRecord, TaskFailure,
-    TaskStatus, Throttle,
+    ErrorKind, Event, Link, LinkEnd, Location, Priority, Region, Rounds, StorageRecord,
+    TaskFailure, TaskStatus, Throttle,
 };
 use ::storage::{Claimant, Sharing};
 use platform::{
@@ -85,8 +85,9 @@ pub(crate) fn mapped(
 /// A worker derives a read-only tensor on one GPU from strided rows of a read-only tensor
 /// its epoch retains on another (the same GPU on a host with one): the tensor lies in
 /// storage of its own once every copy landed, holds the rows, and maps read-only like any
-/// published tensor. The key with a copy there already, and a source the worker's epoch
-/// does not retain, are refused.
+/// published tensor. Two tensors derived in one request, one per round, each hold their rows.
+/// The key with a copy there already, and a source the worker's epoch does not retain, are
+/// refused, and a request with such a key publishes none of its tensors.
 #[test]
 #[ignore = "requires a CUDA device"]
 fn a_derived_tensor_holds_its_rows_once_its_copies_landed() {
@@ -116,15 +117,60 @@ fn a_derived_tensor_holds_its_rows_once_its_copies_landed() {
 
     let (derived, spans) = derivation(source, target);
     let bytes = worker
-        .derive(target, derived.clone(), spans.clone())
+        .derive(
+            target,
+            vec![derived.clone()],
+            spans.clone(),
+            Rounds::default(),
+        )
         .unwrap();
     assert!(bytes >= derived.bytes, "{bytes}");
     let (held, access) = mapped(&mut worker, key(9), target);
     assert_eq!(access, Sharing::Shared);
     assert_eq!(held, [&contents[..256], &contents[1024..1280]].concat());
 
+    // Two more tensors of the same rows, the second's copy in the round after the first's.
+    let renamed = |number: u8| {
+        let mut tensor = derived.clone();
+        tensor.key = key(number);
+        let mut spans = spans.clone();
+        spans[0].destination = Region::Tensor {
+            key: key(number),
+            at: Some(target),
+        };
+        (tensor, spans)
+    };
+    let ((first, mut both), (second, later)) = (renamed(10), renamed(11));
+    both.extend(later);
+    let bytes = worker
+        .derive(target, vec![first, second], both, Rounds(vec![1]))
+        .unwrap();
+    assert!(bytes >= 2 * derived.bytes, "{bytes}");
+    for number in [10, 11] {
+        let (held, _) = mapped(&mut worker, key(number), target);
+        assert_eq!(held, [&contents[..256], &contents[1024..1280]].concat());
+    }
+
+    // A request beside a key with a copy there already publishes neither tensor.
+    let (fresh, mut fresh_spans) = renamed(12);
+    fresh_spans.extend(spans.clone());
+    assert!(
+        worker
+            .derive(
+                target,
+                vec![fresh, derived.clone()],
+                fresh_spans,
+                Rounds::default()
+            )
+            .is_err()
+    );
+    let (found, _) = worker
+        .get(vec![key(12)], ::storage::Mode::Read, vec![target])
+        .unwrap();
+    assert!(found.tensors.is_empty(), "{found:?}");
+
     // The key has a copy at the location now.
-    match worker.derive(target, derived.clone(), spans) {
+    match worker.derive(target, vec![derived.clone()], spans, Rounds::default()) {
         Err(::storage::Error::Server {
             kind: ErrorKind::Invalid,
             message,
@@ -145,7 +191,7 @@ fn a_derived_tensor_holds_its_rows_once_its_copies_landed() {
         key: key(8),
         at: Some(target),
     };
-    match worker.derive(target, elsewhere, unretained) {
+    match worker.derive(target, vec![elsewhere], unretained, Rounds::default()) {
         Err(::storage::Error::Server {
             kind: ErrorKind::Invalid,
             message,
@@ -207,7 +253,9 @@ fn a_server_without_a_calibration_derives_within_a_gpu() {
         gpu: gpu.uuid().unwrap().0,
     };
     let (derived, spans) = derivation(here, here);
-    worker.derive(here, derived, spans).unwrap();
+    worker
+        .derive(here, vec![derived], spans, Rounds::default())
+        .unwrap();
     let (held, _) = mapped(&mut worker, key(9), here);
     assert_eq!(held, [&contents[..256], &contents[1024..1280]].concat());
 }
