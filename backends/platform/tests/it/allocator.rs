@@ -126,7 +126,7 @@ fn a_freed_block_is_given_out_again_at_its_address_with_its_contents() {
     let mapped = allocator.mapped_bytes(PoolKind::Graph);
     // SAFETY: the block holds the bytes and outlives the fill, which the
     // stream runs in order before the block is freed below.
-    unsafe { platform::fill_u8(&at(address, 16), 0x5a, &stream).map(drop) }.unwrap();
+    unsafe { platform::fill_u8(&at(&first, 0, 16), 0x5a, &stream).map(drop) }.unwrap();
     stream.synchronize().unwrap();
 
     allocator.free(first);
@@ -144,15 +144,8 @@ fn a_freed_block_is_given_out_again_at_its_address_with_its_contents() {
     );
     // SAFETY: the block is mapped and idle; the host buffer is as long as the
     // copy.
-    unsafe {
-        platform::copy(
-            &locked(host.address(), 16),
-            &at(second.address(), 16),
-            &stream,
-        )
-        .map(drop)
-    }
-    .unwrap();
+    unsafe { platform::copy(&locked(&host, 0, 16), &at(&second, 0, 16), &stream).map(drop) }
+        .unwrap();
     stream.synchronize().unwrap();
     assert_eq!(read(&host), vec![0x5a; 16]);
 }
@@ -190,16 +183,20 @@ fn parts_lie_back_to_back_and_a_released_tail_leaves_the_budget() {
     assert_eq!(allocator.mapped_bytes(PoolKind::Resident), mapped);
     assert_eq!(budget.reserved(PoolKind::Resident), Some(mapped as u64));
 
-    // One write across the boundary of the first two parts reads back whole.
+    // The 16 bytes on each side of the boundary of the first two parts, each through its part's
+    // lease, read back what was written.
     let host = platform::PinnedBuffer::new(DEVICE, 32).unwrap();
-    let across = parts[1].address() - 16;
-    // SAFETY: the 32 bytes lie in the first two parts, which are mapped and outlive the fill and
-    // the copy, which the stream runs in order.
+    // SAFETY: each range lies in its part, which is mapped and outlives the fills and the
+    // copies, which the stream runs in order.
+    let (before, after) = unsafe { (at(&parts[0], part - 16, 16), at(&parts[1], 0, 16)) };
+    // SAFETY: as above, and the pinned buffer holds the 32 bytes the copies write.
     unsafe {
-        platform::fill_u8(&at(across, 32), 0x6b, &stream)
+        platform::fill_u8(&before, 0x6b, &stream).map(drop).unwrap();
+        platform::fill_u8(&after, 0x6b, &stream).map(drop).unwrap();
+        platform::copy(&locked(&host, 0, 16), &before, &stream)
             .map(drop)
             .unwrap();
-        platform::copy(&locked(host.address(), 32), &at(across, 32), &stream)
+        platform::copy(&locked(&host, 16, 16), &after, &stream)
             .map(drop)
             .unwrap();
     }
@@ -220,8 +217,7 @@ fn parts_lie_back_to_back_and_a_released_tail_leaves_the_budget() {
     allocator.restore().unwrap();
     assert_eq!(allocator.mapped_bytes(PoolKind::Resident), held);
     // SAFETY: as above, the first part is mapped again with its saved contents.
-    unsafe { platform::copy(&locked(host.address(), 16), &at(across, 16), &stream).map(drop) }
-        .unwrap();
+    unsafe { platform::copy(&locked(&host, 0, 16), &before, &stream).map(drop) }.unwrap();
     stream.synchronize().unwrap();
     assert_eq!(read(&host)[..16], [0x6b; 16]);
 
@@ -270,17 +266,10 @@ fn each_pool_has_its_own_range_and_a_block_exports_a_working_descriptor() {
     let host = platform::PinnedBuffer::new(DEVICE, 16).unwrap();
     // SAFETY: both mappings hold the bytes and outlive the copies, which the
     // stream runs in order.
-    unsafe { platform::fill_u8(&at(resident.address(), 16), 0x3c, &stream).map(drop) }.unwrap();
+    unsafe { platform::fill_u8(&at(&resident, 0, 16), 0x3c, &stream).map(drop) }.unwrap();
     // SAFETY: as above; the imported mapping addresses 16 mapped bytes.
-    unsafe {
-        platform::copy(
-            &locked(host.address(), 16),
-            &at(imported.address(), 16),
-            &stream,
-        )
-        .map(drop)
-    }
-    .unwrap();
+    unsafe { platform::copy(&locked(&host, 0, 16), &at(&imported, 0, 16), &stream).map(drop) }
+        .unwrap();
     stream.synchronize().unwrap();
     assert_eq!(read(&host), vec![0x3c; 16]);
 }
@@ -306,10 +295,10 @@ fn a_suspended_allocator_gives_its_budget_back_and_restores_its_blocks() {
     // SAFETY: both blocks hold the bytes and outlive the fills, which the
     // stream runs in order before the suspension.
     unsafe {
-        platform::fill_u8(&at(first_address, 16), 0x11, &stream)
+        platform::fill_u8(&at(&first, 0, 16), 0x11, &stream)
             .map(drop)
             .unwrap();
-        platform::fill_u8(&at(second_address, 16), 0x22, &stream)
+        platform::fill_u8(&at(&second, 0, 16), 0x22, &stream)
             .map(drop)
             .unwrap();
     }
@@ -341,10 +330,8 @@ fn a_suspended_allocator_gives_its_budget_back_and_restores_its_blocks() {
     let host = platform::PinnedBuffer::new(DEVICE, 16).unwrap();
     // SAFETY: the block is mapped again and holds its saved contents; the host
     // buffer is as long as the copy.
-    unsafe {
-        platform::copy(&locked(host.address(), 16), &at(first_address, 16), &stream).map(drop)
-    }
-    .unwrap();
+    unsafe { platform::copy(&locked(&host, 0, 16), &at(&first, 0, 16), &stream).map(drop) }
+        .unwrap();
     stream.synchronize().unwrap();
     assert_eq!(read(&host), vec![0x11; 16]);
 }
@@ -367,7 +354,7 @@ fn a_parked_block_changes_access_in_place_and_keeps_its_address() {
     // synchronization.
     unsafe { host.as_mut_slice() }.copy_from_slice(&pattern);
     // SAFETY: both ranges hold the bytes and outlive the copy.
-    unsafe { platform::copy(&at(address, 16), &locked(host.address(), 16), &stream).map(drop) }
+    unsafe { platform::copy(&at(&block, 0, 16), &locked(&host, 0, 16), &stream).map(drop) }
         .unwrap();
     stream.synchronize().unwrap();
 
@@ -378,7 +365,7 @@ fn a_parked_block_changes_access_in_place_and_keeps_its_address() {
         .unwrap();
     assert_eq!(block.address(), address);
     // SAFETY: the block is mapped; the host buffer is as long as the copy.
-    unsafe { platform::copy(&locked(host.address(), 16), &at(address, 16), &stream).map(drop) }
+    unsafe { platform::copy(&locked(&host, 0, 16), &at(&block, 0, 16), &stream).map(drop) }
         .unwrap();
     stream.synchronize().unwrap();
     assert_eq!(read(&host), pattern);
@@ -389,10 +376,10 @@ fn a_parked_block_changes_access_in_place_and_keeps_its_address() {
         .unwrap();
     assert_eq!(block.address(), address);
     // SAFETY: the block is read-write again and holds the bytes.
-    unsafe { platform::fill_u8(&at(address, 16), 0x77, &stream).map(drop) }.unwrap();
+    unsafe { platform::fill_u8(&at(&block, 0, 16), 0x77, &stream).map(drop) }.unwrap();
     stream.synchronize().unwrap();
     // SAFETY: as above.
-    unsafe { platform::copy(&locked(host.address(), 16), &at(address, 16), &stream).map(drop) }
+    unsafe { platform::copy(&locked(&host, 0, 16), &at(&block, 0, 16), &stream).map(drop) }
         .unwrap();
     stream.synchronize().unwrap();
     assert_eq!(read(&host), vec![0x77; 16]);
@@ -421,7 +408,7 @@ fn a_restore_a_shrunk_budget_refuses_parks_every_pool_again() {
     let addresses = (graph.address(), scratch.address(), resident.address());
     // SAFETY: the block holds these bytes and outlives the fill, which the
     // stream runs before the suspension.
-    unsafe { platform::fill_u8(&at(graph.address(), 16), 0x33, &stream).map(drop) }.unwrap();
+    unsafe { platform::fill_u8(&at(&graph, 0, 16), 0x33, &stream).map(drop) }.unwrap();
     stream.synchronize().unwrap();
 
     allocator.suspend().unwrap();
@@ -469,15 +456,8 @@ fn a_restore_a_shrunk_budget_refuses_parks_every_pool_again() {
     let host = platform::PinnedBuffer::new(DEVICE, 16).unwrap();
     // SAFETY: the block is mapped again with its contents and the host buffer
     // is as long as the copy.
-    unsafe {
-        platform::copy(
-            &locked(host.address(), 16),
-            &at(graph.address(), 16),
-            &stream,
-        )
-        .map(drop)
-    }
-    .unwrap();
+    unsafe { platform::copy(&locked(&host, 0, 16), &at(&graph, 0, 16), &stream).map(drop) }
+        .unwrap();
     stream.synchronize().unwrap();
     assert_eq!(read(&host), vec![0x33; 16]);
 }
@@ -517,12 +497,12 @@ fn a_pool_keeps_addresses_and_contents_across_a_suspension() {
     // The first block holds 5s written before the suspension; a graph captured
     // now fills the second with 9s at every launch.
     // SAFETY: the ranges lie inside the allocator's blocks.
-    unsafe { platform::fill_u8(&at(first.address(), 256), 5, &stream).map(drop) }.unwrap();
+    unsafe { platform::fill_u8(&at(&first, 0, 256), 5, &stream).map(drop) }.unwrap();
     stream.synchronize().unwrap();
     let capture = Capture::begin(&stream, CaptureMode::Relaxed).unwrap();
     let mut kept = Kept::default();
     // SAFETY: the range lies inside the block.
-    let second_lease = unsafe { at(second.address(), 256) };
+    let second_lease = unsafe { at(&second, 0, 256) };
     platform::Recording::new(&stream, &mut kept)
         .unwrap()
         .fill_u8(&second_lease, 9)
@@ -554,28 +534,14 @@ fn a_pool_keeps_addresses_and_contents_across_a_suspension() {
     );
 
     // SAFETY: the ranges lie inside the restored blocks, at their addresses.
-    unsafe {
-        platform::copy(
-            &locked(host.address(), 256),
-            &at(first.address(), 256),
-            &stream,
-        )
-        .map(drop)
-    }
-    .unwrap();
+    unsafe { platform::copy(&locked(&host, 0, 256), &at(&first, 0, 256), &stream).map(drop) }
+        .unwrap();
     stream.synchronize().unwrap();
     assert_eq!(read(&host), vec![5; 256]);
     fill.launch(&stream).unwrap();
     // SAFETY: as above.
-    unsafe {
-        platform::copy(
-            &locked(host.address(), 256),
-            &at(second.address(), 256),
-            &stream,
-        )
-        .map(drop)
-    }
-    .unwrap();
+    unsafe { platform::copy(&locked(&host, 0, 256), &at(&second, 0, 256), &stream).map(drop) }
+        .unwrap();
     stream.synchronize().unwrap();
     assert_eq!(read(&host), vec![9; 256]);
 
@@ -763,12 +729,12 @@ fn a_block_is_given_out_read_write_whatever_its_last_holder_asked_for() {
     );
     // SAFETY: a block from `allocate` is read-write, which is the invariant
     // under test; the range lies inside the block.
-    unsafe { platform::fill_u8(&at(address, 16), 0x5b, &stream).map(drop) }.unwrap();
+    unsafe { platform::fill_u8(&at(&again, 0, 16), 0x5b, &stream).map(drop) }.unwrap();
     stream.synchronize().unwrap();
     let host = platform::PinnedBuffer::new(DEVICE, 16).unwrap();
     // SAFETY: the block is mapped and holds the bytes; the host buffer is as
     // long as the copy.
-    unsafe { platform::copy(&locked(host.address(), 16), &at(address, 16), &stream).map(drop) }
+    unsafe { platform::copy(&locked(&host, 0, 16), &at(&again, 0, 16), &stream).map(drop) }
         .unwrap();
     stream.synchronize().unwrap();
     assert_eq!(read(&host), vec![0x5b; 16]);

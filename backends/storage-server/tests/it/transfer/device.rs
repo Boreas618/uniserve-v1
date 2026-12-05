@@ -391,24 +391,24 @@ pub(crate) fn upload(mapping: &PeerMapping, contents: &[u8]) {
     }
     let stream = Stream::new(mapping.device()).unwrap();
     // SAFETY: the mapping holds `contents.len()` bytes and outlives the wait below.
-    let to = unsafe { lease_at(mapping.address(), contents.len()) };
+    let to = unsafe { lease_of(mapping, contents.len()) };
     platform::copy_from_host(&to, contents, &stream)
         .unwrap()
         .wait()
         .unwrap();
 }
 
-/// A lease of the `bytes` at `address`, of an owner that keeps nothing.
+/// A lease of the first `bytes` of `owner`'s memory, as the owner states its range, of a lender
+/// that keeps nothing.
 ///
 /// # Safety
 ///
-/// The caller keeps the memory mapped until the copies over the lease completed.
-unsafe fn lease_at(address: u64, bytes: usize) -> platform::Lease {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test states the range of memory it holds for the copy"
-    )]
-    let range = platform::DeviceRange::new(platform::DevicePtr::from_address(address), bytes);
+/// The caller keeps `owner` alive until the copies over the lease completed.
+unsafe fn lease_of<'a, O: ?Sized>(owner: &'a O, bytes: usize) -> platform::Lease
+where
+    platform::DeviceRange: From<&'a O>,
+{
+    let range = platform::DeviceRange::from(owner).slice(0, bytes).unwrap();
     // SAFETY: forwarded from the caller.
     unsafe { platform::Lease::new(std::sync::Arc::new(()), range) }
 }
@@ -420,7 +420,7 @@ pub(crate) fn own_storage(device: DeviceId, contents: &[u8]) -> DeviceAllocation
     let allocation = DeviceAllocation::retainable(device, contents.len(), &devices).unwrap();
     let stream = Stream::new(device).unwrap();
     // SAFETY: the allocation holds `contents.len()` bytes and outlives the wait below.
-    let to = unsafe { lease_at(allocation.address(), contents.len()) };
+    let to = unsafe { lease_of(&allocation, contents.len()) };
     platform::copy_from_host(&to, contents, &stream)
         .unwrap()
         .wait()
@@ -432,7 +432,7 @@ pub(crate) fn own_storage(device: DeviceId, contents: &[u8]) -> DeviceAllocation
 pub(crate) fn device_bytes(mapping: &PeerMapping) -> Vec<u8> {
     let stream = Stream::new(mapping.device()).unwrap();
     // SAFETY: the mapping holds its bytes for the call, which returns once the copy ended.
-    let from = unsafe { lease_at(mapping.address(), mapping.len()) };
+    let from = unsafe { lease_of(mapping, mapping.len()) };
     let mut bytes = vec![0_u8; mapping.len()];
     platform::copy_to_host(&mut bytes, &from, &stream).unwrap();
     bytes

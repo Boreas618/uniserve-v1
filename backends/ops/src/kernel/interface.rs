@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use platform::{DevicePtr, Lease};
+use platform::Lease;
 
 use crate::abi;
 use crate::{Error, Result};
@@ -19,23 +19,25 @@ use tensor::{DType, Layout, Shape};
 /// lease of the range it lies in (`platform::Lease`), which a capture keeps for the graph it makes
 /// (`crate::context::hold_operand`): every view made from a tensor ([`crate::operand`]) or from a
 /// lease ([`Operand::leased`]) has one, and a view derived from another ([`Operand::narrow`],
-/// [`Operand::reshape`]) keeps it. A view of no lease ([`Operand::meta`]) states an address and
-/// backs nothing: a meta forward's, an argument a kernel never dereferences, a test's; a capture
-/// refuses to launch over one at any address but zero.
+/// [`Operand::reshape`]) keeps it. A view of no lease ([`Operand::meta`]) states an address as a
+/// plain value and backs nothing: a meta forward's, an argument a kernel never dereferences, a
+/// test's; a capture refuses to launch over one at any address but zero, and a tensor over it
+/// reaches no kernel of a device ([`crate::lent`]).
 ///
 /// A view's address is its own: it cannot be moved to memory its lease does not lend.
 ///
 /// ```compile_fail
 /// fn moved(view: &mut ops::Operand) {
-///     view.ptr = platform::DevicePtr::from_address(0x1000);
+///     view.address = 0x1000;
 /// }
 /// ```
 #[derive(Clone)]
 pub struct Operand {
-    /// The address of the first element.
-    ptr: DevicePtr,
+    /// The address of the first element: inside the lease's range for a view of memory, a value
+    /// that backs nothing for a view of no lease.
+    address: u64,
     pub dtype: DType,
-    /// The extents and element strides, starting at `ptr`: the start offset is always zero.
+    /// The extents and element strides, starting at `address`: the start offset is always zero.
     layout: Layout,
     /// The lease of the memory the view lies in; `None` for a view of no memory.
     lease: Option<Lease>,
@@ -57,7 +59,7 @@ impl Operand {
     ///
     /// [`Error::Shape`] when an element the layout reaches does not lie inside the range.
     pub fn leased_layout(lease: &Lease, dtype: DType, layout: &Layout) -> Result<Self> {
-        let view = Self::with_layout(Some(lease.clone()), lease.ptr(), dtype, layout);
+        let view = Self::with_layout(Some(lease.clone()), lease.address(), dtype, layout);
         let span = view.span_bytes();
         if !lease.covers(lease.address(), span) {
             return Err(Error::Shape(format!(
@@ -70,10 +72,10 @@ impl Operand {
         Ok(view)
     }
 
-    /// The row-major view of `dims` elements of `dtype` at `ptr`, which backs no memory: a meta
-    /// forward's, or an argument no kernel dereferences.
-    pub fn meta(ptr: DevicePtr, dtype: DType, dims: &[u64]) -> Self {
-        Self::with_layout(None, ptr, dtype, &Layout::contiguous(words(dims)))
+    /// The row-major view of `dims` elements of `dtype` at `address`, which backs no memory: a
+    /// meta forward's, or an argument no kernel dereferences.
+    pub fn meta(address: u64, dtype: DType, dims: &[u64]) -> Self {
+        Self::with_layout(None, address, dtype, &Layout::contiguous(words(dims)))
     }
 
     /// As [`Operand::meta`], `strides` elements apart along each axis.
@@ -82,27 +84,27 @@ impl Operand {
     ///
     /// When `strides` has another number of axes than `dims`.
     #[track_caller]
-    pub fn meta_strided(ptr: DevicePtr, dtype: DType, dims: &[u64], strides: &[u64]) -> Self {
+    pub fn meta_strided(address: u64, dtype: DType, dims: &[u64], strides: &[u64]) -> Self {
         assert_eq!(dims.len(), strides.len(), "one stride per axis");
         Self::with_layout(
             None,
-            ptr,
+            address,
             dtype,
             &Layout::new(Shape::from(words(dims)), words(strides), 0),
         )
     }
 
-    /// The view `layout` states of the elements at `ptr`, of the memory `lease` lends: `ptr` is
-    /// the address of the element at the layout's start, and the view keeps the layout's extents
+    /// The view `layout` states of the elements at `address`, of the memory `lease` lends:
+    /// `address` is the element at the layout's start, and the view keeps the layout's extents
     /// and strides. The caller checked that the view lies inside the lease.
     pub(crate) fn with_layout(
         lease: Option<Lease>,
-        ptr: DevicePtr,
+        address: u64,
         dtype: DType,
         layout: &Layout,
     ) -> Self {
         Self {
-            ptr,
+            address,
             dtype,
             layout: Layout::new(layout.shape().clone(), layout.stride().to_vec(), 0),
             lease,
@@ -114,12 +116,12 @@ impl Operand {
     /// An operator whose mode leaves an operand unused (the combine of an expert exchange reads
     /// no routes) still takes one; a kernel never dereferences it.
     pub fn unread() -> Self {
-        Self::meta(DevicePtr::from_address(0), DType::U8, &[0])
+        Self::meta(0, DType::U8, &[0])
     }
 
     /// The address of the first element.
-    pub fn ptr(&self) -> DevicePtr {
-        self.ptr
+    pub fn address(&self) -> u64 {
+        self.address
     }
 
     /// The lease of the memory the view lies in; `None` for a view of no memory.
@@ -261,7 +263,7 @@ impl Operand {
     }
 
     /// The address of the element at `index`.
-    pub fn element(&self, index: &[u64]) -> DevicePtr {
+    pub fn element(&self, index: &[u64]) -> u64 {
         let element = index
             .iter()
             .zip(self.strides())
@@ -289,7 +291,7 @@ impl Operand {
         dims[axis] = length as usize;
 
         Ok(Self {
-            ptr: self.offset_elements(start * self.stride(axis)),
+            address: self.offset_elements(start * self.stride(axis)),
             dtype: self.dtype,
             layout: Layout::new(Shape::from(dims), self.strides().to_vec(), 0),
             lease: self.lease.clone(),
@@ -297,10 +299,10 @@ impl Operand {
     }
 
     /// The address `elements` elements further, when the element type has a whole-byte size.
-    pub fn offset_elements(&self, elements: u64) -> DevicePtr {
+    pub fn offset_elements(&self, elements: u64) -> u64 {
         match abi::bytes(self.dtype) {
-            Some(bytes) => DevicePtr::from_address(self.ptr.address() + elements * bytes),
-            None => self.ptr,
+            Some(bytes) => self.address + elements * bytes,
+            None => self.address,
         }
     }
 
@@ -382,7 +384,7 @@ impl fmt::Debug for Operand {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Operand")
-            .field("ptr", &format_args!("{:#x}", self.ptr.address()))
+            .field("address", &format_args!("{:#x}", self.address))
             .field("dtype", &self.dtype)
             .field("shape", &self.dims())
             .field("strides", &self.strides())
@@ -400,7 +402,7 @@ mod operand_tests {
     use super::*;
 
     fn view(shape: &[u64], strides: &[u64]) -> Operand {
-        Operand::meta_strided(DevicePtr::from_address(0x1000), DType::BF16, shape, strides)
+        Operand::meta_strided(0x1000, DType::BF16, shape, strides)
     }
 
     #[test]
@@ -422,10 +424,10 @@ mod operand_tests {
         let frames = raster.narrow(1, 1, 2).unwrap();
         assert_eq!(frames.dims(), &[3, 2, 8, 16]);
         assert_eq!(frames.strides(), raster.strides());
-        assert_eq!(frames.ptr().address(), 0x1000 + 256);
+        assert_eq!(frames.address(), 0x1000 + 256);
         // Rows of a matrix are the leading axis.
         let rows = view(&[6, 4], &[4, 1]).narrow(0, 5, 1).unwrap();
-        assert_eq!(rows.ptr().address(), 0x1000 + 40);
+        assert_eq!(rows.address(), 0x1000 + 40);
         assert!(raster.narrow(1, 3, 2).is_err());
         assert!(raster.narrow(4, 0, 1).is_err());
     }

@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 
 use ::storage::protocol::LinkEnd;
 use hlse::kv::Transport;
-use platform::{DeviceId, DevicePtr, DeviceRange, Issued, Lease, Stream};
+use platform::{DeviceId, DeviceRange, Issued, Lease, Stream};
 
 use super::contexts::{Hold, StagingReservation};
 use super::storage::Mapping;
@@ -76,10 +76,18 @@ struct Storage {
     mapping: Arc<Mapping>,
     _reserved: Option<StagingReservation>,
     _hold: Option<Hold>,
-    /// The address of the storage's first byte in this process, which copies take.
-    address: u64,
+    /// Where this process's copies reach the storage.
+    reach: Reach,
     /// The registration, which a peer's operations name.
     region: LocalRegion,
+}
+
+/// Where a chunk's copies reach its storage.
+enum Reach {
+    /// Device storage, as the GPU session's mapping of it states its range: copies lease it.
+    Device(DeviceRange),
+    /// Host storage at this address of this process: the CPU copies through it.
+    Host(u64),
 }
 
 /// A place of an exposure in its peer's staging. Dropping it returns its bytes to the staging.
@@ -104,23 +112,28 @@ impl Place {
         }
     }
 
-    /// The place's first byte in this process.
-    fn address(&self) -> u64 {
-        self.storage.address + self.offset
+    /// The place's first byte in this process, host storage of its chunk.
+    fn host_address(&self) -> Result<u64, String> {
+        match self.storage.reach {
+            Reach::Host(address) => Ok(address + self.offset),
+            Reach::Device(_) => Err("a device staging is copied by the GPU, not the CPU".into()),
+        }
     }
 
     /// A lease of the place's first `bytes` bytes, device storage of its chunk, which shares the
     /// chunk's storage.
-    fn lease(&self, bytes: usize) -> Lease {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "an owner states the range of its own memory to mint its lease"
-        )]
-        let range = DeviceRange::new(DevicePtr::from_address(self.address()), bytes);
+    fn lease(&self, bytes: usize) -> Result<Lease, String> {
+        let Reach::Device(chunk) = self.storage.reach else {
+            return Err("a host staging is copied by the CPU, not a GPU".into());
+        };
+        let offset = usize::try_from(self.offset).map_err(|_| "a place past the address space")?;
+        let range = chunk
+            .slice(offset, bytes)
+            .map_err(|error| format!("a staging place: {error}"))?;
         // SAFETY: the chunk's storage keeps its mapping, its reservation and the hold on its
-        // GPU's session, in which it is mapped, until its last handle drops; the place holds
-        // at least `bytes` bytes of it (the caller sized the place by the range).
-        unsafe { Lease::new(Arc::clone(&self.storage), range) }
+        // GPU's session, in which it is mapped, until its last handle drops; the range is a
+        // slice of what that mapping states.
+        Ok(unsafe { Lease::new(Arc::clone(&self.storage), range) })
     }
 }
 
@@ -230,9 +243,9 @@ impl Staging {
             }
         };
         let region = register(self.transport, &mapping, hold.as_ref())?;
-        let address = match &hold {
-            Some(hold) => hold.session()?.device_address(&mapping)?,
-            None => mapping.host_address()?,
+        let reach = match &hold {
+            Some(hold) => Reach::Device(hold.session()?.device_range(&mapping)?),
+            None => Reach::Host(mapping.host_address()?),
         };
         tracing::info!(
             ?end,
@@ -244,7 +257,7 @@ impl Staging {
             mapping: Arc::new(mapping),
             _reserved: reserved,
             _hold: hold,
-            address,
+            reach,
             region,
         })
     }
@@ -327,18 +340,18 @@ fn issue(
         match range.hold {
             Some(hold) => {
                 let device = range.mapped.device()?;
-                let first = hold.session()?.device_address(range.mapped)? + range.offset;
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "the range of an allocation the call borrows and waits for"
-                )]
-                let span = DeviceRange::new(DevicePtr::from_address(first), bytes);
-                // SAFETY: the range lies within its allocation's mapping (the server checked it,
-                // and `network::register` against the allocation's bytes), mapped in the GPU's
-                // session, which `hold` keeps open; the caller keeps the allocation for the call,
-                // and `copy` waits for every copy it issued before it returns.
+                let offset =
+                    usize::try_from(range.offset).map_err(|_| "a range past the address space")?;
+                let span = hold
+                    .session()?
+                    .device_range(range.mapped)?
+                    .slice(offset, bytes)
+                    .map_err(|error| format!("a staged range: {error}"))?;
+                // SAFETY: the range is a slice of the allocation's mapping in the GPU's session,
+                // which `hold` keeps open; the caller keeps the allocation for the call, and
+                // `copy` waits for every copy it issued before it returns.
                 let ranged = unsafe { Lease::new(Arc::new(()), span) };
-                let placed = place.lease(bytes);
+                let placed = place.lease(bytes)?;
                 let (destination, source) = match way {
                     Way::Place => (placed, ranged),
                     Way::Land => (ranged, placed),
@@ -362,8 +375,8 @@ fn issue(
             None => {
                 let first = range.mapped.host_address()? + range.offset;
                 let (destination, source) = match way {
-                    Way::Place => (place.address(), first),
-                    Way::Land => (first, place.address()),
+                    Way::Place => (place.host_address()?, first),
+                    Way::Land => (first, place.host_address()?),
                 };
                 // SAFETY: both ranges lie within host mappings of this process that outlive the
                 // copy (the range's allocation, and the place's storage), they do not overlap

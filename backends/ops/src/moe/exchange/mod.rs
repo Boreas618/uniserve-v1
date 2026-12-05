@@ -53,7 +53,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use platform::private::{self, NvmlPresence, PrivateAllocation, PrivateReservation};
-use platform::{DeviceId, DevicePtr, DeviceRange, Lender, Stream};
+use platform::{DeviceId, Lender, Stream};
 use tensor::DType;
 
 use crate::Generation;
@@ -295,9 +295,7 @@ impl TransportShape {
     #[must_use]
     pub fn args(&self, mode: Mode) -> ExchangeArgs {
         // Views of no row, of the extents and element types a launch's views have.
-        let empty = |dtype, width: u32| {
-            Operand::meta(DevicePtr::from_address(0), dtype, &[0, u64::from(width)])
-        };
+        let empty = |dtype, width: u32| Operand::meta(0, dtype, &[0, u64::from(width)]);
         let (hidden, top) = (self.hidden, self.top);
         ExchangeArgs {
             transport: None,
@@ -673,10 +671,9 @@ impl Transport {
                 .unwrap_or_else(|| elements.div_ceil(2));
             let bytes = usize::try_from(bytes)
                 .map_err(|_| Error::Shape("a transport region past the address space".into()))?;
-            let range = DeviceRange::new(DevicePtr::from_address(pointer as u64), bytes);
             // SAFETY: the region is memory the module's `create` made for this transport, which
             // `release` frees only once the lender states no lease of it is held.
-            let lease = unsafe { self.lender.lease(range) };
+            let lease = unsafe { self.lender.lease_foreign(pointer, bytes) };
             Operand::leased(&lease, dtype, &dims)
         };
         Ok(TransportViews {
@@ -871,7 +868,7 @@ fn refused(args: &ExchangeArgs) -> Result<()> {
 
 /// A device address as a call structure's pointer.
 fn address<T>(operand: &Operand) -> *const T {
-    operand.ptr().address() as usize as *const T
+    operand.address() as usize as *const T
 }
 
 /// Launches the group's transport in the direction `args` states, over the transport it names.
@@ -975,8 +972,7 @@ mod tests {
     /// calls it; more rows than the transport holds are refused.
     #[test]
     fn a_dispatch_is_checked_against_the_transport() {
-        let view =
-            |dtype, dims: &[u64]| Operand::meta(DevicePtr::from_address(0x1000), dtype, dims);
+        let view = |dtype, dims: &[u64]| Operand::meta(0x1000, dtype, dims);
         let dispatch = |tokens: u64| ExchangeArgs {
             tokens: tokens as u32,
             state: view(DType::BF16, &[tokens, 2048]),

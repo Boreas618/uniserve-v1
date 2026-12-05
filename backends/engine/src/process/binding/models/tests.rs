@@ -146,7 +146,7 @@ fn device_bytes(tensor: &Tensor, device: DeviceId) -> Vec<u8> {
     let from = operand
         .lease()
         .unwrap()
-        .narrow(operand.ptr().address(), length as u64)
+        .narrow(operand.address(), length as u64)
         .unwrap();
     platform::copy_to_host(&mut bytes, &from, &stream).unwrap();
     bytes

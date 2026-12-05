@@ -78,15 +78,8 @@ fn a_graph_traced_whole_replays_after_its_storage_is_remapped() {
         executable.launch(&stream).unwrap();
     }
     // SAFETY: the copy reads the remapped storage into the pinned buffer of its size.
-    unsafe {
-        platform::copy(
-            &locked(host.address(), 32),
-            &at(storage.address(), 32),
-            &stream,
-        )
-        .map(drop)
-    }
-    .unwrap();
+    unsafe { platform::copy(&locked(&host, 0, 32), &at(&storage, 0, 32), &stream).map(drop) }
+        .unwrap();
     stream.synchronize().unwrap();
     assert_eq!(words(&host), vec![7; 8]);
 

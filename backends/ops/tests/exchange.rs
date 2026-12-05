@@ -253,7 +253,7 @@ impl Rank {
         let source = operand
             .lease()
             .unwrap()
-            .narrow(operand.ptr().address(), length as u64)
+            .narrow(operand.address(), length as u64)
             .unwrap();
         platform::copy_to_host(&mut bytes, &source, &self.stream).unwrap();
         bytes
@@ -489,7 +489,7 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
                 .combined
                 .lease()
                 .unwrap()
-                .narrow(views.combined.ptr().address(), bytes.len() as u64)
+                .narrow(views.combined.address(), bytes.len() as u64)
                 .unwrap();
             device.write(&to, &bytes);
         }
@@ -539,7 +539,7 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
 
     // A transport that cannot suspend refuses the call and keeps its storage; one that suspends
     // keeps the views' addresses through the restore, since a captured graph holds them.
-    let before = (views.states.ptr().address(), views.combined.ptr().address());
+    let before = (views.states.address(), views.combined.address());
     let mut call = lifecycle(&transport, &shape, transport.host_group());
     type Entry = unsafe extern "C" fn(*mut Lifecycle, *mut c_void) -> i32;
     // SAFETY: the symbols are the module's lifecycle entries, of the signature the header states.
@@ -572,7 +572,7 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
         );
         let after = transport.views().unwrap();
         assert_eq!(
-            (after.states.ptr().address(), after.combined.ptr().address()),
+            (after.states.address(), after.combined.address()),
             before,
             "rank {rank}: restore moved the views, which a captured graph addresses"
         );
@@ -645,7 +645,7 @@ fn created_and_released(attention: u32) {
         let transport = Transport::create(module, group, shape, &device.stream).unwrap();
         let views = transport.views().unwrap();
         assert_ne!(
-            views.states.ptr().address(),
+            views.states.address(),
             0,
             "rank {rank}: the transport laid out no rows"
         );

@@ -381,7 +381,6 @@ impl Op for CommitEntries {
 
 #[cfg(test)]
 mod tests {
-    use platform::DevicePtr;
     use tensor::DType;
 
     use super::*;
@@ -393,11 +392,7 @@ mod tests {
         // (`hlse::kernel::Arg::bound_mut`).
         let (unlent, lent) = (
             Lent(None),
-            Lent(Some(Operand::meta(
-                DevicePtr::from_address(0x1000),
-                DType::U32,
-                &[4],
-            ))),
+            Lent(Some(Operand::meta(0x1000, DType::U32, &[4]))),
         );
         let mut listed = Vec::new();
         unlent.list(false, &mut listed);
@@ -414,8 +409,8 @@ mod tests {
         else {
             panic!("unlent tensors and lent ones crossed as {listed:?}");
         };
-        assert_eq!(read.ptr().address(), 0x1000);
-        assert_eq!(written.ptr().address(), 0x1000);
+        assert_eq!(read.address(), 0x1000);
+        assert_eq!(written.address(), 0x1000);
     }
 
     /// A compaction writes, of each view, the entry of the slot each move's target names in the
@@ -423,16 +418,9 @@ mod tests {
     /// that names none and a slot past the view's units write nothing.
     #[test]
     fn a_compaction_writes_the_entries_its_targets_name() {
-        let at = |address: u64, dtype, dims: &[u64]| {
-            Operand::meta(DevicePtr::from_address(address), dtype, dims)
-        };
+        let at = |address: u64, dtype, dims: &[u64]| Operand::meta(address, dtype, dims);
         // Four units of two slots, each entry three BF16 elements, a unit 16 elements apart.
-        let view = Operand::meta_strided(
-            DevicePtr::from_address(0x10_000),
-            DType::BF16,
-            &[4, 2, 3],
-            &[16, 3, 1],
-        );
+        let view = Operand::meta_strided(0x10_000, DType::BF16, &[4, 2, 3], &[16, 3, 1]);
         let arguments = CompactEntriesArgs {
             views: vec![view],
             slots: vec![at(0x1000, DType::U32, &[5])],
@@ -445,7 +433,7 @@ mod tests {
 
         let spans = arguments
             .spans(&mut |operand: &Operand| {
-                Ok(match operand.ptr().address() {
+                Ok(match operand.address() {
                     0x1000 => slots.iter().flat_map(|slot| slot.to_ne_bytes()).collect(),
                     0x3000 => into.iter().flat_map(|token| token.to_ne_bytes()).collect(),
                     address => panic!("the compaction's spans read the operand at {address:#x}"),

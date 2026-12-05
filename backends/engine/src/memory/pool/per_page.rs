@@ -1424,8 +1424,8 @@ mod tests {
             stream.synchronize().unwrap();
             let (written, scales) = state.tensors().unwrap();
             let k_scales = scales[0].as_ref().unwrap();
-            let w_addr = ops::operand(&written).unwrap().ptr().address();
-            let s_addr = ops::operand(k_scales).unwrap().ptr().address();
+            let w_addr = ops::operand(&written).unwrap().address();
+            let s_addr = ops::operand(k_scales).unwrap().address();
             let err = match mode.as_str() {
                 "write_immut_written" => launch_write_u8(device, &stream, w_addr + 10, 1)
                     .expect_err("kernel write to immutable written must fault"),
@@ -1486,12 +1486,12 @@ mod tests {
 
         // Kernel writes to mutable index `g + 5` succeed in hardware RW segment.
         let mut_idx = (g + 5) as u64;
-        launch_write_u8(device, &stream, w_op.ptr().address() + mut_idx, 1).unwrap();
+        launch_write_u8(device, &stream, w_op.address() + mut_idx, 1).unwrap();
         let want_scale = 2.5_f32;
         launch_write_u32(
             device,
             &stream,
-            s_op.ptr().address() + mut_idx * 4,
+            s_op.address() + mut_idx * 4,
             want_scale.to_bits(),
         )
         .unwrap();
@@ -1580,14 +1580,14 @@ mod tests {
                 "write_compact_written" => launch_write_u8(
                     device,
                     &stream,
-                    ops::operand(&written).unwrap().ptr().address() + 20,
+                    ops::operand(&written).unwrap().address() + 20,
                     1,
                 )
                 .expect_err("kernel write to compact table_ro written must fault"),
                 "write_compact_scales" => launch_write_u32(
                     device,
                     &stream,
-                    ops::operand(k_scales).unwrap().ptr().address() + 20 * 4,
+                    ops::operand(k_scales).unwrap().address() + 20 * 4,
                     2.0_f32.to_bits(),
                 )
                 .expect_err("kernel write to compact table_ro pool_scales must fault"),

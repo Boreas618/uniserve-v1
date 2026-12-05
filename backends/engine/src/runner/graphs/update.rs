@@ -1397,7 +1397,7 @@ impl Graphs {
         executable.refresh_costs(cuda.stream.device(), &mut graph.costs)?;
 
         // The copies and the launch return their leases behind one point, after the launch.
-        let mut held = self.launch_leases(cuda);
+        let mut held = self.launch_leases(cuda)?;
         held.join(buffer.issue(
             slot,
             &cuda.stream,
@@ -1825,6 +1825,12 @@ pub(super) fn split_region(region: &Lease, inputs: u64) -> Result<(Lease, Lease)
         region.narrow(base, block)?,
         region.narrow(start + taken, rest)?,
     ))
+}
+
+/// The addresses `lease` spans, as the values a meta context allocates from
+/// (`ops::Context::meta`).
+pub(super) fn addresses(lease: &Lease) -> std::ops::Range<u64> {
+    lease.address()..lease.address() + lease.bytes()
 }
 
 /// Runs `run`, a step's launches on `stream`, between the step's range markers when the worker

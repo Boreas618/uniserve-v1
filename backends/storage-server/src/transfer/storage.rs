@@ -315,8 +315,8 @@ impl Fabric {
         }
     }
 
-    /// The device address of the allocation's byte 0 on the importing GPU.
-    pub(super) fn address(&self) -> Result<u64, String> {
+    /// The allocation's range on the importing GPU, as its import states it.
+    pub(super) fn range(&self) -> Result<platform::DeviceRange, String> {
         let mapping = self.mapping.get_or_init(|| {
             let bytes = usize::try_from(self.bytes)
                 .map_err(|_| "the allocation exceeds the address space".to_owned())?;
@@ -325,7 +325,7 @@ impl Fabric {
         });
         mapping
             .as_ref()
-            .map(PeerMapping::address)
+            .map(platform::DeviceRange::from)
             .map_err(Clone::clone)
     }
 }

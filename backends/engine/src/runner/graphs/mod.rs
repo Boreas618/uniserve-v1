@@ -101,7 +101,7 @@ mod update;
 pub(crate) use self::barrier::LaunchBarrier;
 pub(crate) use self::update::input_bound;
 use self::update::{
-    Cuda, Prepared, State, backend, bracket, check_prepared_copies, first_uses,
+    Cuda, Prepared, State, addresses, backend, bracket, check_prepared_copies, first_uses,
     needs_generation_capture, same_launches, shadowed, split_region,
 };
 pub use self::update::{Graph, Launches};
@@ -116,7 +116,7 @@ use ops::Generation;
 use ops::allocator::ALIGNMENT;
 use ops::breaks::BREAK;
 use ops::{Context, ContextGuard};
-use platform::{DeviceRange, Event, EventFlags, Issued, Lease, Stream};
+use platform::{Event, EventFlags, Issued, Lease, Stream};
 use tensor::{DType, Device, Shape, Tensor};
 
 use self::capture::{Executable, kernels_of};
@@ -366,13 +366,19 @@ impl Graphs {
     /// from, which outlives these graphs' drop while the launch runs, and the arena's held
     /// extent, which a give-back of the arena's units waits for. Taken before the launch is
     /// issued and returned behind a point recorded after it ([`Issued`]).
-    fn launch_leases(&self, cuda: &Cuda) -> Issued {
+    ///
+    /// # Errors
+    ///
+    /// The arena's held extent reaches past its storage ([`Extent::lease`]).
+    ///
+    /// [`Extent::lease`]: crate::memory::pool::Extent::lease
+    fn launch_leases(&self, cuda: &Cuda) -> Result<Issued> {
         let mut issued = Issued::new(&cuda.stream);
         issued.hold(cuda.region.clone());
         if let Some(extent) = self.arena.borrow().as_ref() {
-            issued.hold(extent.lease());
+            issued.hold(extent.lease()?);
         }
-        issued
+        Ok(issued)
     }
 
     /// Graphs that hold no device, serving `kernels`: profile runs, and captures and generation
@@ -429,7 +435,7 @@ impl Graphs {
         let (block, allocator) = split_region(&region, inputs)?;
 
         let buffer = InputBuffer::pinned(device, inputs, values, slots)?;
-        let preparing = Context::meta(Some(allocator.range()));
+        let preparing = Context::meta(Some(addresses(&allocator)));
         let cuda = Self::build_cuda(
             Context::new(ordinal, stream.clone(), Arc::clone(&kernels), allocator),
             stream.clone(),
@@ -489,7 +495,7 @@ impl Graphs {
                 cuda.region.clone(),
             )),
             profile: Context::meta(None),
-            preparing: Context::meta(Some(allocator.range())),
+            preparing: Context::meta(Some(addresses(&allocator))),
             inputs: self.inputs,
             slots: 1,
             input_block: RefCell::new(Some(block)),
@@ -779,7 +785,7 @@ impl Graphs {
         let region = region.unwrap_or_else(|| cuda.region.clone());
         let (block, allocator) = split_region(&region, inputs)?;
         let buffer = InputBuffer::pinned(cuda.stream.device(), inputs, values, self.slots)?;
-        let preparing = Context::meta(Some(allocator.range()));
+        let preparing = Context::meta(Some(addresses(&allocator)));
         let launching = cuda.launching.over(allocator)?;
         launching.set_kernels(Arc::clone(&kernels));
 
@@ -1161,12 +1167,10 @@ impl Graphs {
         let context = match &self.device {
             Some(cuda) => {
                 let (_, allocator) = split_region(&cuda.region, self.inputs)?;
-                let unbounded = (u64::MAX / 4) as usize;
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "a meta context's address space is a value no launch reads"
-                )]
-                Context::meta(Some(DeviceRange::new(allocator.ptr(), unbounded)))
+                // A meta context's addresses are values no launch reads, so the measure counts
+                // from the region's first byte without its bound.
+                let start = allocator.address();
+                Context::meta(Some(start..start + u64::MAX / 4))
             }
             None => Context::meta(None),
         };
@@ -1346,7 +1350,7 @@ impl Graphs {
         cuda.launching.reset();
         // The forward's launches hold the region and the arena until the device ran them, not
         // until the host call returns.
-        let mut held = self.launch_leases(cuda);
+        let mut held = self.launch_leases(cuda)?;
         held.join(copied)?;
         let outputs = bracket(&cuda.stream, step, || {
             computing(Some(&cuda.launching), runner.packages(), || {
@@ -1411,7 +1415,7 @@ impl Graphs {
                 .set_input_buffer(buf.as_ptr(), buf.len() as u64, Some(buf.lease()))
         }?;
         cuda.launching.reset();
-        let held = self.launch_leases(cuda);
+        let held = self.launch_leases(cuda)?;
         let out = computing(Some(&cuda.launching), packages, f).map_err(Error::from);
         drop(held);
         // The forward is stated before the synchronize below, which observes it.

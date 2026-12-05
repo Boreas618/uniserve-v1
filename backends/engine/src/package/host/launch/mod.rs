@@ -1064,7 +1064,7 @@ impl TensorHost {
         // The transport returns what its own region holds: sums computed anywhere else would
         // leave the peers reading another step's.
         let sums = self.resolve_tensor(handles, sums)?;
-        if operand(&sums)?.ptr() != operand(&exchange.combined)?.ptr() {
+        if operand(&sums)?.address() != operand(&exchange.combined)?.address() {
             return Err(
                 "combine: the sums are not the region the dispatch lent the experts".to_owned(),
             );

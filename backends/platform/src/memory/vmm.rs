@@ -1507,6 +1507,18 @@ impl Drop for SegmentedMapping {
     }
 }
 
+impl From<&SegmentedMapping> for crate::DeviceRange {
+    /// The whole reserved range, mapped segments and unmapped ones: what the mapping's owner
+    /// mints its leases over, while the segments it gives back are index-addressed pages that
+    /// the buffer pool's rules govern.
+    fn from(mapping: &SegmentedMapping) -> Self {
+        Self::new(
+            crate::DevicePtr::from_address(mapping.address()),
+            mapping.len(),
+        )
+    }
+}
+
 /// An unmapped CUDA VMM virtual address guard region (`cuMemAddressReserve` with zero physical
 /// backing and no access grant).
 ///
@@ -2811,6 +2823,17 @@ impl Drop for DualMapping {
                 self.kernel_range.defer_private_reservation(reservation);
             }
         }
+    }
+}
+
+impl From<&DualMapping> for crate::DeviceRange {
+    /// The whole reserved kernel-facing range, mapped segments and guard holes alike, never the
+    /// base-private writable alias.
+    fn from(mapping: &DualMapping) -> Self {
+        Self::new(
+            crate::DevicePtr::from_address(mapping.kernel_address()),
+            mapping.kernel_len(),
+        )
     }
 }
 

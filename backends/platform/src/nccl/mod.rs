@@ -11,7 +11,7 @@ use std::ffi::c_void;
 use ffi::{Handle, api};
 
 use crate::sys::nccl as sys;
-use crate::{DeviceId, DevicePtr, DeviceRange, Error, PrimaryContext, Result, Stream};
+use crate::{DeviceId, Error, Lease, PrimaryContext, Result, Stream};
 
 /// `graphUsageMode` 1: the communicator's collectives are captured into CUDA graphs, at most one
 /// such graph is in flight at a time, and its eager collectives are ordered behind that graph by
@@ -264,11 +264,12 @@ impl Communicator {
     /// Reduces `count` elements from every rank into every rank's `recv` (in
     /// place when both ranges start at the same address).
     ///
-    /// `dtype` is the elements' type. Each range states how many bytes are
-    /// valid from its address. The call checks, before any NCCL call, that
-    /// `stream` belongs to this communicator's device and that `count`
-    /// elements of `dtype` fit both ranges; the caller keeps the storage alive until the stream (or graph
-    /// replay) completes.
+    /// `dtype` is the elements' type. Each buffer is the lease of the memory
+    /// the collective reads or writes, from its first byte. The call checks,
+    /// before any NCCL call, that `stream` belongs to this communicator's
+    /// device and that `count` elements of `dtype` fit both leases; the caller
+    /// holds the leases until the stream (or every replay of a graph that
+    /// captured the call) completed.
     ///
     /// Takes `&self` so that a caller may hold the group as a shared reference
     /// on its device thread; the type is not `Sync`, so a shared reference
@@ -277,28 +278,28 @@ impl Communicator {
     pub fn all_reduce(
         &self,
         stream: &Stream,
-        send: DeviceRange,
-        recv: DeviceRange,
+        send: &Lease,
+        recv: &Lease,
         count: usize,
         dtype: DataType,
         op: ReduceOp,
     ) -> Result<()> {
         self.ready(stream, "ncclAllReduce")?;
         let needed = elements_bytes(count, dtype)?;
-        require_room(send.bytes(), needed, "send")?;
-        require_room(recv.bytes(), needed, "recv")?;
+        require_room(byte_len(send)?, needed, "send")?;
+        require_room(byte_len(recv)?, needed, "recv")?;
         // NCCL launches on `stream`, which the driver accepts only with the
         // stream's context current on the calling thread; entering it here is
         // what lets any thread issue a collective.
         let _guard = self.context.enter()?;
 
         let api = api()?;
-        // SAFETY: the caller's ranges hold `count` elements of `dtype` and stay
-        // valid until the stream completes, which the checks above establish.
+        // SAFETY: the leases hold `count` elements of `dtype`, which the checks above
+        // establish, and the caller holds them until the stream completes.
         let status = unsafe {
             (api.all_reduce)(
-                pointer(send.ptr()),
-                pointer(recv.ptr()),
+                pointer(send),
+                pointer(recv),
                 count,
                 dtype.code(),
                 op as i32,
@@ -325,14 +326,18 @@ impl Communicator {
     pub fn all_gather(
         &self,
         stream: &Stream,
-        send: DeviceRange,
-        recv: DeviceRange,
+        send: &Lease,
+        recv: &Lease,
         count: usize,
         dtype: DataType,
     ) -> Result<()> {
         self.ready(stream, "ncclAllGather")?;
-        require_room(send.bytes(), elements_bytes(count, dtype)?, "send")?;
-        require_room(recv.bytes(), ranks_bytes(count, dtype, self.size)?, "recv")?;
+        require_room(byte_len(send)?, elements_bytes(count, dtype)?, "send")?;
+        require_room(
+            byte_len(recv)?,
+            ranks_bytes(count, dtype, self.size)?,
+            "recv",
+        )?;
         // NCCL launches on `stream`, which the driver accepts only with the
         // stream's context current on the calling thread; entering it here is
         // what lets any thread issue a collective.
@@ -342,8 +347,8 @@ impl Communicator {
         // SAFETY: as in `all_reduce`, with `size * count` elements in `recv`.
         let status = unsafe {
             (api.all_gather)(
-                pointer(send.ptr()),
-                pointer(recv.ptr()),
+                pointer(send),
+                pointer(recv),
                 count,
                 dtype.code(),
                 self.raw,
@@ -361,15 +366,15 @@ impl Communicator {
     pub fn all_to_all(
         &self,
         stream: &Stream,
-        send: DeviceRange,
-        recv: DeviceRange,
+        send: &Lease,
+        recv: &Lease,
         count: usize,
         dtype: DataType,
     ) -> Result<()> {
         self.ready(stream, "ncclAlltoAll")?;
         let needed = ranks_bytes(count, dtype, self.size)?;
-        require_room(send.bytes(), needed, "send")?;
-        require_room(recv.bytes(), needed, "recv")?;
+        require_room(byte_len(send)?, needed, "send")?;
+        require_room(byte_len(recv)?, needed, "recv")?;
         // NCCL launches on `stream`, which the driver accepts only with the
         // stream's context current on the calling thread; entering it here is
         // what lets any thread issue a collective.
@@ -379,8 +384,8 @@ impl Communicator {
         // SAFETY: as in `all_reduce`, with `size * count` elements in both.
         let status = unsafe {
             (api.all_to_all)(
-                pointer(send.ptr()),
-                pointer(recv.ptr()),
+                pointer(send),
+                pointer(recv),
                 count,
                 dtype.code(),
                 self.raw,
@@ -398,8 +403,8 @@ impl Communicator {
     pub fn broadcast(
         &self,
         stream: &Stream,
-        send: DeviceRange,
-        recv: DeviceRange,
+        send: &Lease,
+        recv: &Lease,
         count: usize,
         dtype: DataType,
         root: i32,
@@ -407,8 +412,8 @@ impl Communicator {
         self.ready(stream, "ncclBroadcast")?;
         self.require_rank(root, "root")?;
         let needed = elements_bytes(count, dtype)?;
-        require_room(send.bytes(), needed, "send")?;
-        require_room(recv.bytes(), needed, "recv")?;
+        require_room(byte_len(send)?, needed, "send")?;
+        require_room(byte_len(recv)?, needed, "recv")?;
         // NCCL launches on `stream`, which the driver accepts only with the
         // stream's context current on the calling thread; entering it here is
         // what lets any thread issue a collective.
@@ -418,8 +423,8 @@ impl Communicator {
         // SAFETY: as in `all_reduce`, with `count` elements in both ranges.
         let status = unsafe {
             (api.broadcast)(
-                pointer(send.ptr()),
-                pointer(recv.ptr()),
+                pointer(send),
+                pointer(recv),
                 count,
                 dtype.code(),
                 root,
@@ -438,14 +443,14 @@ impl Communicator {
     pub fn send(
         &self,
         stream: &Stream,
-        data: DeviceRange,
+        data: &Lease,
         count: usize,
         dtype: DataType,
         peer: i32,
     ) -> Result<()> {
         self.ready(stream, "ncclSend")?;
         self.require_rank(peer, "peer")?;
-        require_room(data.bytes(), elements_bytes(count, dtype)?, "data")?;
+        require_room(byte_len(data)?, elements_bytes(count, dtype)?, "data")?;
         // NCCL launches on `stream`, which the driver accepts only with the
         // stream's context current on the calling thread; entering it here is
         // what lets any thread issue a collective.
@@ -455,7 +460,7 @@ impl Communicator {
         // SAFETY: as in `all_reduce`, with `count` elements in `data`.
         let status = unsafe {
             (api.send)(
-                pointer(data.ptr()),
+                pointer(data),
                 count,
                 dtype.code(),
                 peer,
@@ -473,14 +478,14 @@ impl Communicator {
     pub fn recv(
         &self,
         stream: &Stream,
-        data: DeviceRange,
+        data: &Lease,
         count: usize,
         dtype: DataType,
         peer: i32,
     ) -> Result<()> {
         self.ready(stream, "ncclRecv")?;
         self.require_rank(peer, "peer")?;
-        require_room(data.bytes(), elements_bytes(count, dtype)?, "data")?;
+        require_room(byte_len(data)?, elements_bytes(count, dtype)?, "data")?;
         // NCCL launches on `stream`, which the driver accepts only with the
         // stream's context current on the calling thread; entering it here is
         // what lets any thread issue a collective.
@@ -490,7 +495,7 @@ impl Communicator {
         // SAFETY: as in `all_reduce`, with `count` elements in `data`.
         let status = unsafe {
             (api.recv)(
-                pointer(data.ptr()),
+                pointer(data),
                 count,
                 dtype.code(),
                 peer,
@@ -679,6 +684,12 @@ fn ranks_bytes(count: usize, dtype: DataType, size: i32) -> Result<usize> {
 }
 
 /// Fails unless `bytes` states at least `needed` bytes from `what`'s pointer.
+/// The bytes `lease` lends, as the room checks count them.
+fn byte_len(lease: &Lease) -> Result<usize> {
+    usize::try_from(lease.bytes())
+        .map_err(|_| Error::invalid("a lease larger than the address space"))
+}
+
 fn require_room(bytes: usize, needed: usize, what: &'static str) -> Result<()> {
     if bytes < needed {
         return Err(Error::invalid(format!(
@@ -688,8 +699,8 @@ fn require_room(bytes: usize, needed: usize, what: &'static str) -> Result<()> {
     Ok(())
 }
 
-fn pointer(address: DevicePtr) -> Handle {
-    address.address() as usize as *mut c_void
+fn pointer(lease: &Lease) -> Handle {
+    lease.address() as usize as *mut c_void
 }
 
 /// Runs `submit` inside `ncclGroupStart` / `ncclGroupEnd`, so that its

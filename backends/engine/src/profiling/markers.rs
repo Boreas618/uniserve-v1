@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ops::{Arguments, Image, LaunchGrid, Operand};
-use platform::{DeviceAllocation, DeviceId, DevicePtr, DeviceRange, Lender, PinnedBuffer, Stream};
+use platform::{DeviceAllocation, DeviceId, DeviceRange, Lender, PinnedBuffer, Stream};
 use tensor::DType;
 use registry::Closed;
 use hlse::probe::Function;
@@ -634,16 +634,13 @@ impl DeviceMarkers {
         }
 
         let lender = Lender::new();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "an owner states the range of its own memory to mint its lease"
-        )]
-        let lend = |address: u64, bytes: usize| {
+        // Each range is one of the buffers above, as the buffer states it, or a part of one.
+        let lend = |range: DeviceRange| {
             // SAFETY: the buffers are the markers', which a process static holds and never
             // releases, so every range stays mapped for the process's life.
-            unsafe { lender.lease(DeviceRange::new(DevicePtr::from_address(address), bytes)) }
+            unsafe { lender.lease(range) }
         };
-        let words = |allocation: &DeviceAllocation| lend(allocation.address(), allocation.len());
+        let words = |allocation: &DeviceAllocation| lend(DeviceRange::from(allocation));
         // The stamp kernel's master word, on for the markers' life: a stamp is launched only
         // where a probe attached, so none is switched off. The words the markers' views read are
         // filled on the control stream before any launch; the fills hold the lender's leases until
@@ -652,23 +649,25 @@ impl DeviceMarkers {
         filled_words.join(platform::fill_u32(&words(&counters), 0, &control)?)?;
         filled_words.join(platform::fill_u32(&words(&cells), 0, &control)?)?;
         filled_words.wait()?;
-        let view = |address: u64, bytes: usize| -> Result<Operand> {
+        let view = |range: DeviceRange| -> Result<Operand> {
             Ok(Operand::leased(
-                &lend(address, bytes),
+                &lend(range),
                 DType::U8,
-                &[bytes as u64],
+                &[range.bytes() as u64],
             )?)
         };
+        let counter_words = DeviceRange::from(&counters);
+        let cell_words = DeviceRange::from(&cells);
         let views = Views {
-            switches: view(switches.address(), 4)?,
-            counter: view(counters.address(), 8)?,
-            written: view(counters.address() + 8, 8)?,
+            switches: view(DeviceRange::from(&switches))?,
+            counter: view(counter_words.slice(0, 8)?)?,
+            written: view(counter_words.slice(8, 8)?)?,
             cells: (0..CELLS)
-                .map(|cell| view(cells.address() + 4 * cell as u64, 4))
+                .map(|cell| view(cell_words.slice(4 * cell, 4)?))
                 .collect::<Result<_>>()?,
-            stamps: view(stamps.address(), stamps.len())?,
-            filled: view(filled.address(), filled.len())?,
-            clock_out: view(clock_out.address(), clock_out.len())?,
+            stamps: view(DeviceRange::from(&stamps))?,
+            filled: view(DeviceRange::from(&filled))?,
+            clock_out: view(DeviceRange::from(&clock_out))?,
         };
 
         Ok(Self {

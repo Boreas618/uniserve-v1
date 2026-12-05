@@ -319,7 +319,7 @@ fn read(stream: &Stream, tensor: &Tensor, rows: usize, dtype: DType) -> Vec<f32>
     let from = operand
         .lease()
         .unwrap()
-        .narrow(operand.ptr().address(), bytes.len() as u64)
+        .narrow(operand.address(), bytes.len() as u64)
         .unwrap();
     platform::copy_to_host(&mut bytes, &from, stream).unwrap();
     widened(&bytes, dtype)

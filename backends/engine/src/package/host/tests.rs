@@ -502,7 +502,7 @@ fn a_copy_into_a_declared_tensor_writes_storage_of_its_own_of_the_declared_shape
     let address = |handle| {
         let host = service::lock(&host);
         let tensor = host.tensor(objects.handles(), handle).unwrap().clone();
-        ops::operand(&tensor).unwrap().ptr().address()
+        ops::operand(&tensor).unwrap().address()
     };
     assert_ne!(address(declared), address(source));
     let shape: Vec<u64> = call(&mut objects, (declared, TENSOR), 0, &())

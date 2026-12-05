@@ -597,7 +597,7 @@ fn fold_argument(folder: &mut context::Folder<'_>, argument: &Arg<'_>) {
     match argument {
         Arg::Read(operand) | Arg::Write(operand) => {
             folder.word(1);
-            folder.address(operand.ptr().address());
+            folder.address(operand.address());
             folder.text(crate::abi::name(operand.dtype));
             for (dim, stride) in operand.dims().iter().zip(operand.strides()) {
                 folder.word(*dim as u64);
@@ -606,7 +606,7 @@ fn fold_argument(folder: &mut context::Folder<'_>, argument: &Arg<'_>) {
         }
         Arg::Pointer(pointer) => {
             folder.word(2);
-            folder.address(pointer.ptr().address());
+            folder.address(pointer.address());
         }
         Arg::I32(value) => {
             folder.word(3);
@@ -1054,11 +1054,7 @@ pub(crate) mod dispatch_tests {
         let _guard = context.enter();
         let _entered = enter(Arc::new(packages));
 
-        let out = crate::Operand::meta(
-            platform::DevicePtr::from_address(0x1000),
-            tensor::DType::BF16,
-            &[3, 50],
-        );
+        let out = crate::Operand::meta(0x1000, tensor::DType::BF16, &[3, 50]);
         call::<Fill>(FillArgs { out }).unwrap();
 
         // The comparison region holds the differences of every pending pair first, and the
@@ -1495,11 +1491,7 @@ mod started_tests {
         context.record_launches();
         let _guard = context.enter();
 
-        let out = Operand::meta(
-            platform::DevicePtr::from_address(0x1000),
-            tensor::DType::F32,
-            &[4, 8],
-        );
+        let out = Operand::meta(0x1000, tensor::DType::F32, &[4, 8]);
         let grid = LaunchGrid::new([4, 1, 1]).unwrap();
         let started = start(&module(), grid, &mut [Arg::Write(&out)]).unwrap();
         finish(started).unwrap();

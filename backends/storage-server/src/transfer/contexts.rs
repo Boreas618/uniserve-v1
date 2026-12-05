@@ -63,7 +63,7 @@ use std::time::{Duration, Instant};
 
 use ::storage::protocol::Item;
 use hlse::kv::Transport;
-use platform::{DeviceId, HostRegistration, PeerMapping, PrimaryContext};
+use platform::{DeviceId, DeviceRange, HostRegistration, PeerMapping, PrimaryContext};
 
 use super::storage::{HostMap, Mapping};
 use super::transport::{LocalRegion, PerTransport, RemoteRegistration};
@@ -814,9 +814,10 @@ impl Session {
         Ok(entry)
     }
 
-    /// The device address of byte 0 of `mapped`, a device allocation on this
-    /// GPU, mapped with access for every GPU that can address it.
-    pub(super) fn device_address(&self, mapped: &Mapping) -> Result<u64, String> {
+    /// The range of `mapped`, a device allocation on this GPU, as this GPU's
+    /// mapping of it states it, mapped with access for every GPU that can
+    /// address it.
+    pub(super) fn device_range(&self, mapped: &Mapping) -> Result<DeviceRange, String> {
         let entry = self.entry(
             |live| &mut live.mappings,
             mapped.id(),
@@ -824,14 +825,15 @@ impl Session {
         )?;
         let made = entry.get().map(Result::as_ref);
         match made {
-            Some(Ok(mapping)) => Ok(mapping.address()),
+            Some(Ok(mapping)) => Ok(DeviceRange::from(mapping)),
             Some(Err(message)) => Err(message.clone()),
             None => Err("a mapping was not made".into()),
         }
     }
 
-    /// The address of byte 0 of `mapped`, host storage, in this GPU's own
-    /// mapping of it, registered so that the GPU's copy engines reach it.
+    /// The range of `mapped`, host storage, as this GPU's registration of its
+    /// own mapping of it states it, registered so that the GPU's copy engines
+    /// reach it.
     ///
     /// A read-only allocation registers for reads alone on a GPU that
     /// supports it, and as a plain registration of its read-only mapping on
@@ -839,7 +841,7 @@ impl Session {
     /// ([`super::devices::Gpu::read_only_registration`]). Either way the
     /// Transfer Server only reads a read-only allocation: the server refuses
     /// it as a destination.
-    pub(super) fn host_address(&self, mapped: &Mapping) -> Result<u64, String> {
+    pub(super) fn host_range(&self, mapped: &Mapping) -> Result<DeviceRange, String> {
         let entry = self.entry(
             |live| &mut live.host,
             mapped.id(),
@@ -866,7 +868,7 @@ impl Session {
         )?;
         let made = entry.get().map(Result::as_ref);
         match made {
-            Some(Ok(range)) => Ok(range.registration.address()),
+            Some(Ok(range)) => Ok(DeviceRange::from(&range.registration)),
             Some(Err(message)) => Err(message.clone()),
             None => Err("a host registration was not made".into()),
         }
@@ -886,7 +888,8 @@ impl Session {
         mapped: &Mapping,
         register: impl FnOnce(u64, usize) -> Result<RemoteRegistration, String>,
     ) -> Result<LocalRegion, String> {
-        let address = self.device_address(mapped)?;
+        // The registration names the bytes by address, a value the NIC's library takes.
+        let address = self.device_range(mapped)?.ptr().address();
         let entry = self.entry(
             |live| live.remote.get_mut(transport),
             mapped.id(),

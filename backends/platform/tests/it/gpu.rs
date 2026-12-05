@@ -9,11 +9,11 @@ use std::thread;
 use platform::nccl::{Communicator, Fill, ReduceOp, Reservation, SymmetricHeap, UniqueId};
 use platform::{
     Capture, CaptureMode, CaptureStatus, Cluster, CopyBatch, Device, DeviceAllocation,
-    DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Event, EventFlags, FunctionAttribute,
-    HandleType, Interleave, L2Promotion, LaunchConfig, Lender, Library, Nvml, OobFill, PeerMapping,
-    Pending, PhysicalAllocation, PinnedBuffer, Pitched, PitchedBatch, Point, PrimaryContext,
-    Protection, SegmentedMapping, ShareableHandle, Stream, Swizzle, TensorMap, TensorMapSpec,
-    WaitValue, fence, reclaim, resume,
+    DeviceAttribute, DeviceId, DeviceRange, Error, Event, EventFlags, FunctionAttribute,
+    HandleType, Interleave, L2Promotion, LaunchConfig, Lease, Lender, Library, Nvml, OobFill,
+    PeerMapping, Pending, PhysicalAllocation, PinnedBuffer, Pitched, PitchedBatch, Point,
+    PrimaryContext, Protection, SegmentedMapping, ShareableHandle, Stream, Swizzle, TensorMap,
+    TensorMapSpec, WaitValue, fence, reclaim, resume,
 };
 
 use crate::{Kept, at, locked};
@@ -84,26 +84,18 @@ fn fills_and_copies_round_trip_through_device_storage() {
     // SAFETY: every range lies inside the allocations above, which outlive the
     // synchronization at the end of each block.
     unsafe {
-        platform::fill_u32(&at(first.address(), 4096), 0xa5a5_a5a5, &stream)
+        platform::fill_u32(&at(&first, 0, 4096), 0xa5a5_a5a5, &stream)
             .map(drop)
             .unwrap();
-        platform::fill_u8(&at(first.address() + 16, 8), 7, &stream)
+        platform::fill_u8(&at(&first, 16, 8), 7, &stream)
             .map(drop)
             .unwrap();
-        platform::copy(
-            &at(second.address(), 4096),
-            &at(first.address(), 4096),
-            &stream,
-        )
-        .map(drop)
-        .unwrap();
-        platform::copy(
-            &locked(host.address(), 4096),
-            &at(second.address(), 4096),
-            &stream,
-        )
-        .map(drop)
-        .unwrap();
+        platform::copy(&at(&second, 0, 4096), &at(&first, 0, 4096), &stream)
+            .map(drop)
+            .unwrap();
+        platform::copy(&locked(&host, 0, 4096), &at(&second, 0, 4096), &stream)
+            .map(drop)
+            .unwrap();
     }
     stream.synchronize().unwrap();
 
@@ -118,23 +110,15 @@ fn fills_and_copies_round_trip_through_device_storage() {
     // SAFETY: every range lies inside `first` or `host`, which outlive the
     // synchronization below.
     unsafe {
-        platform::copy(
-            &at(first.address(), 4096),
-            &locked(host.address(), 4096),
-            &stream,
-        )
-        .map(drop)
-        .unwrap();
-        platform::fill_u8(&locked(host.address(), 4096), 0, &stream)
+        platform::copy(&at(&first, 0, 4096), &locked(&host, 0, 4096), &stream)
             .map(drop)
             .unwrap();
-        platform::copy(
-            &locked(host.address(), 4096),
-            &at(first.address(), 4096),
-            &stream,
-        )
-        .map(drop)
-        .unwrap();
+        platform::fill_u8(&locked(&host, 0, 4096), 0, &stream)
+            .map(drop)
+            .unwrap();
+        platform::copy(&locked(&host, 0, 4096), &at(&first, 0, 4096), &stream)
+            .map(drop)
+            .unwrap();
     }
     stream.synchronize().unwrap();
     assert_eq!(read(&host), pattern);
@@ -376,13 +360,15 @@ fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
     let data = DeviceAllocation::linear(DEVICE, 4096).unwrap();
     let flag = DeviceAllocation::linear(DEVICE, 4).unwrap();
     let host = PinnedBuffer::new(DEVICE, 4096).unwrap();
-    let flag_address = DevicePtr::from_address(flag.address());
+    // SAFETY: `flag` outlives every wait and write over the lease: the test synchronizes both
+    // streams before it ends.
+    let flag_word = unsafe { at(&flag, 0, 4) };
 
     // The flag starts at zero before either side of the handoff is queued, so
     // the wait below cannot be satisfied by whatever the allocation happened to
     // contain.
     // SAFETY: the flag lies inside `flag`, which outlives the synchronization.
-    unsafe { platform::fill_u32(&at(flag.address(), 4), 0, &writing).map(drop) }.unwrap();
+    unsafe { platform::fill_u32(&at(&flag, 0, 4), 0, &writing).map(drop) }.unwrap();
     writing.synchronize().unwrap();
 
     // The reader queues its wait before the writer queues anything, so a pass
@@ -391,19 +377,16 @@ fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
     // synchronization below.
     unsafe {
         reading
-            .wait_value32(flag_address, 1, WaitValue::Equal)
-            .unwrap();
-        platform::copy(
-            &locked(host.address(), 4096),
-            &at(data.address(), 4096),
-            &reading,
-        )
-        .map(drop)
-        .unwrap();
-        platform::fill_u32(&at(data.address(), 4096), 0x5a5a_5a5a, &writing)
+            .wait_value32(&flag_word, 1, WaitValue::Equal)
             .map(drop)
             .unwrap();
-        writing.write_value32(flag_address, 1).unwrap();
+        platform::copy(&locked(&host, 0, 4096), &at(&data, 0, 4096), &reading)
+            .map(drop)
+            .unwrap();
+        platform::fill_u32(&at(&data, 0, 4096), 0x5a5a_5a5a, &writing)
+            .map(drop)
+            .unwrap();
+        writing.write_value32(&flag_word, 1).map(drop).unwrap();
     }
     reading.synchronize().unwrap();
 
@@ -415,10 +398,7 @@ fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
     // The flag reads back as written, so the wait released on the value it
     // names rather than on something else.
     // SAFETY: the copy reads inside `flag`, and the host buffer holds four bytes.
-    unsafe {
-        platform::copy(&locked(host.address(), 4), &at(flag.address(), 4), &reading).map(drop)
-    }
-    .unwrap();
+    unsafe { platform::copy(&locked(&host, 0, 4), &at(&flag, 0, 4), &reading).map(drop) }.unwrap();
     reading.synchronize().unwrap();
     assert_eq!(u32::from_ne_bytes(read(&host)[..4].try_into().unwrap()), 1);
 
@@ -430,14 +410,15 @@ fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
     // event is queried, and only a later write sets the named bit.
     let passed = Event::new(EventFlags::default());
     // SAFETY: the flag lies inside `flag`, which outlives this block.
-    unsafe { platform::fill_u32(&at(flag.address(), 4), 0, &writing).map(drop) }.unwrap();
+    unsafe { platform::fill_u32(&at(&flag, 0, 4), 0, &writing).map(drop) }.unwrap();
     writing.synchronize().unwrap();
     // SAFETY: the wait names the same flag the writer just wrote.
     reading
-        .wait_value32(flag_address, 2, WaitValue::AnyBitSet)
+        .wait_value32(&flag_word, 2, WaitValue::AnyBitSet)
+        .map(drop)
         .unwrap();
     passed.record(&reading).unwrap();
-    writing.write_value32(flag_address, 1).unwrap();
+    writing.write_value32(&flag_word, 1).map(drop).unwrap();
     writing.synchronize().unwrap();
     assert!(
         !passed.query().unwrap(),
@@ -446,8 +427,8 @@ fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
 
     // SAFETY: as above, and the write is ordered behind nothing the reader
     // needs beyond the flag itself.
-    unsafe { platform::fill_u32(&at(flag.address(), 4), 2, &writing).map(drop) }.unwrap();
-    writing.write_value32(flag_address, 2).unwrap();
+    unsafe { platform::fill_u32(&at(&flag, 0, 4), 2, &writing).map(drop) }.unwrap();
+    writing.write_value32(&flag_word, 2).map(drop).unwrap();
     reading.synchronize().unwrap();
     assert!(
         passed.query().unwrap(),
@@ -477,7 +458,7 @@ fn events_order_streams_and_measure_time() {
     start.record(&producer).unwrap();
     // SAFETY: the ranges outlive the synchronization below.
     unsafe {
-        platform::fill_u8(&at(device.address(), 1024), 9, &producer)
+        platform::fill_u8(&at(&device, 0, 1024), 9, &producer)
             .map(drop)
             .unwrap()
     };
@@ -485,13 +466,9 @@ fn events_order_streams_and_measure_time() {
     consumer.wait_event(&ready).unwrap();
     // SAFETY: as above.
     unsafe {
-        platform::copy(
-            &locked(host.address(), 1024),
-            &at(device.address(), 1024),
-            &consumer,
-        )
-        .map(drop)
-        .unwrap()
+        platform::copy(&locked(&host, 0, 1024), &at(&device, 0, 1024), &consumer)
+            .map(drop)
+            .unwrap()
     };
 
     // The producer is held behind the host function until the release below,
@@ -519,19 +496,15 @@ fn a_shared_stream_handle_outlives_the_handle_it_was_cloned_from() {
     let host = PinnedBuffer::new(DEVICE, 1024).unwrap();
     // SAFETY: the ranges outlive the synchronization below.
     unsafe {
-        platform::fill_u8(&at(device.address(), 1024), 5, &shared)
+        platform::fill_u8(&at(&device, 0, 1024), 5, &shared)
             .map(drop)
             .unwrap()
     };
     // SAFETY: as above.
     unsafe {
-        platform::copy(
-            &locked(host.address(), 1024),
-            &at(device.address(), 1024),
-            &shared,
-        )
-        .map(drop)
-        .unwrap()
+        platform::copy(&locked(&host, 0, 1024), &at(&device, 0, 1024), &shared)
+            .map(drop)
+            .unwrap()
     };
     shared.synchronize().unwrap();
     assert!(read(&host).iter().all(|byte| *byte == 5));
@@ -557,13 +530,9 @@ fn retained_storage_outlives_its_creator_and_changes_access_in_place() {
     // SAFETY: both ranges lie inside their allocations, which outlive the
     // synchronization.
     unsafe {
-        platform::copy(
-            &at(created.address(), 4096),
-            &locked(host.address(), 4096),
-            &stream,
-        )
-        .map(drop)
-        .unwrap()
+        platform::copy(&at(&created, 0, 4096), &locked(&host, 0, 4096), &stream)
+            .map(drop)
+            .unwrap()
     };
     stream.synchronize().unwrap();
     let descriptor = created.export_descriptor().unwrap().unwrap();
@@ -582,16 +551,12 @@ fn retained_storage_outlives_its_creator_and_changes_access_in_place() {
             .unwrap();
     // SAFETY: as above; the mapping is read only for the copy.
     unsafe {
-        platform::fill_u8(&locked(host.address(), 4096), 0, &stream)
+        platform::fill_u8(&locked(&host, 0, 4096), 0, &stream)
             .map(drop)
             .unwrap();
-        platform::copy(
-            &locked(host.address(), 4096),
-            &at(retained.address(), 4096),
-            &stream,
-        )
-        .map(drop)
-        .unwrap();
+        platform::copy(&locked(&host, 0, 4096), &at(&retained, 0, 4096), &stream)
+            .map(drop)
+            .unwrap();
     }
     stream.synchronize().unwrap();
     assert_eq!(read(&host), pattern);
@@ -606,16 +571,12 @@ fn retained_storage_outlives_its_creator_and_changes_access_in_place() {
     assert_eq!(retained.address(), address);
     // SAFETY: the write lies inside the now read-write mapping.
     unsafe {
-        platform::fill_u8(&at(retained.address(), 16), 9, &stream)
+        platform::fill_u8(&at(&retained, 0, 16), 9, &stream)
             .map(drop)
             .unwrap();
-        platform::copy(
-            &locked(host.address(), 4096),
-            &at(again.address(), 4096),
-            &stream,
-        )
-        .map(drop)
-        .unwrap();
+        platform::copy(&locked(&host, 0, 4096), &at(&again, 0, 4096), &stream)
+            .map(drop)
+            .unwrap();
     }
     stream.synchronize().unwrap();
     let bytes = read(&host);
@@ -641,10 +602,10 @@ fn exportable_storage_maps_through_imports_and_aliases() {
 
     // SAFETY: the ranges outlive the synchronization below.
     unsafe {
-        platform::fill_u8(&at(first.address(), granularity), 1, &stream)
+        platform::fill_u8(&at(&first, 0, granularity), 1, &stream)
             .map(drop)
             .unwrap();
-        platform::fill_u8(&at(second.address(), granularity), 2, &stream)
+        platform::fill_u8(&at(&second, 0, granularity), 2, &stream)
             .map(drop)
             .unwrap();
     }
@@ -657,8 +618,8 @@ fn exportable_storage_maps_through_imports_and_aliases() {
     // SAFETY: as above.
     unsafe {
         platform::copy(
-            &locked(host.address(), granularity),
-            &at(imported.address(), granularity),
+            &locked(&host, 0, granularity),
+            &at(&imported, 0, granularity),
             &stream,
         )
         .map(drop)
@@ -670,12 +631,12 @@ fn exportable_storage_maps_through_imports_and_aliases() {
     // Writes through the alias land in the aliased allocations.
     // SAFETY: as above.
     unsafe {
-        platform::fill_u8(&at(alias.address() + granularity as u64, 16), 5, &stream)
+        platform::fill_u8(&at(&alias, granularity, 16), 5, &stream)
             .map(drop)
             .unwrap();
         platform::copy(
-            &locked(host.address(), 2 * granularity),
-            &at(alias.address(), 2 * granularity),
+            &locked(&host, 0, 2 * granularity),
+            &at(&alias, 0, 2 * granularity),
             &stream,
         )
         .map(drop)
@@ -695,13 +656,9 @@ fn exportable_storage_maps_through_imports_and_aliases() {
     drop((first, second));
     // SAFETY: as above.
     unsafe {
-        platform::copy(
-            &locked(host.address(), 16),
-            &at(alias.address(), 16),
-            &stream,
-        )
-        .map(drop)
-        .unwrap();
+        platform::copy(&locked(&host, 0, 16), &at(&alias, 0, 16), &stream)
+            .map(drop)
+            .unwrap();
     }
     stream.synchronize().unwrap();
     assert!(read(&host)[..16].iter().all(|byte| *byte == 1));
@@ -734,9 +691,9 @@ fn capturing_streams_report_capture_and_reject_storage_operations() {
     // SAFETY: the ranges lie inside the allocation, which outlives the capture.
     let (whole, head, tail) = unsafe {
         (
-            at(device.address(), 256),
-            at(device.address(), 64),
-            at(device.address() + 128, 64),
+            at(&device, 0, 256),
+            at(&device, 0, 64),
+            at(&device, 128, 64),
         )
     };
     let mut batch = CopyBatch::new();
@@ -784,7 +741,7 @@ fn graph_executables_launch_on_another_stream() {
     let capture = Capture::begin(&source, CaptureMode::Relaxed).unwrap();
     let mut kept = Kept::default();
     // SAFETY: the fill lies inside the allocation, which outlives every launch.
-    let filled = unsafe { at(device.address(), 256) };
+    let filled = unsafe { at(&device, 0, 256) };
     platform::Recording::new(&source, &mut kept)
         .unwrap()
         .fill_u8(&filled, 7)
@@ -795,17 +752,13 @@ fn graph_executables_launch_on_another_stream() {
     // SAFETY: the ranges lie inside the allocation and the pinned buffer; the
     // stream orders the clearing fill, the launch and the read back.
     unsafe {
-        platform::fill_u8(&at(device.address(), 256), 0, &stream)
+        platform::fill_u8(&at(&device, 0, 256), 0, &stream)
             .map(drop)
             .unwrap();
         launched.launch(&stream).unwrap();
-        platform::copy(
-            &locked(host.address(), 256),
-            &at(device.address(), 256),
-            &stream,
-        )
-        .map(drop)
-        .unwrap();
+        platform::copy(&locked(&host, 0, 256), &at(&device, 0, 256), &stream)
+            .map(drop)
+            .unwrap();
     }
     stream.synchronize().unwrap();
     assert_eq!(read(&host), vec![7; 256]);
@@ -822,12 +775,16 @@ fn an_edge_orders_a_branch_captured_later_before_one_captured_earlier() {
     let stream = Stream::new(DEVICE).unwrap();
     let device = DeviceAllocation::linear(DEVICE, 256).unwrap();
     let host = PinnedBuffer::new(DEVICE, 64).unwrap();
-    let (written, copied) = (device.address(), device.address() + 128);
 
     // SAFETY: every range lies inside the allocation and the pinned buffer, which outlive the
     // launches' synchronization below.
-    let (written, copied, host_lease) =
-        unsafe { (at(written, 64), at(copied, 64), locked(host.address(), 64)) };
+    let (written, copied, host_lease) = unsafe {
+        (
+            at(&device, 0, 64),
+            at(&device, 128, 64),
+            locked(&host, 0, 64),
+        )
+    };
     let mut kept = Kept::default();
 
     let capture = Capture::begin(&stream, CaptureMode::Relaxed).unwrap();
@@ -890,7 +847,6 @@ fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another
     let mut segmented =
         SegmentedMapping::reserve(DEVICE, &[granularity, 4 * granularity], &[]).unwrap();
     let _first = segmented.create(0).unwrap();
-    let spare = segmented.address() + granularity as u64;
 
     assert!(segmented.create_within(1, 5 * granularity).is_err());
     assert!(segmented.create_within(1, granularity + 1).is_err());
@@ -905,15 +861,15 @@ fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another
     // SAFETY: both fills lie in mapped segments, and the copies read 8 mapped bytes into the
     // pinned buffer, which outlives the stream's synchronization.
     unsafe {
-        platform::fill_u8(&at(segmented.address(), granularity), 3, &stream)
+        platform::fill_u8(&at(&segmented, 0, granularity), 3, &stream)
             .map(drop)
             .unwrap();
-        platform::fill_u8(&at(spare, granularity), 9, &stream)
+        platform::fill_u8(&at(&segmented, granularity, granularity), 9, &stream)
             .map(drop)
             .unwrap();
         platform::copy(
-            &locked(host.address(), 8),
-            &at(spare + granularity as u64 - 8, 8),
+            &locked(&host, 0, 8),
+            &at(&segmented, 2 * granularity - 8, 8),
             &stream,
         )
         .map(drop)
@@ -922,8 +878,15 @@ fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another
     stream.synchronize().unwrap();
     assert_eq!(read(&host), [9; 8]);
     // SAFETY: as above, the last bytes of the first segment.
-    unsafe { platform::copy(&locked(host.address(), 8), &at(spare - 8, 8), &stream).map(drop) }
-        .unwrap();
+    unsafe {
+        platform::copy(
+            &locked(&host, 0, 8),
+            &at(&segmented, granularity - 8, 8),
+            &stream,
+        )
+        .map(drop)
+    }
+    .unwrap();
     stream.synchronize().unwrap();
     assert_eq!(read(&host), [3; 8]);
 
@@ -931,13 +894,12 @@ fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another
     segmented.release(1).unwrap();
     assert!(!segmented.is_mapped(1));
     segmented.create_within(1, 3 * granularity).unwrap();
-    let last = spare + 3 * granularity as u64 - 8;
     // SAFETY: the fill and the copy lie in the three granularities just mapped.
+    let last = unsafe { at(&segmented, 4 * granularity - 8, 8) };
+    // SAFETY: as above, and the pinned buffer holds the 8 bytes the copy writes.
     unsafe {
-        platform::fill_u8(&at(last, 8), 5, &stream)
-            .map(drop)
-            .unwrap();
-        platform::copy(&locked(host.address(), 8), &at(last, 8), &stream)
+        platform::fill_u8(&last, 5, &stream).map(drop).unwrap();
+        platform::copy(&locked(&host, 0, 8), &last, &stream)
             .map(drop)
             .unwrap();
     }
@@ -967,7 +929,7 @@ fn a_pitched_fill_across_a_released_segment_is_refused() {
     // SAFETY: each row lies inside a mapped segment.
     let spanning = unsafe {
         platform::fill_rows_u8(
-            &at(segmented.address(), pitch + granularity / 2),
+            &at(&segmented, 0, pitch + granularity / 2),
             pitch,
             granularity / 2,
             2,
@@ -981,10 +943,7 @@ fn a_pitched_fill_across_a_released_segment_is_refused() {
             // SAFETY: the row lies inside column `column`'s mapped segment.
             unsafe {
                 platform::fill_rows_u8(
-                    &at(
-                        segmented.address() + (column * pitch) as u64,
-                        granularity / 2,
-                    ),
+                    &at(&segmented, column * pitch, granularity / 2),
                     pitch,
                     granularity / 2,
                     1,
@@ -1057,7 +1016,7 @@ fn pitched_copies_with_a_host_end_land_every_row_at_its_pitch() {
     // SAFETY: every range outlives the synchronization below.
     unsafe {
         platform::fill_u8(
-            &at(device.address(), DESTINATION_PITCH * ROWS * LAYERS),
+            &at(&*device, 0, DESTINATION_PITCH * ROWS * LAYERS),
             0,
             &stream,
         )
@@ -1065,8 +1024,8 @@ fn pitched_copies_with_a_host_end_land_every_row_at_its_pitch() {
         .unwrap();
         batch.submit(&stream).map(drop).unwrap();
         platform::copy(
-            &locked(readback.address(), DESTINATION_PITCH * ROWS * LAYERS),
-            &at(device.address(), DESTINATION_PITCH * ROWS * LAYERS),
+            &locked(&readback, 0, DESTINATION_PITCH * ROWS * LAYERS),
+            &at(&*device, 0, DESTINATION_PITCH * ROWS * LAYERS),
             &stream,
         )
         .map(drop)
@@ -1120,8 +1079,8 @@ fn a_pitched_copy_across_a_released_segment_is_refused() {
     // synchronization below; the rows copied lie inside mapped segments.
     let (target_lease, source_lease) = unsafe {
         (
-            at(target.address(), 2 * width),
-            at(segmented.address(), 4 * granularity),
+            at(&target, 0, 2 * width),
+            at(&segmented, 0, 4 * granularity),
         )
     };
     let mut spanning = PitchedBatch::new();
@@ -1156,10 +1115,7 @@ fn a_pitched_copy_across_a_released_segment_is_refused() {
     let (refused, copied) = unsafe {
         for column in 0..2_u8 {
             platform::fill_u8(
-                &at(
-                    segmented.address() + (usize::from(column) * pitch) as u64,
-                    width,
-                ),
+                &at(&segmented, usize::from(column) * pitch, width),
                 column + 1,
                 &stream,
             )
@@ -1169,8 +1125,8 @@ fn a_pitched_copy_across_a_released_segment_is_refused() {
         let refused = spanning.submit(&stream).map(drop);
         let copied = bounded.submit(&stream).and_then(|_| {
             platform::copy(
-                &locked(host.address(), 2 * width),
-                &at(target.address(), 2 * width),
+                &locked(&host, 0, 2 * width),
+                &at(&target, 0, 2 * width),
                 &stream,
             )
             .map(drop)
@@ -1252,32 +1208,32 @@ fn single_rank_communicators_run_collectives() {
 
     // SAFETY: the buffers outlive the synchronization below.
     unsafe {
-        platform::fill_u32(&at(data.address(), 16), 41, &stream)
+        platform::fill_u32(&at(&data, 0, 16), 41, &stream)
             .map(drop)
             .unwrap()
     };
-    let words = DeviceRange::new(DevicePtr::from_address(data.address()), data.len());
+    // SAFETY: `data` outlives the synchronization below, which the collectives precede.
+    let (words, short) = unsafe { (at(&data, 0, 16), at(&data, 0, 8)) };
     communicator
         .all_reduce(
             &stream,
-            words,
-            words,
+            &words,
+            &words,
             4,
             platform::DataType::Int32,
             ReduceOp::Min,
         )
         .unwrap();
     communicator
-        .broadcast(&stream, words, words, 4, platform::DataType::Int32, 0)
+        .broadcast(&stream, &words, &words, 4, platform::DataType::Int32, 0)
         .unwrap();
-    // A collective whose stated ranges cannot hold the elements it asks for
-    // fails before any NCCL call is made.
-    let short = DeviceRange::new(DevicePtr::from_address(data.address()), 8);
+    // A collective whose leases cannot hold the elements it asks for fails before any NCCL call
+    // is made.
     let refused = communicator
         .all_reduce(
             &stream,
-            short,
-            words,
+            &short,
+            &words,
             4,
             platform::DataType::Int32,
             ReduceOp::Min,
@@ -1289,13 +1245,9 @@ fn single_rank_communicators_run_collectives() {
     );
     // SAFETY: the buffer outlives the synchronization below.
     unsafe {
-        platform::copy(
-            &locked(host.address(), 16),
-            &at(data.address(), 16),
-            &stream,
-        )
-        .map(drop)
-        .unwrap()
+        platform::copy(&locked(&host, 0, 16), &at(&data, 0, 16), &stream)
+            .map(drop)
+            .unwrap()
     };
     stream.synchronize().unwrap();
     let words: Vec<u32> = read(&host)
@@ -1326,7 +1278,7 @@ fn a_released_segment_is_mapped_again_at_its_address() {
     unsafe {
         for index in 0..3 {
             platform::fill_u8(
-                &at(address + (index * granularity) as u64, granularity),
+                &at(&segmented, index * granularity, granularity),
                 index as u8 + 1,
                 &stream,
             )
@@ -1344,8 +1296,8 @@ fn a_released_segment_is_mapped_again_at_its_address() {
     // SAFETY: as above.
     unsafe {
         platform::copy(
-            &locked(host.address(), 3 * granularity),
-            &at(other.address(), 3 * granularity),
+            &locked(&host, 0, 3 * granularity),
+            &at(&other, 0, 3 * granularity),
             &stream,
         )
         .map(drop)
@@ -1371,16 +1323,12 @@ fn a_released_segment_is_mapped_again_at_its_address() {
     assert_eq!(segmented.address(), address);
     // SAFETY: as above.
     unsafe {
-        platform::fill_u8(
-            &at(address + (2 * granularity) as u64, granularity),
-            9,
-            &stream,
-        )
-        .map(drop)
-        .unwrap();
+        platform::fill_u8(&at(&segmented, 2 * granularity, granularity), 9, &stream)
+            .map(drop)
+            .unwrap();
         platform::copy(
-            &locked(host.address(), 3 * granularity),
-            &at(address, 3 * granularity),
+            &locked(&host, 0, 3 * granularity),
+            &at(&segmented, 0, 3 * granularity),
             &stream,
         )
         .map(drop)
@@ -1416,26 +1364,22 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
     // SAFETY: every fill lies in a live allocation; synchronization precedes
     // capture and the change of access rights.
     unsafe {
-        platform::fill_u8(&at(active.address(), bytes), 7, &stream)
+        platform::fill_u8(&at(&active, 0, bytes), 7, &stream)
             .map(drop)
             .unwrap();
-        platform::fill_u8(&at(source.address(), granularity), 13, &stream)
+        platform::fill_u8(&at(&source, 0, granularity), 13, &stream)
             .map(drop)
             .unwrap();
-        platform::fill_u8(
-            &at(source.address() + granularity as u64, granularity),
-            17,
-            &stream,
-        )
-        .map(drop)
-        .unwrap();
+        platform::fill_u8(&at(&source, granularity, granularity), 17, &stream)
+            .map(drop)
+            .unwrap();
     }
     stream.synchronize().unwrap();
     source.protect(Protection::ReadOnly).unwrap();
     let capture = Capture::begin(&stream, CaptureMode::Relaxed).unwrap();
     let mut kept = Kept::default();
     // SAFETY: the copy borrows allocations that outlive the executable.
-    let (into, from) = unsafe { (locked(host.address(), bytes), at(active.address(), bytes)) };
+    let (into, from) = unsafe { (locked(&host, 0, bytes), at(&active, 0, bytes)) };
     platform::Recording::new(&stream, &mut kept)
         .unwrap()
         .copy(&into, &from)
@@ -1463,13 +1407,9 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
     // The predecessor's alias still reads the original immutable bytes.
     // SAFETY: both copy ranges remain mapped through the synchronization.
     unsafe {
-        platform::copy(
-            &locked(host.address(), bytes),
-            &at(shared.address(), bytes),
-            &stream,
-        )
-        .map(drop)
-        .unwrap()
+        platform::copy(&locked(&host, 0, bytes), &at(&shared, 0, bytes), &stream)
+            .map(drop)
+            .unwrap()
     };
     stream.synchronize().unwrap();
     assert_eq!(read(&host), vec![7; bytes]);
@@ -1481,13 +1421,9 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
             PeerMapping::import(DEVICE, &ShareableHandle::Fabric(handle), bytes).unwrap();
         // SAFETY: both allocations stay alive until the copy completes.
         unsafe {
-            platform::copy(
-                &locked(host.address(), bytes),
-                &at(imported.address(), bytes),
-                &stream,
-            )
-            .map(drop)
-            .unwrap()
+            platform::copy(&locked(&host, 0, bytes), &at(&imported, 0, bytes), &stream)
+                .map(drop)
+                .unwrap()
         };
         stream.synchronize().unwrap();
         assert_eq!(read(&host), vec![7; bytes]);
@@ -1637,7 +1573,7 @@ fn libraries_load_a_binary_image_and_launch_its_kernel() {
 
     // SAFETY: the fill and the copy lie inside the allocation; the launch's
     // parameters are the kernel's, and the value they point at outlives it.
-    unsafe { platform::fill_u32(&at(storage.address(), 32), 1, &stream).map(drop) }.unwrap();
+    unsafe { platform::fill_u32(&at(&storage, 0, 32), 1, &stream).map(drop) }.unwrap();
     let mut out = storage.address();
     let mut value = 2u32;
     let mut parameters: [*mut c_void; 2] = [(&raw mut out).cast(), (&raw mut value).cast()];
@@ -1653,15 +1589,8 @@ fn libraries_load_a_binary_image_and_launch_its_kernel() {
     .unwrap();
     // SAFETY: the copy reads the allocation into the pinned buffer of the same
     // size.
-    unsafe {
-        platform::copy(
-            &locked(host.address(), 32),
-            &at(storage.address(), 32),
-            &stream,
-        )
-        .map(drop)
-    }
-    .unwrap();
+    unsafe { platform::copy(&locked(&host, 0, 32), &at(&storage, 0, 32), &stream).map(drop) }
+        .unwrap();
     stream.synchronize().unwrap();
 
     assert_eq!(words(&host), vec![3; 8]);
@@ -1750,17 +1679,13 @@ fn launch_ex_carries_the_grid_shared_memory_and_launch_attributes() {
     // SAFETY: the allocation holds one seven-word record per block; the
     // parameter matches `report(u64)` and outlives the launch and sync.
     unsafe {
-        platform::fill_u8(
-            &at(storage.address(), 7 * 4 * blocks as usize),
-            0xff,
-            &stream,
-        )
-        .map(drop)
-        .unwrap();
+        platform::fill_u8(&at(&storage, 0, 7 * 4 * blocks as usize), 0xff, &stream)
+            .map(drop)
+            .unwrap();
         report.launch_ex(&stream, &config, &mut parameters).unwrap();
         platform::copy(
-            &locked(host.address(), 7 * 4 * blocks as usize),
-            &at(storage.address(), 7 * 4 * blocks as usize),
+            &locked(&host, 0, 7 * 4 * blocks as usize),
+            &at(&storage, 0, 7 * 4 * blocks as usize),
             &stream,
         )
         .map(drop)
@@ -1798,17 +1723,13 @@ fn launch_ex_carries_the_grid_shared_memory_and_launch_attributes() {
         // SAFETY: as above; the record at the allocation's start is inside it
         // and `parameters` matches `report(u64)`.
         unsafe {
-            platform::fill_u8(&at(storage.address(), 28), 0xff, &stream)
+            platform::fill_u8(&at(&storage, 0, 28), 0xff, &stream)
                 .map(drop)
                 .unwrap();
             report.launch_ex(&stream, &config, &mut parameters).unwrap();
-            platform::copy(
-                &locked(host.address(), 28),
-                &at(storage.address(), 28),
-                &stream,
-            )
-            .map(drop)
-            .unwrap();
+            platform::copy(&locked(&host, 0, 28), &at(&storage, 0, 28), &stream)
+                .map(drop)
+                .unwrap();
         }
         stream.synchronize().unwrap();
         assert_eq!(words(&host)[..7], [0, 0, 0, 0, 0, 0, 0], "{config:?}");
@@ -1834,15 +1755,15 @@ fn launch_ex_carries_the_grid_shared_memory_and_launch_attributes() {
         // SAFETY: four records of eight words lie in the allocation and
         // `parameters` matches `report_cluster(u64)`.
         unsafe {
-            platform::fill_u8(&at(storage.address(), records), 0xff, &stream)
+            platform::fill_u8(&at(&storage, 0, records), 0xff, &stream)
                 .map(drop)
                 .unwrap();
             cluster
                 .launch_ex(&stream, &config, &mut parameters)
                 .unwrap();
             platform::copy(
-                &locked(host.address(), records),
-                &at(storage.address(), records),
+                &locked(&host, 0, records),
+                &at(&storage, 0, records),
                 &stream,
             )
             .map(drop)
@@ -1922,15 +1843,8 @@ fn recapture_builds_an_executable_of_the_new_capture() {
     before_exec.launch(&stream).unwrap();
     after_exec.launch(&stream).unwrap();
     // SAFETY: the copy reads the allocation into the pinned buffer.
-    unsafe {
-        platform::copy(
-            &locked(host.address(), 32),
-            &at(storage.address(), 32),
-            &stream,
-        )
-        .map(drop)
-    }
-    .unwrap();
+    unsafe { platform::copy(&locked(&host, 0, 32), &at(&storage, 0, 32), &stream).map(drop) }
+        .unwrap();
     stream.synchronize().unwrap();
     assert_eq!(
         words(&host),
@@ -2006,18 +1920,11 @@ fn a_copy_of_a_template_launches_another_function_at_its_kernel_nodes() {
 
     let launched = |exec: &platform::GraphExec| {
         // SAFETY: the fill and the copy address the allocation and the pinned buffer.
-        unsafe { platform::fill_u32(&at(storage.address(), 64), 0, &stream).map(drop) }.unwrap();
+        unsafe { platform::fill_u32(&at(&storage, 0, 64), 0, &stream).map(drop) }.unwrap();
         exec.launch(&stream).unwrap();
         // SAFETY: the copy reads the allocation into the pinned buffer.
-        unsafe {
-            platform::copy(
-                &locked(host.address(), 64),
-                &at(storage.address(), 64),
-                &stream,
-            )
-            .map(drop)
-        }
-        .unwrap();
+        unsafe { platform::copy(&locked(&host, 0, 64), &at(&storage, 0, 64), &stream).map(drop) }
+            .unwrap();
         stream.synchronize().unwrap();
         words(&host)
     };
@@ -2072,15 +1979,8 @@ fn an_executable_takes_a_capture_of_its_topology_in_place() {
     exec.update(&second).unwrap();
     exec.launch(&stream).unwrap();
     // SAFETY: the copy reads the allocation into the pinned buffer.
-    unsafe {
-        platform::copy(
-            &locked(host.address(), 32),
-            &at(storage.address(), 32),
-            &stream,
-        )
-        .map(drop)
-    }
-    .unwrap();
+    unsafe { platform::copy(&locked(&host, 0, 32), &at(&storage, 0, 32), &stream).map(drop) }
+        .unwrap();
     stream.synchronize().unwrap();
     assert_eq!(
         words(&host),
@@ -2247,15 +2147,16 @@ fn a_communicator_splits_into_a_subgroup_and_a_rank_left_out_gets_none() {
     let host = PinnedBuffer::new(DEVICE, 16).unwrap();
     // SAFETY: the buffers outlive the synchronization below.
     unsafe {
-        platform::fill_u32(&at(data.address(), 16), 41, &stream)
+        platform::fill_u32(&at(&data, 0, 16), 41, &stream)
             .map(drop)
             .unwrap()
     };
-    let words = DeviceRange::new(DevicePtr::from_address(data.address()), data.len());
+    // SAFETY: `data` outlives the synchronization below, which the collective precedes.
+    let words = unsafe { at(&data, 0, 16) };
     tp.all_reduce(
         &stream,
-        words,
-        words,
+        &words,
+        &words,
         4,
         platform::DataType::Int32,
         ReduceOp::Min,
@@ -2263,13 +2164,9 @@ fn a_communicator_splits_into_a_subgroup_and_a_rank_left_out_gets_none() {
     .unwrap();
     // SAFETY: the buffer outlives the synchronization below.
     unsafe {
-        platform::copy(
-            &locked(host.address(), 16),
-            &at(data.address(), 16),
-            &stream,
-        )
-        .map(drop)
-        .unwrap()
+        platform::copy(&locked(&host, 0, 16), &at(&data, 0, 16), &stream)
+            .map(drop)
+            .unwrap()
     };
     stream.synchronize().unwrap();
     let reduced: Vec<u32> = read(&host)
@@ -2334,26 +2231,22 @@ fn two_rank_half(rank: i32, id: UniqueId) -> Result<(), String> {
     }
     // SAFETY: the host array is live and the stream is synchronized below.
     unsafe {
-        platform::copy(
-            &at(send.address(), 16),
-            &at(pattern.as_ptr() as u64, 16),
-            &stream,
-        )
-        .map(drop)
-        .map_err(|error| error.to_string())?;
-        platform::fill_u32(&at(recv.address(), 16), 0, &stream)
+        platform::copy_from_host(&at(&send, 0, 16), pattern.as_flattened(), &stream)
+            .map(drop)
+            .map_err(|error| error.to_string())?;
+        platform::fill_u32(&at(&recv, 0, 16), 0, &stream)
             .map(drop)
             .map_err(|error| error.to_string())?;
     }
 
     // The group is reached through a shared reference, as a worker's ranks reach it.
-    let send_range = DeviceRange::new(DevicePtr::from_address(send.address()), 16);
-    let recv_range = DeviceRange::new(DevicePtr::from_address(recv.address()), 16);
+    // SAFETY: both allocations outlive the synchronization below, which the collectives precede.
+    let (send_range, recv_range) = unsafe { (at(&send, 0, 16), at(&recv, 0, 16)) };
     group
         .all_to_all(
             &stream,
-            send_range,
-            recv_range,
+            &send_range,
+            &recv_range,
             2,
             platform::DataType::Uint32,
         )
@@ -2362,23 +2255,16 @@ fn two_rank_half(rank: i32, id: UniqueId) -> Result<(), String> {
     group
         .all_reduce(
             &stream,
-            recv_range,
-            recv_range,
+            &recv_range,
+            &recv_range,
             4,
             platform::DataType::Uint32,
             ReduceOp::Sum,
         )
         .map_err(|error| error.to_string())?;
     // SAFETY: the copy fills the pinned buffer and the stream is synchronized.
-    unsafe {
-        platform::copy(
-            &locked(host.address(), 16),
-            &at(recv.address(), 16),
-            &stream,
-        )
-        .map(drop)
-    }
-    .map_err(|error| error.to_string())?;
+    unsafe { platform::copy(&locked(&host, 0, 16), &at(&recv, 0, 16), &stream).map(drop) }
+        .map_err(|error| error.to_string())?;
     stream.synchronize().map_err(|error| error.to_string())?;
 
     // Rank r read `[100·r, 100·r + 1, 100·r + 10, 100·r + 11]`; summed over
@@ -2467,33 +2353,31 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
         }
         // SAFETY: source slices stay alive through stream synchronization below.
         unsafe {
-            platform::copy(
-                &at(d_src_f32.address(), f32_bytes),
-                &at(host_f32.as_ptr() as u64, f32_bytes),
-                &stream,
-            )
-            .map(drop)
-            .map_err(|e| e.to_string())?;
-            platform::copy(
-                &at(d_bf16.address(), bf16_bytes),
-                &at(host_bf16.as_ptr() as u64, bf16_bytes),
-                &stream,
-            )
-            .map(drop)
-            .map_err(|e| e.to_string())?;
-            platform::fill_u8(&at(d_dst_f32.address(), f32_bytes), 0, &stream)
+            platform::copy_from_host(&at(&d_src_f32, 0, f32_bytes), &host_f32, &stream)
+                .map(drop)
+                .map_err(|e| e.to_string())?;
+            platform::copy_from_host(&at(&d_bf16, 0, bf16_bytes), &host_bf16, &stream)
+                .map(drop)
+                .map_err(|e| e.to_string())?;
+            platform::fill_u8(&at(&d_dst_f32, 0, f32_bytes), 0, &stream)
                 .map(drop)
                 .map_err(|e| e.to_string())?;
         }
 
-        let src_f32 = DeviceRange::new(DevicePtr::from_address(d_src_f32.address()), f32_bytes);
-        let dst_f32 = DeviceRange::new(DevicePtr::from_address(d_dst_f32.address()), f32_bytes);
-        let buf_bf16 = DeviceRange::new(DevicePtr::from_address(d_bf16.address()), bf16_bytes);
+        // SAFETY: the allocations outlive the synchronization below, which the collectives
+        // precede.
+        let (src_f32, dst_f32, buf_bf16) = unsafe {
+            (
+                at(&d_src_f32, 0, f32_bytes),
+                at(&d_dst_f32, 0, f32_bytes),
+                at(&d_bf16, 0, bf16_bytes),
+            )
+        };
 
         comm.all_reduce(
             &stream,
-            src_f32,
-            dst_f32,
+            &src_f32,
+            &dst_f32,
             count,
             platform::DataType::Float32,
             ReduceOp::Sum,
@@ -2501,8 +2385,8 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
         .map_err(|e| e.to_string())?;
         comm.all_reduce(
             &stream,
-            buf_bf16,
-            buf_bf16,
+            &buf_bf16,
+            &buf_bf16,
             count,
             platform::DataType::Bfloat16,
             ReduceOp::Sum,
@@ -2512,15 +2396,15 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
         // SAFETY: pinned buffers are synchronized below before reading.
         unsafe {
             platform::copy(
-                &at(h_f32.address(), f32_bytes),
-                &at(d_dst_f32.address(), f32_bytes),
+                &at(&h_f32, 0, f32_bytes),
+                &at(&d_dst_f32, 0, f32_bytes),
                 &stream,
             )
             .map(drop)
             .map_err(|e| e.to_string())?;
             platform::copy(
-                &at(h_bf16.address(), bf16_bytes),
-                &at(d_bf16.address(), bf16_bytes),
+                &at(&h_bf16, 0, bf16_bytes),
+                &at(&d_bf16, 0, bf16_bytes),
                 &stream,
             )
             .map(drop)
@@ -2549,22 +2433,19 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
     // 2. Fallback paths (non-Sum op, unaligned count) on the same communicator.
     {
         let fallback_vals = [(rank + 1) as f32, (rank + 10) as f32, (rank + 20) as f32];
+        let fallback_bytes: Vec<u8> = fallback_vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
         // SAFETY: host slice lives until synchronization.
         unsafe {
-            platform::copy(
-                &at(d_src_f32.address(), 12),
-                &at(fallback_vals.as_ptr() as u64, 12),
-                &stream,
-            )
-            .map(drop)
-            .map_err(|e| e.to_string())?;
+            platform::copy_from_host(&at(&d_src_f32, 0, 12), &fallback_bytes, &stream)
+                .map(drop)
+                .map_err(|e| e.to_string())?;
         }
-        let range = DeviceRange::new(DevicePtr::from_address(d_src_f32.address()), 12);
-        let dst = DeviceRange::new(DevicePtr::from_address(d_dst_f32.address()), 12);
+        // SAFETY: as above.
+        let (range, dst) = unsafe { (at(&d_src_f32, 0, 12), at(&d_dst_f32, 0, 12)) };
         comm.all_reduce(
             &stream,
-            range,
-            dst,
+            &range,
+            &dst,
             3,
             platform::DataType::Float32,
             ReduceOp::Max,
@@ -2572,13 +2453,9 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
         .map_err(|e| e.to_string())?;
         // SAFETY: pinned buffer synchronized below.
         unsafe {
-            platform::copy(
-                &at(h_f32.address(), 12),
-                &at(d_dst_f32.address(), 12),
-                &stream,
-            )
-            .map(drop)
-            .map_err(|e| e.to_string())?;
+            platform::copy(&at(&h_f32, 0, 12), &at(&d_dst_f32, 0, 12), &stream)
+                .map(drop)
+                .map_err(|e| e.to_string())?;
         }
         stream.synchronize().map_err(|e| e.to_string())?;
         // SAFETY: stream synchronized.
@@ -2607,26 +2484,27 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
         }
         // SAFETY: host slice lives until sync below.
         unsafe {
-            platform::copy(
-                &at(d_src_f32.address(), b2),
-                &at(init_buf.as_ptr() as u64, b2),
-                &stream,
-            )
-            .map(drop)
-            .map_err(|e| e.to_string())?;
+            platform::copy_from_host(&at(&d_src_f32, 0, b2), &init_buf, &stream)
+                .map(drop)
+                .map_err(|e| e.to_string())?;
         }
         stream.synchronize().map_err(|e| e.to_string())?;
 
         let capture = Capture::begin(&stream, CaptureMode::Relaxed).map_err(|e| e.to_string())?;
-        let s1 = DeviceRange::new(DevicePtr::from_address(d_src_f32.address()), b1);
-        let r1 = DeviceRange::new(DevicePtr::from_address(d_dst_f32.address()), b1);
-        let s2 = DeviceRange::new(DevicePtr::from_address(d_src_f32.address()), b2);
-        let r2 = DeviceRange::new(DevicePtr::from_address(d_dst_f32.address()), b2);
+        // SAFETY: the allocations outlive every replay of the graph, each synchronized below.
+        let (s1, r1, s2, r2) = unsafe {
+            (
+                at(&d_src_f32, 0, b1),
+                at(&d_dst_f32, 0, b1),
+                at(&d_src_f32, 0, b2),
+                at(&d_dst_f32, 0, b2),
+            )
+        };
         for _ in 0..40 {
             comm.all_reduce(
                 &stream,
-                s1,
-                r1,
+                &s1,
+                &r1,
                 c1,
                 platform::DataType::Float32,
                 ReduceOp::Sum,
@@ -2634,8 +2512,8 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
             .map_err(|e| e.to_string())?;
             comm.all_reduce(
                 &stream,
-                s2,
-                r2,
+                &s2,
+                &r2,
                 c2,
                 platform::DataType::Float32,
                 ReduceOp::Sum,
@@ -2649,12 +2527,7 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
             exec.launch(&stream).map_err(|e| e.to_string())?;
             // SAFETY: pinned buffer synchronized below.
             unsafe {
-                platform::copy(
-                    &at(h_f32.address(), b2),
-                    &at(d_dst_f32.address(), b2),
-                    &stream,
-                )
-                .map(drop)
+                platform::copy(&at(&h_f32, 0, b2), &at(&d_dst_f32, 0, b2), &stream).map(drop)
             }
             .map_err(|e| e.to_string())?;
             stream.synchronize().map_err(|e| e.to_string())?;
@@ -2754,14 +2627,14 @@ const fn zeroed(bytes: usize) -> Reservation {
     }
 }
 
-/// Copies `bytes` bytes at device address `address` into host memory through
-/// `stream`.
-fn download(_rank: i32, address: u64, bytes: usize, stream: &Stream) -> Result<Vec<u8>, String> {
+/// Copies the `bytes` bytes at device address `address`, which lie in `lease`, into host memory
+/// through `stream`.
+fn download(lease: &Lease, address: u64, bytes: usize, stream: &Stream) -> Result<Vec<u8>, String> {
     let mut out = vec![0u8; bytes];
-    // SAFETY: the copy reads `bytes` bytes of mapped device memory into `out`,
-    // synchronized before `copy_to_host` returns.
-    platform::copy_to_host(&mut out, &unsafe { at(address, bytes) }, stream)
+    let from = lease
+        .narrow(address, bytes as u64)
         .map_err(|e| e.to_string())?;
+    platform::copy_to_host(&mut out, &from, stream).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
@@ -2833,8 +2706,11 @@ fn peer_store_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Res
     // pinned buffer of that size, synchronized below.
     unsafe {
         platform::copy(
-            &locked(host.address(), ranks * 8),
-            &at(window.unicast + OFFSET, ranks * 8),
+            &locked(&host, 0, ranks * 8),
+            &window
+                .peers_lease
+                .narrow(window.unicast + OFFSET, (ranks * 8) as u64)
+                .map_err(|e| e.to_string())?,
             &stream,
         )
         .map(drop)
@@ -2924,29 +2800,17 @@ fn two_shot_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Resul
     let upload = |count: usize| -> Result<Vec<u8>, String> {
         let values: Vec<f32> = (0..count).map(|i| input(rank as usize, i)).collect();
         let bytes = f32_bytes(&values);
-        // SAFETY: the host bytes outlive the synchronization the caller makes
-        // before they drop.
-        unsafe {
-            platform::copy(
-                &at(x.address(), bytes.len()),
-                &at(bytes.as_ptr() as u64, bytes.len()),
-                &stream,
-            )
+        // SAFETY: `x` outlives the synchronization the caller makes before it drops.
+        platform::copy_from_host(&unsafe { at(&x, 0, bytes.len()) }, &bytes, &stream)
             .map(drop)
-        }
-        .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?;
         Ok(bytes)
     };
     let check = |count: usize, scale: f32, label: &str| -> Result<(), String> {
         // SAFETY: the copy lies inside both allocations and is synchronized
         // below.
         unsafe {
-            platform::copy(
-                &locked(host.address(), count * 4),
-                &at(x.address(), count * 4),
-                &stream,
-            )
-            .map(drop)
+            platform::copy(&locked(&host, 0, count * 4), &at(&x, 0, count * 4), &stream).map(drop)
         }
         .map_err(|e| e.to_string())?;
         stream.synchronize().map_err(|e| e.to_string())?;
@@ -3016,18 +2880,21 @@ fn a_lease_returned_behind_a_stream_is_held_until_the_stream_passes() {
     let stream = Stream::new(DEVICE).unwrap();
     let side = Stream::new(DEVICE).unwrap();
     let flag = DeviceAllocation::linear(DEVICE, 4).unwrap();
-    let flag_address = DevicePtr::from_address(flag.address());
     // SAFETY: the flag lies inside `flag`, which outlives the synchronizations below.
-    unsafe { platform::fill_u32(&at(flag.address(), 4), 0, &stream).map(drop) }.unwrap();
+    let flag_word = unsafe { at(&flag, 0, 4) };
+    platform::fill_u32(&flag_word, 0, &stream)
+        .map(drop)
+        .unwrap();
     stream.synchronize().unwrap();
 
     // The stream waits for the flag: what a launch still running is to the lease.
     stream
-        .wait_value32(flag_address, 1, WaitValue::Equal)
+        .wait_value32(&flag_word, 1, WaitValue::Equal)
+        .map(drop)
         .unwrap();
     let lender = platform::Lender::new();
     // SAFETY: the range is the flag's, which the test keeps for as long as the lease exists.
-    let lease = unsafe { lender.lease(DeviceRange::new(flag_address, 4)) };
+    let lease = unsafe { lender.lease(DeviceRange::from(&flag)) };
     let mut issued = platform::Issued::new(&stream);
     issued.hold(lease);
     drop(issued);
@@ -3039,8 +2906,7 @@ fn a_lease_returned_behind_a_stream_is_held_until_the_stream_passes() {
         "the lease is held while the stream waits"
     );
 
-    side.write_value32(flag_address, 1).unwrap();
-    side.synchronize().unwrap();
+    side.write_value32(&flag_word, 1).unwrap().wait().unwrap();
     stream.synchronize().unwrap();
     reclaim::flush().unwrap();
     assert_eq!(
@@ -3139,7 +3005,7 @@ fn filled_buffers_rank(
         ] {
             let base = window.peers + peer * window.bytes as u64;
             for at in [base, base + window.bytes as u64 - 64] {
-                let got = download(rank, at, 64, &stream)?;
+                let got = download(&window.peers_lease, at, 64, &stream)?;
                 if got.as_chunks::<4>().0.iter().any(|bytes| *bytes != pattern) {
                     return Err(format!(
                         "rank {rank} reads {got:x?} of rank {peer} at {at:#x}"
@@ -3148,7 +3014,7 @@ fn filled_buffers_rank(
             }
         }
     }
-    let local = download(rank, half.local, half.local_bytes, &stream)?;
+    let local = download(&half.local_lease, half.local, half.local_bytes, &stream)?;
     if local.iter().any(|&byte| byte != 0) {
         return Err(format!("rank {rank}'s local memory holds {local:x?}"));
     }
@@ -3180,7 +3046,7 @@ fn filled_buffers_rank(
     // Every rank's store reached every rank's memory.
     barrier.wait();
 
-    let got: Vec<u64> = download(rank, word.unicast + OFFSET, ranks * 8, &stream)?
+    let got: Vec<u64> = download(&word.peers_lease, word.unicast + OFFSET, ranks * 8, &stream)?
         .as_chunks::<8>()
         .0
         .iter()
@@ -3217,20 +3083,20 @@ fn a_dropped_pending_parks_its_leases_until_its_point_is_passed() {
     let held = Stream::new(DEVICE).unwrap();
     let writing = Stream::new(DEVICE).unwrap();
     let flag = DeviceAllocation::linear(DEVICE, 4).unwrap();
-    let flag_address = DevicePtr::from_address(flag.address());
+    // SAFETY: the flag lies inside `flag`, which outlives every use of it below.
+    let flag_word = unsafe { at(&flag, 0, 4) };
 
     // The held stream runs nothing past its wait until the flag is written.
-    // SAFETY: the flag lies inside `flag`, which outlives every use of it below.
-    unsafe { platform::fill_u32(&at(flag.address(), 4), 0, &held).map(drop) }.unwrap();
+    platform::fill_u32(&flag_word, 0, &held).map(drop).unwrap();
     held.synchronize().unwrap();
-    held.wait_value32(flag_address, 1, WaitValue::Equal)
+    held.wait_value32(&flag_word, 1, WaitValue::Equal)
+        .map(drop)
         .unwrap();
 
     // Work that uses leased memory, its point recorded behind the wait, is dropped unfinished.
     let lender = Lender::new();
-    let range = DeviceRange::new(flag_address, 4);
     // SAFETY: the lender's owner, the test, keeps `flag` mapped until the lender is idle.
-    let lease = unsafe { lender.lease(range) };
+    let lease = unsafe { lender.lease(DeviceRange::from(&flag)) };
     let point = Point::record(&held).unwrap();
     drop(Pending::new((), vec![lease], vec![point]));
 
@@ -3246,8 +3112,11 @@ fn a_dropped_pending_parks_its_leases_until_its_point_is_passed() {
     }
 
     // Once the device passed it, the reclaimer returns the lease.
-    writing.write_value32(flag_address, 1).unwrap();
-    writing.synchronize().unwrap();
+    writing
+        .write_value32(&flag_word, 1)
+        .unwrap()
+        .wait()
+        .unwrap();
     held.synchronize().unwrap();
     assert!(lender.idle().unwrap(), "the lease never returned");
 }
@@ -3306,8 +3175,8 @@ fn verify_fabric_rank(device_id: i32, rank: i32, size: i32, id: UniqueId) -> Res
         let lease = scratch.lease();
         comm.all_reduce(
             &stream,
-            lease.range(),
-            lease.range(),
+            &lease,
+            &lease,
             1,
             platform::DataType::Uint64,
             ReduceOp::Sum,
@@ -3337,12 +3206,17 @@ fn verify_fabric_rank(device_id: i32, rank: i32, size: i32, id: UniqueId) -> Res
         ],
     )?;
     nccl_barrier()?;
-    let got: Vec<u64> = download(rank, first.unicast + OFFSET, ranks * 8, &stream)?
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|w| u64::from_le_bytes(*w))
-        .collect();
+    let got: Vec<u64> = download(
+        &first.peers_lease,
+        first.unicast + OFFSET,
+        ranks * 8,
+        &stream,
+    )?
+    .as_chunks::<8>()
+    .0
+    .iter()
+    .map(|w| u64::from_le_bytes(*w))
+    .collect();
     let expected: Vec<u64> = (0..ranks as u64).map(marker).collect();
     if got != expected {
         return Err(format!(
@@ -3369,12 +3243,17 @@ fn verify_fabric_rank(device_id: i32, rank: i32, size: i32, id: UniqueId) -> Res
         ],
     )?;
     nccl_barrier()?;
-    let got_mc: Vec<u64> = download(rank, second.unicast + OFFSET, ranks * 8, &stream)?
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|w| u64::from_le_bytes(*w))
-        .collect();
+    let got_mc: Vec<u64> = download(
+        &second.peers_lease,
+        second.unicast + OFFSET,
+        ranks * 8,
+        &stream,
+    )?
+    .as_chunks::<8>()
+    .0
+    .iter()
+    .map(|w| u64::from_le_bytes(*w))
+    .collect();
     let expected_mc: Vec<u64> = (0..ranks as u64).map(mc_marker).collect();
     if got_mc != expected_mc {
         return Err(format!(
@@ -3396,9 +3275,8 @@ fn verify_fabric_rank(device_id: i32, rank: i32, size: i32, id: UniqueId) -> Res
             .collect::<Vec<_>>(),
     );
     // SAFETY: `x` holds `COUNT * 4` bytes.
-    let _issued =
-        platform::copy_from_host(&unsafe { at(x.address(), COUNT * 4) }, &in_bytes, &stream)
-            .map_err(|e| e.to_string())?;
+    let _issued = platform::copy_from_host(&unsafe { at(&x, 0, COUNT * 4) }, &in_bytes, &stream)
+        .map_err(|e| e.to_string())?;
     nccl_barrier()?;
     let (mut x_addr, mut p_addr, mut m_addr) = (x.address(), third.peers, third.multicast);
     let (mut b_u64, mut slot_u64, mut state_addr) = (third.bytes as u64, SLOT_BYTES, third.local);
@@ -3420,7 +3298,9 @@ fn verify_fabric_rank(device_id: i32, rank: i32, size: i32, id: UniqueId) -> Res
         ],
     )?;
     stream.synchronize().map_err(|e| e.to_string())?;
-    let out_bytes = download(rank, x.address(), COUNT * 4, &stream)?;
+    // SAFETY: `x` outlives the copy, which `download` waits for.
+    let whole = unsafe { at(&x, 0, COUNT * 4) };
+    let out_bytes = download(&whole, x.address(), COUNT * 4, &stream)?;
     let out_f32: Vec<f32> = out_bytes
         .as_chunks::<4>()
         .0

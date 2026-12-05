@@ -32,11 +32,9 @@ fn page_copies(
     let (base, rows) = (lease(arena)?, lease(snapshot)?);
     let arena_at = ops::operand(arena)
         .map_err(|error| error.to_string())?
-        .ptr()
         .address();
     let rows_at = ops::operand(snapshot)
         .map_err(|error| error.to_string())?
-        .ptr()
         .address();
     let element = arena
         .dtype()
@@ -63,7 +61,7 @@ fn tensor_span(tensor: &Tensor, offset: u64, bytes: u64) -> Result<platform::Lea
         .lease()
         .ok_or_else(|| "a tensor over memory no owner lent".to_owned())?;
     lease
-        .narrow(operand.ptr().address() + offset, bytes)
+        .narrow(operand.address() + offset, bytes)
         .map_err(|error| error.to_string())
 }
 

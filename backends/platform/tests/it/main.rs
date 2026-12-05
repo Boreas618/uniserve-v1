@@ -1,11 +1,6 @@
 //! `platform`'s integration tests.
 
 #![cfg(test)]
-// The device boundary's own tests make the addresses its interface takes.
-#![allow(
-    clippy::disallowed_methods,
-    reason = "platform's tests drive the device boundary, where addresses are made"
-)]
 
 mod allocator;
 mod cupti;
@@ -16,28 +11,43 @@ mod sm_copy;
 
 use std::sync::Arc;
 
-use platform::{DevicePtr, DeviceRange, Keeper, Lease};
+use platform::{DeviceRange, Keeper, Lease};
 
-/// A lease of the `bytes` of device memory at `address`, of an owner that keeps nothing.
+/// A lease of the `bytes` from byte `offset` of `owner`'s device memory, as the owner states its
+/// range, of a lender that keeps nothing.
 ///
 /// # Safety
 ///
-/// The calling test keeps the memory mapped until the device ran every copy and fill over the
-/// lease (it synchronizes the stream before it drops the memory's owner).
-pub(crate) unsafe fn at(address: u64, bytes: usize) -> Lease {
-    let range = DeviceRange::new(DevicePtr::from_address(address), bytes);
+/// The calling test keeps `owner` alive until the device ran every copy and fill over the lease
+/// (it synchronizes the stream before it drops the owner).
+///
+/// # Panics
+///
+/// When those bytes do not lie in the owner's range.
+pub(crate) unsafe fn at<'a, O: ?Sized>(owner: &'a O, offset: usize, bytes: usize) -> Lease
+where
+    DeviceRange: From<&'a O>,
+{
+    let range = DeviceRange::from(owner).slice(offset, bytes).unwrap();
     // SAFETY: forwarded from the caller.
     unsafe { Lease::new(Arc::new(()), range) }
 }
 
-/// A lease of the `bytes` of page-locked host memory at `address`, of an owner that keeps
-/// nothing.
+/// A lease of the `bytes` from byte `offset` of `owner`'s page-locked host memory, as the owner
+/// states its range, of a lender that keeps nothing.
 ///
 /// # Safety
 ///
 /// As [`at`], and the memory is page-locked for as long.
-pub(crate) unsafe fn locked(address: u64, bytes: usize) -> Lease {
-    let range = DeviceRange::new(DevicePtr::from_address(address), bytes);
+///
+/// # Panics
+///
+/// As [`at`].
+pub(crate) unsafe fn locked<'a, O: ?Sized>(owner: &'a O, offset: usize, bytes: usize) -> Lease
+where
+    DeviceRange: From<&'a O>,
+{
+    let range = DeviceRange::from(owner).slice(offset, bytes).unwrap();
     // SAFETY: forwarded from the caller.
     unsafe { Lease::page_locked(Arc::new(()), range) }
 }

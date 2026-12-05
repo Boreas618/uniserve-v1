@@ -1012,7 +1012,7 @@ impl HeldArena {
         let base = operand
             .lease()
             .unwrap()
-            .narrow(operand.ptr().address(), operand.byte_len().unwrap())
+            .narrow(operand.address(), operand.byte_len().unwrap())
             .unwrap();
 
         Self {
@@ -1058,18 +1058,21 @@ impl HeldArena {
             .unwrap()
             .wait()
             .unwrap();
-        let flag = self.flag.lease().ptr();
-        self.stream
-            .wait_value32(flag, 1, platform::WaitValue::Equal)
-            .unwrap();
+        // The wait holds the flag's lease until the stream passed it.
+        drop(
+            self.stream
+                .wait_value32(&self.flag.lease(), 1, platform::WaitValue::Equal)
+                .unwrap(),
+        );
     }
 
     /// Releases the arena's stream from another stream, and waits until it ran what it held.
     fn release(&self) {
         let side = platform::Stream::new(platform::DeviceId(0)).unwrap();
-        let flag = self.flag.lease().ptr();
-        side.write_value32(flag, 1).unwrap();
-        side.synchronize().unwrap();
+        side.write_value32(&self.flag.lease(), 1)
+            .unwrap()
+            .wait()
+            .unwrap();
         self.stream.synchronize().unwrap();
     }
 }

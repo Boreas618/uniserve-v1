@@ -223,7 +223,7 @@ fn device_bytes(tensor: &Tensor, device: DeviceId) -> Vec<u8> {
     let weight = operand
         .lease()
         .unwrap()
-        .narrow(operand.ptr().address(), length as u64)
+        .narrow(operand.address(), length as u64)
         .unwrap();
     platform::copy_to_host(&mut bytes, &weight, &stream).unwrap();
     bytes
@@ -508,7 +508,7 @@ fn an_offloaded_stack_lies_in_host_storage_once_for_every_store_of_it() {
     assert_eq!(first.published(), 0);
     let addresses: Vec<u64> = tensors
         .iter()
-        .map(|tensor| ops::operand(tensor).unwrap().ptr().address())
+        .map(|tensor| ops::operand(tensor).unwrap().address())
         .collect();
     let extent = addresses[1] - addresses[0];
     assert!(extent >= (LAYER_ROWS * COLUMNS * 4) as u64, "{extent}");
@@ -614,23 +614,27 @@ fn a_rebind_puts_the_changed_weights_at_the_serving_addresses() {
     );
 }
 
-/// `bytes` bytes at `address` of device memory, copied to the host on `stream`.
-fn read_device(address: u64, bytes: usize, stream: &platform::Stream) -> Vec<u8> {
-    let mut read = vec![0_u8; bytes];
+/// The lease of the `bytes` from byte `offset` of `tensor`'s memory, narrowed from the lease of
+/// the storage the tensor is over.
+fn bytes_of(tensor: &Tensor, offset: u64, bytes: u64) -> platform::Lease {
+    let operand = ops::operand(tensor).unwrap();
+    let lease = operand
+        .lease()
+        .expect("a device tensor holds its storage's lease");
 
-    // SAFETY: the caller names bytes of a storage it keeps mapped, which no work writes while
-    // the stream copies them.
-    let from = unsafe { crate::lease_at(address, bytes) };
-    platform::copy_to_host(&mut read, &from, stream).unwrap();
+    lease.narrow(operand.address() + offset, bytes).unwrap()
+}
+
+/// The device bytes `lease` spans, copied to the host on `stream`.
+fn read_device(lease: &platform::Lease, stream: &platform::Stream) -> Vec<u8> {
+    let mut read = vec![0_u8; lease.bytes() as usize];
+    platform::copy_to_host(&mut read, lease, stream).unwrap();
     read
 }
 
-/// Writes `bytes` to device memory at `address` on `stream`.
-fn write_device(address: u64, bytes: &[u8], stream: &platform::Stream) {
-    // SAFETY: the caller names bytes of a storage it keeps mapped, which no other work
-    // addresses until the wait below.
-    let to = unsafe { crate::lease_at(address, bytes.len()) };
-    platform::copy_from_host(&to, bytes, stream)
+/// Writes `bytes` to the device memory `lease` spans on `stream`, and waits for the copy.
+fn write_device(lease: &platform::Lease, bytes: &[u8], stream: &platform::Stream) {
+    platform::copy_from_host(lease, bytes, stream)
         .unwrap()
         .wait()
         .unwrap();
@@ -726,17 +730,19 @@ fn two_epochs_of_one_region_address_the_same_pages() {
     let at = |cache: &KvCacheMemory| {
         let blocks = cache.blocks(0).unwrap();
         let (values, written, _) = blocks.field(0, "values").unwrap();
-        let start = |tensor: &Tensor| engine_address(tensor);
-        (start(&values) + PAGE * align, start(&written) + PAGE)
+        (
+            bytes_of(&values, PAGE * align, 4),
+            bytes_of(&written, PAGE, 1),
+        )
     };
-    let ((value, flag), (their_value, _)) = (at(&first), at(&second));
-    write_device(value, &[1, 2, 3, 4], &stream);
-    assert_eq!(read_device(their_value, 4, &stream), [1, 2, 3, 4]);
+    let ((value, _), (their_value, _)) = (at(&first), at(&second));
+    write_device(&value, &[1, 2, 3, 4], &stream);
+    assert_eq!(read_device(&their_value, &stream), [1, 2, 3, 4]);
 
     // The buffer pool places a block of the target's at page 5, layer 0's page there and layer
     // 1's beside it: its write of the tables resets the page's written flag.
     let (_, their_flag) = at(&second);
-    write_device(their_flag, &[1], &stream);
+    write_device(&their_flag, &[1], &stream);
     let block = storage::runtime::Page {
         arena: 0,
         offset: PAGE * align,
@@ -752,8 +758,7 @@ fn two_epochs_of_one_region_address_the_same_pages() {
     };
     second.apply(&[placed], Some(&stream)).unwrap();
     stream.synchronize().unwrap();
-    assert_eq!(read_device(their_flag, 1, &stream), [0]);
-    let _ = flag;
+    assert_eq!(read_device(&their_flag, &stream), [0]);
 }
 
 /// The tables' write resets the written flag of exactly the pages of the blocks the buffer pool
@@ -799,8 +804,8 @@ fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
     const PAGES: usize = 8;
     let blocks = cache.blocks(0).unwrap();
     let (_, written, _) = blocks.field(0, "values").unwrap();
-    let flags = engine_address(&written);
-    write_device(flags, &[1; PAGES], &stream);
+    let flags = bytes_of(&written, 0, PAGES as u64);
+    write_device(&flags, &[1; PAGES], &stream);
 
     // A block holds a page for each of its two layers side by side: slot 1's first block placed
     // at page 1 (pages 1 and 2), its second at page 5 (pages 5 and 6), apart from the first.
@@ -823,7 +828,7 @@ fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
     stream.synchronize().unwrap();
 
     assert_eq!(
-        read_device(flags, PAGES, &stream),
+        read_device(&flags, &stream),
         [1, 0, 0, 1, 1, 0, 0, 1],
         "the placed pages' flags are reset and the others kept"
     );
@@ -886,9 +891,9 @@ fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
     let align = layout.appended().next().unwrap().1.align;
     let blocks = cache.blocks(0).unwrap();
     let (keys, _, _) = blocks.field(0, "keys").unwrap();
-    let base = engine_address(&keys);
+    let page = |index: u64| bytes_of(&keys, index * align, align);
     for index in 1..=3 {
-        write_device(base + index * align, &vec![0xFF; align as usize], &stream);
+        write_device(&page(index), &vec![0xFF; align as usize], &stream);
     }
 
     // The pool places slot 1's first block at page 1: its two layers' pages are pages 1 and 2.
@@ -909,13 +914,13 @@ fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
     stream.synchronize().unwrap();
 
     for index in 1..=2 {
-        let bytes = read_device(base + index * align, align as usize, &stream);
+        let bytes = read_device(&page(index), &stream);
         assert!(
             bytes.iter().all(|&byte| byte == 0),
             "placed page {index} is cleared"
         );
     }
-    let kept = read_device(base + 3 * align, align as usize, &stream);
+    let kept = read_device(&page(3), &stream);
     assert!(
         kept.iter().all(|&byte| byte == 0xFF),
         "page 3, not placed, keeps its bytes"
@@ -1002,11 +1007,7 @@ fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
     let kv_align = app.align;
     let gdn_bytes = ovw.bytes;
     let mut_base = worker1.mutable_base_offset();
-    let arena_base1 = {
-        let blocks = worker1.blocks(0).unwrap();
-        let (keys, _, _) = blocks.field(0, "keys").unwrap();
-        engine_address(&keys)
-    };
+    let keys1 = worker1.blocks(0).unwrap().field(0, "keys").unwrap().0;
 
     let kv_src = Page {
         arena: 0,
@@ -1031,8 +1032,16 @@ fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
 
     let kv_pat = vec![0x5Au8; kv_bytes as usize];
     let gdn_pat = vec![0xA5u8; gdn_bytes as usize];
-    write_device(arena_base1 + mut_base + kv_src.offset, &kv_pat, &stream);
-    write_device(arena_base1 + mut_base + gdn_src.offset, &gdn_pat, &stream);
+    write_device(
+        &bytes_of(&keys1, mut_base + kv_src.offset, kv_bytes),
+        &kv_pat,
+        &stream,
+    );
+    write_device(
+        &bytes_of(&keys1, mut_base + gdn_src.offset, gdn_bytes),
+        &gdn_pat,
+        &stream,
+    );
 
     let res = worker1
         .publish_blocks(
@@ -1045,15 +1054,16 @@ fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
         .unwrap();
     worker1.wait_published(res.seq).unwrap();
     assert_eq!(
-        read_device(arena_base1 + kv_dst.offset, kv_bytes as usize, &stream),
+        read_device(&bytes_of(&keys1, kv_dst.offset, kv_bytes), &stream),
         kv_pat
     );
     assert_eq!(
-        read_device(arena_base1 + gdn_dst.offset, gdn_bytes as usize, &stream),
+        read_device(&bytes_of(&keys1, gdn_dst.offset, gdn_bytes), &stream),
         gdn_pat
     );
 
     // Worker 1 crashes / exits: drop its cache and rank client completely.
+    drop(keys1);
     drop(worker1);
     drop(client1);
 
@@ -1064,30 +1074,24 @@ fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
     let worker2 =
         KvCacheMemory::open(make_config(), (device, &[], EPOCH), &*client2, &stream).unwrap();
     assert_eq!(worker2.dual_held_segments(), Some((6, 2)));
-    let arena_base2 = {
-        let blocks = worker2.blocks(0).unwrap();
-        let (keys, _, _) = blocks.field(0, "keys").unwrap();
-        engine_address(&keys)
-    };
+    let keys2 = worker2.blocks(0).unwrap().field(0, "keys").unwrap().0;
     assert_eq!(
-        read_device(arena_base2 + kv_dst.offset, kv_bytes as usize, &stream),
+        read_device(&bytes_of(&keys2, kv_dst.offset, kv_bytes), &stream),
         kv_pat,
         "ImmutableArena KV block must survive worker respawn via zero-copy re-import"
     );
     assert_eq!(
-        read_device(arena_base2 + gdn_dst.offset, gdn_bytes as usize, &stream),
+        read_device(&bytes_of(&keys2, gdn_dst.offset, gdn_bytes), &stream),
         gdn_pat,
         "ImmutableArena gated-delta checkpoint must survive worker respawn via zero-copy re-import"
     );
     assert!(
-        read_device(arena_base2 + worker2.mutable_base_offset(), 4096, &stream)
-            .iter()
-            .all(|&b| b == 0),
+        read_device(
+            &bytes_of(&keys2, worker2.mutable_base_offset(), 4096),
+            &stream
+        )
+        .iter()
+        .all(|&b| b == 0),
         "respawned MutableArena must start freshly allocated and zeroed"
     );
-}
-
-/// The device address of `tensor`'s first element.
-fn engine_address(tensor: &Tensor) -> u64 {
-    ops::operand(tensor).unwrap().ptr().address()
 }
