@@ -710,6 +710,14 @@ pub(crate) fn start(
         launch.engine_config.package.as_ref(),
     );
     let numerics = crate::modules::numerics(packages, &slices);
+    // What the numerics digest (`Numerics::of`): the device slices, and the build the kernels
+    // compile for. Two epochs key their blocks alike only where these agree.
+    tracing::info!(
+        numerics = %numerics.0.hex(),
+        builtins_slice = %slices.0,
+        deployment_slice = ?slices.1,
+        "the numerics the schedulers bind their blocks' keys to"
+    );
     if let Some(channel) = upstream {
         return start_peer(
             launch,
