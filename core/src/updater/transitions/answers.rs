@@ -107,11 +107,10 @@ impl Phases {
                 }
             }
             Input::Steer {
-                keeps,
                 recompute,
                 share,
                 now_ns,
-            } => self.steer(keeps, recompute, share, now_ns),
+            } => self.steer(recompute, share, now_ns),
             Input::Retain {
                 engines,
                 ended,
@@ -190,14 +189,14 @@ impl Phases {
                 self.reply(ticket, Effect::Claim { host, epoch }, outcome);
             }
             Effect::KeepWeights { host, .. } => {
+                // Only a retention keeps weights: the end of one that is not the retention in
+                // flight changes nothing.
                 if self.retains(ticket) {
                     self.retention_kept(ticket, host, outcome);
-                    proof {
-                        self.lemma_wf_implies_spec_inv();
-                        lemma_same_or_settled_refl(self.spec_view());
-                    }
-                } else {
-                    self.weights_done(host, outcome);
+                }
+                proof {
+                    self.lemma_wf_implies_spec_inv();
+                    lemma_same_or_settled_refl(self.spec_view());
                 }
             }
             Effect::Command { host, launch, update } => {
@@ -277,31 +276,6 @@ impl Phases {
         self.progress(now_ns);
         self.finish_if_ended(now_ns);
         proof { self.lemma_wf_implies_spec_inv(); }
-    }
-
-    /// The end of a retention of the previous epoch's weights on `host`.
-    pub(super) fn weights_done(&mut self, host: String, outcome: Outcome)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-            final(self).spec_view() == old(self).spec_view(),
-    {
-        match outcome {
-            Outcome::Kept {
-                moved_bytes,
-                refused,
-            } => self.reply_weights_kept(host, moved_bytes, refused, None),
-            Outcome::Failed(reason) | Outcome::Unknown(reason) => {
-                self.reply_weights_kept(host, 0, String::new(), Some(reason))
-            }
-            Outcome::Declined => {
-                self.reply_weights_kept(host, 0, String::new(), Some(outcome_reason(Outcome::Declined)))
-            }
-            Outcome::Done | Outcome::Started(_) => {
-                self.reply_weights_kept(host, 0, String::new(), None)
-            }
-        }
     }
 
     /// A command to the engine of `launch` on `host` did not reach it; `update` names the update

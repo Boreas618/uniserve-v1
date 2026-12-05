@@ -886,30 +886,25 @@ LEMMA SteerUpdateS ==
   PROVE  WorldS(SteerUpdate(w, input))
   <1> DEFINE u == U(w)
              share == IF u.draining THEN u.share ELSE input.share
-             w1 == SetU(SetU(SetU(w, "keeps", input.keeps), "recompute", input.recompute), "share", share)
+             w1 == SetU(SetU(w, "recompute", input.recompute), "share", share)
              w2 == IF share # u.share /\ u.tserving # {} THEN Route(w1, u.te, share) ELSE w1
-  <1>a. {"keeps", "recompute", "share"} \subseteq UFields \ (SeqUFields \cup RouteUFields)
+  <1>a. {"recompute", "share"} \subseteq UFields \ (SeqUFields \cup RouteUFields)
     BY DEF UFields, SeqUFields, RouteUFields
-  <1>b. /\ "keeps" \in UFields /\ "recompute" \in UFields /\ "share" \in UFields
-        /\ "te" \in UFields \ {"keeps"} /\ "te" \in UFields \ {"recompute"} /\ "te" \in UFields \ {"share"}
+  <1>b. /\ "recompute" \in UFields /\ "share" \in UFields
+        /\ "te" \in UFields \ {"recompute"} /\ "te" \in UFields \ {"share"}
     BY DEF UFields
   \* Each setter keeps the target epoch; stated one setter at a time.
   <1>1. WorldS(w1) /\ U(w1).te = u.te
-    <2> DEFINE x1 == SetU(w, "keeps", input.keeps)
-               x2 == SetU(x1, "recompute", input.recompute)
+    <2> DEFINE x1 == SetU(w, "recompute", input.recompute)
     <2>1. WorldS(x1)
       BY <1>a, SetUS
     <2>2. U(x1).te = u.te
       BY <1>b, SetUShape DEF WorldS
-    <2>3. WorldS(x2)
-      BY <1>a, <2>1, SetUS
-    <2>4. U(x2).te = U(x1).te
-      BY <1>b, <2>1, SetUShape DEF WorldS
-    <2>5. WorldS(SetU(x2, "share", share)) /\ U(SetU(x2, "share", share)).te = U(x2).te
-      BY <1>a, <1>b, <2>3, SetUS, SetUShape DEF WorldS
-    <2> HIDE DEF x1, x2
+    <2>3. WorldS(SetU(x1, "share", share)) /\ U(SetU(x1, "share", share)).te = U(x1).te
+      BY <1>a, <1>b, <2>1, SetUS, SetUShape DEF WorldS
+    <2> HIDE DEF x1
     <2> QED
-      BY <2>2, <2>4, <2>5 DEF w1, x1, x2
+      BY <2>2, <2>3 DEF w1, x1
   <1>2. u.tserving # {} => LaunchedEpoch(u.te)
     <2> SUFFICES ASSUME u.tserving # {} PROVE LaunchedEpoch(u.te)
       OBVIOUS

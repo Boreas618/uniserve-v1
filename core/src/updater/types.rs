@@ -82,28 +82,6 @@ pub const WHOLE: u32 = 1000;
 /// `Init`); a prepare names the generation one past its update's number, above it.
 pub const FIRST_GENERATION: u64 = 1;
 
-/// What an epoch update keeps of the previous epoch during its trial, once its processes were
-/// stopped: the previous epoch's processes always exit, since the targets settle only once they
-/// did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum KeepPrevious {
-    /// Its weights on the GPUs, which a rollback's new processes bind.
-    Weights,
-    /// Its weights moved to host storage, which a rollback copies back before its new processes
-    /// bind them.
-    Host,
-}
-
-impl KeepPrevious {
-    /// Canonical lowercase name matching `Updater.tla`.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Weights => "weights",
-            Self::Host => "host",
-        }
-    }
-}
-
 /// Classification of an update failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FailureKind {
@@ -208,7 +186,6 @@ pub struct EpochPlan {
     pub epoch: u64,
     pub modules: String,
     pub launches: Vec<TargetLaunch>,
-    pub keeps: KeepPrevious,
     pub recompute: bool,
     /// The thousandths of new requests the targets take while the previous epoch serves the
     /// rest beside them ([`WHOLE`]: every one, the previous epoch draining once every target
@@ -666,12 +643,11 @@ pub enum Input {
         epochs: Vec<u64>,
         hosts: Vec<String>,
     },
-    /// The step options of the epoch update in flight change: what the previous epoch keeps,
-    /// how migrated requests continue, and the thousandths of new requests
-    /// the targets take, which change until the previous epoch drains ([`EpochPlan::share`]).
-    /// Any other update, and one that turned back or ended, is left as it is.
+    /// The step options of the epoch update in flight change: how migrated requests continue,
+    /// and the thousandths of new requests the targets take, which change until the previous
+    /// epoch drains ([`EpochPlan::share`]). Any other update, and one that turned back or ended,
+    /// is left as it is.
     Steer {
-        keeps: KeepPrevious,
         recompute: bool,
         share: u32,
         now_ns: u64,
@@ -701,9 +677,6 @@ pub struct UpdateSnapshot {
     pub serving_count: usize,
     pub target_launch_count: usize,
     pub shrink: bool,
-    pub kept: Option<KeepPrevious>,
-    pub host_refused: Vec<String>,
-    pub moved_bytes: u64,
     pub build: Option<String>,
     /// The engines the update could not return to serving, by launch, each with why: their
     /// replicas serve nothing. A recovery names the replicas whose start failed, by ordinal.
@@ -803,9 +776,6 @@ pub(super) struct EpochTrial {
     pub(super) retire: Vec<u64>,
     pub(super) targets: Vec<Node>,
     pub(super) build: Option<String>,
-    pub(super) kept: KeepPrevious,
-    pub(super) host_refused: Vec<String>,
-    pub(super) moved_bytes: u64,
     pub(super) generation: Option<u64>,
     pub(super) parked: Vec<usize>,
     pub(super) serving: Vec<usize>,
@@ -1177,7 +1147,6 @@ pub struct ActiveEpochModel {
     pub lost: BTreeSet<usize>,
     /// The targets lost on trial whose start in their place is in flight, by index.
     pub relaunching: BTreeSet<usize>,
-    pub keeps: KeepPrevious,
     pub recompute: bool,
     pub complete: bool,
     pub relaunch: bool,
@@ -1299,7 +1268,6 @@ impl Updater {
                 share: t.plan.share,
                 lost: indices_of(&t.targets, &t.lost),
                 relaunching: indices_of(&t.targets, &t.relaunching),
-                keeps: t.plan.keeps,
                 recompute: t.plan.recompute,
                 complete: t.plan.complete,
                 relaunch: t.plan.relaunch,

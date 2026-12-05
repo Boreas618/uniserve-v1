@@ -35,10 +35,10 @@ alone, with the same usage.
 - A change of the model's files keeps the layout and changes every key: the
   target loads its weights beside the serving epoch's and reads none of its
   blocks; the commit leaves its weights alone on the GPU, and a rollback,
-  which the loss of the target's main process on trial causes, resumes the
-  previous epoch on the weights it kept (``update_config.previous_epoch``)
-  and finds the blocks the target evicted from the shared regions in the
-  host tier or the remote store behind it.
+  which the loss of the target's main process on trial causes, promotes the
+  previous epoch, parked through the trial, and finds the blocks the target
+  evicted from the shared regions in the host tier or the remote store
+  behind it.
 
 A change is applied on a thread of its own
 (:func:`hlse_testing.admin.changing`), whose response arrives once it
@@ -159,25 +159,16 @@ QUERY_REPORTED_S = 30.0
 #: batch, exit, and their reservations end with them.
 RELEASE_S = 120.0
 
-#: How long the previous epoch's weights take to leave its GPU for host
-#: storage once its target serves, in seconds (scaled): a copy of the
-#: weights the target does not map.
-MOVE_TO_HOST_S = 300.0
-
 
 def _serve(
     deployments: Deployments,
     *configs: Config,
     host_gib: int = HOST_CACHE_GIB,
-    calibration: Path | None = None,
 ) -> AbstractContextManager[Server]:
     """A deployment of Qwen3 with :data:`OPTIONS` and `configs` over them,
-    its host tier `host_gib` GiB, its Storage Server copying by the transfer
-    calibration `calibration` when one is given.
+    its host tier `host_gib` GiB.
     """  # noqa: D205
-    return deployments.serve(
-        merged(OPTIONS, *configs), host_gib=host_gib, calibration=calibration
-    )
+    return deployments.serve(merged(OPTIONS, *configs), host_gib=host_gib)
 
 
 def _topology(topology: str) -> Config:
@@ -728,21 +719,21 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
             assert trial.epoch != serving
             assert trial.update["shrink"] is False, trial.update
 
-            # The target serves on trial once the previous epoch drained
-            # and its processes exited: the target settles its memory only
-            # then. The previous epoch keeps its weights for the trial
-            # (``update_config.previous_epoch`` defaults to ``weights``), so
-            # the weights and the segments of the regions both name are
-            # reserved once, held by both, and only the target's process
-            # and graph pool remain.
-            assert not engines_before & updates.running_engine_pids(server), (
+            # The previous epoch drained and stays parked through the trial
+            # with its processes and everything they hold: the weights and
+            # the segments of the regions both name are reserved once, held
+            # by both, and each epoch keeps its own process.
+            assert engines_before <= updates.running_engine_pids(server), (
                 engines_before
             )
             quotas = _quotas(server, trial.began)
             both = (serving, trial.epoch)
             assert _epochs_of(quotas, "weights") == {both}, quotas
             assert both in _epochs_of(quotas, "cache_segment"), quotas
-            assert _epochs_of(quotas, "process") == {(trial.epoch,)}, quotas
+            assert _epochs_of(quotas, "process") == {
+                (serving,),
+                (trial.epoch,),
+            }, quotas
 
             # The trial ends while the count streams on the target.
             streaming.wait_for(streaming.marked + 64)
@@ -967,9 +958,8 @@ def test_a_change_of_layout_moves_device_memory_and_reaches_the_host_tier(
             assert trial.update["shrink"] is True, trial.update
 
             # The two layouts' device memory is never in two regions: no
-            # segment is reserved for both epochs, the drained epoch, whose
-            # processes exited, holds fewer than it did, and the target holds
-            # the rest.
+            # segment is reserved for both epochs, the drained epoch holds
+            # fewer than it did, and the target holds the rest.
             quotas = _quotas(server, trial.began)
             assert (serving, trial.epoch) not in _epochs_of(
                 quotas, "cache_segment"
@@ -1355,13 +1345,6 @@ def _model_change() -> Config:
     return {"model": CHECKPOINTS["qwen3-other-weights"].model}
 
 
-def _kept(previous_epoch: str) -> Config:
-    """The options of a deployment whose updates keep the previous epoch as
-    `previous_epoch` (``update_config.previous_epoch``) through their trial.
-    """  # noqa: D205
-    return {"update_config": {"previous_epoch": previous_epoch}}
-
-
 def _weights_of(
     server: Server, after: int | None = None
 ) -> set[tuple[int, ...]]:
@@ -1371,27 +1354,17 @@ def _weights_of(
     return _epochs_of(_quotas(server, after), "weights")
 
 
-def _last_update(server: Server) -> dict[str, Any]:
-    """The update as it entered its latest phase: the fields of the latest
-    ``log`` event of source ``update``.
-    """  # noqa: D205
-    entered = admin.logs(server, "update")
-    assert entered, "the deployment recorded no update"
-    return entered[-1].fields
-
-
 @pytest.mark.parametrize(
-    ("previous_epoch", "end"),
+    "end",
     [
         # The target serves without the predecessor's weights of the
         # changed files: they are loaded, not mapped.
-        pytest.param("weights", "commit", marks=pytest.mark.missing_state),
-        ("weights", "rollback"),
-        ("host", "rollback"),
+        pytest.param("commit", marks=pytest.mark.missing_state),
+        "rollback",
     ],
 )
 def test_a_change_of_model_files_loads_the_targets_weights(
-    deployments: Deployments, previous_epoch: str, end: str
+    deployments: Deployments, end: str
 ):
     """An epoch change to other model files of the same model loads the
     target's changed weights from them beside the serving epoch's and maps
@@ -1404,26 +1377,13 @@ def test_a_change_of_model_files_loads_the_targets_weights(
     on the target. The target responds with its weights, as its
     checkpoint served alone responds (:func:`_numerics`). The commit leaves
     its weights alone on the GPU; a rollback, which the loss of the target's
-    main process causes, responds as before on the previous epoch, started
-    again on the weights it kept on the GPU, or on the weights it kept in
-    host storage, which return to the GPU first.
+    main process causes, responds as before on the previous epoch, parked
+    through the trial with its weights on the GPU.
     """  # noqa: D205
     change = _model_change()
     target = _numerics_alone(deployments, WEIGHTS_SHARE, change)
     trial_length = READ_TRIAL if end == "commit" else FAULT_TRIAL
-    # A previous epoch kept in host storage moves its weights there and back
-    # as Transfer Server copies, which copy by the calibration of the case's
-    # GPU and host.
-    calibration = (
-        deployments.calibration() if previous_epoch == "host" else None
-    )
-    with _serve(
-        deployments,
-        WEIGHTS_SHARE,
-        trial_length,
-        _kept(previous_epoch),
-        calibration=calibration,
-    ) as server:
+    with _serve(deployments, WEIGHTS_SHARE, trial_length) as server:
         serving = _numerics(server)
         assert serving != target, "the checkpoints respond alike"
         previous = _executing(server)
@@ -1431,7 +1391,6 @@ def test_a_change_of_model_files_loads_the_targets_weights(
         streams = [Streaming(server)]
         streams[0].wait_for(EARLY_TOKENS)
 
-        rolled: dict[str, Any] | None = None
         # The target loads every changed weight before its switch, longer
         # than one count streams: the count starts again whenever it ends, so
         # a count is in flight when the target is promoted.
@@ -1460,27 +1419,10 @@ def test_a_change_of_model_files_loads_the_targets_weights(
             streaming = Streaming(server)
             streaming.wait_for(EARLY_TOKENS)
 
-            if previous_epoch == "host":
-                # The previous epoch's weights the target does not map leave
-                # its GPU for host storage while the target serves, which no
-                # event announces: the GPU's quota then reserves none of them
-                # for the previous epoch alone. The update states the bytes
-                # it moved in the phase it enters next.
-                server.wait_until(
-                    lambda: (previous,) not in _weights_of(server),
-                    MOVE_TO_HOST_S,
-                    "the previous epoch's weights did not move",
-                )
-
             # Both epochs hold the tensors the checkpoints share; the
-            # previous epoch keeps its other weights on the GPU, or in host
-            # storage, which leaves no weights of the previous epoch alone in
-            # the GPU's quota.
+            # previous epoch keeps its other weights on the GPU.
             shared = {(previous, epoch)}
-            if previous_epoch == "host":
-                assert _weights_of(server) - shared == {(epoch,)}
-            else:
-                assert _weights_of(server) - shared == {(previous,), (epoch,)}
+            assert _weights_of(server) - shared == {(previous,), (epoch,)}
 
             if end == "commit":
                 _committed(trial)
@@ -1493,14 +1435,6 @@ def test_a_change_of_model_files_loads_the_targets_weights(
                 assert _numerics(server) == target
                 rolled = _fault(server, trial)
                 print(f"rolled back: {json.dumps(rolled)}")
-
-        # The update states what the previous epoch kept through the trial,
-        # and, kept in host storage, that the node moved its weights there.
-        ended = rolled if rolled is not None else _last_update(server)
-        assert ended["previous_epoch_kept"] == previous_epoch, ended
-        if previous_epoch == "host":
-            assert not ended["host_refused"], ended
-            assert ended["moved_to_host_bytes"] > 0, ended
 
         if end == "commit":
             # The weights' reservations end once the released epoch's

@@ -1517,7 +1517,6 @@ impl Leader {
                 epoch: target_epoch,
                 record,
                 launches,
-                keeps: options.previous_epoch,
                 recompute: options.in_flight == InFlight::Recompute,
                 complete: processes_otherwise,
                 share: share_thousandths(options.share),

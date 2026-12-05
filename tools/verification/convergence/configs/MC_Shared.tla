@@ -2,9 +2,9 @@
 (* An epoch update of one replica whose target keeps its layout and seed     *)
 (* (another build of the same weights): the target (launch 9) maps the      *)
 (* serving epoch's segments on host 1, so a request on either reuses what   *)
-(* the other cached, and the previous epoch keeps its weights alone through *)
-(* the trial: its engine (launch 1) exits as the trial begins and a         *)
-(* rollback starts it again (launch 21). One loss anywhere.                 *)
+(* the other cached, and the previous epoch stays parked through the trial: *)
+(* a rollback promotes it, or starts it again (launch 21) once its engine   *)
+(* (launch 1) exited. One loss anywhere.                                    *)
 EXTENDS ConvergenceWitness
 
 MC_Plan == << [k |-> "apply", n |-> 1, form |-> "epoch", digest |-> "target", se |-> 1,
@@ -13,7 +13,7 @@ MC_Plan == << [k |-> "apply", n |-> 1, form |-> "epoch", digest |-> "target", se
                tmods |-> "m2", te |-> 2,
                launches |-> << [launch |-> 9, host |-> 1, head |-> 9, layout |-> "A", epoch |-> 2,
                                 scopes |-> {"model/0"}] >>,
-               keeps |-> "weights", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {"A"},
+               recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {"A"},
                bystanders |-> << >>, source |-> FALSE, standbys |-> << >>, replicas |-> << >>, rhosts |-> << >>] >>
 MC_Info == (1 :> [host |-> 1, head |-> 1, epoch |-> 1, replica |-> 1, layout |-> "A", kind |-> "node"])
         @@ (9 :> [host |-> 1, head |-> 9, epoch |-> 2, replica |-> 1, layout |-> "A", kind |-> "target"])

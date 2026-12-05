@@ -311,10 +311,10 @@ pub enum Request {
         epochs: Vec<u64>,
         cache_keys: Vec<Key>,
     },
-    /// From a head: epoch `epoch` of its deployment keeps its weights in
-    /// host storage (`update_config.previous_epoch = "host"`, its processes
-    /// exited). Every device copy of read-only tensors that this epoch
-    /// alone retains moves to host storage: the server creates host storage of
+    /// From a head: epoch `epoch` of its deployment, whose processes exited,
+    /// keeps its weights in host storage. Every device copy of read-only
+    /// tensors that this epoch alone retains moves to host storage: the
+    /// server creates host storage of
     /// each storage's size, admitted under the host rule as one (refused,
     /// moving nothing, when the host cannot hold it all), has its Transfer
     /// Server copy each storage there, and then the tensors' copies lie in

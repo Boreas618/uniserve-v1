@@ -1361,12 +1361,11 @@ impl Phases {
     }
 
     /// The step options of the epoch update in flight change (`Updater.tla` `SteerUpdate`) while
-    /// it has not ended or turned back: what the previous epoch keeps, how migrated requests
-    /// continue, and the share of new requests its targets take, which
-    /// changes until the previous epoch drains. A share that changes while a target serves is
-    /// routed at once; a whole share drains the previous epoch. Any other update is left as it
-    /// is.
-    pub(super) fn steer(&mut self, keeps: KeepPrevious, recompute: bool, share: u32, now_ns: u64)
+    /// it has not ended or turned back: how migrated requests continue, and the share of new
+    /// requests its targets take, which changes until the previous epoch drains. A share that
+    /// changes while a target serves is routed at once; a whole share drains the previous epoch.
+    /// Any other update is left as it is.
+    pub(super) fn steer(&mut self, recompute: bool, share: u32, now_ns: u64)
         requires
             old(self).wf(),
         ensures
@@ -1384,7 +1383,6 @@ impl Phases {
                     if share != t.plan.share && t.serving.len() > 0 {
                         route = Some((t.plan.epoch, share));
                     }
-                    t.plan.keeps = keeps;
                     t.plan.recompute = recompute;
                     t.plan.share = share;
                     steered = true;

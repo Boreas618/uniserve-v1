@@ -18,10 +18,9 @@ use std::path::{Path, PathBuf};
 use hlse_core::machine::Machine;
 use hlse_core::updater::{
     ActiveModel, Claim, Command, ContinuationModel, CopySource, EngineCommand, EngineEvent,
-    EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure, FailureKind, Input, KeepPrevious,
-    KeepWeights, Node, Output, Program, ProgramModel, Publish, Relaunch, Restart, Revoke,
-    RetentionModel, Room, Scope, Spawn, Stop, TargetLaunch, Ticket, UpdateForm, UpdateSpec,
-    Updater, WHOLE,
+    EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure, FailureKind, Input, KeepWeights,
+    Node, Output, Program, ProgramModel, Publish, Relaunch, Restart, Revoke, RetentionModel, Room,
+    Scope, Spawn, Stop, TargetLaunch, Ticket, UpdateForm, UpdateSpec, Updater, WHOLE,
 };
 
 // -------------------------------------------------------------------------------------------
@@ -270,7 +269,6 @@ fn active(m: &ActiveModel) -> J {
             ("prevExited", indices(ep.previous_exited.iter().copied())),
             ("relaunchDue", indices(ep.relaunch_due.iter().copied())),
             ("claimed", J::Bool(ep.claimed)),
-            ("keeps", s(ep.keeps.name())),
             ("recompute", J::Bool(ep.recompute)),
             ("complete", J::Bool(ep.complete)),
             ("share", J::Int(u64::from(ep.share))),
@@ -296,7 +294,6 @@ fn active(m: &ActiveModel) -> J {
             ("prevExited", J::Arr(Vec::new())),
             ("relaunchDue", J::Arr(Vec::new())),
             ("claimed", J::Bool(false)),
-            ("keeps", s("weights")),
             ("recompute", J::Bool(false)),
             ("complete", J::Bool(false)),
             ("share", J::Int(u64::from(WHOLE))),
@@ -753,14 +750,6 @@ fn parse_launch(v: &JVal) -> TargetLaunch {
     }
 }
 
-fn parse_keeps(v: &str) -> KeepPrevious {
-    match v {
-        "weights" => KeepPrevious::Weights,
-        "host" => KeepPrevious::Host,
-        other => panic!("unknown keeps {other:?}"),
-    }
-}
-
 fn apply_spec(v: &JVal) -> UpdateSpec {
     let tmods = v.get("tmods").as_str().to_owned();
     let form = match v.get("form").as_str() {
@@ -787,7 +776,6 @@ fn apply_spec(v: &JVal) -> UpdateSpec {
             epoch: v.get("te").as_u64(),
             modules: tmods.clone(),
             launches: v.get("launches").as_arr().iter().map(parse_launch).collect(),
-            keeps: parse_keeps(v.get("keeps").as_str()),
             recompute: v.get("recompute").as_bool(),
             complete: v.get("complete").as_bool(),
             // A plan that states no share gives the targets every new request.
@@ -905,7 +893,6 @@ fn input_of(v: &JVal, backend: &mut Backend, number: u64, now: u64, ctx: &str) -
         },
         "begin_trial" => Input::BeginTrial,
         "steer" => Input::Steer {
-            keeps: parse_keeps(v.get("keeps").as_str()),
             recompute: v.get("recompute").as_bool(),
             share: v.get("share").as_u64() as u32,
             now_ns: now,

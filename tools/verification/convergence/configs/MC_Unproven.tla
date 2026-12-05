@@ -4,9 +4,9 @@
 (* the target (launch 9, epoch 2, layout B) on host 1, one request. The    *)
 (* drain may not reach the serving engine, which the update then stops; a  *)
 (* stop of it may end without the node reaping it, the engine serving its  *)
-(* request on. Its storage stays held while its end is not proven. The    *)
-(* previous epoch keeps its weights alone: a rollback after the trial       *)
-(* stopped it starts it again (launch 21).                                  *)
+(* request on. Its storage stays held while its end is not proven. The      *)
+(* previous epoch stays parked through the trial: a rollback promotes it,   *)
+(* or starts it again (launch 21) once it exited.                           *)
 EXTENDS ConvergenceWitness
 
 MC_Plan == << [k |-> "apply", n |-> 1, form |-> "epoch", digest |-> "target", se |-> 1,
@@ -15,7 +15,7 @@ MC_Plan == << [k |-> "apply", n |-> 1, form |-> "epoch", digest |-> "target", se
                tmods |-> "m2", te |-> 2,
                launches |-> << [launch |-> 9, host |-> 1, head |-> 9, layout |-> "B", epoch |-> 2,
                                 scopes |-> {"model/0"}] >>,
-               keeps |-> "weights", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {"B"},
+               recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {"B"},
                bystanders |-> << >>, source |-> FALSE, standbys |-> << >>, replicas |-> << >>,
                rhosts |-> << >>] >>
 MC_Info == (1 :> [host |-> 1, head |-> 1, epoch |-> 1, replica |-> 1, layout |-> "A", kind |-> "node"])

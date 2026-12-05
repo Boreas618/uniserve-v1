@@ -72,21 +72,6 @@ pub struct EngineCounts {
     pub target: usize,
 }
 
-/// What the previous epoch keeps during its successor's trial
-/// (`update_config.previous_epoch`). Its processes always exit: its successor's
-/// targets settle only once they did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PreviousEpoch {
-    /// Its weights (and the KV cache its successor maps): a rollback starts
-    /// its processes again, which bind them.
-    Weights,
-    /// The KV cache its successor maps, and in host storage the weights its
-    /// successor does not map: a rollback copies them back and starts its
-    /// processes again.
-    Host,
-}
-
 /// What an epoch update reports beyond what every update does.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EpochSwitchReport {
@@ -95,12 +80,6 @@ pub struct EpochSwitchReport {
     pub engines: EngineCounts,
     /// Whether the serving epoch's layout differs, so its device memory moves to the target's.
     pub shrink: bool,
-    /// What the previous epoch keeps during the trial.
-    pub previous_epoch_kept: PreviousEpoch,
-    /// The hosts that refused to move the previous epoch's weights to host storage.
-    pub host_refused: Vec<String>,
-    /// The bytes of the previous epoch's weights moved to host storage.
-    pub moved_to_host_bytes: u64,
 }
 
 /// An update as the operator reads it: the fields of its `log` events of source `update`, one

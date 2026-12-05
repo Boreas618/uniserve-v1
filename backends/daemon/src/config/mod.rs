@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use args::{Stated, parse, parse_printed, parse_table, printed};
-use proto::admin::{InFlight, PreviousEpoch};
+use proto::admin::InFlight;
 pub use proto::config::{
     ChatConfig, ChatTemplateContentFormat, CudaGraphConfig, DeviceConfig, KvCacheConfig,
     LoadConfig, LoggingConfig, MediaConfig, MigrationConfig, MoeConfig, ProfilingConfig,
@@ -519,10 +519,9 @@ pub const DEFAULT_NODE_LEASE: Duration = MIN_NODE_LEASE;
 pub const JOIN_PORT: u16 = 29700;
 
 /// How the deployment moves to a new configuration in a generation or another epoch
-/// (`update_config`): how long the trial lasts before it commits, what of the previous epoch it
-/// keeps for a rollback, how the transfers yield to the serving epoch, and how the requests in
-/// flight continue across the switch. When a trial rolls back by itself is the
-/// deployment's `trial` controller's decision (`packages/controllers/trial`).
+/// (`update_config`): how long the trial lasts before it commits, how the transfers yield to the
+/// serving epoch, and how the requests in flight continue across the switch. When a trial rolls
+/// back by itself is the deployment's `trial` controller's decision (`packages/controllers/trial`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UpdateConfig {
@@ -533,9 +532,6 @@ pub struct UpdateConfig {
     /// How the requests an epoch's switch migrates continue on the target: `keep`, finding
     /// their committed blocks by their keys, or `recompute`, computing their state again.
     pub in_flight: InFlight,
-    /// What the previous epoch keeps while the new one is on trial, once its processes exited:
-    /// its weights on the GPUs (`weights`, the default) or in host storage (`host`).
-    pub previous_epoch: PreviousEpoch,
     /// How much longer than before the change a serving scheduler's step
     /// may take while the next image prepares, as a fraction (`0.1` for
     /// 10%), past which the leader halves the byte budgets of the links the
@@ -584,7 +580,6 @@ impl Default for UpdateConfig {
         Self {
             trial: TRIAL,
             in_flight: InFlight::Keep,
-            previous_epoch: PreviousEpoch::Weights,
             transfer_slowdown: None,
             baseline: BASELINE,
             baseline_batches: BASELINE_BATCHES,

@@ -4,27 +4,21 @@
 //! a change submitted meanwhile is refused as in progress. The update's own step options are the
 //! exception. A package submitted while an epoch update is in flight that is the update's package
 //! but for its step options ([`STEERED`]) is an input of that update, not a change of its own: the
-//! update takes the options from then on — what the previous epoch keeps, how the requests the
-//! drain migrates continue, and the share of new requests its targets take —
-//! and the submission follows the update to its end. It writes no revision: the update's revision
-//! states the package that started the update, and the submitted options govern the update in
-//! flight alone. The same holds for a controller's answer during a trial that changes only these
-//! options.
+//! update takes the options from then on — how the requests the drain migrates continue, and the
+//! share of new requests its targets take — and the submission follows the update to its end. It
+//! writes no revision: the update's revision states the package that started the update, and the
+//! submitted options govern the update in flight alone. The same holds for a controller's answer
+//! during a trial that changes only these options.
 
 use crate::config::{Config, UpdateConfig};
 use crate::package::Package;
 
 /// The options of `update_config` a submission steers an epoch update in flight by.
-pub(crate) const STEERED: [&str; 3] = [
-    "update_config.previous_epoch",
-    "update_config.in_flight",
-    "update_config.share",
-];
+pub(crate) const STEERED: [&str; 2] = ["update_config.in_flight", "update_config.share"];
 
 /// `config` with the steered options of `update` ([`STEERED`]) and every other option its own.
 fn with_steered(config: &Config, update: &UpdateConfig) -> Config {
     let mut next = config.clone();
-    next.update_config.previous_epoch = update.previous_epoch;
     next.update_config.in_flight = update.in_flight;
     next.update_config.share = update.share;
     next
@@ -67,7 +61,7 @@ mod tests {
     use super::*;
     use crate::config::Stated;
     use crate::package::Source;
-    use proto::admin::PreviousEpoch;
+    use proto::admin::InFlight;
 
     /// A package of the default deployment stating `paths`, its options `config`.
     fn package(config: Config, paths: &[&str]) -> Package {
@@ -87,26 +81,22 @@ mod tests {
         }
     }
 
-    /// A package that changes the update's share and what its previous epoch keeps steers the
-    /// update with those options, whether the update's package stated them or not.
+    /// A package that changes the update's share and how its migrated requests continue steers
+    /// the update with those options, whether the update's package stated them or not.
     #[test]
     fn the_update_s_own_options_steer_it() {
         let updating = package(Config::default(), &["model"]);
         let mut config = Config::default();
         config.update_config.share = 0.25;
-        config.update_config.previous_epoch = PreviousEpoch::Host;
+        config.update_config.in_flight = InFlight::Recompute;
         let submitted = package(
             config,
-            &[
-                "model",
-                "update_config.share",
-                "update_config.previous_epoch",
-            ],
+            &["model", "update_config.share", "update_config.in_flight"],
         );
 
         let steered = steering(&updating, &submitted).expect("the package steers the update");
         assert_eq!(steered.share, 0.25);
-        assert_eq!(steered.previous_epoch, PreviousEpoch::Host);
+        assert_eq!(steered.in_flight, InFlight::Recompute);
     }
 
     /// The update's own package steers nothing, and a package that changes any other option,

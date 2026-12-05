@@ -3,9 +3,9 @@
 (* host 1) goes from epoch 1 to epoch 2 across layouts (launch 9, host 1),  *)
 (* replica 2 (launch 5, host 2) serves epoch 1 on through it, so the commit *)
 (* ends epoch 1's storage on host 1 alone. Each replica switches between    *)
-(* two roles at any step; a builds mismatch of the target abandons it. The *)
-(* previous epoch keeps its weights alone: a rollback after the trial       *)
-(* stopped replica 1's engine starts it again (launch 21).                  *)
+(* two roles at any step; a builds mismatch of the target abandons it. The  *)
+(* previous epoch stays parked through the trial: a rollback promotes       *)
+(* replica 1's engine, or starts it again (launch 21) once it exited.       *)
 EXTENDS ConvergenceWitness
 
 Eng(l, h) == [launch |-> l, host |-> h, head |-> l, layout |-> "A", epoch |-> 1,
@@ -14,7 +14,7 @@ MC_Plan == << [k |-> "apply", n |-> 1, form |-> "epoch", digest |-> "target", se
                nodes |-> << Eng(1, 1) >>, tmods |-> "m2", te |-> 2,
                launches |-> << [launch |-> 9, host |-> 1, head |-> 9, layout |-> "B", epoch |-> 2,
                                 scopes |-> {"model/0"}] >>,
-               keeps |-> "weights", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {"B"},
+               recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {"B"},
                bystanders |-> << Eng(5, 2) >>, source |-> FALSE, standbys |-> << >>, replicas |-> << >>, rhosts |-> << >>] >>
 MC_Info == (1 :> [host |-> 1, head |-> 1, epoch |-> 1, replica |-> 1, layout |-> "A", kind |-> "node"])
         @@ (5 :> [host |-> 2, head |-> 5, epoch |-> 1, replica |-> 2, layout |-> "A", kind |-> "bystander"])

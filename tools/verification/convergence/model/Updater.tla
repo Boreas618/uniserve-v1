@@ -111,7 +111,7 @@ NoUpdate ==
      launches |-> << >>, targets |-> << >>, build |-> "", parked |-> {}, tserving |-> {},
      draining |-> FALSE, drained |-> {}, tdraining |-> FALSE, tleft |-> {}, texited |-> {},
      prevExited |-> {}, relaunchDue |-> {},
-     claimed |-> FALSE, keeps |-> "weights", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
+     claimed |-> FALSE, recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
      share |-> Whole, relaunch |-> FALSE, tlost |-> {}, trelaunchDue |-> {},
      retire |-> {}, bystanders |-> << >>, program |-> NoProgram, replicas |-> << >>, rhosts |-> << >>,
      started |-> {}, rfailed |-> FALSE]
@@ -982,7 +982,7 @@ NewUpdate(input, d) ==
           !.form = IF input.form \in {"generation", "program"} THEN "generation" ELSE input.form,
           !.digest = input.digest, !.se = input.se, !.phase = "preparing", !.nodes = input.nodes,
           !.tmods = input.tmods, !.source = input.source, !.te = input.te, !.launches = input.launches,
-          !.keeps = input.keeps, !.recompute = input.recompute, !.complete = input.complete,
+          !.recompute = input.recompute, !.complete = input.complete,
           !.share = IF "share" \in DOMAIN input THEN input.share ELSE Whole,
           \* Whether a target lost once the switch began is started again (`EpochPlan::relaunch`).
           !.relaunch = IF "relaunch" \in DOMAIN input THEN input.relaunch ELSE FALSE,
@@ -1276,17 +1276,17 @@ RollbackUpdate(w) ==
 
 (***************************************************************************)
 (* `steer`: the step options of an epoch update in flight change while it *)
-(* has not ended or turned back (`Input::Steer`): what the previous epoch *)
-(* keeps (`keeps`), how migrated requests continue (`recompute`), and the *)
-(* share of new requests its targets take, which changes until the       *)
-(* previous epoch drains. A whole share drains it; any other update, and  *)
-(* a share once the drain began, are left as they are.                    *)
+(* has not ended or turned back (`Input::Steer`): how migrated requests   *)
+(* continue (`recompute`), and the share of new requests its targets      *)
+(* take, which changes until the previous epoch drains. A whole share     *)
+(* drains it; any other update, and a share once the drain began, are     *)
+(* left as they are.                                                      *)
 (***************************************************************************)
 SteerUpdate(w, input) ==
     LET u == U(w)
     IN IF ~w.d.active \/ u.form # "epoch" \/ u.back \/ Ended(u.phase) THEN w
        ELSE LET share == IF u.draining THEN u.share ELSE input.share
-                w1 == SetU(SetU(SetU(w, "keeps", input.keeps), "recompute", input.recompute), "share", share)
+                w1 == SetU(SetU(w, "recompute", input.recompute), "share", share)
                 w2 == IF share # u.share /\ u.tserving # {} THEN Route(w1, u.te, share) ELSE w1
             IN Settle(Progress(w2))
 

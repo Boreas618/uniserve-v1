@@ -75,15 +75,11 @@ impl Phases {
                 // update's first claim retires them.
                 let retire = clone_u64_vec(self.retire.as_slice());
                 self.retire.clear();
-                let kept = plan.keeps;
                 ActiveForm::Epoch(Box::new(EpochTrial {
                     plan: *plan,
                     retire,
                     targets: Vec::new(),
                     build: None,
-                    kept,
-                    host_refused: Vec::new(),
-                    moved_bytes: 0,
                     generation: None,
                     parked: Vec::new(),
                     serving: Vec::new(),
@@ -830,43 +826,6 @@ impl Phases {
         } else {
             self.complete_claim_seq(first_error, finish, stopped);
         }
-    }
-
-    pub(super) fn reply_weights_kept(
-        &mut self,
-        host: String,
-        moved_bytes: u64,
-        refused: String,
-        error: Option<String>,
-    )
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-            final(self).spec_view() == old(self).spec_view(),
-    {
-        if let Some(mut u) = self.active.take() {
-            if let ActiveForm::Epoch(mut t) = u.form {
-                match error {
-                    None => {
-                        t.moved_bytes = sat_add(t.moved_bytes, moved_bytes);
-                        if !refused.is_empty() {
-                            t.kept = KeepPrevious::Weights;
-                            t.host_refused.push(fmt_host_msg(host.as_str(), refused.as_str()));
-                        }
-                    }
-                    Some(reason) => {
-                        if keep_previous_eq(t.plan.keeps, KeepPrevious::Host) {
-                            t.kept = KeepPrevious::Weights;
-                        }
-                        t.host_refused.push(fmt_host_msg(host.as_str(), reason.as_str()));
-                    }
-                }
-                u.form = ActiveForm::Epoch(t);
-            }
-            self.active = Some(u);
-        }
-        proof { self.lemma_wf_implies_spec_inv(); }
     }
 }
 

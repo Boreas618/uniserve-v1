@@ -276,12 +276,6 @@ pub(crate) fn controller_options(
     // steers it by (`crate::updates::steer`), and which otherwise change as any option does.
     let update = &config.update_config;
     let named = |value: serde_json::Value| value.as_str().map(str::to_owned);
-    if let Some(keeps) = serde_json::to_value(update.previous_epoch)
-        .ok()
-        .and_then(named)
-    {
-        extra.insert("update_config.previous_epoch".to_owned(), keeps);
-    }
     if let Some(in_flight) = serde_json::to_value(update.in_flight).ok().and_then(named) {
         extra.insert("update_config.in_flight".to_owned(), in_flight);
     }
@@ -317,8 +311,8 @@ pub(crate) fn controller_options(
 ///
 /// An answer the configuration cannot state, naming the option: a count of `0` of an option
 /// that must be stated (`max_running_requests`, the parallel sizes), or a change of an extra
-/// option other than the update's step options (`update_config.share`, `previous_epoch`,
-/// `in_flight`), such as the trial's side.
+/// option other than the update's step options (`update_config.share`, `in_flight`), such as
+/// the trial's side.
 pub(crate) fn tuned_config(
     config: &crate::config::Config,
     read: &hlse::options::Options,
@@ -379,9 +373,6 @@ pub(crate) fn tuned_config(
         match (key.as_str(), value) {
             ("update_config.share", Some(value)) => {
                 next.update_config.share = number(key, value)?;
-            }
-            ("update_config.previous_epoch", Some(value)) => {
-                next.update_config.previous_epoch = named(key, value)?;
             }
             ("update_config.in_flight", Some(value)) => {
                 next.update_config.in_flight = named(key, value)?;
