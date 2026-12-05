@@ -146,7 +146,7 @@ impl Node {
                     None,
                     Next::Apply(submitted),
                     target,
-                    Some((own, None)),
+                    Some(crate::supervision::PreviousImage::current(own)),
                     connection,
                 ))
                 .await
@@ -597,17 +597,16 @@ impl Node {
             .map(OwnedFd::try_clone)
             .transpose();
         let prepared_previous = match submission.and_then(|s| s.previous.as_ref()) {
-            Some((prev_fd, prev_sysroot)) => prev_fd
+            Some(prev) => prev
                 .try_clone()
-                .map(|fd| (fd, prev_sysroot.clone()))
                 .map_err(anyhow::Error::from)
                 .context("duplicating the previous image descriptor"),
             None => service::image::resident_running()
                 .context("copying this daemon's own image into memory")
-                .map(|own| (own, None)),
+                .map(crate::supervision::PreviousImage::current),
         };
         let executed = match (connection, prepared_previous) {
-            (Ok(connection), Ok((prev_fd, prev_sysroot))) => {
+            (Ok(connection), Ok(prev)) => {
                 // This daemon's own image, resident before the deployment stops for the exec
                 // ([`service::image::resident`]).
                 let prepared = service::image::resident_running()
@@ -629,7 +628,7 @@ impl Node {
                             Some(config),
                             Next::Converge(change),
                             target,
-                            Some((prev_fd, prev_sysroot)),
+                            Some(prev),
                             connection,
                         ))
                         .await
@@ -848,7 +847,7 @@ impl Node {
                     Some(current.config),
                     Next::Serve,
                     target,
-                    Some((own, None)),
+                    Some(crate::supervision::PreviousImage::current(own)),
                     None,
                 ))
                 .await

@@ -922,6 +922,7 @@ impl LeaderService {
                     }
                 }
                 HandoverOp::MemberExecCommit => {
+                    self.local.supervisor.clear_previous();
                     for member in &mut self.members {
                         if !member.supports_exec {
                             continue;

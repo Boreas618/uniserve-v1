@@ -194,6 +194,52 @@ fn an_adopted_epoch_records_the_build_it_serves_and_the_generation_it_runs_at() 
     assert_eq!(process.interface, Some(14));
 }
 
+#[test]
+fn inferred_previous_build_finds_adopted_replica_build_when_handoff_predates_previous_build() {
+    let options = Config::default();
+    let current = "2.0.0+newbuild00000000";
+    let old = "2.0.0+oldbuild00000000";
+
+    let mut old_engine = crate::config::engine_config(&options).expect("config resolves");
+    old_engine.executable = old.to_owned();
+    let old_replica = ReplicaHandoff {
+        control: None,
+        peer_controls: Vec::new(),
+        engine: 1,
+        next_engine: 2,
+        processes: Vec::new(),
+        served: proto::config::EngineArgs::new(old_engine),
+        config: String::new(),
+        paused: false,
+        asleep: false,
+        sleep_paused: false,
+        unavailable: Vec::new(),
+        relaunch: false,
+    };
+    assert_eq!(
+        inferred_previous_build(&[old_replica], current).as_deref(),
+        Some(old)
+    );
+
+    let mut current_engine = crate::config::engine_config(&options).expect("config resolves");
+    current_engine.executable = current.to_owned();
+    let current_replica = ReplicaHandoff {
+        control: None,
+        peer_controls: Vec::new(),
+        engine: 2,
+        next_engine: 3,
+        processes: Vec::new(),
+        served: proto::config::EngineArgs::new(current_engine),
+        config: String::new(),
+        paused: false,
+        asleep: false,
+        sleep_paused: false,
+        unavailable: Vec::new(),
+        relaunch: false,
+    };
+    assert_eq!(inferred_previous_build(&[current_replica], current), None);
+}
+
 /// The next image runs in this image's environment but for the sysroot the exec states: a
 /// named directory replaces `HLSE_SYSROOT`, an unset one removes it so the image serves
 /// its own sysroot, and none keeps it; the exec's time stamp is the exec's own.

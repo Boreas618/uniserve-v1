@@ -468,3 +468,157 @@ fn a_stop_ends_every_process_of_the_engines_session() {
         "the engine's job outlived the stop that reported the engine ended"
     );
 }
+
+/// Writes an executable shell script at `path` that records `tag` and `HLSE_SYSROOT` to `marker`
+/// and exits cleanly.
+fn marker_script(path: &std::path::Path, tag: &str, marker: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let body = format!(
+        "#!/bin/sh\nprintf '%s:%s' '{}' \"${{{}:-<unset>}}\" > '{}'\n",
+        tag,
+        compile::sysroot::VARIABLE,
+        marker.display()
+    );
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Builds a CPU-only `Spawn` whose `engine_config.executable` requests `build`.
+fn build_spawn(generation: u64, build: &str) -> Spawn {
+    let mut config = crate::config::engine_config(&crate::config::Config::default()).unwrap();
+    config.executable = build.to_owned();
+    config.parallel.engine_host = "n0".to_owned();
+    config.parallel.worker_groups = vec![proto::config::WorkerGroupConfig {
+        id: proto::config::WorkerGroupId("engine".to_owned()),
+        role: proto::config::WorkerGroupRole::Model,
+        copies: 1,
+        ranks: vec![proto::config::WorkerRank {
+            host: "n0".to_owned(),
+            device: proto::config::RankDevice {
+                kind: proto::config::DeviceKind::Cpu,
+                index: None,
+            },
+        }],
+        blocks: proto::config::WorkerGroupConfig::single_block(proto::config::DEFAULT_BLOCK, 1),
+        queue_depth: 1,
+        mem_fraction_static: None,
+    }];
+    let mut launch = proto::config::EngineArgs::new(config);
+    launch.host = "n0".to_owned();
+    launch.deployment = "deployment".to_owned();
+    launch.engine = generation;
+    launch.epoch = 1;
+    Spawn {
+        host: "n0".to_owned(),
+        group: "engine".to_owned(),
+        rank: 0,
+        generation,
+        inherit: Vec::new(),
+        launch: serde_json::to_vec(&launch).unwrap(),
+    }
+}
+
+/// After a cross-build daemon exec, restarting an adopted old-epoch replica whose launch names the
+/// previous build must execute the retained previous image with its sysroot rather than the new
+/// daemon's own executable, while a launch for this build runs this image and a launch for an
+/// unheld build (or after commit clears the previous image) is refused cleanly.
+#[test]
+fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let current_marker = dir.path().join("current.out");
+    let previous_marker = dir.path().join("previous.out");
+    let current_bin = dir.path().join("hlse-new");
+    let previous_bin = dir.path().join("hlse-old");
+    marker_script(&current_bin, "new", &current_marker);
+    marker_script(&previous_bin, "old", &previous_marker);
+
+    let gpus =
+        crate::supervision::gpus::Gpus::open(&dir.path().join("gpus"), "deployment").unwrap();
+    let mut supervisor = Supervisor::new("n0".to_owned(), gpus, current_bin.clone());
+    let current_build = supervisor.build.clone();
+    let old_build = "2.0.0+oldbuild00000000";
+    let unknown_build = "2.0.0+otherbuild000000";
+
+    // Hand over and adopt with the previous executable and sysroot retained.
+    let (handoff, descriptors) = supervisor.hand_over().unwrap();
+    let previous = PreviousImage {
+        build: Some(old_build.to_owned()),
+        image: OwnedFd::from(image(previous_bin.to_str().unwrap())),
+        sysroot: Some(compile::sysroot::Named::Path(PathBuf::from(
+            "/srv/old-sysroot",
+        ))),
+    };
+    let mut supervisor =
+        Supervisor::adopt("n0".to_owned(), handoff, descriptors, Some(previous)).unwrap();
+    supervisor.image = current_bin.clone();
+
+    // 1. Old-epoch launch runs the previous image with the previous sysroot.
+    supervisor
+        .spawn(Owner::Head, Asker::Updater, &build_spawn(10, old_build))
+        .expect("old-build launch should spawn from retained previous image");
+    assert_eq!(
+        exits_within(&mut supervisor, Duration::from_secs(30)).len(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(&previous_marker).unwrap(),
+        "old:/srv/old-sysroot"
+    );
+    assert!(
+        !current_marker.exists(),
+        "old-build launch must not execute the new daemon image"
+    );
+
+    // 2. Current-build launch runs the new daemon image.
+    supervisor
+        .spawn(
+            Owner::Head,
+            Asker::Updater,
+            &build_spawn(11, &current_build),
+        )
+        .expect("current-build launch should spawn from this daemon's image");
+    assert_eq!(
+        exits_within(&mut supervisor, Duration::from_secs(30)).len(),
+        1
+    );
+    assert!(
+        std::fs::read_to_string(&current_marker)
+            .unwrap()
+            .starts_with("new:")
+    );
+
+    // 3. Unknown build is refused rather than executing either image.
+    let refused = supervisor
+        .spawn(Owner::Head, Asker::Updater, &build_spawn(12, unknown_build))
+        .expect_err("unknown build must be refused");
+    assert!(refused.contains(unknown_build), "{refused}");
+
+    // 4. Once commit clears the previous image, old-build launches are refused too.
+    supervisor.clear_previous();
+    let after_clear = supervisor
+        .spawn(Owner::Head, Asker::Updater, &build_spawn(13, old_build))
+        .expect_err("old build must be refused once previous image is cleared");
+    assert!(after_clear.contains(old_build), "{after_clear}");
+
+    // 5. A pre-fix handoff without a build tag still routes non-current launches to the retained
+    //    previous image and honors Named::Unset.
+    let _ = std::fs::remove_file(&previous_marker);
+    supervisor.previous = Some(PreviousImage {
+        build: None,
+        image: OwnedFd::from(image(previous_bin.to_str().unwrap())),
+        sysroot: Some(compile::sysroot::Named::Unset),
+    });
+    supervisor
+        .spawn(Owner::Head, Asker::Updater, &build_spawn(14, old_build))
+        .expect("untagged previous image should still serve non-current launch");
+    assert_eq!(
+        exits_within(&mut supervisor, Duration::from_secs(30)).len(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(&previous_marker).unwrap(),
+        "old:<unset>"
+    );
+}

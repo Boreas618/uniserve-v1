@@ -255,6 +255,39 @@ struct Reservation {
     listener: TcpListener,
 }
 
+/// The previous daemon's executable image and sysroot kept across an in-place exec so restarting
+/// or spawning an adopted epoch whose `engine_config.executable` names that build executes the
+/// matching binary instead of this daemon's own image.
+#[derive(Debug)]
+pub(crate) struct PreviousImage {
+    /// The `compile::sysroot::engine_build()` identity of `image`, stated by the handoff or
+    /// inferred from adopted launches; `None` only when a pre-fix member daemon handed over its
+    /// image without recording a build tag.
+    pub(crate) build: Option<String>,
+    pub(crate) image: OwnedFd,
+    pub(crate) sysroot: Option<compile::sysroot::Named>,
+}
+
+impl PreviousImage {
+    /// Wraps `image` for this daemon's own build (`compile::sysroot::engine_build()`).
+    pub(crate) fn current(image: OwnedFd) -> Self {
+        Self {
+            build: Some(compile::sysroot::engine_build()),
+            image,
+            sysroot: None,
+        }
+    }
+
+    /// Duplicates the executable descriptor and clones the metadata.
+    pub(crate) fn try_clone(&self) -> std::io::Result<Self> {
+        Ok(Self {
+            build: self.build.clone(),
+            image: self.image.try_clone()?,
+            sysroot: self.sysroot.clone(),
+        })
+    }
+}
+
 /// The processes of one node.
 pub(crate) struct Supervisor {
     /// This node's name in the deployment, its entry of `hosts`, which every exit names.
@@ -262,9 +295,14 @@ pub(crate) struct Supervisor {
     /// The deployment's claims of the node's GPUs, which every engine's devices are claimed in
     /// before it starts, and released in once nothing of the deployment uses them.
     gpus: super::gpus::Gpus,
-    /// The executable image every engine runs as its `engine` command: the running `hlse`'s
-    /// own ([`super::RUNNING_IMAGE`]) in a daemon, so the engines it starts run the build it runs.
+    /// The executable image engines of this build run as their `engine` command: the running
+    /// `hlse`'s own ([`super::RUNNING_IMAGE`]) in a daemon.
     image: PathBuf,
+    /// The engine build identity of [`Self::image`] (`compile::sysroot::engine_build()`).
+    build: String,
+    /// The previous daemon's executable image and sysroot held while an uncommitted cross-build
+    /// exec may still need to restart an adopted old-epoch engine; cleared once the update commits.
+    previous: Option<PreviousImage>,
     /// The processes that run, none of which the daemon is ending or saw exit.
     children: HashMap<Key, Child>,
     /// The processes the daemon is ending or saw exit, until nothing of their sessions remains:
@@ -322,6 +360,8 @@ impl Supervisor {
             host,
             gpus,
             image,
+            build: compile::sysroot::engine_build(),
+            previous: None,
             children: HashMap::new(),
             ending: Vec::new(),
             stopping: Vec::new(),
@@ -329,6 +369,12 @@ impl Supervisor {
             reservations: HashMap::new(),
             next_reservation: 1,
         }
+    }
+
+    /// Drops the retained previous-daemon executable image once a cross-build update commits and
+    /// no adopted old-build epoch remains to be restarted.
+    pub(crate) fn clear_previous(&mut self) {
+        self.previous = None;
     }
 
     /// This node's name in the deployment, which every exit names.
@@ -423,13 +469,16 @@ impl Supervisor {
     }
 
     /// The launch the engine `spawn` starts reads ([`crate::engine::launch::memfd`]), once the
-    /// GPUs it names are claimed for the deployment, and where it places the deployment on the
-    /// node ([`Placement`]).
-    fn main_process(&mut self, spawn: &Spawn) -> Result<(OwnedFd, Placement), String> {
+    /// matching executable image is confirmed and the GPUs it names are claimed for the deployment,
+    /// together with where its launch places the deployment ([`Placement`]) and whether to launch
+    /// from [`Self::previous`].
+    fn main_process(&mut self, spawn: &Spawn) -> Result<(OwnedFd, Placement, bool), String> {
         let launch: proto::config::EngineArgs =
             serde_json::from_slice(&spawn.launch).map_err(|error| {
                 format!("reading the launch of engine {}: {error}", spawn.generation)
             })?;
+        let use_previous =
+            self.select_previous(spawn.generation, &launch.engine_config.executable)?;
         let placement = Placement::of(&launch)
             .map_err(|error| format!("placing engine {}: {error}", spawn.generation))?;
         // The engine's GPUs are the deployment's before it starts: a GPU of another deployment
@@ -443,7 +492,30 @@ impl Supervisor {
         let launch = crate::engine::launch::memfd(&launch).map_err(|error| {
             format!("writing the launch of engine {}: {error}", spawn.generation)
         })?;
-        Ok((launch, placement))
+        Ok((launch, placement, use_previous))
+    }
+
+    /// Decides whether an engine launch requesting `requested_build` runs from this daemon's own
+    /// image (`Ok(false)`) or from [`Self::previous`] (`Ok(true)`). Refuses launches whose
+    /// non-empty build matches neither, so an old epoch's builtins are never started under a
+    /// mismatched binary.
+    fn select_previous(&self, generation: u64, requested_build: &str) -> Result<bool, String> {
+        if requested_build.is_empty() || requested_build == self.build {
+            return Ok(false);
+        }
+        if let Some(previous) = &self.previous
+            && previous
+                .build
+                .as_deref()
+                .is_none_or(|build| build == requested_build)
+        {
+            return Ok(true);
+        }
+        Err(format!(
+            "engine {generation} requires build `{requested_build}`, which does not match this \
+             daemon's build `{}` and no matching previous image is held",
+            self.build
+        ))
     }
 
     /// Releases the GPUs the deployment no longer uses on this node
@@ -490,22 +562,53 @@ impl Supervisor {
     /// the process cannot be started; the GPUs it claimed stay held until the caller releases
     /// the unused ones.
     fn start(&mut self, spawn: &Spawn) -> Result<(Child, Placement), String> {
-        // The process runs as the `engine` command of this daemon's image, with the launch
-        // inherited, at this daemon's log level, and with its lifeline last on its command line.
-        // It inherits an exit reason file and a shared memory file of its own, which this daemon
-        // keeps to read when it reaps the process. The supervisor shell starts it, as its own
-        // child, so it outlives the serving process that asked for it.
-        let (launch, placement) = self.main_process(spawn)?;
+        // The process runs as the `engine` command of the matching image (this daemon's own image,
+        // or the retained previous daemon image when restarting an adopted old-epoch engine), with
+        // the launch inherited, at this daemon's log level, and with its lifeline last on its
+        // command line. It inherits an exit reason file and a shared memory file of its own, which
+        // this daemon keeps to read when it reaps the process. The supervisor shell starts it, as
+        // its own child, so it outlives the serving process that asked for it.
+        let (launch, placement, use_previous) = self.main_process(spawn)?;
         let shell = shell::get().map_err(|error| format!("starting the process: {error}"))?;
-        let image = std::fs::File::open(&self.image)
-            .map_err(|error| format!("opening {}: {error}", self.image.display()))?;
+        let (image_file, program, sysroot): (
+            Option<std::fs::File>,
+            PathBuf,
+            Option<compile::sysroot::Named>,
+        ) = if use_previous {
+            let previous = self
+                .previous
+                .as_ref()
+                .ok_or_else(|| "the previous daemon image is no longer held".to_owned())?;
+            let program = fd_image_path(&previous.image).unwrap_or_else(|| self.image.clone());
+            tracing::info!(
+                group = %spawn.group,
+                rank = spawn.rank,
+                generation = spawn.generation,
+                program = %program.display(),
+                "starting an adopted epoch's engine from the previous daemon image"
+            );
+            (None, program, previous.sysroot.clone())
+        } else {
+            let file = std::fs::File::open(&self.image)
+                .map_err(|error| format!("opening {}: {error}", self.image.display()))?;
+            (Some(file), self.image.clone(), None)
+        };
         let reason = ::service::exit_reason::create()
             .map_err(|error| format!("creating the process's exit reason file: {error}"))?;
         let shared = ::service::shared_memory::create()
             .map_err(|error| format!("creating the process's shared memory file: {error}"))?;
-        let mut command = Command::new(self.image.as_os_str());
+        let mut command = Command::new(program.as_os_str());
         command.arg(proto::ENGINE_COMMAND);
         command.envs(proto::ENGINE_RUNTIME_ENV);
+        match sysroot {
+            Some(compile::sysroot::Named::Path(path)) => {
+                command.env(compile::sysroot::VARIABLE, path);
+            }
+            Some(compile::sysroot::Named::Unset) => {
+                command.env_remove(compile::sysroot::VARIABLE);
+            }
+            None => {}
+        }
         crate::engine::launch::inherit(&mut command, launch);
         ::service::exit_reason::inherit(&mut command, &reason);
         ::service::shared_memory::inherit(&mut command, &shared);
@@ -527,8 +630,17 @@ impl Supervisor {
             reason: Some(reason),
             shared: Some(shared),
         };
-        let child = Child::spawn(shell, image.as_fd(), command, records)
-            .map_err(|error| format!("spawning {}: {error}", self.image.display()))?;
+        let image_fd = match &image_file {
+            Some(file) => file.as_fd(),
+            None => self
+                .previous
+                .as_ref()
+                .ok_or_else(|| "the previous daemon image is no longer held".to_owned())?
+                .image
+                .as_fd(),
+        };
+        let child = Child::spawn(shell, image_fd, command, records)
+            .map_err(|error| format!("spawning {}: {error}", program.display()))?;
         Ok((child, placement))
     }
 
@@ -1127,6 +1239,7 @@ impl Supervisor {
         host: String,
         handoff: ProcessesHandoff,
         descriptors: Vec<OwnedFd>,
+        previous: Option<PreviousImage>,
     ) -> std::io::Result<Self> {
         let mut descriptors = descriptors.into_iter();
         let registration = descriptors.next_back().ok_or_else(|| {
@@ -1143,12 +1256,14 @@ impl Supervisor {
                 )
             })
         };
-        // The engines the next image starts run its own image, of the build it runs.
+        // Engines of this daemon's build run its own image; adopted old-epoch engines match
+        // `previous` while an uncommitted cross-build update is in flight.
         let mut supervisor = Self::new(
             host,
             super::gpus::Gpus::adopt(handoff.gpus, registration),
             PathBuf::from(super::RUNNING_IMAGE),
         );
+        supervisor.previous = previous;
         let mut adopted = Vec::with_capacity(handoff.processes.len());
         for process in handoff.processes {
             let pidfd = next()?;
@@ -1322,6 +1437,14 @@ pub(crate) struct ReservationHandoff {
     pub(crate) id: u64,
     pub(crate) owner: Owner,
     pub(crate) group: String,
+}
+
+/// Resolves the installed executable path for `image` via `/proc/self/fd`, used as `argv[0]`
+/// when spawning from a retained previous daemon executable descriptor.
+fn fd_image_path(image: &OwnedFd) -> Option<PathBuf> {
+    let link = format!("/proc/self/fd/{}", image.as_raw_fd());
+    let path = std::fs::read_link(link).ok()?;
+    Some(::service::image::installed_path_of(&path))
 }
 
 /// Makes the process `command` starts inherit the lifeline's read end at its

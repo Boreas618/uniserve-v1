@@ -54,7 +54,9 @@ use service::{Connection, Listener, SocketHandoff, Waker};
 
 use crate::supervision::claims::{self, ClaimHolder};
 use crate::supervision::lease::Lease;
-use crate::supervision::supervisor::{Asker, Owner, ProcessesHandoff, Reaped, Supervisor};
+use crate::supervision::supervisor::{
+    Asker, Owner, PreviousImage, ProcessesHandoff, Reaped, Supervisor,
+};
 use crate::supervision::{Greeting, Start};
 
 mod handoff;
@@ -181,6 +183,7 @@ impl Local {
         handoff: LocalHandoff,
         descriptors: &mut std::vec::IntoIter<OwnedFd>,
         adopted_launches: &[proto::config::EngineArgs],
+        previous: Option<PreviousImage>,
     ) -> anyhow::Result<Self> {
         let claims: Vec<OwnedFd> = descriptors
             .by_ref()
@@ -195,7 +198,8 @@ impl Local {
                 && processes.len() == handoff.process_descriptors,
             "the service's handoff lacks descriptors"
         );
-        let mut supervisor = Supervisor::adopt(host.clone(), handoff.processes, processes)?;
+        let mut supervisor =
+            Supervisor::adopt(host.clone(), handoff.processes, processes, previous)?;
         let mut claims = ClaimHolder::adopt(host, handoff.address, handoff.claims, claims)?;
         if supervisor.has_unaccounted_gpus() {
             let retained = claims.retained_device_epochs();
@@ -1147,6 +1151,7 @@ impl MemberState {
         host: String,
         handoff: ServiceHandoff,
         descriptors: Vec<OwnedFd>,
+        previous: Option<PreviousImage>,
     ) -> anyhow::Result<Self> {
         let mut descriptors = descriptors.into_iter();
         let leader_fd = descriptors
@@ -1165,7 +1170,7 @@ impl MemberState {
                 // The storage server's state is restored before the service goes on, however
                 // long that takes: the lease is held on meanwhile.
                 let local = renewal::beating(&mut leader, &mut lease, || {
-                    Local::adopt(host, *local, &mut rest, &[])
+                    Local::adopt(host, *local, &mut rest, &[], previous)
                 })?;
                 Ok(Self {
                     local,

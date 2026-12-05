@@ -251,24 +251,37 @@ pub(crate) struct MemberExecContext {
 pub(crate) struct Previous {
     image: OwnedFd,
     sysroot: Option<Named>,
+    build: Option<String>,
     within: supervision::Within,
 }
 
 impl Previous {
     /// The image `image`, which served with the sysroot its environment stated as `sysroot`
-    /// (`None` for an image that handed over none) and speaks the engine interface's `versions`.
-    pub(crate) fn new(image: OwnedFd, sysroot: Option<Named>, versions: service::Versions) -> Self {
+    /// (`None` for an image that handed over none), engine build `build` (when stated by the
+    /// handoff or inferred from adopted launches), and speaks the engine interface's `versions`.
+    pub(crate) fn new(
+        image: OwnedFd,
+        sysroot: Option<Named>,
+        build: Option<String>,
+        versions: service::Versions,
+    ) -> Self {
         Self {
             image,
             sysroot,
+            build,
             within: supervision::Within::window(versions),
         }
     }
 
-    /// Clones the held previous executable descriptor and sysroot so a chained daemon exec can
-    /// preserve the original rollback target.
-    pub(crate) fn clone_backup(&self) -> std::io::Result<(OwnedFd, Option<Named>)> {
-        Ok((self.image.try_clone()?, self.sysroot.clone()))
+    /// Clones the held previous executable descriptor, sysroot, and build identity so a chained
+    /// daemon exec preserves the original rollback target and the supervisor can restart adopted
+    /// engines of that build.
+    pub(crate) fn clone_backup(&self) -> std::io::Result<supervision::PreviousImage> {
+        Ok(supervision::PreviousImage {
+            build: self.build.clone(),
+            image: self.image.try_clone()?,
+            sysroot: self.sysroot.clone(),
+        })
     }
 
     /// The image's descriptor, the sysroot it is executed with again, and the narrowed window,
@@ -301,6 +314,10 @@ struct MemberHandoff {
     previous: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sysroot: Option<Named>,
+    /// The `compile::sysroot::engine_build()` identity of the `previous` executable, carried so
+    /// the resumed member supervisor matches adopted old-epoch relaunches to that image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_build: Option<String>,
     descriptors: Vec<RawFd>,
 }
 
@@ -354,6 +371,10 @@ struct Handoff {
     /// of its own wrote, whose next images keep the environment as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sysroot: Option<Named>,
+    /// The `compile::sysroot::engine_build()` identity of the `previous` executable, carried so
+    /// the resumed leader supervisor matches adopted old-epoch relaunches to that image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_build: Option<String>,
     /// Monotonic high-water mark of every epoch number issued or observed by this deployment,
     /// preserved across daemon `exec` so rolled-back/discarded epoch numbers are never reused.
     #[serde(default)]
@@ -546,7 +567,7 @@ pub(crate) async fn exec(
     config: Option<Config>,
     next: Next,
     target: Target,
-    previous: Option<(OwnedFd, Option<Named>)>,
+    previous: Option<supervision::PreviousImage>,
     commanded: Option<OwnedFd>,
 ) -> anyhow::Result<std::convert::Infallible> {
     let Target {
@@ -686,9 +707,9 @@ pub(crate) async fn exec(
         value: control.request_address().to_owned(),
         at: descriptors.push(requests_descriptor),
     };
-    let (previous, previous_sysroot) = match previous {
-        Some((fd, prev_sysroot)) => (Some(descriptors.push(fd)), prev_sysroot),
-        None => (None, None),
+    let (previous, previous_sysroot, previous_build) = match previous {
+        Some(prev) => (Some(descriptors.push(prev.image)), prev.sysroot, prev.build),
+        None => (None, None, None),
     };
     let mut handoff = Handoff {
         format: FORMATS.newest(),
@@ -722,6 +743,7 @@ pub(crate) async fn exec(
         admissions_paused: leader.paused(),
         previous,
         sysroot: Some(previous_sysroot.unwrap_or(own_sysroot)),
+        previous_build,
         highest_epoch: leader.epochs().highest_epoch(),
         launches: leader.updater().launch_records(),
         descriptors: Vec::new(),
@@ -972,7 +994,7 @@ pub(crate) fn exec_member(
     image: OwnedFd,
     reading: Reading,
     sysroot: Option<Named>,
-    previous: Option<(OwnedFd, Option<Named>)>,
+    previous: Option<supervision::PreviousImage>,
 ) -> Result<std::convert::Infallible, Box<MemberExecFailure>> {
     let MemberExecContext {
         config,
@@ -982,10 +1004,18 @@ pub(crate) fn exec_member(
         mut command,
         state,
     } = ctx;
-    let (previous, previous_sysroot) = match previous {
-        Some((fd, Some(saved))) => (Some(fd), Some(saved)),
-        Some((fd, None)) => match Named::of_process() {
-            Ok(saved) => (Some(fd), Some(saved)),
+    let (previous, previous_sysroot, previous_build) = match previous {
+        Some(supervision::PreviousImage {
+            image: fd,
+            sysroot: Some(saved),
+            build,
+        }) => (Some(fd), Some(saved), build),
+        Some(supervision::PreviousImage {
+            image: fd,
+            sysroot: None,
+            build,
+        }) => match Named::of_process() {
+            Ok(saved) => (Some(fd), Some(saved), build),
             Err(error) => {
                 return Err(Box::new(MemberExecFailure {
                     state: Some(state),
@@ -994,7 +1024,7 @@ pub(crate) fn exec_member(
                 }));
             }
         },
-        None => (None, None),
+        None => (None, None, None),
     };
     let config_printed = match crate::config::printed(&config) {
         Ok(printed) => printed,
@@ -1055,6 +1085,7 @@ pub(crate) fn exec_member(
         exec_id,
         previous,
         sysroot: previous_sysroot,
+        previous_build,
         descriptors: Vec::new(),
     };
     let error = execute_member(
@@ -1072,7 +1103,7 @@ pub(crate) fn exec_member(
         .collect();
     let restored = service_fds
         .context("the member service handoff lacks its descriptors")
-        .and_then(|fds| supervision::MemberState::adopt(identity.host, handoff.service, fds));
+        .and_then(|fds| supervision::MemberState::adopt(identity.host, handoff.service, fds, None));
     match restored {
         Ok(state) => Err(Box::new(MemberExecFailure {
             state: Some(state),
@@ -1607,6 +1638,7 @@ fn resume_member_handoff(
         exec_id,
         previous,
         sysroot,
+        previous_build,
         ..
     } = handoff;
     let config = read_config(&config)?;
@@ -1627,10 +1659,15 @@ fn resume_member_handoff(
     let previous = match previous {
         Some(at) if refused.is_none() => {
             let image = take(&mut taken, at)?;
-            Some(Previous::new(image, sysroot, versions))
+            Some(Previous::new(image, sysroot, previous_build, versions))
         }
         _ => None,
     };
+    let supervisor_previous = previous
+        .as_ref()
+        .map(Previous::clone_backup)
+        .transpose()
+        .context("duplicating the previous member executable for supervision")?;
     let command = crate::connections::command::Listener::resume(
         resume_listener(command, &mut taken).context("resuming the member command socket")?,
         &deployment,
@@ -1639,7 +1676,8 @@ fn resume_member_handoff(
         .into_iter()
         .map(|at| take(&mut taken, at))
         .collect::<anyhow::Result<_>>()?;
-    let mut state = supervision::MemberState::adopt(host.clone(), service, service_fds)?;
+    let mut state =
+        supervision::MemberState::adopt(host.clone(), service, service_fds, supervisor_previous)?;
     let (ok, error) = match refused {
         Some(reason) => (false, reason),
         None => (true, String::new()),
@@ -1821,6 +1859,7 @@ async fn restore(
         previous,
         versions,
         sysroot,
+        previous_build,
         highest_epoch,
         launches,
         ..
@@ -1834,15 +1873,26 @@ async fn restore(
     let mut config = read_config(if refused.is_some() { &serving } else { &config })?;
     config.server_config.api_key = api_key;
     let stated = Stated::from_paths(stated);
+    // An older daemon image that predates `previous_build` still records each replica's engine
+    // build in `served.engine_config.executable`; infer the previous build from adopted replicas
+    // when omitted so the supervisor strictly matches old-epoch restarts to the previous image.
+    let current_build = compile::sysroot::engine_build();
+    let previous_build =
+        previous_build.or_else(|| inferred_previous_build(&replicas, &current_build));
     // The image that executed this one is held while a change it was executed for may still
     // roll back to it; an image executed to serve, or one that refused this image, is not.
     let previous = match previous {
         Some(at) if refused.is_none() => {
             let image = take(&mut taken, at)?;
-            (next != Next::Serve).then(|| Previous::new(image, sysroot, versions))
+            (next != Next::Serve).then(|| Previous::new(image, sysroot, previous_build, versions))
         }
         _ => None,
     };
+    let supervisor_previous = previous
+        .as_ref()
+        .map(Previous::clone_backup)
+        .transpose()
+        .context("duplicating the previous leader executable for supervision")?;
 
     let listener_resumed = resume_client_listener(listener, moved, &mut taken)?;
     let admin = resume_listener(admin, &mut taken).context("resuming the admin socket")?;
@@ -1926,6 +1976,7 @@ async fn restore(
         config.admin_config.node_lease,
         network,
         adopted_launches,
+        supervisor_previous,
     )
     .context("resuming the node's daemon service")?;
     info!(
@@ -2094,6 +2145,16 @@ fn resume_controls(
             Ok((replica, WorldControls { head, peers }))
         })
         .collect()
+}
+
+/// Infers the previous daemon's engine build from adopted replicas when resuming a handoff written
+/// by an older daemon that did not record `previous_build`.
+fn inferred_previous_build(replicas: &[ReplicaHandoff], current_build: &str) -> Option<String> {
+    replicas
+        .iter()
+        .map(|replica| replica.served.engine_config.executable.as_str())
+        .find(|build| !build.is_empty() && *build != current_build)
+        .map(str::to_owned)
 }
 
 /// Rewrites a single-node launch's recorded host identity (`host`, `engine_host`, and matching

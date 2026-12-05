@@ -529,7 +529,7 @@ pub(super) async fn adopt_replicas(
                     let reporting = &reporting;
                     scope.spawn(move || -> anyhow::Result<_> {
                         let options = replica_options(&replica.config, daemon_options)?;
-                        let served = replica.served.clone();
+                        let mut served = replica.served.clone();
                         let observer =
                             Arc::new(Observer::new(observe_span(&options.update_config)));
                         let sink = stats_sink(Arc::clone(&observer), reporting.clone(), index);
@@ -550,6 +550,13 @@ pub(super) async fn adopt_replicas(
                                 None,
                             )?)
                         };
+                        // Keep `served.engine_config.executable` aligned with the adopted engine's
+                        // actual build so any crash-recovery relaunch selects its matching image.
+                        if let Some(build) = client.as_ref().and_then(|c| c.build())
+                            && !build.is_empty()
+                        {
+                            served.engine_config.executable = build.to_owned();
+                        }
                         Ok(Adopted {
                             handoff: replica,
                             options,
