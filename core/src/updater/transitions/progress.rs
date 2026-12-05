@@ -631,7 +631,7 @@ impl Phases {
             return;
         }
 
-        let (epoch, generation, build, targets, hosts, group, stop_nodes, released_hosts, claim_steps) = match &self.active {
+        let (epoch, generation, build, targets, hosts, group, stop_nodes, released_hosts, retired, claim_steps) = match &self.active {
             Some(u) => match &u.form {
                 ActiveForm::Epoch(t) => {
                     let epoch = t.plan.epoch;
@@ -716,6 +716,7 @@ impl Phases {
                         group,
                         stop_nodes,
                         released_hosts,
+                        retired,
                         steps,
                     )
                 }
@@ -735,6 +736,40 @@ impl Phases {
             generation,
             build,
         });
+        let mut ri: usize = 0;
+        while ri < retired.len()
+            invariant
+                0 <= ri <= retired@.len(),
+                self.wf(),
+                self.continuation.is_none(),
+                self.active.is_some(),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                self.active.unwrap().stage == Stage::Trial,
+                !self.active.unwrap().back,
+                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                    _ => false,
+                },
+                self.ended@ == old(self).ended@,
+            decreases retired@.len() - ri,
+        {
+            let pe = retired[ri];
+            if pe != epoch {
+                if let Some(ridx) = records_find(&self.records, pe) {
+                    let mut rec = clone_epoch_record(&self.records[ridx].1);
+                    let prev_gen = rec.generation;
+                    rec.status = EpochStatus::Released;
+                    records_insert(&mut self.records, pe, rec);
+                    self.emit(Output::EpochRecorded {
+                        epoch: pe,
+                        status: EpochStatus::Released,
+                        generation: prev_gen,
+                        build: None,
+                    });
+                }
+            }
+            ri = ri + 1;
+        }
         self.set_stage_and_emit(Stage::Committed);
         let mut hi: usize = 0;
         while hi < hosts.len()

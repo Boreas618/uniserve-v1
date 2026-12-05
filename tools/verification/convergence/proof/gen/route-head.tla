@@ -644,15 +644,18 @@ LEMMA SetRecS ==
 LEMMA RecordOpsS ==
   ASSUME NEW w, WorldS(w), NEW e
   PROVE  /\ WorldS(Switched(w, e)) /\ WorldS(CommittedRec(w, e)) /\ WorldS(RolledBackRec(w, e))
+         /\ WorldS(ReleasedRec(w, e))
          /\ U(Switched(w, e)) = U(w) /\ U(CommittedRec(w, e)) = U(w) /\ U(RolledBackRec(w, e)) = U(w)
-  BY RecordS DEF Switched, CommittedRec, RolledBackRec
+         /\ U(ReleasedRec(w, e)) = U(w)
+  BY RecordS, SetRecS DEF Switched, CommittedRec, RolledBackRec, ReleasedRec
 
 LEMMA OnRecordsS ==
-  ASSUME NEW w, WorldS(w), NEW es, IsSeq(es), NEW op \in {"switched", "committed", "rolled_back"}
+  ASSUME NEW w, WorldS(w), NEW es, IsSeq(es), NEW op \in {"switched", "committed", "rolled_back", "released"}
   PROVE  WorldS(OnRecords(w, es, op)) /\ U(OnRecords(w, es, op)) = U(w)
   <1> DEFINE Op(x, e) == CASE op = "switched" -> Switched(x, e)
                            [] op = "committed" -> CommittedRec(x, e)
                            [] op = "rolled_back" -> RolledBackRec(x, e)
+                           [] op = "released" -> ReleasedRec(x, e)
              FoldP(x) == WorldS(x) /\ U(x) = U(w)
   <1>1. \A acc : \A i \in 1..Len(es) : FoldP(acc) => FoldP(Op(acc, es[i]))
     BY RecordOpsS DEF FoldP

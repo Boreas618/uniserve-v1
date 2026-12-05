@@ -464,17 +464,25 @@ LEMMA CommittedR ==
         BY <1>1, <2>2, <2>3, CommitEachR, SettleR
     <2> QED
       BY <2>4
-  <1> DEFINE w1 == Enter(SetRec(w, u.te, "status", "serving"), "committed")
+  <1> DEFINE retired == {e \in PreviousEpochs(u) : BystandersOf(u, e) = << >>}
+             ws == SetRec(w, u.te, "status", "serving")
+             w0 == OnRecords(ws, Sorted(retired \ {u.te}), "released")
+             w1 == Enter(w0, "committed")
              w2 == StopAll(PublishHosts(w1, hosts, u.te), u.nodes)
              f == [NoFinish EXCEPT !.k = "commit", !.growHosts = NodeHosts(u.nodes), !.engines = u.targets]
   <1>5. WorldR(w2, b) /\ w2.d.active /\ U(w2).phase = "committed"
-    <2>1. WorldR(SetRec(w, u.te, "status", "serving"), b) /\ U(SetRec(w, u.te, "status", "serving")) = u
-          /\ SetRec(w, u.te, "status", "serving").d.active /\ SetRec(w, u.te, "status", "serving").d.cont = w.d.cont
+    <2>0a. IsFiniteSet(retired \ {u.te})
+      BY <1>1, PreviousEpochsFinite, FS_Subset
+    <2>0b. IsSeq(Sorted(retired \ {u.te}))
+      BY <2>0a, SortedSeq
+    <2>1a. WorldR(ws, b) /\ U(ws) = u /\ ws.d.active /\ ws.d.cont = w.d.cont
       BY SetRecR
-    <2>1a. ~Preparing(SetRec(w, u.te, "status", "serving").d)
+    <2>1. WorldR(w0, b) /\ U(w0) = u /\ w0.d.active /\ w0.d.cont = w.d.cont
+      BY <2>0b, <2>1a, OnRecordsR
+    <2>1b. ~Preparing(w0.d)
       BY <2>1 DEF Preparing
     <2>2. WorldR(w1, b) /\ w1.d.active /\ U(w1).phase = "committed"
-      BY <1>0, <2>1, <2>1a, EnterR
+      BY <1>0, <2>1, <2>1b, EnterR
     <2> QED
       BY <1>1, <1>2, <2>2, PublishHostsR, StopAllR
   <1>6. FinishOK(f) /\ f.k = "commit"
@@ -483,7 +491,7 @@ LEMMA CommittedR ==
     BY <1>5, <1>6, StartClaimsR DEF FinishKinds
   <1> HIDE DEF w2, f
   <1> QED
-    BY <1>4, <1>7 DEF Committed, w2, f, w1, hosts, u
+    BY <1>4, <1>7 DEF Committed, w2, f, w1, w0, ws, retired, hosts, u
 
 LEMMA DrainNodesR ==
   ASSUME NEW b, NEW w, WorldR(w, b)

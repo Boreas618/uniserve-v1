@@ -514,6 +514,61 @@ mod tests {
         leader.shutdown().await.expect("shutdown replicas");
     }
 
+    /// `hlse_epoch_state` is a state set: once a retired epoch transitions from `serving` to
+    /// `released`, `/metrics` stops exposing `state="serving"` and exposes `state="released"` at
+    /// `1`, while the new epoch is exposed as `state="serving"`.
+    #[tokio::test]
+    async fn a_retired_epoch_is_exposed_as_released_and_no_longer_serving() {
+        let leader = Arc::new(crate::test_support::scripted_leader());
+        let recorder = leader.recorder();
+        let epochs = leader.epochs();
+        let engine_config =
+            crate::config::engine_config(&crate::config::Config::default()).unwrap();
+        let record = |status| crate::epoch::EpochRecord {
+            config: engine_config.clone(),
+            previous: None,
+            status,
+            generation: Some(1),
+        };
+        let exposed_epochs = |recorder: &Recorder| -> Vec<(String, String, f64)> {
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_slice(&recorder.store().prometheus_snapshot_json()).unwrap();
+            let mut states: Vec<(String, String, f64)> = rows
+                .iter()
+                .filter(|row| row["name"] == "hlse_epoch_state")
+                .map(|row| {
+                    let label = |key: &str| row["labels"][key].as_str().unwrap().to_owned();
+                    (
+                        label("epoch"),
+                        label("state"),
+                        row["value"].as_f64().unwrap(),
+                    )
+                })
+                .collect();
+            states.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            states
+        };
+
+        epochs.record(4, record(proto::admin::EpochState::Serving));
+        sample(&leader, recorder);
+        assert_eq!(
+            exposed_epochs(recorder),
+            [("4".to_owned(), "serving".to_owned(), 1.0)]
+        );
+
+        epochs.record(4, record(proto::admin::EpochState::Released));
+        epochs.record(5, record(proto::admin::EpochState::Serving));
+        sample(&leader, recorder);
+        assert_eq!(
+            exposed_epochs(recorder),
+            [
+                ("4".to_owned(), "released".to_owned(), 1.0),
+                ("5".to_owned(), "serving".to_owned(), 1.0),
+            ]
+        );
+        leader.shutdown().await.expect("shutdown replicas");
+    }
+
     #[test]
     fn a_storage_report_becomes_gauges() {
         use storage::protocol::{HostStorage, Item, Quota, Reservation};

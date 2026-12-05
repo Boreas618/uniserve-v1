@@ -796,7 +796,7 @@ LEMMA RecordR ==
 LEMMA SetRecR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW e, NEW f, NEW v
   PROVE  WorldR(SetRec(w, e, f, v), b) /\ U(SetRec(w, e, f, v)) = U(w) /\ SetRec(w, e, f, v).d.active = w.d.active
-         /\ SetRec(w, e, f, v).d.cont = w.d.cont
+         /\ SetRec(w, e, f, v).d.cont = w.d.cont /\ SetRec(w, e, f, v).out = w.out
   BY RecordR DEF SetRec
 
 (* The record operators are `Record` or nothing: `Record` stays opaque so   *)
@@ -804,12 +804,15 @@ LEMMA SetRecR ==
 LEMMA RecordOpsR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW e
   PROVE  /\ WorldR(Switched(w, e), b) /\ WorldR(CommittedRec(w, e), b) /\ WorldR(RolledBackRec(w, e), b)
+         /\ WorldR(ReleasedRec(w, e), b)
          /\ U(Switched(w, e)) = U(w) /\ U(CommittedRec(w, e)) = U(w) /\ U(RolledBackRec(w, e)) = U(w)
+         /\ U(ReleasedRec(w, e)) = U(w)
          /\ Switched(w, e).d.active = w.d.active /\ CommittedRec(w, e).d.active = w.d.active
-         /\ RolledBackRec(w, e).d.active = w.d.active
+         /\ RolledBackRec(w, e).d.active = w.d.active /\ ReleasedRec(w, e).d.active = w.d.active
          /\ Switched(w, e).d.cont = w.d.cont /\ CommittedRec(w, e).d.cont = w.d.cont
-         /\ RolledBackRec(w, e).d.cont = w.d.cont
+         /\ RolledBackRec(w, e).d.cont = w.d.cont /\ ReleasedRec(w, e).d.cont = w.d.cont
          /\ Switched(w, e).out = w.out /\ CommittedRec(w, e).out = w.out /\ RolledBackRec(w, e).out = w.out
+         /\ ReleasedRec(w, e).out = w.out
   <1>1. /\ WorldR(Switched(w, e), b) /\ U(Switched(w, e)) = U(w) /\ Switched(w, e).d.active = w.d.active
         /\ Switched(w, e).d.cont = w.d.cont /\ Switched(w, e).out = w.out
     BY RecordR DEF Switched
@@ -821,17 +824,22 @@ LEMMA RecordOpsR ==
         /\ RolledBackRec(w, e).d.active = w.d.active /\ RolledBackRec(w, e).d.cont = w.d.cont
         /\ RolledBackRec(w, e).out = w.out
     BY RecordR DEF RolledBackRec
+  <1>4. /\ WorldR(ReleasedRec(w, e), b) /\ U(ReleasedRec(w, e)) = U(w)
+        /\ ReleasedRec(w, e).d.active = w.d.active /\ ReleasedRec(w, e).d.cont = w.d.cont
+        /\ ReleasedRec(w, e).out = w.out
+    BY SetRecR DEF ReleasedRec
   <1> QED
-    BY <1>1, <1>2, <1>3
+    BY <1>1, <1>2, <1>3, <1>4
 
 LEMMA OnRecordsR ==
-  ASSUME NEW b, NEW w, WorldR(w, b), NEW es, IsSeq(es), NEW op \in {"switched", "committed", "rolled_back"}
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW es, IsSeq(es), NEW op \in {"switched", "committed", "rolled_back", "released"}
   PROVE  WorldR(OnRecords(w, es, op), b) /\ U(OnRecords(w, es, op)) = U(w)
          /\ OnRecords(w, es, op).d.active = w.d.active /\ OnRecords(w, es, op).d.cont = w.d.cont
          /\ OnRecords(w, es, op).out = w.out
   <1> DEFINE Op(x, e) == CASE op = "switched" -> Switched(x, e)
                            [] op = "committed" -> CommittedRec(x, e)
                            [] op = "rolled_back" -> RolledBackRec(x, e)
+                           [] op = "released" -> ReleasedRec(x, e)
              FoldP(x) == WorldR(x, b) /\ U(x) = U(w) /\ x.d.active = w.d.active /\ x.d.cont = w.d.cont
                      /\ x.out = w.out
   <1>1. \A acc : \A i \in 1..Len(es) : FoldP(acc) => FoldP(Op(acc, es[i]))
@@ -2596,17 +2604,25 @@ LEMMA CommittedR ==
         BY <1>1, <2>2, <2>3, CommitEachR, SettleR
     <2> QED
       BY <2>4
-  <1> DEFINE w1 == Enter(SetRec(w, u.te, "status", "serving"), "committed")
+  <1> DEFINE retired == {e \in PreviousEpochs(u) : BystandersOf(u, e) = << >>}
+             ws == SetRec(w, u.te, "status", "serving")
+             w0 == OnRecords(ws, Sorted(retired \ {u.te}), "released")
+             w1 == Enter(w0, "committed")
              w2 == StopAll(PublishHosts(w1, hosts, u.te), u.nodes)
              f == [NoFinish EXCEPT !.k = "commit", !.growHosts = NodeHosts(u.nodes), !.engines = u.targets]
   <1>5. WorldR(w2, b) /\ w2.d.active /\ U(w2).phase = "committed"
-    <2>1. WorldR(SetRec(w, u.te, "status", "serving"), b) /\ U(SetRec(w, u.te, "status", "serving")) = u
-          /\ SetRec(w, u.te, "status", "serving").d.active /\ SetRec(w, u.te, "status", "serving").d.cont = w.d.cont
+    <2>0a. IsFiniteSet(retired \ {u.te})
+      BY <1>1, PreviousEpochsFinite, FS_Subset
+    <2>0b. IsSeq(Sorted(retired \ {u.te}))
+      BY <2>0a, SortedSeq
+    <2>1a. WorldR(ws, b) /\ U(ws) = u /\ ws.d.active /\ ws.d.cont = w.d.cont
       BY SetRecR
-    <2>1a. ~Preparing(SetRec(w, u.te, "status", "serving").d)
+    <2>1. WorldR(w0, b) /\ U(w0) = u /\ w0.d.active /\ w0.d.cont = w.d.cont
+      BY <2>0b, <2>1a, OnRecordsR
+    <2>1b. ~Preparing(w0.d)
       BY <2>1 DEF Preparing
     <2>2. WorldR(w1, b) /\ w1.d.active /\ U(w1).phase = "committed"
-      BY <1>0, <2>1, <2>1a, EnterR
+      BY <1>0, <2>1, <2>1b, EnterR
     <2> QED
       BY <1>1, <1>2, <2>2, PublishHostsR, StopAllR
   <1>6. FinishOK(f) /\ f.k = "commit"
@@ -2615,7 +2631,7 @@ LEMMA CommittedR ==
     BY <1>5, <1>6, StartClaimsR DEF FinishKinds
   <1> HIDE DEF w2, f
   <1> QED
-    BY <1>4, <1>7 DEF Committed, w2, f, w1, hosts, u
+    BY <1>4, <1>7 DEF Committed, w2, f, w1, w0, ws, retired, hosts, u
 
 LEMMA DrainNodesR ==
   ASSUME NEW b, NEW w, WorldR(w, b)

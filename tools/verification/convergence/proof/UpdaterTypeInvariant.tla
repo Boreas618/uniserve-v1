@@ -291,14 +291,16 @@ LEMMA SetRecW ==
 LEMMA RecordOpsW ==
   ASSUME NEW w, WorldOK(w), NEW e
   PROVE  WorldOK(Switched(w, e)) /\ WorldOK(CommittedRec(w, e)) /\ WorldOK(RolledBackRec(w, e))
-  BY RecordW DEF Switched, CommittedRec, RolledBackRec
+         /\ WorldOK(ReleasedRec(w, e))
+  BY RecordW, SetRecW DEF Switched, CommittedRec, RolledBackRec, ReleasedRec
 
 LEMMA OnRecordsW ==
-  ASSUME NEW w, WorldOK(w), NEW es, IsSeq(es), NEW op \in {"switched", "committed", "rolled_back"}
+  ASSUME NEW w, WorldOK(w), NEW es, IsSeq(es), NEW op \in {"switched", "committed", "rolled_back", "released"}
   PROVE  WorldOK(OnRecords(w, es, op))
   <1> DEFINE Op(x, e) == CASE op = "switched" -> Switched(x, e)
                            [] op = "committed" -> CommittedRec(x, e)
                            [] op = "rolled_back" -> RolledBackRec(x, e)
+                           [] op = "released" -> ReleasedRec(x, e)
   <1>1. \A acc : \A i \in 1..Len(es) : WorldOK(acc) => WorldOK(Op(acc, es[i]))
     BY RecordOpsW
   <1>2. WorldOK(Fold(es, w, Op))
@@ -648,18 +650,27 @@ LEMMA CommittedW ==
     BY PreviousRecordsSeq
   <1>4. WorldOK(Settle(CommitEach(Enter(OnRecords(w, PreviousRecords(w), "committed"), "committed"), u.nodes)))
     BY <1>1, <1>3, OnRecordsW, EnterW, CommitEachW, SettleW
-  <1> DEFINE w1 == Enter(SetRec(w, u.te, "status", "serving"), "committed")
+  <1> DEFINE retired == {e \in PreviousEpochs(u) : BystandersOf(u, e) = << >>}
+             w0 == OnRecords(SetRec(w, u.te, "status", "serving"), Sorted(retired \ {u.te}), "released")
+             w1 == Enter(w0, "committed")
              w2 == StopAll(PublishHosts(w1, hosts, u.te), u.nodes)
              f == [NoFinish EXCEPT !.k = "commit", !.growHosts = NodeHosts(u.nodes), !.engines = u.targets]
   <1>5. WorldOK(w2)
-    BY <1>1, <1>2, SetRecW, EnterW, PublishHostsW, StopAllW
+    <2>1. IsFiniteSet(retired \ {u.te})
+      BY <1>1, PreviousEpochsFinite, FS_Subset
+    <2>2. IsSeq(Sorted(retired \ {u.te}))
+      BY <2>1, SortedSeq
+    <2>3. WorldOK(w0)
+      BY <2>2, SetRecW, OnRecordsW
+    <2> QED
+      BY <1>1, <1>2, <2>3, EnterW, PublishHostsW, StopAllW
   <1>6. FinishOK(f) /\ f.k \in FinishKinds
     BY <1>1, NoFinishOK DEF FinishOK, FFields, FinishKinds
   <1>7. \A steps, stopped : WorldOK(StartClaims(w2, steps, f, stopped))
     BY <1>5, <1>6, StartClaimsW
   <1> HIDE DEF w2, f
   <1> QED
-    BY <1>4, <1>7 DEF Committed, w2, f, w1, hosts, u
+    BY <1>4, <1>7 DEF Committed, w2, f, w1, w0, retired, hosts, u
 
 LEMMA DrainNodesW ==
   ASSUME NEW w, WorldOK(w)

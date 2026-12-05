@@ -51,6 +51,8 @@ fn an_epoch_update_moves_a_deployment_to_another_host_and_retires_the_old_host()
     assert!(deployment.updater.commit().is_some());
     deployment.run();
     assert_eq!(deployment.stopped(), vec![Some(PREVIOUS)]);
+    assert_eq!(deployment.record(TARGET).status, EpochState::Serving);
+    assert_eq!(deployment.record(SERVING).status, EpochState::Released);
 
     let retired: Vec<_> = deployment
         .engines
@@ -303,6 +305,12 @@ fn an_epoch_update_moves_one_replica_and_the_other_serves_on() {
     assert!(deployment.updater.commit().is_some());
     deployment.run();
     assert_eq!(deployment.stopped(), vec![Some(PREVIOUS)]);
+    assert_eq!(deployment.record(TARGET).status, EpochState::Serving);
+    assert_eq!(
+        deployment.record(SERVING).status,
+        EpochState::Serving,
+        "an epoch another replica still serves stays serving"
+    );
     let claims = deployment.engines.claims();
     assert!(
         claims.iter().all(|claim| !claim.retire.contains(&SERVING)),
