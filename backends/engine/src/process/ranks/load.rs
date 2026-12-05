@@ -623,6 +623,7 @@ pub(crate) fn load_ranks(
             let host_share = host_shares
                 .next()
                 .context("a rank of this process has no share of the host's manifest")?;
+            let rank = model_runner.rank();
             let handle = std::thread::Builder::new()
                 .name(format!("rank-load-{index}"))
                 .spawn_scoped(scope, move || {
@@ -636,16 +637,26 @@ pub(crate) fn load_ranks(
                     )
                 })
                 .context("starting a rank's load")?;
-            handles.push(handle);
+            handles.push((rank, handle));
         }
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("a rank's load panicked"))?
-            })
-            .collect::<Result<Vec<LoadedRank>>>()
+        // Every rank's load is joined before any failure is reported: a rank that fails ends its
+        // part of the meetings the ranks share (the host's copy manifest, the division's room),
+        // and the ranks waiting there then fail with that consequence, so the first rank in
+        // order need not hold the cause. The error names every rank that failed, each with its
+        // own cause.
+        let mut ranks = Vec::with_capacity(handles.len());
+        let mut failures = Vec::new();
+        for (rank, handle) in handles {
+            match handle.join() {
+                Ok(Ok(loaded)) => ranks.push(loaded),
+                Ok(Err(error)) => failures.push(format!("rank {rank}: {error:#}")),
+                Err(_) => failures.push(format!("rank {rank}: its load panicked")),
+            }
+        }
+        if !failures.is_empty() {
+            anyhow::bail!("the ranks' loads failed: {}", failures.join("; "));
+        }
+        Ok(ranks)
     })?;
 
     Ok(ranks)
