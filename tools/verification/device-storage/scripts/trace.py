@@ -260,6 +260,13 @@ def records(run_dir):
     return runs
 
 
+# The owners of the Transfer Server tasks the server submits for itself rather than for a
+# connection (`Server::trace_tasks`): a move of storage, a derivation of weights, a buffer pool's
+# copy and the timing of a task's fixed cost. The model states only the tasks of its clients, so
+# these are no model tasks and their owners no clients.
+SERVER_OWNERS = ("move", "derive", "pool", "timing")
+
+
 class Run:
     """A server's records and its successors', as the model's terms."""
 
@@ -334,8 +341,11 @@ class Run:
 
         A worker's process the ledger knows, or a head of this host (one that
         connected to the ledger); any other connection (another host's head, a
-        peer, an operator) is none.
+        peer, an operator) is none, and so is a task owner that is the server
+        itself ([`SERVER_OWNERS`]).
         """
+        if not re.fullmatch(r"c\d+", name):
+            return None
         role = self.roles.get(name)
         number = int(name[1:])
         if role == "worker" and number in self.procs:
@@ -379,7 +389,7 @@ class Run:
                 if ev["status"] == "ok":
                     self.tasks.add(f"{rec['incarnation']}:{ev['task']}")
             for tid, task in rec["state"]["tasks"].items():
-                if task["owner"] not in ("move", "pool"):
+                if task["owner"] not in SERVER_OWNERS:
                     self.tasks.add(f"{rec['incarnation']}:{tid}")
 
     def collect_image(self, image):
@@ -768,7 +778,7 @@ class Run:
         held = {
             f"{incarnation}:{tid}": task
             for tid, task in st["tasks"].items()
-            if task["owner"] not in ("move", "pool")
+            if task["owner"] not in SERVER_OWNERS
         }
         tasks = []
         for t in sorted(self.tasks):
