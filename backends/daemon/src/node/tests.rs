@@ -1053,3 +1053,226 @@ async fn video_jobs_are_created_retrieved_downloaded_and_cancelled_over_http() {
         .unwrap()
         .unwrap();
 }
+
+/// Serving the committed package again recovers a replica that serves no engine (its engine
+/// exited, or a rollback's previous epoch did not start again): the node applies the package once
+/// more instead of reporting it converged, and the leader starts the replica's engine onto it, a
+/// cold start at the launch number the replica continues from.
+#[tokio::test(flavor = "multi_thread")]
+async fn serving_the_committed_package_again_starts_a_replica_that_serves_no_engine() {
+    use crate::engine::control::{EngineControl, WorldControls};
+    use crate::node::handover::{ReplicaHandoff, adopt_replicas, build_adopted_leader};
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+    let checkpoint = tempfile::tempdir().unwrap();
+    std::fs::write(
+        checkpoint.path().join("config.json"),
+        r#"{"architectures": ["Qwen3ForCausalLM"]}"#,
+    )
+    .unwrap();
+    let mut config = Config {
+        model: Some(checkpoint.path().to_string_lossy().into_owned()),
+        ..Config::default()
+    };
+    // The stated device places the recovery's rank where the options say, so the test's process
+    // socket is asked for no description.
+    config.device_config.devices = vec![0];
+    // The submission's connection is a request in flight that the node's drain waits for.
+    config.server_config.shutdown_timeout = Duration::from_secs(1);
+
+    // The replica the leader adopts launched engines 1 to 5 and serves none now.
+    let directory = tempfile::tempdir().unwrap();
+    let deployment = crate::test_support::unique_deployment();
+    let control = Arc::new(
+        EngineControl::new(
+            &directory.path().join("requests.sock"),
+            supervision.endpoint.to_string(),
+            crate::config::leader_host(&config),
+            deployment.clone(),
+        )
+        .unwrap(),
+    );
+    let replica = ReplicaHandoff {
+        control: None,
+        peer_controls: Vec::new(),
+        engine: 0,
+        next_engine: 6,
+        processes: Vec::new(),
+        served: proto::config::EngineArgs::new(crate::config::engine_config(&config).unwrap()),
+        config: crate::config::printed(&config).unwrap(),
+        paused: false,
+        asleep: false,
+        sleep_paused: false,
+        unavailable: Vec::new(),
+        relaunch: false,
+    };
+    let recorder = crate::test_support::recorder();
+    let adopted = adopt_replicas(
+        &control,
+        vec![(replica, WorldControls::default())],
+        &config,
+        &recorder,
+    )
+    .await
+    .unwrap();
+    let (updates, epochs) = crate::test_support::test_updater_with_epochs();
+    let leader = build_adopted_leader(
+        &config,
+        &control,
+        adopted,
+        &std::collections::BTreeMap::new(),
+        updates,
+        &epochs,
+        &recorder,
+        Vec::new(),
+        std::collections::BTreeMap::new(),
+        false,
+        true,
+    )
+    .unwrap();
+
+    // The package on disk is the one the deployment committed, read as a submission reads it.
+    let crates = tempfile::tempdir().unwrap();
+    let address = crates.path().join("sim");
+    crate::package::write(&Package::of("sim", config.clone()).unwrap(), &address).unwrap();
+    std::fs::create_dir_all(address.join("src")).unwrap();
+    std::fs::write(address.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let mut manifest = std::fs::read_to_string(address.join("Cargo.toml")).unwrap();
+    manifest.push_str("\n[workspace]\n");
+    std::fs::write(address.join("Cargo.toml"), manifest).unwrap();
+    let address = address.to_string_lossy().into_owned();
+    let package = Package::read(&address).unwrap();
+
+    let state = tempfile::tempdir().unwrap();
+    let revisions = Arc::new(Revisions::open(state.path().join("sim")).unwrap());
+    let changes = proto::reload::changes(None, &package.config);
+    let first = revisions
+        .begin(
+            &package,
+            START,
+            None,
+            &changes,
+            false,
+            &proto::checkpoint::Locks::default(),
+        )
+        .unwrap();
+    revisions.converged(first, 0.0, false).unwrap();
+
+    let runtime = tempfile::tempdir().unwrap();
+    let runtime = service::RuntimeDirectory::within(runtime.path()).unwrap();
+    let instance = service::Instance::create(&runtime, "daemon").unwrap();
+    let listener = Listener::bind(&AdminConfig::default()).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let brought = Deployment {
+        config: package.config.clone(),
+        stated: package.stated.clone(),
+        leader,
+        daemon: None,
+        streams: Vec::new(),
+        token: shutdown.clone(),
+        next: super::handoff::Next::Serve,
+        refused: None,
+        commanded: None,
+        previous: None,
+    };
+    let start = Start {
+        options: package.config.clone(),
+        deployment: "sim".to_owned(),
+        revisions: Arc::clone(&revisions),
+        recorder: recorder.clone(),
+        ready: Ready::new(None, instance.path()),
+        instance,
+        connections: ConnectionManager::new(64 * 1024),
+        shutdown: shutdown.clone(),
+    };
+    let command = command::Listener::bind(&deployment).unwrap();
+    let node = tokio::spawn(run(
+        start,
+        listener,
+        command,
+        First::Serving(Box::new(brought)),
+    ));
+
+    let serving = || {
+        recorder
+            .store()
+            .events_after(0, 64)
+            .into_iter()
+            .any(|event| {
+                event.kind == Kind::Log
+                    && event.labels.get("source").map(String::as_str) == Some("node")
+                    && event.fields.get("state").and_then(|state| state.as_str()) == Some("serving")
+            })
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !serving() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "node did not enter serving"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The submission stays connected while the replica's engine is asked to start: closing it
+    // would cancel the change.
+    let stream = tokio::net::UnixStream::connect(command::socket(&deployment).unwrap())
+        .await
+        .unwrap();
+    let (reader, mut writer) = stream.into_split();
+    // What the node reports of the submission, which a failure names.
+    let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reported = Arc::clone(&reports);
+    tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            service::lock(&reported).push(line);
+        }
+    });
+    let submit = command::Submit::Package {
+        address,
+        image: std::path::PathBuf::from("/proc/self/exe"),
+    };
+    let mut line = serde_json::to_vec(&submit).unwrap();
+    line.push(b'\n');
+    writer.write_all(&line).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while supervision.spawns().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "serving the committed package again started no engine for the replica: {:?}",
+            service::lock(&reports)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(supervision.spawns(), vec![6]);
+
+    // The test's process socket refuses the start, so the submission ends refused with it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !service::lock(&reports)
+        .iter()
+        .any(|report| report.contains("\"ended\""))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the submission did not end: {:?}",
+            service::lock(&reports)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ended = service::lock(&reports).clone();
+    assert!(
+        ended
+            .iter()
+            .any(|report| report.contains("replica 0 did not start")),
+        "{ended:?}"
+    );
+
+    drop(writer);
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(30), node)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

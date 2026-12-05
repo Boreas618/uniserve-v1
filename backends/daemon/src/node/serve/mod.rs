@@ -1458,9 +1458,18 @@ impl Node {
                 expected.unwrap_or_default()
             )));
         }
+        // The committed package converged already, unless a replica serves nothing (an engine
+        // that exited, or a rollback whose previous epoch did not start again): that package then
+        // applies again, and the leader recovers the replica onto it with a cold start
+        // (`Leader::recover_closed_replicas`).
         if let Some((serving, record)) = &stored
             && crate::package::same(serving, &package)
             && !live.leader.runs_other_build()
+            && live
+                .leader
+                .replicas()
+                .iter()
+                .all(|replica| replica.client().is_some())
         {
             return Ok(record.clone());
         }
