@@ -1,4 +1,8 @@
-//! Daemon-owned request records state machine.
+//! The request records state machine of one scheduler's serving machine
+//! ([`crate::serving::Serving`]), which the engine's scheduler of a data-parallel rank runs. The
+//! durable record a request keeps across engines and epochs is the leader daemon's
+//! (`RequestEvents`, `backends/daemon/src/leader/migration.rs`), from which a replacement engine
+//! admits it again.
 //!
 //! Aligned 1:1 with `tools/verification/requests/model/Requests.tla` and verified in place with
 //! Verus (zero `assume`, `admit`, `external_body`, or `unsafe`).
@@ -758,7 +762,8 @@ pub proof fn lemma_committed_sum_zero(steps: Seq<ActiveStep>)
     }
 }
 
-/// Durable daemon-owned record of one request plus its volatile engine mount state.
+/// The record of one request: its tokens and committed position, and its mount and steps in
+/// flight on the engine that computes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestRecord {
     pub state: RecordState,
@@ -1475,7 +1480,7 @@ pub enum Output {
     },
 }
 
-/// Pure, deterministic daemon request-records state machine (`Requests.tla`).
+/// Pure, deterministic request-records state machine (`Requests.tla`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Requests {
     ranks: RankSet,
