@@ -5,22 +5,26 @@
 //!
 //! The base seals an artifact when it writes it: it computes the SHA-256 of the artifact's
 //! content itself and records it, bound to what the artifact is (its context: the name a reader
-//! looks it up by, such as a module's key) and authenticated by an HMAC-SHA256 tag under this
-//! user's sealing key. A reader recomputes the digest of the bytes it is about to use and checks
-//! the record and its tag before it uses them, so a file planted under an artifact's name, one
-//! changed after it was sealed, or one renamed from another artifact's name is refused. The key
-//! is a random 32 bytes in a directory of its own in the user's cache directory, readable by the
-//! user alone; no toolchain child reads it ([`crate::child`]), so the package code those run can
-//! neither write an artifact nor forge a seal.
+//! looks it up by, such as a module's key) and authenticated by an HMAC-SHA256 tag under a
+//! sealing key ([`SealKey`]). A reader recomputes the digest of the bytes it is about to use and
+//! checks the record and its tag before it uses them, so a file planted under an artifact's name,
+//! one changed after it was sealed, or one renamed from another artifact's name is refused. A key
+//! is a random 32 bytes in a directory of its own, readable by the user alone: the user's key in
+//! the user's cache directory seals what a host's base writes for its own processes, and a
+//! compile cache's writable root holds the key its modules are sealed under, shared by every host
+//! that mounts the root ([`crate::Cache`]). No toolchain child reads any key directory of its
+//! base ([`key_directories`], [`crate::child`]), so the package code those run can neither write
+//! an artifact nor forge a seal.
 //!
-//! Two shapes are sealed: a single file ([`write_file`], [`open_file`], [`read_file`]), whose
-//! record lies beside it (`<file>.seal`), and a directory tree ([`seal_tree`], [`verify_tree`]),
-//! whose record lists every file and lies in the directory ([`MANIFEST`]). A sealed tree holds
-//! regular files and directories only, each file linked once, and is made read-only.
+//! Two shapes are sealed: a single file ([`write_file`], [`open_file`], [`read_file`]), under the
+//! user's key, whose record lies beside it (`<file>.seal`), and a directory tree ([`seal_tree`],
+//! [`verify_tree`]), under the key its caller states, whose record lists every file and lies in
+//! the directory ([`MANIFEST`]). A sealed tree holds regular files and directories only, each
+//! file linked once, and is made read-only.
 //!
-//! A tree another host sealed (a compile cache root a release ships, [`crate::Cache`]) carries
-//! a tag of that host's key; a reader verifies it by its content alone ([`Trust::Content`]),
-//! trusting whoever configured the root, as the base never writes such a root.
+//! A tree sealed under a key the reader does not hold (a compile cache root a release ships,
+//! [`crate::Cache`]) is verified by its content alone ([`Trust::Content`]), trusting whoever
+//! configured the root, as the base never writes such a root.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -50,12 +54,13 @@ const KEY: &str = "seal";
 const FORMAT: &str = "hlse-seal 1";
 
 /// How a reader trusts a sealed tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Trust {
-    /// The tree was sealed on this host: its record's tag must verify under this user's key.
-    Host,
-    /// The tree was sealed elsewhere and is trusted by configuration: its content must match its
-    /// record, whose tag is another key's.
+#[derive(Clone, Copy, Debug)]
+pub enum Trust<'a> {
+    /// The tree was sealed by a base process that holds this key: its record's tag must verify
+    /// under it.
+    Key(&'a SealKey),
+    /// The tree was sealed under a key the reader does not hold and is trusted by configuration:
+    /// its content must match its record, whatever key tagged it.
     Content,
 }
 
@@ -95,64 +100,135 @@ impl Refused {
     }
 }
 
-/// The directory that holds the sealing key, created readable by the user alone: what no
-/// toolchain child reads ([`crate::child`]).
+/// The directory of the user's cache directory that holds the user's sealing key, created
+/// readable by the user alone: what no toolchain child reads ([`crate::child`]).
 ///
 /// # Errors
 ///
 /// When the user's cache directory is not stated, or the directory cannot be created.
 pub fn key_directory() -> io::Result<PathBuf> {
     let directory = service::cache_directory()?.join(KEYS);
-    std::fs::create_dir_all(&directory)?;
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+    private_directory(&directory)?;
     Ok(directory)
 }
 
-/// This user's sealing key: read from its file, or made once by the first process that needs it
-/// (32 bytes of the operating system's randomness, readable by the user alone; a process that
-/// loses the race to make it reads the winner's).
-fn key() -> Result<[u8; 32], Refused> {
-    static KEYS_READ: Mutex<Option<HashMap<PathBuf, [u8; 32]>>> = Mutex::new(None);
-
-    let directory = key_directory().map_err(|error| Refused::io(Path::new(KEYS), error))?;
-    let path = directory.join(KEY);
-    let mut read = KEYS_READ
+/// Every directory that holds a sealing key of this process: the user's ([`key_directory`]), when
+/// the user's cache directory is stated, and each one a key was read from
+/// ([`SealKey::in_directory`]). A toolchain child this process starts reads none of them
+/// ([`crate::child`]).
+pub fn key_directories() -> Vec<PathBuf> {
+    let read = KEYS_READ
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(key) = read.get_or_insert_with(HashMap::new).get(&path) {
-        return Ok(*key);
+    let mut directories: Vec<PathBuf> = key_directory().into_iter().collect();
+    for path in read.iter().flat_map(HashMap::keys) {
+        if let Some(directory) = path.parent()
+            && !directories.iter().any(|known| known == directory)
+        {
+            directories.push(directory.to_owned());
+        }
+    }
+    directories
+}
+
+/// Creates `directory` and makes it readable, writable and searchable by its owner alone.
+fn private_directory(directory: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(directory)?;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+}
+
+/// The keys this process read, by the path of their file: each read once, and each one's
+/// directory kept from the toolchain children the process starts ([`key_directories`]).
+static KEYS_READ: Mutex<Option<HashMap<PathBuf, [u8; 32]>>> = Mutex::new(None);
+
+/// A sealing key: 32 bytes of the operating system's randomness in the file `seal` of a directory
+/// readable by the user alone. Its bytes never leave the process: [`std::fmt::Debug`] shows none.
+#[derive(Clone)]
+pub struct SealKey([u8; 32]);
+
+impl std::fmt::Debug for SealKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SealKey(..)")
+    }
+}
+
+impl SealKey {
+    /// This user's key, in the user's cache directory ([`key_directory`]): what seals the
+    /// artifacts a host's base writes for its own processes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::in_directory`], or when the user's cache directory is not stated.
+    pub fn user() -> Result<Self, Refused> {
+        let directory = key_directory().map_err(|error| Refused::io(Path::new(KEYS), error))?;
+        Self::read(&directory)
     }
 
-    let key = match std::fs::read(&path) {
-        Ok(bytes) => <[u8; 32]>::try_from(bytes.as_slice())
-            .map_err(|_| Refused::altered(&path, "the sealing key is not 32 bytes"))?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let mut fresh = [0_u8; 32];
-            getrandom::fill(&mut fresh)
-                .map_err(|error| Refused::io(&path, io::Error::other(error.to_string())))?;
-            let staged = directory.join(format!(".{KEY}.{}.{}", std::process::id(), unique()));
-            let written = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&staged)
-                .and_then(|mut file| file.write_all(&fresh).and_then(|()| file.sync_all()));
-            let linked = written.and_then(|()| std::fs::hard_link(&staged, &path));
-            let _ = std::fs::remove_file(&staged);
-            match linked {
-                Ok(()) => fresh,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    let bytes = std::fs::read(&path).map_err(|error| Refused::io(&path, error))?;
-                    <[u8; 32]>::try_from(bytes.as_slice())
-                        .map_err(|_| Refused::altered(&path, "the sealing key is not 32 bytes"))?
-                }
-                Err(error) => return Err(Refused::io(&path, error)),
-            }
+    /// The key in `directory`, which is created readable by the user alone: read from its file,
+    /// or made once by the first process that needs it, of this host or of any host that mounts
+    /// `directory` (a process that loses the race to make it reads the winner's). From the call
+    /// on, no toolchain child this process starts reads `directory` ([`key_directories`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Refused::Io`] when the directory or the key cannot be made or read;
+    /// [`Refused::Altered`] for a key file that is not 32 bytes.
+    pub fn in_directory(directory: &Path) -> Result<Self, Refused> {
+        private_directory(directory).map_err(|error| Refused::io(directory, error))?;
+        Self::read(directory)
+    }
+
+    /// The key of the file `seal` in `directory`, made there when there is none.
+    fn read(directory: &Path) -> Result<Self, Refused> {
+        let path = directory.join(KEY);
+        let mut read = KEYS_READ
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(key) = read.get_or_insert_with(HashMap::new).get(&path) {
+            return Ok(Self(*key));
         }
-        Err(error) => return Err(Refused::io(&path, error)),
-    };
-    read.get_or_insert_with(HashMap::new).insert(path, key);
-    Ok(key)
+
+        let key = match std::fs::read(&path) {
+            Ok(bytes) => <[u8; 32]>::try_from(bytes.as_slice())
+                .map_err(|_| Refused::altered(&path, "the sealing key is not 32 bytes"))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let mut fresh = [0_u8; 32];
+                getrandom::fill(&mut fresh)
+                    .map_err(|error| Refused::io(&path, io::Error::other(error.to_string())))?;
+                // Written whole and synced under a name of this process's own, then linked to
+                // the key's name in one step: a link fails on a name that exists, so exactly one
+                // key is ever made, and a reader of another host finds it whole.
+                let staged = directory.join(format!(".{KEY}.{}.{}", std::process::id(), unique()));
+                let written = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&staged)
+                    .and_then(|mut file| file.write_all(&fresh).and_then(|()| file.sync_all()));
+                let linked = written.and_then(|()| std::fs::hard_link(&staged, &path));
+                let _ = std::fs::remove_file(&staged);
+                match linked {
+                    Ok(()) => fresh,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        let bytes =
+                            std::fs::read(&path).map_err(|error| Refused::io(&path, error))?;
+                        <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+                            Refused::altered(&path, "the sealing key is not 32 bytes")
+                        })?
+                    }
+                    Err(error) => return Err(Refused::io(&path, error)),
+                }
+            }
+            Err(error) => return Err(Refused::io(&path, error)),
+        };
+        read.get_or_insert_with(HashMap::new).insert(path, key);
+        Ok(Self(key))
+    }
+
+    /// The tag of a record's `body` under this key.
+    fn tag(&self, body: &str) -> String {
+        hex(&hmac(&self.0, body.as_bytes()))
+    }
 }
 
 /// A number no other call of this process returns: a part of each staged file's name.
@@ -188,11 +264,6 @@ fn equal(left: &[u8], right: &[u8]) -> bool {
             == 0
 }
 
-/// The tag of a record's `body` under this user's key.
-fn tag(body: &str) -> Result<String, Refused> {
-    Ok(hex(&hmac(&key()?, body.as_bytes())))
-}
-
 /// The record of a sealed file `path`.
 fn record_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -219,7 +290,7 @@ fn file_body(context: &str, digest: &str) -> String {
 pub fn write_file(path: &Path, bytes: &[u8], context: &str) -> Result<(), Refused> {
     let digest = hex(&Sha256::digest(bytes));
     let body = file_body(context, &digest);
-    let record = format!("{body}tag {}\n", tag(&body)?);
+    let record = format!("{body}tag {}\n", SealKey::user()?.tag(&body));
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| Refused::io(parent, error))?;
@@ -283,7 +354,7 @@ pub fn open_file(path: &Path, context: &str) -> Result<File, Refused> {
                 format!("its content or name is not the one sealed as {context}"),
             )
         })?;
-    if !equal(stated.as_bytes(), tag(&body)?.as_bytes()) {
+    if !equal(stated.as_bytes(), SealKey::user()?.tag(&body).as_bytes()) {
         return Err(Refused::altered(
             path,
             "its record was not sealed by this user's base",
@@ -334,16 +405,16 @@ impl Manifest {
     }
 }
 
-/// Seals the tree `directory` as `context`: refuses any entry other than a directory or a regular
-/// file linked once, records every file's digest in [`MANIFEST`] with the record's tag, and
-/// makes every file and directory read-only. Nothing may write the tree while it is sealed: the
-/// caller seals a tree whose writers ended.
+/// Seals the tree `directory` as `context` under `key`: refuses any entry other than a directory
+/// or a regular file linked once, records every file's digest in [`MANIFEST`] with the record's
+/// tag, and makes every file and directory read-only. Nothing may write the tree while it is
+/// sealed: the caller seals a tree whose writers ended.
 ///
 /// # Errors
 ///
 /// [`Refused::Altered`] for a symbolic link, a named pipe, a socket, a device or a hard link;
 /// [`Refused::Io`] when a file cannot be read or the manifest written.
-pub fn seal_tree(directory: &Path, context: &str) -> Result<(), Refused> {
+pub fn seal_tree(directory: &Path, context: &str, key: &SealKey) -> Result<(), Refused> {
     let files = digests(directory)?;
     let mut manifest = Manifest {
         format: FORMAT.to_owned(),
@@ -351,7 +422,7 @@ pub fn seal_tree(directory: &Path, context: &str) -> Result<(), Refused> {
         files,
         tag: String::new(),
     };
-    manifest.tag = tag(&manifest.body())?;
+    manifest.tag = key.tag(&manifest.body());
 
     #[expect(
         clippy::expect_used,
@@ -371,13 +442,13 @@ pub fn seal_tree(directory: &Path, context: &str) -> Result<(), Refused> {
 
 /// Verifies the sealed tree `directory` as `context` under `trust`: it holds exactly the files
 /// its manifest lists, each of the digest it lists, nothing but directories and regular files
-/// linked once, and, for [`Trust::Host`], a manifest whose tag verifies under this user's key.
+/// linked once, and, for [`Trust::Key`], a manifest whose tag verifies under that key.
 ///
 /// # Errors
 ///
 /// [`Refused::Unsealed`] for a tree without a manifest; [`Refused::Altered`] for a tree that is
-/// not what its manifest states, or a manifest that is not this user's base's.
-pub fn verify_tree(directory: &Path, context: &str, trust: Trust) -> Result<(), Refused> {
+/// not what its manifest states, or a manifest not tagged under the key it is trusted by.
+pub fn verify_tree(directory: &Path, context: &str, trust: Trust<'_>) -> Result<(), Refused> {
     let path = directory.join(MANIFEST);
     let text = match std::fs::read(&path) {
         Ok(text) => text,
@@ -394,10 +465,15 @@ pub fn verify_tree(directory: &Path, context: &str, trust: Trust) -> Result<(), 
             format!("it is sealed as `{}`, not as `{context}`", manifest.context),
         ));
     }
-    if trust == Trust::Host && !equal(manifest.tag.as_bytes(), tag(&manifest.body())?.as_bytes()) {
+    if let Trust::Key(key) = trust
+        && !equal(
+            manifest.tag.as_bytes(),
+            key.tag(&manifest.body()).as_bytes(),
+        )
+    {
         return Err(Refused::altered(
             directory,
-            "its manifest was not sealed by this user's base",
+            "its manifest was not sealed under the key it is trusted by",
         ));
     }
     let found = digests(directory)?;
@@ -644,20 +720,26 @@ mod tests {
         ));
     }
 
-    /// A sealed tree verifies until one of its files changes; a manifest whose tag is not this
-    /// user's verifies by its content alone, and only when the reader trusts the tree by its
+    /// A sealed tree verifies until one of its files changes; a manifest tagged under another
+    /// key verifies by its content alone, and only when the reader trusts the tree by its
     /// content.
     #[test]
     fn a_sealed_tree_verifies_its_content_and_its_tag() {
         let directory = tempfile::tempdir().unwrap();
+        let key = SealKey::in_directory(&directory.path().join("keys")).unwrap();
         let tree = directory.path().join("tree");
         std::fs::create_dir_all(tree.join("cubins")).unwrap();
         std::fs::write(tree.join("module.so"), b"library").unwrap();
         std::fs::write(tree.join("cubins/a.cubin"), b"cubin").unwrap();
-        seal_tree(&tree, "module k").unwrap();
-        verify_tree(&tree, "module k", Trust::Host).unwrap();
+        seal_tree(&tree, "module k", &key).unwrap();
+        verify_tree(&tree, "module k", Trust::Key(&key)).unwrap();
         assert!(matches!(
-            verify_tree(&tree, "module j", Trust::Host),
+            verify_tree(&tree, "module j", Trust::Key(&key)),
+            Err(Refused::Altered { .. })
+        ));
+        let other = SealKey::in_directory(&directory.path().join("other keys")).unwrap();
+        assert!(matches!(
+            verify_tree(&tree, "module k", Trust::Key(&other)),
             Err(Refused::Altered { .. })
         ));
 
@@ -671,7 +753,7 @@ mod tests {
         std::fs::write(&manifest, serde_json::to_vec(&stated).unwrap()).unwrap();
         verify_tree(&tree, "module k", Trust::Content).unwrap();
         assert!(matches!(
-            verify_tree(&tree, "module k", Trust::Host),
+            verify_tree(&tree, "module k", Trust::Key(&key)),
             Err(Refused::Altered { .. })
         ));
 
@@ -693,6 +775,7 @@ mod tests {
     #[test]
     fn a_tree_with_a_pipe_a_link_or_a_hard_link_is_not_sealed() {
         let directory = tempfile::tempdir().unwrap();
+        let key = SealKey::in_directory(&directory.path().join("keys")).unwrap();
         let file = directory.path().join("file");
         std::fs::write(&file, b"bytes").unwrap();
         for (name, make) in [
@@ -715,7 +798,10 @@ mod tests {
             std::fs::create_dir_all(&tree).unwrap();
             make(&tree.join("entry"));
             assert!(
-                matches!(seal_tree(&tree, "module"), Err(Refused::Altered { .. })),
+                matches!(
+                    seal_tree(&tree, "module", &key),
+                    Err(Refused::Altered { .. })
+                ),
                 "{name}"
             );
         }

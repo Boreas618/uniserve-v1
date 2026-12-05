@@ -260,7 +260,7 @@ fn a_compile_job_writes_only_its_own_directories_and_its_processes_end_with_it()
     assert_eq!(own.cache().find(&key), Some(published));
 }
 
-/// A module a writer without the user's sealing key placed under a key of the writable root is
+/// A module a writer without the root's sealing key placed under a key of the writable root is
 /// no module of the cache: the key's job compiles and publishes its own in its place.
 #[test]
 fn a_module_placed_under_a_key_without_a_seal_is_compiled_again() {
@@ -584,15 +584,27 @@ fn a_named_pipe_in_a_jobs_output_is_refused_without_blocking_the_hosts_slots() {
         .expect("the host's slot was released");
 }
 
-/// A toolchain child reads every file but the base's sealing key, and writes only where it is
-/// let.
+/// A toolchain child reads every file but the base's sealing keys (the user's, and the key a
+/// compile cache's writable root holds), and writes only where it is let.
 #[test]
-fn a_child_neither_reads_the_sealing_key_nor_writes_outside_its_directories() {
+fn a_child_neither_reads_the_sealing_keys_nor_writes_outside_its_directories() {
     let root = tempfile::tempdir().unwrap();
-    // A sealed file makes the key, if no process of the user made it before.
+    // A sealed file makes the user's key, if no process of the user made it before; a cache
+    // makes its writable root's key.
     compile::seal::write_file(&root.path().join("sealed"), b"bytes", "a probe").unwrap();
     let key = compile::seal::key_directory().unwrap().join("seal");
     assert!(key.is_file());
+    let modules = root.path().join("modules");
+    let _cache = Cache::new(Vec::new(), modules.clone()).unwrap();
+    let canonical_modules = modules.canonicalize().unwrap();
+    let root_key = compile::seal::key_directories()
+        .into_iter()
+        .map(|directory| directory.join("seal"))
+        .find(|key| {
+            key.canonicalize()
+                .is_ok_and(|key| key.starts_with(&canonical_modules))
+        })
+        .expect("the writable root holds a key");
 
     let work = root.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
@@ -600,7 +612,8 @@ fn a_child_neither_reads_the_sealing_key_nor_writes_outside_its_directories() {
     let script = "cat \"$1\" >/dev/null && echo read-key; \
                   cat \"$2\" >/dev/null && echo read-other; \
                   echo inside > \"$3\" && echo wrote-inside; \
-                  echo outside > \"$4\" && echo wrote-outside; true";
+                  echo outside > \"$4\" && echo wrote-outside; \
+                  cat \"$5\" >/dev/null && echo read-root-key; true";
     let finished = Child::new("sh", Duration::from_secs(30), 0)
         .current_dir(&work)
         .args(["-c", script, "sh"])
@@ -608,6 +621,7 @@ fn a_child_neither_reads_the_sealing_key_nor_writes_outside_its_directories() {
         .arg(root.path().join("sealed"))
         .arg(work.join("inside"))
         .arg(&outside)
+        .arg(&root_key)
         .stdout(Sink::Capture)
         .stderr(Sink::Capture)
         .writable(&work)

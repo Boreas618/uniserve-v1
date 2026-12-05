@@ -10,7 +10,7 @@
 //! - **Files.** The child writes only beneath the directories it is given ([`Child::writable`]),
 //!   into the files it is given ([`Child::writable_file`]) and in a scratch directory of its own
 //!   (its `TMPDIR`, and its working directory unless it is given one, removed when it ends), and
-//!   reads every file except the base's sealing key ([`crate::seal`]). Landlock enforces both in
+//!   reads every file except the base's sealing keys ([`crate::seal`]). Landlock enforces both in
 //!   the kernel; a host whose kernel offers no Landlock runs no toolchain child at all
 //!   ([`Error::Unconfined`]).
 //! - **Environment.** The child runs with the base's environment and the changes it is given,
@@ -247,7 +247,7 @@ impl Child {
     /// # Errors
     ///
     /// [`Error::Unconfined`] when the host cannot confine it (no Landlock, no list of a process's
-    /// children, a writable directory that holds the sealing key); [`Error::Spawn`] when it
+    /// children, a writable directory that holds a sealing key); [`Error::Spawn`] when it
     /// cannot be started.
     pub fn run(self) -> Result<Finished, Error> {
         let name = self.program.to_string_lossy().into_owned();
@@ -1197,12 +1197,12 @@ mod landlock {
     }
 
     /// The ruleset that lets a child write beneath `writable` and into `files`, and read every
-    /// file but the sealing key's ([`crate::seal::key_directory`]).
+    /// file but those of the base's sealing key directories ([`crate::seal::key_directories`]).
     ///
     /// Landlock grants rights beneath directories and denies the rest; reading is granted beneath
-    /// every entry of each directory on the way from `/` to the key's directory except the next
-    /// one on that way, which leaves the key's directory alone unreadable. Listing directories
-    /// is granted everywhere: it shows names, never contents.
+    /// every entry of each directory on the way from `/` to a key's directory except the entries
+    /// on the way to any key's directory, which leaves the key directories alone unreadable.
+    /// Listing directories is granted everywhere: it shows names, never contents.
     pub(super) fn ruleset(writable: &[PathBuf], files: &[PathBuf]) -> Result<OwnedFd, Error> {
         // SAFETY: asks for the ABI version, passing no attribute.
         let abi = unsafe {
@@ -1260,20 +1260,21 @@ mod landlock {
         // SAFETY: the kernel just opened `fd`, which nothing else owns.
         let ruleset = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
 
-        let protected = crate::seal::key_directory()
-            .ok()
-            .and_then(|directory| directory.canonicalize().ok());
+        let protected: Vec<PathBuf> = crate::seal::key_directories()
+            .iter()
+            .filter_map(|directory| directory.canonicalize().ok())
+            .collect();
 
         allow(&ruleset, Path::new("/"), READ_DIR, true)?;
         for directory in writable {
             let canonical = directory
                 .canonicalize()
                 .map_err(|error| Error::Unconfined(format!("{}: {error}", directory.display())))?;
-            if let Some(protected) = &protected
-                && (protected.starts_with(&canonical) || canonical.starts_with(protected))
-            {
+            if protected.iter().any(|protected| {
+                protected.starts_with(&canonical) || canonical.starts_with(protected)
+            }) {
                 return Err(Error::Unconfined(format!(
-                    "{} holds or lies in the directory of the base's sealing key, which no \
+                    "{} holds or lies in a directory of the base's sealing keys, which no \
                      toolchain child reads or writes",
                     directory.display()
                 )));
@@ -1289,38 +1290,53 @@ mod landlock {
             allow(&ruleset, file, file_rights, true)?;
         }
 
-        match &protected {
-            Some(protected) => readable_except(&ruleset, protected)?,
-            None => allow(&ruleset, Path::new("/"), READ_FILE, true)?,
+        match protected.is_empty() {
+            false => readable_except(&ruleset, &protected)?,
+            true => allow(&ruleset, Path::new("/"), READ_FILE, true)?,
         }
         Ok(ruleset)
     }
 
-    /// Grants reading files beneath everything but `protected`: beneath each entry of every
-    /// directory on the way to it, other than the next directory on the way.
-    fn readable_except(ruleset: &OwnedFd, protected: &Path) -> Result<(), Error> {
-        let mut below = protected;
-        while let Some(directory) = below.parent() {
+    /// Grants reading files beneath everything but the canonical directories `protected`:
+    /// beneath each entry of every directory on the way to one of them, other than the entries
+    /// on the way to any of them.
+    fn readable_except(ruleset: &OwnedFd, protected: &[PathBuf]) -> Result<(), Error> {
+        // Every directory on the way to a protected one, each listed once.
+        let mut ways: Vec<&Path> = Vec::new();
+        for directory in protected
+            .iter()
+            .flat_map(|protected| protected.ancestors().skip(1))
+        {
+            if !ways.contains(&directory) {
+                ways.push(directory);
+            }
+        }
+        for directory in ways {
             let Ok(entries) = std::fs::read_dir(directory) else {
-                below = directory;
                 continue;
             };
             for entry in entries.flatten() {
-                let path = entry.path();
-                if path == below {
-                    continue;
-                }
-                // An entry that leads into the protected directory, or above it (a symbolic
-                // link to it, or to one of the directories that hold it), would grant it.
-                let Ok(real) = path.canonicalize() else {
-                    continue;
+                // An entry that leads into a protected directory, or above one (the next
+                // directory on its way, a symbolic link to it, or to one of the directories that
+                // hold it), would grant it. `directory` is canonical, as every directory on the
+                // way to a canonical one is, so only a symbolic link needs resolving: a writable
+                // root on a network file system lists a module per entry, each resolution a
+                // round trip per component.
+                let real = match entry.file_type() {
+                    Ok(kind) if !kind.is_symlink() => entry.path(),
+                    _ => match entry.path().canonicalize() {
+                        Ok(real) => real,
+                        Err(_) => continue,
+                    },
                 };
-                if real.starts_with(protected) || protected.starts_with(&real) {
+                if protected
+                    .iter()
+                    .any(|protected| real.starts_with(protected) || protected.starts_with(&real))
+                {
                     continue;
                 }
                 allow(ruleset, &real, READ_FILE, false)?;
             }
-            below = directory;
         }
         Ok(())
     }

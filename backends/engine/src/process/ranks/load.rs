@@ -1003,8 +1003,8 @@ pub(super) fn share_selections(host: &HostGroup, own: SelectionRoots) -> Result<
     bail!(
         "the group's ranks are held by several processes, which agree their kernel selections \
          only through one writable selection root every one of them reads at one path; set \
-         `compile_config.writable_root` (and the cache directory whose key seals its modules) \
-         to a directory on storage every host mounts at that path: {}",
+         `compile_config.writable_root` to a directory on storage every host mounts at that \
+         path: {}",
         members.join("; ")
     )
 }

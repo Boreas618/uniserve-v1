@@ -9,16 +9,25 @@
 //! Publication: a compile job writes into a temporary directory beside the module's place in the
 //! writable root; once every process of the job ended, the cache writes the record [`COMMITTED`]
 //! there, seals the directory ([`crate::seal`]: the digest of every file, computed by the base,
-//! tagged under the user's key, and every file and directory made read-only), fsyncs every file
+//! tagged under the root's key, and every file and directory made read-only), fsyncs every file
 //! and renames the directory into place in one step. Only a sealed directory with the record is a
 //! module, and the record arrives with every file, so a reader never finds a partial module, and
 //! a job interrupted before the rename leaves nothing a reader can find.
 //!
 //! A reader takes a module by its content, never by its name: a directory of the writable root
-//! is a module only if its seal verifies under the user's key, and one of a read-only root only
+//! is a module only if its seal verifies under the root's key, and one of a read-only root only
 //! if its files are the ones its seal lists ([`Trust::Content`]: such a root is sealed by the
 //! host that compiled it and trusted by the configuration that names it). A directory that does
 //! not verify is no module; the next job of its key replaces it.
+//!
+//! The writable root holds the key its modules are sealed under ([`KEYS`], readable by the user
+//! alone and by no toolchain child), not the key of a host's cache directory: the ranks of one
+//! tensor group across hosts state one writable root that every host mounts, and each host's
+//! processes have a cache directory of their own. Under one key per root, a module one host
+//! published is a module for every host, so a host finds it instead of compiling it again, and a
+//! publication never takes another host's module for no module and replaces it under a reader
+//! that found it. Every module the root holds stays at its place: a publication of a key that
+//! finds its module keeps it ([`Cache::publish`]).
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -26,7 +35,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::key::{Key, Toolchains};
-use crate::seal::{self, Trust};
+use crate::seal::{self, SealKey, Trust};
 use crate::{Error, Result};
 
 /// The record that makes a module directory a committed module.
@@ -41,6 +50,11 @@ const TEMPORARY: &str = ".staged-";
 
 /// The directory of the writable root that holds the locks of the keys being compiled.
 const LOCKS: &str = ".locks";
+
+/// The directory of the writable root that holds the key its modules are sealed under
+/// ([`seal::SealKey::in_directory`]). A root shipped to other hosts as a read-only root is
+/// verified by its content and is shipped without it.
+const KEYS: &str = ".keys";
 
 /// The directory of the writable root that holds each compile job's log.
 const LOGS: &str = ".logs";
@@ -70,21 +84,28 @@ pub struct Cache {
     read_only: Vec<PathBuf>,
     /// The root compile jobs publish into.
     writable: PathBuf,
+    /// The key the writable root's modules are sealed under, which the root holds ([`KEYS`]).
+    key: SealKey,
 }
 
 impl Cache {
-    /// A cache over `writable`, searched after `read_only` in their order.
+    /// A cache over `writable`, searched after `read_only` in their order. The writable root's
+    /// key is read, or made by the first process of any host that opens the root, here: before
+    /// any compile job of the cache starts, so no toolchain child reads it.
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when the writable root cannot be created.
+    /// [`Error::Io`] when the writable root cannot be created; [`Error::Seal`] when its key
+    /// cannot be made or read.
     pub fn new(read_only: Vec<PathBuf>, writable: PathBuf) -> Result<Self> {
         for directory in [&writable, &writable.join(LOCKS), &writable.join(LOGS)] {
             std::fs::create_dir_all(directory).map_err(|error| Error::io(directory, error))?;
         }
+        let key = SealKey::in_directory(&writable.join(KEYS))?;
         Ok(Self {
             read_only,
             writable,
+            key,
         })
     }
 
@@ -107,13 +128,13 @@ impl Cache {
     }
 
     /// The directory of the committed module of `key`, in the first root that holds one whose
-    /// seal verifies: by its content in a read-only root, and by its tag under the user's key in
+    /// seal verifies: by its content in a read-only root, and by its tag under the root's key in
     /// the writable root.
     pub fn find(&self, key: &Key) -> Option<PathBuf> {
         self.read_only
             .iter()
             .map(|root| (root, Trust::Content))
-            .chain(std::iter::once((&self.writable, Trust::Host)))
+            .chain(std::iter::once((&self.writable, Trust::Key(&self.key))))
             .map(|(root, trust)| (root.join(key.as_str()), trust))
             .find(|(directory, trust)| {
                 directory.join(COMMITTED).is_file()
@@ -213,10 +234,11 @@ impl Cache {
     }
 
     /// Publishes the module a job wrote into `staged` as the module of `key`, with `record`:
-    /// the record is written, the directory sealed and every file synced, and the directory
-    /// renamed into place in one step. A module another process published first is kept, and
-    /// `staged` removed; a directory at the module's place that is no module (one that does not
-    /// verify, or that holds no record) is removed first. The caller holds the key
+    /// the record is written, the directory sealed under the root's key and every file synced,
+    /// and the directory renamed into place in one step. A module another process published
+    /// first, of this host or of any host that mounts the root, is kept, and `staged` removed; a
+    /// directory at the module's place that is no module (one that does not verify under the
+    /// root's key, or that holds no record) is removed first. The caller holds the key
     /// ([`Self::hold`]) and every writer of `staged` ended.
     ///
     /// # Errors
@@ -234,11 +256,11 @@ impl Cache {
         let text = serde_json::to_vec_pretty(record).expect("a record serializes");
         let committed = staged.join(COMMITTED);
         std::fs::write(&committed, text).map_err(|error| Error::io(&committed, error))?;
-        seal::seal_tree(staged, &context(key))?;
+        seal::seal_tree(staged, &context(key), &self.key)?;
         sync_tree(staged)?;
 
         if place.join(COMMITTED).is_file()
-            && seal::verify_tree(&place, &context(key), Trust::Host).is_ok()
+            && seal::verify_tree(&place, &context(key), Trust::Key(&self.key)).is_ok()
         {
             seal::remove_tree(staged).map_err(|error| Error::io(staged, error))?;
             return Ok(place);

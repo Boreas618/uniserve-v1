@@ -499,12 +499,12 @@ The compile cache the engines find and compile their kernels' modules in ([The c
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `read_only_roots` | `[]` | Roots searched in order before the writable root and never written, such as a module root a release ships |
-| `writable_root` | `$XDG_CACHE_HOME/hlse/deployments/<name>/modules` (`~/.cache/...` without it) | The root compile jobs publish into, its modules sealed under the user's cache key. Ranks of one tensor group across hosts state one writable root on storage every host mounts at one path |
+| `writable_root` | `$XDG_CACHE_HOME/hlse/deployments/<name>/modules` (`~/.cache/...` without it) | The root compile jobs publish into, its modules sealed under the key the root holds in `.keys` (readable by the user alone), so every host that mounts the root finds the modules any of them published. Ranks of one tensor group across hosts state one writable root on storage every host mounts at one path |
 | `max_jobs` | `4` | Compile jobs the host runs at once, and the compiler processes each job runs |
 | `host_reserve` | `"8GiB"` | Host memory compile jobs leave free: a job starts only when available memory less this holds its toolchain's `peak_memory` |
 | `peak_memory` | `{ triton = "8GiB", cute_dsl = "10GiB", cuda = "8GiB" }` | Host memory one job of each toolchain reserves, and the most its processes may hold before it is killed |
 
-To ship precompiled kernels for hosts of the same GPU model, start the deployment once on a host with the target GPU and compile environment, distribute its `writable_root` (with its `toolchain` record), and name it in `read_only_roots`:
+To ship precompiled kernels for hosts of the same GPU model, start the deployment once on a host with the target GPU and compile environment, distribute its `writable_root` (with its `toolchain` record, and without its `.keys` directory: a read-only root is verified by its content), and name it in `read_only_roots`:
 
 ```toml
 [package.metadata.hlse]
