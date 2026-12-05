@@ -358,11 +358,14 @@ impl WeightStore {
         Ok(Some(self.converter.get_or_init(|| Arc::new(converter))))
     }
 
-    /// Has the Storage Server derive `tensors` on the store's GPU from the copies `spans`, in
-    /// `rounds` over them ([`storage::Client::derive`]), doing `what`: all of them are published
-    /// once every copy landed, or none. A refusal for want of the GPU's quota asks the store's
-    /// [`RoomAsk`] for the tensors' bytes, and the derivation is asked again, as a publication
-    /// the quota refuses is ([`Self::allocate`]). Returns the bytes derived.
+    /// Has the Storage Server derive `tensors`, each on the GPU it states, from the copies
+    /// `spans`, in `rounds` over them ([`storage::Client::derive`]), doing `what`: all of them
+    /// are published once every copy landed, or none, retained by this store's scope. A refusal
+    /// for want of a GPU's quota asks the store's [`RoomAsk`] for room on every GPU the tensors
+    /// lie on (each the larger of its tensors' bytes and what the load of the rank there still
+    /// plans to take of it, `remaining`; then the tensors' bytes alone), and the derivation is
+    /// asked again, as a publication the quota refuses is ([`Self::allocate`]). Returns the bytes
+    /// derived.
     ///
     /// # Errors
     ///
@@ -370,69 +373,65 @@ impl WeightStore {
     pub(crate) fn derive_within_room(
         &self,
         what: &str,
-        tensors: Vec<TensorRecord>,
+        tensors: Vec<(Location, TensorRecord)>,
         (spans, rounds): (Vec<storage::protocol::Span>, storage::protocol::Rounds),
+        remaining: &BTreeMap<[u8; 16], u64>,
     ) -> Result<u64> {
-        let location = Location::Device { gpu: self.gpu };
-        let bytes: u64 = tensors.iter().map(|tensor| tensor.bytes).sum();
+        // The bytes the derivation takes of each GPU.
+        let mut taken: BTreeMap<[u8; 16], u64> = BTreeMap::new();
+        for (location, tensor) in &tensors {
+            if let Location::Device { gpu } = location {
+                *taken.entry(*gpu).or_default() += tensor.bytes;
+            }
+        }
+        let bytes: u64 = taken.values().sum();
         let derive = |client: &mut storage::Client| {
-            let tensors = tensors
-                .iter()
-                .map(|tensor| (location, tensor.clone()))
-                .collect();
-            client.derive(tensors, spans.clone(), rounds.clone())
-        };
-        // The derived storage counts on the GPU's quota as an allocation does, against the
-        // remaining load the store planned ([`Self::ask_room`]).
-        let consume = || {
-            let _ =
-                self.planned_remaining
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |rem| {
-                        Some(rem.saturating_sub(bytes))
-                    });
+            client.derive(tensors.clone(), spans.clone(), rounds.clone())
         };
         let Some(room) = &self.room else {
-            let derived = self.client.call(what, derive)?;
-            consume();
-            return Ok(derived);
+            return self.client.call(what, derive);
         };
         let refused = match self.client.call_within_quota(what, derive)? {
-            Ok(derived) => {
-                consume();
-                return Ok(derived);
-            }
+            Ok(derived) => return Ok(derived),
             Err(refused) => refused,
         };
 
-        // As an allocation the quota refuses ([`Self::allocate`]): room for the rest of the load
-        // first, then for this storage alone.
-        let ask = bytes.max(self.planned_remaining.load(Ordering::Relaxed));
-        if let Err(reason) = room.ask(&[(self.gpu, ask)]) {
-            if ask > bytes {
-                room.ask(&[(self.gpu, bytes)]).map_err(|exact_reason| {
+        // As an allocation the quota refuses ([`Self::allocate`]): room for the rest of each
+        // rank's load first, then for the derived storage alone.
+        let asks: Vec<([u8; 16], u64)> = taken
+            .iter()
+            .map(|(gpu, bytes)| (*gpu, (*bytes).max(remaining.get(gpu).copied().unwrap_or(0))))
+            .collect();
+        let exact: Vec<([u8; 16], u64)> = taken.iter().map(|(gpu, bytes)| (*gpu, *bytes)).collect();
+        if let Err(reason) = room.ask(&asks) {
+            if asks != exact {
+                room.ask(&exact).map_err(|exact_reason| {
                     Error::Unsupported(format!(
-                        "{what}: the GPU's quota refused {bytes} bytes ({refused}), and no room \
+                        "{what}: the GPUs' quotas refused {bytes} bytes ({refused}), and no room \
                          was made for them: {exact_reason}"
                     ))
                 })?;
             } else {
                 return Err(Error::Unsupported(format!(
-                    "{what}: the GPU's quota refused {bytes} bytes ({refused}), and no room was \
+                    "{what}: the GPUs' quotas refused {bytes} bytes ({refused}), and no room was \
                      made for them: {reason}"
                 )));
             }
         }
-        let derived = self
-            .client
+        self.client
             .call_within_quota(what, derive)?
             .map_err(|refused| {
                 Error::Unsupported(format!(
-                    "{what}: the GPU's quota refused {bytes} bytes again once room was made for \
+                    "{what}: the GPUs' quotas refused {bytes} bytes again once room was made for \
                      them: {refused}"
                 ))
-            })?;
-        consume();
-        Ok(derived)
+            })
+    }
+
+    /// The bytes the rank's load still plans to take of its GPU: what a derivation of its
+    /// weights the quota refuses asks room for ([`Self::derive_within_room`]).
+    pub(crate) fn remaining(&self) -> u64 {
+        self.planned_remaining.load(Ordering::Relaxed)
     }
 
     /// Runs `read` over the lease of the record `key` the Storage Server retains on the store's
@@ -823,9 +822,16 @@ impl WeightStore {
         lock(&self.state).derived_bytes
     }
 
-    /// Counts `bytes` of a weight derived for this store's loads.
+    /// Counts `bytes` of a weight derived for this store's loads, which the load then no longer
+    /// plans to take of the GPU ([`Self::remaining`]).
     pub(crate) fn note_derived(&self, bytes: u64) {
         lock(&self.state).derived_bytes += bytes;
+        // The derived weight is no longer among what the load plans to take of the GPU.
+        let _ = self
+            .planned_remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |rem| {
+                Some(rem.saturating_sub(bytes))
+            });
     }
 
     /// The key the Storage Server retains this device's copy of `weight` under.
