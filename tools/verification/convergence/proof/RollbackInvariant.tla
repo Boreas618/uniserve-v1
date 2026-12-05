@@ -10,8 +10,9 @@
 (* other); an epoch update counts a target proven only once it is dead or  *)
 (* revoked (`Dead`), and its rollback ends only once every target it      *)
 (* stops is (`Leaving`: all but those that keep serving a replica the      *)
-(* rollback could not return); a commit command goes out only once the     *)
-(* commit is decided. `RollW` adds                                         *)
+(* rollback could not return), and its claims, when it keeps a target,     *)
+(* have a step, so they end only on a later input (`StayOK`); a commit     *)
+(* command goes out only once the commit is decided. `RollRel` adds        *)
 (* what relates a world to the state `d` the input is taken in: a switch   *)
 (* goes out only from a preparation, an update that stays active keeps its *)
 (* identity, its targets and its serving engines, and an update that ends  *)
@@ -130,6 +131,15 @@ DeadOK(epoch, phase, texited, tl, ck, cfk, cstopped, cticket, cawaiting, due, op
 \* A commit command goes out only once the commit is decided.
 CommitOK(active, decision, out) == active /\ CommitSent(out) => decision
 
+\* An update that keeps targets serving a replica (`staying`) has targets, and a rollback's claims
+\* (`ck`, `cfk`) that keep one have a step (`csteps`): they keep its scopes on every host of the
+\* update. The claims' first step goes out as they begin, so the input that keeps a target, which
+\* may also begin them, does not also end them: they end once a later input answered their last
+\* step.
+StayOK(staying, targets, ck, cfk, csteps) ==
+    /\ staying # {} => DOMAIN targets # {}
+    /\ ck = "claims" /\ cfk = "rollback" /\ staying # {} => DOMAIN csteps # {}
+
 RollD(x, out) ==
     /\ BaseOK(x.ticket, x.ended, x.active, x.cont.k, x.u.phase)
     /\ KindsOK(x.u.nodes, x.u.targets, x.u.launches)
@@ -141,6 +151,7 @@ RollD(x, out) ==
     /\ DeadOK(EpochOn(x), x.u.phase, x.u.texited, Leaving(x.u), x.cont.k, x.cont.finish.k, x.cont.stopped,
               x.cont.ticket, x.cont.awaiting, x.u.trelaunchDue, Unproven(x.u, x.cont.stopped))
     /\ CommitOK(x.active, Decided(x), out)
+    /\ StayOK(x.u.tstaying, x.u.targets, x.cont.k, x.cont.finish.k, x.cont.steps)
 
 (* What relates a world to the state `b` the input's operators start from: *)
 (* the state the input is taken in, or for an apply the state that the      *)
@@ -214,6 +225,66 @@ LEMMA RetireStepsSeqR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW retire
   PROVE  IsSeq(RetireSteps(w, retire))
   BY RetireStepsSeq DEF WorldR
+
+(* A finite set with an element sorts into a sequence with an element: its *)
+(* last step appends to the sequence the steps before it built.            *)
+LEMMA SortedNonEmpty ==
+  ASSUME NEW S, IsFiniteSet(S), S # {}
+  PROVE  IsSeq(Sorted(S)) /\ Len(Sorted(S)) \in Nat \ {0}
+  <1> DEFINE Op(st, i) == LET m == CHOOSE x \in st.rem : \A y \in st.rem : x <= y
+                          IN [seq |-> Append(st.seq, m), rem |-> st.rem \ {m}]
+             base == [seq |-> << >>, rem |-> S]
+             n == Cardinality(S)
+  <1>1. n \in Nat /\ n # 0
+    BY FS_CardinalityType, FS_EmptySet
+  <1>2. \E f : /\ f = [i \in 0..n |-> IF i = 0 THEN base ELSE Op(f[i - 1], i)]
+               /\ FoldRange(n, base, Op) = f[n]
+    <2> HIDE DEF Op, base, n
+    <2> QED
+      BY ONLY <1>1, FoldRangeDef, IsaM("blast")
+  <1>3. PICK f : /\ f = [i \in 0..n |-> IF i = 0 THEN base ELSE Op(f[i - 1], i)]
+                 /\ FoldRange(n, base, Op) = f[n]
+    <2> HIDE DEF Op, base, n
+    <2> QED
+      BY ONLY <1>2, IsaM("blast")
+  \* The steps read with `Op` opaque: `f`'s recursion alone, then one step's record.
+  <1> HIDE DEF Op, base, n
+  \* Every step's sequence is a sequence: the base's is empty, and each step appends.
+  <1> DEFINE Q(k) == k \in 0..n => IsSeq(f[k].seq)
+  <1>4. Q(0)
+    <2>1. f[0] = base
+      BY <1>1, <1>3
+    <2> QED
+      BY <2>1, IsSeqEmpty DEF Q, base
+  <1>5. \A k \in Nat : Q(k) => Q(k + 1)
+    <2> SUFFICES ASSUME NEW k \in Nat, Q(k), k + 1 \in 0..n PROVE IsSeq(f[k + 1].seq)
+      BY DEF Q
+    <2>1. k \in 0..n /\ k + 1 # 0
+      BY <1>1
+    <2>2. f[k + 1] = Op(f[k], k + 1)
+      BY <1>3, <2>1
+    <2>3. IsSeq(f[k].seq)
+      BY <2>1 DEF Q
+    <2>4. Op(f[k], k + 1).seq = Append(f[k].seq, CHOOSE x \in f[k].rem : \A y \in f[k].rem : x <= y)
+      BY DEF Op
+    <2> QED
+      BY <2>2, <2>3, <2>4, IsSeqAppend
+  <1>6. \A k \in Nat : Q(k)
+    <2> HIDE DEF Q
+    <2> QED
+      BY ONLY <1>4, <1>5, NatInduction, IsaM("blast")
+  <1>7. n - 1 \in Nat /\ n - 1 \in 0..n /\ n \in 0..n /\ n # 0
+    BY <1>1
+  <1>7a. IsSeq(f[n - 1].seq)
+    BY <1>6, <1>7 DEF Q
+  <1>7b. f[n] = Op(f[n - 1], n)
+    BY <1>3, <1>7
+  <1>8. Sorted(S) = Op(f[n - 1], n).seq
+    BY <1>3, <1>7b DEF Sorted, Op, base, n
+  <1>9. Op(f[n - 1], n).seq = Append(f[n - 1].seq, CHOOSE x \in f[n - 1].rem : \A y \in f[n - 1].rem : x <= y)
+    BY DEF Op
+  <1> QED
+    BY <1>7a, <1>8, <1>9, IsSeqAppend, IsSeqLen
 
 (* The engines a claim awaits depend on the update's form, engines,        *)
 (* targets and what it counts proven ended; counting more proven awaits    *)
@@ -408,7 +479,9 @@ LEMMA SetContR ==
          U(w).phase = "trial" => c.k = "none",
          c.k = "spawns" => c.next \in DOMAIN U(w).launches,
          c.k = "restarts" => U(w).phase \notin {"committed", "switching", "trial"} /\ ~U(w).back,
-         c.k = "claims" /\ c.finish.k = "rollback" => EpochOn(w.d) /\ U(w).back /\ U(w).tdraining,
+         c.k = "claims" /\ c.finish.k = "rollback" =>
+            /\ EpochOn(w.d) /\ U(w).back /\ U(w).tdraining
+            /\ U(w).tstaying # {} => DOMAIN c.steps # {},
          EpochOn(w.d) /\ c.k = "claims" /\ c.finish.k = "rollback" =>
             /\ c.stopped = Leaving(U(w))
             /\ c.ticket # 0 => Leaving(U(w)) \subseteq U(w).texited
@@ -434,10 +507,12 @@ LEMMA SetContR ==
   <1>7. DeadOK(EpochOn(w.d), u.phase, u.texited, Leaving(u), c.k, c.finish.k, c.stopped, c.ticket, c.awaiting,
                u.trelaunchDue, Unproven(u, c.stopped))
     BY <1>4 DEF RollD, DeadOK, U
+  <1>7a. StayOK(u.tstaying, u.targets, c.k, c.finish.k, c.steps)
+    BY <1>4 DEF RollD, StayOK, U
   <1>8. GenOn(w2.d) = GenOn(w.d) /\ GenForm(w2.d) = GenForm(w.d) /\ EpochOn(w2.d) = EpochOn(w.d) /\ Decided(w2.d) = Decided(w.d) /\ U(w2) = u
     BY <1>3 DEF GenOn, GenForm, EpochOn, Decided, U
   <1>9. RollD(w2.d, w2.out)
-    BY <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF RollD, U
+    BY <1>3, <1>4, <1>5, <1>6, <1>7, <1>7a, <1>8 DEF RollD, U
   <1>10. RollRel(w2, b)
     BY <1>3, <1>4, <1>8 DEF RollRel, U
   <1> QED
@@ -445,8 +520,8 @@ LEMMA SetContR ==
 
 (* A field of the continuation that no group reads.                          *)
 LEMMA ContFieldR ==
-  ASSUME NEW b, NEW w, WorldR(w, b), NEW f \in CFields \ {"k", "pending", "finish", "next", "stopped", "ticket", "awaiting"},
-         NEW v
+  ASSUME NEW b, NEW w, WorldR(w, b),
+         NEW f \in CFields \ {"k", "pending", "finish", "next", "stopped", "ticket", "awaiting", "steps"}, NEW v
   PROVE  WorldR([w EXCEPT !.d.cont[f] = v], b)
   <1> DEFINE w2 == [w EXCEPT !.d.cont[f] = v]
   <1>1. WorldOK(w2)
@@ -457,7 +532,7 @@ LEMMA ContFieldR ==
         /\ w2.d.ticket = w.d.ticket
         /\ w2.d.cont.k = w.d.cont.k /\ w2.d.cont.finish = w.d.cont.finish /\ w2.d.cont.next = w.d.cont.next
         /\ w2.d.cont.stopped = w.d.cont.stopped /\ w2.d.cont.ticket = w.d.cont.ticket
-        /\ w2.d.cont.awaiting = w.d.cont.awaiting
+        /\ w2.d.cont.awaiting = w.d.cont.awaiting /\ w2.d.cont.steps = w.d.cont.steps
     BY <1>2 DEF DFields, CFields
   <1>4. GenOn(w2.d) = GenOn(w.d) /\ GenForm(w2.d) = GenForm(w.d) /\ EpochOn(w2.d) = EpochOn(w.d) /\ Decided(w2.d) = Decided(w.d)
         /\ U(w2) = U(w)
@@ -488,6 +563,7 @@ LEMMA AwaitingR ==
         /\ w2.d.ticket = w.d.ticket
         /\ w2.d.cont.k = c.k /\ w2.d.cont.finish = c.finish /\ w2.d.cont.next = c.next
         /\ w2.d.cont.stopped = c.stopped /\ w2.d.cont.ticket = c.ticket /\ w2.d.cont.awaiting = v
+        /\ w2.d.cont.steps = c.steps
     BY <1>2 DEF DFields, CFields
   <1>4. GenOn(w2.d) = GenOn(w.d) /\ GenForm(w2.d) = GenForm(w.d) /\ EpochOn(w2.d) = EpochOn(w.d) /\ Decided(w2.d) = Decided(w.d)
         /\ U(w2) = u
@@ -516,7 +592,7 @@ LEMMA ContPendingR ==
         /\ w2.d.ticket = w.d.ticket
         /\ w2.d.cont.k = w.d.cont.k /\ w2.d.cont.finish = w.d.cont.finish /\ w2.d.cont.next = w.d.cont.next
         /\ w2.d.cont.stopped = w.d.cont.stopped /\ w2.d.cont.ticket = w.d.cont.ticket
-        /\ w2.d.cont.awaiting = w.d.cont.awaiting
+        /\ w2.d.cont.awaiting = w.d.cont.awaiting /\ w2.d.cont.steps = w.d.cont.steps
     BY <1>2 DEF DFields, CFields
   <1>4. GenOn(w2.d) = GenOn(w.d) /\ GenForm(w2.d) = GenForm(w.d) /\ EpochOn(w2.d) = EpochOn(w.d) /\ Decided(w2.d) = Decided(w.d)
         /\ U(w2) = U(w)
@@ -824,8 +900,10 @@ LEMMA SettleR ==
                       Unproven(s.d.u, s.d.cont.stopped))
             /\ CommitOK(s.d.active, Decided(s.d), s.out)
         BY <2>2, <2>4 DEF GensOK, SafeOK, DeadOK, CommitOK
+      <3>6. StayOK(s.d.u.tstaying, s.d.u.targets, s.d.cont.k, s.d.cont.finish.k, s.d.cont.steps)
+        BY <2>2, <2>4a DEF StayOK
       <3> QED
-        BY <3>1, <3>2, <3>3, <3>4, <3>5 DEF RollD
+        BY <3>1, <3>2, <3>3, <3>4, <3>5, <3>6 DEF RollD
     <2>6. /\ b.active /\ u.n = b.u.n /\ u.form = b.u.form /\ TL(b.u) \subseteq TL(u) \cup u.texited
           /\ (GenOn(b) => GenOn(w.d)) /\ (b.u.phase = "committed" => u.phase = "committed")
           /\ (u.form = "epoch" /\ u.phase = "rolled_back" => u.tstaying \subseteq b.u.tstaying \cup u.texited)
@@ -1158,12 +1236,13 @@ LEMMA SetUTdrainingR ==
   <1> QED
     BY <1>1, <1>2, <1>3, <1>7, <1>8 DEF WorldR
 
-(* More targets keep serving a replica, while the update switches back and  *)
-(* its targets do not drain yet: no rollback's claims run (`PhaseOK`), the  *)
-(* update is not rolled back, and the targets it stops are fewer.           *)
+(* More targets keep serving a replica, while the update, which has         *)
+(* targets, switches back and its targets do not drain yet: no rollback's   *)
+(* claims run (`PhaseOK`), the update is not rolled back, and the targets   *)
+(* it stops are fewer.                                                      *)
 LEMMA SetUTstayingR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW v, U(w).tstaying \subseteq v, ~U(w).tdraining,
-         U(w).phase = "switching"
+         U(w).phase = "switching", DOMAIN U(w).targets # {}
   PROVE  /\ WorldR(SetU(w, "tstaying", v), b) /\ SetU(w, "tstaying", v).d.active = w.d.active
          /\ SetU(w, "tstaying", v).d.cont = w.d.cont /\ SetU(w, "tstaying", v).out = w.out
          /\ U(SetU(w, "tstaying", v)).tstaying = v
@@ -1198,8 +1277,10 @@ LEMMA SetUTstayingR ==
   <1>7. DeadOK(EpochOn(w.d), u.phase, u.texited, TL(u) \ v, c.k, c.finish.k, c.stopped, c.ticket, c.awaiting,
                u.trelaunchDue, Unproven(u, c.stopped))
     BY <1>5, <1>6 DEF RollD, DeadOK, U
+  <1>7a. StayOK(v, u.targets, c.k, c.finish.k, c.steps)
+    BY <1>6 DEF StayOK
   <1>8. RollD(w2.d, w2.out)
-    BY <1>2, <1>3, <1>4, <1>4u, <1>5, <1>7 DEF RollD, U
+    BY <1>2, <1>3, <1>4, <1>4u, <1>5, <1>7, <1>7a DEF RollD, U
   <1>9. RelOK(b, w.d.active, w.d.ended, u.phase, u.n, u.form, GenOn(w.d), TL(u), u.texited, v, u.nodes, w.out)
     BY <1>5 DEF RollRel, RelOK, U
   <1>10. RollRel(w2, b)
@@ -1493,8 +1574,10 @@ LEMMA SetUTargetsSameR ==
     BY <1>5 DEF RollD, KindsOK, U
   <1>7. DueOK(u.trelaunchDue, v, u.texited, u.form, u.phase)
     BY <1>5 DEF RollD, DueOK, U
+  <1>7a. StayOK(u.tstaying, v, c.k, c.finish.k, c.steps)
+    BY <1>5 DEF RollD, StayOK, U
   <1>8. RollD(w2.d, w2.out)
-    BY <1>2, <1>3, <1>4, <1>4u, <1>5, <1>6, <1>7 DEF RollD, U
+    BY <1>2, <1>3, <1>4, <1>4u, <1>5, <1>6, <1>7, <1>7a DEF RollD, U
   <1>9. RollRel(w2, b)
     BY <1>2, <1>3, <1>4, <1>5 DEF RollRel, U
   <1> QED
@@ -1565,8 +1648,11 @@ LEMMA SetUTargetsAppendR ==
   <1>8. DeadOK(EpochOn(w.d), u.phase, u.texited, Leaving(U(w2)), c.k, c.finish.k, c.stopped, c.ticket, c.awaiting,
                u.trelaunchDue, Unproven(U(w2), c.stopped))
     BY <1>5 DEF RollD, DeadOK, U
+  \* The appended targets have one at least; no claims run.
+  <1>8a. StayOK(u.tstaying, Append(u.targets, t), c.k, c.finish.k, c.steps)
+    BY <1>0 DEF StayOK
   <1>9. RollD(w2.d, w2.out)
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF RollD, U
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>8a DEF RollD, U
   <1>10. RelOK(b, w.d.active, w.d.ended, u.phase, u.n, u.form, GenOn(w.d), TL(u), u.texited, u.tstaying, u.nodes,
               w.out)
     BY <1>5 DEF RollRel, U
@@ -1646,8 +1732,10 @@ LEMMA SetUTargetsRelaunchR ==
   <1>8. DeadOK(EpochOn(w.d), u.phase, u.texited, Leaving(U(w2)), c.k, c.finish.k, c.stopped, c.ticket, c.awaiting,
                u.trelaunchDue, Unproven(U(w2), c.stopped))
     BY <1>5 DEF RollD, DeadOK, U
+  <1>8a. StayOK(u.tstaying, v, c.k, c.finish.k, c.steps)
+    BY <1>5 DEF RollD, StayOK, U
   <1>9. RollD(w2.d, w2.out)
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF RollD, U
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>8a DEF RollD, U
   <1>10. RelOK(b, w.d.active, w.d.ended, u.phase, u.n, u.form, GenOn(w.d), TL(u), u.texited, u.tstaying, u.nodes,
               w.out)
     BY <1>5 DEF RollRel, U
@@ -1870,7 +1958,8 @@ LEMMA ProgramBackEnterR ==
         /\ DeadOK(EpochOn(w1.d), "switching", u.texited, Leaving(u), NoCont.k, NoCont.finish.k, NoCont.stopped,
                   NoCont.ticket, NoCont.awaiting, u.trelaunchDue, Unproven(U(w1), NoCont.stopped))
         /\ CommitOK(w.d.active, Decided(w1.d), w.out)
-    BY <1>5, <1>6, <1>7, <1>8 DEF RollD, BaseOK, KindsOK, GensOK, DueOK, PhaseOK, SafeOK, DeadOK, CommitOK, U
+        /\ StayOK(u.tstaying, u.targets, NoCont.k, NoCont.finish.k, NoCont.steps)
+    BY <1>5, <1>6, <1>7, <1>8 DEF RollD, BaseOK, KindsOK, GensOK, DueOK, PhaseOK, SafeOK, DeadOK, CommitOK, StayOK, U
   <1>10. RollD(w1.d, w1.out)
     BY <1>3, <1>4, <1>7, <1>9 DEF RollD, U
   <1>11a. RelOK(b, w.d.active, w.d.ended, u.phase, u.n, u.form, GenOn(w.d), TL(u), u.texited, u.tstaying, u.nodes, w.out)
@@ -1928,7 +2017,7 @@ LEMMA ActivateR ==
              b == ActBase(x, input)
   <1>1. /\ u.nodes = input.nodes /\ u.targets = << >> /\ u.launches = input.launches /\ u.phase = "preparing"
         /\ ~u.back /\ u.texited = {} /\ u.acked = {} /\ u.trelaunchDue = {} /\ u.n = input.n
-        /\ (u.program.on => u.form = "generation")
+        /\ (u.program.on => u.form = "generation") /\ u.tstaying = {}
     BY NoProgramOK DEF NewUpdate, NoUpdate, NoProgram
   <1>2. b = [x EXCEPT !.active = TRUE, !.u = u] /\ b.active /\ b.u = u
     BY DEF ActBase, DaemonOK, DFields
@@ -1955,8 +2044,10 @@ LEMMA ActivateR ==
                     Unproven(w1.d.u, w1.d.cont.stopped))
           /\ CommitOK(w1.d.active, Decided(w1.d), w1.out)
       BY <1>1, <1>3 DEF SafeOK, DeadOK, CommitOK
+    <2>7. StayOK(w1.d.u.tstaying, w1.d.u.targets, w1.d.cont.k, w1.d.cont.finish.k, w1.d.cont.steps)
+      BY <1>1 DEF StayOK
     <2> QED
-      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6 DEF RollD
+      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7 DEF RollD
   <1>6. GenOn(b) = GenOn(w1.d) /\ GenForm(b) = GenForm(w1.d) /\ TL(b.u) = TL(U(w1))
     BY <1>2 DEF GenOn, GenForm, U
   <1>7. RollRel(w1, b)
@@ -2202,7 +2293,7 @@ LEMMA BeginClaimsR ==
   ASSUME NEW b, NEW w, WorldR(w, b), w.d.active, U(w).phase # "trial", NEW steps, NEW f, FinishOK(f), f.k \in FinishKinds, NEW stopped,
          f.k = "rollback" => /\ EpochOn(w.d) /\ stopped = Leaving(U(w)) /\ Unproven(U(w), stopped) = {}
                             /\ ~Preparing(w.d) /\ U(w).trelaunchDue = {} /\ U(w).back /\ U(w).tdraining
-                            /\ (DOMAIN steps = {} => U(w).tstaying \subseteq b.u.tstaying \cup U(w).texited),
+                            /\ (U(w).tstaying # {} => DOMAIN steps # {}),
          f.k = "prepare" => U(w).phase \in {"preparing", "abandoned"}
   PROVE  WorldR(BeginClaims(w, steps, f, stopped), b)
   \* Every target proven ended is one in `texited`: no target is launched where a serving engine
@@ -2211,13 +2302,39 @@ LEMMA BeginClaimsR ==
     BY ProvenTargets DEF WorldR, EpochOn, U
   <1>2. Ticket(w) # 0
     BY DEF WorldR, RollD, BaseOK, KindsOK, GensOK, DueOK, PhaseOK, SafeOK, DeadOK, CommitOK, Ticket, U
+  \* Steps go out as claims of the steps as they are kept, on the same hosts: a rollback that
+  \* keeps a target has a claim in flight.
+  <1>3. \A k, s : DOMAIN k = DOMAIN steps =>
+                    WorldR(ClaimAsk(SetCont(w, ClaimsCont(k, 1, FALSE, f, Ticket(w), stopped, {})), s), b)
+    <2> SUFFICES ASSUME NEW k, NEW s, DOMAIN k = DOMAIN steps
+                 PROVE  WorldR(ClaimAsk(SetCont(w, ClaimsCont(k, 1, FALSE, f, Ticket(w), stopped, {})), s), b)
+      OBVIOUS
+    <2> DEFINE c == ClaimsCont(k, 1, FALSE, f, Ticket(w), stopped, {})
+    <2>1. /\ ContOK(c) /\ c.k = "claims" /\ c.finish = f /\ c.ticket = Ticket(w) /\ c.stopped = stopped
+          /\ c.awaiting = {} /\ c.steps = k
+      BY ClaimsContOK DEF ClaimsCont, NoCont
+    <2>2. WorldR(SetCont(w, c), b)
+      <3> HIDE DEF c
+      <3> QED
+        BY <1>1, <1>2, <2>1, SetContR
+    <2> HIDE DEF c
+    <2> QED
+      BY <2>2, ClaimAskR DEF c
+  \* No step: the claims end at once, and a rollback then keeps no target.
+  <1>4. DOMAIN steps = {} => WorldR(ClaimsEnd(w, f, stopped, FALSE, FALSE), b)
+    <2> SUFFICES ASSUME DOMAIN steps = {} PROVE WorldR(ClaimsEnd(w, f, stopped, FALSE, FALSE), b)
+      OBVIOUS
+    <2>1. f.k = "rollback" => U(w).tstaying = {}
+      OBVIOUS
+    <2> QED
+      BY <1>1, <2>1, ClaimsEndR
   <1> QED
-    BY <1>1, <1>2, ClaimAskR, SetContR, ContKinds, ClaimsContOK, ClaimsEndR DEF BeginClaims, BeginWith, ClaimsCont, NoCont
+    BY <1>3, <1>4, IsSeqEmpty DEF BeginClaims, BeginWith
 
 LEMMA StartClaimsR ==
   ASSUME NEW b, NEW w, WorldR(w, b), w.d.active, U(w).phase # "trial", NEW steps, NEW f, FinishOK(f), f.k \in FinishKinds, NEW stopped,
          f.k = "rollback" => EpochOn(w.d) /\ stopped = Leaving(U(w)) /\ ~Preparing(w.d) /\ U(w).trelaunchDue = {}
-                            /\ U(w).back /\ U(w).tdraining /\ (DOMAIN steps = {} => U(w).tstaying \subseteq b.u.tstaying \cup U(w).texited),
+                            /\ U(w).back /\ U(w).tdraining /\ (U(w).tstaying # {} => DOMAIN steps # {}),
          f.k = "prepare" => U(w).phase \in {"preparing", "abandoned"}
   PROVE  WorldR(StartClaims(w, steps, f, stopped), b)
   <1>0. Hazards = {}
@@ -2227,7 +2344,7 @@ LEMMA StartClaimsR ==
   \* With engines still awaited the claims wait for them, every one of them awaited.
   <1> DEFINE c == ClaimsCont(steps, 1, FALSE, f, 0, stopped, Unproven(U(w), stopped))
   <1>2. /\ ContOK(c) /\ c.k = "claims" /\ c.finish = f /\ c.ticket = 0 /\ c.stopped = stopped
-        /\ c.awaiting = Unproven(U(w), stopped)
+        /\ c.awaiting = Unproven(U(w), stopped) /\ c.steps = steps
     BY ClaimsContOK DEF ClaimsCont, NoCont
   <1>3. WorldR(SetCont(w, c), b)
     <2> HIDE DEF c
@@ -2275,11 +2392,10 @@ LEMMA ResolveStopsR ==
       \* Claims go with an active update (`BaseOK`) not on trial (`PhaseOK`).
       <3>4. w.d.active /\ U(w).phase # "trial"
         BY <1>b DEF WorldR, RollD, BaseOK, PhaseOK, U
-      \* Claims with no step end at once. A rollback's claims run once its targets drain, so the
-      \* input keeps serving no target it did not keep before: only a relaunch's end keeps one, and
-      \* only while the targets do not drain (`ServeOn`).
-      <3>5. c.finish.k = "rollback" /\ DOMAIN c.steps = {} => U(w).tstaying \subseteq b.u.tstaying \cup U(w).texited
-        PROOF OMITTED
+      \* A rollback's claims that keep a target have a step (`StayOK`), so they do not end as
+      \* they begin: their first claim goes out.
+      <3>5. c.finish.k = "rollback" => (U(w).tstaying # {} => DOMAIN c.steps # {})
+        BY <1>b DEF WorldR, RollD, StayOK, U
       <3> QED
         BY <2>1, <2>3, <3>1, <3>2, <3>3, <3>4, <3>5, BeginClaimsR DEF EpochOn, U
     <2> QED
@@ -2685,10 +2801,37 @@ LEMMA ProgressRollbackR ==
         BY <2>1, <2>2a, <3>1, <3>2, StopAllR
     <2>3. FinishOK(f) /\ f.k = "rollback"
       BY NoFinishOK DEF FinishOK, FFields, NoFinish
-    \* The claims with a target serving on keep its scopes on every host of the update, so they
-    \* have a step; with none serving on, nothing new serves on in this input.
-    <2>4. DOMAIN steps = {} => U(w2).tstaying \subseteq b.u.tstaying \cup U(w2).texited
-      PROOF OMITTED
+    \* The claims with a target serving on keep its scopes on every host of the update, of which
+    \* there is one at least (`StayOK`: an update that keeps a target has targets), so they have
+    \* a step.
+    <2>4. U(w2).tstaying # {} => DOMAIN steps # {}
+      <3> SUFFICES ASSUME u.tstaying # {} PROVE DOMAIN steps # {}
+        BY <2>2
+      <3> DEFINE hs == Sorted(Hosts(u))
+      <3>1. DOMAIN u.targets # {} /\ IsSeq(u.nodes)
+        BY WorldFactsR DEF WorldR, RollD, StayOK, U
+      <3>2. IsFiniteSet(Hosts(u)) /\ Hosts(u) # {}
+        BY <1>2, <3>1, HostsFinite DEF Hosts, NodeHosts
+      <3>3. IsSeq(hs) /\ Len(hs) \in Nat \ {0}
+        BY <3>2, SortedNonEmpty
+      <3>4. kept = ClaimSteps(hs, u.te, staying, {}, leaving, Cardinality(PreviousEpochs(u)))
+        OBVIOUS
+      <3>5. IsSeq(kept) /\ Len(kept) = Len(hs)
+        <4>1. ClaimSteps(hs, u.te, staying, {}, leaving, Cardinality(PreviousEpochs(u)))
+                = [j \in 1..Len(hs) |-> ClaimSteps(hs, u.te, staying, {}, leaving, Cardinality(PreviousEpochs(u)))[j]]
+          BY DEF ClaimSteps
+        <4> HIDE DEF hs, kept, staying, leaving
+        <4> QED
+          BY <3>3, <3>4, <4>1, IsSeqFn
+      <3>6. IsSeq(RetireSteps(w2, retire))
+        BY <2>2, RetireStepsSeqR
+      <3>7. IsSeq(steps) /\ Len(steps) = Len(RetireSteps(w2, retire)) + Len(kept)
+        <4> HIDE DEF kept, w2, retire
+        <4> QED
+          BY <3>5, <3>6, IsSeqConcat
+      <3> HIDE DEF steps, kept, w2, retire, hs
+      <3> QED
+        BY <3>3, <3>5, <3>6, <3>7, IsSeqLen
     <2>5. TargetsGone(U(w1)) = DOMAIN u.targets /\ U(w1).trelaunchDue = {} => WorldR(StartClaims(w2, steps, f, stopped), b)
       <3> SUFFICES ASSUME TargetsGone(U(w1)) = DOMAIN u.targets, U(w1).trelaunchDue = {}
                    PROVE  WorldR(StartClaims(w2, steps, f, stopped), b)
@@ -3568,6 +3711,9 @@ LEMMA TargetReportR ==
     BY SetUR, StopR DEF UFields, SeqUFields, TrackedU
   <1>8. ~GenOn(w.d) \/ u.form # "epoch"
     BY DEF GenOn, GenForm, U
+  \* A serving report with another generation rolls back without setting `incorrect`.
+  <1>8a. u.form = "epoch" /\ u.phase \in {"switching", "trial"} => WorldR(RollBack(w, j), b)
+    BY <1>8, RollBackR DEF U
   <1>9. u.form = "epoch" /\ u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsOn(w, r), j), b)
     <2>1. {"phase", "form", "program"} \subseteq UFields \ {"incorrect"}
       BY DEF UFields
@@ -3577,7 +3723,7 @@ LEMMA TargetReportR ==
     BY AskR
   <1> HIDE DEF t, v
   <1> QED
-    BY <1>3, <1>5, <1>6, <1>7, <1>9, <1>10, RefuseRoomR, AbandonR DEF TargetReport, t, v
+    BY <1>3, <1>5, <1>6, <1>7, <1>8a, <1>9, <1>10, RefuseRoomR, AbandonR DEF TargetReport, t, v
 
 LEMMA PreviousReportR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW i, NEW r, U(w).form = "epoch"
@@ -4529,7 +4675,8 @@ LEMMA ClaimedR ==
          w.d.cont.k = "none", w.d.active, U(w).phase # "trial",
          c.finish.k = "rollback" => EpochOn(w.d) /\ c.stopped = Leaving(U(w)) /\ Leaving(U(w)) \subseteq U(w).texited
                                     /\ U(w).trelaunchDue = {} /\ U(w).back /\ U(w).tdraining
-                                    /\ U(w).tstaying \subseteq b.u.tstaying \cup U(w).texited,
+                                    /\ U(w).tstaying \subseteq b.u.tstaying \cup U(w).texited
+                                    /\ (U(w).tstaying # {} => DOMAIN c.steps # {}),
          c.finish.k = "prepare" => U(w).phase \in {"preparing", "abandoned"}
   PROVE  WorldR(Claimed(w, c, ok), b)
   <1>1. FinishOK(c.finish) /\ c.finish.k \in FinishKinds
@@ -4546,7 +4693,7 @@ LEMMA ClaimedR ==
       OBVIOUS
     <2> DEFINE c2 == ClaimsCont(c.steps, cursor, err, c.finish, Ticket(w), c.stopped, {})
     <2>1. /\ ContOK(c2) /\ c2.k = "claims" /\ c2.finish = c.finish /\ c2.ticket = Ticket(w)
-          /\ c2.stopped = c.stopped
+          /\ c2.stopped = c.stopped /\ c2.steps = c.steps
       BY <1>1, ClaimsContOK DEF ClaimsCont, NoCont
     <2>2. WorldR(SetCont(w, c2), b)
       <3> HIDE DEF c2
@@ -4574,8 +4721,11 @@ LEMMA ClaimedR ==
   <1> QED
     BY <1>6, <1>7 DEF Claimed, batch, after, cursor, err
 
+(* An end of an effect is an input of its own, so the world it is taken in *)
+(* keeps serving the targets the base keeps.                                *)
+
 LEMMA ReplyR ==
-  ASSUME NEW b, NEW w, WorldR(w, b), NEW ticket, NEW effect, NEW outcome
+  ASSUME NEW b, NEW w, WorldR(w, b), U(w).tstaying \subseteq b.u.tstaying, NEW ticket, NEW effect, NEW outcome
   PROVE  WorldR(Reply(w, ticket, effect, outcome), b)
   <1> DEFINE c == w.d.cont
              w0 == SetCont(w, NoCont)
@@ -4590,10 +4740,12 @@ LEMMA ReplyR ==
              /\ U(w).trelaunchDue = {} /\ U(w).back /\ U(w).tdraining
         /\ c.k = "claims" /\ c.finish.k = "prepare" => U(w).phase \in {"preparing", "abandoned"}
     BY DEF WorldR, RollD, BaseOK, KindsOK, GensOK, DueOK, PhaseOK, SafeOK, DeadOK, CommitOK, Preparing, U
-  \* A claim answered ends a rollback's claims asked in an earlier input, once its targets
-  \* drained: the input keeps serving no target it did not keep before (`ServeOn`).
-  <1>4a. c.k = "claims" /\ c.ticket # 0 /\ c.finish.k = "rollback" => U(w).tstaying \subseteq b.u.tstaying \cup U(w).texited
-    PROOF OMITTED
+  \* A claim answered may end a rollback's claims: the input, an end of its own, keeps serving no
+  \* target the base did not keep, and claims that keep a target have steps (`StayOK`).
+  <1>4a. c.k = "claims" /\ c.ticket # 0 /\ c.finish.k = "rollback" =>
+           /\ U(w).tstaying \subseteq b.u.tstaying \cup U(w).texited
+           /\ U(w).tstaying # {} => DOMAIN c.steps # {}
+    BY DEF WorldR, RollD, StayOK, U
   <1>5. EpochOn(w0.d) = EpochOn(w.d)
     BY <1>1 DEF EpochOn, U
   \* Claims in flight go with an active update (`BaseOK`) that is not on trial (`PhaseOK`).
@@ -4817,15 +4969,26 @@ LEMMA RelaunchedR ==
                        ELSE x1
       <3>1. /\ WorldR(x1, b)
             /\ U(x1).tstaying = u.tstaying /\ U(x1).tdraining = u.tdraining /\ U(x1).phase = u.phase
-        <4>1. "acked" \in UFields \ {"tstaying", "tdraining", "phase"}
-              /\ "relaunchDue" \in UFields \ {"tstaying", "tdraining", "phase"}
+            /\ U(x1).targets = u.targets
+        <4>1. {"tstaying", "tdraining", "phase", "targets"} \subseteq UFields \ {"acked", "relaunchDue"}
           BY DEF UFields
+        <4>2. /\ U(SetU(w, "relaunchDue", u.relaunchDue \ {i})).targets = u.targets
+              /\ \A g \in UFields \ {"relaunchDue"} : U(SetU(w, "relaunchDue", u.relaunchDue \ {i}))[g] = u[g]
+          BY <3>0, SetUR
+        <4>3. /\ WorldR(x1, b)
+              /\ \A g \in UFields \ {"acked"} : U(x1)[g] = U(SetU(w, "relaunchDue", u.relaunchDue \ {i}))[g]
+          BY <3>a, <3>b, SetUAckedR
         <4> QED
-          BY <3>0, <3>a, <3>b, <4>1, SetUR, SetUAckedR
-      \* The targets kept serving the replica do not drain yet (`ServeOn`) and the update switches
-      \* back: the targets the rollback stops are fewer.
+          BY <4>1, <4>2, <4>3
+      \* The targets kept serving the replica are targets that do not drain yet (`ServeOn`) and the
+      \* update switches back: the targets the rollback stops are fewer.
       <3>2. kept => WorldR(SetU(x1, "tstaying", u.tstaying \cup outcome.beside), b)
-        BY <1>b, <3>1, SetUTstayingR DEF ServeOn
+        <4> SUFFICES ASSUME kept PROVE WorldR(SetU(x1, "tstaying", u.tstaying \cup outcome.beside), b)
+          OBVIOUS
+        <4>1. DOMAIN U(x1).targets # {}
+          BY <3>1 DEF ServeOn
+        <4> QED
+          BY <1>b, <3>1, <4>1, SetUTstayingR DEF ServeOn
       <3>3. WorldR(x2, b)
         BY <3>1, <3>2, SetRecR
       <3> HIDE DEF x1, x2, kept
@@ -4909,9 +5072,12 @@ LEMMA HandleDoneR ==
     <2> QED
       BY <1>1, <2>1, RelaunchedR
   <1> HIDE DEF w0
+  \* The end of a copy, spawn or claim is taken in the base's update.
+  <1>6. WorldR(Reply(w0, t, e, o), b)
+    BY <1>1, ReplyR
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, RecoveryRestartDoneR, RecoveryRoomMadeR, RecoveryPublishedR,
-       RetentionKeptR, RetentionStoppedR, ReplyR, RoomMadeR, ProgramDoneR
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, RecoveryRestartDoneR, RecoveryRoomMadeR, RecoveryPublishedR,
+       RetentionKeptR, RetentionStoppedR, RoomMadeR, ProgramDoneR
     DEF HandleDone, w0, DoneKinds
 
 LEMMA CommitUpdateR ==
