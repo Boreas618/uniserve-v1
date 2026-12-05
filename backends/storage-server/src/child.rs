@@ -25,9 +25,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -137,57 +135,80 @@ impl Program {
         })
     }
 
-    /// Starts a process of the image with `entry` after the prefix, which inherits each of
-    /// `inherited` at its own descriptor number and `stdin` as its standard input; every other
-    /// descriptor of this process is close-on-exec, and stays so.
+    /// Has this process's supervisor shell (`service::shell`) start a process of the image with
+    /// `entry` after the prefix, which inherits each of `inherited` at its own descriptor number,
+    /// reads nothing as its standard input, and runs in this process's environment with the
+    /// settings [`stated_settings`] names: the process is the shell's child, so it outlives the
+    /// serving process that asked for it.
     ///
     /// # Errors
     ///
-    /// Fails when the process cannot be created or the image cannot be executed.
+    /// Fails when this process runs under no shell, or the shell cannot start the process.
     pub(crate) fn spawn(
         &self,
         entry: &[OsString],
         inherited: &[BorrowedFd<'_>],
-        stdin: Stdio,
-    ) -> io::Result<(std::process::Child, Arc<OwnedFd>)> {
-        let arguments = std::iter::once(self.name.as_os_str())
-            .chain(self.prefix.iter().map(OsStr::new))
-            .chain(entry.iter().map(OsString::as_os_str))
-            .map(c_string)
-            .collect::<io::Result<Vec<_>>>()?;
-        let exec = Exec::new(arguments, environment()?);
-        let image = self.image.as_raw_fd();
-        let inherited: Vec<RawFd> = inherited.iter().map(AsRawFd::as_raw_fd).collect();
-
-        // The command's own program is never executed: the closure replaces the forked child
-        // with the image, and returns only when that fails.
-        let mut command = Command::new(&self.name);
-        command.stdin(stdin);
-        // SAFETY: the closure runs in the forked child before exec and calls only `fcntl` and
-        // `fexecve`, which are async-signal-safe; the argument and environment vectors it passes
-        // were built before the fork and live in the closure.
-        unsafe {
-            command.pre_exec(move || {
-                for &descriptor in &inherited {
-                    if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                libc::fexecve(image, exec.arguments(), exec.environment());
-                Err(io::Error::last_os_error())
-            });
+    ) -> io::Result<Spawned> {
+        let shell = service::shell::get()?;
+        let mut command = service::shell::Command::new(self.name.clone());
+        command
+            .args(self.prefix.iter().map(OsString::from))
+            .args(entry.iter().cloned())
+            .envs(stated_settings())
+            .stdin(OwnedFd::from(std::fs::File::open("/dev/null")?));
+        for &descriptor in inherited {
+            command.inherit(descriptor);
         }
-        let mut child = command.spawn()?;
-        let pid = rustix::process::Pid::from_child(&child);
-        let pidfd = match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
-            Ok(pidfd) => pidfd,
-            Err(error) => {
-                // Reap the spawned child so a failed `pidfd_open` never leaves a zombie/orphan.
-                reap_child(&mut child, None, STOP_WAIT_TIMEOUT);
-                return Err(error.into());
+        let (pid, pidfd) = shell.spawn(self.image.as_fd(), command)?;
+        Ok(Spawned {
+            pid,
+            pidfd: Arc::new(pidfd),
+        })
+    }
+}
+
+/// A process a [`Program`] started, a child of the supervisor shell: seen to end through its
+/// pidfd, and reaped by the shell on request.
+pub(crate) struct Spawned {
+    pid: u32,
+    /// Readable once the process ended.
+    pidfd: Arc<OwnedFd>,
+}
+
+impl Spawned {
+    /// The process's id.
+    pub(crate) fn id(&self) -> u32 {
+        self.pid
+    }
+
+    /// Has the shell reap the process once it ended: how it ended, `None` while it runs.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the shell cannot be asked or does not supervise the process.
+    pub(crate) fn try_wait(&self) -> io::Result<Option<std::process::ExitStatus>> {
+        if !service::pidfd_exited(self.pidfd.as_fd()) {
+            return Ok(None);
+        }
+        service::shell::get()?.reap(self.pid)
+    }
+
+    /// Waits until the process ended, and has the shell reap it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the pidfd cannot be waited on or the shell cannot reap the process.
+    pub(crate) fn wait(&self) -> io::Result<std::process::ExitStatus> {
+        loop {
+            let mut fds = [PollFd::new(&*self.pidfd, PollFlags::IN)];
+            match poll(&mut fds, None) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
             }
-        };
-        Ok((child, Arc::new(pidfd)))
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+        }
     }
 }
 
@@ -234,13 +255,8 @@ pub(crate) fn reexec() -> io::Error {
 /// process at its exec.
 fn environment() -> io::Result<Vec<CString>> {
     let mut pairs: std::collections::BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    for (name, value) in crate::transfer::mooncake::ENVIRONMENT {
+    for (name, value) in stated_settings() {
         pairs.insert(OsString::from(name), OsString::from(value));
-    }
-    if platform::DeviceId::none_visible() {
-        for (name, value) in crate::transfer::nixl::NO_GPU_ENVIRONMENT {
-            pairs.insert(OsString::from(name), OsString::from(value));
-        }
     }
 
     pairs
@@ -254,25 +270,26 @@ fn environment() -> io::Result<Vec<CString>> {
         .collect()
 }
 
-/// Kills `process` (preferring `pidfd_send_signal` when `pidfd` is present) and polls for exit
-/// up to `timeout` using `poll(2)` + `try_wait()` so an uninterruptible (`D`-state) child cannot
-/// block the caller indefinitely. Returns `true` if the child was reaped before `timeout`.
-fn reap_child(
-    process: &mut std::process::Child,
-    pidfd: Option<&OwnedFd>,
-    timeout: Duration,
-) -> bool {
+/// The settings a process of this image is executed with over this process's environment:
+/// [`crate::transfer::mooncake::ENVIRONMENT`], and, when this process is shown no GPU,
+/// [`crate::transfer::nixl::NO_GPU_ENVIRONMENT`] ([`environment`]).
+fn stated_settings() -> Vec<(&'static str, &'static str)> {
+    let mut settings = crate::transfer::mooncake::ENVIRONMENT.to_vec();
+    if platform::DeviceId::none_visible() {
+        settings.extend(crate::transfer::nixl::NO_GPU_ENVIRONMENT);
+    }
+    settings
+}
+
+/// Kills `process` through its pidfd and polls for its end up to `timeout`, so an
+/// uninterruptible (`D`-state) child cannot block the caller indefinitely; the shell reaps it
+/// once it ended. Returns `true` if the child was reaped before `timeout`.
+fn reap_child(process: &Spawned, timeout: Duration) -> bool {
     if matches!(process.try_wait(), Ok(Some(_))) {
         return true;
     }
-    match pidfd {
-        Some(fd) => {
-            let _ = rustix::process::pidfd_send_signal(fd.as_fd(), rustix::process::Signal::KILL);
-        }
-        None => {
-            let _ = process.kill();
-        }
-    }
+    let _ =
+        rustix::process::pidfd_send_signal(process.pidfd.as_fd(), rustix::process::Signal::KILL);
 
     let deadline = Instant::now() + timeout;
     loop {
@@ -283,14 +300,10 @@ fn reap_child(
         if remaining.is_zero() {
             break;
         }
-        if let Some(fd) = pidfd {
-            let slice = remaining.min(Duration::from_millis(50));
-            let spec = Timespec::try_from(slice).unwrap_or_default();
-            let mut fds = [PollFd::new(fd, PollFlags::IN)];
-            let _ = poll(&mut fds, Some(&spec));
-        } else {
-            std::thread::sleep(remaining.min(Duration::from_millis(10)));
-        }
+        let slice = remaining.min(Duration::from_millis(50));
+        let spec = Timespec::try_from(slice).unwrap_or_default();
+        let mut fds = [PollFd::new(&*process.pidfd, PollFlags::IN)];
+        let _ = poll(&mut fds, Some(&spec));
     }
 
     if matches!(process.try_wait(), Ok(Some(_))) {
@@ -476,8 +489,8 @@ pub(super) struct Process {
     launch: Option<Launch>,
     /// The waits before a start again.
     restart_after: Backoff,
-    /// The running process, with its pidfd.
-    running: Option<(std::process::Child, Arc<OwnedFd>)>,
+    /// The running process.
+    running: Option<Spawned>,
     /// Fires when a process is to start again, while none runs; armed only then.
     restart: Timer,
     /// How many processes in a row ended before running past the stability window.
@@ -564,21 +577,23 @@ impl Process {
 
     /// The running process's id.
     pub(super) fn pid(&self) -> Option<u32> {
-        self.running.as_ref().map(|(child, _)| child.id())
+        self.running.as_ref().map(Spawned::id)
     }
 
     /// The running process's pidfd, readable once it ended.
     pub(super) fn pidfd(&self) -> Option<&Arc<OwnedFd>> {
-        self.running.as_ref().map(|(_, pidfd)| pidfd)
+        self.running.as_ref().map(|process| &process.pidfd)
     }
 
     /// Ends the running process without waiting for it via its pidfd, as the server does to a
     /// Transfer Server whose connection closed: what it still copies stops with it, and its end
     /// is reaped ([`Self::reap`]) like any other, after which the next one starts.
     pub(super) fn kill(&mut self) {
-        if let Some((_, pidfd)) = &self.running {
-            let _ =
-                rustix::process::pidfd_send_signal(pidfd.as_fd(), rustix::process::Signal::KILL);
+        if let Some(process) = &self.running {
+            let _ = rustix::process::pidfd_send_signal(
+                process.pidfd.as_fd(),
+                rustix::process::Signal::KILL,
+            );
         }
     }
 
@@ -621,31 +636,24 @@ impl Process {
         }
         let child = launch.child();
         let started = UnixStream::pair().and_then(|(ours, theirs)| {
-            let (mut process, pidfd) = program.spawn(
-                &child_entry(theirs.as_raw_fd()),
-                &[theirs.as_fd()],
-                Stdio::null(),
-            )?;
+            let process = program.spawn(&child_entry(theirs.as_raw_fd()), &[theirs.as_fd()])?;
             drop(theirs);
             let setup = Connection::new(ours).and_then(|mut connection| {
                 connection.send(launch)?;
                 Ok(connection)
             });
             match setup {
-                Ok(connection) => Ok((process, pidfd, connection)),
+                Ok(connection) => Ok((process, connection)),
                 Err(error) => {
-                    reap_child(&mut process, Some(&pidfd), STOP_WAIT_TIMEOUT);
+                    reap_child(&process, STOP_WAIT_TIMEOUT);
                     Err(error)
                 }
             }
         });
         match started {
-            Ok((process, pidfd, connection)) => {
-                let pid = rustix::process::Pid::from_child(&process)
-                    .as_raw_nonzero()
-                    .get();
-                tracing::info!(pid, "started the {child}");
-                self.running = Some((process, pidfd));
+            Ok((process, connection)) => {
+                tracing::info!(pid = process.id(), "started the {child}");
+                self.running = Some(process);
                 self.connected_at = None;
                 Some(connection)
             }
@@ -659,7 +667,7 @@ impl Process {
 
     /// Reaps the process when it ended, and schedules the next.
     pub(super) fn reap(&mut self) {
-        let Some((process, _)) = &mut self.running else {
+        let Some(process) = &self.running else {
             return;
         };
         if let Ok(Some(status)) = process.try_wait() {
@@ -695,7 +703,7 @@ impl Process {
         self.launch = None;
         self.restart.disarm();
         match self.running.take() {
-            Some((mut process, pidfd)) => reap_child(&mut process, Some(&pidfd), STOP_WAIT_TIMEOUT),
+            Some(process) => reap_child(&process, STOP_WAIT_TIMEOUT),
             None => true,
         }
     }
@@ -766,8 +774,20 @@ pub(crate) fn run(channel: OwnedFd, levels: &service::logging::Levels) -> anyhow
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The body of this test binary's supervisor shell (`service::shell::testing`).
+    #[test]
+    fn supervisor_shell() {
+        service::shell::testing::entry();
+    }
+
+    /// Runs this test process under its supervisor shell, which starts every child a
+    /// [`Program`] starts.
+    pub(crate) fn shell() -> &'static service::shell::Shell {
+        service::shell::testing::install("child::tests::supervisor_shell")
+    }
 
     fn test_launch() -> Launch {
         Launch::Connector {
@@ -833,22 +853,27 @@ mod tests {
     /// `stop()` kills and reaps a running child via non-blocking pidfd polling.
     #[test]
     fn stop_kills_and_reaps_child_via_pidfd_without_blocking() {
-        let child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-        let pid = rustix::process::Pid::from_child(&child);
-        let pidfd = Arc::new(
-            rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap(),
-        );
+        let shell = shell();
+        let program = Program::open(Path::new("/bin/sleep"), Vec::new()).unwrap();
+        let child = program.spawn(&["60".into()], &[]).unwrap();
+        let pid = child.id();
         let backoff = Backoff {
             first: Duration::from_secs(1),
             longest: Duration::from_secs(10),
             stability: STABILITY_WINDOW,
         };
         let mut process = Process::new(Some(test_launch()), backoff).unwrap();
-        process.running = Some((child, pidfd));
+        process.running = Some(child);
 
         let started = Instant::now();
-        process.stop();
+        assert!(process.stop(), "the child was not reaped within the bound");
         assert!(process.running.is_none());
         assert!(started.elapsed() < Duration::from_secs(2));
+        // The shell reaped it: its id names no process of the shell any longer.
+        let status = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let parent = status
+            .rsplit_once(") ")
+            .and_then(|(_, fields)| fields.split(' ').nth(1).map(str::to_owned));
+        assert_ne!(parent, Some(shell.pid().to_string()));
     }
 }

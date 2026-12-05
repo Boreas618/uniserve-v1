@@ -4,7 +4,7 @@
 //! the node resumes serving.
 
 use std::io::{Read as _, Seek as _, Write as _};
-use std::os::fd::{AsRawFd, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -1176,8 +1176,23 @@ fn exec_bytes(
     file.write_all(encoded).context("writing the handoff")?;
     file.rewind().context("writing the handoff")?;
     let file = OwnedFd::from(file);
+    // The next image goes on under this process's supervisor shell: it keeps the shell's link and
+    // the lifeline's read end, which the shell's variable names to it. No request to the shell is
+    // in flight from here until the exec.
+    let shell = service::shell::get()
+        .ok()
+        .map(service::shell::Shell::exec_inheritance);
     let mut inherited = CloexecGuard::new();
-    for descriptor in descriptors.iter().chain(std::iter::once(&file)) {
+    let kept = descriptors
+        .iter()
+        .chain(std::iter::once(&file))
+        .map(AsFd::as_fd)
+        .chain(
+            shell
+                .iter()
+                .flat_map(service::shell::Inheritance::descriptors),
+        );
+    for descriptor in kept {
         inherited
             .inherit(descriptor)
             .context("keeping a descriptor across the exec")?;
@@ -1194,6 +1209,7 @@ fn exec_bytes(
     );
     let arguments = c_strings(arguments.iter().map(std::ffi::OsString::as_os_str))?;
     let mut env_pairs = environment(std::env::vars_os(), sysroot);
+    env_pairs.extend(shell.as_ref().map(service::shell::Inheritance::variable));
     env_pairs.push(format!("{EXEC_MONO_NS_ENV}={}", monotonic_ns()).into());
     let environment = c_strings(env_pairs.iter().map(std::ffi::OsString::as_os_str))?;
     let pointers = |strings: &[std::ffi::CString]| {
@@ -1214,6 +1230,24 @@ fn exec_bytes(
     // returns only on failure.
     unsafe { libc::fexecve(image.as_raw_fd(), argv.as_ptr(), envp.as_ptr()) };
     Err(std::io::Error::last_os_error()).context("fexecve")
+}
+
+/// Has this process's supervisor shell execute this process's image in place of its own
+/// (`service::shell::Shell::follow`), after an exec that this image went on from: the shell runs
+/// the build the serving process runs from then on. A shell that cannot follow goes on with its
+/// image, which is logged; the serving process goes on either way.
+pub(crate) fn follow_shell() {
+    let followed = (|| -> anyhow::Result<()> {
+        let shell = service::shell::get()?;
+        let image = std::fs::File::open("/proc/self/exe").context("opening this image")?;
+        let program = std::env::args_os().next().unwrap_or_else(|| "hlse".into());
+        shell.follow(image.as_fd(), vec![program, "serve".into()])?;
+        Ok(())
+    })();
+    match followed {
+        Ok(()) => info!("the supervisor shell runs this image"),
+        Err(error) => warn!("the supervisor shell goes on with its previous image: {error:#}"),
+    }
 }
 
 /// Asks `image`, run as a child process in an environment that states `sysroot`
@@ -1322,15 +1356,15 @@ fn environment(
 
 /// RAII guard that clears `FD_CLOEXEC` for descriptors crossing `fexecve` and restores
 /// `FD_CLOEXEC` on every modified descriptor if preparation or `fexecve` returns an error.
-struct CloexecGuard<'a>(Vec<&'a OwnedFd>);
+struct CloexecGuard<'a>(Vec<BorrowedFd<'a>>);
 
 impl<'a> CloexecGuard<'a> {
     fn new() -> Self {
         Self(Vec::new())
     }
 
-    fn inherit(&mut self, descriptor: &'a OwnedFd) -> std::io::Result<()> {
-        inherit(descriptor)?;
+    fn inherit(&mut self, descriptor: BorrowedFd<'a>) -> std::io::Result<()> {
+        rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::empty())?;
         self.0.push(descriptor);
         Ok(())
     }
@@ -1339,13 +1373,9 @@ impl<'a> CloexecGuard<'a> {
 impl Drop for CloexecGuard<'_> {
     fn drop(&mut self) {
         for descriptor in &self.0 {
-            let _ = rustix::io::fcntl_setfd(*descriptor, rustix::io::FdFlags::CLOEXEC);
+            let _ = rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::CLOEXEC);
         }
     }
-}
-
-fn inherit(descriptor: &OwnedFd) -> std::io::Result<()> {
-    rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::empty()).map_err(std::io::Error::from)
 }
 
 fn c_strings<'a>(
@@ -2116,7 +2146,6 @@ fn resume_listener(
         take(taken, index)
     })
 }
-
 
 mod refusal;
 #[cfg(test)]

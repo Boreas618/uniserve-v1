@@ -1,9 +1,20 @@
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use super::*;
+use ::service::pidfd_open;
 
-/// Whether process `pid` is gone as this process's child: reaped, or never its child.
+/// The body of this test binary's supervisor shell (`service::shell::testing`).
+#[test]
+fn supervisor_shell() {
+    ::service::shell::testing::entry();
+}
+
+/// This test process's supervisor shell, which starts every process a supervisor supervises.
+pub(crate) fn shell() -> &'static shell::Shell {
+    ::service::shell::testing::install("supervision::supervisor::tests::supervisor_shell")
+}
+
+/// Whether process `pid` is gone as the shell's child: reaped, or never its child.
 fn reaped(pid: u32) -> bool {
     // The parent's id is the field after the state, which follows the parenthesized name.
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
@@ -13,24 +24,30 @@ fn reaped(pid: u32) -> bool {
         .rsplit_once(") ")
         .and_then(|(_, fields)| fields.split(' ').nth(1))
         .and_then(|parent| parent.parse::<u32>().ok());
-    parent != Some(std::process::id())
+    parent != Some(shell().pid())
 }
 
-/// A process its image before the exec spawned is reaped by the image that supervises it
-/// after the exec, which reads its exit status: the exec keeps this process its parent, and
-/// one left unreaped would stay a zombie of the daemon for as long as it lives.
+/// The executable at `path`, opened for the shell to start.
+fn image(path: &str) -> std::fs::File {
+    std::fs::File::open(path).unwrap()
+}
+
+/// A process an image of the serving process before its exec had the shell start is reaped by
+/// the image that supervises it after the exec, which reads its exit status: the shell, its
+/// parent, keeps it unreaped until asked, and one left unreaped would stay a zombie of the
+/// shell for as long as the node serves.
 #[test]
 fn a_process_spawned_before_the_exec_is_reaped_with_its_status() {
     // A child that exits with status 3 once its standard input, whose write end the test
     // holds, ends.
     let (input, holder) = std::io::pipe().unwrap();
-    let spawned = Command::new("sh")
+    let mut command = Command::new("sh");
+    command
         .args(["-c", "cat >/dev/null; exit 3"])
-        .stdin(Stdio::from(input))
-        .spawn()
-        .unwrap();
-    let pid = spawned.id();
-    // The handoff carries the process as its pid and a pidfd; the spawning handle is gone.
+        .stdin(OwnedFd::from(input));
+    let (pid, spawned) = shell().spawn(image("/bin/sh").as_fd(), command).unwrap();
+    // The handoff carries the process as its pid and a pidfd; the pidfd the spawn returned is
+    // gone.
     let records = Records {
         reason: None,
         shared: None,
@@ -51,7 +68,7 @@ fn a_process_spawned_before_the_exec_is_reaped_with_its_status() {
     while !reaped(pid) {
         assert!(
             Instant::now() < deadline,
-            "the process stayed a zombie of the daemon after it exited"
+            "the process stayed a zombie of the shell after it exited"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -60,26 +77,28 @@ fn a_process_spawned_before_the_exec_is_reaped_with_its_status() {
 /// A supervisor of host `n0` over a GPU registration file in `dir`.
 fn supervisor(dir: &std::path::Path) -> Supervisor {
     let gpus = crate::supervision::gpus::Gpus::open(&dir.join("gpus"), "deployment").unwrap();
-    Supervisor::new("n0".to_owned(), gpus, PathBuf::from("/bin/true")).unwrap()
+    Supervisor::new("n0".to_owned(), gpus, PathBuf::from("/bin/true"))
 }
 
-/// Supervises the process `command` starts, in a session of its own as an engine is, as the
-/// engine of launch `generation` the daemon's engine control asked for over connection
-/// `connection`; returns its process id.
+/// Supervises a process of the executable at `program` with `args`, which the shell starts in a
+/// session of its own as an engine is, as the engine of launch `generation` the daemon's engine
+/// control asked for over connection `connection`; returns its process id.
 fn supervise(
     supervisor: &mut Supervisor,
-    command: &mut Command,
+    program: &str,
+    args: &[&str],
     connection: u64,
     generation: u64,
 ) -> u32 {
-    ::service::lead_session(command);
+    let mut command = Command::new(program);
+    command.args(args).session();
     let shared = ::service::shared_memory::create().unwrap();
-    ::service::shared_memory::inherit(command, &shared);
+    ::service::shared_memory::inherit(&mut command, &shared);
     let records = Records {
         reason: Some(::service::exit_reason::create().unwrap()),
         shared: Some(shared),
     };
-    let child = Child::spawn(command, records).unwrap();
+    let child = Child::spawn(shell(), image(program).as_fd(), command, records).unwrap();
     let pid = child.id();
     supervisor.children.insert(
         Key {
@@ -187,7 +206,7 @@ fn a_gpu_is_released_once_its_processes_were_reaped_and_its_epoch_retired() {
             storage::Claimant::Engine(epoch),
             &storage_claim(epoch, &[0], &[]),
         );
-        supervise(&mut supervisor, Command::new("sleep").arg("60"), 7, epoch);
+        supervise(&mut supervisor, "/bin/sleep", &["60"], 7, epoch);
         let key = supervisor
             .children
             .keys()
@@ -233,7 +252,7 @@ fn a_gpu_is_released_once_its_processes_were_reaped_and_its_epoch_retired() {
 fn a_process_its_connection_left_is_reported() {
     let dir = tempfile::tempdir().unwrap();
     let mut supervisor = supervisor(dir.path());
-    let pid = supervise(&mut supervisor, Command::new("sleep").arg("60"), 7, 5);
+    let pid = supervise(&mut supervisor, "/bin/sleep", &["60"], 7, 5);
 
     supervisor.release(7, None);
     let exits = exits_within(&mut supervisor, Duration::from_secs(30));
@@ -251,12 +270,7 @@ fn a_process_its_connection_left_is_reported() {
 fn an_exit_in_the_round_its_connection_closes_is_reported() {
     let dir = tempfile::tempdir().unwrap();
     let mut supervisor = supervisor(dir.path());
-    let pid = supervise(
-        &mut supervisor,
-        Command::new("sh").args(["-c", "exit 3"]),
-        7,
-        5,
-    );
+    let pid = supervise(&mut supervisor, "/bin/sh", &["-c", "exit 3"], 7, 5);
     await_exit(pid);
 
     supervisor.release(7, None);
@@ -277,12 +291,7 @@ fn a_stop_returns_at_once_and_is_replied_to_once_its_process_ended() {
         "trap '' TERM; echo $$ > {}; exec sleep 60",
         marker.display()
     );
-    supervise(
-        &mut supervisor,
-        Command::new("sh").args(["-c", &command]),
-        7,
-        5,
-    );
+    supervise(&mut supervisor, "/bin/sh", &["-c", &command], 7, 5);
     // The shell ignores SIGTERM once it wrote its id.
     written_pid(&marker);
 
@@ -342,12 +351,7 @@ fn a_killed_process_leaves_none_of_the_nccl_files_it_stated() {
         variable = ::service::shared_memory::VARIABLE,
         marker = marker.display(),
     );
-    supervise(
-        &mut supervisor,
-        Command::new("sh").args(["-c", &command]),
-        7,
-        5,
-    );
+    supervise(&mut supervisor, "/bin/sh", &["-c", &command], 7, 5);
     let pid = written_pid(&marker);
     assert!(segment.exists());
 
@@ -386,12 +390,7 @@ fn a_session_held_only_by_a_zombie_of_another_parent_ends_with_its_process() {
         variable = ::service::shared_memory::VARIABLE,
         outsider = outsider.display(),
     );
-    let engine = supervise(
-        &mut supervisor,
-        Command::new("sh").args(["-c", &command]),
-        7,
-        5,
-    );
+    let engine = supervise(&mut supervisor, "/bin/sh", &["-c", &command], 7, 5);
     let parent = written_pid(&outsider);
 
     // The zombie: a member of the process's session, exited, whose parent is the outsider.
@@ -455,12 +454,7 @@ fn a_stop_ends_every_process_of_the_engines_session() {
     let marker = dir.path().join("job");
     // With job control on, the shell puts its background job in a process group of its own.
     let command = format!("set -m; sleep 120 & echo $! > {}; wait", marker.display());
-    supervise(
-        &mut supervisor,
-        Command::new("sh").args(["-c", &command]),
-        7,
-        5,
-    );
+    supervise(&mut supervisor, "/bin/sh", &["-c", &command], 7, 5);
     let job = written_pid(&marker);
 
     supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(5)), 1);

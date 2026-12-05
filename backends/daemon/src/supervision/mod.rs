@@ -1199,8 +1199,7 @@ fn local(
                 )
             })?,
             options.image.clone(),
-        )
-        .context("creating the daemon's lifeline")?,
+        ),
         ClaimHolder::new(
             options.runtime.clone(),
             options.deployment.clone(),

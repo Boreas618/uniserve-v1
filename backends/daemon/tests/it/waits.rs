@@ -34,7 +34,7 @@ impl Leader {
         let directory = tempfile::tempdir().unwrap();
         // The host a default launch places its engine on.
         let host = daemon::config::leader_host(&daemon::config::Config::default());
-        let daemon = Daemon::start(
+        let daemon = crate::start(
             single_node(
                 &host,
                 directory.path().join("process.sock"),

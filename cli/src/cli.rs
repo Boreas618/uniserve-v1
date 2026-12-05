@@ -91,7 +91,10 @@ pub(crate) struct ServeArgs {
     /// The package: a local directory or a git address (`https://`, `ssh://`, `git@`,
     /// `file://`, with `#<reference>` for a branch, tag or commit). Its name is the
     /// deployment's, which names its persistent state on every node.
-    #[arg(value_name = "ADDRESS", required_unless_present_any = ["exec", "read_handoff"])]
+    #[arg(
+        value_name = "ADDRESS",
+        required_unless_present_any = ["exec", "read_handoff", "shell"]
+    )]
     pub address: Option<String>,
     /// The entry of the package's `hosts` this node is, for a node that is not the one entry
     /// resolving to an address of its own: one of several nodes sharing a machine, or one the
@@ -117,6 +120,15 @@ pub(crate) struct ServeArgs {
         conflicts_with_all = ["exec", "node", "address"]
     )]
     pub read_handoff: bool,
+    /// Goes on as the supervisor shell of a node's daemon whose previous image wrote what it holds
+    /// to the file at this descriptor before it executed this one (`service::shell::resume`).
+    #[arg(
+        long = service::shell::OPTION,
+        hide = true,
+        value_name = "FD",
+        conflicts_with_all = ["exec", "node", "address", "read_handoff"]
+    )]
+    pub shell: Option<i32>,
 }
 
 /// `hlse stats`' arguments.

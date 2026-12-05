@@ -561,8 +561,8 @@ impl Calibration {
         program: &crate::Program,
         entry: &[std::ffi::OsString],
     ) -> Result<std::process::ExitStatus, String> {
-        let (mut child, _pidfd) = program
-            .spawn(entry, &[], std::process::Stdio::null())
+        let child = program
+            .spawn(entry, &[])
             .map_err(|error| error.to_string())?;
         child.wait().map_err(|error| error.to_string())
     }
@@ -1293,6 +1293,7 @@ mod tests {
                  if [ -n \"$verdict\" ]; then {record}; cp '{stated}' \"$verdict\"\n\
                  else cp '{bounded}' \"$out\"; fi\n"
             );
+            crate::child::tests::shell();
             let program =
                 crate::Program::open(Path::new("/bin/sh"), vec!["-c".into(), script, "sh".into()])
                     .unwrap();

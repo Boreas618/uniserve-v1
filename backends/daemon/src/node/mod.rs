@@ -40,7 +40,12 @@ pub mod exec {
     ///
     /// Fails when the handoff cannot be read or the deployment fails after adoption.
     pub async fn resume(descriptor: RawFd, shutdown: CancellationToken) -> anyhow::Result<()> {
-        match super::handoff::resume_handoff(descriptor, &shutdown).await? {
+        let resumed = super::handoff::resume_handoff(descriptor, &shutdown).await?;
+        // The shell runs the image the serving process runs, so the two speak one build's link.
+        tokio::task::spawn_blocking(super::handoff::follow_shell)
+            .await
+            .map_err(|error| anyhow::anyhow!("the shell's follow panicked: {error}"))?;
+        match resumed {
             super::handoff::ResumedNode::Leader(resumed) => {
                 super::serve::run_resumed(*resumed, shutdown).await
             }

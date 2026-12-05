@@ -85,10 +85,12 @@ pub fn create() -> io::Result<OwnedFd> {
 /// The caller keeps `file` open until the spawn returned, and goes on holding it to [`release`]
 /// what the process stated once it reaped the process. Close-on-exec is cleared only in the
 /// forked child: no other process this one starts meanwhile inherits the file.
-pub fn inherit(command: &mut Command, file: &OwnedFd) {
-    command.env(VARIABLE, file.as_raw_fd().to_string());
-    command.env_remove(SECTION_VARIABLE);
-    crate::inherit(command, [file.as_fd()]);
+pub fn inherit(command: &mut impl crate::ProcessCommand, file: &OwnedFd) {
+    let number = file.as_raw_fd().to_string();
+    command
+        .env(VARIABLE.as_ref(), number.as_ref())
+        .env_remove(SECTION_VARIABLE.as_ref())
+        .inherit(file.as_fd());
 }
 
 /// Takes the shared memory file this process's supervisor passed it, at the descriptor

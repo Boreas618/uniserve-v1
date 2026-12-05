@@ -2,9 +2,9 @@
 //!
 //! A node's processes are engines: a spawn (`Spawn`) carries an engine's launch, and the node runs
 //! it as the `engine` command of the daemon's own image (`proto::ENGINE_COMMAND`), with the launch
-//! inherited and its lifeline, so every engine a daemon starts is of the daemon's build. Each
-//! becomes a child of the daemon's service thread and leads a session (and so a process group) of
-//! its own: the Storage Server's shoot-down of a previous writer ends the processes it started and
+//! inherited and its lifeline, so every engine a daemon starts is of the daemon's build. The
+//! daemon's supervisor shell starts each on the service thread's request (`service::shell`), so
+//! each is a child of the shell, and leads a session (and so a process group) of its own: the Storage Server's shoot-down of a previous writer ends the processes it started and
 //! never the daemon, and every process the engine starts stays in the engine's session, but for
 //! the toolchain children it runs (compile jobs, cargo): each of those is held by a reaper that
 //! leads a session of its own and ends every process of the child once the engine ends
@@ -33,15 +33,13 @@
 //! sleep (a GPU driver hang) stays supervised and unreported, and its exit is reported whenever it
 //! comes.
 //!
-//! A process ends with its daemon through its lifeline: a pipe whose write
-//! end the daemon holds and whose read end every process inherits, at the
-//! descriptor the last option of its command line names
-//! (`proto::LIFELINE_OPTION`). The engine exits once it reads the pipe's end,
-//! which the kernel delivers when the last write end closed, however the
-//! daemon ended. An exec hands the processes, those ending among them,
-//! and the write end with them, to the daemon's next image
-//! (`Supervisor::hand_over`), which supervises them from then on through
-//! their pidfds (`Supervisor::adopt`): the pipe stays open across it, so no
+//! A process ends with its daemon through its lifeline: a pipe whose write end the supervisor
+//! shell holds and whose read end every process inherits, at the descriptor the last option of
+//! its command line names (`proto::LIFELINE_OPTION`). The engine exits once it reads the pipe's
+//! end, which the kernel delivers when the shell ended, however it ended; the shell ends once the
+//! serving process did. An exec of the serving process hands the processes, those ending among
+//! them, to its next image (`Supervisor::hand_over`), which supervises them from then on through
+//! their pidfds (`Supervisor::adopt`); the shell, and with it the lifeline, stays as it was, so no
 //! process ends. Each process's exit reason and shared memory files go with it.
 //!
 //! An engine starts from its launch, which the spawn carries (`Spawn::launch`): the daemon of the
@@ -65,16 +63,19 @@
 //! it; an engine whose connection closes takes its remaining processes with
 //! it.
 //!
-//! Only a process's parent reaps it, and the exec keeps the daemon's pid: every process the
-//! daemon supervises is its child whichever image spawned it, and the image that runs reaps it
-//! through its pidfd (`waitid(P_PIDFD)`) and reads its exit status.
+//! Only a process's parent reaps it, and the parent of every process the daemon supervises is the
+//! shell, whichever image of the serving process asked for it: the image that runs sees it exit
+//! through its pidfd, which turns readable for any holder, and has the shell reap it and return its
+//! exit status (`service::shell::Shell::reap`).
 
 use proto::process::{Exit, Reserve, Reserved, Spawn};
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::fd::{AsFd as _, AsRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::process::{Command, ExitStatus};
+use std::process::ExitStatus;
+
+use ::service::shell::{self, Command};
 use std::time::{Duration, Instant};
 
 pub(crate) use crate::config::TERMINATE_GRACE;
@@ -264,8 +265,6 @@ pub(crate) struct Supervisor {
     /// The executable image every engine runs as its `engine` command: the running `hlse`'s
     /// own ([`super::RUNNING_IMAGE`]) in a daemon, so the engines it starts run the build it runs.
     image: PathBuf,
-    /// The pipe every process inherits the read end of.
-    lifeline: Lifeline,
     /// The processes that run, none of which the daemon is ending or saw exit.
     children: HashMap<Key, Child>,
     /// The processes the daemon is ending or saw exit, until nothing of their sessions remains:
@@ -312,32 +311,24 @@ struct Stopping {
     deadline: Instant,
 }
 
-use ::service::{Lifeline, pidfd_open};
-
 impl Supervisor {
     /// The supervisor of the processes on host `host`, claiming the GPUs its engines run on in
     /// `gpus` and running each engine as the `engine` command of `image`.
     ///
-    /// # Errors
-    ///
-    /// Fails when the lifeline's pipe cannot be created.
-    pub(crate) fn new(
-        host: String,
-        gpus: super::gpus::Gpus,
-        image: PathBuf,
-    ) -> std::io::Result<Self> {
-        Ok(Self {
+    /// The supervisor starts every process through this process's supervisor shell
+    /// (`service::shell`), whose child the process is.
+    pub(crate) fn new(host: String, gpus: super::gpus::Gpus, image: PathBuf) -> Self {
+        Self {
             host,
             gpus,
             image,
-            lifeline: Lifeline::new()?,
             children: HashMap::new(),
             ending: Vec::new(),
             stopping: Vec::new(),
             stopped: Vec::new(),
             reservations: HashMap::new(),
             next_reservation: 1,
-        })
+        }
     }
 
     /// This node's name in the deployment, which every exit names.
@@ -502,29 +493,33 @@ impl Supervisor {
         // The process runs as the `engine` command of this daemon's image, with the launch
         // inherited, at this daemon's log level, and with its lifeline last on its command line.
         // It inherits an exit reason file and a shared memory file of its own, which this daemon
-        // keeps to read when it reaps the process.
+        // keeps to read when it reaps the process. The supervisor shell starts it, as its own
+        // child, so it outlives the serving process that asked for it.
         let (launch, placement) = self.main_process(spawn)?;
+        let shell = shell::get().map_err(|error| format!("starting the process: {error}"))?;
+        let image = std::fs::File::open(&self.image)
+            .map_err(|error| format!("opening {}: {error}", self.image.display()))?;
         let reason = ::service::exit_reason::create()
             .map_err(|error| format!("creating the process's exit reason file: {error}"))?;
         let shared = ::service::shared_memory::create()
             .map_err(|error| format!("creating the process's shared memory file: {error}"))?;
-        let mut command = Command::new(&self.image);
+        let mut command = Command::new(self.image.as_os_str());
         command.arg(proto::ENGINE_COMMAND);
         command.envs(proto::ENGINE_RUNTIME_ENV);
         crate::engine::launch::inherit(&mut command, launch);
         ::service::exit_reason::inherit(&mut command, &reason);
         ::service::shared_memory::inherit(&mut command, &shared);
         command.args(::service::logging::arguments());
-        inherit_lifeline(&mut command, &self.lifeline.read);
+        inherit_lifeline(&mut command, shell.lifeline());
         // A worker leads a session, and so a process group, of its own, with every process it
         // starts: the Storage Server shoots down a previous writer by its group, which ends the
         // children that may have inherited its device descriptors, and never the daemon; and the
         // daemon ends the worker as its session, and the toolchain children the worker runs end
         // with it through their reapers' lifelines (`compile::child`).
-        ::service::lead_session(&mut command);
+        command.session();
         for reservation in &spawn.inherit {
             if let Some(held) = self.reservations.remove(reservation) {
-                ::service::inherit_owned(&mut command, held.listener);
+                command.inherit_owned(OwnedFd::from(held.listener));
             }
         }
 
@@ -532,7 +527,7 @@ impl Supervisor {
             reason: Some(reason),
             shared: Some(shared),
         };
-        let child = Child::spawn(&mut command, records)
+        let child = Child::spawn(shell, image.as_fd(), command, records)
             .map_err(|error| format!("spawning {}: {error}", self.image.display()))?;
         Ok((child, placement))
     }
@@ -1041,8 +1036,7 @@ impl Supervisor {
     /// Hands every process, those ending among them with the stops they end, and every
     /// reservation to this daemon's next in a exec, which goes on with them
     /// ([`Supervisor::adopt`]): their keys, and a pidfd for each process followed by each
-    /// reservation's socket, then the lifeline's read and write ends, then the exit reason file
-    /// of each process that has one, in the processes' order, then the shared memory file of each
+    /// reservation's socket, then the exit reason file of each process that has one, in the processes' order, then the shared memory file of each
     /// process that has one, in the processes' order, and last the GPU registration's, in
     /// `descriptors`. The next image that predates either kind of file takes the descriptors it
     /// knows by their places from both ends and drops the ones it does not.
@@ -1091,8 +1085,6 @@ impl Supervisor {
             });
             descriptors.push(OwnedFd::from(reservation.listener.try_clone()?));
         }
-        descriptors.push(self.lifeline.read.try_clone()?);
-        descriptors.push(self.lifeline.write.try_clone()?);
         descriptors.extend(reasons);
         descriptors.extend(shareds);
         let (gpus, registration) = self.gpus.hand_over()?;
@@ -1108,8 +1100,8 @@ impl Supervisor {
                 exited: stopping.exited,
             })
             .collect();
-        // The next image supervises and reaps them now, through their pidfds: the exec keeps
-        // this process their parent. Replies of stops that ended go with the service's handoff.
+        // The next image supervises them now, through their pidfds, and has the shell, their
+        // parent, reap them. Replies of stops that ended go with the service's handoff.
         self.children.clear();
         self.ending.clear();
         Ok((
@@ -1156,7 +1148,7 @@ impl Supervisor {
             host,
             super::gpus::Gpus::adopt(handoff.gpus, registration),
             PathBuf::from(super::RUNNING_IMAGE),
-        )?;
+        );
         let mut adopted = Vec::with_capacity(handoff.processes.len());
         for process in handoff.processes {
             let pidfd = next()?;
@@ -1172,10 +1164,6 @@ impl Supervisor {
                 },
             );
         }
-        supervisor.lifeline = Lifeline {
-            read: next()?,
-            write: next()?,
-        };
         let now = Instant::now();
         // The exit reason files come first, in the processes' order, and the shared memory files
         // after them.
@@ -1235,13 +1223,9 @@ impl Supervisor {
                 deadline: now + STOP_BOUND,
             })
             .collect();
-        // The lifeline is the processes': a supervised process ends when every write
-        // end of the pipe closes, so the next image that did not take these would let the
-        // engine die the moment the previous image exits.
         tracing::info!(
             processes = supervisor.children.len() + supervisor.ending.len(),
-            "a supervisor adopted the processes the previous daemon supervised, with their \
-             lifeline"
+            "a supervisor adopted the processes the previous daemon supervised"
         );
         supervisor.next_reservation = handoff.next_reservation;
         Ok(supervisor)
@@ -1343,18 +1327,17 @@ pub(crate) struct ReservationHandoff {
 /// Makes the process `command` starts inherit the lifeline's read end at its
 /// descriptor number, which the option appended to its command line names
 /// (`proto::LIFELINE_OPTION`).
-fn inherit_lifeline(command: &mut Command, read: &OwnedFd) {
-    let descriptor = read.as_raw_fd();
+fn inherit_lifeline(command: &mut Command, read: std::os::fd::BorrowedFd<'_>) {
     command
         .arg(proto::LIFELINE_OPTION)
-        .arg(descriptor.to_string());
-    ::service::inherit(command, [read.as_fd()]);
+        .arg(read.as_raw_fd().to_string())
+        .inherit(read);
 }
 
-/// A process this daemon supervises, a child of this process: one this image spawned, or one an
-/// image this process ran before its exec spawned, which the exec keeps a child of the same
-/// process (`Supervisor::adopt`). Either is waited for, and reaped, through its pidfd, so the
-/// image that reaps it never depends on the image that spawned it.
+/// A process this daemon supervises, a child of its supervisor shell (`service::shell`): one this
+/// image had the shell start, or one an image of the serving process before its exec did
+/// (`Supervisor::adopt`). Either is seen to exit through its pidfd and reaped by the shell on
+/// request, so the image that reaps it never depends on the image that started it.
 ///
 /// What a process holds of the host is its own to release: a rank that ends
 /// in order destroys its NCCL communicators and its CUDA contexts, which
@@ -1433,22 +1416,18 @@ pub(crate) struct Records {
 }
 
 impl Child {
-    /// Spawns the process `command` describes, which inherits the files of `records`
-    /// ([`::service::exit_reason::inherit`], [`::service::shared_memory::inherit`]).
-    pub(crate) fn spawn(command: &mut Command, records: Records) -> std::io::Result<Self> {
-        let mut child = command.spawn()?;
-        // An unreaped child's id names it alone, so the pidfd is the child's.
-        let pidfd = match pidfd_open(child.id()) {
-            Ok(pidfd) => pidfd,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
-        };
-        // Dropping the handle neither waits for nor signals the process: the pidfd waits for it.
+    /// Has `shell` start the process `command` describes, of the executable `image` opens, which
+    /// inherits the files of `records` ([`::service::exit_reason::inherit`],
+    /// [`::service::shared_memory::inherit`]).
+    pub(crate) fn spawn(
+        shell: &shell::Shell,
+        image: std::os::fd::BorrowedFd<'_>,
+        command: Command,
+        records: Records,
+    ) -> std::io::Result<Self> {
+        let (pid, pidfd) = shell.spawn(image, command)?;
         Ok(Self {
-            pid: child.id(),
+            pid,
             pidfd,
             exited: None,
             reason: records.reason,
@@ -1492,8 +1471,9 @@ impl Child {
         self.pidfd.as_raw_fd()
     }
 
-    /// Supervises process `pid`, a child of this process that its image before the exec spawned,
-    /// through its pidfd, with the files it inherited that the handoff holds.
+    /// Supervises process `pid`, a child of the shell that an image of the serving process before
+    /// its exec had the shell start, through its pidfd, with the files it inherited that the
+    /// handoff holds.
     fn adopt(pid: u32, pidfd: OwnedFd, records: Records) -> Self {
         Self {
             pid,
@@ -1518,18 +1498,16 @@ impl Child {
     /// Whether the process exited, without reaping it: its unreaped process keeps its id, and
     /// with it its session's, from naming another process.
     fn has_exited(&mut self) -> std::io::Result<bool> {
-        if self.exited.is_some() {
-            return Ok(true);
-        }
-        Ok(child_wait(&self.pidfd, self.pid, libc::WNOWAIT)?.is_some())
+        Ok(self.exited.is_some() || ::service::pidfd_exited(self.pidfd.as_fd()))
     }
 
-    /// Reaps the process, which exited ([`Child::has_exited`]), and returns how it ended.
+    /// Has the shell reap the process, which exited ([`Child::has_exited`]), and returns how it
+    /// ended.
     fn reap(&mut self) -> std::io::Result<ExitStatus> {
         if let Some(exited) = self.exited {
             return Ok(exited);
         }
-        let exited = child_wait(&self.pidfd, self.pid, 0)?.ok_or_else(|| {
+        let exited = shell::get()?.reap(self.pid)?.ok_or_else(|| {
             std::io::Error::other("the process had not exited when it was reaped")
         })?;
         self.exited = Some(exited);
@@ -1537,64 +1515,5 @@ impl Child {
     }
 }
 
-/// Returns the status of the child of this process that `pidfd` names, process `pid`, once it
-/// exited, reaping it unless `options` holds `WNOWAIT`; `None` while it runs. Never blocks.
-///
-/// The wait names the child by its pidfd (`waitid(P_PIDFD)`); a kernel that does not know that
-/// form (before Linux 5.4, which refuses it with `EINVAL`) is asked by the child's id
-/// (`waitid(P_PID)`), which names it alone as well, since only its parent reaps it and this
-/// process has not.
-fn child_wait(
-    pidfd: &OwnedFd,
-    pid: u32,
-    options: libc::c_int,
-) -> std::io::Result<Option<ExitStatus>> {
-    match wait_by(libc::P_PIDFD, pidfd.as_raw_fd() as libc::id_t, options) {
-        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
-            wait_by(libc::P_PID, pid as libc::id_t, options)
-        }
-        waited => waited,
-    }
-}
-
-/// `waitid(idtype, id)` for an exited child, reaping it unless `options` holds `WNOWAIT`:
-/// its status, or `None` while it runs. Never blocks.
-fn wait_by(
-    idtype: libc::idtype_t,
-    id: libc::id_t,
-    options: libc::c_int,
-) -> std::io::Result<Option<ExitStatus>> {
-    use std::os::unix::process::ExitStatusExt as _;
-
-    let options = libc::WEXITED | libc::WNOHANG | options;
-    loop {
-        // SAFETY: a zeroed siginfo is valid; `waitid` fills it when a child changed state.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: the call takes an id of the kind `idtype` names and the siginfo above.
-        let waited = unsafe { libc::waitid(idtype, id, &mut info, options) };
-        if waited == -1 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        // SAFETY: `waitid` filled the child fields of the siginfo, or left them zero when no
-        // child exited under WNOHANG.
-        let (pid, status) = unsafe { (info.si_pid(), info.si_status()) };
-        if pid == 0 {
-            return Ok(None);
-        }
-        // The raw wait status the kernel encodes: the exit code in the second byte, or the
-        // terminating signal in the low seven bits with the core flag beside them.
-        let raw = match info.si_code {
-            libc::CLD_EXITED => (status & 0xff) << 8,
-            libc::CLD_DUMPED => (status & 0x7f) | 0x80,
-            _ => status & 0x7f,
-        };
-        return Ok(Some(ExitStatus::from_raw(raw)));
-    }
-}
-
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

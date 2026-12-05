@@ -17,7 +17,7 @@ struct Node {
 
 impl Node {
     fn start(directory: &tempfile::TempDir, host: &str) -> Self {
-        let daemon = Daemon::start(
+        let daemon = crate::start(
             single_node(
                 host,
                 directory.path().join("process.sock"),
@@ -383,7 +383,7 @@ fn a_gpu_of_another_deployment_refuses_the_engine_naming_it() {
         );
         options.deployment = deployment.to_owned();
         options.gpus = registration.clone();
-        Daemon::start(options, None).unwrap()
+        crate::start(options, None).unwrap()
     };
     let on_gpus = |generation: u64, gpus: Vec<u32>| {
         let mut spawn = sleeper("node", "group", 0, generation);

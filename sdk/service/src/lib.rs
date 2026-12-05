@@ -61,6 +61,7 @@ mod readiness;
 mod runtime;
 pub mod session;
 pub mod shared_memory;
+pub mod shell;
 pub mod span;
 mod versions;
 
@@ -282,6 +283,54 @@ pub fn inherit_owned<T: AsRawFd + Send + Sync + 'static>(command: &mut Command, 
             }
             Ok(())
         });
+    }
+}
+
+/// A command that starts a process which inherits files of this one: the standard library's,
+/// which this process forks itself, or a supervisor shell's ([`shell::Command`]), which the shell
+/// starts as its own child. What a process is told of the files it inherits (an option, a
+/// variable) is stated the same way for either, so the helpers that pass a file
+/// ([`exit_reason::inherit`], [`shared_memory::inherit`]) serve both.
+pub trait ProcessCommand {
+    /// Appends an argument.
+    fn arg(&mut self, arg: &std::ffi::OsStr) -> &mut Self;
+
+    /// Sets an environment variable of the process.
+    fn env(&mut self, name: &std::ffi::OsStr, value: &std::ffi::OsStr) -> &mut Self;
+
+    /// Removes an environment variable from the process's environment.
+    fn env_remove(&mut self, name: &std::ffi::OsStr) -> &mut Self;
+
+    /// Has the process inherit `descriptor` at its own number; the caller keeps it open until the
+    /// spawn returned and names it to the process by that number.
+    fn inherit(&mut self, descriptor: BorrowedFd<'_>) -> &mut Self;
+
+    /// Has the process inherit `descriptor` at its own number; the command owns it from here on
+    /// and closes it once the spawn no longer needs it.
+    fn inherit_owned(&mut self, descriptor: OwnedFd) -> &mut Self;
+}
+
+impl ProcessCommand for Command {
+    fn arg(&mut self, arg: &std::ffi::OsStr) -> &mut Self {
+        Command::arg(self, arg)
+    }
+
+    fn env(&mut self, name: &std::ffi::OsStr, value: &std::ffi::OsStr) -> &mut Self {
+        Command::env(self, name, value)
+    }
+
+    fn env_remove(&mut self, name: &std::ffi::OsStr) -> &mut Self {
+        Command::env_remove(self, name)
+    }
+
+    fn inherit(&mut self, descriptor: BorrowedFd<'_>) -> &mut Self {
+        inherit(self, [descriptor]);
+        self
+    }
+
+    fn inherit_owned(&mut self, descriptor: OwnedFd) -> &mut Self {
+        inherit_owned(self, descriptor);
+        self
     }
 }
 

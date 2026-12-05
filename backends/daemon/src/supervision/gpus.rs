@@ -261,7 +261,7 @@ impl Gpus {
             file,
             holder: format!(
                 "deployment {deployment} of user {owner}, daemon process {}",
-                std::process::id()
+                ::service::shell::process_id()
             ),
             held: BTreeSet::new(),
             retention: Retention::default(),

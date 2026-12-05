@@ -15,10 +15,13 @@ use crate::observation::record::Recorder;
 use crate::updates::Updater;
 use crate::updates::observe::{Observer, span as observe_span};
 
-/// The formats of the handoff this build writes and reads. Format 3 writes the storage server's
-/// state as one MessagePack `bin`; format 2 wrote it as an array of its bytes, which the same
-/// field reads as well.
-pub(crate) const FORMATS: service::Versions = service::Versions::new(2, 3);
+/// The formats of the handoff this build writes and reads. Format 4 is a daemon under a
+/// supervisor shell (`service::shell`): its processes are the shell's children, and the lifeline
+/// is the shell's, so the processes' descriptors carry no lifeline ends; the storage server's
+/// state is one MessagePack `bin`. A daemon of an earlier format ran with no shell, so its
+/// processes cannot be supervised by this build across an exec: a node enters the shell by a
+/// fresh start.
+pub(crate) const FORMATS: service::Versions = service::Versions::new(4, 4);
 
 
 /// Wire payload sent from the old leader to the target member during a planned leader handover

@@ -1205,6 +1205,7 @@ fn dedicated_experts(directory: &Path) -> EngineArgs {
 /// This build's `hlse` as the program a Storage Server runs its Transfer Server from, the
 /// allocator of the device storage an engine on a GPU loads into, as a daemon's server runs it.
 fn transfer_program() -> storage_server::Program {
+    crate::shell();
     storage_server::Program::open(
         Path::new(env!("CARGO_BIN_EXE_hlse")),
         vec!["--log-level".into(), "warn".into(), "storage-server".into()],

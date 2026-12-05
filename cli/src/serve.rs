@@ -18,6 +18,12 @@
 //!   interrupting it rolls the change back. A change that takes the daemon's exec goes on on the
 //!   same connection: the daemon's next image reports the rest of it.
 //!
+//! A command that becomes a node's daemon runs as two processes: it stays in the foreground as the
+//! daemon's supervisor shell (`service::shell`), which keeps the process id the operator started
+//! and the processes the daemon supervises, and starts the same command again as its child, the
+//! serving process, which runs the deployment. The shell executes the image the serving process
+//! runs whenever that changes, as `serve --shell FD`.
+//!
 //! A daemon that executes its next image runs it as `serve --exec FD` (`daemon::exec`), which
 //! goes on with the deployment the handoff at that descriptor states. One that executes an image
 //! it replaced again first runs it as `serve --read-handoff`, which reads the handoff from its
@@ -39,6 +45,10 @@ use service::logging;
 
 /// Runs the `serve` command with `args`, logging under `log`.
 pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
+    if let Some(held) = args.shell {
+        let ended = service::shell::resume(held).context("going on as the supervisor shell")?;
+        return Ok(shell_ended(ended));
+    }
     if args.read_handoff {
         let mut encoded = Vec::new();
         std::io::stdin()
@@ -48,6 +58,10 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(descriptor) = args.exec {
+        // The shell's descriptors are taken while the process is still single-threaded. An image
+        // a daemon with no shell executed has none, and refuses that daemon's handoff by its
+        // format (`daemon::exec`), so the daemon goes on as it was.
+        service::shell::inherit().context("taking the daemon's supervisor shell")?;
         return run_daemon(log, |shutdown| daemon::exec::resume(descriptor, shutdown));
     }
 
@@ -73,6 +87,9 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
             updates(&name)?;
             return update(stream, &name, &directory.to_string_lossy(), None);
         }
+        if !serving() {
+            return become_shell(args.ready_fd);
+        }
     }
     let package = Package::read(&address)?;
     let socket = daemon::connections::command::socket(&package.name)?;
@@ -86,8 +103,15 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
         );
     }
 
-    // Inherit the readiness descriptor before `run_daemon` starts the multi-threaded Tokio
-    // runtime, so `FD_CLOEXEC` is set while this process is still single-threaded.
+    if !serving() {
+        return become_shell(args.ready_fd);
+    }
+    // Take the shell's descriptors and the readiness descriptor before `run_daemon` starts the
+    // multi-threaded Tokio runtime, so `FD_CLOEXEC` is set while this process is still
+    // single-threaded.
+    service::shell::inherit()
+        .context("taking the daemon's supervisor shell")?
+        .context("the serving process names no supervisor shell")?;
     let ready = args
         .ready_fd
         .map(service::ReadyFd::inherit)
@@ -96,6 +120,29 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
     run_daemon(log, |shutdown| {
         daemon::serve(package, args.node, ready, shutdown)
     })
+}
+
+/// Whether this process is a daemon's serving process, which its supervisor shell started.
+fn serving() -> bool {
+    std::env::var_os(service::shell::ENVIRONMENT).is_some()
+}
+
+/// Becomes the supervisor shell of the daemon this command starts: starts this command again as
+/// the serving process, which inherits the readiness descriptor `ready`, and ends the way the
+/// serving process ended.
+fn become_shell(ready: Option<i32>) -> Result<ExitCode> {
+    let args = std::env::args_os().collect();
+    let ended = service::shell::run(args, ready.into_iter().collect())
+        .context("starting the daemon's serving process")?;
+    Ok(shell_ended(ended))
+}
+
+/// The end of a supervisor shell whose supervision ended as `ended`: the serving process's own.
+fn shell_ended(ended: service::shell::Ended) -> ExitCode {
+    match ended {
+        service::shell::Ended::Serving(status) => service::shell::end_like(status),
+        service::shell::Ended::Closed => ExitCode::SUCCESS,
+    }
 }
 
 /// Initializes daemon logging, builds the Tokio runtime, and drives `serve` with the process's

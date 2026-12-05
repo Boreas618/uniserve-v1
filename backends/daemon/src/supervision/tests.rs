@@ -5,6 +5,13 @@ use proto::process::{
 
 use super::*;
 
+/// Starts a daemon as [`Daemon::start`] does, under this test process's supervisor shell, which
+/// starts every process the daemon supervises.
+fn start(options: DaemonOptions, join: Option<Listener>) -> anyhow::Result<Daemon> {
+    super::supervisor::tests::shell();
+    Daemon::start(options, join)
+}
+
 /// Sends request `id` of `kind` on `connection` and returns its reply.
 fn ask(connection: &mut Connection, id: u64, kind: request::Kind) -> proto::process::Reply {
     connection
@@ -33,7 +40,7 @@ fn ask(connection: &mut Connection, id: u64, kind: request::Kind) -> proto::proc
 fn an_ended_engine_control_start_stays_its_launchs_epochs_ended_engine() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("process.sock");
-    let daemon = Daemon::start(
+    let daemon = start(
         DaemonOptions {
             deployment: "model".to_owned(),
             runtime: ::service::RuntimeDirectory::within(directory.path()).unwrap(),
@@ -198,7 +205,7 @@ fn described(nodes: &[proto::process::Node]) -> Vec<(u32, String, String)> {
 #[test]
 fn a_leader_of_one_node_leads_several_after_its_exec() {
     let directory = tempfile::tempdir().unwrap();
-    let mut alone = Daemon::start(
+    let mut alone = start(
         node_options(directory.path(), (1, 0, "machine"), None, None),
         None,
     )
@@ -265,7 +272,7 @@ fn a_leader_of_one_node_leads_several_after_its_exec() {
 
     // The node joins at the join listener, and the spawn that awaited it starts its process
     // there, whose exit comes back through the leader.
-    let member = Daemon::start(
+    let member = start(
         node_options(
             directory.path(),
             (2, 1, "member"),
@@ -399,7 +406,7 @@ fn resumed_service(network: bool, resumption: Resumption) {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("process.sock");
     let join = network.then(|| Daemon::bind_join(&"127.0.0.1:0".parse().unwrap()).unwrap());
-    let mut daemon = Daemon::start(
+    let mut daemon = start(
         DaemonOptions {
             deployment: "model".to_owned(),
             runtime: ::service::RuntimeDirectory::within(directory.path()).unwrap(),
@@ -609,9 +616,9 @@ fn a_planned_handover_promotes_the_member_and_keeps_its_supervised_process_runni
 
     let leader_thread = std::thread::spawn({
         let opts = mk_opts(0, "old", [127, 0, 0, 1]);
-        move || Daemon::start(opts, Some(join)).unwrap()
+        move || start(opts, Some(join)).unwrap()
     });
-    let member = Daemon::start(mk_opts(1, "new", [127, 0, 0, 2]), None).unwrap();
+    let member = start(mk_opts(1, "new", [127, 0, 0, 2]), None).unwrap();
     let mut leader = leader_thread.join().unwrap();
 
     let mut client = connect_client(leader.address().unwrap(), "model");
@@ -772,9 +779,9 @@ fn a_refused_handover_resumes_the_member_and_keeps_the_old_leader_serving() {
 
     let leader_thread = std::thread::spawn({
         let opts = mk_opts(0, "old", [127, 0, 0, 1]);
-        move || Daemon::start(opts, Some(join)).unwrap()
+        move || start(opts, Some(join)).unwrap()
     });
-    let member = Daemon::start(mk_opts(1, "new", [127, 0, 0, 2]), None).unwrap();
+    let member = start(mk_opts(1, "new", [127, 0, 0, 2]), None).unwrap();
     let mut leader = leader_thread.join().unwrap();
 
     let mut client = connect_client(leader.address().unwrap(), "model");
@@ -869,9 +876,9 @@ fn a_handing_leader_waits_across_disconnect_until_target_rejoins() {
 
     let leader_thread = std::thread::spawn({
         let opts = mk_opts(0, "old", [127, 0, 0, 1]);
-        move || Daemon::start(opts, Some(join)).unwrap()
+        move || start(opts, Some(join)).unwrap()
     });
-    let member = Daemon::start(mk_opts(1, "new", [127, 0, 0, 2]), None).unwrap();
+    let member = start(mk_opts(1, "new", [127, 0, 0, 2]), None).unwrap();
     let leader = leader_thread.join().unwrap();
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -894,7 +901,7 @@ fn a_handing_leader_waits_across_disconnect_until_target_rejoins() {
     );
 
     // Target restarts as member and rejoins without taking rev 7 -> leader resumes.
-    let mut rejoined = Daemon::start(mk_opts(1, "new", [127, 0, 0, 2]), None).unwrap();
+    let mut rejoined = start(mk_opts(1, "new", [127, 0, 0, 2]), None).unwrap();
     let outcome = rx
         .recv_timeout(Duration::from_secs(5))
         .expect("leader should resume once target rejoined as member");
@@ -938,10 +945,10 @@ fn a_third_node_redirects_to_the_new_leader_without_stopping_its_processes() {
 
     let leader_thread = std::thread::spawn({
         let opts = mk_opts(0, "old", [127, 0, 0, 1]);
-        move || Daemon::start(opts, Some(join)).unwrap()
+        move || start(opts, Some(join)).unwrap()
     });
-    let new_member = Daemon::start(mk_opts(1, "new", [127, 0, 0, 2]), None).unwrap();
-    let mut third_member = Daemon::start(mk_opts(2, "third", [127, 0, 0, 3]), None).unwrap();
+    let new_member = start(mk_opts(1, "new", [127, 0, 0, 2]), None).unwrap();
+    let mut third_member = start(mk_opts(2, "third", [127, 0, 0, 3]), None).unwrap();
     let mut leader = leader_thread.join().unwrap();
 
     let mut client = connect_client(leader.address().unwrap(), "model-three");
@@ -1082,9 +1089,9 @@ fn member_exec_handoff_preserves_running_process_and_commits() {
     };
     let leader_thread = std::thread::spawn({
         let opts = mk_opts(0, "leader", [127, 0, 0, 1]);
-        move || Daemon::start(opts, Some(join_listener)).unwrap()
+        move || start(opts, Some(join_listener)).unwrap()
     });
-    let member = Daemon::start(mk_opts(1, "member", [127, 0, 0, 2]), None).unwrap();
+    let member = start(mk_opts(1, "member", [127, 0, 0, 2]), None).unwrap();
     let mut leader = leader_thread.join().unwrap();
 
     let leader_addr = leader.address().unwrap().to_owned();
@@ -1189,10 +1196,10 @@ fn member_exec_partial_failure_rolls_back_upgraded_member() {
     };
     let leader_thread = std::thread::spawn({
         let opts = mk_opts(0, "leader", [127, 0, 0, 1]);
-        move || Daemon::start(opts, Some(join_listener)).unwrap()
+        move || start(opts, Some(join_listener)).unwrap()
     });
-    let m1 = Daemon::start(mk_opts(1, "m1", [127, 0, 0, 2]), None).unwrap();
-    let m2 = Daemon::start(mk_opts(2, "m2", [127, 0, 0, 3]), None).unwrap();
+    let m1 = start(mk_opts(1, "m1", [127, 0, 0, 2]), None).unwrap();
+    let m2 = start(mk_opts(2, "m2", [127, 0, 0, 3]), None).unwrap();
     let mut leader = leader_thread.join().unwrap();
 
     let leader_addr = leader.address().unwrap().to_owned();
@@ -1299,9 +1306,9 @@ fn member_disconnect_during_exec_fails_without_hanging() {
     };
     let leader_thread = std::thread::spawn({
         let opts = mk_opts(0, "leader", [127, 0, 0, 1]);
-        move || Daemon::start(opts, Some(join_listener)).unwrap()
+        move || start(opts, Some(join_listener)).unwrap()
     });
-    let member = Daemon::start(mk_opts(1, "member", [127, 0, 0, 2]), None).unwrap();
+    let member = start(mk_opts(1, "member", [127, 0, 0, 2]), None).unwrap();
     let mut leader = leader_thread.join().unwrap();
 
     let member_thread = std::thread::spawn(move || {
@@ -1436,9 +1443,9 @@ fn a_members_lease_outlasts_a_slow_storage_start_on_the_leaders_node() {
     };
     let leader_thread = std::thread::spawn({
         let options = options(0, "leader", [127, 0, 0, 1]);
-        move || Daemon::start(options, Some(join)).unwrap()
+        move || start(options, Some(join)).unwrap()
     });
-    let member = Daemon::start(options(1, "member", [127, 0, 0, 2]), None).unwrap();
+    let member = start(options(1, "member", [127, 0, 0, 2]), None).unwrap();
     let mut leader = leader_thread.join().unwrap();
     let mut client = connect_client(leader.address().unwrap(), "model");
 
