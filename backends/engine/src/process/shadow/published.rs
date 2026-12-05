@@ -21,7 +21,10 @@ use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context as _, Result, bail};
+use proto::config::ParallelConfig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use storage::protocol::Sharing;
@@ -48,6 +51,38 @@ pub(super) struct Identity {
     pub(super) tokens: [u8; 32],
     /// The digest of the suite's steps (`super::probes::ProbePlan::digest`).
     pub(super) suite: [u8; 32],
+    /// The parallel layout the ranks computed the suite under ([`layout`]): two layouts compute
+    /// the same rows with their reductions in another order.
+    pub(super) layout: String,
+}
+
+/// The parallel layout of `parallel`'s computation, which orders its reductions: the role of
+/// each worker group and the degrees and distribution of each of its blocks. Where the ranks
+/// lie, a group's copies and the data-parallel schedulers repeat one computation and are no part
+/// of it, so the groups' statements are kept once each, in order.
+pub(super) fn layout(parallel: &ParallelConfig) -> String {
+    let groups: BTreeSet<String> = parallel
+        .worker_groups
+        .iter()
+        .map(|group| {
+            let blocks: Vec<String> = group
+                .blocks
+                .iter()
+                .map(|(name, block)| {
+                    format!(
+                        "{name} tp{} pp{} {:?} {:?}",
+                        block.tensor_parallel_size,
+                        block.pipeline_parallel_size,
+                        block.sequence_parallel,
+                        block.distribution
+                    )
+                })
+                .collect();
+            format!("{:?} [{}]", group.role, blocks.join(", "))
+        })
+        .collect();
+
+    groups.into_iter().collect::<Vec<_>>().join("; ")
 }
 
 impl Identity {
@@ -74,6 +109,21 @@ impl Identity {
             ));
         }
         None
+    }
+
+    /// Why the rows of `self` may differ from the predecessor epoch `predecessor`'s suite of
+    /// `theirs` though both compute the same functions on the same inputs: another parallel
+    /// layout reduces its partial sums in another order. `None` when both layouts are alike. The
+    /// suites are compared and judged under the same bounds either way; the reason goes with the
+    /// verdict.
+    pub(super) fn reordered(&self, theirs: &Self, predecessor: u64) -> Option<String> {
+        (self.layout != theirs.layout).then(|| {
+            format!(
+                "cross-layout reduction order: epoch {predecessor} computed the probe suite \
+                 under {}, the target under {}",
+                theirs.layout, self.layout
+            )
+        })
     }
 }
 
