@@ -324,6 +324,26 @@ pub open spec fn spec_listing_body(entries: Seq<(Key, u8, u16, u8, Groups, Group
     }
 }
 
+/// Spec encoding of one run of an owner's shared blocks (`Completion::Owners`).
+pub open spec fn spec_encode_owner_run(run: (u32, OwnerId, u8, u32, u32)) -> Seq<u8> {
+    spec_u32_to_le_bytes(run.0)
+        + spec_u64_to_le_bytes(run.1.0)
+        + seq![run.2]
+        + spec_u32_to_le_bytes(run.3)
+        + spec_u32_to_le_bytes(run.4)
+}
+
+/// Spec encoding of runs of owners' shared blocks (without leading count).
+pub open spec fn spec_owner_runs_body(runs: Seq<(u32, OwnerId, u8, u32, u32)>) -> Seq<u8>
+    decreases runs.len(),
+{
+    if runs.len() == 0 {
+        Seq::empty()
+    } else {
+        spec_owner_runs_body(runs.drop_last()) + spec_encode_owner_run(runs.last())
+    }
+}
+
 /// Spec encoding of a [`Request`] record under `id`.
 pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
     spec_u64_to_le_bytes(id.0) + match req {
@@ -448,6 +468,7 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
         }
         Request::Instance => seq![24u8],
         Request::Lease { arena } => seq![25u8] + spec_u32_to_le_bytes(arena),
+        Request::Owners => seq![26u8],
     }
 }
 
@@ -518,6 +539,9 @@ pub open spec fn spec_encode_completion(id: RequestId, comp: Completion) -> Seq<
         Completion::Returned { owner } => seq![27u8] + spec_u64_to_le_bytes(owner.0),
         Completion::Fixed { pages, fixed } => {
             seq![30u8] + spec_encode_pages(pages@) + seq![if fixed { 1u8 } else { 0u8 }]
+        }
+        Completion::Owners { runs } => {
+            seq![28u8] + spec_u32_to_le_bytes(runs@.len() as u32) + spec_owner_runs_body(runs@)
         }
     }
 }

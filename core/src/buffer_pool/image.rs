@@ -346,6 +346,10 @@ pub struct ImageImport {
     pub lender: ImageLender,
     pub push: bool,
     pub transport: ImageTransportCode,
+    /// Whether it reads a running owner's shared blocks (`Import::live`); an image that states
+    /// none states a lend's import.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub live: bool,
 }
 
 /// What a page set's placement completes, as an image states it: a `Copy` completion by its
@@ -526,6 +530,7 @@ pub ghost struct ImportState {
     pub lender: OwnerId,
     pub push: bool,
     pub transport: TransportCode,
+    pub live: bool,
 }
 
 /// What a page set's placement completes: a `Copy` completion by its record under request
@@ -830,6 +835,7 @@ impl ImageImport {
             lender: OwnerId(self.lender.owner),
             push: self.push,
             transport: TransportCode(self.transport.0),
+            live: self.live,
         }
     }
 }
@@ -1173,6 +1179,7 @@ impl Import {
             lender: self.lender.owner,
             push: self.push,
             transport: self.transport,
+            live: self.live,
         }
     }
 }
@@ -2077,6 +2084,7 @@ fn import_from_image(i: &ImageImport) -> (res: Import)
         lender: Lender { endpoint, session: i.lender.session, owner: OwnerId(i.lender.owner) },
         push: i.push,
         transport: TransportCode(i.transport.0),
+        live: i.live,
     }
 }
 
@@ -3930,6 +3938,7 @@ impl BufferPool {
                             },
                             push: imp.push,
                             transport: ImageTransportCode(imp.transport.0),
+                            live: imp.live,
                         },
                     )
                 })

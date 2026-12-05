@@ -262,6 +262,7 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
         Request::Moved { id, ok, .. } => format!("moved m={id} ok={ok}"),
         Request::Instance => "instance".into(),
         Request::Lease { arena } => format!("lease a={arena}"),
+        Request::Owners => "owners".to_owned(),
         Request::Pin {
             owner,
             class,

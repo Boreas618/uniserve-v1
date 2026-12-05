@@ -285,6 +285,150 @@ fn an_import_without_a_standing_lend_or_of_taken_positions_changes_nothing() {
     assert_eq!(fixture.free(UNITS), before - 2);
 }
 
+/// An update's target copies a running request's committed blocks while the predecessor still
+/// computes it: `Owners` lists, for the target's session, the predecessor's owners that address
+/// its memory and the runs of positions they hold shared blocks at, and an `Import` naming such
+/// an owner reads those blocks with no lend standing. The predecessor runs on meanwhile: it takes
+/// requests, evicts its other cached blocks to make room for its own steps, and detaches when its
+/// request ends; the block the import reads stays held until the import's task ends, and is an
+/// ordinary cached block after it.
+#[test]
+fn an_import_reads_a_running_owner_s_shared_blocks_while_it_runs_on() {
+    fn asked(fixture: &mut Fixture, queue: (u32, u16), request: Request) -> Option<Completion> {
+        let id = fixture.submit(queue, request);
+        fixture.response(id)
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.cached(1, 8);
+    fixture.attach(2, PREFILL);
+    let held = fixture.allocate(2, 0, 2);
+    assert_eq!(
+        fixture.commit(2, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+
+    // The target: a session over the same memories.
+    let regions = vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]];
+    fixture.pool.open(
+        2,
+        2,
+        false,
+        classes(),
+        vec![
+            (GroupId(0), group(0, 1, regions.clone(), PART)),
+            (GroupId(1), group(1, 2, regions, PART)),
+        ],
+    );
+    let target = (2, 0);
+
+    // The running owner's one committed position is listed; the detached owner's cached block and
+    // the position its steps still write are not, nor are a session's own owners.
+    let listed = Some(Completion::Owners {
+        runs: vec![(SERVING, OwnerId(2), KV, 0, 1)],
+    });
+    assert_eq!(asked(&mut fixture, target, Request::Owners), listed);
+    assert_eq!(
+        fixture.ask(Request::Owners),
+        Some(Completion::Owners { runs: Vec::new() })
+    );
+
+    let attach = Request::Attach {
+        owner: OwnerId(5),
+        group: GroupId(0),
+    };
+    assert!(matches!(
+        asked(&mut fixture, target, attach),
+        Some(Completion::Attached { .. })
+    ));
+    // A position whose block is private is no source.
+    let private = Request::Import {
+        owner: OwnerId(5),
+        tables: vec![(KV, 1, 1)],
+        lender: lender(SERVING, 2),
+        push: false,
+        transport: crate::storage::TransportCode(0),
+        trace: 0,
+    };
+    assert_eq!(
+        asked(&mut fixture, target, private),
+        Some(Completion::Failed)
+    );
+
+    let import = Request::Import {
+        owner: OwnerId(5),
+        tables: vec![(KV, 0, 1)],
+        lender: lender(SERVING, 2),
+        push: false,
+        transport: crate::storage::TransportCode(0),
+        trace: 0,
+    };
+    let id = fixture.submit(target, import);
+    fixture.checked();
+    assert_eq!(drain_started(&mut fixture.pool), [(target, id)]);
+    let work = fixture.pool.import_work((target, id)).unwrap();
+    assert!(!work.lent, "an import of a running owner reads no lend");
+    let region = fixture.pool.region_name(UNITS).to_owned();
+    let written = u32::try_from(work.pages[0].2[0].1 / PAGE).unwrap();
+    assert_eq!(
+        work.pages,
+        [(
+            KV,
+            0,
+            vec![(region.clone(), u64::from(written) * PAGE, PAGE)],
+            vec![(region, u64::from(held[0]) * PAGE, PAGE)]
+        )]
+    );
+    assert_eq!(fixture.free(UNITS), 0);
+    // An importing owner is listed by nobody.
+    assert_eq!(
+        fixture.ask(Request::Owners),
+        Some(Completion::Owners { runs: Vec::new() })
+    );
+
+    // The predecessor runs on: short of a page for its next step, it evicts its other cached block
+    // and is placed; the block the import reads is held.
+    assert_eq!(
+        fixture.grow(2, 3),
+        Some(Completion::Shortage {
+            owner: Some(OwnerId(2))
+        })
+    );
+    assert_eq!(
+        fixture.ask(Request::Evict {
+            keys: vec![key(7), key(8)]
+        }),
+        Some(Completion::Evicted { keys: vec![key(8)] })
+    );
+    assert_eq!(fixture.allocate(2, 2, 1).len(), 1);
+
+    // Its request ends: what its steps wrote returns at once, the block the import reads does not.
+    assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
+    fixture.checked();
+    assert_eq!(fixture.free(UNITS), 2);
+    assert_eq!(
+        fixture.ask(Request::Evict { keys: vec![key(7)] }),
+        Some(Completion::Evicted { keys: Vec::new() })
+    );
+
+    // The task's end answers the import and ends no lend; the read block is evictable again.
+    fixture.pool.ended((target, id), true);
+    fixture.checked();
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Imported {
+            pages: vec![page(written)]
+        })
+    );
+    assert!(!fixture.pool.give_back(SERVING, OwnerId(2)));
+    assert!(fixture.drain_completions().is_empty());
+    assert_eq!(
+        fixture.ask(Request::Evict { keys: vec![key(7)] }),
+        Some(Completion::Evicted { keys: vec![key(7)] })
+    );
+    assert_eq!(fixture.free(UNITS), 3);
+}
+
 #[test]
 fn a_borrow_holds_the_lent_blocks_until_its_peer_releases_them() {
     let mut fixture = Fixture::new();

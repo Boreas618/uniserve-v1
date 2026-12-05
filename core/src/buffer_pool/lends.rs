@@ -23,6 +23,12 @@
 //!   borrows. The owner takes no other request until the task ends. The task is responded to
 //!   `Done` when it copied every page, `Failed` otherwise; the main loop returns the lend once
 //!   the task ended.
+//! - **An import from a running owner.** A lender of this pool that is not lent may still be
+//!   read at the positions it holds shared blocks at: those blocks are committed and keep their
+//!   bytes while the owner runs on. An update's target copies a running request's committed
+//!   blocks into its own representation this way before the switch (`Request::Owners` lists
+//!   them), so that the request's move at the switch imports only what is left. Such an import
+//!   ends no lend.
 
 use vstd::prelude::*;
 
@@ -67,6 +73,9 @@ pub struct ImportWork {
     pub pages: Vec<(u8, u32, Vec<NamedPage>, Vec<NamedPage>)>,
     /// For a lender of this pool, the memory its group addresses.
     pub lender_memory: Option<String>,
+    /// Whether the import reads a standing lend, which ends once its task ended; `false` for
+    /// one that reads a running owner's shared blocks, whose owner is lent by nobody.
+    pub lent: bool,
 }
 
 /// An import a task of the pool runs: what it keeps beside its copies until the task starts.
@@ -77,6 +86,9 @@ pub(crate) struct Import {
     pub(crate) lender: Lender,
     pub(crate) push: bool,
     pub(crate) transport: TransportCode,
+    /// Whether it reads a running owner's shared blocks rather than a standing lend
+    /// ([`BufferPool::shared_blocks`]).
+    pub(crate) live: bool,
 }
 
 /// The blocks a lent owner holds, by class and position, as a borrow states them
@@ -543,6 +555,169 @@ impl BufferPool {
             c = c + 1;
         }
         Some((memory, blocks))
+    }
+
+    /// The shared blocks of owner `owner` of `client` that an `Import` may read while the owner
+    /// runs, each by its class and position, with the memory its group addresses: the owner is
+    /// neither lent nor importing (`Owner::moving`). A shared block is committed and keeps its
+    /// bytes whatever the owner computes next; its private blocks (the one its steps still
+    /// write, and a committed duplicate of a cached block) are not read. The import holds what
+    /// its copies read until they end, as it holds a lent block (R9).
+    fn shared_blocks(&self, client: ClientId, owner: OwnerId) -> (res: Option<(u8, Vec<LentBlock>)>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some((_, blks)) => forall|i: int| 0 <= i < blks@.len() ==>
+                    (#[trigger] blks@[i].2 as int) < self.blocks@.len()
+                    && self.blocks@[blks@[i].2 as int].is_some(),
+                None => true,
+            },
+    {
+        let oidx = match self.owners_find(client, owner) {
+            Some(idx) => idx,
+            None => return None,
+        };
+        if self.owners.val_at(oidx).moving {
+            return None;
+        }
+        let group_id = self.owners.val_at(oidx).group;
+        let gidx = match self.groups_find(client, group_id) {
+            Some(idx) => idx,
+            None => return None,
+        };
+        let memory = self.groups.val_at(gidx).memory;
+        let mut blocks: Vec<LentBlock> = Vec::new();
+        let tables = &self.owners.val_at(oidx).tables;
+        let mut c: usize = 0;
+        while c < tables.len()
+            invariant
+                self.inv(),
+                oidx < self.owners.keys_spec().len(),
+                tables@ == self.owners.vals_spec()[oidx as int].tables@,
+                0 <= c <= tables@.len(),
+                forall|i: int| 0 <= i < blocks@.len() ==>
+                    (#[trigger] blocks@[i].2 as int) < self.blocks@.len()
+                    && self.blocks@[blocks@[i].2 as int].is_some(),
+            decreases tables@.len() - c,
+        {
+            let table = &tables[c];
+            let mut k: usize = 0;
+            while k < table.len()
+                invariant
+                    self.inv(),
+                    oidx < self.owners.keys_spec().len(),
+                    tables@ == self.owners.vals_spec()[oidx as int].tables@,
+                    c < tables@.len(),
+                    table@ == tables@[c as int]@,
+                    0 <= k <= table@.len(),
+                    forall|i: int| 0 <= i < blocks@.len() ==>
+                        (#[trigger] blocks@[i].2 as int) < self.blocks@.len()
+                        && self.blocks@[blocks@[i].2 as int].is_some(),
+                decreases table@.len() - k,
+            {
+                let (position, ref held) = table[k];
+                if !held.is_private() {
+                    let bid = held.block_id();
+                    proof {
+                        self.owners.lemma_wf_lens();
+                        lemma_seq_sum_at(table@, k as int, f_held_refs(bid));
+                        lemma_seq_sum_at(tables@, c as int, f_owner_table_refs(bid));
+                        lemma_seq_sum_at(self.owners.vals_spec(), oidx as int, f_owner_refs(bid));
+                        self.lemma_held_is_live(bid);
+                    }
+                    blocks.push((c as u8, position, bid));
+                }
+                k = k + 1;
+            }
+            c = c + 1;
+        }
+        Some((memory, blocks))
+    }
+
+    /// See [`crate::storage::Request::Owners`]: the owners of the other sessions whose groups
+    /// address a device memory one of `client`'s groups addresses, neither lent nor importing,
+    /// each run of consecutive positions of a class it holds shared blocks at.
+    pub(crate) fn owners_of(&self, client: ClientId) -> (res: Completion)
+        requires
+            self.inv(),
+    {
+        // The memories the asking session's groups address, a bit each.
+        let mut memories: u64 = 0;
+        let mut gi: usize = 0;
+        while gi < self.groups.len()
+            invariant
+                self.inv(),
+                0 <= gi <= self.groups.keys_spec().len(),
+            decreases self.groups.keys_spec().len() - gi,
+        {
+            if self.groups.key_at(gi).0 == client {
+                let memory = self.groups.val_at(gi).memory;
+                if memory < 64 {
+                    memories = memories | (1u64 << memory);
+                }
+            }
+            gi = gi + 1;
+        }
+
+        let mut runs: Vec<(u32, OwnerId, u8, u32, u32)> = Vec::new();
+        let mut oi: usize = 0;
+        while oi < self.owners.len()
+            invariant
+                self.inv(),
+                0 <= oi <= self.owners.keys_spec().len(),
+            decreases self.owners.keys_spec().len() - oi,
+        {
+            let (session, owner) = *self.owners.key_at(oi);
+            let found = self.owners.val_at(oi);
+            let addressed = match self.groups_find(session, found.group) {
+                Some(g) => {
+                    let memory = self.groups.val_at(g).memory;
+                    memory < 64 && (memories & (1u64 << memory)) != 0
+                }
+                None => false,
+            };
+            if session != client && addressed && !found.moving {
+                let tables = &found.tables;
+                let mut c: usize = 0;
+                while c < tables.len() && c < 256
+                    invariant
+                        0 <= c <= tables@.len(),
+                    decreases tables@.len() - c,
+                {
+                    // Runs of consecutive positions whose blocks the owner holds shared.
+                    let table = &tables[c];
+                    let mut run: Option<(u32, u32)> = None;
+                    let mut k: usize = 0;
+                    while k < table.len()
+                        invariant
+                            0 <= k <= table@.len(),
+                            c < 256,
+                        decreases table@.len() - k,
+                    {
+                        let (position, ref held) = table[k];
+                        let shared = !held.is_private();
+                        run = match run {
+                            Some((at, count)) if shared && at as u64 + count as u64 == position as u64 => {
+                                Some((at, sat_add_u32(count, 1)))
+                            }
+                            Some((at, count)) => {
+                                runs.push((session, owner, c as u8, at, count));
+                                if shared { Some((position, 1)) } else { None }
+                            }
+                            None => if shared { Some((position, 1)) } else { None },
+                        };
+                        k = k + 1;
+                    }
+                    if let Some((at, count)) = run {
+                        runs.push((session, owner, c as u8, at, count));
+                    }
+                    c = c + 1;
+                }
+            }
+            oi = oi + 1;
+        }
+        Completion::Owners { runs }
     }
 
     /// Holds the blocks the lent owner `owner` of `client` holds for `peer`, another host's
@@ -1265,12 +1440,21 @@ impl BufferPool {
             ti = ti + 1;
         }
 
-        // A lender of this pool lends the blocks the copies read.
+        // A lender of this pool lends the blocks the copies read, or, running, reads none but
+        // its shared ones: an update's target copies a running request's committed blocks while
+        // its predecessor still computes the request.
         let mut reads: Vec<LentBlock> = Vec::new();
+        let mut live = false;
         if lender.endpoint.is_none() {
             let lent = match self.lent_blocks(lender.session, lender.owner) {
                 Some((_, blocks)) => blocks,
-                None => return Ok(Some(Completion::Failed)),
+                None => match self.shared_blocks(lender.session, lender.owner) {
+                    Some((_, blocks)) => {
+                        live = true;
+                        blocks
+                    }
+                    None => return Ok(Some(Completion::Failed)),
+                },
             };
             reads = lent;
             let mut wi: usize = 0;
@@ -1714,6 +1898,7 @@ impl BufferPool {
                 lender,
                 push,
                 transport,
+                live,
             },
         );
         self.responses_insert(task, Vec::new());
@@ -1802,6 +1987,7 @@ impl BufferPool {
             memory,
             pages,
             lender_memory,
+            lent: !importing.live,
         })
     }
 

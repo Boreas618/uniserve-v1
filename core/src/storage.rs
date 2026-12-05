@@ -928,6 +928,12 @@ pub enum Request {
     Lease {
         arena: u32,
     },
+    /// The owners an `Import` may read while they run: those of the pool's other sessions whose
+    /// groups address a device memory one of the asking session's groups addresses, neither lent
+    /// nor importing, with the blocks they hold shared (`Completion::Owners`). A shared block is
+    /// committed and keeps its bytes, so an update's target copies a running request's committed
+    /// blocks into its own representation while the request still runs on its predecessor.
+    Owners,
 }
 
 /// The result a completion on the buffer pool's completion queue carries.
@@ -1034,6 +1040,12 @@ pub enum Completion {
     Fixed {
         pages: Vec<Page>,
         fixed: bool,
+    },
+    /// The response to `Request::Owners`: per owner, each run of consecutive positions of one
+    /// class it holds shared blocks at, as `(session, owner, class, at, count)`, in the pool's
+    /// order of owners and by ascending position.
+    Owners {
+        runs: Vec<(u32, OwnerId, u8, u32, u32)>,
     },
 }
 
