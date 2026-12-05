@@ -267,6 +267,9 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         ends: calibration.ends.clone(),
         reads: calibration.reads(),
         contexts: calibration.gpus.clone(),
+        platform: calibration.platform.clone(),
+        pools: calibration.pools.clone(),
+        rows: calibration.rows.clone(),
     };
     server.send(&mut client, &measured)?;
     tracing::info!("the Transfer Server serves");
@@ -317,6 +320,9 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
                 ends: Vec::new(),
                 reads: Vec::new(),
                 contexts: Vec::new(),
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
             };
             server.send(&mut client, &measured)?;
         }

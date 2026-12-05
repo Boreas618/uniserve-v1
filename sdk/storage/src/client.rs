@@ -762,7 +762,7 @@ impl Client {
     /// See [`Request::List`].
     pub fn list(&mut self) -> Result<Listing> {
         match self.request(&Request::List, &[])?.0 {
-            Response::Listing(listing) => Ok(listing),
+            Response::Listing(listing) => Ok(*listing),
             other => Err(unexpected("list", &other)),
         }
     }

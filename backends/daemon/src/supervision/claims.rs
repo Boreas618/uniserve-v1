@@ -1105,6 +1105,9 @@ mod tests {
             }],
             ends: Vec::new(),
             remote: Vec::new(),
+            platform: None,
+            pools: Vec::new(),
+            rows: Vec::new(),
         }
         .write(&calibration)
         .unwrap();

@@ -604,6 +604,9 @@ mod tests {
                 ends: Vec::new(),
                 task_ns: None,
                 reads: Vec::new(),
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
                 contexts: Vec::new(),
                 tasks: Vec::new(),
             }),
@@ -717,6 +720,8 @@ mod tests {
             links: links(4),
             ends: Vec::new(),
             task_ns: 0,
+            pools: Vec::new(),
+            rows: Vec::new(),
         };
         let manifest = Manifest::compute(&request).unwrap();
 
@@ -786,6 +791,8 @@ mod tests {
             links: links(4),
             ends: Vec::new(),
             task_ns: 0,
+            pools: Vec::new(),
+            rows: Vec::new(),
         };
         let manifest = Manifest::compute(&request).unwrap();
 
@@ -868,6 +875,8 @@ mod tests {
             links: links(4),
             ends: Vec::new(),
             task_ns: 0,
+            pools: Vec::new(),
+            rows: Vec::new(),
         };
         let manifest = Manifest::compute(&request).unwrap();
 
@@ -917,6 +926,8 @@ mod tests {
                 links: links(4),
                 ends: Vec::new(),
                 task_ns: 0,
+                pools: Vec::new(),
+                rows: Vec::new(),
             };
             let manifest = Manifest::compute(&request).unwrap();
             let (derivable, mapped) = crate::memory::derive::derivable(&manifest, keys.len());

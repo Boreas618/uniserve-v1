@@ -169,6 +169,12 @@ pub(super) struct TransfersHandoff {
     links: Vec<LinkBandwidth>,
     ends: Vec<EndBandwidth>,
     reads: Vec<::storage::protocol::ReadBandwidth>,
+    #[serde(default)]
+    platform: Option<::storage::protocol::Platform>,
+    #[serde(default)]
+    pools: Vec<::storage::protocol::PoolBandwidth>,
+    #[serde(default)]
+    rows: Vec<::storage::protocol::RowBandwidth>,
     task_ns: Option<u64>,
     timed: bool,
     contexts: Vec<ContextBytes>,
@@ -198,6 +204,12 @@ pub(super) struct Transfers {
     ends: Vec<EndBandwidth>,
     /// The rate of READs from another host into each end of this host its calibration timed.
     reads: Vec<::storage::protocol::ReadBandwidth>,
+    /// The platform the host's hardware plugin describes, the rate of each pool of links that
+    /// share one rate across ends, and the rates of pitched copies by row width, as the
+    /// calibration measured them (`storage::hardware`); none on a host no plugin describes.
+    platform: Option<::storage::protocol::Platform>,
+    pools: Vec<::storage::protocol::PoolBandwidth>,
+    rows: Vec<::storage::protocol::RowBandwidth>,
     /// The fixed cost of one task, in nanoseconds, as the server timed it once the connected
     /// Transfer Server reported its links ([`Server::time_task`]).
     task_ns: Option<u64>,
@@ -290,6 +302,9 @@ impl Transfers {
             links: Vec::new(),
             ends: Vec::new(),
             reads: Vec::new(),
+            platform: None,
+            pools: Vec::new(),
+            rows: Vec::new(),
             task_ns: None,
             timed: false,
             contexts,
@@ -380,6 +395,9 @@ impl Transfers {
             links: self.links.clone(),
             ends: self.ends.clone(),
             reads: self.reads.clone(),
+            platform: self.platform.clone(),
+            pools: self.pools.clone(),
+            rows: self.rows.clone(),
             task_ns: self.task_ns,
             timed: self.timed,
             contexts: self.contexts.clone(),
@@ -415,6 +433,9 @@ impl Transfers {
         transfers.links = handoff.links;
         transfers.ends = handoff.ends;
         transfers.reads = handoff.reads;
+        transfers.platform = handoff.platform;
+        transfers.pools = handoff.pools;
+        transfers.rows = handoff.rows;
         transfers.task_ns = handoff.task_ns;
         transfers.timed = handoff.timed;
         transfers.contexts = handoff.contexts;
@@ -573,6 +594,9 @@ impl Server {
                 ends,
                 reads,
                 contexts,
+                platform,
+                pools,
+                rows,
             } => {
                 self.transfers.measured = true;
                 // A later report adds links from other hosts as copies
@@ -597,6 +621,26 @@ impl Server {
                         .iter_mut()
                         .find(|entry| entry.destination == measured.destination)
                     {
+                        Some(entry) => entry.clone_from(measured),
+                        None => known.push(measured.clone()),
+                    }
+                }
+                if platform.is_some() {
+                    self.transfers.platform.clone_from(platform);
+                }
+                let known = &mut self.transfers.pools;
+                for measured in pools {
+                    match known
+                        .iter_mut()
+                        .find(|entry| entry.pool.kind == measured.pool.kind)
+                    {
+                        Some(entry) => entry.clone_from(measured),
+                        None => known.push(measured.clone()),
+                    }
+                }
+                let known = &mut self.transfers.rows;
+                for measured in rows {
+                    match known.iter_mut().find(|entry| entry.class == measured.class) {
                         Some(entry) => entry.clone_from(measured),
                         None => known.push(measured.clone()),
                     }
@@ -1665,6 +1709,9 @@ impl Server {
         self.transfers.links.clear();
         self.transfers.ends.clear();
         self.transfers.reads.clear();
+        self.transfers.platform = None;
+        self.transfers.pools.clear();
+        self.transfers.rows.clear();
         self.transfers.task_ns = None;
         self.transfers.timed = false;
         // The context figures stay: they are the host's, and its next Transfer Server takes
@@ -1931,6 +1978,9 @@ impl Server {
             ends: self.transfers.ends.clone(),
             task_ns: self.transfers.task_ns,
             reads: self.transfers.reads.clone(),
+            platform: self.transfers.platform.clone(),
+            pools: self.transfers.pools.clone(),
+            rows: self.transfers.rows.clone(),
             contexts: self.transfers.contexts.clone(),
             tasks: self
                 .transfers

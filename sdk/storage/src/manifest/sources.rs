@@ -15,6 +15,10 @@
 //! - an end with a stated duplex carries its leaving and entering copies together at that rate
 //!   ([`Rates::duplex`]): a GPU that sends and receives at once moves less than its egress and
 //!   ingress added;
+//! - a pool carries every copy over any of its links at its rate ([`Rates::pools`]): links of
+//!   several ends that cross one piece of hardware, which the host's hardware plugin names and
+//!   its calibration measures (the chip-to-chip interconnect of a Grace, which both directions
+//!   of both its GPUs' copies to and from host storage share);
 //! - and an end that states its egress, ingress and duplex shares its duplex evenly between
 //!   its directions while both run ([`Rates::phases`]): each runs at half the duplex (or its own
 //!   rate, if less) until the shorter ends, and the longer then at its own rate. Measured on
@@ -24,6 +28,13 @@
 //! The copies finish after the longest of the resources' times, bytes over rate: the makespan.
 //! A copy within one storage (a GPU to itself) crosses its own link and no end.
 //!
+//! A link is a copy thread of the Transfer Server, which runs its copies one chunk after
+//! another on one stream. A pitched copy of short rows holds it longer than its bytes at the
+//! link's bandwidth: each row is a descriptor of the copy engine's, so rows of `w` bytes move at
+//! the share `e(w)` of the link's rate the host's calibration timed ([`Rates::rows`]). A copy's
+//! *held* bytes are its bytes over that share: a link carries its held bytes at its bandwidth,
+//! while the ends and pools it crosses carry its bytes, which is what crosses their ports.
+//!
 //! # Problem
 //!
 //! Every block is a [`Demand`]: bytes that may cross any of the links of the sources that hold
@@ -32,13 +43,17 @@
 //!
 //! ```text
 //! minimize T  subject to  Σ_p x[k][p] = bytes[k]                     for each demand k
-//!                         Σ_k x[k][p] ≤ rate[p] · T                   for each link p
+//!                         Σ_k h[k][p] · x[k][p] ≤ rate[p] · T         for each link p
 //!                         Σ_{p leaving e} Σ_k x[k][p] ≤ egress[e] · T  for each end e
 //!                         Σ_{p entering e} Σ_k x[k][p] ≤ ingress[e] · T
 //!                         Σ_{p leaving or entering e} Σ_k x[k][p] ≤ duplex[e] · T
+//!                         Σ_{p in q} Σ_k x[k][p] ≤ rate[q] · T         for each pool q
 //!                         phases(in[e], out[e]) ≤ T                    for each end e
 //!                         x ≥ 0, T ≥ 0
 //! ```
+//!
+//! with `h[k][p] ≥ 1` the held bytes per byte of demand `k` over link `p`: one for contiguous
+//! copies, `1 / e(w)` for rows of `w` bytes.
 //!
 //! The phases of an end that sends `O` and receives `I` bytes take, with `i` and `o` the rates of
 //! its directions while both run and `In` and `Eg` alone, `O/o + (I − O·i/o)/In` when the
@@ -74,7 +89,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::program::{Program, Relation};
 use super::{Error, Result};
-use crate::transfer::LinkEnd;
+use crate::transfer::{LinkClass, LinkEnd, RowBandwidth};
 
 /// A link, from the storage a copy reads to the storage it writes.
 pub(super) type Pair = (LinkEnd, LinkEnd);
@@ -83,6 +98,44 @@ pub(super) type Pair = (LinkEnd, LinkEnd);
 /// solve may go: the first solve's rounding, which a bound of exactly the least would make
 /// infeasible.
 const SLACK: f64 = 1e-7;
+
+/// What a manifest's copies move over one link: their bytes, and their held bytes, the bytes
+/// the link carries in the time the copies hold it (module documentation).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Load {
+    pub(super) bytes: u64,
+    pub(super) held: f64,
+}
+
+impl Load {
+    /// The load of `bytes` copied as `rows` rows of `width` bytes each over `pair`.
+    pub(super) fn of(rates: &Rates, pair: &Pair, width: u64, rows: u64) -> Self {
+        let bytes = width * rows;
+        let share = if rows > 1 {
+            rates.efficiency(pair, width)
+        } else {
+            1.0
+        };
+        Self {
+            bytes,
+            held: bytes as f64 / share,
+        }
+    }
+
+    pub(super) fn add(&mut self, other: Self) {
+        self.bytes += other.bytes;
+        self.held += other.held;
+    }
+
+    /// Held bytes per byte: at least one.
+    pub(super) fn ratio(&self) -> f64 {
+        if self.bytes == 0 {
+            1.0
+        } else {
+            (self.held / self.bytes as f64).max(1.0)
+        }
+    }
+}
 
 /// The measured rates a manifest's copies run at, in bytes per second.
 pub(super) struct Rates {
@@ -94,13 +147,19 @@ pub(super) struct Rates {
     pub(super) ingress: HashMap<LinkEnd, f64>,
     /// Each end's duplex: bytes per second leaving and entering it together.
     pub(super) duplex: HashMap<LinkEnd, f64>,
+    /// Each pool's links and its rate: bytes per second over all of them together.
+    pub(super) pools: Vec<(BTreeSet<Pair>, f64)>,
+    /// The rates of pitched copies on each class of links, by row width.
+    pub(super) rows: HashMap<LinkClass, RowBandwidth>,
 }
 
 /// Bytes a block (or several blocks of the same links) may move over any of `pairs`: the links
-/// from the sources that hold it to the storage it is written to.
+/// from the sources that hold it to the storage it is written to, each with the held bytes per
+/// byte of the block's copies over it (`held`, at least one; module documentation).
 pub(super) struct Demand {
     pub(super) bytes: f64,
     pub(super) pairs: Vec<Pair>,
+    pub(super) held: Vec<f64>,
 }
 
 impl Rates {
@@ -118,9 +177,14 @@ impl Rates {
         }
     }
 
-    /// The makespan of `loads`, bytes by link: the longest of each link's bytes over its
-    /// bandwidth and each end's bytes leaving, entering, and leaving and entering it over its
-    /// egress, ingress and duplex.
+    /// The share of `pair`'s bandwidth a pitched copy of rows of `width` bytes reaches: one for
+    /// a class of links no row rates are stated for.
+    pub(super) fn efficiency(&self, pair: &Pair, width: u64) -> f64 {
+        LinkClass::of(&pair.0, &pair.1)
+            .and_then(|class| self.rows.get(&class))
+            .map_or(1.0, |rows| rows.efficiency(width))
+    }
+
     /// The two linear bounds of the time an end takes to send and receive at once, as
     /// coefficients per entering and per leaving byte of seconds (module documentation): `None`
     /// for an end that does not state its egress, ingress and duplex.
@@ -139,12 +203,16 @@ impl Rates {
         ])
     }
 
-    pub(super) fn makespan(&self, loads: &BTreeMap<Pair, u64>) -> Result<f64> {
+    /// The makespan of `loads` by link: the longest of each link's held bytes over its
+    /// bandwidth, each end's bytes leaving, entering, and leaving and entering it over its
+    /// egress, ingress and duplex, and each pool's bytes over its rate.
+    pub(super) fn makespan(&self, loads: &BTreeMap<Pair, Load>) -> Result<f64> {
         let mut leaving: BTreeMap<&LinkEnd, u64> = BTreeMap::new();
         let mut entering: BTreeMap<&LinkEnd, u64> = BTreeMap::new();
         let mut makespan = 0.0_f64;
-        for (pair, &bytes) in loads {
-            makespan = makespan.max(bytes as f64 / self.link(pair)?);
+        for (pair, load) in loads {
+            let bytes = load.bytes;
+            makespan = makespan.max(load.held / self.link(pair)?);
             if pair.0 != pair.1 {
                 *leaving.entry(&pair.0).or_default() += bytes;
                 *entering.entry(&pair.1).or_default() += bytes;
@@ -167,6 +235,14 @@ impl Rates {
                 makespan = makespan.max(into * per_in + out * per_out);
             }
         }
+        for (links, rate) in &self.pools {
+            let bytes: u64 = links
+                .iter()
+                .filter_map(|pair| loads.get(pair))
+                .map(|load| load.bytes)
+                .sum();
+            makespan = makespan.max(bytes as f64 / rate);
+        }
         Ok(makespan)
     }
 
@@ -174,21 +250,25 @@ impl Rates {
     /// bytes of it each of its pairs carries, in the order of its pairs. Fails when a pair of a
     /// demand is not measured.
     pub(super) fn divide(&self, demands: &[Demand]) -> Result<Vec<Vec<f64>>> {
-        let mut loads: BTreeMap<Pair, u64> = BTreeMap::new();
+        let mut loads: BTreeMap<Pair, Load> = BTreeMap::new();
         for demand in demands {
             // Each demand whole over its fastest link: a makespan the optimum does not exceed,
             // the unit of time the program is scaled by.
-            let mut fastest: Option<(f64, &Pair)> = None;
-            for pair in &demand.pairs {
-                let rate = self.link(pair)?;
-                if fastest.is_none_or(|(best, _)| rate > best) {
-                    fastest = Some((rate, pair));
+            let mut fastest: Option<(f64, &Pair, f64)> = None;
+            for (pair, &held) in demand.pairs.iter().zip(&demand.held) {
+                let rate = self.link(pair)? / held;
+                if fastest.is_none_or(|(best, ..)| rate > best) {
+                    fastest = Some((rate, pair, held));
                 }
             }
-            let Some((_, pair)) = fastest else {
+            let Some((_, pair, held)) = fastest else {
                 return Err(Error::Manifest("a block has no source".into()));
             };
-            *loads.entry(pair.clone()).or_default() += demand.bytes.ceil() as u64;
+            let bytes = demand.bytes.ceil();
+            loads.entry(pair.clone()).or_default().add(Load {
+                bytes: bytes as u64,
+                held: bytes * held,
+            });
         }
         let time = self.makespan(&loads)?;
         let unit = demands
@@ -210,41 +290,54 @@ impl Rates {
             .iter()
             .map(|demand| demand.pairs.iter().map(|_| program.variable()).collect())
             .collect();
-        let mut on_pair: BTreeMap<&Pair, Vec<usize>> = BTreeMap::new();
+        // Each pair's columns, with the held bytes per byte of each over the pair's link.
+        let mut on_pair: BTreeMap<&Pair, Vec<(usize, f64)>> = BTreeMap::new();
         for (demand, columns) in demands.iter().zip(&shares) {
             program.row(
                 columns.iter().map(|&column| (column, 1.0)).collect(),
                 Relation::Equal,
                 demand.bytes / unit,
             );
-            for (pair, &column) in demand.pairs.iter().zip(columns) {
-                on_pair.entry(pair).or_default().push(column);
+            for ((pair, &column), &held) in demand.pairs.iter().zip(columns).zip(&demand.held) {
+                on_pair.entry(pair).or_default().push((column, held));
             }
         }
 
-        // Each resource: the shares crossing it at most its rate times the makespan.
-        let mut resources: Vec<(Vec<usize>, f64)> = Vec::new();
+        // Each resource: the shares crossing it, each at its bytes per byte (held bytes on a
+        // link, bytes on an end or a pool), at most its rate times the makespan.
+        let mut resources: Vec<(Vec<(usize, f64)>, f64)> = Vec::new();
         let mut leaving: BTreeMap<&LinkEnd, Vec<usize>> = BTreeMap::new();
         let mut entering: BTreeMap<&LinkEnd, Vec<usize>> = BTreeMap::new();
+        let plain = |columns: Vec<usize>| columns.into_iter().map(|column| (column, 1.0)).collect();
         for (pair, columns) in &on_pair {
             resources.push((columns.clone(), self.link(pair)?));
             if pair.0 != pair.1 {
-                leaving.entry(&pair.0).or_default().extend(columns);
+                let columns = columns.iter().map(|&(column, _)| column);
+                leaving.entry(&pair.0).or_default().extend(columns.clone());
                 entering.entry(&pair.1).or_default().extend(columns);
             }
+        }
+        for (links, rate) in &self.pools {
+            let columns: Vec<usize> = links
+                .iter()
+                .filter_map(|pair| on_pair.get(pair))
+                .flatten()
+                .map(|&(column, _)| column)
+                .collect();
+            resources.push((plain(columns), *rate));
         }
         let ends: BTreeSet<&LinkEnd> = leaving.keys().chain(entering.keys()).copied().collect();
         for end in ends {
             let out = leaving.get(end).cloned().unwrap_or_default();
             let into = entering.get(end).cloned().unwrap_or_default();
             if let Some(&rate) = self.egress.get(end) {
-                resources.push((out.clone(), rate));
+                resources.push((plain(out.clone()), rate));
             }
             if let Some(&rate) = self.ingress.get(end) {
-                resources.push((into.clone(), rate));
+                resources.push((plain(into.clone()), rate));
             }
             if let Some(&rate) = self.duplex.get(end) {
-                resources.push((out.into_iter().chain(into).collect(), rate));
+                resources.push((plain(out.into_iter().chain(into).collect()), rate));
             }
         }
         // Each share's busy time: the time it occupies every resource it crosses.
@@ -276,11 +369,10 @@ impl Rates {
             if columns.is_empty() {
                 continue;
             }
-            for &column in &columns {
-                *busy.entry(column).or_default() += 1.0 / scaled(rate);
+            for &(column, per_byte) in &columns {
+                *busy.entry(column).or_default() += per_byte / scaled(rate);
             }
-            let mut terms: Vec<(usize, f64)> =
-                columns.into_iter().map(|column| (column, 1.0)).collect();
+            let mut terms = columns;
             terms.push((makespan, -scaled(rate)));
             program.row(terms, Relation::AtMost, 0.0);
         }

@@ -16,7 +16,15 @@
 //!   GPU's copies to or from several peers at once, which no link measured alone states;
 //! - the rate of copies from another host into each end here ([`RemoteCost`]): over the NVLink
 //!   fabric into a GPU, and NIXL READs through the host's RDMA ports, when the step was asked to
-//!   time them.
+//!   time them;
+//! - the platform the host's hardware plugin describes (`storage::hardware`), and the rate of
+//!   each pool of links the plugin states share one rate across ends ([`PoolBandwidth`]), timed
+//!   with every link of the pool copying at once: on a Grace platform, the chip-to-chip
+//!   interconnect of each Grace, which both directions of both its GPUs' copies to and from host
+//!   storage share, and each GPU's own port;
+//! - the rate pitched copies reach on each class of links ([`RowBandwidth`]), at the row widths
+//!   the plugin names, timed on one link of each class: a copy engine moves each row as a
+//!   descriptor of its own, so rows shorter than the link's bound move at a share of its rate.
 //!
 //! Each path's [`Cost`] is its bandwidth and the fixed cost of one copy over it as the host
 //! observes it. The Transfer Server cuts a link's copies into chunks of the configured chunk time
@@ -58,14 +66,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use ::storage::protocol::{ContextBytes, EndBandwidth, Link, LinkBandwidth, LinkEnd};
+use ::storage::protocol::{
+    ContextBytes, EndBandwidth, Link, LinkBandwidth, LinkEnd, Platform, PoolBandwidth, RowBandwidth,
+};
 use serde::{Deserialize, Serialize};
 
 /// The version of the record's format, which grows whenever the calibration step measures
 /// something earlier steps did not. Version 2 states each end's egress, ingress and duplex
 /// ([`Calibration::ends`]); version 3 times each link within the host with copies of the chunks
-/// the Transfer Server cuts (`Method::chunk_us`); records before version 2 state no version.
-pub const FORMAT: u32 = 3;
+/// the Transfer Server cuts (`Method::chunk_us`); version 4 states the platform, the pools of
+/// links that share one rate and the rates of pitched copies by row width
+/// ([`Calibration::pools`], [`Calibration::rows`]); records before version 2 state no version.
+pub const FORMAT: u32 = 4;
 
 /// What the calibration step measured of one host's copy paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +97,13 @@ pub struct Calibration {
     pub ends: Vec<EndBandwidth>,
     /// The rate of copies from another host into each end of this host the step timed.
     pub remote: Vec<RemoteCost>,
+    /// The platform the host's hardware plugin describes; `None` for a host whose GPUs no plugin
+    /// describes, and for one calibrated without GPUs.
+    pub platform: Option<Platform>,
+    /// The rate of each pool of links the plugin states, every link of the pool copying at once.
+    pub pools: Vec<PoolBandwidth>,
+    /// The rate of pitched copies on one link of each class, at the plugin's row widths.
+    pub rows: Vec<RowBandwidth>,
 }
 
 /// How the calibration step timed each path: one untimed copy of `sample_bytes`, then `samples`
@@ -326,7 +345,7 @@ impl Calibration {
                     "the host's paths turned busy during its measurement: the record is not \
                      written, and the Transfer Server copies by that measurement"
                 );
-                return Ok(calibration);
+                return Ok(*calibration);
             }
             quiet::Verdict::Busy { blocker } => blocker.to_string(),
             quiet::Verdict::Refused { refusal } => refusal.to_string(),
@@ -846,6 +865,49 @@ impl Calibration {
                 stray.end
             ));
         }
+        if self.platform.is_none() && !self.pools.is_empty() {
+            return Err("pools are stated for a host no hardware plugin describes".into());
+        }
+        for (index, measured) in self.pools.iter().enumerate() {
+            let pool = &measured.pool;
+            if pool.links.is_empty() || measured.bytes_per_second == 0 {
+                return Err(format!("the pool {:?} has no links or no rate", pool.kind));
+            }
+            if let Some(unstated) = pool.links.iter().find(|link| self.link(link).is_none()) {
+                return Err(format!(
+                    "the pool {:?} shares {unstated:?}, which is not calibrated",
+                    pool.kind
+                ));
+            }
+            if self.pools[..index]
+                .iter()
+                .any(|earlier| earlier.pool.kind == pool.kind)
+            {
+                return Err(format!("the pool {:?} is stated twice", pool.kind));
+            }
+        }
+        for (index, measured) in self.rows.iter().enumerate() {
+            let increasing = measured.rows.windows(2).all(|pair| pair[0].0 < pair[1].0);
+            let timed = measured
+                .rows
+                .iter()
+                .all(|&(width, rate)| width > 0 && rate > 0);
+            if measured.contiguous == 0 || measured.rows.is_empty() || !increasing || !timed {
+                return Err(format!(
+                    "the row rates of {:?} name no rate, or widths that do not increase",
+                    measured.class
+                ));
+            }
+            if self.rows[..index]
+                .iter()
+                .any(|earlier| earlier.class == measured.class)
+            {
+                return Err(format!(
+                    "the row rates of {:?} are stated twice",
+                    measured.class
+                ));
+            }
+        }
         let host = LinkEnd::Host;
         let mut required = vec![(host.clone(), host.clone())];
         for context in &self.gpus {
@@ -1042,7 +1104,8 @@ mod tests {
         }
     }
 
-    /// A calibration of host storage and one GPU, with READs into the GPU.
+    /// A calibration of host storage and one GB200 GPU, with READs into the GPU, its pools (the
+    /// GPU's own port and its Grace) and the rates of pitched copies into host storage.
     pub(super) fn calibration() -> Calibration {
         let gpu = LinkEnd::Device { gpu: GPU };
         Calibration {
@@ -1065,8 +1128,43 @@ mod tests {
             ends: vec![end(LinkEnd::Host, 300e9 as u64, 300e9 as u64)],
             remote: vec![RemoteCost {
                 path: RemotePath::Read,
-                destination: gpu,
+                destination: gpu.clone(),
                 cost: cost(50e9 as u64),
+            }],
+            platform: Some(Platform {
+                name: "GB200".into(),
+                validated: true,
+            }),
+            pools: [
+                ::storage::protocol::PoolKind::C2c { gpu: GPU },
+                ::storage::protocol::PoolKind::Grace { numa_node: 0 },
+            ]
+            .into_iter()
+            .map(|kind| PoolBandwidth {
+                pool: ::storage::protocol::Pool {
+                    kind,
+                    links: vec![
+                        Link {
+                            source: LinkEnd::Host,
+                            destination: gpu.clone(),
+                        },
+                        Link {
+                            source: gpu.clone(),
+                            destination: LinkEnd::Host,
+                        },
+                    ],
+                },
+                bytes_per_second: 330e9 as u64,
+            })
+            .collect(),
+            rows: vec![RowBandwidth {
+                class: ::storage::protocol::LinkClass::DeviceToHost,
+                contiguous: 200e9 as u64,
+                rows: vec![
+                    (256, 4e9 as u64),
+                    (64 << 10, 110e9 as u64),
+                    (4 << 20, 190e9 as u64),
+                ],
             }],
         }
     }
@@ -1154,7 +1252,34 @@ mod tests {
             destination: LinkEnd::Host,
             cost: cost(1),
         });
-        for refused in [missing, stranger, twice, idle, untimed, fabric_into_host] {
+        // A pool that shares a link the record does not calibrate, of no rate, or stated for a host
+        // no plugin describes; pitched rates at widths that do not increase, or stated twice.
+        let mut pool_of_stranger = calibration();
+        pool_of_stranger.pools[0].pool.links.push(Link {
+            source: other.clone(),
+            destination: LinkEnd::Host,
+        });
+        let mut idle_pool = calibration();
+        idle_pool.pools[1].bytes_per_second = 0;
+        let mut pools_of_no_platform = calibration();
+        pools_of_no_platform.platform = None;
+        let mut unordered_rows = calibration();
+        unordered_rows.rows[0].rows.reverse();
+        let mut rows_twice = calibration();
+        rows_twice.rows.push(rows_twice.rows[0].clone());
+        for refused in [
+            missing,
+            stranger,
+            twice,
+            idle,
+            untimed,
+            fabric_into_host,
+            pool_of_stranger,
+            idle_pool,
+            pools_of_no_platform,
+            unordered_rows,
+            rows_twice,
+        ] {
             assert!(refused.check().is_err(), "{refused:?} was not refused");
         }
     }
@@ -1453,7 +1578,7 @@ mod tests {
         let step = Step::new(&quiet::Verdict::Disturbed {
             blocker: blocker(),
             copy_ms: 900,
-            calibration: disturbed.clone(),
+            calibration: Box::new(disturbed.clone()),
         });
         let record = step.directory.path().join("hlse/transfer-calibration.json");
         assert_eq!(step.host(&record, None), disturbed);

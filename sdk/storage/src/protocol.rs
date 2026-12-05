@@ -235,8 +235,13 @@ use crate::runtime::{Open, Opened};
 /// [`Request::WindowEnd`]), non-blocking reclaim coordination ([`Event::Reclaim`],
 /// [`Event::LiftReclaim`], [`Request::Reclaimed`], [`Request::RequestReclaim`],
 /// [`Request::ExpirePending`]), and [`Item::Private`].
+/// In version 52 the Transfer Server reports, and a listing states, the platform its host's
+/// hardware plugin describes, the rate of each pool of links that share one rate across ends as
+/// its calibration measured it, and the rate pitched copies of each row width reach on each class
+/// of links ([`Platform`], [`PoolBandwidth`], [`RowBandwidth`]; [`TransferListing::pools`]), which
+/// bound a copy manifest's copies besides each link's and each end's rates.
 /// Version 39 is the oldest spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 51);
+pub const VERSIONS: service::Versions = service::Versions::new(39, 52);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
@@ -517,8 +522,10 @@ pub enum Request {
     /// and again for a link from another host once a task first copies over
     /// it. With the links within its host it reports what each end of its host sustains over
     /// all of its links at once (`ends`, from version 46) and the rate of READs from another
-    /// host into each end its calibration timed (`reads`, from version 47). The server keeps
-    /// the latest report of each link, each end and each GPU.
+    /// host into each end its calibration timed (`reads`, from version 47), and the platform,
+    /// pools and row rates of its host's calibration (from version 49). The server keeps the
+    /// latest report of each link, each end and each GPU, and the platform, pools and row rates
+    /// of the report that states the links within its host.
     Measured {
         links: Vec<LinkBandwidth>,
         #[serde(default)]
@@ -526,6 +533,12 @@ pub enum Request {
         #[serde(default)]
         reads: Vec<ReadBandwidth>,
         contexts: Vec<ContextBytes>,
+        #[serde(default)]
+        platform: Option<Platform>,
+        #[serde(default)]
+        pools: Vec<PoolBandwidth>,
+        #[serde(default)]
+        rows: Vec<RowBandwidth>,
     },
     /// From the Transfer Server: task `task` copied `bytes` so far, and
     /// ended as `end` when given.
@@ -974,7 +987,9 @@ pub enum Response {
     Put,
     Promoted,
     Released,
-    Listing(Listing),
+    /// The host's listing, boxed: it states every link, end, pool and task of the host, many
+    /// times the size of every other response (the wire form is the listing's own).
+    Listing(Box<Listing>),
     /// The shared tensors and weights manifests a host retains for a deployment
     /// ([`Request::PeerWeights`], [`Request::Weights`]).
     Weights(RetainedWeights),

@@ -23,8 +23,8 @@ use super::{Binding, Epoch, Gpu, Rank, Storage};
 use crate::Key;
 use crate::records::{Location, Sharing};
 use crate::transfer::{
-    EndBandwidth, Link, LinkBandwidth, LinkEnd, Listing, ReadBandwidth, RetainedWeights,
-    TensorListing,
+    EndBandwidth, Link, LinkBandwidth, LinkEnd, Listing, PoolBandwidth, ReadBandwidth,
+    RetainedWeights, RowBandwidth, TensorListing,
 };
 
 /// The name a rank's manifest is retained under, by which the manifests an
@@ -59,7 +59,7 @@ struct Read {
 }
 
 /// The weights one epoch retains on a host, as the source epoch of a copy
-/// manifest, and the links and ends its Transfer Server measured between the GPUs:
+/// manifest, and the links, ends, pools and row rates its Transfer Server measured:
 /// none until its Transfer Server reported them, while a manifest maps what each
 /// GPU retains and copies nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,6 +69,12 @@ pub struct Sources {
     pub ends: Vec<EndBandwidth>,
     /// The fixed cost of one transfer task the host's Storage Server timed; zero until it did.
     pub task_ns: u64,
+    /// The host's pools of links that share one rate ([`super::Request::pools`]).
+    #[serde(default)]
+    pub pools: Vec<PoolBandwidth>,
+    /// The host's rates of pitched copies by class and row width ([`super::Request::rows`]).
+    #[serde(default)]
+    pub rows: Vec<RowBandwidth>,
 }
 
 /// A daemon's executable weight redistribution. Main processes consume this
@@ -129,6 +135,8 @@ pub struct Retained {
     links: Vec<LinkBandwidth>,
     ends: Vec<EndBandwidth>,
     task_ns: u64,
+    pools: Vec<PoolBandwidth>,
+    rows: Vec<RowBandwidth>,
 }
 
 impl Retained {
@@ -145,7 +153,7 @@ impl Retained {
         epochs: Option<&[u64]>,
         read: impl FnMut(Key) -> Result<Option<String>, E>,
     ) -> Result<Self, E> {
-        let (links, ends, task_ns) = listing
+        let (links, ends, task_ns, pools, rows) = listing
             .transfer
             .as_ref()
             .map(|transfer| {
@@ -153,6 +161,8 @@ impl Retained {
                     transfer.links.clone(),
                     transfer.ends.clone(),
                     transfer.task_ns.unwrap_or(0),
+                    transfer.pools.clone(),
+                    transfer.rows.clone(),
                 )
             })
             .unwrap_or_default();
@@ -163,6 +173,8 @@ impl Retained {
             links,
             ends,
             task_ns,
+            pools,
+            rows,
         })
     }
 
@@ -175,6 +187,8 @@ impl Retained {
             links: self.links.clone(),
             ends: self.ends.clone(),
             task_ns: self.task_ns,
+            pools: self.pools.clone(),
+            rows: self.rows.clone(),
         })
     }
 }
@@ -279,12 +293,14 @@ pub fn merge_peers<E>(
     let mut links = local_links;
     // Never shadow a local source GPU or any of this host's target GPUs with a peer rank.
     let mut seen_gpus: BTreeSet<Gpu> = target_gpus.iter().copied().collect();
-    // The ends and the task cost are this host's: another host's ends are bounded by their links
-    // alone, and the manifest's copies run as one task on this host.
-    let (mut ends, mut task_ns) = (Vec::new(), 0);
+    // The ends, pools, row rates and the task cost are this host's: another host's ends are
+    // bounded by their links alone, and the manifest's copies run as one task on this host.
+    let (mut ends, mut task_ns, mut pools, mut rows) = (Vec::new(), 0, Vec::new(), Vec::new());
     if let Some(local) = local {
         ends = local.ends;
         task_ns = local.task_ns;
+        pools = local.pools;
+        rows = local.rows;
         for rank in local.epoch.ranks {
             if let Some(gpu) = rank.gpu {
                 seen_gpus.insert(gpu);
@@ -322,6 +338,8 @@ pub fn merge_peers<E>(
         links,
         ends,
         task_ns,
+        pools,
+        rows,
     }))
 }
 

@@ -192,6 +192,9 @@ fn stand_in_transfer(channel: OwnedFd) -> anyhow::Result<()> {
         ends: Vec::new(),
         reads: Vec::new(),
         contexts: Vec::new(),
+        platform: None,
+        pools: Vec::new(),
+        rows: Vec::new(),
     };
     client.submit(&measured, &[])?;
     let mut allocations: std::collections::BTreeMap<Allocation, OwnedFd> =
