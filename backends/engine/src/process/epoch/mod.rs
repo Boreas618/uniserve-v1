@@ -722,6 +722,8 @@ pub(crate) struct Opening {
     pub(crate) resize_ms: f64,
     /// Stating each region's growth outstanding ([`state_growth`]).
     pub(crate) growth_ms: f64,
+    /// Resizing unshared KV regions and pre-copying the predecessor's running requests.
+    pub(crate) precopy_ms: f64,
     /// Waiting, after `Resume`, for the resizes' replies ([`reached`]).
     pub(crate) resized_ms: f64,
     /// When every scheduler was sent `Resume`.
@@ -732,14 +734,17 @@ fn elapsed_ms(began: Instant) -> f64 {
     began.elapsed().as_secs_f64() * 1e3
 }
 
-/// Readies a start that parks for its promotion, before it reports `Parked`, on the session's
-/// head (none on a peer, whose ranks the head's call reaches over their links): what the ranks'
-/// processes hold beside their pools is reserved in their GPUs' quotas, the start's schedulers
-/// and counters included, and every scheduler is told the growth its regions have outstanding
-/// ([`state_growth`]). Neither depends on the serving engine's drain: while the predecessor
-/// serves, the memory it holds is `Room::elsewhere`, as it still is at the promotion. So the
-/// promotion of a readied start resizes its regions and admits, and nothing else
-/// ([`promote`]).
+/// Readies a start that parks for its promotion, after its shadow sandbox judged it and
+/// immediately before it reports `Parked`, on the session's head (none on a peer, whose ranks the
+/// head's call reaches over their links): what the ranks' processes hold beside their pools is
+/// reserved in their GPUs' quotas, the start's schedulers and counters included, every scheduler
+/// is told the growth its regions have outstanding ([`state_growth`]), any unshared device KV
+/// region owned solely by `epoch` is resized to its already-granted segments, and every scheduler
+/// pre-copies the committed KV of its predecessor's running requests into its own layout. Running
+/// pre-copy here rather than before the shadow sandbox ensures the pre-copied holders hold the
+/// requests still running at the switch, rather than requests that finished or grew far ahead
+/// while the sandbox ran. So the promotion of a readied start resizes its regions and admits, and
+/// nothing else ([`promote`]).
 ///
 /// # Errors
 ///
@@ -749,6 +754,7 @@ pub(crate) fn ready_promotion(
     schedulers: &[Sender<Message>],
     head: &Mutex<StorageClient>,
     binding: &WeightBinding,
+    epoch: u64,
 ) -> Result<Opening> {
     let mut opening = Opening::default();
 
@@ -762,7 +768,59 @@ pub(crate) fn ready_promotion(
     state_growth(schedulers, head, binding, false)
         .context("stating the parked engine's growth outstanding")?;
     opening.growth_ms = elapsed_ms(began);
+
+    let began = Instant::now();
+    precopy_beside(schedulers, head, epoch)
+        .context("pre-copying the predecessor's running requests")?;
+    opening.precopy_ms = elapsed_ms(began);
     Ok(opening)
+}
+
+/// Resizes each unshared device KV region owned solely by `epoch` to its already-granted segments
+/// (leaving any region shared with the serving predecessor untouched until promotion) and runs
+/// `Message::Precopy` on every scheduler concurrently.
+fn precopy_beside(
+    schedulers: &[Sender<Message>],
+    head: &Mutex<StorageClient>,
+    epoch: u64,
+) -> Result<()> {
+    let targets: Vec<(usize, u8, u32)> = {
+        let head = lock(head);
+        let (open, opened) = session(&head)?;
+        (0..schedulers.len())
+            .flat_map(|scheduler| {
+                unshared_kv_units(open, opened, scheduler, epoch)
+                    .into_iter()
+                    .map(move |(region, units)| (scheduler, region, units))
+            })
+            .collect()
+    };
+
+    let mut resizes = Vec::with_capacity(targets.len());
+    for (scheduler, region, units) in targets {
+        let inbox = schedulers
+            .get(scheduler)
+            .ok_or_else(|| stopped(scheduler))?;
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        inbox
+            .send(Message::Resize(region, units, reply))
+            .map_err(|_| stopped(scheduler))?;
+        resizes.push((scheduler, region, replied));
+    }
+    reached(resizes)?;
+
+    let mut replies = Vec::with_capacity(schedulers.len());
+    for (index, inbox) in schedulers.iter().enumerate() {
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        inbox
+            .send(Message::Precopy(reply))
+            .map_err(|_| stopped(index))?;
+        replies.push((index, replied));
+    }
+    for (index, replied) in replies {
+        replied.recv().map_err(|_| stopped(index))?;
+    }
+    Ok(())
 }
 
 /// Opens admission on an engine a drain or its start parked (`docs/architecture.md`, `Promote`).
@@ -1118,7 +1176,7 @@ pub(super) type Resizing = Vec<(usize, u8, Receiver<u32>)>;
 /// regions whose segment tables hold segments created solely by `epoch` (never segments of an
 /// earlier epoch, so a region shared with a serving predecessor is untouched before promotion).
 /// Used to resize a target of another layout's own arenas to their granted segments before
-/// [`crate::scheduler::Scheduler::precopy`].
+/// pre-copy ([`precopy_beside`]).
 pub(super) fn unshared_kv_units(
     open: &Open,
     opened: &Opened,

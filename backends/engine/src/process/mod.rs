@@ -3271,8 +3271,9 @@ impl MainProcess {
         {
             let schedulers = engine.inboxes();
             let binding = Arc::clone(&engine.binding);
+            let epoch = self.launch.epoch;
             return self.serial(Box::new(move || {
-                Completed::Readied(epoch::ready_promotion(&schedulers, &head, &binding))
+                Completed::Readied(epoch::ready_promotion(&schedulers, &head, &binding, epoch))
             }));
         }
         self.park();
@@ -3286,6 +3287,7 @@ impl MainProcess {
                 tracing::info!(
                     reserve_ms = opening.reserve_ms,
                     growth_ms = opening.growth_ms,
+                    precopy_ms = opening.precopy_ms,
                     "the target was readied for its promotion before it parks"
                 );
                 self.readied = Some(opening);
