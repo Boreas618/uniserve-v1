@@ -561,9 +561,12 @@ fn a_recurrent_state_s_continuation_over_a_cached_prefix_decodes_from_the_import
     let skip = harness.taken().len();
     let batches = resubmitted(&mut harness, continuation, generated);
     // A continuation of a lend in this pool skips the prefix cache (no Pin), takes all whole
-    // committed blocks from position 0 via Take, and imports only the tail block.
+    // committed blocks from position 0 and the overwritten checkpoint via Take, and imports only
+    // the tail block and the overwritten live value.
     let mut taken: Vec<u32> = Vec::new();
+    let mut taken_state: Vec<u32> = Vec::new();
     let mut imported: Vec<u32> = Vec::new();
+    let mut imported_state: Vec<u32> = Vec::new();
     let mut pinned = 0usize;
     for request in harness.taken().into_iter().skip(skip) {
         match request {
@@ -576,15 +579,30 @@ fn a_recurrent_state_s_continuation_over_a_cached_prefix_decodes_from_the_import
             } => {
                 taken.extend(at..at + count);
             }
+            Request::Take {
+                class: 1,
+                at,
+                count,
+                ..
+            } => {
+                taken_state.extend(at..at + count);
+            }
             Request::Import { tables, .. } => {
-                let appended = tables.into_iter().filter(|(class, ..)| *class == 0);
-                imported.extend(appended.flat_map(|(_, at, count)| at..at + count));
+                for (class, at, count) in tables {
+                    if class == 0 {
+                        imported.extend(at..at + count);
+                    } else if class == 1 {
+                        imported_state.extend(at..at + count);
+                    }
+                }
             }
             _ => {}
         }
     }
     taken.sort_unstable();
+    taken_state.sort_unstable();
     imported.sort_unstable();
+    imported_state.sort_unstable();
     assert_eq!(pinned, 0, "same-pool lend skips the prefix cache");
     assert_eq!(
         taken,
@@ -592,9 +610,19 @@ fn a_recurrent_state_s_continuation_over_a_cached_prefix_decodes_from_the_import
         "Take covers every whole committed block from position 0"
     );
     assert_eq!(
+        taken_state,
+        vec![PROMPT / BLOCK],
+        "Take covers the committed overwritten checkpoint"
+    );
+    assert_eq!(
         imported,
         vec![PROMPT / BLOCK],
         "Import brings only the uncommitted tail block"
+    );
+    assert_eq!(
+        imported_state,
+        vec![0],
+        "Import brings only the live overwritten state, not the taken checkpoint"
     );
     continued(&harness, id, PROMPT, &batches, &[PROMPT as i32]);
 
@@ -714,21 +742,27 @@ fn a_lent_owner_s_prefix_blocks_complete_under_target_eviction_pressure() {
     let batches = resubmitted(&mut harness, continuation, generated);
 
     let mut taken_blocks = 0usize;
+    let mut taken_state_blocks = 0usize;
     let mut pinned = 0usize;
     let mut imported: Vec<u32> = Vec::new();
+    let mut imported_state: Vec<u32> = Vec::new();
     for (req, comp) in harness.responses().into_iter().skip(skip) {
         match (req, comp) {
             (Request::Pin { class: 0, .. }, _) => pinned += 1,
             (Request::Take { class: 0, .. }, Completion::Taken { blocks }) => {
                 taken_blocks += blocks.len();
             }
+            (Request::Take { class: 1, .. }, Completion::Taken { blocks }) => {
+                taken_state_blocks += blocks.len();
+            }
             (Request::Import { tables, .. }, Completion::Imported { .. }) => {
-                imported.extend(
-                    tables
-                        .into_iter()
-                        .filter(|(class, ..)| *class == 0)
-                        .flat_map(|(_, at, count)| at..at + count),
-                );
+                for (class, at, count) in tables {
+                    if class == 0 {
+                        imported.extend(at..at + count);
+                    } else if class == 1 {
+                        imported_state.extend(at..at + count);
+                    }
+                }
             }
             _ => {}
         }
@@ -740,9 +774,18 @@ fn a_lent_owner_s_prefix_blocks_complete_under_target_eviction_pressure() {
         "every committed prefix block (duplicate and shared) was taken in place"
     );
     assert_eq!(
+        taken_state_blocks, 1,
+        "the committed overwritten checkpoint was taken in place"
+    );
+    assert_eq!(
         imported,
         vec![PROMPT / BLOCK],
         "only the tail block was imported"
+    );
+    assert_eq!(
+        imported_state,
+        vec![0],
+        "only the live overwritten state was imported"
     );
     continued(&harness, id, PROMPT, &batches, &[PROMPT as i32]);
 }

@@ -111,6 +111,9 @@ impl Scheduler {
                 .is_some_and(|taken| taken.remove(&(class, at)));
             if tail.is_none() && taken {
                 let identity = self.blocks.identity(key, class);
+                if self.overwritten.contains(&class) {
+                    self.checkpoint_published(owner, at, identity);
+                }
                 blocks.push((owner, class, at, key, Some(Some(identity))));
                 continue;
             }
@@ -1004,7 +1007,8 @@ impl Scheduler {
         for &class in &self.contexts {
             if self.overwritten.contains(&class) {
                 tables.push((class, 0, 1));
-                if checkpoint > 0 {
+                let held = held.and_then(|held| held.get(&class));
+                if checkpoint > 0 && held.is_none_or(|held| !held.contains(&checkpoint)) {
                     tables.push((class, checkpoint, 1));
                 }
                 continue;
