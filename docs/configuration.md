@@ -251,7 +251,7 @@ Every option declares how a change of it takes effect, and a change takes the he
 | `order` | The experts' new order (`moe_config.expert_order`) is prepared beside the batches and committed at one computation boundary, converging at once |
 | `generation` | A change of a module's device code (a `Model`, `Kernel`, `Runner` or `Tier`), a kernel source, or a graph-shaping option (`cuda_graph_config`, `max_logprobs`, `speculative_config`): the serving engines compile and load the new kernels through the compile cache, capture their graphs beside the serving ones and switch to them, as an update on trial |
 | `epoch` | New engines start beside the serving ones, take over their requests, and the previous epoch drains, as an update on trial |
-| `daemon` | The daemon executes its image again in place ([The daemon's exec](admin.md#the-daemons-exec)), keeping every connection, request and block, and its next image applies the rest of the change; an update run by another `hlse` executable executes that executable |
+| `daemon` | The daemon hands its deployment to a started successor process ([The daemon's exec](admin.md#the-daemons-exec)), keeping every connection, request and block, and its successor applies the rest of the change; an update run by another `hlse` executable starts that executable as the successor |
 
 An update on trial (`generation` or `epoch`) commits by itself once it served for `update_config.trial` with no fault and no threshold rolling it back. The options tables below state each option's effect where a section's options differ.
 
