@@ -989,6 +989,17 @@ pub(crate) fn capacities(
         .map(|(_, capacity)| &capacity.seeds)
         .find(|seeds| !seeds.is_empty())
         .cloned();
+    // The identities a block's key is rooted at besides the numerics (`Scheduler::key_root`):
+    // two epochs find each other's blocks only where both agree, so the start states them.
+    tracing::info!(
+        weights = %identity,
+        page_seeds = ?seeds
+            .iter()
+            .flatten()
+            .map(storage::Key::hex)
+            .collect::<Vec<_>>(),
+        "the pages' keys are rooted at the weights' identity and each class's page seed"
+    );
     for (id, capacity) in stated_by_peers {
         match stated.iter_mut().find(|(group, _)| *group == id) {
             Some((_, group)) => join(group, &capacity),
