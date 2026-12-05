@@ -388,6 +388,23 @@ impl Relaunch {
         };
         Done::of(self.ticket, effect, Outcome::Failed(reason), now_ns)
     }
+
+    /// The engine did not start again, for `reason`, while the target engines of launches
+    /// `targets` still serve its replica. Unless the update failed on a wrong value a target
+    /// computed ([`FailureKind::Incorrect`]), they keep serving the replica on the target epoch
+    /// ([`Output::TargetServes`]); otherwise the replica serves nothing, as after
+    /// [`Self::failed`].
+    pub fn failed_beside(self, reason: String, targets: Vec<u64>, now_ns: u64) -> Input {
+        let effect = Effect::Relaunch {
+            launch: self.launch,
+        };
+        Done::of(
+            self.ticket,
+            effect,
+            Outcome::FailedBeside { reason, targets },
+            now_ns,
+        )
+    }
 }
 
 impl Revoke {

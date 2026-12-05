@@ -216,8 +216,13 @@ impl Phases {
             Effect::Publish { host, .. } => self.publish_done(host, outcome),
             Effect::Revoke { launch } => self.revocation_done(launch, outcome, now_ns),
             Effect::Relaunch { launch } => match outcome {
-                Outcome::Started(started) => self.handle_relaunched(launch, Ok(started), now_ns),
-                other => self.handle_relaunched(launch, Err(outcome_reason(other)), now_ns),
+                Outcome::Started(started) => {
+                    self.handle_relaunched(launch, Ok(started), Vec::new(), now_ns)
+                }
+                Outcome::FailedBeside { reason, targets } => {
+                    self.handle_relaunched(launch, Err(reason), targets, now_ns)
+                }
+                other => self.handle_relaunched(launch, Err(outcome_reason(other)), Vec::new(), now_ns),
             },
             Effect::Room {
                 update,

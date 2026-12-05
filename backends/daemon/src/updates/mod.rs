@@ -92,7 +92,8 @@ fn trace_event(event: &Event) -> Value {
 }
 
 /// A report as the model states it: what the update reads of it. Every report a failure is made
-/// of (`Failure::of_report`) is a `fault`.
+/// of (`Failure::of_report`) is an `incorrect` fault when it states a wrong value an engine
+/// computed, else a `fault`.
 fn report_of(report: &process::Report) -> Value {
     match &report.kind {
         Some(report::Kind::Prepared(prepared)) => {
@@ -118,8 +119,15 @@ fn report_of(report: &process::Report) -> Value {
         Some(report::Kind::Drained(drained)) => json!({"k": "drained", "epoch": drained.epoch}),
         Some(report::Kind::Shrunk(shrunk)) => json!({"k": "shrunk", "host": shrunk.host}),
         Some(report::Kind::RoomWanted(wanted)) => json!({"k": "room_wanted", "id": wanted.id}),
-        _ if Failure::of_report(report).is_some() => json!({"k": "fault"}),
-        _ => json!({"k": "other"}),
+        // A wrong value an engine computed is the model's incorrect fault, every other one its
+        // fault (`Convergence.tla` `Fault`).
+        _ => match Failure::of_report(report) {
+            Some(failure) if update::kind_to_core(failure.kind) == core::FailureKind::Incorrect => {
+                json!({"k": "incorrect"})
+            }
+            Some(_) => json!({"k": "fault"}),
+            None => json!({"k": "other"}),
+        },
     }
 }
 
@@ -289,6 +297,9 @@ struct Driven {
     ended: Option<(u64, UpdateReport)>,
     /// The targets lost on trial, each by its update and launch.
     lost: Vec<(u64, u64)>,
+    /// The previous engines, by launch, whose replicas the update keeps on its target epoch
+    /// because they did not start again ([`core::Output::TargetServes`]).
+    kept: Vec<u64>,
     refused_in_progress: bool,
     relaunch: bool,
     program: bool,
@@ -683,6 +694,22 @@ impl Updater {
                 );
                 driven.lost.push((update, launch));
             }
+            core::Output::TargetServes {
+                update,
+                previous,
+                targets,
+                epoch,
+            } => {
+                tracing::warn!(
+                    update,
+                    previous,
+                    ?targets,
+                    epoch,
+                    "the previous engine did not start again; the replica stays on the target \
+                     epoch, whose engines serve it"
+                );
+                driven.kept.push(previous);
+            }
             core::Output::Retained { kept, reason, .. } => {
                 if let Some(retained) = state.retained.take() {
                     let _ = retained.send(if kept { Ok(()) } else { Err(reason) });
@@ -960,9 +987,30 @@ impl Updater {
         self.publish(&state, driven, now_ns);
     }
 
+    /// Reports that the previous engine `relaunch` asked for did not start again, for `reason`,
+    /// while the target engines of launches `targets` still serve its replica
+    /// ([`core::Relaunch::failed_beside`]). Returns whether the update keeps those targets
+    /// serving the replica on its target epoch; otherwise the replica serves nothing.
+    pub(crate) fn relaunch_failed(
+        &self,
+        relaunch: core::Relaunch,
+        reason: String,
+        targets: Vec<u64>,
+    ) -> bool {
+        let mut state = self.lock();
+        let now_ns = self.now_ns();
+        let previous = relaunch.launch();
+        let input = relaunch.failed_beside(reason, targets, now_ns);
+        let record = update::done_json(&input);
+        let driven = self.drive(&mut state, input, record);
+        let kept = driven.kept.contains(&previous);
+        self.publish(&state, driven, now_ns);
+        kept
+    }
+
     /// The engines of the previous epoch the update in flight asks to start again, each of which
     /// the leader starts and reports by consuming it ([`core::Relaunch::started`],
-    /// [`core::Relaunch::failed`]).
+    /// [`core::Relaunch::failed`], [`Self::relaunch_failed`]).
     pub(crate) fn relaunches(&self) -> Vec<core::Relaunch> {
         std::mem::take(&mut self.lock().relaunches)
     }

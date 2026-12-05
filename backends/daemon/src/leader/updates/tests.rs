@@ -1423,7 +1423,6 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
         epoch: 2,
         record,
         launches: vec![(launch.clone(), Vec::new())],
-        keeps: proto::admin::PreviousEpoch::Weights,
         recompute: false,
         complete: false,
         share: core::WHOLE,
@@ -1530,4 +1529,33 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
         );
         assert_eq!(generated, GENERATED, "every token reaches the request");
     }
+}
+
+/// A replica whose lost engine does not start again keeps its requests waiting: the hold holds
+/// them while the start runs and goes on holding once it failed, rather than closing and refusing
+/// every request.
+#[tokio::test]
+async fn a_lost_engine_that_does_not_start_again_leaves_the_replica_holding() {
+    let leader = crate::test_support::scripted_leader();
+    let replica = Arc::clone(&leader.replicas()[0]);
+    assert_eq!(replica.status().engine, proto::admin::ServingState::Serving);
+
+    // The scripted replica has no engine control, so the start fails as it begins. It runs under
+    // the replica's replacement lock: held here until the start waits for it, then handed over,
+    // and taken again once the start ended.
+    let replacing = replica.lock_replacing().await;
+    replica.relaunch_lost();
+    assert_eq!(replica.status().engine, proto::admin::ServingState::Holding);
+    tokio::task::yield_now().await;
+    drop(replacing);
+    drop(replica.lock_replacing().await);
+
+    let status = replica.status();
+    assert_eq!(
+        status.engine,
+        proto::admin::ServingState::Holding,
+        "{:?}",
+        status.reason
+    );
+    leader.shutdown().await.unwrap();
 }

@@ -1873,6 +1873,7 @@ fn a_generation_updates_report_names_the_replicas_it_left_unserved() {
         shrink: false,
         build: None,
         unserved: vec![(SECOND, "its rollback did not reach it".to_owned())],
+        on_target: Vec::new(),
         storage_kept: vec!["epoch 1: no reply".to_owned()],
         publish_failed: Vec::new(),
         program: false,

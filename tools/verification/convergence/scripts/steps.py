@@ -48,7 +48,7 @@ CHUNK = int(os.environ.get("STEPS_CHUNK", "1500"))
 SETS = {
     "acked", "parked", "tserving", "drained", "tleft", "texited", "prevExited",
     "relaunchDue", "tlayouts", "retire", "scopes", "unavailable", "release", "asked", "stopped",
-    "awaiting", "growHosts", "started", "reaped", "tlost", "trelaunchDue",
+    "awaiting", "growHosts", "started", "reaped", "tlost", "trelaunchDue", "tstaying", "beside",
 }
 # The fields whose lists name hosts.
 HOST_LISTS = {"hosts", "rhosts", "growHosts"}

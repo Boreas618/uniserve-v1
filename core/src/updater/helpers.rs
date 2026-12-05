@@ -229,10 +229,33 @@ pub(super) fn fmt_undelivered(launch: u64, host: &str, reason: &str) -> String {
     out
 }
 
+/// Why the replica whose previous engine did not start again, for `reason`, serves the target
+/// epoch: the targets of launches `targets` go on serving it.
+pub(super) fn fmt_kept_on_target(reason: &str, targets: &[u64]) -> String {
+    let mut out = String::new();
+    out.push_str(reason);
+    out.push_str("; the target engines of launch generations ");
+    let mut i: usize = 0;
+    while i < targets.len()
+        invariant
+            0 <= i <= targets@.len(),
+        decreases targets@.len() - i,
+    {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        push_u64(&mut out, targets[i]);
+        i = i + 1;
+    }
+    out.push_str(" serve its replica");
+    out
+}
+
 /// What an effect's end states of why it did not take place, or of what the node refused.
 pub(super) fn outcome_reason(outcome: Outcome) -> String {
     match outcome {
         Outcome::Failed(reason) | Outcome::Unknown(reason) => reason,
+        Outcome::FailedBeside { reason, .. } => reason,
         Outcome::Kept { refused, .. } => refused,
         Outcome::Declined => {
             let mut out = String::new();

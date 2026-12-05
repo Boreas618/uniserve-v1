@@ -156,6 +156,11 @@ fn an_update_report_crosses_the_handoff() {
         claim_failed: None,
         generation: None,
         unserved: vec!["launch generation 4: the engine did not start again".to_owned()],
+        on_target: vec![
+            "launch generation 5: the engine did not start again; the target engines of launch \
+             generations 7 serve its replica"
+                .to_owned(),
+        ],
         storage_kept: vec!["epoch 1: the stop was not proven".to_owned()],
         publish_failed: vec!["host-1: no claim of the deployment".to_owned()],
         epoch_form: None,

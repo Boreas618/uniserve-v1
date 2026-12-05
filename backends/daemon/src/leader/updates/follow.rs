@@ -357,15 +357,22 @@ impl Replicas {
         let recorder = first.recorder();
         let deployment: Vec<Arc<Replica>> = self.list();
         // The update ends with the serving engines serving on: each states its share without the
-        // lend again and starts the shadow sandbox the update held ended.
-        let restore_serving = || {
+        // lend again, but a replica `kept` on the target epoch, whose engine is a target that keeps
+        // its own shares, and each starts the shadow sandbox the update held ended.
+        let restore_serving = |kept: Vec<Arc<Replica>>| {
             let deployment = deployment.clone();
             let raised = raised_fractions.clone();
             let held = held_shadows.clone();
             async move {
                 futures::future::join_all(held.iter().map(|engine| release_shadow(engine))).await;
                 for (index, prev_dep, prev_groups) in raised {
-                    if let Some(client) = deployment.get(index).and_then(|r| r.client()) {
+                    let Some(replica) = deployment.get(index) else {
+                        continue;
+                    };
+                    if kept.iter().any(|kept| Arc::ptr_eq(kept, replica)) {
+                        continue;
+                    }
+                    if let Some(client) = replica.client() {
                         let _ = client
                             .operate(EngineOp::LowerFractions {
                                 deployment: prev_dep,
@@ -454,7 +461,7 @@ impl Replicas {
                      with it"
                 );
                 abandon.cancel();
-                restore_serving().await;
+                restore_serving(Vec::new()).await;
                 return;
             }
         };
@@ -474,7 +481,7 @@ impl Replicas {
                 proto::admin::FailureKind::PrepareFailed,
                 reason,
             ));
-            restore_serving().await;
+            restore_serving(Vec::new()).await;
             return;
         }
 
@@ -493,7 +500,7 @@ impl Replicas {
                         relaunch.failed("the update ended before it was started".to_owned(), now_ns)
                     });
                 }
-                restore_serving().await;
+                restore_serving(Vec::new()).await;
                 return;
             }
             // A target lost on the way to serving starts again in its place before any request
@@ -642,10 +649,17 @@ impl Replicas {
 
         // The update goes back to the previous epoch: the moved replicas serve their previous
         // configuration again, every replica the update moved routing to the engines
-        // `serving_again` names (each moved replica's engine before the update, or the world a
-        // rollback started in its place), and the targets that served beside them retire.
-        let go_back = |routed: &[Arc<Replica>], serving_again: &[Option<Arc<EngineClient>>]| {
-            for (replica, (_, args)) in previous.iter().zip(&before) {
+        // `serving_again` names (each moved replica's engine before the update, the world a
+        // rollback started in its place, or the target that keeps serving it), and the targets
+        // that served beside them retire. A replica `on_target` names stays on the target epoch,
+        // with the target's configuration.
+        let go_back = |routed: &[Arc<Replica>],
+                       serving_again: &[Option<Arc<EngineClient>>],
+                       on_target: &[bool]| {
+            for ((replica, (_, args)), kept) in previous.iter().zip(&before).zip(on_target) {
+                if *kept {
+                    continue;
+                }
                 replica.replace_served(args.clone());
                 replica.set_config(config_before.clone());
             }
@@ -665,6 +679,11 @@ impl Replicas {
         let mut serving_again: Vec<Option<Arc<EngineClient>>> =
             before.iter().map(|(client, _)| client.clone()).collect();
         let mut relaunched: Vec<Option<Result<Vec<u64>, String>>> = vec![None; previous.len()];
+        // The moved replicas whose previous engine did not start again, by index: those the
+        // update keeps on the target epoch, served by their targets, and those it left serving
+        // nothing, whose engine starts again outside the update.
+        let mut on_target = vec![false; previous.len()];
+        let mut recovering = vec![false; previous.len()];
         let mut returned = false;
         let mut phase = updater.phase_of(number);
         while phase.is_some_and(|phase| !phase.ended()) {
@@ -776,14 +795,17 @@ impl Replicas {
                             Err(error) => {
                                 let reason =
                                     format!("the previous epoch did not start again: {error:#}");
-                                tracing::error!(%reason, "no engine serves the replica's requests");
+                                tracing::error!(%reason, "the replica's previous engine is lost");
                                 serving_again[index] = None;
-                                replica.close_hold(reason.clone());
                                 Err(reason)
                             }
                         });
                     }
+                    // The target engines that still serve the replica, which the update may keep
+                    // serving it when its previous world did not start again.
+                    let serving_targets = clients.get(index).map(|client| launches(client));
                     let stopped = before[index].0.as_deref().map(launches).unwrap_or_default();
+                    let mut kept = false;
                     for relaunch in relaunches {
                         // The world starts again rank for rank: the engine of the stopped
                         // world's rank is the new world's of the same place.
@@ -794,15 +816,58 @@ impl Replicas {
                             Some(Ok(launched)) => place
                                 .and_then(|place| launched.get(place).copied())
                                 .ok_or_else(|| {
-                                    "the started world has no engine in its place".to_owned()
+                                    (
+                                        "the started world has no engine in its place".to_owned(),
+                                        None,
+                                    )
                                 }),
-                            Some(Err(reason)) => Err(reason.clone()),
-                            None => Err("the world did not start".to_owned()),
+                            Some(Err(reason)) => Err((reason.clone(), serving_targets.clone())),
+                            None => Err(("the world did not start".to_owned(), None)),
                         };
-                        updater.done(|now_ns| match outcome {
-                            Ok(launch) => relaunch.started(launch, now_ns),
-                            Err(reason) => relaunch.failed(reason, now_ns),
-                        });
+                        match outcome {
+                            Ok(launch) => updater.done(|now_ns| relaunch.started(launch, now_ns)),
+                            Err((reason, Some(targets))) => {
+                                kept |= updater.relaunch_failed(relaunch, reason, targets);
+                            }
+                            Err((reason, None)) => {
+                                updater.done(|now_ns| relaunch.failed(reason, now_ns));
+                            }
+                        }
+                    }
+                    if !matches!(relaunched[index], Some(Err(_)))
+                        || on_target[index]
+                        || recovering[index]
+                    {
+                        continue;
+                    }
+                    let replica = &previous[index];
+                    if kept {
+                        // The replica stays on the target epoch: it serves the target's
+                        // arguments and configuration, routes to the target's world (`go_back`)
+                        // and watches it as its engine, which with a part share only the
+                        // target's own replica did.
+                        let client = Arc::clone(&clients[index]);
+                        replica.set_served(targets[index].0.clone());
+                        replica.set_config(config.clone());
+                        if routed.is_empty() {
+                            tokio::spawn(Arc::clone(replica).watch_engine(Arc::downgrade(&client)));
+                        }
+                        serving_again[index] = Some(client);
+                        on_target[index] = true;
+                        warn!(
+                            epoch,
+                            replica = replica.ordinal(),
+                            "the replica's previous engine did not start again; it stays on the \
+                             target epoch"
+                        );
+                    } else {
+                        // Nothing of the update serves the replica: its requests wait in its hold
+                        // while its previous epoch's engine starts again, and keep waiting should
+                        // that start fail too.
+                        replica.replace_served(before[index].1.clone());
+                        replica.set_config(config_before.clone());
+                        replica.relaunch_lost();
+                        recovering[index] = true;
                     }
                 }
                 returned = false;
@@ -811,7 +876,7 @@ impl Replicas {
             }
             if !returned && *served.borrow_and_update() < epoch {
                 returned = true;
-                go_back(&routed, &serving_again);
+                go_back(&routed, &serving_again, &on_target);
                 warn!(
                     epoch,
                     "the update returns the deployment to the previous epoch"
@@ -873,10 +938,16 @@ impl Replicas {
             retire_beside(&beside, &routed);
         }
         if phase != Some(Phase::Committed) && !returned {
-            go_back(&routed, &serving_again);
+            go_back(&routed, &serving_again, &on_target);
         }
         if phase != Some(Phase::Committed) {
-            restore_serving().await;
+            let kept = previous
+                .iter()
+                .zip(&on_target)
+                .filter(|(_, kept)| **kept)
+                .map(|(replica, _)| Arc::clone(replica))
+                .collect();
+            restore_serving(kept).await;
         }
         let active = self.list();
         for replica in previous.iter().chain(&routed) {

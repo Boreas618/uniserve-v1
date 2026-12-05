@@ -238,17 +238,19 @@ LEMMA EndsOfStarted ==
   <1>0. \A ok, o : \A v \in IfEnd(ok, o, env) : v.o.k = o
     BY DEF IfEnd, End, Outcome
   <1>1. CASE m.k = "relaunch"
+    <2>0. Unstarted(m.launch).k = "failed"
+      BY DEF Unstarted
     <2>1. CASE m.launch \in DOMAIN Relaunch /\ env.eng[Relaunch[m.launch]].life = "absent"
       <3>1. e \in {End(Started(Relaunch[m.launch]), [env EXCEPT !.eng[Relaunch[m.launch]].life = "serving"])}
-                  \cup IfEnd([k |-> "relaunch", launch |-> m.launch] \in Refusals, "failed", env)
+                  \cup {End(Unstarted(m.launch), env)}
         BY <1>1, <2>1 DEF EndsOf
       <3> QED
-        BY <1>0, <1>1, <2>1, <3>1 DEF End, Started
+        BY <1>1, <2>0, <2>1, <3>1 DEF End, Started
     <2>2. CASE ~(m.launch \in DOMAIN Relaunch /\ env.eng[Relaunch[m.launch]].life = "absent")
-      <3>1. e \in IfEnd(TRUE, "failed", env)
+      <3>1. e \in {End(Unstarted(m.launch), env)}
         BY <1>1, <2>2 DEF EndsOf
       <3> QED
-        BY <1>0, <3>1
+        BY <2>0, <3>1 DEF End
     <2> QED
       BY <2>1, <2>2
   <1>2. CASE m.k = "restart"

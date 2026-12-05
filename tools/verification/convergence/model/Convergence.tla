@@ -268,8 +268,12 @@ DaemonActsOn(input, xs) ==
                         THEN [w \in Worlds |-> rolledGens[w] \cup
                                 {d.u.nodes[i].gen : i \in {j \in DOMAIN d.u.nodes : d.u.nodes[j].launch = w}}]
                         ELSE rolledGens
+       \* A target that keeps serving a replica the rollback could not return is not rolled back.
+       \* The update kept it before the input that ends the rollback: a rollback that keeps a
+       \* target ends only through its claims, which keep the target's scopes on every host and
+       \* end once the Storage Server answered them, in a later input.
        /\ rolled' = IF ended /\ d.u.form = "epoch"
-                    THEN rolled \cup {d.u.targets[j].launch : j \in DOMAIN d.u.targets}
+                    THEN rolled \cup ({d.u.targets[j].launch : j \in DOMAIN d.u.targets} \ d.u.tstaying)
                     ELSE rolled
 
 DaemonActs(input, xs) == DaemonActsOn(input, xs)
@@ -410,8 +414,15 @@ Restarted(env, l) ==
 \* the requests it holds end and it serves nothing more; a process already ended stays so.
 Revoke(env, l) == EndRequests([env EXCEPT !.eng[l].life = IF @ \in Living THEN "revoked" ELSE @], l)
 
-Outcome(k) == [k |-> k, launch |-> 0]
-Started(l) == [k |-> "started", launch |-> l]
+\* Every outcome names a launch, the one an engine started at or 0, and the targets that still
+\* serve the replica of an engine that did not start again (`beside`), or none.
+Outcome(k) == [k |-> k, launch |-> 0, beside |-> {}]
+Started(l) == [k |-> "started", launch |-> l, beside |-> {}]
+\* The previous engine `l` a rollback asked to start again did not start: the leader names the
+\* target engines of its replica (`Relaunch::failed_beside`), which the daemon keeps serving it only
+\* while they are live targets of the update (`ServeOn`).
+ReplicaTargets(l) == {t \in Launches : Info[t].kind = "target" /\ Info[t].replica = Info[l].replica}
+Unstarted(l) == [k |-> "failed", launch |-> 0, beside |-> ReplicaTargets(l)]
 End(o, env) == [o |-> o, env |-> env]
 \* The end `o` with nothing changed, when `allowed`.
 IfEnd(allowed, o, env) == IF allowed THEN {End(Outcome(o), env)} ELSE {}
@@ -448,8 +459,9 @@ EndsOf(m, env) ==
          [] m.k = "relaunch" ->
               IF m.launch \in DOMAIN Relaunch /\ env.eng[Relaunch[m.launch]].life = "absent"
               THEN {End(Started(Relaunch[m.launch]), [env EXCEPT !.eng[Relaunch[m.launch]].life = "serving"])}
-                   \cup IfEnd([k |-> "relaunch", launch |-> m.launch] \in Refusals, "failed", env)
-              ELSE IfEnd(TRUE, "failed", env)
+                   \cup (IF [k |-> "relaunch", launch |-> m.launch] \in Refusals
+                         THEN {End(Unstarted(m.launch), env)} ELSE {})
+              ELSE {End(Unstarted(m.launch), env)}
          [] m.k = "ask_room" ->
               IfEnd(TRUE, "done", env) \cup IfEnd([k |-> "room", launch |-> m.launch] \in Refusals, "failed", env)
          [] m.k = "program" ->
@@ -669,10 +681,11 @@ GoesBack(w) ==
     /\ UNCHANGED <<daemonVars, cmds, hellos, exits, effectVars, pos, graph, installed, released, switching,
                    ran, misrun, rolledAt, rolledGens, blockVars>>
 
+\* An engine reports a fault: a wrong value it computed (`incorrect`), or any other.
 Fault(l) ==
     /\ Alive(l) /\ faults > 0
     /\ faults' = faults - 1
-    /\ Report(l, [k |-> "fault"])
+    /\ \E k \in {"fault", "incorrect"} : Report(l, [k |-> k])
     /\ UNCHANGED <<daemonVars, cmds, hellos, exits, eng, effectVars, batchVars, blockVars>>
 
 \* A process is lost; its node reports the exit.
