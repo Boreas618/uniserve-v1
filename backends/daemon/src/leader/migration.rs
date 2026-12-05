@@ -82,12 +82,15 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::Instant;
 
+use proto::replay::{ReplayKind, ReplayRow};
 use proto::request::{
     CachePolicy, CacheResume, Event, GenerationRequest, Lend, MigrationCause, Request, RequestId,
     wire,
 };
 use serde::{Deserialize, Serialize};
 
+use super::replay_buffer::ReplayBuffer;
+use super::wal::WriteAheadLog;
 use crate::engine::client::{EventStream, StateSeeds, StreamCancelCause, SubmitError};
 use crate::engine::hold::RequestHold;
 
@@ -128,6 +131,14 @@ pub struct Migrator {
     /// Migrations caused by losses or failed transfers a request survives, updated in place when
     /// `migration_config.max_migrations` changes (`Effect::Step`).
     max_migrations: AtomicU32,
+    /// Optional host-RAM write-ahead log shared across the deployment's leader.
+    wal: Option<Arc<WriteAheadLog>>,
+    /// Optional pure host-RAM replay ring buffer recording real traffic for `Sanitizer`.
+    replay_buffer: Option<Arc<ReplayBuffer>>,
+    /// KV block size in tokens for WAL block-boundary tracking.
+    block_size: AtomicU32,
+    /// Periodic recurrent-state checkpoint interval in tokens for WAL checkpoint tracking.
+    checkpoint_interval: AtomicU32,
 }
 
 impl Migrator {
@@ -143,7 +154,34 @@ impl Migrator {
             hold,
             routes,
             max_migrations: AtomicU32::new(max_migrations),
+            wal: None,
+            replay_buffer: None,
+            block_size: AtomicU32::new(proto::config::DEFAULT_BLOCK_SIZE),
+            checkpoint_interval: AtomicU32::new(proto::config::DEFAULT_CHECKPOINT_INTERVAL.get()),
         }
+    }
+
+    /// Attaches the leader's host-RAM [`WriteAheadLog`], [`ReplayBuffer`], and KV boundary
+    /// sizing to this migrator.
+    pub(crate) fn with_wal_and_replay(
+        mut self,
+        wal: Arc<WriteAheadLog>,
+        replay_buffer: Arc<ReplayBuffer>,
+        block_size: u32,
+        checkpoint_interval: u32,
+    ) -> Self {
+        self.wal = Some(wal);
+        self.replay_buffer = Some(replay_buffer);
+        self.block_size.store(block_size.max(1), Ordering::Relaxed);
+        self.checkpoint_interval
+            .store(checkpoint_interval.max(1), Ordering::Relaxed);
+        self
+    }
+
+    /// Updates the step-reloaded checkpoint interval tracked in newly opened WAL entries.
+    pub(crate) fn set_checkpoint_interval(&self, checkpoint_interval: u32) {
+        self.checkpoint_interval
+            .store(checkpoint_interval.max(1), Ordering::Relaxed);
     }
 
     /// Updates the migration limit applied to newly submitted requests from the next request on.
@@ -176,6 +214,16 @@ impl Migrator {
         }
         let record = request.clone();
         let (stream, scheduler) = self.hold.submit(request, scheduler).await?;
+        let wal_id = stream.id();
+        if let (Some(wal), Request::Generation(generation)) = (&self.wal, &record) {
+            wal.open_request(
+                wal_id,
+                generation.prompt_token_ids.clone(),
+                generation.generated_token_ids.clone(),
+                self.block_size.load(Ordering::Relaxed),
+                self.checkpoint_interval.load(Ordering::Relaxed),
+            );
+        }
         let events = RequestEvents {
             stream: Some(stream),
             request: Some(record),
@@ -192,6 +240,10 @@ impl Migrator {
             repeated_positions: 0,
             migrated_at: None,
             open: true,
+            wal_id,
+            wal: self.wal.clone(),
+            replay_buffer: self.replay_buffer.clone(),
+            prefill_recorded: false,
         };
         Ok((events, scheduler))
     }
@@ -461,6 +513,14 @@ pub struct RequestEvents {
     migrated_at: Option<Instant>,
     /// Whether the request may still be cancelled.
     open: bool,
+    /// Stable request key used in [`WriteAheadLog`] and [`ReplayBuffer`].
+    wal_id: RequestId,
+    /// Host-RAM write-ahead log shared with the leader daemon, if attached.
+    wal: Option<Arc<WriteAheadLog>>,
+    /// Host-RAM replay ring buffer shared with the leader daemon, if attached.
+    replay_buffer: Option<Arc<ReplayBuffer>>,
+    /// Whether this request's initial real prefill step has been recorded into [`Self::replay_buffer`].
+    prefill_recorded: bool,
 }
 
 impl Migrator {
@@ -494,6 +554,23 @@ impl Migrator {
             );
         }
         let scheduled = continuity.scheduled.unwrap_or(consumed > 0);
+        let wal_id = stream
+            .as_ref()
+            .map(EventStream::id)
+            .or_else(|| record.as_ref().map(Request::request_id))
+            .unwrap_or(RequestId(0));
+        if let (Some(wal), Some(Request::Generation(generation))) = (&self.wal, &record) {
+            wal.open_request(
+                wal_id,
+                generation.prompt_token_ids.clone(),
+                generation.generated_token_ids.clone(),
+                self.block_size.load(Ordering::Relaxed),
+                self.checkpoint_interval.load(Ordering::Relaxed),
+            );
+            if num_computed_tokens > 0 {
+                wal.record_commit(wal_id, num_computed_tokens);
+            }
+        }
         Ok(RequestEvents {
             stream,
             hold: record.as_ref().map(|_| Arc::clone(&self.hold)),
@@ -511,15 +588,34 @@ impl Migrator {
                 .unwrap_or(usize::MAX),
             migrated_at: None,
             open: true,
+            wal_id,
+            wal: self.wal.clone(),
+            replay_buffer: self.replay_buffer.clone(),
+            prefill_recorded: consumed > 0,
         })
     }
 }
 
 impl RequestEvents {
+    /// Checks whether soft-fault rollback (`emitted_cursor` crossed) or a hard GPU fault
+    /// terminated this stream in [`WriteAheadLog`]; when so, closes the stream and returns the
+    /// terminal `Event::Error` cleanly without stitching contradictory text.
+    fn take_wal_termination(&mut self) -> Option<Event> {
+        let message = self
+            .wal
+            .as_ref()
+            .and_then(|wal| wal.termination_reason(self.wal_id))?;
+        self.close(StreamCancelCause::DroppedStream);
+        Some(Event::Error { message })
+    }
+
     /// Receives the next event, carrying out any migration on the way;
     /// `None` once the request ended.
     async fn next_event(&mut self) -> Option<Event> {
         loop {
+            if let Some(error) = self.take_wal_termination() {
+                return Some(error);
+            }
             if self.pending.is_some() {
                 match self.carry_out().await {
                     Ok(()) => continue,
@@ -531,6 +627,9 @@ impl RequestEvents {
             };
             match stream.recv().await {
                 Some(event) => {
+                    if let Some(error) = self.take_wal_termination() {
+                        return Some(error);
+                    }
                     if let Some(event) = self.pends(event) {
                         return self.deliver(Some(event));
                     }
@@ -559,6 +658,9 @@ impl RequestEvents {
                 num_computed_tokens,
             } => {
                 self.reach(num_computed_tokens);
+                if let Some(wal) = &self.wal {
+                    wal.record_commit(self.wal_id, num_computed_tokens);
+                }
                 None
             }
             event => self.unrepeated(event),
@@ -619,7 +721,11 @@ impl RequestEvents {
         match event {
             Event::Scheduled { cached_tokens, .. } => {
                 self.scheduled = true;
-                self.reach(u32::try_from(*cached_tokens).unwrap_or(u32::MAX));
+                let cached = u32::try_from(*cached_tokens).unwrap_or(u32::MAX);
+                self.reach(cached);
+                if let Some(wal) = &self.wal {
+                    wal.record_scheduled(self.wal_id, cached);
+                }
             }
             Event::PromptLogprobs { positions } => self.prompt_positions += positions.len(),
             Event::TextToken { id, .. } => self.keep(&[*id]),
@@ -638,7 +744,49 @@ impl RequestEvents {
             );
         }
         if let Some(Request::Generation(request)) = &mut self.request {
+            if let Some(replay) = &self.replay_buffer {
+                let has_multimodal = !request.multimodal_inputs.images.is_empty();
+                let seed = request.sampling.seed;
+                if !self.prefill_recorded && !request.prompt_token_ids.is_empty() {
+                    self.prefill_recorded = true;
+                    replay.record_request_step(ReplayRow {
+                        request_id: self.wal_id.0,
+                        prefix_tokens: Vec::new(),
+                        step_tokens: request.prompt_token_ids.clone(),
+                        followup_tokens: Vec::new(),
+                        seed,
+                        kind: ReplayKind::Prefill,
+                        has_multimodal,
+                    });
+                }
+                if let Some(&prev) = request.generated_token_ids.last() {
+                    let prior_gen = &request.generated_token_ids
+                        [..request.generated_token_ids.len().saturating_sub(1)];
+                    let mut prefix = Vec::with_capacity(
+                        request
+                            .prompt_token_ids
+                            .len()
+                            .saturating_add(prior_gen.len()),
+                    );
+                    prefix.extend_from_slice(&request.prompt_token_ids);
+                    prefix.extend_from_slice(prior_gen);
+                    replay.record_request_step(ReplayRow {
+                        request_id: self.wal_id.0,
+                        prefix_tokens: prefix,
+                        step_tokens: vec![prev],
+                        followup_tokens: Vec::new(),
+                        seed,
+                        kind: ReplayKind::Decode,
+                        has_multimodal,
+                    });
+                }
+            }
             request.generated_token_ids.extend_from_slice(ids);
+            if let Some(wal) = &self.wal {
+                for &id in ids {
+                    wal.record_token(self.wal_id, id, true);
+                }
+            }
             // A committed token's every position before it is computed.
             let context = request.prompt_token_ids.len() + request.generated_token_ids.len();
             let position = u32::try_from(context.saturating_sub(1)).unwrap_or(u32::MAX);
@@ -659,6 +807,9 @@ impl RequestEvents {
         self.open = false;
         self.request = None;
         self.pending = None;
+        if let Some(wal) = &self.wal {
+            wal.finish_request(self.wal_id);
+        }
         if let Some(stream) = &mut self.stream {
             stream.cancel_at_consumed_prefix(cause);
         }
@@ -818,6 +969,17 @@ impl RequestEvents {
     fn finish(&mut self) {
         self.open = false;
         self.request = None;
+        if let Some(wal) = &self.wal {
+            wal.finish_request(self.wal_id);
+        }
+    }
+}
+
+impl Drop for RequestEvents {
+    fn drop(&mut self) {
+        if let Some(wal) = &self.wal {
+            wal.finish_request(self.wal_id);
+        }
     }
 }
 
@@ -825,6 +987,9 @@ impl RequestEvents {
     /// Polls for the next event, migration boundary, or stream end.
     pub fn poll_step(&mut self, cx: &mut Context<'_>) -> Poll<Step> {
         loop {
+            if let Some(error) = self.take_wal_termination() {
+                return Poll::Ready(Step::Event(error));
+            }
             if self.pending.is_some() {
                 return Poll::Ready(Step::Migrate);
             }
@@ -834,6 +999,9 @@ impl RequestEvents {
             };
             match ready!(stream.poll_recv(cx)) {
                 Some(event) => {
+                    if let Some(error) = self.take_wal_termination() {
+                        return Poll::Ready(Step::Event(error));
+                    }
                     if let Some(event) = self.pends(event) {
                         self.observe(&event);
                         return Poll::Ready(Step::Event(event));
@@ -862,6 +1030,9 @@ impl RequestEvents {
     /// [`Self::recv`] drives the migration cleanly.
     pub fn same_step(&mut self) -> Option<Event> {
         loop {
+            if let Some(error) = self.take_wal_termination() {
+                return Some(error);
+            }
             if self.pending.is_some() {
                 return None;
             }
@@ -1973,5 +2144,79 @@ mod tests {
                 .map(|resume| resume.num_computed_tokens),
             Some(9)
         );
+    }
+
+    /// A stream wired to `WriteAheadLog` and `ReplayBuffer` records real prefill/decode batches
+    /// and cleanly terminates with `Event::Error` on soft-fault rollback when trial tokens already
+    /// crossed `emitted_cursor` instead of stitching contradictory text.
+    #[tokio::test]
+    async fn wal_terminates_stream_whose_trial_tokens_crossed_emitted_cursor_and_records_replay() {
+        let wal = Arc::new(WriteAheadLog::new());
+        let replay = Arc::new(ReplayBuffer::default());
+        let (engine, _script) = scripted_client(1, |_| {
+            vec![
+                Event::Scheduled {
+                    queued_at: 0.0,
+                    scheduled_at: 0.0,
+                    cached_tokens: 0,
+                },
+                Event::TextToken {
+                    id: 101,
+                    logprob: None,
+                },
+                Event::TextToken {
+                    id: 102,
+                    logprob: None,
+                },
+                Event::TextToken {
+                    id: 103,
+                    logprob: None,
+                },
+            ]
+        });
+        let engine = Arc::new(engine);
+        let hold = Arc::new(RequestHold::new());
+        hold.set_target(HoldTarget::Engine(Arc::clone(&engine)));
+        let migrator = Migrator::new(Arc::clone(&hold), 0, None).with_wal_and_replay(
+            Arc::clone(&wal),
+            Arc::clone(&replay),
+            64,
+            64,
+        );
+
+        let (mut events, _) = migrator
+            .submit(Request::Generation(Box::new(request(4))), None, None)
+            .await
+            .unwrap();
+
+        // Consume Scheduled + first clean token before trial.
+        assert!(matches!(events.recv().await, Some(Event::Scheduled { .. })));
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::TextToken { id: 101, .. })
+        ));
+        assert_eq!(wal.active_count(), 1);
+
+        // Enter Trial generation 9 and deliver a trial-tainted token past emitted_cursor.
+        wal.enter_trial(9);
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::TextToken { id: 102, .. })
+        ));
+
+        // Real prefill + decode rows were recorded into ReplayBuffer.
+        let batches = replay.snapshot(&proto::replay::ReplayFilter::default());
+        assert!(!batches.is_empty(), "real traffic populated ReplayBuffer");
+
+        // Soft-fault rollback detects emitted trial token and terminates stream cleanly.
+        let plan = wal.plan_soft_fault_recovery("trial NaN");
+        assert_eq!(plan.terminated_count(), 1);
+        match events.recv().await {
+            Some(Event::Error { message }) => {
+                assert!(message.contains("emitted past cursor"), "{message}");
+            }
+            other => panic!("expected clean WAL termination Event::Error, got {other:?}"),
+        }
+        assert_eq!(wal.active_count(), 0);
     }
 }

@@ -10,10 +10,12 @@ pub mod experts;
 pub(crate) mod jobs;
 pub mod migration;
 pub(crate) mod prepare;
+pub mod replay_buffer;
 pub(crate) mod replica;
 pub(crate) mod replicas;
 pub(crate) mod series;
 pub mod standby;
+pub mod wal;
 /// Makes `served` name `name`, logging the name it replaces.
 fn rename(served: &std::sync::Mutex<Arc<str>>, name: Arc<str>) {
     let former = std::mem::replace(&mut *service::lock(served), Arc::clone(&name));
@@ -80,6 +82,11 @@ pub struct Leader {
     jobs: Arc<jobs::Jobs>,
     /// The recovery in flight whose starts take room from the closed epochs' storage.
     recovery_room: updates::RecoveryRooms,
+    /// Pure host-RAM authoritative request WAL surviving soft rollbacks and hard GPU faults.
+    wal: Arc<wal::WriteAheadLog>,
+    /// Pure host-RAM real-batch replay ring consumed by `Sanitizer` (strictly real batches, no
+    /// synthetic fallback).
+    replay_buffer: Arc<replay_buffer::ReplayBuffer>,
 }
 
 impl Leader {
@@ -599,6 +606,8 @@ impl Leader {
             served_model_name: Some(served_model_name.clone()),
             ..options.clone()
         };
+        let wal = Arc::new(wal::WriteAheadLog::new());
+        let replay_buffer = Arc::new(replay_buffer::ReplayBuffer::default());
         let replicas = Replicas::new_optional(
             clients,
             &replica_options,
@@ -606,6 +615,8 @@ impl Leader {
             recorder.clone(),
             &updates,
             Arc::clone(&epochs),
+            Arc::clone(&wal),
+            Arc::clone(&replay_buffer),
         );
         Ok(Self {
             served_model_name: Arc::new(std::sync::Mutex::new(Arc::from(served_model_name))),
@@ -617,6 +628,8 @@ impl Leader {
             _stats_logger: stats_logger,
             jobs: Arc::default(),
             recovery_room: updates::RecoveryRooms::default(),
+            wal,
+            replay_buffer,
         })
     }
 
@@ -628,6 +641,18 @@ impl Leader {
     /// The records of the deployment's background requests.
     pub(crate) fn jobs(&self) -> &Arc<jobs::Jobs> {
         &self.jobs
+    }
+
+    /// Pure host-RAM write-ahead log tracking in-flight request commit boundaries and
+    /// `emitted_cursor` visibility.
+    pub fn wal(&self) -> &Arc<wal::WriteAheadLog> {
+        &self.wal
+    }
+
+    /// Pure host-RAM replay ring buffer recording recent real prefill/decode batches for
+    /// `Sanitizer`.
+    pub fn replay_buffer(&self) -> &Arc<replay_buffer::ReplayBuffer> {
+        &self.replay_buffer
     }
 
     /// What the base serves the deployment's handlers as its capabilities, as JSON

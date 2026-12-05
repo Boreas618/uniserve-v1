@@ -19,7 +19,9 @@ use tracing::{debug, info, warn};
 
 use super::migration::{Continuity, Migrator, Next, RequestEvents, Router};
 use super::prepare::stats_sink;
+use super::replay_buffer::ReplayBuffer;
 use super::standby::{Action, MainProcess, StandbyOptions, StandbyRoom, Standbys, Storage, rooms};
+use super::wal::{self, WriteAheadLog};
 use crate::config::Config;
 use crate::engine::client::{
     EngineClient, EngineOp, EngineReply, EngineState, Program, StateSeeds, SubmitError,
@@ -213,6 +215,8 @@ pub(crate) struct Replica {
     /// The engine was lost, its end proven, while launches were held: the image the rollback
     /// executes again starts it, or this one once its launches are released.
     relaunch: AtomicBool,
+    /// Host-RAM write-ahead log shared across the leader daemon's replicas.
+    pub(super) wal: Arc<WriteAheadLog>,
 }
 
 /// How long a replica's engine may take a program: building the target's modules compiles them.
@@ -279,7 +283,7 @@ impl Replica {
     /// closed so a subsequent live update can recover the replica in place.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the replica's options, engine client, observer, recorder, ordinal, epoch table, updater, adapters and the deployment's routing"
+        reason = "the replica's options, engine client, observer, recorder, ordinal, epoch table, updater, adapters, WAL, replay buffer and the deployment's routing"
     )]
     pub(crate) fn new_optional(
         options: &Config,
@@ -291,6 +295,8 @@ impl Replica {
         updates: std::sync::Weak<crate::updates::Updater>,
         adapters: Arc<std::sync::Mutex<BTreeMap<String, Adapter>>>,
         routes: std::sync::Weak<dyn Router>,
+        wal: Arc<WriteAheadLog>,
+        replay_buffer: Arc<ReplayBuffer>,
     ) -> Arc<Self> {
         let hold = Arc::new(RequestHold::new());
         let replica = Arc::new(Self {
@@ -301,6 +307,12 @@ impl Replica {
                 Arc::clone(&hold),
                 options.migration_config.max_migrations,
                 Some(routes),
+            )
+            .with_wal_and_replay(
+                Arc::clone(&wal),
+                replay_buffer,
+                options.kv_cache_config.block_tokens(),
+                options.kv_cache_config.checkpoint_interval.get(),
             ),
             hold: Arc::clone(&hold),
             control: std::sync::OnceLock::new(),
@@ -319,6 +331,7 @@ impl Replica {
             following: AtomicBool::new(false),
             launches_held: AtomicBool::new(false),
             relaunch: AtomicBool::new(false),
+            wal,
         });
         match client {
             Some(client) => hold.set_target(HoldTarget::Engine(client)),
@@ -337,6 +350,11 @@ impl Replica {
     /// Updates the live per-request migration ceiling applied by this replica's migrator.
     pub(super) fn set_max_migrations(&self, max_migrations: u32) {
         self.migrator.set_max_migrations(max_migrations);
+    }
+
+    /// Updates the step-reloaded recurrent-state checkpoint interval tracked by the WAL.
+    pub(super) fn set_checkpoint_interval(&self, checkpoint_interval: u32) {
+        self.migrator.set_checkpoint_interval(checkpoint_interval);
     }
 
     /// Retains at least `span` of scheduler reports on this replica's observer.
@@ -1610,6 +1628,15 @@ impl Replica {
             if self.following.load(Ordering::SeqCst) {
                 tracing::info!(%reason, "the engine ended under an epoch update, which owns it");
                 return;
+            }
+            if wal::is_hard_gpu_fault(&reason) {
+                let plan = self.wal.plan_hard_fault_recovery(&reason);
+                tracing::error!(
+                    %reason,
+                    terminated_streams = plan.terminated_requests.len(),
+                    reimport_immutable = plan.reimport_immutable_from_storage_server,
+                    "hard GPU fault detected: terminated in-flight streams and respawning kept worker for zero-copy ImmutableArena re-import"
+                );
             }
             let ended = lost_client.terminate().await;
             drop(lost_client);

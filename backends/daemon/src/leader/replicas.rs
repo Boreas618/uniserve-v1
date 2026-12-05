@@ -13,7 +13,9 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use super::migration::{Router, Target};
+use super::replay_buffer::ReplayBuffer;
 use super::replica::{Adapter, AdapterSelection, Replica, Slot};
+use super::wal::WriteAheadLog;
 use crate::config::Config;
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, EngineState, SubmitError};
 use crate::engine::hold::HoldChanges;
@@ -155,6 +157,10 @@ pub(crate) struct Replicas {
     /// The part share of the epoch update in flight, while its targets serve beside the replicas
     /// they replace ([`Split`]).
     split: std::sync::Mutex<Option<Split>>,
+    /// Pure host-RAM write-ahead log shared across all replicas of this leader.
+    wal: Arc<WriteAheadLog>,
+    /// Pure host-RAM real-batch replay buffer shared across all replicas of this leader.
+    replay_buffer: Arc<ReplayBuffer>,
 }
 
 /// The two sides of an epoch update whose targets take a part of the new requests
@@ -191,6 +197,10 @@ impl Split {
 impl Replicas {
     /// Builds the shared replica registry over optional initial engine clients (`None` for a
     /// closed/lost replica handed across daemon exec so an incoming update can recover it).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "initial clients, options, observer, recorder, updater, epochs, WAL and replay buffer"
+    )]
     pub(super) fn new_optional(
         clients: Vec<Option<Arc<EngineClient>>>,
         options: &Config,
@@ -198,6 +208,8 @@ impl Replicas {
         recorder: Recorder,
         updates: &Arc<crate::updates::Updater>,
         epochs: Arc<Epochs>,
+        wal: Arc<WriteAheadLog>,
+        replay_buffer: Arc<ReplayBuffer>,
     ) -> Arc<Self> {
         let adapters = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
         let updates = Arc::downgrade(updates);
@@ -218,6 +230,8 @@ impl Replicas {
                         std::sync::Weak::clone(&updates),
                         Arc::clone(&adapters),
                         std::sync::Weak::clone(routes) as std::sync::Weak<dyn Router>,
+                        Arc::clone(&wal),
+                        Arc::clone(&replay_buffer),
                     )
                 })
                 .collect();
@@ -230,6 +244,8 @@ impl Replicas {
                 held: AtomicUsize::new(0),
                 waiters: AtomicU64::new(1),
                 split: std::sync::Mutex::new(None),
+                wal,
+                replay_buffer,
             }
         });
         for replica in replicas.list() {
@@ -287,6 +303,8 @@ impl Replicas {
             std::sync::Weak::clone(&self.updates),
             Arc::clone(&self.adapters),
             Arc::downgrade(self) as std::sync::Weak<dyn Router>,
+            Arc::clone(&self.wal),
+            Arc::clone(&self.replay_buffer),
         )
     }
 
