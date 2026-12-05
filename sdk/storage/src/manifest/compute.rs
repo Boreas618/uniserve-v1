@@ -867,7 +867,7 @@ impl<'c, 'r> Draft<'c, 'r> {
         }
         let regions_seconds = matching.elapsed().as_secs_f64();
         let dividing = Instant::now();
-        let (links, transfer) = self.choose_sources()?;
+        let (links, transfer, bound) = self.choose_sources()?;
         let sources_seconds = dividing.elapsed().as_secs_f64();
         // The copies run as one task, whose fixed cost precedes its bandwidth's time.
         let makespan = if links.is_empty() {
@@ -881,6 +881,14 @@ impl<'c, 'r> Draft<'c, 'r> {
         let scheduling = Instant::now();
         let schedule = self.schedule(copies);
         let rounds_seconds = scheduling.elapsed().as_secs_f64();
+        // The copies run in their rounds, one after another, beside the copies that cross no
+        // pair of GPUs: the longer of the division's time and the rounds' time, after the
+        // task's fixed cost.
+        let predicted = if links.is_empty() {
+            0.0
+        } else {
+            self.context.request.task_ns as f64 / 1e9 + transfer.max(schedule.seconds)
+        };
         let stagings = std::mem::take(&mut self.stagings);
         Ok(Manifest {
             request: [0; 32],
@@ -895,6 +903,8 @@ impl<'c, 'r> Draft<'c, 'r> {
             missing: self.missing,
             links,
             makespan,
+            bound,
+            predicted,
             planning: Planning {
                 regions_seconds,
                 sources_seconds,
@@ -1446,7 +1456,7 @@ impl<'c, 'r> Draft<'c, 'r> {
     /// and each link's share takes the demand's blocks in order, cutting a block at the row where
     /// the share ends ([`Draft::apportion`]). A block one source holds, or one whose reading
     /// would cross several links even cut to one element, takes its first source.
-    fn choose_sources(&mut self) -> Result<(Vec<LinkLoad>, f64)> {
+    fn choose_sources(&mut self) -> Result<(Vec<LinkLoad>, f64, f64)> {
         self.reachable()?;
         let gathers = self.gather();
         self.refine()?;
@@ -1525,7 +1535,7 @@ impl<'c, 'r> Draft<'c, 'r> {
                     .collect(),
             });
         }
-        let division = self.context.rates.divide(&demands)?;
+        let (division, bound) = self.context.rates.divide(&demands)?;
         for ((pairs, members), shares) in classes.iter().zip(&division[fixed.len()..]) {
             let quotas: Vec<(Pair, f64)> =
                 pairs.iter().cloned().zip(shares.iter().copied()).collect();
@@ -1557,7 +1567,7 @@ impl<'c, 'r> Draft<'c, 'r> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok((links, makespan))
+        Ok((links, makespan, bound))
     }
 
     /// Drop every candidate whose reading of its block, or the gather it needs, crosses a link
