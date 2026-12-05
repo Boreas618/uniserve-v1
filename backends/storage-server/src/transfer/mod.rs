@@ -28,15 +28,16 @@
 //!
 //! | Source → destination | Runs on |
 //! | --- | --- |
-//! | one GPU's storage → the same GPU | that GPU's copy engines |
+//! | one GPU's storage → the same GPU | that GPU's shared stream-ordered batched SM copy kernel (`platform::SmCopier`, `pdl: false`) |
 //! | GPU → another GPU of the host | the destination's copy engines, reading over the GPUs' link |
 //! | host → GPU, GPU → host | the GPU's copy engines, with the host storage registered |
 //! | another host's GPU of the NVLink fabric ↔ this host | the local GPU's copy engines (for host storage, those of the GPU nearest the storage's NUMA node with the fastest calibrated link to it), with the fabric handle imported |
 //! | host → host | the CPU |
 //! | another host's GPU or host storage → this host | READs this host's NIXL agent or Transfer Engine posts, through the network adapters, by the transport the span names ([`network`]) |
 //!
-//! No compute kernel runs: copies use copy engines or the network adapters
-//! only, so the epoch executing beside them keeps its compute units. A
+//! Cross-GPU NVLink P2P and host-device transfers stay on hardware copy engines or network
+//! adapters, while intra-GPU D2D batches run on the shared stream-ordered batched SM copy kernel
+//! (`platform::SmCopier`, `pdl: false`) to avoid driver batch-serialization fallback overhead. A
 //! same-GPU read-only mapping instead of a copy is the worker's own (it
 //! maps the storage from the server). A link from another host has a copy thread
 //! of its own at the calibrated rate of copies from another host into its

@@ -86,7 +86,7 @@ use anyhow::Context as _;
 use hlse::kv::Transport;
 use platform::{
     DeviceAllocation, DeviceRange, Event, EventFlags, HostRegistration, Issued, Lease, Nvml,
-    PeerMapping, Pitched, PitchedBatch, PrimaryContext, ShareableHandle, Stream,
+    PeerMapping, Pitched, PitchedBatch, PrimaryContext, ShareableHandle, SmCopier, Stream,
 };
 
 use super::quiet::{self, Measured, Room, Stop, Verdict};
@@ -1151,6 +1151,10 @@ impl Timing {
             ));
         }
 
+        let mut same_device_sm = Some(
+            self.preparing(|| SmCopier::new(first.device))
+                .map_err(Stop::from)?,
+        );
         for (source, destination, stream, to, from) in timed {
             let class = LinkClass::of(&source, &destination).ok_or_else(|| {
                 Error::Calibration(format!(
@@ -1166,11 +1170,19 @@ impl Timing {
                 .find(|measured| measured.link == link)
                 .map(|measured| measured.cost.bytes_per_second)
                 .ok_or_else(|| Error::Calibration(format!("{link:?} was not timed")))?;
+            let mut sm = if class == LinkClass::Within {
+                same_device_sm.take()
+            } else {
+                None
+            };
             let mut rates = Vec::with_capacity(widths.len());
             for &width in widths {
                 let row = usize::try_from(width)
                     .map_err(|_| Error::Calibration(format!("a row of {width} bytes overflows")))?;
-                rates.push((width, self.pitched(stream, &to, &from, row, chunk)?));
+                rates.push((
+                    width,
+                    self.pitched(stream, &to, &from, row, chunk, sm.as_mut())?,
+                ));
             }
             rows.push(RowBandwidth {
                 class,
@@ -1196,42 +1208,65 @@ impl Timing {
         source: &Lease,
         width: usize,
         chunk: Duration,
+        mut sm: Option<&mut SmCopier>,
     ) -> Result<u64, Stop> {
         self.due()?;
         let pitch = 2 * width;
 
         // The most rows both leases hold at the pitch, the last row ending its operand's span; at
-        // most 16384, which keeps a probe of the narrowest rows a fraction of a chunk.
+        // most 16384, and for batched SM copies bounded so all back-to-back sample launches fit
+        // in the descriptor ring without stalling between timing events.
         let lent = usize::try_from(destination.bytes().min(source.bytes())).unwrap_or(usize::MAX);
-        let most = (lent.saturating_sub(width) / pitch + 1).min(16384);
-        let copy = |rows: usize| -> Result<Issued, Stop> {
-            let mut batch = PitchedBatch::new();
-            batch.push(Pitched {
-                destination: destination.clone(),
-                destination_pitch: pitch,
-                destination_layer: rows,
-                source: source.clone(),
-                source_pitch: pitch,
-                source_layer: rows,
-                width,
-                height: rows,
-                depth: 1,
-            })?;
-            Ok(batch.submit(stream)?)
-        };
-
+        let ring_cap = sm.as_ref().map_or(usize::MAX, |copier| {
+            (copier.max_descriptors_per_launch() / (self.method.samples as usize).max(1)).max(1)
+        });
+        let most = (lent.saturating_sub(width) / pitch + 1)
+            .min(16384)
+            .min(ring_cap);
         let flags = EventFlags {
             timing: true,
             ..EventFlags::default()
         };
         let (start, end) = (Event::new(flags), Event::new(flags));
-        // The seconds `copies` copies of `rows` rows take back to back on the stream. The copies'
-        // leases are gathered in one `Issued`, so no point is recorded between the events.
-        let timed = |rows: usize, copies: u32| -> Result<f64, Stop> {
+        // The seconds `copies` copies of `rows` rows take back to back on the stream. Pre-build
+        // the SM batch outside the timing events so the GPU clock does not include host slice
+        // construction, and gather every copy's leases in one `Issued` so no point is recorded
+        // between the events.
+        let mut timed = |rows: usize, copies: u32| -> Result<f64, Stop> {
+            let sm_batch = if sm.is_some() {
+                Some(crate::transfer::threads::sm_copy_batch(
+                    destination.clone(),
+                    source.clone(),
+                    rows as u64,
+                    width as u64,
+                    pitch as u64,
+                    pitch as u64,
+                )?)
+            } else {
+                None
+            };
+            let mut copy = || -> Result<Issued, Stop> {
+                if let (Some(copier), Some(batch)) = (sm.as_deref_mut(), sm_batch.as_ref()) {
+                    return Ok(copier.submit(batch, stream)?);
+                }
+                let mut batch = PitchedBatch::new();
+                batch.push(Pitched {
+                    destination: destination.clone(),
+                    destination_pitch: pitch,
+                    destination_layer: rows,
+                    source: source.clone(),
+                    source_pitch: pitch,
+                    source_layer: rows,
+                    width,
+                    height: rows,
+                    depth: 1,
+                })?;
+                Ok(batch.submit(stream)?)
+            };
             start.record(stream)?;
-            let mut issued = copy(rows)?;
+            let mut issued = copy()?;
             for _ in 1..copies {
-                issued.join(copy(rows)?)?;
+                issued.join(copy()?)?;
             }
             end.record(stream)?;
             end.synchronize()?;

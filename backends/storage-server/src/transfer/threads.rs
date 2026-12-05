@@ -75,7 +75,9 @@ use ::storage::protocol::{
     Throttle,
 };
 use hlse::kv::Transport;
-use platform::{Behind, DeviceId, DeviceRange, Pitched, PitchedBatch, Stream};
+use platform::{
+    Behind, DeviceId, DeviceRange, Pitched, PitchedBatch, SmCopier, SmCopyBatch, Stream,
+};
 
 use super::calibration::{Calibration, Cost, RemotePath, Sizing};
 use super::contexts::{Contexts, Hold};
@@ -1259,7 +1261,38 @@ fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cos
     }
 }
 
-/// Run `thread`'s chunks on the copy engines of `device`, until nothing is
+/// Whether `thread` copies within a single local GPU's HBM (intra-GPU D2D).
+///
+/// On GB200, intra-GPU D2D copies use the shared stream-ordered batched SM copy kernel
+/// (`platform::SmCopier`, `pdl: false`), avoiding `cuMemcpyBatchAsync_v2` driver fallback
+/// serialization overhead; cross-GPU NVLink P2P and host-device paths remain on hardware copy
+/// engines.
+fn is_intra_gpu(thread: &ThreadKey) -> bool {
+    matches!(thread.link.source, LinkEnd::Device { .. })
+        && thread.link.source == thread.link.destination
+        && thread.path.is_none()
+}
+
+/// Builds an [`SmCopyBatch`] for a single contiguous or 2D strided intra-GPU device copy.
+pub(super) fn sm_copy_batch(
+    destination: platform::Lease,
+    source: platform::Lease,
+    rows: u64,
+    row_bytes: u64,
+    destination_pitch: u64,
+    source_pitch: u64,
+) -> platform::Result<SmCopyBatch> {
+    let mut batch = SmCopyBatch::with_capacity(usize::try_from(rows).unwrap_or(0));
+    for row in 0..rows {
+        let dst_row = destination.slice(row * destination_pitch, row_bytes)?;
+        let src_row = source.slice(row * source_pitch, row_bytes)?;
+        batch.push(dst_row, src_row)?;
+    }
+    Ok(batch)
+}
+
+/// Run `thread`'s chunks on `device` (the shared batched SM copy kernel for intra-GPU self-copies;
+/// the copy engines of `device` for cross-GPU NVLink P2P and host-device paths), until nothing is
 /// queued or in flight.
 ///
 /// The thread holds the GPU and makes its stream in the GPU's context. A
@@ -1273,17 +1306,26 @@ fn device_thread(
     device: DeviceId,
     (cost, born): (Cost, Instant),
 ) {
-    // Locals drop in reverse order: the copier's stream, then the hold, which
-    // may release the context. Every chunk in flight completed when `run`
+    let intra_gpu = is_intra_gpu(thread);
+    // Locals drop in reverse order: the copier (its SM copier ring first, then its stream), then
+    // the hold, which may release the context. Every chunk in flight completed when `run`
     // returns.
     let started = contexts.hold(device).and_then(|hold| {
         hold.session()?;
         // A stream kept idle would keep the GPU's context past the session.
         let stream = Stream::transient(device)
             .map_err(|error| format!("creating a stream for transfers on {device}: {error}"))?;
-        Ok((hold, stream))
+        let sm = if intra_gpu {
+            Some(
+                SmCopier::new(device)
+                    .map_err(|error| format!("creating an SM copier on {device}: {error}"))?,
+            )
+        } else {
+            None
+        };
+        Ok((hold, stream, sm))
     });
-    let (_hold, stream) = match started {
+    let (_hold, stream, sm) = match started {
         Ok(started) => started,
         Err(message) => {
             tracing::warn!(message, "a GPU thread cannot copy");
@@ -1292,14 +1334,18 @@ fn device_thread(
         }
     };
     let mut copier = DeviceCopier {
+        sm,
         stream,
         runner: thread.runner,
     };
     run(shared, thread, &mut copier, cost, born);
 }
 
-/// The copy engines of one GPU, on a stream of the copy thread's.
+/// Copies on one GPU, on a stream of the copy thread's: uses the shared batched SM copy kernel
+/// (`SmCopier`) for intra-GPU D2D links and hardware copy engines otherwise.
 struct DeviceCopier {
+    /// Declared before `stream` so its descriptor ring and `Behind` holds drop before the stream.
+    sm: Option<SmCopier>,
     stream: Stream,
     runner: Runner,
 }
@@ -1325,9 +1371,19 @@ impl Copier for DeviceCopier {
                 .lease(self.runner, piece.source_offset, span(piece.source_pitch))?;
 
         // The submitter keeps the source unchanged and the destination unread until the task
-        // ends. Rows at a pitch run as one pitched copy, which goes one layer per call when an
-        // end is host storage (the leases' kinds say which).
-        let submitted = if piece.rows > 1 {
+        // ends. Intra-GPU copies dispatch through the shared stream-ordered batched SM copy kernel
+        // (`pdl: false`); cross-GPU NVLink P2P and host-device copies stay on copy engines.
+        let submitted = if let Some(sm) = &mut self.sm {
+            sm_copy_batch(
+                destination,
+                source,
+                piece.rows,
+                piece.bytes,
+                piece.destination_pitch,
+                piece.source_pitch,
+            )
+            .and_then(|batch| sm.submit(&batch, &self.stream))
+        } else if piece.rows > 1 {
             let mut batch = PitchedBatch::new();
             batch
                 .push(Pitched {
@@ -1763,5 +1819,80 @@ mod tests {
         let t_later = t0 + Duration::from_secs(1);
         assert!(budget.effective_share(t_later, 1.0) > 0.25);
         assert_eq!(budget.halvings, 2);
+    }
+
+    #[test]
+    fn only_local_self_device_links_select_batched_sm_copy() {
+        let g0 = LinkEnd::Device { gpu: [0; 16] };
+        let g1 = LinkEnd::Device { gpu: [1; 16] };
+        let dev = Runner::Device(DeviceId(0));
+
+        // Intra-GPU D2D -> batched SM copy kernel.
+        assert!(is_intra_gpu(&ThreadKey {
+            link: Link {
+                source: g0.clone(),
+                destination: g0.clone(),
+            },
+            runner: dev,
+            path: None,
+        }));
+        // Cross-GPU NVLink P2P -> hardware copy engines.
+        assert!(!is_intra_gpu(&ThreadKey {
+            link: Link {
+                source: g0.clone(),
+                destination: g1,
+            },
+            runner: dev,
+            path: None,
+        }));
+        // H2D / D2H / remote fabric -> hardware copy engines.
+        assert!(!is_intra_gpu(&ThreadKey {
+            link: Link {
+                source: LinkEnd::Host,
+                destination: g0.clone(),
+            },
+            runner: dev,
+            path: None,
+        }));
+        assert!(!is_intra_gpu(&ThreadKey {
+            link: Link {
+                source: g0.clone(),
+                destination: g0,
+            },
+            runner: dev,
+            path: Some(RemotePath::Fabric),
+        }));
+    }
+
+    #[test]
+    fn sm_copy_batch_slices_single_row_and_pitched_rows_to_row_bytes() {
+        let lender = platform::Lender::new();
+        let lease = |base: usize, len: usize| {
+            // SAFETY: synthetic device range used only to verify descriptor address/length slicing
+            // without submitting any GPU copy; `lender` outlives every lease in this test.
+            unsafe { lender.lease_foreign(base as *mut std::ffi::c_void, len) }
+        };
+        let dst = lease(0x1000_0000, 1 << 20);
+        let src = lease(0x2000_0000, 1 << 20);
+
+        // A single-row batch over a larger backing lease must copy only `row_bytes`, not the
+        // entire backing lease (regression: `rows == 1` skipped slicing during calibration).
+        let single = sm_copy_batch(dst.clone(), src.clone(), 1, 65_536, 131_072, 131_072).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.total_bytes(), 65_536);
+        let single_descs = single.descriptors();
+        assert_eq!(single_descs[0].dst, 0x1000_0000);
+        assert_eq!(single_descs[0].src, 0x2000_0000);
+        assert_eq!(single_descs[0].bytes, 65_536);
+
+        // Multi-row strided batch advances each descriptor by its pitch.
+        let pitched = sm_copy_batch(dst, src, 3, 256, 1024, 512).unwrap();
+        assert_eq!(pitched.len(), 3);
+        assert_eq!(pitched.total_bytes(), 768);
+        let descs = pitched.descriptors();
+        assert_eq!(descs[1].dst, 0x1000_0000 + 1024);
+        assert_eq!(descs[1].src, 0x2000_0000 + 512);
+        assert_eq!(descs[2].dst, 0x1000_0000 + 2048);
+        assert_eq!(descs[2].src, 0x2000_0000 + 1024);
     }
 }
