@@ -54,6 +54,18 @@
 (*   continuation to import, which returns it; the lend's lease may end    *)
 (*   first, and the continuation then reads what was committed. Hazard     *)
 (*   `LendReleased`: the lent page is not held.                            *)
+(* - Weights: a host's retained weight records are pages keyed as weights, *)
+(*   whose owners are their retainers, each an epoch and the scope that    *)
+(*   retains it (the Storage Server's (scope, epoch) retainers). A record  *)
+(*   goes once none is left; a claim ends the retainers of the epochs it   *)
+(*   retires and those of its epoch whose scope it does not name, and a    *)
+(*   retention of an epoch's weights leaves its records. A target's        *)
+(*   weight plan (`Sources`, `backends/engine/src/memory/derive`) reads    *)
+(*   records: it copies from some, retaining those of its own host before  *)
+(*   its copies (a get) and ending that retention once they ended, and it  *)
+(*   maps others in place (borrows), retaining each by the get of its load *)
+(*   for its life. Hazards `BorrowUnretained`: a borrow is mapped without  *)
+(*   a get; `KeepCopied`: the plan keeps retaining what it only copied.    *)
 (* - Replicas: each follows the epoch the daemon routes to, one at a time  *)
 (*   (E4), and takes a role, which only selects what it takes (E1).        *)
 (* - The operator and the leader: apply the plan's updates one after       *)
@@ -83,6 +95,8 @@ CONSTANTS
     Builds,         \* the builds a target may greet with
     Buckets,        \* the graph buckets of a world
     Requests,       \* the requests of the model
+    Sources,        \* the targets' weight plans: [launch, host, page, borrow], each record a launch
+                    \* reads, mapped in place (borrowed) or copied
     Seed,           \* each epoch's seed: what its weights, precision and format compute
     MaxBatches,     \* the batches each world forms
     MaxEvents,      \* the most events the daemon takes in one wake
@@ -144,6 +158,11 @@ P == "p"
 Content(e) == <<Seed[e], P>>
 Mixed == <<"mixed", P>>
 Living == {"starting", "parked", "serving", "draining"}
+\* The key of a retained weight record: no request's content is ever keyed so. A record's owners
+\* are retainers [epoch, scope]: the pages of an epoch's contexts (`Free`, `Owned`, the segments a
+\* target maps) are the others.
+WeightKey == <<"weights", "w">>
+IsWeights(page) == page.key = WeightKey
 Alive(l) == eng[l].life \in Living
 
 (***************************************************************************)
@@ -325,11 +344,15 @@ EndRequests(env, l) ==
                        IF \E q \in qs : env.req[q].host = h /\ env.req[q].page = k
                        THEN [pg[h][k] EXCEPT !.holder = 0] ELSE pg[h][k]]]]
 
-\* A page some epochs' storage gives up: free once no epoch's storage holds it.
+\* A page whose owners become `owners`: free once none is left.
+Owning(page, owners) ==
+    IF owners = {} THEN [page EXCEPT !.owners = {}, !.holder = 0, !.key = None]
+    ELSE [page EXCEPT !.owners = owners]
+
+\* A page some epochs' storage gives up: free once no epoch's storage holds it. A weight record
+\* loses every retainer of those epochs.
 GiveUp(page, epochs) ==
-    LET owners == page.owners \ epochs
-    IN IF owners = {} THEN [page EXCEPT !.owners = {}, !.holder = 0, !.key = None]
-       ELSE [page EXCEPT !.owners = owners]
+    Owning(page, IF IsWeights(page) THEN {o \in page.owners : o[1] \notin epochs} ELSE page.owners \ epochs)
 
 \* `epochs`' storage on `host` ends.
 GiveUpOn(env, host, epochs) ==
@@ -337,11 +360,26 @@ GiveUpOn(env, host, epochs) ==
     ELSE [env EXCEPT !.pages[host] = [k \in DOMAIN env.pages[host] |-> GiveUp(env.pages[host][k], epochs)]]
 
 \* A claim of `epoch` on `host`: the retired epochs' storage there ends, and so does the
-\* epoch's own when the claim keeps none of its scopes there.
-ClaimEffect(env, m) == GiveUpOn(env, m.host, m.retire \cup (IF m.scopes = {} THEN {m.epoch} ELSE {}))
+\* epoch's own when the claim keeps none of its scopes there. A weight record's retainers of the
+\* retired epochs end, and so do the epoch's retainers of a scope the claim does not name
+\* (`core/src/device_storage`: a claim drops the retainers of its retired epochs and those of its
+\* epoch's scopes it does not name).
+ClaimOf(page, m) ==
+    IF IsWeights(page)
+    THEN Owning(page, {o \in page.owners : o[1] \notin m.retire /\ (o[1] = m.epoch => o[2] \in m.scopes)})
+    ELSE GiveUp(page, m.retire \cup (IF m.scopes = {} THEN {m.epoch} ELSE {}))
 
-\* A retention of an epoch's weights on a host releases the rest of its storage there.
-KeepEffect(env, m) == GiveUpOn(env, m.host, {m.epoch})
+ClaimEffect(env, m) ==
+    IF m.host \notin DOMAIN env.pages THEN env
+    ELSE [env EXCEPT !.pages[m.host] = [k \in DOMAIN env.pages[m.host] |-> ClaimOf(env.pages[m.host][k], m)]]
+
+\* A retention of an epoch's weights on a host releases the rest of its storage there: its weight
+\* records stay retained by it.
+KeepEffect(env, m) ==
+    IF m.host \notin DOMAIN env.pages THEN env
+    ELSE [env EXCEPT !.pages[m.host] = [k \in DOMAIN env.pages[m.host] |->
+                        IF IsWeights(env.pages[m.host][k]) THEN env.pages[m.host][k]
+                        ELSE GiveUp(env.pages[m.host][k], {m.epoch})]]
 
 \* A stop proves its end once the node reaped the process, whose exit the node reports.
 Stopped(env, l) ==
@@ -648,31 +686,83 @@ Lose(l) ==
                    late, rolled>>
 
 (***************************************************************************)
-(* A target's start: it greets with its build and parks. A scheduler node *)
-(* states whether the regions its start opened map segments another       *)
-(* epoch created: those of a serving engine of its layout on its host.    *)
+(* A target's start: it greets with its build, loads and parks. A         *)
+(* scheduler node states whether the regions its start opened map         *)
+(* segments another epoch created: those of a serving engine of its       *)
+(* layout on its host.                                                    *)
+(*                                                                         *)
+(* Its load runs its weight plan (`memory::derive::derive`): the plan      *)
+(* gets every record of its own host it copies from, so its scope retains *)
+(* them while the copies read them; the copies of a record another host   *)
+(* holds read it by that host's exposure, which no retainer of the target *)
+(* keeps. Once every copy ended, the plan ends its retention of the       *)
+(* records it only copied from, and the load maps each borrowed record by *)
+(* a get, which retains it for the target's life. A plan whose record is  *)
+(* gone fails its start (a copy) or reads the weight from the checkpoint  *)
+(* (a borrow); neither is a step here, and `SourcesFound` checks that no  *)
+(* configuration reaches it.                                              *)
 (***************************************************************************)
+\* The weight records launch `l`'s plan reads.
+PlanOf(l) == {s \in Sources : s.launch = l}
+\* Those it copies from on its own host, which its plan retains while its copies read them.
+LocalCopies(l) == {s \in PlanOf(l) : ~s.borrow /\ s.host = Info[l].host}
+Reads(l, h, k) == \E s \in PlanOf(l) : s.host = h /\ s.page = k
+Borrows(l, h, k) == \E s \in PlanOf(l) : s.host = h /\ s.page = k /\ s.borrow
+CopiesHere(l, h, k) == \E s \in LocalCopies(l) : s.host = h /\ s.page = k
+
+\* The retainer launch `l`'s scope makes of a record: its epoch and the scope its launch states.
+LaunchScopes(i, l) ==
+    UNION {Plan[i].launches[j].scopes : j \in {x \in DOMAIN Plan[i].launches : Plan[i].launches[x].launch = l}}
+Scope(l) == CHOOSE s \in UNION {LaunchScopes(i, l) : i \in DOMAIN Plan} : TRUE
+Retainer(l) == <<Info[l].epoch, Scope(l)>>
+
+\* The pages once `l`'s plan got every record of its host it copies from.
+Got(pg, l) ==
+    [h \in DOMAIN pg |-> [k \in DOMAIN pg[h] |->
+        IF CopiesHere(l, h, k) THEN [pg[h][k] EXCEPT !.owners = @ \cup {Retainer(l)}] ELSE pg[h][k]]]
+
+\* The pages once `l`'s load ended: the plan ended its retention of what it only copied from, and
+\* the load got every record it borrows. Hazard `BorrowUnretained`: a borrow is mapped without a
+\* get; `KeepCopied`: the retention of what the plan only copied from goes on.
+Loaded(pg, l) ==
+    [h \in DOMAIN pg |-> [k \in DOMAIN pg[h] |->
+        IF ~IsWeights(pg[h][k]) THEN pg[h][k]
+        ELSE IF Borrows(l, h, k)
+             THEN IF "BorrowUnretained" \in Hazards THEN pg[h][k]
+                  ELSE [pg[h][k] EXCEPT !.owners = @ \cup {Retainer(l)}]
+        ELSE IF CopiesHere(l, h, k) /\ "KeepCopied" \notin Hazards
+             THEN Owning(pg[h][k], pg[h][k].owners \ {Retainer(l)})
+        ELSE pg[h][k]]]
+
+\* Whether every record `l`'s plan reads is still a record.
+SourcesHeld(l) == \A s \in PlanOf(l) : IsWeights(pages[s.host][s.page])
+
 Greet(l) ==
-    /\ eng[l].life = "starting" /\ ~eng[l].helloed
+    /\ eng[l].life = "starting" /\ ~eng[l].helloed /\ SourcesHeld(l)
     /\ \E b \in Builds : hellos' = Append(hellos, [k |-> "hello", host |-> Info[l].host, launch |-> l, build |-> b])
     /\ eng' = [eng EXCEPT ![l].helloed = TRUE]
-    /\ UNCHANGED <<daemonVars, cmds, reports, exits, faults, effectVars, batchVars, blockVars>>
+    /\ pages' = Got(pages, l)
+    /\ UNCHANGED <<daemonVars, cmds, reports, exits, faults, effectVars, batchVars, req, route, served, role,
+                   misread, late, rolled>>
 
 Sharing(l) ==
     {x \in Launches : Info[x].kind \in {"node", "bystander"} /\ Info[x].host = Info[l].host
                       /\ Info[x].layout = Info[l].layout /\ Info[x].epoch # Info[l].epoch}
 Park(l) ==
-    /\ eng[l].life = "starting" /\ eng[l].helloed
+    /\ eng[l].life = "starting" /\ eng[l].helloed /\ SourcesHeld(l)
     /\ eng' = [eng EXCEPT ![l].life = "parked"]
     /\ LET shared == {Info[x].epoch : x \in Sharing(l)}
            h == Info[l].host
+           \* The segments of a serving engine of its layout on its host the target maps.
+           mapped == IF IsHead(l) /\ shared # {} /\ h \in DOMAIN pages
+                     THEN [pages EXCEPT ![h] = [k \in DOMAIN @ |->
+                             IF ~IsWeights(@[k]) /\ @[k].owners \cap shared # {}
+                             THEN [@[k] EXCEPT !.owners = @ \cup {Info[l].epoch}]
+                             ELSE @[k]]]
+                     ELSE pages
        IN /\ Report(l, [k |-> "parked", g |-> 1,
                         shares |-> IF ~IsHead(l) THEN "none" ELSE IF shared # {} THEN "yes" ELSE "no"])
-          /\ pages' = IF IsHead(l) /\ shared # {} /\ h \in DOMAIN pages
-                      THEN [pages EXCEPT ![h] = [k \in DOMAIN @ |->
-                              IF @[k].owners \cap shared # {} THEN [@[k] EXCEPT !.owners = @ \cup {Info[l].epoch}]
-                              ELSE @[k]]]
-                      ELSE pages
+          /\ pages' = Loaded(mapped, l)
     /\ UNCHANGED <<daemonVars, cmds, hellos, exits, faults, effectVars, batchVars, req, route, served, role,
                    misread, late, rolled>>
 
@@ -683,8 +773,11 @@ Park(l) ==
 \* A request the engine lent is still its own until its continuation imported it or the lend's
 \* lease ended, so a drain ends only once its lends did (`Serving::drained`).
 Holds(l) == \E q \in Requests : req[q].st \in {"running", "lent"} /\ req[q].engine = l
+\* The pages of `l`'s epoch on its host that hold requests' contexts, which a drain may give back.
 Owned(l) == LET h == Info[l].host
-            IN IF h \in DOMAIN pages THEN {k \in DOMAIN pages[h] : Info[l].epoch \in pages[h][k].owners} ELSE {}
+            IN IF h \in DOMAIN pages
+               THEN {k \in DOMAIN pages[h] : ~IsWeights(pages[h][k]) /\ Info[l].epoch \in pages[h][k].owners}
+               ELSE {}
 
 GiveBack(l) ==
     LET h == Info[l].host
@@ -746,7 +839,7 @@ Run(r) ==
 RolledTargets == rolled
 
 \* The pages of `e`'s storage on `h` no request holds: a cached one is evicted when taken.
-Free(h, e) == {k \in DOMAIN pages[h] : e \in pages[h][k].owners /\ pages[h][k].holder = 0}
+Free(h, e) == {k \in DOMAIN pages[h] : ~IsWeights(pages[h][k]) /\ e \in pages[h][k].owners /\ pages[h][k].holder = 0}
 Cached(h, key) == {k \in DOMAIN pages[h] : pages[h][k].key = key /\ pages[h][k].holder = 0}
 
 \* While an epoch update's targets take a part share (`Part`), the epoch of each engine the
