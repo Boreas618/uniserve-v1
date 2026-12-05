@@ -961,26 +961,55 @@ impl Scheduler {
     /// The queue pair's failure, or a pool that does not answer within [`CATALOGUE_WAIT`].
     pub(crate) fn learn_catalogue(&mut self) -> Result<(), Error> {
         let asking = |listing: &Listing| matches!(listing, Listing::Catalogue { .. });
-        let deadline = Instant::now() + CATALOGUE_WAIT;
+        let known = self.pump(CATALOGUE_WAIT, |scheduler| {
+            !scheduler.listing.iter().any(asking)
+        })?;
+        if !known {
+            return Err(Error::Storage(format!(
+                "the buffer pool did not list its catalogue to scheduler {} within {:?}",
+                self.index, CATALOGUE_WAIT
+            )));
+        }
+        Ok(())
+    }
+
+    /// Pumps the queue pair on the starting thread, before [`Scheduler::run`], until `done`
+    /// holds or for at most `wait`: posts what was submitted, handles every completion, and
+    /// blocks only when no completion was handled. Returns whether `done` held.
+    ///
+    /// # Errors
+    ///
+    /// The queue pair's failure.
+    pub(super) fn pump(
+        &mut self,
+        wait: std::time::Duration,
+        done: impl Fn(&Self) -> bool,
+    ) -> Result<bool, Error> {
+        let deadline = Instant::now() + wait;
         loop {
             let seen = self.pair.signals();
             self.pair.post()?;
+            let mut handled = false;
             while let Some((number, request, completion)) =
                 self.pair.next_completion(self.executor.as_ref())?
             {
+                handled = true;
                 self.copied(number, request.as_ref(), &completion);
                 self.responded(request, completion);
             }
-            if !self.listing.iter().any(asking) {
-                return Ok(());
+            if done(self) {
+                return Ok(true);
             }
-
+            // A completion handled may have submitted a request the pool waits for (the
+            // allocator's `Reply` to an `Upcall` that places a holder's pages, before any
+            // other completion): it is posted before any wait, since the pool publishes nothing
+            // more until it is answered.
+            if handled && Instant::now() < deadline {
+                continue;
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() || !self.pair.wait(seen, left)? {
-                return Err(Error::Storage(format!(
-                    "the buffer pool did not list its catalogue to scheduler {} within {:?}",
-                    self.index, CATALOGUE_WAIT
-                )));
+                return Ok(done(self));
             }
         }
     }
