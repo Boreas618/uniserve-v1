@@ -1300,6 +1300,7 @@ impl Session {
             checkpoint: loaded[0].model_runner.checkpoint().display().to_string(),
             tokens: text.digest(),
             suite: plan.digest(),
+            layout: super::published::layout(&launch.engine_config.parallel),
         };
         let first_rank = loaded
             .iter()
@@ -2088,18 +2089,28 @@ impl Session {
             .map(|rank| forced.filter(|_| rank.baseline.is_some()))
             .collect();
         let tally = Tally::of(&self.plan, &baselines, &outputs, bounds.near_tie);
-        let metrics = peers.agree(tally, |parts| {
-            let mut parts = parts.into_iter();
-            let mut tally = parts.next().unwrap_or_default();
-            for later in parts {
+        // A process that read the predecessor's baseline states whether the two epochs' layouts
+        // reduce in another order; every such process reads the same layouts.
+        let reordered = published
+            .as_ref()
+            .and_then(|published| self.identity.reordered(&published.identity, predecessor));
+        let (metrics, reordered) = peers.agree((tally, reordered), |parts| {
+            let (tallies, reordered): (Vec<Tally>, Vec<Option<String>>) = parts.into_iter().unzip();
+            let mut tallies = tallies.into_iter();
+            let mut tally = tallies.next().unwrap_or_default();
+            for later in tallies {
                 tally.merge(later);
             }
-            tally.metrics()
+            (tally.metrics(), reordered.into_iter().flatten().next())
         })?;
         // No per-operator comparison: the two epochs' functions run in two processes, one of
         // which has ended.
         let verdict = judge(&metrics, None, bounds, false).verdict;
-        Ok(Succession::Judged { metrics, verdict })
+        Ok(Succession::Judged {
+            metrics,
+            verdict,
+            reordered,
+        })
     }
 
     /// Drops the staged candidate `generation`; the discard ends once every process of a

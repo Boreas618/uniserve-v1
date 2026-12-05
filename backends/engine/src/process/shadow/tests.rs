@@ -2009,6 +2009,7 @@ fn a_successor_reads_the_latest_baseline_its_predecessor_published() {
         checkpoint: "/checkpoints/model".into(),
         tokens: [1; 32],
         suite: [2; 32],
+        layout: "Model [text tp4 pp1 Local None]".into(),
     };
 
     let first = daemon
@@ -2046,6 +2047,7 @@ fn a_suite_of_another_checkpoint_tokenizer_or_steps_is_not_compared() {
         checkpoint: checkpoint.into(),
         tokens: text.digest(),
         suite: ProbePlan::build(&shape(4096, rows, 0), (page, text)).digest(),
+        layout: String::new(),
     };
     let text = formula(129_280);
     let ours = identity("/checkpoints/model", &text, (64, 2));
@@ -2065,4 +2067,57 @@ fn a_suite_of_another_checkpoint_tokenizer_or_steps_is_not_compared() {
     let fewer_rows = identity("/checkpoints/model", &text, (64, 1));
     let reason = ours.uncompared(&fewer_rows, 1).unwrap();
     assert!(reason.contains("steps differ"), "{reason}");
+}
+
+/// Two epochs of other parallel layouts compute the same rows with their reductions in another
+/// order: their suites are still compared, and the verdict names the cross-layout reduction
+/// order and both layouts. Where the ranks lie and how many data-parallel schedulers repeat the
+/// computation are no part of a layout.
+#[test]
+fn a_suite_of_another_parallel_layout_is_compared_and_names_the_reduction_order() {
+    use std::num::NonZeroUsize;
+
+    use proto::config::{DeviceConfig, ParallelConfig, WorkerGroupConfig};
+
+    use super::published::{Identity, layout};
+
+    let parallel = |tensor: usize, data: usize, hosts: &[&str]| {
+        let device = DeviceConfig {
+            worker_hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
+            ..DeviceConfig::default()
+        };
+        ParallelConfig {
+            tensor_parallel_size: NonZeroUsize::new(tensor).unwrap(),
+            data_parallel_size: NonZeroUsize::new(data).unwrap(),
+            engine_host: "host-a".into(),
+            worker_groups: WorkerGroupConfig::shorthand("host-a", &device, tensor, data).unwrap(),
+        }
+    };
+    let identity = |parallel: &ParallelConfig| Identity {
+        checkpoint: "/checkpoints/model".into(),
+        tokens: [1; 32],
+        suite: [2; 32],
+        layout: layout(parallel),
+    };
+    let four = identity(&parallel(4, 1, &[]));
+
+    // The same tensor-parallel degree over two hosts, or repeated by two schedulers.
+    let spread = identity(&parallel(4, 1, &["host-a", "host-b"]));
+    let repeated = identity(&parallel(4, 2, &[]));
+    assert_eq!(four.reordered(&spread, 1), None);
+    assert_eq!(four.reordered(&repeated, 1), None);
+
+    // Twice the tensor-parallel degree: compared, with the reduction order named.
+    let eight = identity(&parallel(8, 1, &["host-a", "host-b"]));
+    assert_eq!(eight.uncompared(&four, 3), None);
+    let reason = eight.reordered(&four, 3).unwrap();
+    assert!(
+        reason.starts_with("cross-layout reduction order"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("epoch 3 computed the probe suite under"),
+        "{reason}"
+    );
+    assert!(reason.contains("tp4") && reason.contains("tp8"), "{reason}");
 }

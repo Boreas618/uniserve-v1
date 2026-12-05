@@ -3098,7 +3098,7 @@ impl MainProcess {
         predecessor: u64,
         succession: shadow::Succession,
     ) -> std::result::Result<(), String> {
-        let (metrics, verdict) = match succession {
+        let (metrics, verdict, reordered) = match succession {
             shadow::Succession::Uncompared(reason) => {
                 tracing::warn!(
                     predecessor,
@@ -3109,7 +3109,11 @@ impl MainProcess {
                 self.succession_uncompared = vec![format!("epoch {predecessor}: {reason}")];
                 return Ok(());
             }
-            shadow::Succession::Judged { metrics, verdict } => (metrics, verdict),
+            shadow::Succession::Judged {
+                metrics,
+                verdict,
+                reordered,
+            } => (metrics, verdict, reordered),
         };
         let (worst_step, step_difference) = metrics
             .worst_step
@@ -3134,14 +3138,18 @@ impl MainProcess {
             diverged_rows = metrics.diverged_rows,
             worst_step,
             step_difference,
+            reordered = reordered.as_deref().unwrap_or(""),
             "the shadow sandbox judged the epoch update's target against its predecessor"
         );
+        // A refusal across parallel layouts names the order of the reductions beside the bounds
+        // it failed, the cause its record states.
+        let layouts = reordered.map_or_else(String::new, |reordered| format!("; {reordered}"));
         match verdict {
             shadow::Verdict::Refused(reason) => Err(format!(
                 "the shadow sandbox refused the epoch update's target against epoch \
                  {predecessor}: {reason}; probe step {worst_step} differed most, by \
                  {step_difference} (l_inf={}, js_max={}, l1_mean={}, top1_dlogp_p95={}, \
-                 near_tie_pass={})",
+                 near_tie_pass={}){layouts}",
                 metrics.l_inf,
                 metrics.js_max,
                 metrics.l1_mean,

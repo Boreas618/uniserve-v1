@@ -283,11 +283,13 @@ pub(crate) struct VerifyOutcome {
 /// the predecessor's sandbox published, or why the two suites are not compared.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Succession {
-    /// The suites compared: the metrics over every rank that computes logits, and the verdict
-    /// under the engine's bounds.
+    /// The suites compared: the metrics over every rank that computes logits, the verdict
+    /// under the engine's bounds, and when the two epochs' parallel layouts differ, that their
+    /// reductions run in another order (`published::Identity::reordered`).
     Judged {
         metrics: ProbeMetrics,
         verdict: Verdict,
+        reordered: Option<String>,
     },
     /// Why the suites were not compared: another checkpoint, tokenizer or probe suite, or no
     /// baseline of the predecessor on a host of the target's.
