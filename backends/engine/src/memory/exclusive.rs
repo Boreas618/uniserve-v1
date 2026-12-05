@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use platform::DeviceId;
+use platform::{DeviceId, SegmentKind};
 use serde::{Deserialize, Serialize};
 use storage::Key;
 
@@ -71,7 +71,7 @@ pub struct ExclusiveConfig<'a> {
 }
 
 /// One exclusive device storage of segments, each part retained on its own
-/// ([`Storage::segmented`]).
+/// ([`Storage::segmented`] or [`Storage::dual_segmented`]).
 #[derive(Debug, Clone, Copy)]
 pub struct SegmentedConfig<'a> {
     /// The storage's name within the rank's scope; the part of segment `s` that column `c`
@@ -87,6 +87,10 @@ pub struct SegmentedConfig<'a> {
     /// no part holds, which the owner maps storage of its own process into while it needs it
     /// (`Storage::create_within`). Nothing retains or keys them, and no other process maps them.
     pub spares: &'a [usize],
+    /// When true, reserves a [`platform::DualMapping`] honoring each part's [`SegmentPart::kind`]
+    /// (enabling `DualReadOnly` + `Guard` holes for `"always"` mode and `protect_segments` for
+    /// `"trial"` mode); when false, uses plain [`platform::SegmentedMapping`].
+    pub dual: bool,
 }
 
 impl SegmentedConfig<'_> {
@@ -96,6 +100,20 @@ impl SegmentedConfig<'_> {
             .iter()
             .map(|part| part.length)
             .chain(self.spares.iter().copied())
+            .collect()
+    }
+
+    /// Each segment's `(length, SegmentKind)`, in address order: the parts' declared kinds, then
+    /// the spares as [`SegmentKind::ReadWrite`].
+    pub(crate) fn dual_segments(&self) -> Vec<(usize, SegmentKind)> {
+        self.parts
+            .iter()
+            .map(|part| (part.length, part.kind))
+            .chain(
+                self.spares
+                    .iter()
+                    .map(|&length| (length, SegmentKind::ReadWrite)),
+            )
             .collect()
     }
 }
@@ -112,6 +130,18 @@ pub struct SegmentPart {
     /// Whether the part is created when its storage does not exist; one that is not is left
     /// unmapped, as a segment given back.
     pub create: bool,
+    /// Access role of this segment when [`SegmentedConfig::dual`] is true.
+    pub kind: SegmentKind,
+    /// Whether this segment is process-local (never keyed or retained at a Storage Server), such
+    /// as ephemeral `MutableArena` segments and `Guard` holes.
+    pub local: bool,
+}
+
+impl SegmentPart {
+    /// Whether this part is retained at the Storage Server (neither `local` nor a `Guard` hole).
+    pub(crate) fn is_retained(&self) -> bool {
+        !self.local && self.kind != SegmentKind::Guard
+    }
 }
 
 /// Where an owner of exclusive device storage takes it.
@@ -229,14 +259,24 @@ impl ExclusiveStorage for LocalStorage {
     }
 
     fn segmented(&self, config: &SegmentedConfig<'_>) -> Result<(Arc<Storage>, Vec<bool>)> {
-        let storage = Storage::segmented(config.device, &config.lengths(), config.access)?;
+        let storage = if config.dual {
+            Storage::dual_segmented(config.device, &config.dual_segments(), config.access)?
+        } else {
+            Storage::segmented(config.device, &config.lengths(), config.access)?
+        };
+        let mut created = vec![false; config.parts.len()];
         for (index, part) in config.parts.iter().enumerate() {
-            if part.create {
+            if !part.create || part.kind == SegmentKind::Guard {
+                continue;
+            }
+            if part.local && config.dual {
+                storage.create_segment_local(index)?;
+            } else {
                 storage.create_segment(index)?;
             }
+            created[index] = true;
         }
 
-        let created = config.parts.iter().map(|part| part.create).collect();
         Ok((storage, created))
     }
 
@@ -265,12 +305,23 @@ impl ExclusiveStorage for LocalStorage {
 
     fn restore_segments(
         &self,
-        _config: &SegmentedConfig<'_>,
+        config: &SegmentedConfig<'_>,
         storage: &Storage,
         segments: &[usize],
     ) -> Result<()> {
-        for index in segments {
-            storage.create_segment(*index)?;
+        for &index in segments {
+            let part = config
+                .parts
+                .get(index)
+                .ok_or_else(|| Error::Invalid(format!("{} has no part {index}", config.name)))?;
+            if part.kind == SegmentKind::Guard {
+                continue;
+            }
+            if part.local && config.dual {
+                storage.create_segment_local(index)?;
+            } else {
+                storage.create_segment(index)?;
+            }
         }
         Ok(())
     }

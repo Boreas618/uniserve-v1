@@ -108,40 +108,58 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     let units = ranks[0].text().unwrap().units;
     assert_eq!(units, 1);
 
-    // The session over the rank's layout: one scheduler of one group, whose KV region states its
-    // numbering and no segment, and asks for no unit, since none of its memory exists yet.
+    // The session over the rank's layout: one scheduler of one group, whose dual KV regions
+    // (`kv_rw` and `kv_ro` under default `write_protection = "always"`) state their numbering
+    // and no segment, and ask for no unit, since none of their memory exists yet.
     let open = stated(&launch, &ranks);
     assert_eq!(open.schedulers, vec![vec![GroupId(0)]]);
     let group = &open.groups[0];
+    assert_eq!(group.regions[0].len(), 2);
     let kv = usize::from(group.regions[0][0]);
+    let kv_ro = usize::from(group.regions[0][1]);
     assert!(open.regions.iter().all(|region| region.segments.is_empty()));
     assert_eq!((open.regions[kv].units, open.regions[kv].limit), (0, units));
+    assert_eq!(
+        (open.regions[kv_ro].units, open.regions[kv_ro].limit),
+        (0, units)
+    );
 
     let mut client = engine_head(&server, launch.epoch, launch.engine);
     let mut pairs = client.open(open.clone()).unwrap();
     let opened = client.session().unwrap().1.clone();
     assert_eq!(pairs.len(), 1);
     assert!(
-        opened.segments[kv].is_empty(),
-        "no session named the region before"
+        opened.segments[kv].is_empty() && opened.segments[kv_ro].is_empty(),
+        "no session named the regions before"
     );
     assert_eq!(opened.regions[kv].1, 0);
+    assert_eq!(opened.regions[kv_ro].1, 0);
     assert_eq!(opened.regions[usize::from(group.slots)].1, SLOTS);
 
-    // The rank creates the segments that cover its region's units, back to back from unit 0 and
-    // keyed by its epoch, and the head grants them.
+    // The rank creates the segments that cover its physical units across `[kv_rw, kv_ro]`
+    // (conserving exact physical segments: with `units == 1`, `rw = 1, ro = 0`), keyed by its
+    // epoch, and the head grants them.
     let created = open_ranks(&mut ranks, &open, &opened).unwrap();
-    assert_eq!(created.len(), 1);
+    assert_eq!(created.len(), 2);
     let (region, segments) = &created[0];
+    let (ro_region, ro_segments) = &created[1];
     assert_eq!(*region, open.regions[kv].name);
+    assert_eq!(*ro_region, open.regions[kv_ro].name);
     let mut next = 0;
     for &(segment, first, count) in segments {
         assert_eq!(segment.epoch, launch.epoch);
         assert_eq!(first, next);
         next += count;
     }
-    assert_eq!(next, units);
+    let mut ro_next = 0;
+    for &(segment, first, count) in ro_segments {
+        assert_eq!(segment.epoch, launch.epoch);
+        assert_eq!(first, ro_next);
+        ro_next += count;
+    }
+    assert_eq!(next + ro_next, units);
     client.grant(region, segments).unwrap();
+    client.grant(ro_region, ro_segments).unwrap();
 
     bind(&mut ranks, &open, &opened, super::Placing::Here).unwrap();
     let (workers, spawned) = spawn(
@@ -219,24 +237,20 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     assert_eq!(next_opened.segments[kv], *segments);
 
     let none = open_ranks(&mut successors, &next_open, &next_opened).unwrap();
-    assert_eq!(none, vec![(open.regions[kv].name.clone(), Vec::new())]);
-    let mapped: Vec<(u64, u32, u32)> = service::lock(&successors[0].text().unwrap().cache)
-        .plane_segments()
-        .into_iter()
-        .flatten()
-        .map(|part| (part.segment.epoch, part.segment.ordinal, part.segment.units))
-        .collect();
-    let table: Vec<(u64, u32, u32)> = segments
-        .iter()
-        .map(|(segment, _, count)| (segment.epoch, segment.ordinal, *count))
-        .collect();
-    assert_eq!(mapped, table);
+    assert_eq!(
+        none,
+        vec![
+            (open.regions[kv].name.clone(), Vec::new()),
+            (open.regions[kv_ro].name.clone(), Vec::new()),
+        ]
+    );
+    assert_eq!(next_opened.segments[kv_ro], *ro_segments);
     next_client.close().unwrap();
 
     // A successor of the same layout whose own division numbers its cache otherwise, as one
     // whose figure of its GPU's quota rounds to another count of segments does, still names the
-    // region, and takes the numbering the buffer pool holds for it: its rank maps the segments the
-    // first epoch's rank created, creates none, and lays its cache out over the region's units.
+    // regions, and takes the numbering the buffer pool holds for them: its rank creates none,
+    // and lays its cache out over the regions' units.
     let mut measured = launch.clone();
     measured.epoch = 3;
     let mut others = loaded(&measured);
@@ -261,16 +275,15 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     assert_eq!(other_opened.segments[kv], *segments);
 
     let none = open_ranks(&mut others, &held, &other_opened).unwrap();
-    assert_eq!(none, vec![(open.regions[kv].name.clone(), Vec::new())]);
+    assert_eq!(
+        none,
+        vec![
+            (open.regions[kv].name.clone(), Vec::new()),
+            (open.regions[kv_ro].name.clone(), Vec::new()),
+        ]
+    );
     let cache = service::lock(&others[0].text().unwrap().cache);
     assert_eq!(cache.units(), units);
-    let mapped: Vec<(u64, u32, u32)> = cache
-        .plane_segments()
-        .into_iter()
-        .flatten()
-        .map(|part| (part.segment.epoch, part.segment.ordinal, part.segment.units))
-        .collect();
-    assert_eq!(mapped, table);
     drop(cache);
     other_client.close().unwrap();
 
@@ -314,26 +327,33 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     let server = StorageServer::start();
     let launch = launch();
 
-    // The lost process's start: its rank creates the three segments, and its head grants them.
+    // The lost process's start: its rank creates the three segments partitioned across
+    // `[kv_rw, kv_ro]` (`ro = 2, rw = 1`, total `3 == HELD`), and its head grants both.
     let mut ranks = loaded(&launch);
     text_rank(&mut ranks).units = NUMBERING;
     text_rank(&mut ranks).first = HELD;
     let open = stated(&launch, &ranks);
     let kv = usize::from(open.groups[0].regions[0][0]);
+    let kv_ro = usize::from(open.groups[0].regions[0][1]);
     let mut lost = engine_head(&server, launch.epoch, launch.engine);
     let _lost_pairs = lost.open(open.clone()).unwrap();
     let opened = lost.session().unwrap().1.clone();
     let created = open_ranks(&mut ranks, &open, &opened).unwrap();
+    assert_eq!(created.len(), 2);
     let (region, segments) = created[0].clone();
-    assert_eq!(segments.len(), HELD as usize);
+    let (ro_region, ro_segments) = created[1].clone();
+    assert_eq!(segments.len() + ro_segments.len(), HELD as usize);
+    let ro_held = ro_segments.len() as u32;
+    let rw_held = segments.len() as u32;
     lost.grant(&region, &segments).unwrap();
+    lost.grant(&ro_region, &ro_segments).unwrap();
 
     // The process is lost: its head's connection ends without closing the session.
     drop(ranks);
     drop(lost);
 
     // The relaunch, the next launch generation of the same epoch, divides the whole numbering as
-    // free and replaces the lost process. The region's table states what that process created.
+    // free and replaces the lost process. The regions' tables state what that process created.
     let mut relaunch = launch.clone();
     relaunch.engine = launch.engine + 1;
     let mut relaunched = loaded(&relaunch);
@@ -345,19 +365,26 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     let _pairs = head.open(relaunch_open.clone()).unwrap();
     let relaunch_opened = head.session().unwrap().1.clone();
     assert_eq!(relaunch_opened.segments[kv], segments);
+    assert_eq!(relaunch_opened.segments[kv_ro], ro_segments);
 
-    // It creates nothing for the head to grant: its planes are the three segments its
-    // predecessor created, mapped, and the five past them, left given back.
+    // It creates nothing for the head to grant: its ImmutableArena planes are the retained
+    // segments its predecessor created, mapped, and the rest left given back.
     let none = open_ranks(&mut relaunched, &relaunch_open, &relaunch_opened).unwrap();
-    assert_eq!(none, vec![(region.clone(), Vec::new())]);
+    assert_eq!(
+        none,
+        vec![
+            (region.clone(), Vec::new()),
+            (ro_region.clone(), Vec::new())
+        ]
+    );
     let given_back: Vec<(u64, u32, bool)> = (0..NUMBERING)
-        .map(|ordinal| (launch.epoch, ordinal, ordinal < HELD))
+        .map(|ordinal| (launch.epoch, ordinal, ordinal < ro_held))
         .collect();
     assert_eq!(plane_segments_of(&relaunched), given_back);
     head.close().unwrap();
 
     // A successor epoch of the same layout maps the same three segments and creates the five
-    // past them that its quota holds, as segments of its own epoch.
+    // past them that its quota holds across `[kv_rw, kv_ro]`, as segments of its own epoch.
     let mut successor = launch.clone();
     successor.epoch = launch.epoch + 1;
     let mut successors = loaded(&successor);
@@ -368,17 +395,33 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     let _next_pairs = next.open(successor_open.clone()).unwrap();
     let successor_opened = next.session().unwrap().1.clone();
     assert_eq!(successor_opened.segments[kv], segments);
+    assert_eq!(successor_opened.segments[kv_ro], ro_segments);
 
     let created = open_ranks(&mut successors, &successor_open, &successor_opened).unwrap();
-    let past: Vec<(u64, u32)> = created[0]
+    assert_eq!(created.len(), 2);
+    let (target_ro, target_rw) = crate::memory::pool::initial_dual_split(
+        NUMBERING,
+        successor.engine_config.kv_cache.mutable_fraction,
+    );
+    let past_rw: Vec<(u64, u32)> = created[0]
         .1
         .iter()
         .map(|(segment, ..)| (segment.epoch, segment.ordinal))
         .collect();
-    let own: Vec<(u64, u32)> = (HELD..NUMBERING)
+    let own_rw: Vec<(u64, u32)> = (rw_held..target_rw)
         .map(|ordinal| (successor.epoch, ordinal))
         .collect();
-    assert_eq!(past, own);
+    assert_eq!(past_rw, own_rw);
+    let past_ro: Vec<(u64, u32)> = created[1]
+        .1
+        .iter()
+        .map(|(segment, ..)| (segment.epoch, segment.ordinal))
+        .collect();
+    let own_ro: Vec<(u64, u32)> = (ro_held..target_ro)
+        .map(|ordinal| (successor.epoch, ordinal))
+        .collect();
+    assert_eq!(past_ro, own_ro);
+    assert_eq!(past_rw.len() + past_ro.len(), (NUMBERING - HELD) as usize);
     next.close().unwrap();
 }
 

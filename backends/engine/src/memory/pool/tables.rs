@@ -44,6 +44,7 @@ use tensor::{DType, Tensor};
 
 use super::layout::CacheLayout;
 use crate::error::{Error, Result};
+use crate::memory::allocation::Storage;
 use crate::memory::tables::Change;
 
 /// A table entry that names no page (`hlse` kernels read `u32::MAX` as none).
@@ -542,6 +543,90 @@ impl Staging {
         Ok(())
     }
 
+    /// Copies `bytes` into a plain linear `Lease` at `offset` (`write_protection = "off"`).
+    fn copy_bytes_linear(
+        &mut self,
+        table_dst: &Lease,
+        offset: u64,
+        bytes: &[u8],
+        stream: &Stream,
+    ) -> Result<()> {
+        let mut done = 0;
+        let max_chunk = self.capacity();
+        while done < bytes.len() {
+            let chunk = &bytes[done..(done + max_chunk).min(bytes.len())];
+            let start = self.region(chunk.len())?;
+            let ring = self.memory.lease();
+            // SAFETY: `[start, start + chunk.len())` lies inside the unleased region from `region`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    chunk.as_ptr(),
+                    self.memory.as_ptr().add(start),
+                    chunk.len(),
+                );
+            }
+            let mut batch = CopyBatch::new();
+            batch.push(
+                table_dst.slice(offset + done as u64, chunk.len() as u64)?,
+                ring.slice(start as u64, chunk.len() as u64)?,
+            )?;
+            let copies = batch.submit(stream)?.behind()?;
+            self.held.push_back((start, start + chunk.len(), copies));
+            done += chunk.len();
+        }
+        Ok(())
+    }
+
+    /// Scatters `writes` into a plain linear `Lease` (`write_protection = "off"`).
+    fn scatter_linear(
+        &mut self,
+        table_dst: &Lease,
+        writes: &[WordWrite],
+        stream: &Stream,
+    ) -> Result<()> {
+        let bytes = std::mem::size_of_val(writes);
+        let start = self.region(bytes)?;
+        let ring = self.memory.lease();
+        let dev_ring = self.device.lease();
+        // SAFETY: `[start, start + bytes)` lies inside the unleased region returned by `region`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                writes.as_ptr().cast::<u8>(),
+                self.memory.as_ptr().add(start),
+                bytes,
+            );
+        }
+        let mut batch = CopyBatch::new();
+        batch.push(
+            dev_ring.slice(start as u64, bytes as u64)?,
+            ring.slice(start as u64, bytes as u64)?,
+        )?;
+        let mut issued = batch.submit(stream)?;
+        issued.hold(table_dst.clone());
+
+        let count = u32::try_from(writes.len())
+            .map_err(|_| Error::Invalid("table scatter count exceeds u32".into()))?;
+        let threads = 256_u32;
+        let grid = count.div_ceil(threads);
+        let mut dst = table_dst.address();
+        let mut pairs = self.device.address() + start as u64;
+        let mut n = count;
+        let mut params: [*mut c_void; 3] = [
+            std::ptr::from_mut(&mut dst).cast(),
+            std::ptr::from_mut(&mut pairs).cast(),
+            std::ptr::from_mut(&mut n).cast(),
+        ];
+        let mut config = LaunchConfig::new([grid, 1, 1], [threads, 1, 1]);
+        config.pdl = false;
+        // SAFETY: `params` matches `scatter_u32(u64 dst, u64 pairs, u32 count)`, `dst` is the
+        // linear table storage (leased above), and the stream orders the launch after the copy.
+        unsafe { self.scatter.launch_ex(stream, &config, &mut params) }?;
+
+        let done = issued.behind()?;
+        self.held.push_back((start, start + bytes, done));
+        Ok(())
+    }
+
     /// Copies one contiguous run of 32-bit words directly to `table_rw` at `offset` via the pinned
     /// ring.
     fn copy_contiguous(
@@ -958,9 +1043,12 @@ pub struct PageTables {
     state: Vec<u32>,
     /// `[fields]`: every layer field's alignment.
     aligns: Vec<u32>,
-    /// Hardware write-protected `TableRing` (`None` for meta tables with no device).
+    /// Hardware write-protected `TableRing` (`None` for meta tables or `write_protection = "off"`).
     ring: Option<TableRing>,
-    /// Where writes to `TableRing` slots' `table_rw` are staged (`None` for meta tables).
+    /// Unprotected linear device storage when `write_protection = "off"` (disables table
+    /// dual-mapping while preserving all host mirror invariants).
+    linear: Option<Arc<Storage>>,
+    /// Where writes to device tables are staged (`None` for meta tables).
     staging: Option<Staging>,
     /// Monotonic host mutation counter (`0` at open, incremented on every non-empty `apply`).
     generation: u64,
@@ -1052,6 +1140,7 @@ impl PageTables {
             state: vec![NO_PAGE; rows * fields * (width + 1)],
             aligns,
             ring: None,
+            linear: None,
             staging: None,
             generation: 0,
             history: VecDeque::new(),
@@ -1126,19 +1215,64 @@ impl PageTables {
         Ok(tables)
     }
 
-    /// Number of slots in the underlying `TableRing` (`0` for meta tables).
+    /// Opens device tables backed by plain linear read-write storage (disabling `DualMapping` /
+    /// `TableRing` for `write_protection = "off"` while keeping the exact same host mirror and
+    /// stream-ordered `Staging` writes).
+    pub(crate) fn open_linear(
+        layout: &CacheLayout,
+        (slots, width): (u32, u32),
+        (device, stream): (DeviceId, &Stream),
+        staging: usize,
+    ) -> Result<Self> {
+        let mut tables = Self::meta(layout, slots, width)?;
+        let tables_bytes = Self::bytes(layout, slots, width) as usize;
+        let storage = Storage::linear(device, tables_bytes.max(4))?;
+
+        let mut issued = Issued::new(stream);
+        let whole = storage.lease().slice(0, tables_bytes as u64)?;
+        issued.join(platform::fill_u32(&whole, NO_PAGE, stream)?)?;
+        for index in 0..tables.appended.len() {
+            let offset = tables.writable_offset(index);
+            let bits = bytemuck::cast_slice::<u32, u8>(&tables.appended[index].writable);
+            let to = whole.slice(offset as u64, bits.len() as u64)?;
+            issued.join(platform::copy_from_host(&to, bits, stream)?)?;
+        }
+        if !tables.aligns.is_empty() {
+            let aligns = bytemuck::cast_slice::<u32, u8>(&tables.aligns);
+            let to = whole.slice(tables.aligns_offset() as u64, aligns.len() as u64)?;
+            issued.join(platform::copy_from_host(&to, aligns, stream)?)?;
+        }
+        issued.wait()?;
+
+        tables.linear = Some(storage);
+        tables.staging = Some(Staging::new(device, staging)?);
+        Ok(tables)
+    }
+
+    /// Whether device tables are backed by hardware-RO `DualMapping` `TableRing`.
+    pub fn is_dual_protected(&self) -> bool {
+        self.ring.is_some()
+    }
+
+    /// Number of slots in the underlying `TableRing` (`0` for meta or unprotected linear tables).
     pub fn ring_depth(&self) -> usize {
         self.ring.as_ref().map_or(0, TableRing::depth)
     }
 
-    /// Currently active `TableRing` slot (`0` for meta tables).
+    /// Currently active `TableRing` slot (`0` for meta or unprotected linear tables).
     pub fn active_slot(&self) -> usize {
         self.ring.as_ref().map_or(0, TableRing::active_slot)
     }
 
-    /// Exact physical GPU bytes mapped by the underlying `TableRing` (`0` for meta tables).
+    /// Exact physical GPU bytes mapped by the underlying table backing (`0` for meta tables).
     pub fn mapped_bytes(&self) -> usize {
-        self.ring.as_ref().map_or(0, TableRing::mapped_bytes)
+        if let Some(ring) = &self.ring {
+            ring.mapped_bytes()
+        } else if let Some(linear) = &self.linear {
+            linear.bytes()
+        } else {
+            0
+        }
     }
 
     /// The byte offset of appended class `index`'s page table in a slot.
@@ -1179,16 +1313,21 @@ impl PageTables {
         out
     }
 
-    /// The hardware-RO tensor of `shape` U32 at `offset` of `slot`'s `table_ro`, or a meta tensor.
+    /// The tensor of `shape` U32 at `offset` of `slot`'s `table_ro` (or linear storage when
+    /// `write_protection = "off"`), or a meta tensor.
     fn slot_tensor(&self, slot: usize, offset: usize, shape: &[usize]) -> Result<Tensor> {
-        match &self.ring {
-            Some(ring) => ring.ro_tensor(slot, offset, shape, DType::U32),
+        if let Some(ring) = &self.ring {
+            ring.ro_tensor(slot, offset, shape, DType::U32)
+        } else if let Some(linear) = &self.linear {
+            // SAFETY: `linear` owns this storage for as long as the tensor's lease lives.
+            unsafe { linear.external(offset, shape, DType::U32) }
+        } else {
             // Non-null aligned meta address so planning walks satisfy native `hlse_plan` checks.
-            None => Ok(ops::meta_at(
+            Ok(ops::meta_at(
                 ops::allocator::ALIGNMENT + offset as u64,
                 shape,
                 DType::U32,
-            )?),
+            )?)
         }
     }
 
@@ -1372,12 +1511,12 @@ impl PageTables {
     /// bit, each change of an overwritten class sets the column of its position of every field of
     /// the class. Every change is checked first, and nothing changes when one is refused.
     pub(crate) fn apply(&mut self, changes: &[Change], stream: Option<&Stream>) -> Result<()> {
-        if self.ring.is_some() != stream.is_some() {
+        let device_present = self.ring.is_some() || self.linear.is_some();
+        if device_present != stream.is_some() {
             return Err(Error::Invalid(
                 "device tables are written on a stream exactly when they are on a device".into(),
             ));
         }
-        let device_present = self.ring.is_some();
         let mut updates = self.apply_host(changes, device_present)?;
         if updates.is_empty() {
             return Ok(());
@@ -1385,8 +1524,29 @@ impl PageTables {
         self.generation += 1;
         if let Some(stream) = stream {
             coalesce_writes(&mut updates);
-            self.history.push_back((self.generation, updates));
-            self.sync_active_slot(stream)?;
+            if self.ring.is_some() {
+                self.history.push_back((self.generation, updates));
+                self.sync_active_slot(stream)?;
+            } else if let (Some(linear), Some(staging)) = (&self.linear, &mut self.staging) {
+                let dst = linear.lease();
+                let first = updates[0].offset;
+                let last = updates[updates.len() - 1].offset;
+                let contiguous = (last - first) as usize + 1 == updates.len();
+                if contiguous {
+                    let words: Vec<u32> = updates.iter().map(|write| write.value).collect();
+                    staging.copy_bytes_linear(
+                        &dst,
+                        u64::from(first) * 4,
+                        bytemuck::cast_slice(&words),
+                        stream,
+                    )?;
+                } else {
+                    let limit = staging.capacity() / std::mem::size_of::<WordWrite>();
+                    for chunk in updates.chunks(limit) {
+                        staging.scatter_linear(&dst, chunk, stream)?;
+                    }
+                }
+            }
         }
         Ok(())
     }

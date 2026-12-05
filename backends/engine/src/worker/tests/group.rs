@@ -997,6 +997,8 @@ impl HeldArena {
             workspace_bytes: 1 << 20,
             step: Default::default(),
             queue_depth: 2,
+            write_protection: proto::config::WriteProtection::Off,
+            mutable_fraction: proto::config::DEFAULT_MUTABLE_FRACTION,
         };
         let cache = KvCacheMemory::open(
             config,

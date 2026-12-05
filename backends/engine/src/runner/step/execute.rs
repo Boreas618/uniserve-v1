@@ -1142,6 +1142,27 @@ impl Runner for StepRunner {
         }
     }
 
+    fn begin_trial_protection(&mut self, number: u64) -> Result<()> {
+        if let Some(arena) = &self.arena {
+            service::lock(arena).begin_trial(number, self.stream.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn commit_trial_protection(&mut self, number: u64) -> Result<()> {
+        if let Some(arena) = &self.arena {
+            service::lock(arena).commit_trial(number, self.stream.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn rollback_trial_protection(&mut self, number: u64) -> Result<()> {
+        if let Some(arena) = &self.arena {
+            service::lock(arena).rollback_trial(number, self.stream.as_ref())?;
+        }
+        Ok(())
+    }
+
     fn switch_shape(&mut self, number: u64) -> Result<bool> {
         match &self.prepared {
             None => return Ok(false),

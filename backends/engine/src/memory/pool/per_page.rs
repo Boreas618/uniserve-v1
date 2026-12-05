@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use platform::{
     CopyBatch, Device, DeviceId, DualMapping, Function, Issued, LaunchConfig, Lease, Library,
-    SegmentKind, Stream, WriteLease,
+    SegmentKind, SmCopyBatch, Stream, WriteLease,
 };
 use tensor::{DType, Tensor};
 
@@ -609,6 +609,41 @@ impl SplitPerPageArray {
         }
         Ok(())
     }
+
+    fn copy_entry_sm(&self, batch: &mut SmCopyBatch, target: u64, source: u64) -> Result<()> {
+        let immut = self.immut_mapped_indices as u64;
+        let mut_base = self.mutable_index_base as u64;
+        let limit = self.indices as u64;
+        if source >= limit
+            || target >= limit
+            || (source >= immut && source < mut_base)
+            || (target >= immut && target < mut_base)
+        {
+            return Err(Error::Invalid(format!(
+                "per-page SM copy {source} -> {target} addresses unmapped index (immut < {immut}, mut >= {mut_base}, limit {limit})"
+            )));
+        }
+
+        let width = self.elem_bytes as u64;
+        let src_lease = self
+            .mapping
+            .kernel_lease()
+            .slice(self.base_offset as u64 + source * width, width)?;
+        if target < immut {
+            let dst_write = self
+                .mapping
+                .segment_write_lease(1)?
+                .slice(target * width, width)?;
+            batch.push_write(dst_write, src_lease)?;
+        } else {
+            let dst_lease = self
+                .mapping
+                .segment_ro_lease(self.mut_segment)?
+                .slice((target - mut_base) * width, width)?;
+            batch.push(dst_lease, src_lease)?;
+        }
+        Ok(())
+    }
 }
 
 /// Hardware-RO `DualMapping` (`table_ro` / `table_rw`) holding compact `written` flags and per-part
@@ -792,6 +827,26 @@ impl CompactPerPageArray {
         if source >= limit || target >= limit {
             return Err(Error::Invalid(format!(
                 "compact per-page copy {source} -> {target} exceeds {limit} indices"
+            )));
+        }
+        let ro = self.mapping.segment_ro_lease(1)?;
+        let rw = self.mapping.segment_write_lease(1)?;
+        batch.push_write(rw.slice(target, 1)?, ro.slice(source, 1)?)?;
+        for offset in self.scale_offsets.iter().flatten().copied() {
+            let base = offset as u64;
+            batch.push_write(
+                rw.slice(base + target * 4, 4)?,
+                ro.slice(base + source * 4, 4)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn copy_entry_sm(&self, batch: &mut SmCopyBatch, target: u64, source: u64) -> Result<()> {
+        let limit = self.total_indices as u64;
+        if source >= limit || target >= limit {
+            return Err(Error::Invalid(format!(
+                "compact per-page SM copy {source} -> {target} exceeds {limit} indices"
             )));
         }
         let ro = self.mapping.segment_ro_lease(1)?;
@@ -1092,6 +1147,28 @@ impl PerPage {
                 Ok(())
             }
             PerPageBacking::Compact(compact) => compact.copy_entry(batch, target, source),
+        }
+    }
+
+    /// Pushes per-page metadata copies (`source` -> `target`) onto a shared [`SmCopyBatch`] so
+    /// `Publisher` and `"trial"` evacuation carry `written` flags and FP8 `scales` in the same
+    /// batched SM copy launch (`pdl = false`).
+    pub(crate) fn push_sm_move(
+        &self,
+        batch: &mut SmCopyBatch,
+        target: u64,
+        source: u64,
+    ) -> Result<()> {
+        match &self.backing {
+            PerPageBacking::Meta => Ok(()),
+            PerPageBacking::Split { written, scales } => {
+                written.copy_entry_sm(batch, target, source)?;
+                for arr in scales.iter().flatten() {
+                    arr.copy_entry_sm(batch, target, source)?;
+                }
+                Ok(())
+            }
+            PerPageBacking::Compact(compact) => compact.copy_entry_sm(batch, target, source),
         }
     }
 

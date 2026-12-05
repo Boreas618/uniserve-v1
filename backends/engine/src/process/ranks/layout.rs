@@ -234,7 +234,8 @@ pub fn text_layout(
         vec![None; cache.classes.len()]
     };
 
-    // Per scheduler, the region of its KV units; per group, its slot rows.
+    // Per scheduler, the region(s) of its KV units (`[kv_rw, kv_ro]` in `"always"` dual-arena mode,
+    // single `kv_rw` in `"trial"`/`"off"` mode); per group, its slot rows.
     let slot_bytes = slot_bytes.max(1);
     let mut stated: Vec<Group> = Vec::new();
     for (scheduler, listed) in schedulers.iter().enumerate() {
@@ -242,7 +243,7 @@ pub fn text_layout(
         let kv_region = region_index(&regions)?;
         regions.push(Region {
             space: name.clone(),
-            name,
+            name: name.clone(),
             tier: Medium::Device,
             unit_bytes: unit * tensor,
             part_bytes: unit,
@@ -255,6 +256,26 @@ pub fn text_layout(
             segments: Vec::new(),
             memory: String::new(),
         });
+        let kv_ro_region = match kv.write_protection {
+            proto::config::WriteProtection::Always => {
+                let ro_name = format!("{name} ro");
+                let idx = region_index(&regions)?;
+                regions.push(Region {
+                    space: ro_name.clone(),
+                    name: ro_name,
+                    tier: Medium::Device,
+                    unit_bytes: unit * tensor,
+                    part_bytes: unit,
+                    reserved: 0,
+                    units: 0,
+                    limit: units,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                });
+                Some(idx)
+            }
+            proto::config::WriteProtection::Trial | proto::config::WriteProtection::Off => None,
+        };
 
         for id in listed {
             let index = numbers
@@ -293,8 +314,13 @@ pub fn text_layout(
                 .collect();
             parts.push(Vec::new());
 
-            // Every cache group's class takes its blocks from the KV region.
-            let mut per_class: Vec<Vec<u8>> = vec![vec![kv_region]; cache.classes.len()];
+            // Every cache group's class takes its blocks from the KV region(s) (`[kv_rw, kv_ro]`
+            // in dual-arena `"always"` mode so `bands`/`slab` manage both in one ledger).
+            let kv_regions = match kv_ro_region {
+                Some(ro) => vec![kv_region, ro],
+                None => vec![kv_region],
+            };
+            let mut per_class: Vec<Vec<u8>> = vec![kv_regions; cache.classes.len()];
             per_class.push(Vec::new());
             stated.push(Group {
                 id: *id,

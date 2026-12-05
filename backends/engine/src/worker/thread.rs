@@ -1658,9 +1658,11 @@ impl Thread {
             }
         }
 
-        // A runner that prepared a shape switches to it whole (`Runner::switch_shape`, which ends
-        // its serving graphs' pairing with the generation), and the shape's graphs serve.
+        // Arm KV-cache trial write-protection BEFORE switching runners so the first trial batch
+        // cannot overwrite committed KV/state (`"always"` blocks trial publication; `"trial"`
+        // evacuates active tail + live delta state and freezes main arena RO).
         for runner in &mut self.runners {
+            runner.begin_trial_protection(number)?;
             if runner
                 .reshaped()
                 .is_some_and(|(shaped, _)| shaped == number)
@@ -1715,9 +1717,13 @@ impl Thread {
         let reshaped = runner.commit_shape(number)?;
         if !reshaped {
             runner.graphs().commit(number)?;
-            if !runner.commit_model(number) {
+            let switched_model = runner.commit_model(number);
+            runner.commit_trial_protection(number)?;
+            if !switched_model {
                 return Ok(());
             }
+        } else {
+            runner.commit_trial_protection(number)?;
         }
 
         let graphs = runner.graphs();
@@ -1754,7 +1760,8 @@ impl Thread {
                 .and_then(|served| match served {
                     true => Ok(()),
                     false => runner.graphs().rollback(number),
-                });
+                })
+                .and_then(|()| runner.rollback_trial_protection(number));
             if rolled_back.is_ok() {
                 rolled_back = result;
             }

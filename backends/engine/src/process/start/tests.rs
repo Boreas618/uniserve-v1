@@ -334,12 +334,13 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
         (open.clone(), opened.clone())
     };
     let regions = kv_regions(&open);
-    assert_eq!(regions.len(), 1);
+    assert_eq!(regions.len(), 2);
     let kv = regions[0];
+    let kv_ro = regions[1];
 
-    // Once admission opened, a successor epoch of the layout finds the region holding every unit
-    // past those it reserves (an arena reserves none), over the segments the start's rank created
-    // and its head granted.
+    // Once admission opened, a successor epoch of the layout finds the dual KV regions holding
+    // every unit past those reserved (conserving exact physical units across `[kv_rw, kv_ro]`),
+    // over the segments the start's rank created and its head granted.
     open_admission(&engine);
     let mut successor = launch.clone();
     successor.epoch = 2;
@@ -350,17 +351,21 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     let (_, next_opened) = next.session().unwrap();
     let limit = open.regions[kv].limit;
     assert_eq!(
-        next_opened.regions[kv],
-        (opened.regions[kv].0, limit - open.regions[kv].reserved)
+        next_opened.regions[kv].1 + next_opened.regions[kv_ro].1,
+        limit - open.regions[kv].reserved
     );
+    assert_eq!(next_opened.regions[kv].0, opened.regions[kv].0);
+    assert_eq!(next_opened.regions[kv_ro].0, opened.regions[kv_ro].0);
     let units: u32 = next_opened.segments[kv]
         .iter()
+        .chain(&next_opened.segments[kv_ro])
         .map(|(_, _, units)| units)
         .sum();
     assert_eq!(units, limit);
     assert!(
         next_opened.segments[kv]
             .iter()
+            .chain(&next_opened.segments[kv_ro])
             .all(|(segment, _, _)| segment.epoch == launch.epoch)
     );
     next.close().unwrap();
