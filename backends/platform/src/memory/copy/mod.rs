@@ -16,7 +16,7 @@
 mod pitched;
 
 use crate::driver::driver;
-use crate::memory::lease::{Issued, Keeper, Lease, Memory};
+use crate::memory::lease::{Issued, Keeper, Lease, Memory, WriteLease};
 use crate::sys::cuda as sys;
 use crate::{CaptureStatus, Error, Point, Result, Stream};
 
@@ -169,6 +169,26 @@ pub fn copy_to_host(to: &mut [u8], from: &Lease, stream: &Stream) -> Result<()> 
     Ok(())
 }
 
+/// Copies the bytes `from` lends into the base-private writable alias `to` lends, in stream order
+/// (`cuMemcpyAsync`), holding both leases until the device passes the copy.
+///
+/// # Errors
+///
+/// As [`copy`].
+pub fn write_copy(to: &WriteLease, from: &Lease, stream: &Stream) -> Result<Issued> {
+    copy(to.inner(), from, stream)
+}
+
+/// Copies the pageable host bytes `from` into the base-private writable alias `to` lends, in
+/// stream order (`cuMemcpyAsync`), holding `to` until the device passes the copy.
+///
+/// # Errors
+///
+/// As [`copy_from_host`].
+pub fn write_copy_from_host(to: &WriteLease, from: &[u8], stream: &Stream) -> Result<Issued> {
+    copy_from_host(to.inner(), from, stream)
+}
+
 /// Copies `bytes` from `source` to `destination` after preceding work on
 /// `stream` (`cuMemcpyAsync`; direction inferred from unified addresses).
 ///
@@ -287,6 +307,26 @@ pub fn fill_u8(to: &Lease, value: u8, stream: &Stream) -> Result<Issued> {
 /// [`Error::Capturing`] on a capturing stream; the driver's refusal.
 pub fn fill_u32(to: &Lease, value: u32, stream: &Stream) -> Result<Issued> {
     fill(to, value, stream)
+}
+
+/// Sets every byte of the base-private writable alias `to` to `value` in stream order
+/// (`cuMemsetD8Async`).
+///
+/// # Errors
+///
+/// As [`fill_u8`].
+pub fn write_fill_u8(to: &WriteLease, value: u8, stream: &Stream) -> Result<Issued> {
+    fill(to.inner(), value, stream)
+}
+
+/// Sets every 32-bit word of the base-private writable alias `to` to `value` in stream order
+/// (`cuMemsetD32Async`).
+///
+/// # Errors
+///
+/// As [`fill_u32`].
+pub fn write_fill_u32(to: &WriteLease, value: u32, stream: &Stream) -> Result<Issued> {
+    fill(to.inner(), value, stream)
 }
 
 /// The call a fill's refusal on a capturing stream names.
@@ -514,6 +554,16 @@ impl CopyBatch {
             _ => self.host.push((to, from)),
         }
         Ok(())
+    }
+
+    /// Adds a copy from `from` into the base-private writable alias `to`. Empty copies are
+    /// ignored.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when the leases differ in length.
+    pub fn push_write(&mut self, to: WriteLease, from: Lease) -> Result<()> {
+        self.push(to.into_inner(), from)
     }
 
     pub fn len(&self) -> usize {

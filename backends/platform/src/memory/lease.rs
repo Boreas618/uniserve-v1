@@ -229,6 +229,106 @@ impl Lease {
     }
 }
 
+/// Base-private owning share of a hardware-writable alias inside a [`crate::DualMapping`].
+///
+/// Unlike [`Lease`], a `WriteLease` cannot construct an `ops` tensor, enter
+/// `Handles<ObjectEntry>`, or produce a [`DevicePtr`] / [`DeviceRange`]: it is accepted only by
+/// base-internal write primitives ([`crate::write_copy`], [`crate::write_copy_from_host`],
+/// [`crate::write_fill_u8`], [`crate::write_fill_u32`], [`crate::CopyBatch::push_write`],
+/// [`Issued::hold_write`], and trusted base micro-kernels). Its lifetime shares the backing
+/// [`crate::DualMapping`] owner so the mapping stays live until every stream operation holding it
+/// has completed.
+///
+/// A `WriteLease` cannot be passed where a kernel-facing [`Lease`] is required:
+///
+/// ```compile_fail,E0308
+/// fn takes_kernel_lease(_: &platform::Lease) {}
+/// fn reject_write_lease(w: &platform::WriteLease) {
+///     takes_kernel_lease(w);
+/// }
+/// ```
+#[derive(Clone)]
+pub struct WriteLease {
+    inner: Lease,
+}
+
+impl fmt::Debug for WriteLease {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WriteLease")
+            .field("owner", &self.id())
+            .field("bytes", &self.bytes())
+            .finish()
+    }
+}
+
+impl WriteLease {
+    /// Wraps a [`Lease`] over a base-private writable mapping as a [`WriteLease`].
+    ///
+    /// # Safety
+    ///
+    /// `inner` must lend device memory mapped `Protection::ReadWrite` exclusively for base-side
+    /// writes, never exposed as a kernel-facing [`Lease`].
+    pub(crate) unsafe fn from_lease(inner: Lease) -> Self {
+        Self { inner }
+    }
+
+    /// The underlying [`Lease`] for crate-internal copy, fill, and stream-ordering primitives.
+    pub(crate) fn inner(&self) -> &Lease {
+        &self.inner
+    }
+
+    /// Consumes this [`WriteLease`] into its crate-internal [`Lease`] for [`Issued`] /
+    /// [`crate::CopyBatch`] retention.
+    pub(crate) fn into_inner(self) -> Lease {
+        self.inner
+    }
+
+    /// The writable range's length in bytes.
+    pub fn bytes(&self) -> u64 {
+        self.inner.bytes()
+    }
+
+    /// Narrows to the `bytes` starting at relative byte `offset`, sharing the same owner.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `[offset, offset + bytes)` lies outside this range.
+    pub fn slice(&self, offset: u64, bytes: u64) -> Result<Self> {
+        Ok(Self {
+            inner: self.inner.slice(offset, bytes)?,
+        })
+    }
+
+    /// The identity of the backing owner: equal for every lease of one owner.
+    pub fn id(&self) -> usize {
+        self.inner.id()
+    }
+
+    /// Whether `other` shares the same backing owner.
+    pub fn same_owner(&self, other: &Self) -> bool {
+        self.inner.same_owner(&other.inner)
+    }
+
+    /// A weak handle naming the backing owner without extending its lifetime.
+    pub fn downgrade(&self) -> WeakLease {
+        self.inner.downgrade()
+    }
+
+    /// Exposes the raw writable device address strictly for launching a trusted base micro-kernel
+    /// (`Function::launch_ex`) whose caller holds this [`WriteLease`] inside the launch's
+    /// [`Issued`] / [`Behind`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must never convert the address into a [`DevicePtr`], [`DeviceRange`],
+    /// [`Lease`], `ops::Tensor`, `ops::Operand`, or `Handles<ObjectEntry>`, and must keep this
+    /// [`WriteLease`] held behind the launch's stream point.
+    pub unsafe fn launch_address(&self) -> u64 {
+        self.inner.address()
+    }
+}
+
 /// Device work issued on one stream and not yet known to have ended: the leases of the memory
 /// it uses, and the stream.
 ///
@@ -270,6 +370,11 @@ impl Issued {
     /// Holds `lease` for the work: it returns with the others, behind the work's point.
     pub fn hold(&mut self, lease: Lease) {
         self.leases.push(lease);
+    }
+
+    /// Holds a base-private [`WriteLease`] for the work: it returns behind the work's point.
+    pub fn hold_write(&mut self, lease: WriteLease) {
+        self.leases.push(lease.into_inner());
     }
 
     /// Takes over the leases of `other`, work issued on the same stream: both return behind one
@@ -761,5 +866,33 @@ mod tests {
         assert_eq!(zero.trace_id(), 0);
         let empty = Lease::empty();
         assert_eq!(empty.trace_id(), 0);
+    }
+
+    /// A [`WriteLease`] narrows strictly inside its byte span, shares owner identity with its
+    /// slices, and keeps the backing owner alive until its final slice drops.
+    #[test]
+    fn a_write_lease_slices_within_bounds_and_retains_owner() {
+        let (owner, raw) = lease(0x8000, 0x200);
+        // SAFETY: synthetic address used purely for WriteLease bounds and ownership checks.
+        let whole = unsafe { WriteLease::from_lease(raw) };
+        assert_eq!(whole.bytes(), 0x200);
+        // SAFETY: test inspects raw address without wrapping it in any kernel-facing type.
+        assert_eq!(unsafe { whole.launch_address() }, 0x8000);
+
+        let sub = whole.slice(0x40, 0x80).unwrap();
+        assert_eq!(sub.bytes(), 0x80);
+        // SAFETY: as above.
+        assert_eq!(unsafe { sub.launch_address() }, 0x8040);
+        assert!(sub.same_owner(&whole));
+        assert!(whole.slice(0x180, 0x81).is_err());
+        assert!(sub.slice(0x80, 1).is_err());
+        assert!(whole.slice(u64::MAX, 1).is_err());
+
+        let weak = whole.downgrade();
+        drop(owner);
+        drop(whole);
+        assert!(weak.alive());
+        drop(sub);
+        assert!(!weak.alive());
     }
 }

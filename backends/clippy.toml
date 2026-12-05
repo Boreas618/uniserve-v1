@@ -22,4 +22,5 @@ disallowed-methods = [
   { path = "hlse_core::decision::Candidates::partition", reason = "a decision is a package's: the base lends candidates and never divides them" },
   { path = "platform::DevicePtr::from_address", reason = "device addresses are made only in `platform` and `ops`; reach memory through its lease (`platform::Lease`)" },
   { path = "platform::DeviceRange::new", reason = "device ranges are made only in `platform` and `ops`; reach memory through its lease (`platform::Lease`)" },
+  { path = "platform::WriteLease::launch_address", reason = "writable dual-mapping addresses are for trusted base micro-kernels only and must never enter ops tensors or Handles<ObjectEntry>" },
 ]

@@ -1,6 +1,7 @@
 //! Virtual memory management: shareable physical allocations, their handles,
 //! and mappings of other allocations into this process.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -8,7 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::driver::{Driver, driver, in_context, reserve_addresses};
 use crate::sys::cuda as sys;
-use crate::{DeviceGuard, DeviceId, Error, PrimaryContext, Result, lock, reclaim};
+use crate::{
+    DeviceGuard, DeviceId, DevicePtr, DeviceRange, Error, Lease, PrimaryContext, Result,
+    WriteLease, lock, reclaim,
+};
 
 /// One owned reference to a CUDA VMM physical allocation (`CUmemGenericAllocationHandle`).
 ///
@@ -492,30 +496,108 @@ impl VirtualRange {
     /// over a mapped range changes its access in place, at an unchanged
     /// address.
     pub(crate) fn grant(&self, devices: &[DeviceId], protection: Protection) -> Result<()> {
-        let descriptors = devices
-            .iter()
-            .map(|device| {
-                Ok(sys::CUmemAccessDesc::device(
-                    device.handle()?,
-                    protection.flags(),
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let driver = driver()?;
-        // SAFETY: the range is fully mapped; the descriptors are live.
-        driver.check(
-            unsafe {
-                (driver.mem_set_access)(
-                    self.address,
-                    self.reserved,
-                    descriptors.as_ptr(),
-                    descriptors.len(),
-                )
-            },
-            "cuMemSetAccess",
-        )
+        grant_devices(self.address, self.reserved, devices, protection)
     }
+}
+
+/// Grants `protection` over `[address, address + bytes)` to every device in `devices`.
+/// Runs with the mapping's context current.
+fn grant_devices(
+    address: u64,
+    bytes: usize,
+    devices: &[DeviceId],
+    protection: Protection,
+) -> Result<()> {
+    let descriptors = devices
+        .iter()
+        .map(|device| {
+            Ok(sys::CUmemAccessDesc::device(
+                device.handle()?,
+                protection.flags(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let driver = driver()?;
+    driver.check(
+        // SAFETY: the caller guarantees `[address, address + bytes)` is mapped and `descriptors`
+        // stays live for the call.
+        unsafe { (driver.mem_set_access)(address, bytes, descriptors.as_ptr(), descriptors.len()) },
+        "cuMemSetAccess",
+    )
+}
+
+/// Imports a batch of POSIX VMM descriptors on `device`, fanning out across up to 4 host threads
+/// once the batch reaches 128 descriptors so large segmented pools import in parallel.
+fn import_descriptors(
+    device: DeviceId,
+    descriptors: &[&OwnedFd],
+) -> Vec<Result<OwnedAllocationHandle>> {
+    if descriptors.len() >= 128 {
+        let workers = descriptors.len().min(4);
+        let chunk = descriptors.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = descriptors
+                .chunks(chunk)
+                .map(|slice| {
+                    scope.spawn(move || -> Vec<Result<OwnedAllocationHandle>> {
+                        let ctx = match PrimaryContext::retain(device) {
+                            Ok(ctx) => ctx,
+                            Err(err) => {
+                                return (0..slice.len())
+                                    .map(|_| Err(Error::invalid(err.to_string())))
+                                    .collect();
+                            }
+                        };
+                        let _entered = match ctx.enter() {
+                            Ok(guard) => guard,
+                            Err(err) => {
+                                return (0..slice.len())
+                                    .map(|_| Err(Error::invalid(err.to_string())))
+                                    .collect();
+                            }
+                        };
+                        slice
+                            .iter()
+                            .map(|descriptor| import_descriptor(descriptor.as_fd()))
+                            .collect()
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(descriptors.len());
+            for handle in handles {
+                match handle.join() {
+                    Ok(part) => out.extend(part),
+                    Err(_) => out.push(Err(Error::invalid(
+                        "a VMM descriptor import thread panicked",
+                    ))),
+                }
+            }
+            out
+        })
+    } else {
+        descriptors
+            .iter()
+            .map(|descriptor| import_descriptor(descriptor.as_fd()))
+            .collect()
+    }
+}
+
+/// Creates a process-local unexported physical VMM allocation of `bytes` on `device`
+/// (`CU_MEM_HANDLE_TYPE_NONE`), consuming no POSIX file descriptor.
+/// Runs with `device`'s primary context current.
+fn create_local_allocation(device: DeviceId, bytes: usize) -> Result<OwnedAllocationHandle> {
+    let driver = driver()?;
+    let properties =
+        sys::CUmemAllocationProp::device(device.handle()?, sys::CU_MEM_HANDLE_TYPE_NONE);
+    let mut handle = 0;
+    driver.check(
+        // SAFETY: the driver reads `properties` and writes one fresh handle to `handle`.
+        unsafe { (driver.mem_create)(&mut handle, bytes, &properties, 0) },
+        "cuMemCreate",
+    )?;
+    // SAFETY: `cuMemCreate` created a fresh unmapped allocation owned exclusively here.
+    Ok(unsafe { OwnedAllocationHandle::from_raw(handle) })
 }
 
 impl Drop for VirtualRange {
@@ -766,6 +848,11 @@ impl PhysicalAllocation {
         released
     }
 
+    /// The raw creating `CUmemGenericAllocationHandle` while still owned here.
+    pub(crate) fn raw_handle(&self) -> Option<u64> {
+        self.handle
+    }
+
     /// Takes the creating handle and its [`CREATED`] byte count out of this
     /// allocation so the caller can release it synchronously or fold it into a
     /// batched range teardown without queueing a separate reclaimer job.
@@ -1010,55 +1097,8 @@ impl SegmentedMapping {
         // handle import scales across host CPUs before mapping into the reserved VA range. Each
         // imported handle is owned by `OwnedAllocationHandle`, so any unconsumed handle releases
         // itself on drop if an earlier segment fails or a worker panics.
-        let imported: Vec<Result<OwnedAllocationHandle>> = if placed.len() >= 128 {
-            let workers = placed.len().min(4);
-            let chunk = placed.len().div_ceil(workers);
-            let device = self.device;
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = placed
-                    .chunks(chunk)
-                    .map(|slice| {
-                        scope.spawn(move || -> Vec<Result<OwnedAllocationHandle>> {
-                            let ctx = match PrimaryContext::retain(device) {
-                                Ok(ctx) => ctx,
-                                Err(err) => {
-                                    return (0..slice.len())
-                                        .map(|_| Err(Error::invalid(err.to_string())))
-                                        .collect();
-                                }
-                            };
-                            let _entered = match ctx.enter() {
-                                Ok(guard) => guard,
-                                Err(err) => {
-                                    return (0..slice.len())
-                                        .map(|_| Err(Error::invalid(err.to_string())))
-                                        .collect();
-                                }
-                            };
-                            slice
-                                .iter()
-                                .map(|&(_, _, _, descriptor)| import_descriptor(descriptor.as_fd()))
-                                .collect()
-                        })
-                    })
-                    .collect();
-                let mut out = Vec::with_capacity(placed.len());
-                for handle in handles {
-                    match handle.join() {
-                        Ok(part) => out.extend(part),
-                        Err(_) => out.push(Err(Error::invalid(
-                            "a VMM descriptor import thread panicked",
-                        ))),
-                    }
-                }
-                out
-            })
-        } else {
-            placed
-                .iter()
-                .map(|&(_, _, _, descriptor)| import_descriptor(descriptor.as_fd()))
-                .collect()
-        };
+        let descriptors: Vec<&OwnedFd> = placed.iter().map(|&(_, _, _, d)| d).collect();
+        let imported = import_descriptors(self.device, &descriptors);
 
         let mut mapped: Vec<(usize, usize)> = Vec::with_capacity(placed.len());
         let mut result = Ok(());
@@ -1353,28 +1393,11 @@ impl SegmentedMapping {
     /// Grants `protection` over one mapped segment to every device of
     /// `access`. Runs with the mapping's context current.
     fn grant(&self, offset: usize, bytes: usize, protection: Protection) -> Result<()> {
-        let descriptors = self
-            .access
-            .iter()
-            .map(|device| {
-                Ok(sys::CUmemAccessDesc::device(
-                    device.handle()?,
-                    protection.flags(),
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let driver = driver()?;
-        driver.check(
-            // SAFETY: the segment is mapped; the descriptors are live.
-            unsafe {
-                (driver.mem_set_access)(
-                    self.address + offset as u64,
-                    bytes,
-                    descriptors.as_ptr(),
-                    descriptors.len(),
-                )
-            },
-            "cuMemSetAccess",
+        grant_devices(
+            self.address + offset as u64,
+            bytes,
+            &self.access,
+            protection,
         )
     }
 }
@@ -1415,6 +1438,1281 @@ impl Drop for SegmentedMapping {
                 }
                 if created_bytes > 0 {
                     self.range.track_created(created_bytes);
+                }
+            }
+        }
+    }
+}
+
+/// An unmapped CUDA VMM virtual address guard region (`cuMemAddressReserve` with zero physical
+/// backing and no access grant).
+///
+/// Consumes zero physical HBM. Any kernel read or write touching `[address, address + len)`
+/// triggers a hardware `CUDA_ERROR_ILLEGAL_ADDRESS` (700) fault. Built directly on
+/// [`VirtualRange`] so teardown and permission-map tracking match every other VMM reservation.
+pub struct GuardHole {
+    device: DeviceId,
+    address: u64,
+    bytes: usize,
+    // Declared last so fields above remain valid until teardown; frees VA reservation on drop.
+    _range: VirtualRange,
+}
+
+impl GuardHole {
+    /// The minimum reservation granularity of a guard hole on `device` (2 MiB on GB200).
+    pub fn granularity(device: DeviceId) -> Result<usize> {
+        HandleType::Descriptor.granularity(device)
+    }
+
+    /// Reserves an unmapped guard region of `bytes` (a positive multiple of
+    /// [`GuardHole::granularity`]) on `device`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `bytes` is not a positive multiple of the granularity or the driver refuses.
+    pub fn reserve(device: DeviceId, bytes: usize) -> Result<Self> {
+        let granularity = Self::granularity(device)?;
+        if bytes == 0 || !bytes.is_multiple_of(granularity) {
+            return Err(Error::invalid(format!(
+                "a guard hole of {bytes} bytes must be a positive multiple of the \
+                 {granularity}-byte granularity"
+            )));
+        }
+        let context = PrimaryContext::retain(device)?;
+        let _guard = context.enter()?;
+        let mut range = VirtualRange::new(context);
+        range.reserve(bytes, granularity)?;
+        let address = range.address();
+        Ok(Self {
+            device,
+            address,
+            bytes,
+            _range: range,
+        })
+    }
+
+    /// Reserves one granularity-sized unmapped guard region (2 MiB on GB200) on `device`.
+    pub fn reserve_min(device: DeviceId) -> Result<Self> {
+        let granularity = Self::granularity(device)?;
+        Self::reserve(device, granularity)
+    }
+
+    /// The device on which this guard hole is reserved.
+    pub fn device(&self) -> DeviceId {
+        self.device
+    }
+
+    /// The first virtual address of the unmapped guard hole.
+    pub fn address(&self) -> u64 {
+        self.address
+    }
+
+    /// The reserved length in bytes (zero physical bytes are backed).
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+
+    /// Whether the guard hole spans zero bytes (always `false`).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether `address` falls inside `[self.address(), self.address() + self.len())`.
+    pub fn contains(&self, address: u64) -> bool {
+        let Some(end) = self.address.checked_add(self.bytes as u64) else {
+            return false;
+        };
+        address >= self.address && address < end
+    }
+}
+
+/// Access role of one segment inside a contiguous [`DualMapping`] virtual reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentKind {
+    /// Permanently unmapped virtual address guard hole: zero physical memory, faults
+    /// (`CUDA_ERROR_ILLEGAL_ADDRESS`) on any kernel read or write. Cannot be mapped.
+    Guard,
+    /// Dual-mapped segment: mapped [`Protection::ReadOnly`] in the kernel-facing VA range and
+    /// [`Protection::ReadWrite`] in the base-private write alias, both backed by the exact same
+    /// single physical `CUmemGenericAllocationHandle`.
+    DualReadOnly,
+    /// Single-mapped [`Protection::ReadWrite`] segment in the kernel-facing VA range (no
+    /// base-private write alias; e.g. `MutableArena`, step pages, or mutable per-page suffix).
+    /// Supports in-place [`DualMapping::protect_segment`] for `"trial"` mode.
+    ReadWrite,
+}
+
+/// Physical backing of one mapped segment inside a [`DualMapping`].
+enum SegmentBacking {
+    /// Imported (`cuMemImportFromShareableHandle`) or process-local (`cuMemCreate` with
+    /// `CU_MEM_HANDLE_TYPE_NONE`) physical allocation handle.
+    Owned(Arc<OwnedAllocationHandle>),
+    /// Exportable physical allocation created by this mapping (`PhysicalAllocation::create`),
+    /// mapped directly through its single creating `CUmemGenericAllocationHandle`.
+    Created(Arc<PhysicalAllocation>),
+}
+
+impl SegmentBacking {
+    fn raw(&self) -> Result<u64> {
+        match self {
+            Self::Owned(owned) => Ok(owned.raw()),
+            Self::Created(created) => created
+                .raw_handle()
+                .ok_or_else(|| Error::invalid("physical allocation handle was already released")),
+        }
+    }
+}
+
+/// Pure planned layout of one segment inside a [`DualMapping`], separated from driver calls so
+/// layout invariants and multi-segment write-span resolution are unit-tested without a GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DualSegmentPlan {
+    kernel_offset: usize,
+    rw_offset: Option<usize>,
+    reserved: usize,
+    kind: SegmentKind,
+}
+
+/// Computes the contiguous `kernel_range` layout and guarded `rw_range` layout for `segments`.
+///
+/// Adjacent [`SegmentKind::DualReadOnly`] segments remain contiguous in `rw_range` so multi-segment
+/// blocks (such as KV blocks straddling 2 MiB segments in `ImmutableArena`) resolve to one
+/// contiguous [`WriteLease`]. Runs of `DualReadOnly` segments separated by a `Guard` or
+/// `ReadWrite` segment are separated by a `granularity`-byte guard hole in `rw_range`, and
+/// `rw_range` is flanked by leading and trailing `granularity`-byte guard holes whenever at least
+/// one `DualReadOnly` segment exists.
+fn compute_dual_layout(
+    segments: &[(usize, SegmentKind)],
+    granularity: usize,
+) -> Result<(Vec<DualSegmentPlan>, usize, Option<usize>)> {
+    if granularity == 0 {
+        return Err(Error::invalid("VMM granularity must be positive"));
+    }
+    if segments.is_empty()
+        || segments
+            .iter()
+            .any(|&(bytes, _)| bytes == 0 || !bytes.is_multiple_of(granularity))
+    {
+        return Err(Error::invalid(format!(
+            "dual-mapping segments must be positive multiples of the {granularity}-byte granularity"
+        )));
+    }
+
+    let has_dual = segments
+        .iter()
+        .any(|&(_, kind)| kind == SegmentKind::DualReadOnly);
+    let mut plans = Vec::with_capacity(segments.len());
+    let mut kernel_total = 0_usize;
+    let mut rw_total = if has_dual { granularity } else { 0 };
+    let mut seen_dual = false;
+    let mut need_rw_gap = false;
+
+    for &(bytes, kind) in segments {
+        let rw_offset = match kind {
+            SegmentKind::DualReadOnly => {
+                if need_rw_gap {
+                    rw_total = rw_total
+                        .checked_add(granularity)
+                        .ok_or_else(|| Error::invalid("dual-mapping write alias size overflows"))?;
+                    need_rw_gap = false;
+                }
+                let at = rw_total;
+                rw_total = rw_total
+                    .checked_add(bytes)
+                    .ok_or_else(|| Error::invalid("dual-mapping write alias size overflows"))?;
+                seen_dual = true;
+                Some(at)
+            }
+            SegmentKind::Guard | SegmentKind::ReadWrite => {
+                if seen_dual {
+                    need_rw_gap = true;
+                }
+                None
+            }
+        };
+        plans.push(DualSegmentPlan {
+            kernel_offset: kernel_total,
+            rw_offset,
+            reserved: bytes,
+            kind,
+        });
+        kernel_total = kernel_total
+            .checked_add(bytes)
+            .ok_or_else(|| Error::invalid("dual-mapping kernel range size overflows"))?;
+    }
+
+    let rw_total = if has_dual {
+        let end = rw_total
+            .checked_add(granularity)
+            .ok_or_else(|| Error::invalid("dual-mapping write alias size overflows"))?;
+        Some(end)
+    } else {
+        None
+    };
+
+    Ok((plans, kernel_total, rw_total))
+}
+
+/// One segment's runtime state inside a [`DualMapping`].
+struct DualSegment {
+    kernel_offset: usize,
+    rw_offset: Option<usize>,
+    reserved: usize,
+    /// Currently mapped bytes (`<= reserved`; reset to `reserved` when unmapped).
+    mapped: usize,
+    kind: SegmentKind,
+    kernel_protection: Protection,
+    backing: Option<SegmentBacking>,
+}
+
+/// Pure span resolver translating `[kernel_offset, kernel_offset + bytes)` into an `rw_range`
+/// offset and length, verifying every touched segment is a mapped [`SegmentKind::DualReadOnly`]
+/// segment contiguous in both `kernel_range` and `rw_range`.
+fn resolve_write_span_offsets(
+    segments: &[DualSegment],
+    kernel_offset: u64,
+    bytes: u64,
+) -> Result<(u64, usize)> {
+    let end = kernel_offset
+        .checked_add(bytes)
+        .ok_or_else(|| Error::invalid("write span offset overflows"))?;
+    let len = usize::try_from(bytes)
+        .map_err(|_| Error::invalid("write span larger than address space"))?;
+
+    let start_idx = segments
+        .iter()
+        .position(|seg| {
+            let seg_start = seg.kernel_offset as u64;
+            let seg_end = seg_start + seg.reserved as u64;
+            kernel_offset >= seg_start && kernel_offset < seg_end
+        })
+        .ok_or_else(|| {
+            Error::invalid(format!(
+                "kernel offset {kernel_offset:#x} lies outside the dual mapping"
+            ))
+        })?;
+
+    let first = &segments[start_idx];
+    if first.kind != SegmentKind::DualReadOnly {
+        return Err(Error::invalid(format!(
+            "segment {start_idx} has role {:?}, not DualReadOnly",
+            first.kind
+        )));
+    }
+    if first.backing.is_none() {
+        return Err(Error::invalid(format!("segment {start_idx} is not mapped")));
+    }
+    let first_rw = first
+        .rw_offset
+        .ok_or_else(|| Error::invalid(format!("segment {start_idx} has no write alias offset")))?;
+    let first_mapped_end = first.kernel_offset as u64 + first.mapped as u64;
+    if kernel_offset >= first_mapped_end && !(bytes == 0 && kernel_offset == first_mapped_end) {
+        return Err(Error::invalid(format!(
+            "kernel offset {kernel_offset:#x} lies in the unmapped tail of segment {start_idx}"
+        )));
+    }
+
+    let delta = kernel_offset - first.kernel_offset as u64;
+    let rw_offset = first_rw as u64 + delta;
+    if bytes == 0 || end <= first_mapped_end {
+        return Ok((rw_offset, len));
+    }
+
+    // Spans past `start_idx`: verify every covered segment is mapped `DualReadOnly` and
+    // contiguous in both `kernel_range` and `rw_range`.
+    if first.mapped != first.reserved {
+        return Err(Error::invalid(format!(
+            "write span crosses the unmapped tail of partially mapped segment {start_idx}"
+        )));
+    }
+    let mut prev_kernel_end = first_mapped_end;
+    let mut prev_rw_end = first_rw as u64 + first.mapped as u64;
+    for (idx, seg) in segments.iter().enumerate().skip(start_idx + 1) {
+        if seg.kind != SegmentKind::DualReadOnly {
+            return Err(Error::invalid(format!(
+                "write span crosses non-DualReadOnly segment {idx} ({:?})",
+                seg.kind
+            )));
+        }
+        if seg.backing.is_none() {
+            return Err(Error::invalid(format!(
+                "write span crosses unmapped segment {idx}"
+            )));
+        }
+        let seg_kernel = seg.kernel_offset as u64;
+        let seg_rw = seg
+            .rw_offset
+            .ok_or_else(|| Error::invalid(format!("segment {idx} has no write alias offset")))?
+            as u64;
+        if seg_kernel != prev_kernel_end || seg_rw != prev_rw_end {
+            return Err(Error::invalid(format!(
+                "write span crosses a discontinuity before segment {idx}"
+            )));
+        }
+        let seg_mapped_end = seg_kernel + seg.mapped as u64;
+        if end <= seg_mapped_end {
+            return Ok((rw_offset, len));
+        }
+        if seg.mapped != seg.reserved {
+            return Err(Error::invalid(format!(
+                "write span crosses the unmapped tail of partially mapped segment {idx}"
+            )));
+        }
+        prev_kernel_end = seg_mapped_end;
+        prev_rw_end = seg_rw + seg.mapped as u64;
+    }
+
+    Err(Error::invalid(format!(
+        "write span [{kernel_offset:#x}, {end:#x}) reaches past the dual mapping"
+    )))
+}
+
+/// Same-process single-handle VMM dual mapping with inline [`SegmentKind::Guard`] holes and
+/// compile-time isolation of the base-private writable alias ([`WriteLease`]).
+///
+/// Built directly on [`VirtualRange`] and [`PhysicalAllocation`]:
+///
+/// - `kernel_range` holds one contiguous kernel-facing VA range of arbitrary [`SegmentKind`]
+///   segments (such as `[Guard, DualReadOnly, Guard, ...]` for `TableRing` or
+///   `[DualReadOnly..., Guard, ReadWrite...]` for `[ImmutableArena | GuardHole | MutableArena]`).
+/// - `rw_range` holds a separate guarded VA reservation mapping every [`SegmentKind::DualReadOnly`]
+///   segment with [`Protection::ReadWrite`] for `device` alone, backed by the **exact same single**
+///   `CUmemGenericAllocationHandle` as its [`Protection::ReadOnly`] mapping in `kernel_range`.
+/// - The `rw` alias is never exposed as a [`Lease`], [`DevicePtr`], or raw address; callers reach
+///   it exclusively through [`WriteLease`], which cannot construct `ops` tensors or enter
+///   `Handles<ObjectEntry>`.
+/// - On drop, `rw_range` unmaps and frees before `kernel_range` unmaps, frees, and releases the
+///   backing physical handles in FIFO reclaimer order.
+pub struct DualMapping {
+    device: DeviceId,
+    kernel_address: u64,
+    kernel_bytes: usize,
+    rw_address: Option<u64>,
+    /// Devices granted access to `kernel_range` (`device` first).
+    access: Vec<DeviceId>,
+    segments: Vec<DualSegment>,
+    // Declared in exact drop order: `DualMapping::drop` populates both ranges, then `rw_range`
+    // drops first (queuing RW unmaps + address free) and `kernel_range` drops last (queuing RO/RW
+    // unmaps + address free + physical handle releases after both aliases are unmapped).
+    rw_range: Option<VirtualRange>,
+    kernel_range: VirtualRange,
+}
+
+impl DualMapping {
+    /// Segment index of the mapped payload inside [`Self::create_guarded`],
+    /// [`Self::create_local_guarded`], [`Self::import_guarded`], and
+    /// [`Self::import_handle_guarded`] (flanked by guard holes at indices 0 and 2).
+    pub const GUARDED_SEGMENT: usize = 1;
+
+    /// The minimum granularity of segments in a [`DualMapping`] on `device` (2 MiB on GB200).
+    pub fn granularity(device: DeviceId) -> Result<usize> {
+        PhysicalAllocation::granularity(device)
+    }
+
+    /// Reserves a contiguous kernel-facing VA range partitioned according to `segments` and,
+    /// whenever any [`SegmentKind::DualReadOnly`] segment is present, a separate guarded
+    /// base-private writable alias reservation. No physical memory is mapped yet.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `segments` is empty, any segment length is not a positive multiple of the
+    /// device's descriptor granularity, sizes overflow, or the driver refuses the reservation.
+    pub fn reserve(
+        device: DeviceId,
+        segments: &[(usize, SegmentKind)],
+        access: &[DeviceId],
+    ) -> Result<Self> {
+        let granularity = HandleType::Descriptor.granularity(device)?;
+        let (plans, kernel_bytes, rw_bytes) = compute_dual_layout(segments, granularity)?;
+
+        let mut devices = vec![device];
+        devices.extend(access.iter().filter(|peer| **peer != device));
+
+        let context = PrimaryContext::retain(device)?;
+        let _guard = context.enter()?;
+
+        let mut kernel_range = VirtualRange::new(context.clone());
+        kernel_range.reserve(kernel_bytes, granularity)?;
+        let kernel_address = kernel_range.address();
+
+        let (rw_range, rw_address) = match rw_bytes {
+            Some(bytes) => {
+                let mut range = VirtualRange::new(context);
+                range.reserve(bytes, granularity)?;
+                let addr = range.address();
+                (Some(range), Some(addr))
+            }
+            None => (None, None),
+        };
+
+        let segments = plans
+            .into_iter()
+            .map(|plan| DualSegment {
+                kernel_offset: plan.kernel_offset,
+                rw_offset: plan.rw_offset,
+                reserved: plan.reserved,
+                mapped: plan.reserved,
+                kind: plan.kind,
+                kernel_protection: match plan.kind {
+                    SegmentKind::ReadWrite => Protection::ReadWrite,
+                    SegmentKind::DualReadOnly | SegmentKind::Guard => Protection::ReadOnly,
+                },
+                backing: None,
+            })
+            .collect();
+
+        Ok(Self {
+            device,
+            kernel_address,
+            kernel_bytes,
+            rw_address,
+            access: devices,
+            segments,
+            rw_range,
+            kernel_range,
+        })
+    }
+
+    /// Creates a single exportable [`DualMapping`] of `bytes` (a positive multiple of
+    /// [`DualMapping::granularity`]), flanked on both sides by unmapped [`SegmentKind::Guard`]
+    /// holes at indices 0 and 2, with the dual-mapped payload at [`Self::GUARDED_SEGMENT`] (1).
+    pub fn create_guarded(
+        device: DeviceId,
+        bytes: usize,
+        access: &[DeviceId],
+    ) -> Result<(Self, OwnedFd)> {
+        let granularity = Self::granularity(device)?;
+        let mut mapping = Self::reserve(
+            device,
+            &[
+                (granularity, SegmentKind::Guard),
+                (bytes, SegmentKind::DualReadOnly),
+                (granularity, SegmentKind::Guard),
+            ],
+            access,
+        )?;
+        let descriptor = mapping.create_segment(Self::GUARDED_SEGMENT)?;
+        Ok((mapping, descriptor))
+    }
+
+    /// Creates a single process-local (non-exported) [`DualMapping`] of `bytes`, flanked by
+    /// unmapped guard holes at indices 0 and 2, with the dual-mapped payload at
+    /// [`Self::GUARDED_SEGMENT`] (1). Consumes no POSIX file descriptor.
+    pub fn create_local_guarded(
+        device: DeviceId,
+        bytes: usize,
+        access: &[DeviceId],
+    ) -> Result<Self> {
+        let granularity = HandleType::Descriptor.granularity(device)?;
+        let mut mapping = Self::reserve(
+            device,
+            &[
+                (granularity, SegmentKind::Guard),
+                (bytes, SegmentKind::DualReadOnly),
+                (granularity, SegmentKind::Guard),
+            ],
+            access,
+        )?;
+        mapping.create_segment_local(Self::GUARDED_SEGMENT)?;
+        Ok(mapping)
+    }
+
+    /// Imports an existing physical allocation exported as `descriptor` (`bytes` long) into a
+    /// guarded single-payload [`DualMapping`] at [`Self::GUARDED_SEGMENT`] (1).
+    pub fn import_guarded(
+        device: DeviceId,
+        descriptor: &OwnedFd,
+        bytes: usize,
+        access: &[DeviceId],
+    ) -> Result<Self> {
+        let granularity = HandleType::Descriptor.granularity(device)?;
+        let mut mapping = Self::reserve(
+            device,
+            &[
+                (granularity, SegmentKind::Guard),
+                (bytes, SegmentKind::DualReadOnly),
+                (granularity, SegmentKind::Guard),
+            ],
+            access,
+        )?;
+        mapping.import_segment(Self::GUARDED_SEGMENT, descriptor)?;
+        Ok(mapping)
+    }
+
+    /// Imports an existing physical allocation exported as a [`ShareableHandle`] (`Fabric` or
+    /// `Descriptor`) into a guarded single-payload [`DualMapping`] at [`Self::GUARDED_SEGMENT`].
+    pub fn import_handle_guarded(
+        device: DeviceId,
+        handle: &ShareableHandle,
+        bytes: usize,
+        access: &[DeviceId],
+    ) -> Result<Self> {
+        let granularity = HandleType::Descriptor.granularity(device)?;
+        let mut mapping = Self::reserve(
+            device,
+            &[
+                (granularity, SegmentKind::Guard),
+                (bytes, SegmentKind::DualReadOnly),
+                (granularity, SegmentKind::Guard),
+            ],
+            access,
+        )?;
+        mapping.import_segment_handle(Self::GUARDED_SEGMENT, handle)?;
+        Ok(mapping)
+    }
+
+    /// The device owning this mapping.
+    pub fn device(&self) -> DeviceId {
+        self.device
+    }
+
+    /// Base virtual address of the kernel-facing contiguous reservation.
+    pub fn kernel_address(&self) -> u64 {
+        self.kernel_address
+    }
+
+    /// Total reserved length in bytes of the kernel-facing VA range (including guard holes).
+    pub fn kernel_len(&self) -> usize {
+        self.kernel_bytes
+    }
+
+    /// Number of segments in this mapping (including [`SegmentKind::Guard`] segments).
+    pub fn segments(&self) -> usize {
+        self.segments.len()
+    }
+
+    /// Byte offset of segment `index` within `kernel_range`.
+    pub fn segment_offset(&self, index: usize) -> Option<usize> {
+        self.segments.get(index).map(|seg| seg.kernel_offset)
+    }
+
+    /// Current byte length of segment `index` (mapped length when mapped, reserved length when
+    /// unmapped).
+    pub fn segment_len(&self, index: usize) -> Option<usize> {
+        self.segments.get(index).map(|seg| seg.mapped)
+    }
+
+    /// Reserved byte length of segment `index`.
+    pub fn segment_reserved(&self, index: usize) -> Option<usize> {
+        self.segments.get(index).map(|seg| seg.reserved)
+    }
+
+    /// Access role of segment `index`.
+    pub fn segment_kind(&self, index: usize) -> Option<SegmentKind> {
+        self.segments.get(index).map(|seg| seg.kind)
+    }
+
+    /// Kernel-facing virtual address of segment `index`.
+    pub fn segment_kernel_address(&self, index: usize) -> Option<u64> {
+        self.segments
+            .get(index)
+            .map(|seg| self.kernel_address + seg.kernel_offset as u64)
+    }
+
+    /// Whether segment `index` currently has physical storage mapped.
+    pub fn is_mapped(&self, index: usize) -> bool {
+        self.segments
+            .get(index)
+            .is_some_and(|seg| seg.backing.is_some())
+    }
+
+    /// Exact sum of physical bytes currently mapped across all segments (zero estimation).
+    pub fn mapped_bytes(&self) -> usize {
+        self.segments
+            .iter()
+            .filter(|seg| seg.backing.is_some())
+            .map(|seg| seg.mapped)
+            .sum()
+    }
+
+    /// The fabric handle exported by segment `index` when created here on a fabric-capable device.
+    pub fn fabric_handle(&self, index: usize) -> Option<[u8; 64]> {
+        match self.segments.get(index)?.backing.as_ref()? {
+            SegmentBacking::Created(created) => created.fabric_handle(),
+            SegmentBacking::Owned(_) => None,
+        }
+    }
+
+    /// Shared ownership of the [`PhysicalAllocation`] created for segment `index`, if any.
+    pub fn allocation(&self, index: usize) -> Option<Arc<PhysicalAllocation>> {
+        match self.segments.get(index)?.backing.as_ref()? {
+            SegmentBacking::Created(created) => Some(Arc::clone(created)),
+            SegmentBacking::Owned(_) => None,
+        }
+    }
+
+    /// Creates exportable physical storage for segment `index`, maps its single handle into
+    /// `kernel_range` (and into `rw_range` if [`SegmentKind::DualReadOnly`]), and returns its
+    /// POSIX descriptor for retention by a Storage Server.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `index` is out of range, is a [`SegmentKind::Guard`] hole, is already mapped,
+    /// or the driver refuses.
+    pub fn create_segment(&mut self, index: usize) -> Result<OwnedFd> {
+        let bytes = self.require_unmapped_mappable(index)?;
+        let (created, descriptor) = PhysicalAllocation::create(self.device, bytes)?;
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        self.map_segment(index, bytes, SegmentBacking::Created(Arc::new(created)))?;
+        Ok(descriptor)
+    }
+
+    /// Creates process-local (non-exported) physical storage for segment `index` and maps it.
+    /// Consumes no POSIX file descriptor.
+    pub fn create_segment_local(&mut self, index: usize) -> Result<()> {
+        let bytes = self.require_unmapped_mappable(index)?;
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        let handle = create_local_allocation(self.device, bytes)?;
+        self.map_segment(index, bytes, SegmentBacking::Owned(Arc::new(handle)))
+    }
+
+    /// Creates `bytes` of process-local physical storage at the start of segment `index` (leaving
+    /// `[bytes, reserved)` unmapped), mirroring [`SegmentedMapping::create_within`].
+    pub fn create_segment_within(&mut self, index: usize, bytes: usize) -> Result<()> {
+        let reserved = self.require_unmapped_mappable(index)?;
+        let granularity = HandleType::Descriptor.granularity(self.device)?;
+        if bytes == 0 || !bytes.is_multiple_of(granularity) || bytes > reserved {
+            return Err(Error::invalid(format!(
+                "segment {index} of {reserved} bytes cannot hold {bytes} bytes in multiples of \
+                 the {granularity}-byte granularity"
+            )));
+        }
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        let handle = create_local_allocation(self.device, bytes)?;
+        self.map_segment(index, bytes, SegmentBacking::Owned(Arc::new(handle)))
+    }
+
+    /// Imports an existing physical allocation from `descriptor` into segment `index` using a
+    /// single `CUmemGenericAllocationHandle` mapped to both `kernel_range` (`ReadOnly` for
+    /// [`SegmentKind::DualReadOnly`]) and `rw_range` (`ReadWrite`).
+    pub fn import_segment(&mut self, index: usize, descriptor: &OwnedFd) -> Result<()> {
+        let bytes = self.require_unmapped_mappable(index)?;
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        let handle = import_descriptor(descriptor.as_fd())?;
+        self.map_segment(index, bytes, SegmentBacking::Owned(Arc::new(handle)))
+    }
+
+    /// Imports an existing physical allocation from a [`ShareableHandle`] (`Fabric` or
+    /// `Descriptor`) into segment `index`.
+    pub fn import_segment_handle(&mut self, index: usize, handle: &ShareableHandle) -> Result<()> {
+        let bytes = self.require_unmapped_mappable(index)?;
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        let imported = handle.import()?;
+        self.map_segment(index, bytes, SegmentBacking::Owned(Arc::new(imported)))
+    }
+
+    /// Maps every `(index, descriptor)` in `imports` in one context entry, using parallel
+    /// descriptor import for large pools and coalescing contiguous `cuMemSetAccess` grants on both
+    /// `kernel_range` and `rw_range`.
+    pub fn import_segments(&mut self, imports: &[(usize, &OwnedFd)]) -> Result<()> {
+        let mut placed = Vec::with_capacity(imports.len());
+        for &(index, descriptor) in imports {
+            let bytes = self.require_unmapped_mappable(index)?;
+            let seg = &self.segments[index];
+            placed.push((
+                index,
+                seg.kernel_offset,
+                seg.rw_offset,
+                bytes,
+                seg.kind,
+                seg.kernel_protection,
+                descriptor,
+            ));
+        }
+        if placed.is_empty() {
+            return Ok(());
+        }
+        placed.sort_by_key(|&(_, kernel_offset, ..)| kernel_offset);
+
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        let driver = driver()?;
+
+        let descriptors: Vec<&OwnedFd> = placed.iter().map(|entry| entry.6).collect();
+        let imported = import_descriptors(self.device, &descriptors);
+
+        let mut kernel_mapped: Vec<(usize, usize, Protection)> = Vec::with_capacity(placed.len());
+        let mut rw_mapped: Vec<(usize, usize)> = Vec::new();
+        let mut result = Ok(());
+
+        for (&(index, kernel_offset, rw_offset, bytes, kind, protection, _), handle) in
+            placed.iter().zip(imported)
+        {
+            let owned = match handle {
+                Ok(owned) => owned,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            };
+            let raw = owned.raw();
+            let kernel_addr = self.kernel_address + kernel_offset as u64;
+            let map_kernel = driver.check(
+                // SAFETY: `kernel_addr` lies inside `kernel_range`, unmapped, for `bytes`.
+                unsafe { (driver.mem_map)(kernel_addr, bytes, 0, raw, 0) },
+                "cuMemMap",
+            );
+            if let Err(error) = map_kernel {
+                result = Err(error);
+                break;
+            }
+            if kind == SegmentKind::DualReadOnly {
+                let rw_base = self.rw_address.ok_or_else(|| {
+                    Error::invalid("DualReadOnly segment missing base-private rw reservation")
+                })?;
+                let rw_off = rw_offset
+                    .ok_or_else(|| Error::invalid("DualReadOnly segment missing rw offset"))?;
+                let rw_addr = rw_base + rw_off as u64;
+                let map_rw = driver.check(
+                    // SAFETY: `rw_addr` lies inside `rw_range`, unmapped, backed by the same handle.
+                    unsafe { (driver.mem_map)(rw_addr, bytes, 0, raw, 0) },
+                    "cuMemMap",
+                );
+                if let Err(error) = map_rw {
+                    // SAFETY: unwind the kernel mapping we just made before dropping `owned`.
+                    let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+                    result = Err(error);
+                    break;
+                }
+                crate::trace::map(crate::trace::Range::Address(rw_addr));
+                rw_mapped.push((rw_off, bytes));
+            }
+            let seg = &mut self.segments[index];
+            seg.mapped = bytes;
+            seg.backing = Some(SegmentBacking::Owned(Arc::new(owned)));
+            crate::trace::map(crate::trace::Range::Address(kernel_addr));
+            kernel_mapped.push((kernel_offset, bytes, protection));
+        }
+
+        // Coalesce contiguous runs with matching protection on `kernel_range`.
+        let mut kernel_runs: Vec<(usize, usize, Protection)> = Vec::new();
+        for (offset, bytes, protection) in kernel_mapped {
+            match kernel_runs.last_mut() {
+                Some((start, len, prot)) if *start + *len == offset && *prot == protection => {
+                    *len += bytes;
+                }
+                _ => kernel_runs.push((offset, bytes, protection)),
+            }
+        }
+        for (offset, bytes, protection) in kernel_runs {
+            let granted = grant_devices(
+                self.kernel_address + offset as u64,
+                bytes,
+                &self.access,
+                protection,
+            );
+            result = result.and(granted);
+        }
+
+        // Coalesce contiguous runs on `rw_range` (`ReadWrite` for `self.device` alone).
+        if let Some(rw_base) = self.rw_address {
+            rw_mapped.sort_by_key(|&(offset, _)| offset);
+            let mut rw_runs: Vec<(usize, usize)> = Vec::new();
+            for (offset, bytes) in rw_mapped {
+                match rw_runs.last_mut() {
+                    Some((start, len)) if *start + *len == offset => *len += bytes,
+                    _ => rw_runs.push((offset, bytes)),
+                }
+            }
+            for (offset, bytes) in rw_runs {
+                let granted = grant_devices(
+                    rw_base + offset as u64,
+                    bytes,
+                    &[self.device],
+                    Protection::ReadWrite,
+                );
+                result = result.and(granted);
+            }
+        }
+
+        result
+    }
+
+    /// Unmaps segment `index` from `kernel_range` (and `rw_range` if [`SegmentKind::DualReadOnly`])
+    /// and synchronously releases its physical handle if unshared.
+    pub fn release_segment(&mut self, index: usize) -> Result<()> {
+        self.release_segments(&[index])
+    }
+
+    /// Unmaps every mapped segment in `indices` in one context entry and releases unshared handles
+    /// synchronously. Unmapped or [`SegmentKind::Guard`] segments in `indices` are no-ops once
+    /// bounds are checked.
+    pub fn release_segments(&mut self, indices: &[usize]) -> Result<()> {
+        let mut has_mapped = false;
+        for &index in indices {
+            let Some(seg) = self.segments.get(index) else {
+                return Err(Error::invalid(format!("segment {index} does not exist")));
+            };
+            if seg.backing.is_some() {
+                has_mapped = true;
+            }
+        }
+        if !has_mapped {
+            return Ok(());
+        }
+
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        let driver = driver()?;
+
+        let mut to_release = Vec::with_capacity(indices.len());
+        for &index in indices {
+            let seg = &mut self.segments[index];
+            let Some(backing) = seg.backing.take() else {
+                continue;
+            };
+            let kernel_addr = self.kernel_address + seg.kernel_offset as u64;
+            let rw_addr = seg
+                .rw_offset
+                .and_then(|off| self.rw_address.map(|base| base + off as u64));
+            let mapped = seg.mapped;
+            seg.mapped = seg.reserved;
+            to_release.push((kernel_addr, rw_addr, mapped, backing));
+        }
+
+        let mut result = Ok(());
+        for (kernel_addr, rw_addr, bytes, backing) in to_release {
+            if let Some(rw_addr) = rw_addr {
+                // SAFETY: `rw_addr` was mapped by this mapping for `bytes`.
+                let unmapped_rw =
+                    driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap");
+                if unmapped_rw.is_ok() {
+                    crate::trace::release(crate::trace::Range::Address(rw_addr));
+                    crate::trace::unmap(crate::trace::Range::Address(rw_addr));
+                }
+                result = result.and(unmapped_rw);
+            }
+            // SAFETY: `kernel_addr` was mapped by this mapping for `bytes`.
+            let unmapped_kernel = driver.check(
+                unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
+                "cuMemUnmap",
+            );
+            if unmapped_kernel.is_ok() {
+                crate::trace::release(crate::trace::Range::Address(kernel_addr));
+                crate::trace::unmap(crate::trace::Range::Address(kernel_addr));
+            }
+            result = result.and(unmapped_kernel);
+
+            match backing {
+                SegmentBacking::Owned(handle) => {
+                    if let Some(owned) = Arc::into_inner(handle) {
+                        // SAFETY: last owner of this physical handle after both aliases unmapped.
+                        let released = driver.check(
+                            unsafe { (driver.mem_release)(owned.into_raw()) },
+                            "cuMemRelease",
+                        );
+                        result = result.and(released);
+                    }
+                }
+                SegmentBacking::Created(created) => {
+                    if let Some(mut unique) = Arc::into_inner(created) {
+                        let (creating, created_bytes) = unique.take_created();
+                        if let Some(creating) = creating {
+                            // SAFETY: sole owner of creating handle after both aliases unmapped.
+                            let released = driver
+                                .check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
+                            if released.is_ok() && created_bytes > 0 {
+                                count_created(self.device, created_bytes, false);
+                            }
+                            result = result.and(released);
+                        }
+                        drop(unique);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    /// Migrates the physical backing of mapped segment `from` directly into unmapped segment `to`
+    /// of identical byte length without freeing or reallocating physical GPU memory (for dynamic
+    /// 2 MiB segment migration between `ImmutableArena` and `MutableArena`).
+    ///
+    /// The caller has drained all device accesses to `from` before calling.
+    pub fn move_segment(&mut self, from: usize, to: usize) -> Result<()> {
+        if from == to {
+            return Err(Error::invalid("cannot move a segment onto itself"));
+        }
+        let target_bytes = self.require_unmapped_mappable(to)?;
+        let Some(src) = self.segments.get(from) else {
+            return Err(Error::invalid(format!("segment {from} does not exist")));
+        };
+        if src.backing.is_none() {
+            return Err(Error::invalid(format!("segment {from} is not mapped")));
+        }
+        if src.mapped != target_bytes {
+            return Err(Error::invalid(format!(
+                "cannot move segment {from} ({} bytes) into segment {to} ({target_bytes} bytes)",
+                src.mapped
+            )));
+        }
+
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        let driver = driver()?;
+
+        let (kernel_addr, rw_addr, bytes, backing) = {
+            let src = &mut self.segments[from];
+            let backing = src
+                .backing
+                .take()
+                .ok_or_else(|| Error::invalid(format!("segment {from} is not mapped")))?;
+            let kernel_addr = self.kernel_address + src.kernel_offset as u64;
+            let rw_addr = src
+                .rw_offset
+                .and_then(|off| self.rw_address.map(|base| base + off as u64));
+            let mapped = src.mapped;
+            src.mapped = src.reserved;
+            (kernel_addr, rw_addr, mapped, backing)
+        };
+
+        if let Some(rw_addr) = rw_addr {
+            // SAFETY: `rw_addr` was mapped by this mapping for `bytes`.
+            driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap")?;
+            crate::trace::release(crate::trace::Range::Address(rw_addr));
+            crate::trace::unmap(crate::trace::Range::Address(rw_addr));
+        }
+        driver.check(
+            // SAFETY: `kernel_addr` was mapped by this mapping for `bytes`.
+            unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
+            "cuMemUnmap",
+        )?;
+        crate::trace::release(crate::trace::Range::Address(kernel_addr));
+        crate::trace::unmap(crate::trace::Range::Address(kernel_addr));
+
+        self.map_segment(to, bytes, backing)
+    }
+
+    /// Changes the kernel-facing access protection of a mapped [`SegmentKind::ReadWrite`] segment
+    /// in place (`cuMemSetAccess`), e.g. freezing a single-arena KV pool to
+    /// [`Protection::ReadOnly`] during `"trial"` mode and restoring it on commit/rollback.
+    ///
+    /// Refuses [`SegmentKind::Guard`] and [`SegmentKind::DualReadOnly`] segments so a hardware
+    /// read-only dual-mapped segment can never be weakened to writable on its kernel VA.
+    pub fn protect_segment(&mut self, index: usize, protection: Protection) -> Result<()> {
+        self.protect_segments(&[index], protection)
+    }
+
+    /// Changes the kernel-facing access protection of every mapped [`SegmentKind::ReadWrite`]
+    /// segment in `indices` in one context entry, coalescing contiguous mapped runs into a single
+    /// `cuMemSetAccess` call per run so freezing/thawing a multi-GiB arena during `"trial"` mode
+    /// avoids per-segment driver overhead.
+    ///
+    /// Validates every index before issuing any driver call: refuses out-of-range, unmapped,
+    /// [`SegmentKind::Guard`], and [`SegmentKind::DualReadOnly`] segments.
+    pub fn protect_segments(&mut self, indices: &[usize], protection: Protection) -> Result<()> {
+        let mut selected: Vec<(usize, usize, usize)> = Vec::with_capacity(indices.len());
+        for &index in indices {
+            let Some(seg) = self.segments.get(index) else {
+                return Err(Error::invalid(format!("segment {index} does not exist")));
+            };
+            if seg.kind != SegmentKind::ReadWrite {
+                return Err(Error::invalid(format!(
+                    "segment {index} has role {:?}: only ReadWrite segments support protect_segments",
+                    seg.kind
+                )));
+            }
+            if seg.backing.is_none() {
+                return Err(Error::invalid(format!("segment {index} is not mapped")));
+            }
+            selected.push((seg.kernel_offset, seg.mapped, index));
+        }
+        if selected.is_empty() {
+            return Ok(());
+        }
+        selected.sort_unstable_by_key(|&(offset, _, _)| offset);
+        selected.dedup_by_key(|entry| entry.0);
+
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for &(offset, bytes, _) in &selected {
+            match runs.last_mut() {
+                Some((start, len)) if *start + *len == offset => *len += bytes,
+                _ => runs.push((offset, bytes)),
+            }
+        }
+
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        for (offset, bytes) in runs {
+            grant_devices(
+                self.kernel_address + offset as u64,
+                bytes,
+                &self.access,
+                protection,
+            )?;
+        }
+        for (_, _, index) in selected {
+            self.segments[index].kernel_protection = protection;
+        }
+        Ok(())
+    }
+
+    /// Kernel-facing [`Lease`] covering the entire reserved kernel VA range `[kernel_address,
+    /// kernel_address + kernel_len)` and keeping this [`DualMapping`] alive until every lease
+    /// drops.
+    pub fn kernel_lease(self: &Arc<Self>) -> Lease {
+        // SAFETY: `Arc<Self>` keeps `self` and its VA ranges alive until every lease drops.
+        unsafe { self.kernel_lease_with(Arc::clone(self)) }
+    }
+
+    /// Kernel-facing [`Lease`] covering the entire reserved kernel VA range, sharing `owner`.
+    ///
+    /// # Safety
+    ///
+    /// `owner` must keep this [`DualMapping`] alive for at least as long as any clone of `owner`
+    /// exists (for example, `Arc<Storage>` holding `Mutex<DualMapping>`).
+    pub unsafe fn kernel_lease_with<T: Any + Send + Sync>(&self, owner: Arc<T>) -> Lease {
+        let range = DeviceRange::new(
+            DevicePtr::from_address(self.kernel_address),
+            self.kernel_bytes,
+        );
+        // SAFETY: forwarded from caller's `owner` lifetime guarantee.
+        unsafe { Lease::new(owner, range) }
+    }
+
+    /// Kernel-facing [`Lease`] narrowed to segment `index` (`ReadOnly` for
+    /// [`SegmentKind::DualReadOnly`], `ReadWrite` for [`SegmentKind::ReadWrite`]). Refuses
+    /// [`SegmentKind::Guard`] and unmapped segments.
+    pub fn segment_ro_lease(self: &Arc<Self>, index: usize) -> Result<Lease> {
+        // SAFETY: `Arc<Self>` keeps `self` alive until every lease drops.
+        unsafe { self.segment_ro_lease_with(Arc::clone(self), index) }
+    }
+
+    /// Kernel-facing [`Lease`] narrowed to segment `index`, sharing `owner`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::kernel_lease_with`].
+    pub unsafe fn segment_ro_lease_with<T: Any + Send + Sync>(
+        &self,
+        owner: Arc<T>,
+        index: usize,
+    ) -> Result<Lease> {
+        let Some(seg) = self.segments.get(index) else {
+            return Err(Error::invalid(format!("segment {index} does not exist")));
+        };
+        if seg.kind == SegmentKind::Guard {
+            return Err(Error::invalid(format!(
+                "segment {index} is a Guard hole and cannot be leased"
+            )));
+        }
+        if seg.backing.is_none() {
+            return Err(Error::invalid(format!("segment {index} is not mapped")));
+        }
+        let range = DeviceRange::new(
+            DevicePtr::from_address(self.kernel_address + seg.kernel_offset as u64),
+            seg.mapped,
+        );
+        // SAFETY: forwarded from caller's `owner` lifetime guarantee.
+        Ok(unsafe { Lease::new(owner, range) })
+    }
+
+    /// Base-private [`WriteLease`] for [`SegmentKind::DualReadOnly`] segment `index`.
+    ///
+    /// The returned [`WriteLease`] cannot be converted into a [`Lease`], [`DevicePtr`],
+    /// `ops::Tensor`, or `Handles<ObjectEntry>`.
+    pub fn segment_write_lease(self: &Arc<Self>, index: usize) -> Result<WriteLease> {
+        // SAFETY: `Arc<Self>` keeps `self` alive until every write lease drops.
+        unsafe { self.segment_write_lease_with(Arc::clone(self), index) }
+    }
+
+    /// Base-private [`WriteLease`] for [`SegmentKind::DualReadOnly`] segment `index`, sharing
+    /// `owner`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::kernel_lease_with`].
+    pub unsafe fn segment_write_lease_with<T: Any + Send + Sync>(
+        &self,
+        owner: Arc<T>,
+        index: usize,
+    ) -> Result<WriteLease> {
+        let Some(seg) = self.segments.get(index) else {
+            return Err(Error::invalid(format!("segment {index} does not exist")));
+        };
+        if seg.kind != SegmentKind::DualReadOnly {
+            return Err(Error::invalid(format!(
+                "segment {index} has role {:?}, not DualReadOnly",
+                seg.kind
+            )));
+        }
+        if seg.backing.is_none() {
+            return Err(Error::invalid(format!("segment {index} is not mapped")));
+        }
+        let rw_base = self
+            .rw_address
+            .ok_or_else(|| Error::invalid("dual mapping holds no write alias"))?;
+        let rw_offset = seg
+            .rw_offset
+            .ok_or_else(|| Error::invalid(format!("segment {index} has no write alias offset")))?;
+        let range = DeviceRange::new(
+            DevicePtr::from_address(rw_base + rw_offset as u64),
+            seg.mapped,
+        );
+        // SAFETY: `range` lies exclusively in `rw_range` (`ReadWrite`), owned by `owner`.
+        Ok(unsafe { WriteLease::from_lease(Lease::new(owner, range)) })
+    }
+
+    /// Base-private [`WriteLease`] corresponding to kernel-range byte span
+    /// `[kernel_offset, kernel_offset + bytes)`, validated to lie entirely within a contiguous
+    /// mapped [`SegmentKind::DualReadOnly`] run (supporting multi-segment blocks straddling 2 MiB
+    /// boundaries in `ImmutableArena`).
+    pub fn write_lease_at(self: &Arc<Self>, kernel_offset: u64, bytes: u64) -> Result<WriteLease> {
+        // SAFETY: `Arc<Self>` keeps `self` alive until every write lease drops.
+        unsafe { self.write_lease_at_with(Arc::clone(self), kernel_offset, bytes) }
+    }
+
+    /// Base-private [`WriteLease`] for `[kernel_offset, kernel_offset + bytes)`, sharing `owner`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::kernel_lease_with`].
+    pub unsafe fn write_lease_at_with<T: Any + Send + Sync>(
+        &self,
+        owner: Arc<T>,
+        kernel_offset: u64,
+        bytes: u64,
+    ) -> Result<WriteLease> {
+        let rw_base = self
+            .rw_address
+            .ok_or_else(|| Error::invalid("dual mapping holds no write alias"))?;
+        let (rw_offset, len) = resolve_write_span_offsets(&self.segments, kernel_offset, bytes)?;
+        let range = DeviceRange::new(DevicePtr::from_address(rw_base + rw_offset), len);
+        // SAFETY: `range` lies inside mapped contiguous `DualReadOnly` segments of `rw_range`.
+        Ok(unsafe { WriteLease::from_lease(Lease::new(owner, range)) })
+    }
+
+    /// Validates that segment `index` exists, is not a [`SegmentKind::Guard`] hole, and is not
+    /// currently mapped, returning its reserved byte length.
+    fn require_unmapped_mappable(&self, index: usize) -> Result<usize> {
+        let Some(seg) = self.segments.get(index) else {
+            return Err(Error::invalid(format!("segment {index} does not exist")));
+        };
+        if seg.kind == SegmentKind::Guard {
+            return Err(Error::invalid(format!(
+                "segment {index} is a Guard hole and cannot be mapped"
+            )));
+        }
+        if seg.backing.is_some() {
+            return Err(Error::invalid(format!("segment {index} is mapped already")));
+        }
+        Ok(seg.reserved)
+    }
+
+    /// Maps `backing` for `bytes` into `kernel_range` (and into `rw_range` if
+    /// [`SegmentKind::DualReadOnly`]) with `self.device`'s primary context current. Unwinds any
+    /// partial mapping on error so no ungranted VA remains mapped.
+    fn map_segment(&mut self, index: usize, bytes: usize, backing: SegmentBacking) -> Result<()> {
+        let driver = driver()?;
+        let raw = backing.raw()?;
+        let (kernel_offset, rw_offset, kind, kernel_protection) = {
+            let seg = &self.segments[index];
+            (
+                seg.kernel_offset,
+                seg.rw_offset,
+                seg.kind,
+                seg.kernel_protection,
+            )
+        };
+        let kernel_addr = self.kernel_address + kernel_offset as u64;
+
+        driver.check(
+            // SAFETY: `kernel_addr` lies inside `kernel_range`, currently unmapped, for `bytes`.
+            unsafe { (driver.mem_map)(kernel_addr, bytes, 0, raw, 0) },
+            "cuMemMap",
+        )?;
+        if let Err(error) = grant_devices(kernel_addr, bytes, &self.access, kernel_protection) {
+            // SAFETY: unwind the fresh mapping before `backing` drops.
+            let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+            return Err(error);
+        }
+
+        if kind == SegmentKind::DualReadOnly {
+            let rw_base = self.rw_address.ok_or_else(|| {
+                // SAFETY: unwind kernel mapping on invariant mismatch.
+                let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+                Error::invalid("DualReadOnly segment missing base-private rw reservation")
+            })?;
+            let rw_off = rw_offset.ok_or_else(|| {
+                // SAFETY: unwind kernel mapping on invariant mismatch.
+                let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+                Error::invalid("DualReadOnly segment missing rw offset")
+            })?;
+            let rw_addr = rw_base + rw_off as u64;
+
+            if let Err(error) = driver.check(
+                // SAFETY: `rw_addr` lies inside `rw_range`, unmapped, backed by the same handle.
+                unsafe { (driver.mem_map)(rw_addr, bytes, 0, raw, 0) },
+                "cuMemMap",
+            ) {
+                // SAFETY: unwind kernel mapping before `backing` drops.
+                let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+                return Err(error);
+            }
+            if let Err(error) = grant_devices(rw_addr, bytes, &[self.device], Protection::ReadWrite)
+            {
+                // SAFETY: unwind the fresh `rw_addr` mapping before `backing` drops.
+                let _ = unsafe { (driver.mem_unmap)(rw_addr, bytes) };
+                // SAFETY: unwind the fresh `kernel_addr` mapping before `backing` drops.
+                let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+                return Err(error);
+            }
+            crate::trace::map(crate::trace::Range::Address(rw_addr));
+        }
+
+        crate::trace::map(crate::trace::Range::Address(kernel_addr));
+        let seg = &mut self.segments[index];
+        seg.mapped = bytes;
+        seg.backing = Some(backing);
+        Ok(())
+    }
+}
+
+impl Drop for DualMapping {
+    fn drop(&mut self) {
+        // Defer all RW unmaps into `rw_range` (dropped first) and all kernel unmaps + unshared
+        // physical handles into `kernel_range` (dropped second), preserving strict FIFO unmap
+        // before release inside the reclaimer with zero per-segment closure fanout.
+        for seg in &mut self.segments {
+            let Some(backing) = seg.backing.take() else {
+                continue;
+            };
+            if let (Some(rw_range), Some(rw_base), Some(rw_off)) =
+                (self.rw_range.as_mut(), self.rw_address, seg.rw_offset)
+            {
+                let rw_addr = rw_base + rw_off as u64;
+                let range = crate::trace::Range::Address(rw_addr);
+                crate::trace::release(range);
+                crate::trace::unmap_dropped(range);
+                rw_range.defer_unmap(rw_addr, seg.mapped);
+            }
+            let kernel_addr = self.kernel_address + seg.kernel_offset as u64;
+            let range = crate::trace::Range::Address(kernel_addr);
+            crate::trace::release(range);
+            crate::trace::unmap_dropped(range);
+            self.kernel_range.defer_unmap(kernel_addr, seg.mapped);
+
+            match backing {
+                SegmentBacking::Owned(handle) => {
+                    if let Some(owned) = Arc::into_inner(handle) {
+                        self.kernel_range.adopt(owned.into_raw());
+                    }
+                }
+                SegmentBacking::Created(created) => {
+                    if let Some(mut unique) = Arc::into_inner(created) {
+                        let (creating, created_bytes) = unique.take_created();
+                        if let Some(creating) = creating {
+                            self.kernel_range.adopt(creating);
+                        }
+                        if created_bytes > 0 {
+                            self.kernel_range.track_created(created_bytes);
+                        }
+                    }
                 }
             }
         }
@@ -1471,5 +2769,133 @@ mod tests {
             message: "invalid argument",
         };
         assert!(is_fabric_unsupported_error(&invalid));
+    }
+
+    /// Pure layout test for guarded single-payload, TableRing, and `[ImmutableArena | GuardHole |
+    /// MutableArena]` dual-mapping partitions: verifies guard holes, contiguous `rw_range` runs,
+    /// and rejection of unaligned or empty segment lists without touching a GPU.
+    #[test]
+    fn dual_mapping_layout_keeps_adjacent_dual_segments_contiguous_and_guards_runs() {
+        let g = 2 << 20;
+
+        // Invalid inputs are refused.
+        assert!(compute_dual_layout(&[], g).is_err());
+        assert!(compute_dual_layout(&[(0, SegmentKind::DualReadOnly)], g).is_err());
+        assert!(compute_dual_layout(&[(g + 1, SegmentKind::DualReadOnly)], g).is_err());
+
+        // ReadWrite-only layout needs no rw alias reservation.
+        let (plans, k_len, rw_len) =
+            compute_dual_layout(&[(g, SegmentKind::ReadWrite), (g, SegmentKind::Guard)], g)
+                .unwrap();
+        assert_eq!(k_len, 2 * g);
+        assert_eq!(rw_len, None);
+        assert_eq!(plans[0].rw_offset, None);
+
+        // TableRing<2>: [Guard, Dual(2M), Guard, Dual(2M), Guard].
+        let (ring, k_len, rw_len) = compute_dual_layout(
+            &[
+                (g, SegmentKind::Guard),
+                (g, SegmentKind::DualReadOnly),
+                (g, SegmentKind::Guard),
+                (g, SegmentKind::DualReadOnly),
+                (g, SegmentKind::Guard),
+            ],
+            g,
+        )
+        .unwrap();
+        assert_eq!(k_len, 5 * g);
+        assert_eq!(rw_len, Some(5 * g));
+        assert_eq!(ring[1].kernel_offset, g);
+        assert_eq!(ring[1].rw_offset, Some(g));
+        assert_eq!(ring[3].kernel_offset, 3 * g);
+        assert_eq!(ring[3].rw_offset, Some(3 * g));
+
+        // Dual arena: [Dual(2M), Dual(4M), Guard(2M), ReadWrite(2M)].
+        let (arena, k_len, rw_len) = compute_dual_layout(
+            &[
+                (g, SegmentKind::DualReadOnly),
+                (2 * g, SegmentKind::DualReadOnly),
+                (g, SegmentKind::Guard),
+                (g, SegmentKind::ReadWrite),
+            ],
+            g,
+        )
+        .unwrap();
+        assert_eq!(k_len, 5 * g);
+        // rw_range = [Guard(2M), Dual(2M), Dual(4M), Guard(2M)] = 10 MiB.
+        assert_eq!(rw_len, Some(5 * g));
+        assert_eq!(arena[0].kernel_offset, 0);
+        assert_eq!(arena[0].rw_offset, Some(g));
+        assert_eq!(arena[1].kernel_offset, g);
+        // Immediately contiguous in rw_range so a block straddling seg 0 and seg 1 gets one slice.
+        assert_eq!(arena[1].rw_offset, Some(2 * g));
+        assert_eq!(arena[2].rw_offset, None);
+        assert_eq!(arena[3].rw_offset, None);
+    }
+
+    /// Verifies `resolve_write_span_offsets` maps single-segment and cross-segment `DualReadOnly`
+    /// spans to exact `rw_range` offsets while rejecting guards, `ReadWrite` segments, unmapped
+    /// segments, and discontinuities.
+    #[test]
+    fn write_span_resolver_allows_contiguous_dual_runs_and_rejects_guards_or_gaps() {
+        let g = 2 << 20;
+        let (plans, _, _) = compute_dual_layout(
+            &[
+                (g, SegmentKind::DualReadOnly),
+                (g, SegmentKind::DualReadOnly),
+                (g, SegmentKind::Guard),
+                (g, SegmentKind::DualReadOnly),
+                (g, SegmentKind::ReadWrite),
+            ],
+            g,
+        )
+        .unwrap();
+
+        // Synthetic mapped backing using handle 0 (never passed to driver on drop).
+        let fake_mapped = || {
+            // SAFETY: handle 0 is explicitly ignored in `OwnedAllocationHandle::drop`.
+            Some(SegmentBacking::Owned(Arc::new(unsafe {
+                OwnedAllocationHandle::from_raw(0)
+            })))
+        };
+
+        let mut segs: Vec<DualSegment> = plans
+            .into_iter()
+            .map(|p| DualSegment {
+                kernel_offset: p.kernel_offset,
+                rw_offset: p.rw_offset,
+                reserved: p.reserved,
+                mapped: p.reserved,
+                kind: p.kind,
+                kernel_protection: Protection::ReadOnly,
+                backing: (p.kind != SegmentKind::Guard).then(fake_mapped).flatten(),
+            })
+            .collect();
+
+        // Straddling seg 0 and seg 1 (both DualReadOnly, contiguous in kernel and rw).
+        let (rw_off, len) = resolve_write_span_offsets(&segs, (g - 4096) as u64, 8192).unwrap();
+        assert_eq!(rw_off, (2 * g - 4096) as u64);
+        assert_eq!(len, 8192);
+
+        // Segment 3 (DualReadOnly after Guard) resolves to its own guarded rw offset.
+        let (rw_off3, len3) =
+            resolve_write_span_offsets(&segs, (3 * g + 256) as u64, 1024).unwrap();
+        assert_eq!(rw_off3, (4 * g + 256) as u64);
+        assert_eq!(len3, 1024);
+
+        // Crossing into Guard (seg 2) fails.
+        assert!(resolve_write_span_offsets(&segs, (2 * g - 64) as u64, 128).is_err());
+        // Starting inside Guard fails.
+        assert!(resolve_write_span_offsets(&segs, (2 * g) as u64, 64).is_err());
+        // Starting inside ReadWrite (seg 4) fails.
+        assert!(resolve_write_span_offsets(&segs, (4 * g) as u64, 64).is_err());
+        // Crossing into unmapped seg 1 fails.
+        segs[1].backing = None;
+        assert!(resolve_write_span_offsets(&segs, (g - 4096) as u64, 8192).is_err());
+        // Within seg 0 alone still succeeds.
+        assert_eq!(
+            resolve_write_span_offsets(&segs, 0, g as u64).unwrap(),
+            (g as u64, g)
+        );
     }
 }
