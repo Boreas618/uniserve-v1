@@ -25,16 +25,21 @@
 //!    meeting ([`Lend::lend`]);
 //! 2. each rank retains its records under its own scope (a get), then ends its part of the
 //!    handoff ([`Handoff`]); a rank that fails first ends its part without taking them;
-//! 3. once every rank's part ended, taken or not, the lender's retention of every lent record
-//!    ends, through the lender's client, on whichever thread ended the last part.
+//! 3. the end of a rank's part ends the lender's retention of that rank's lent records at once,
+//!    through the lender's client, on the rank's own thread, before the rank goes on.
 //!
 //! The get comes before the end of the lender's retention, so no record is ever unretained while
 //! a rank still needs it: between the two, a record has two retainers of the same epoch, which is
 //! a read-only storage's ordinary sharing, counted once on its GPU's quota. Only the rank whose
-//! GPU holds a record maps it; the lender never maps another rank's record. A record no rank took
-//! (its rank failed, or the lender failed after it derived and before the handoff) has the lender
-//! as its only retainer, so the last end releases it and its storage leaves its GPU's quota. The
-//! release does not depend on the lender's thread: the meeting holds the lender's client.
+//! GPU holds a record maps it; the lender never maps another rank's record.
+//!
+//! Once a rank's part ended, its scope alone retains its records, whatever the other ranks and
+//! the lender still do: the rank's own end of a record's retention (a conversion's staging once
+//! its weight is written) releases the record, and its storage leaves its GPU's quota then, which
+//! the load's peak of device storage assumes (`super::peak`). A record its rank did not take (the
+//! rank failed, or the lender failed after it derived and before the handoff) has the lender as
+//! its only retainer, so the end of that rank's part releases it. The release does not depend on
+//! the lender's thread: the meeting holds the lender's client.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
@@ -92,18 +97,16 @@ struct Meeting {
     stated: Vec<Stated>,
     arrived: usize,
     outcome: Option<Outcome>,
-    /// The members whose part of the handoff has not ended: a share not yet stated, or a
-    /// [`Handoff`] not yet ended.
-    open: usize,
-    /// The records the lender's scope retains for the other ranks until the last part ends.
+    /// The records the lender's scope retains for the other ranks, each until its rank's part of
+    /// the handoff ends.
     lent: Option<Lent>,
 }
 
-/// Records the lender's scope retains for other ranks, and the lender's client that ends that
-/// retention.
+/// Records the lender's scope retains for other ranks, by the member each was derived for, and
+/// the lender's client that ends that retention.
 struct Lent {
     lender: Arc<StorageClient>,
-    keys: BTreeSet<Key>,
+    keys: BTreeMap<usize, BTreeSet<Key>>,
 }
 
 impl HostPlan {
@@ -115,7 +118,6 @@ impl HostPlan {
                 stated: Vec::new(),
                 arrived: 0,
                 outcome: None,
-                open: expected,
                 lent: None,
             }),
             ready: Condvar::new(),
@@ -133,45 +135,45 @@ impl HostPlan {
         }
     }
 
-    /// One member's part of the handoff ended. After the last, the lender's retention of every
-    /// lent record ends: each rank that took its records retains them under its own scope by
-    /// then, and a record no rank took is released.
-    fn leave(&self) {
-        let lent = {
+    /// The part of the handoff of `member` (`None`: a member that stated nothing, to which
+    /// nothing was lent) ended: the lender's retention of the records lent to it ends now, on
+    /// the caller's thread, before the member goes on. The member retains the records it took
+    /// under its own scope by then; a record it did not take is released.
+    fn leave(&self, member: Option<usize>) {
+        let (lender, keys) = {
             let mut meeting = lock(&self.state);
-            meeting.open -= 1;
-            if meeting.open > 0 {
+            let Some(lent) = meeting.lent.as_mut() else {
                 return;
-            }
-            meeting.lent.take()
+            };
+            let Some(keys) = member.and_then(|member| lent.keys.remove(&member)) else {
+                return;
+            };
+            (Arc::clone(&lent.lender), keys)
         };
-        let Some(lent) = lent else {
-            return;
-        };
-        // No caller is left to take an error: it is logged, and the records stay retained by the
-        // lender's epoch until that epoch ends.
-        if let Err(error) = lent.lender.end_retention(
-            &lent.keys,
-            "ending the lender's retention of the weights it derived for the host's ranks",
+        // No caller takes an error: it is logged, and the records stay retained by the lender's
+        // epoch until that epoch ends.
+        if let Err(error) = lender.end_retention(
+            &keys,
+            "ending the lender's retention of the weights it derived for a rank of the host",
         ) {
             tracing::warn!(
-                records = lent.keys.len(),
+                records = keys.len(),
                 error = %crate::error::report(&error),
-                "the records derived for the host's ranks stay retained by the lender's scope"
+                "the records derived for a rank of the host stay retained by the lender's scope"
             );
         }
     }
 
-    /// The outcome `outcome` as member's result: the plan and its part of the handoff, or the
-    /// error, which ends its part.
-    fn read(self: &Arc<Self>, outcome: &Outcome) -> Result<Handed> {
+    /// The outcome `outcome` as the result of `member`: the plan and its part of the handoff,
+    /// or the error, which ends its part.
+    fn read(self: &Arc<Self>, member: Option<usize>, outcome: &Outcome) -> Result<Handed> {
         match outcome {
             Ok(plan) => Ok(Handed {
                 plan: plan.clone(),
-                handoff: Handoff(Some(Arc::clone(self))),
+                handoff: Handoff(Some((Arc::clone(self), member))),
             }),
             Err(reason) => {
-                self.leave();
+                self.leave(member);
                 Err(Error::Invalid(format!(
                     "deriving the host's weights: {reason}"
                 )))
@@ -184,18 +186,25 @@ impl HostPlan {
 pub(crate) struct Lend<'a>(&'a HostPlan);
 
 impl Lend<'_> {
-    /// Lends `keys`, records the lender's scope will retain for other ranks once its derivation
+    /// Lends `keys`, records the lender's scope will retain for `member` once its derivation
     /// published them, to the meeting, before the lender derives them: whatever happens to the
-    /// lender afterwards, the end of the last part ends `lender`'s retention of them.
-    pub(crate) fn lend(&self, lender: &Arc<StorageClient>, keys: impl IntoIterator<Item = Key>) {
+    /// lender afterwards, the end of that member's part ends `lender`'s retention of them.
+    pub(crate) fn lend(
+        &self,
+        lender: &Arc<StorageClient>,
+        member: usize,
+        keys: impl IntoIterator<Item = Key>,
+    ) {
         let mut meeting = lock(&self.0.state);
         meeting
             .lent
             .get_or_insert_with(|| Lent {
                 lender: Arc::clone(lender),
-                keys: BTreeSet::new(),
+                keys: BTreeMap::new(),
             })
             .keys
+            .entry(member)
+            .or_default()
             .extend(keys);
     }
 }
@@ -208,18 +217,20 @@ pub(crate) struct Handed {
 }
 
 /// One member's part of the handoff, which ends when it is dropped ([`Handoff::end`]): after the
-/// member retained the records lent to it, or when it fails before.
-pub(crate) struct Handoff(Option<Arc<HostPlan>>);
+/// member retained the records lent to it, or when it fails before. It names the meeting and the
+/// member (`None` for one that stated nothing).
+pub(crate) struct Handoff(Option<(Arc<HostPlan>, Option<usize>)>);
 
 impl Handoff {
-    /// Ends the member's part: it retains its records under its own scope by now, or needs none.
+    /// Ends the member's part: it retains its records under its own scope by now, or needs none,
+    /// and the lender's retention of them has ended when this returns.
     pub(crate) fn end(self) {}
 }
 
 impl Drop for Handoff {
     fn drop(&mut self) {
-        if let Some(plan) = self.0.take() {
-            plan.leave();
+        if let Some((plan, member)) = self.0.take() {
+            plan.leave(member);
         }
     }
 }
@@ -249,11 +260,13 @@ impl HostShare {
                 "a rank stated its weights to the host twice".into(),
             ));
         };
+        // Records are lent to stated members alone, by their place among the process's ranks.
+        let member = stated.as_ref().map(|stated| stated.member);
         let all = {
             let mut meeting = lock(&plan.state);
             if let Some(outcome) = meeting.outcome.clone() {
                 drop(meeting);
-                return plan.read(&outcome);
+                return plan.read(member, &outcome);
             }
             meeting.stated.extend(stated);
             meeting.arrived += 1;
@@ -267,7 +280,7 @@ impl HostShare {
                 Err(error) => Err(crate::error::report(&error)),
             };
             plan.end(outcome.clone());
-            return plan.read(&outcome);
+            return plan.read(member, &outcome);
         }
 
         let outcome = {
@@ -282,17 +295,17 @@ impl HostShare {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         };
-        plan.read(&outcome)
+        plan.read(member, &outcome)
     }
 }
 
 impl Drop for HostShare {
     fn drop(&mut self) {
         if let Some(plan) = self.0.take() {
+            // A meeting a member left before stating computes nothing, so nothing was lent.
             plan.end(Err(
                 "a rank of this process left before it stated its weights to the host".into(),
             ));
-            plan.leave();
         }
     }
 }
@@ -455,7 +468,7 @@ mod tests {
                 .map(|(member, (share, client))| {
                     scope.spawn(move || {
                         share.state(Some(stated(member)), |_, lend| {
-                            lend.lend(client, [key]);
+                            lend.lend(client, 1 - member, [key]);
                             client.call("publishing the lent record", |client| {
                                 let (number, _, storage) = client.allocate(HOST, 4, None)?;
                                 std::fs::File::from(storage).write_all(&[7; 4]).unwrap();
@@ -498,8 +511,8 @@ mod tests {
         assert_eq!(retainers(&mut head, key), None);
     }
 
-    /// The rank a record was derived for fails before it took it: once the lender's part ended
-    /// too, the record is released.
+    /// The rank a record was derived for fails before it took it: the end of its part releases
+    /// the record, while the lender's part is still open.
     #[test]
     fn a_record_its_rank_did_not_take_is_released() {
         let server = StorageServer::start();
@@ -508,9 +521,37 @@ mod tests {
         let (mut handed, lender) = handed(meet(&clients, key, false));
         let taker = handed.remove(1 - lender);
         drop(taker);
-        assert_eq!(retainers(&mut head, key), Some(vec![lender as u32]));
-        handed.remove(0).handoff.end();
         assert_eq!(retainers(&mut head, key), None);
+        handed.remove(0).handoff.end();
+    }
+
+    /// The rank a record was derived for takes it and ends its part before the lender ends its
+    /// own, then ends its retention of the record, as a conversion ends its staging's: the
+    /// record is released at once, without waiting for the lender's part.
+    #[test]
+    fn a_record_its_rank_took_and_released_leaves_before_the_lender_s_part_ends() {
+        let server = StorageServer::start();
+        let (mut head, clients) = ranks(&server);
+        let key = Key([4; 32]);
+        let (mut handed, lender) = handed(meet(&clients, key, false));
+        let taker = 1 - lender;
+        let taking = handed.remove(taker);
+
+        let (found, _) = clients[taker]
+            .call("taking the lent record", |client| {
+                client.get(vec![key], Mode::Read, vec![HOST])
+            })
+            .unwrap();
+        assert_eq!(found.tensors.len(), 1);
+        clients[taker].record_retained_at([key], HOST);
+        taking.handoff.end();
+        assert_eq!(retainers(&mut head, key), Some(vec![taker as u32]));
+
+        clients[taker]
+            .end_retention(&BTreeSet::from([key]), "releasing the converted staging")
+            .unwrap();
+        assert_eq!(retainers(&mut head, key), None);
+        handed.remove(0).handoff.end();
     }
 
     /// The lender fails after the plan was handed and before the other rank took its record:
