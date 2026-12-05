@@ -15,8 +15,10 @@ use crate::observation::record::Recorder;
 use crate::updates::Updater;
 use crate::updates::observe::{Observer, span as observe_span};
 
-/// The formats of the handoff this build writes and reads.
-pub(crate) const FORMATS: service::Versions = service::Versions::one(2);
+/// The formats of the handoff this build writes and reads. Format 3 writes the storage server's
+/// state as one MessagePack `bin`; format 2 wrote it as an array of its bytes, which the same
+/// field reads as well.
+pub(crate) const FORMATS: service::Versions = service::Versions::new(2, 3);
 
 
 /// Wire payload sent from the old leader to the target member during a planned leader handover
