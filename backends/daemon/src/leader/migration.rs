@@ -34,10 +34,11 @@
 //! the next image's stream migrates from it as this one would have, with what the stream carries
 //! beside it ([`Continuity`]): a migration whose continuation was not submitted yet, which the
 //! next image submits, and what the consumer read, the prompt positions whose scores it received
-//! among it. The request's consumer reads one stream throughout ([`RequestEvents`]): the new
-//! engine continues after the last token it received and charges the request's whole usage, or
-//! continues the trajectory from the stored step, and the daemon's detokenizer, stop-string
-//! matcher and response assembly keep their state.
+//! among it, and the migrations it survived against `max_migrations`. The request's consumer
+//! reads one stream throughout ([`RequestEvents`]): the new engine continues after the last token
+//! it received and charges the request's whole usage, or continues the trajectory from the
+//! stored step, and the daemon's detokenizer, stop-string matcher and response assembly keep
+//! their state.
 //!
 //! A token request that scores its prompt (`prompt_logprobs`) and leaves
 //! before its first token, in the middle of its prefill, received the scores
@@ -59,7 +60,8 @@
 //!
 //! A migration caused by a drain or a handoff is not counted. A request survives
 //! `max_migrations` migrations caused by losses of its workers or by failed
-//! transfers between its worker groups, together, and fails on the next one:
+//! transfers between its worker groups, together, over its whole life and across the daemon's
+//! execs, and fails on the next one:
 //! a failed transfer leaves the engine serving, and the request's next attempt
 //! may take the same path, so without the bound a copy that always fails
 //! would resubmit it forever.
@@ -357,6 +359,11 @@ pub(crate) struct Continuity {
     /// before it, which the stream still drops.
     #[serde(default)]
     pub(crate) repeated_positions: u64,
+    /// The migrations counted against `max_migrations` the request survived, caused by losses
+    /// and failed transfers on every engine that served it; a migration still pending is not
+    /// among them until its continuation is submitted.
+    #[serde(default)]
+    pub(crate) counted: u32,
 }
 
 impl Continuity {
@@ -495,7 +502,7 @@ impl Migrator {
             num_computed_tokens,
             decode: continuity.decode,
             max_migrations: self.max_migrations.load(Ordering::Relaxed),
-            counted: 0,
+            counted: continuity.counted,
             pending,
             resumed: scheduled,
             scheduled,
@@ -906,6 +913,7 @@ impl RequestEvents {
                 decode: self.decode,
                 prompt_positions: self.prompt_positions as u64,
                 repeated_positions: self.repeated_positions as u64,
+                counted: self.counted,
             },
         };
         self.open = false;
@@ -1857,6 +1865,72 @@ mod tests {
         };
         assert!(matches!(end, Event::Finished { .. }), "{end:?}");
         assert_eq!(received, prompt[1..], "every position once, in order");
+    }
+
+    /// The migrations counted against `max_migrations` cross a daemon exec with the request: a
+    /// request that survived its one allowed failed transfer before the exec fails on its next
+    /// one after it, as it would have without the exec.
+    #[tokio::test]
+    async fn an_exec_keeps_the_migrations_a_request_survived() {
+        let token = |letter: u8| Event::TextToken {
+            id: u32::from(letter),
+            logprob: None,
+        };
+
+        // The request's transfer fails after its first token, the engine serves its continuation,
+        // and the transfer fails again once the next image takes the continuation over; a third
+        // life finishes.
+        let (engine, _) = scripted_client(1, move |arrival| match arrival {
+            Arrival::Submitted(Request::Generation(request)) => {
+                match request.generated_token_ids.len() {
+                    0 => vec![
+                        scheduling(),
+                        token(b'a'),
+                        migratable(MigrationCause::Transfer, 0, &[]),
+                    ],
+                    1 => vec![scheduling(), token(b'b')],
+                    _ => vec![scheduling(), token(b'c'), finished(3)],
+                }
+            }
+            Arrival::Submitted(_) => Vec::new(),
+            Arrival::TakenOver(_) => vec![migratable(MigrationCause::Transfer, 0, &[])],
+        });
+        let leader = crate::test_support::leader_serving(
+            crate::config::Config {
+                model: Some("sim-model".into()),
+                migration_config: crate::config::MigrationConfig { max_migrations: 1 },
+                ..crate::config::Config::default()
+            },
+            crate::config::ModelKind::Chat,
+            vec![Arc::new(engine)],
+        );
+        let (mut events, _) = leader
+            .submit(Request::Generation(Box::new(request(3))))
+            .await
+            .unwrap();
+
+        let mut tokens = Vec::new();
+        while tokens.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("the request goes on")
+            {
+                Some(Event::TextToken { id, .. }) => tokens.push(id),
+                Some(event) if event.is_terminal() => panic!("{event:?}"),
+                Some(_) => {}
+                None => panic!("the request ended before its continuation's token"),
+            }
+        }
+        assert_eq!(tokens, b"ab".map(u32::from));
+
+        let mut next = across_exec(&leader, 0, &mut events);
+        drop(events);
+        let end = read_to_end(&mut next, &mut tokens).await;
+        match end {
+            Event::Error { message } => assert!(message.contains("failed 2 times"), "{message}"),
+            other => panic!("expected the second transfer to fail the request, got {other:?}"),
+        }
+        assert_eq!(tokens, b"ab".map(u32::from));
     }
 
     /// A media request continues from the calls its previous life computed, its pages named by
