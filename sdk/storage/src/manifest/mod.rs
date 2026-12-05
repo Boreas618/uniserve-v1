@@ -661,7 +661,7 @@ impl Manifest {
             &self.digest,
             &self.gpus,
             &self.stagings,
-            &self.copies,
+            (&self.copies, &self.rounds),
             request,
             sources,
         )

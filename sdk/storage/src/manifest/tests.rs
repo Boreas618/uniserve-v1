@@ -508,6 +508,7 @@ fn tensor_parallel_replicas_become_expert_parallel_ranks() {
     let spans: Vec<crate::transfer::Span> = manifest
         .bind(&request, &request.source)
         .spans()
+        .map(|spanned| spanned.map(|(_, span)| span))
         .collect::<Result<_>>()
         .unwrap();
     assert_eq!(
@@ -998,7 +999,7 @@ fn borrowed_regions_copy_between_offsets_of_the_same_allocation() {
     let expected: Vec<u8> = (0..256).map(|byte| (byte % 251) as u8).collect();
     allocation[64..320].copy_from_slice(&expected);
     for span in manifest.bind(&request, &request.source).spans() {
-        let span = span.unwrap();
+        let (_, span) = span.unwrap();
         for row in 0..span.rows {
             let source = (span.source_offset + row * span.source_pitch) as usize;
             let target = (span.destination_offset + row * span.destination_pitch) as usize;
@@ -1059,6 +1060,7 @@ fn mixed_host_and_device_chunks_use_their_physical_links() {
     let spans = manifest
         .bind(&request, &request.source)
         .spans()
+        .map(|spanned| spanned.map(|(_, span)| span))
         .collect::<Result<Vec<_>>>()
         .unwrap();
     assert_eq!(
@@ -1123,6 +1125,7 @@ fn host_staging_round_trip_preserves_borrowed_region_offsets() {
         let spans = manifest
             .bind(&request, &request.source)
             .spans()
+            .map(|spanned| spanned.map(|(_, span)| span))
             .collect::<Result<Vec<_>>>()
             .unwrap();
         let [span] = spans.as_slice() else {
@@ -1210,7 +1213,7 @@ fn remote_host_sources_use_the_measured_endpoint_bandwidth() {
     );
     let mut read = BTreeSet::new();
     for span in manifest.bind(&request, &request.source).spans() {
-        let span = span.unwrap();
+        let (_, span) = span.unwrap();
         let Region::Remote {
             endpoint, region, ..
         } = span.source
@@ -1297,11 +1300,13 @@ fn one_gpu_copy_manifest_binds_to_each_submitting_host() {
     let local_spans = manifest
         .bind(&request, &request.source)
         .spans()
+        .map(|spanned| spanned.map(|(_, span)| span))
         .collect::<Result<Vec<_>>>()
         .unwrap();
     let remote_spans = manifest
         .bind(&request, &remote)
         .spans()
+        .map(|spanned| spanned.map(|(_, span)| span))
         .collect::<Result<Vec<_>>>()
         .unwrap();
     assert_eq!(
@@ -1904,6 +1909,7 @@ fn peer_weight_manifests_bind_remote_chunks_and_plan_over_stated_cross_host_link
     let spans: Vec<_> = manifest
         .bind(&request, &request.source)
         .spans()
+        .map(|spanned| spanned.map(|(_, span)| span))
         .collect::<Result<_>>()
         .unwrap();
     assert_eq!(spans.len(), held.chunks.len());
@@ -3053,4 +3059,79 @@ fn a_placement_costs_the_time_through_the_pools_of_its_inbound_links() {
     request.pools = vec![grace(&[0], 100)];
     let pooled = Manifest::costs(&request).unwrap();
     assert!((pooled.seconds[0][0] - 160.0).abs() < 1e-9, "{pooled:?}");
+}
+
+/// A matrix split by rows on a host's four GPUs becoming one split by columns on the same GPUs,
+/// each target rank kept on its GPU: every GPU sends a quarter of its rows to every other. The
+/// spans carry rounds in which each GPU sends to one GPU and receives from one, as many rounds as
+/// GPUs other than itself, and the copies applied in their rounds give the target's regions.
+#[test]
+fn spans_between_gpus_carry_permutation_rounds() {
+    let (rows, columns) = (64, 16);
+    let by_rows = |rank: u64| {
+        vec![storage(vec![field(
+            "up",
+            0,
+            &[rows, columns],
+            vec![part(rank * rows / 4, rows / 4), whole(columns)],
+            vec![1, 1],
+        )])]
+    };
+    let by_columns = |rank: u64| {
+        vec![storage(vec![field(
+            "up",
+            0,
+            &[rows, columns],
+            vec![whole(rows), part(rank * columns / 4, columns / 4)],
+            vec![1, 1],
+        )])]
+    };
+    let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
+        pools: Vec::new(),
+        rows: Vec::new(),
+        source: epoch(
+            (0..4)
+                .map(|rank| (Some(gpu(rank)), by_rows(rank as u64)))
+                .collect(),
+        ),
+        target: epoch(
+            (0..4)
+                .map(|rank| (Some(gpu(rank)), by_columns(rank as u64)))
+                .collect(),
+        ),
+        gpus: (0..4).map(gpu).collect(),
+        links: links(4),
+    };
+    let manifest = Manifest::compute(&request).unwrap();
+    assert_fields_equal(&request, &apply(&request, &manifest));
+
+    let device = |region: &Region| match region {
+        Region::Tensor {
+            at: Some(Location::Device { gpu }),
+            ..
+        } => Some(*gpu),
+        _ => None,
+    };
+    let mut pairs: BTreeMap<u32, Vec<(Gpu, Gpu)>> = BTreeMap::new();
+    let mut previous = 0;
+    for spanned in manifest.bind(&request, &request.source).spans() {
+        let (round, span) = spanned.unwrap();
+        assert!(round >= previous, "rounds do not decrease along the spans");
+        previous = round;
+        if let (Some(source), Some(target)) = (device(&span.source), device(&span.destination))
+            && source != target
+        {
+            pairs.entry(round).or_default().push((source, target));
+        }
+    }
+    assert_eq!(pairs.len(), 3, "{pairs:?}");
+    for (round, pairs) in &pairs {
+        let pairs: BTreeSet<(Gpu, Gpu)> = pairs.iter().copied().collect();
+        let sources: BTreeSet<Gpu> = pairs.iter().map(|(source, _)| *source).collect();
+        let targets: BTreeSet<Gpu> = pairs.iter().map(|(_, target)| *target).collect();
+        assert_eq!(sources.len(), pairs.len(), "round {round}: {pairs:?}");
+        assert_eq!(targets.len(), pairs.len(), "round {round}: {pairs:?}");
+    }
 }

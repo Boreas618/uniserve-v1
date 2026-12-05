@@ -947,7 +947,7 @@ mod tests {
 
             let records: Vec<Key> = keys.iter().map(|key| record(key, own)).collect();
             for span in manifest.bind(&request, &request.source).spans() {
-                match span.unwrap().destination {
+                match span.unwrap().1.destination {
                     storage::protocol::Region::Tensor { key, at } => {
                         assert!(records.contains(&key), "rank {rank} writes {key:?}");
                         assert_eq!(at, Some(Location::Device { gpu: own }));
