@@ -73,7 +73,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use hlse::allocator::{
-    Arena, Demand, FETCH_MAX_PAGES, Fit, GRANULARITY, Location, Medium, Move, Page, Room,
+    Arena, Demand, FETCH_MAX_PAGES, Fit, GRANULARITY, Location, Medium, Move, Page, Room, Vacancy,
 };
 use hlse::objects::{AllocatorHostObject, ClockObject, RequestStoreObject};
 use hlse::request::{Request as View, RequestId as ViewId};
@@ -731,6 +731,48 @@ impl Allocator {
         Ok((counted, answers))
     }
 
+    /// The serving instance's free memory for each of `sizes` (`(arena, bytes, alignment)`
+    /// each, [`hlse::allocator::Allocator::vacancy`]): the free cells of each size's arena and
+    /// the vacant slots of the size, which a shortage's record states. Read-only and for that
+    /// record alone: no placement, reserve, relief or eviction reads it.
+    ///
+    /// Only the built-in allocator is asked; `None` while a deployment's allocator serves, when
+    /// `sizes` is empty (no call is made in either case), when the built-in instance answers
+    /// another length, or when its call fails, which only logs: the built-in instance has
+    /// nothing below it to fall back to, and stays serving as it was. A deployment's instance
+    /// is never asked because a call that traps, runs out of fuel or passes its deadline ends
+    /// that instance (`registry::Registry::invoke`) and expires its lease, so the next call
+    /// would find the built-in allocator placing in its place: a diagnostic call must not be
+    /// able to change what places pages.
+    ///
+    /// The call leaves every host state a later call reads as it found it. It is invoked
+    /// outside the mount point's lease ([`Self::call`] takes one), because a leased call that
+    /// ends without an answer expires its mount point, and the built-in allocator's has nothing
+    /// beneath it: the allocator would resolve nowhere from the next call on. It neither marks
+    /// the instance called nor resets the held places' reach (`Places::fetched`): the method
+    /// takes the instance by shared reference, reads none of the held places and names no
+    /// arena (`hlse::allocator::Allocator::vacancy`), so the instance learns nothing a later
+    /// change of the places would need a new instance for, and it is given no fuel to index an
+    /// arena, which the call that first names one at its bytes is given ([`Self::arena_items`]).
+    pub(super) fn vacancy(&mut self, sizes: &[(u32, u64, u64)]) -> Option<Vec<Vacancy>> {
+        if sizes.is_empty() || !self.uses_builtin() {
+            return None;
+        }
+
+        let answered = self.invoke_unleased::<_, Vec<Vacancy>>(
+            hlse::abi::allocator::VACANCY,
+            &(sizes.to_vec(),),
+            sizes.len(),
+        );
+        match answered {
+            Ok(vacancy) => (vacancy.len() == sizes.len()).then_some(vacancy),
+            Err(fault) => {
+                tracing::debug!(%fault, method = "vacancy", "the built-in allocator states no vacancy");
+                None
+            }
+        }
+    }
+
     /// A move's destination is held from the pool's `Move` on; its source until it is freed.
     pub(super) fn moving(&mut self, page: &runtime::Page, to: &runtime::Location) {
         if let runtime::Location::Page(to) = to {
@@ -862,6 +904,29 @@ impl Allocator {
         let budgets = items.div_ceil(FETCH_SIZE).max(1);
         self.registry.set_fuel(self.fuel.saturating_mul(budgets));
         let output = self.registry.lease(INTERFACE, KEY, method, &input);
+        self.registry.set_fuel(self.fuel);
+
+        let output = output.map_err(Fault::Package)?;
+        hlse::abi::decode(&output).map_err(|error| Fault::Illegal(error.to_string()))
+    }
+
+    /// Method `method` of the serving instance on `arguments`, which name `items` items of work
+    /// and no arena, within one fuel for every [`FETCH_SIZE`] of them, invoked outside the mount
+    /// point's lease: a call that ends without an answer leaves the mount point serving, and
+    /// leaves `called` and the held places' reach as they were. Only for a read-only method of
+    /// the built-in instance ([`Self::vacancy`]), whose failure nothing acts on.
+    fn invoke_unleased<A: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &mut self,
+        method: u32,
+        arguments: &A,
+        items: usize,
+    ) -> Result<R, Fault> {
+        let input =
+            hlse::abi::encode(arguments).map_err(|error| Fault::Illegal(error.to_string()))?;
+
+        let budgets = (items as u64).div_ceil(FETCH_SIZE).max(1);
+        self.registry.set_fuel(self.fuel.saturating_mul(budgets));
+        let output = self.registry.invoke(INTERFACE, KEY, method, &input);
         self.registry.set_fuel(self.fuel);
 
         let output = output.map_err(Fault::Package)?;
@@ -1607,5 +1672,107 @@ mod tests {
             .answer((4, false), &[demand(64 * 1024)], None, |_| None)
             .expect("allocation after lease handover");
         assert_eq!(offsets(next), vec![Some(128 * 1024)]);
+    }
+
+    /// The host of a deployment's allocator over one device arena of `bytes`, written in
+    /// WebAssembly text against the module boundary: its `room` counts one page now and one after
+    /// moves for a question of one size, and every other method traps, which ends the instance.
+    fn trapping_deployment(bytes: u64) -> Allocator {
+        let room = hlse::abi::pack(48, 4);
+        let text = format!(
+            r#"(module
+                (@custom "{section}" "{identity}")
+                (import "hlse" "register"
+                    (func $register (param i32 i32 i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "{INTERFACE}")
+                (data (i32.const 16) "{KEY}")
+                ;; `Ok` of one `Fit {{ now: 1, after_moves: 1 }}`.
+                (data (i32.const 48) "\00\01\01\01")
+                (func (export "hlse_alloc") (param i32) (result i32) i32.const 1024)
+                (func (export "hlse_free") (param i32 i32))
+                (func (export "hlse_invoke")
+                    (param $dispatch i32) (param $entry i32) (param $method i32)
+                    (param $input i32) (param $len i32) (result i64)
+                    (if (i32.eq (local.get $method) (i32.const {room_method}))
+                        (then (return (i64.const {room}))))
+                    unreachable)
+                (func (export "main") (param i32 i32) (result i32)
+                    (drop (call $register (i32.const 0) (i32.const {interface_len})
+                        (i32.const 16) (i32.const {key_len}) (i32.const 1) (i32.const 0)))
+                    i32.const 0))"#,
+            section = hlse::abi::IDENTITY_SECTION,
+            identity = hlse::abi::IDENTITY,
+            room_method = hlse::abi::allocator::ROOM,
+            interface_len = INTERFACE.len(),
+            key_len = KEY.len(),
+        );
+        let module = Module::new(&wat::parse_str(text).expect("the module parses"))
+            .expect("the module compiles");
+        let builtins = registry::tree_builtins().expect("the built-in packages build");
+        let arena = Arena {
+            index: 0,
+            medium: Medium::Device,
+            bytes,
+            pages: Vec::new(),
+        };
+
+        Allocator::new(
+            (builtins.clone(), Some(module)),
+            Records::default(),
+            proto::config::DEFAULT_SCHEDULE_FUEL.get(),
+            vec![arena],
+            Vec::new(),
+        )
+        .expect("the deployment's allocator instantiates")
+    }
+
+    /// A shortage's vacancy is asked of the built-in allocator alone. A deployment's allocator
+    /// is never asked, so one whose `vacancy` would trap (and so end its instance) keeps serving:
+    /// it answers the next `room` itself, with no new instance for the pool. The built-in
+    /// allocator states the vacancy of a size in an arena it placed in.
+    #[test]
+    fn vacancy_is_asked_of_the_built_in_allocator_alone() {
+        const PAGE: u64 = 2 * MIB;
+        let sizes = [(0, PAGE, PAGE)];
+        let question = Room {
+            arena: 0,
+            bytes: PAGE,
+            align: PAGE,
+            enough: 1,
+        };
+
+        let mut deployed = trapping_deployment(4 * PAGE);
+        assert!(!deployed.uses_builtin());
+        assert_eq!(deployed.vacancy(&sizes), None);
+        let (fits, answers) = deployed
+            .room(std::slice::from_ref(&question))
+            .expect("the deployment's allocator answers");
+        assert_eq!(
+            fits,
+            Some(vec![Fit {
+                now: 1,
+                after_moves: 1
+            }])
+        );
+        assert!(answers.is_empty(), "no new instance answers: {answers:?}");
+        assert!(
+            !deployed.uses_builtin(),
+            "the deployment's allocator still serves"
+        );
+
+        let mut built_in = built_in(4 * PAGE);
+        let placed = built_in
+            .answer((1, false), &[demand(PAGE)], None, |_| None)
+            .expect("the built-in allocator answers");
+        assert_eq!(offsets(placed), [Some(0)]);
+        let vacancy = built_in
+            .vacancy(&sizes)
+            .expect("the built-in allocator states its vacancy");
+        assert_eq!(vacancy.len(), 1);
+        assert!(
+            vacancy[0].cells > 0,
+            "three of the arena's four pages are free: {vacancy:?}"
+        );
     }
 }

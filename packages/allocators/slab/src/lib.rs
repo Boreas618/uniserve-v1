@@ -94,7 +94,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::ops::Range;
 
-use hlse::allocator::{self, Allocator, Arena, Demand, Fit, Location, Move, Page, Room};
+use hlse::allocator::{self, Allocator, Arena, Demand, Fit, Location, Move, Page, Room, Vacancy};
 
 /// Bytes of a slab: the driver's allocation granularity on Hopper and Blackwell, so a slab is
 /// also the quantum the arena grows and shrinks by when the device's quota changes, and the
@@ -1961,6 +1961,32 @@ impl Allocator for Slabs {
         for page in pages {
             self.mirror(page.arena).fix(page, fixed);
         }
+    }
+
+    fn vacancy(&self, sizes: &[(u32, u64, u64)]) -> Vec<Vacancy> {
+        sizes
+            .iter()
+            .map(|&(arena, bytes, align)| {
+                // The mirror as the last call that named the arena left it: this call names
+                // none, so it neither makes nor resizes one.
+                let Some(mirror) = self.mirrors.iter().find(|mirror| mirror.arena == arena) else {
+                    return Vacancy::default();
+                };
+                let size = size_of(bytes, align);
+                let (span, slots) = if size == 0 {
+                    (0, 0)
+                } else {
+                    let slots = mirror.class_of(size, bytes).map_or(0, |class| class.vacant);
+                    (span_of(size, mirror.unit) as u64, slots)
+                };
+                Vacancy {
+                    cells: mirror.unused as u64,
+                    closing: mirror.closing as u64,
+                    span,
+                    slots,
+                }
+            })
+            .collect()
     }
 }
 

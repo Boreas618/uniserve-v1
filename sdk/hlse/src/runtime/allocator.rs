@@ -153,6 +153,25 @@ pub struct Fit {
     pub after_moves: u64,
 }
 
+/// The free memory an allocator keeps for one page size of a [`Allocator::vacancy`] question,
+/// in its own units of placement: the free cells of the size's arena, which a page of any size
+/// may take, and the vacant slots of the size, which only a page of the size takes. A size whose
+/// pages find no room while its arena has free bytes has neither: its arena's free bytes lie in
+/// slots of other sizes, which only a move or an eviction of their pages makes room of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Vacancy {
+    /// The free cells of the size's arena: whole units of placement no page holds.
+    pub cells: u64,
+    /// The cells of the size's arena that become free once the moves in flight out of them end.
+    pub closing: u64,
+    /// The cells one run of the size's slots takes: the free cells a page of the size needs
+    /// when no slot of its size is vacant.
+    pub span: u64,
+    /// The vacant slots of the size: places already given to pages of the size that no page
+    /// holds.
+    pub slots: u64,
+}
+
 /// Where every page lies. A deployment registers one ([`crate::register::allocator`]) at the key
 /// `allocator`; the built-in packages register `slab` there.
 ///
@@ -201,6 +220,18 @@ pub trait Allocator {
     /// refuse the moves it chooses of fixed pages.
     fn fix(&mut self, pages: &[Page], fixed: bool) {
         let _ = (pages, fixed);
+    }
+
+    /// The free memory the allocator keeps for each size of `sizes` (`(arena, bytes,
+    /// alignment)` each, as a [`Room`] names a size), in order ([`Vacancy`]): what a shortage's
+    /// record states beside the room `room` counts, so that its reader sees where an arena's
+    /// free bytes lie. It reads and changes nothing the allocator places by, and names no arena
+    /// for the index the base gives fuel for: an arena the allocator has not named yet answers
+    /// none of each. An allocator that does not answer (the default, a reply of another length)
+    /// leaves the record without it.
+    fn vacancy(&self, sizes: &[(u32, u64, u64)]) -> Vec<Vacancy> {
+        let _ = sizes;
+        Vec::new()
     }
 }
 
@@ -303,6 +334,18 @@ mod tests {
         fn fix(&mut self, pages: &[Page], fixed: bool) {
             self.fixed.extend(pages.iter().map(|page| (*page, fixed)));
         }
+
+        fn vacancy(&self, sizes: &[(u32, u64, u64)]) -> Vec<Vacancy> {
+            sizes
+                .iter()
+                .map(|&(arena, bytes, align)| Vacancy {
+                    cells: u64::from(arena),
+                    closing: 0,
+                    span: align,
+                    slots: bytes,
+                })
+                .collect()
+        }
     }
 
     /// The base calls a registered allocator's methods at the indices `abi::allocator` states,
@@ -368,6 +411,19 @@ mod tests {
         call(
             abi::allocator::FIX,
             abi::encode(&(vec![page], false)).unwrap(),
+        );
+        let vacancy = call(
+            abi::allocator::VACANCY,
+            abi::encode(&(vec![(2u32, 4096u64, 256u64)],)).unwrap(),
+        );
+        assert_eq!(
+            abi::decode::<Vec<Vacancy>>(&vacancy).unwrap(),
+            [Vacancy {
+                cells: 2,
+                closing: 0,
+                span: 256,
+                slots: 4096,
+            }]
         );
         assert_eq!(echo.deallocated, [page]);
         assert_eq!(echo.fixed, [(page, true), (page, false)]);
