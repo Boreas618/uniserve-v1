@@ -21,18 +21,19 @@
 //! Room is counted in places of each page size ([`Places`]), never in bytes summed across sizes:
 //! an allocator places a page only in a place of its own size (a vacant slot of a run of the
 //! size, or free cells a new run of the size takes), so free bytes of one size are no room for
-//! another. The refill counts each size's room as the allocator places it once its own moves
-//! ended (`Fit::after_moves`): room the allocator makes by moving pages of other sizes together
-//! (a compaction, which the next step-end `migrate` starts) costs no cached block. What a size
-//! lacks beyond that, and beyond the places of evictions still on their way back, is evicted in
-//! the cache's least-recently-used order, superseded decode checkpoints first
-//! (`Blocks::supersede`), taking only blocks that hold pages of a size still lacking: such a
-//! block's release returns places of that size (its pages' slots, or the whole cell of a page
-//! that fills one), while a block of other sizes returns room to the lacking size only through a
-//! compaction, which the allocator counts in `after_moves` itself once it has the slots to move
-//! into. It decides nothing a schedule decides: it never preempts a request or evicts a held
-//! block, and what it leaves (a true overload) still falls short and is relieved by the
-//! schedule's `preempt` (`Scheduler::relieve`).
+//! another. The refill counts each size's room as the allocator places it now (`Fit::now`): the
+//! steps formed before room returns place their pages in the room that has arrived, so no step
+//! relies on room still on its way, neither the places a compaction is emptying (its moves end
+//! behind the copies in flight, at most two cells a `migrate`) nor the pages of evictions the
+//! pool has not freed. What a size lacks beyond the room now is evicted, less the places of
+//! evictions already made and not yet freed, which would otherwise be evicted again each step
+//! until they arrive. Evictions follow the cache's least-recently-used order, superseded decode
+//! checkpoints first (`Blocks::supersede`), taking only blocks that hold pages of a size still
+//! lacking: such a block's release returns places of that size (its pages' slots, or the whole
+//! cell of a page that fills one), while a block of other sizes returns room to the lacking size
+//! only through a compaction. It decides nothing a schedule decides: it never preempts a request
+//! or evicts a held block, and what it leaves (a true overload) still falls short and is relieved
+//! by the schedule's `preempt` (`Scheduler::relieve`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
@@ -161,18 +162,28 @@ pub(in crate::scheduler) fn choose<T>(
 }
 
 /// Evictions the reserve made whose pages the pool has not yet freed: per group and page size,
-/// the pages evicted and the group's completed batches when they were. An evicted block's pages
-/// retire behind no batch and return on the pool's next advance, which the group's next
-/// completed batch follows, so they count as room until two batches complete after them.
+/// the pages evicted and the group's completed batches when they were, oldest first. They are
+/// never room: the refill evicts what the room now lacks less these places, so that a lack is
+/// evicted once, while the steps place their pages only in room that arrived. A place leaves
+/// the set when the pool frees a page of its size ([`Reserve::arrived`]), as it then counts in
+/// the allocator's room.
 #[derive(Default)]
 pub(in crate::scheduler) struct Reserve {
-    pending: HashMap<(usize, Size), Vec<(u64, u64)>>,
+    pending: BTreeMap<(usize, Size), Vec<(u64, u64)>>,
 }
 
 impl Reserve {
-    /// The places of each size evicted on group `index` still on their way back, the expired
-    /// evictions dropped given the group's `completed` batches.
-    fn returning(&mut self, index: usize, completed: u64) -> Places {
+    /// The places of each size evicted on group `index` whose pages the pool has not freed, given
+    /// the group's `completed` batches.
+    ///
+    /// An eviction is dropped two completed batches after it was made even when no page of its
+    /// size was freed: the pool keeps a block a release still retains (`Completion::Evicted`
+    /// names the keys it evicted), and a kept block's pages return only once the machine evicts
+    /// it again, so its places would otherwise hold off every later eviction of their size. An
+    /// evicted block's pages retire behind no batch and return on the pool's next advance, which
+    /// the group's next completed batch follows, so two batches bound the wait of a block that
+    /// was evicted.
+    pub(in crate::scheduler) fn returning(&mut self, index: usize, completed: u64) -> Places {
         let mut returning = Places::default();
         self.pending.retain(|&(group, size), pending| {
             if group != index {
@@ -183,6 +194,43 @@ impl Reserve {
             !pending.is_empty()
         });
         returning
+    }
+
+    /// Records an eviction of group `index` made with the group's `completed` batches: `places`
+    /// of the evicted blocks' pages, which the pool frees once their releases retire.
+    pub(in crate::scheduler) fn evicted(&mut self, index: usize, completed: u64, places: &Places) {
+        for (&size, &pages) in places.iter() {
+            self.pending
+                .entry((index, size))
+                .or_default()
+                .push((completed, pages));
+        }
+    }
+
+    /// The pool freed `pages`, each `(arena, bytes)`: each takes one place of its size out of the
+    /// evictions on their way back, the oldest first, since the allocator counts it in its room
+    /// from now on. A page a request's release freed takes one too, as freed pages do not say
+    /// what retained them: that place then counts neither as room nor as returning until the
+    /// evicted page arrives, which may evict one block more, never one place fewer than the steps
+    /// need.
+    pub(in crate::scheduler) fn arrived(&mut self, pages: impl IntoIterator<Item = (u32, u64)>) {
+        for (arena, bytes) in pages {
+            let Some(pending) = self
+                .pending
+                .iter_mut()
+                .find(|((_, (of, page, _)), pending)| {
+                    (*of, *page) == (arena, bytes) && !pending.is_empty()
+                })
+                .map(|(_, pending)| pending)
+            else {
+                continue;
+            };
+            pending[0].1 = pending[0].1.saturating_sub(1);
+            if pending[0].1 == 0 {
+                pending.remove(0);
+            }
+        }
+        self.pending.retain(|_, pending| !pending.is_empty());
     }
 }
 
@@ -207,10 +255,10 @@ struct Candidate {
 
 impl Scheduler {
     /// Keeps each group's page reserve after a step is formed: per page size, the places the
-    /// allocator counts once its own moves ended (`Allocator::room`), against the pages the
-    /// classes' low watermarks place of it ([`Scheduler::steps_blocks`] of the group's queue
-    /// depth and one more step). The places the sizes lack beyond the evictions on their way back
-    /// are evicted in one batch: one machine pass and one `Evict`.
+    /// allocator holds now (`Allocator::room`), against the pages the classes' low watermarks
+    /// place of it ([`Scheduler::steps_blocks`] of the group's queue depth and one more step).
+    /// The places the sizes lack beyond the evictions on their way back are evicted in one batch:
+    /// one machine pass and one `Evict`.
     ///
     /// The allocator is asked after every step that has a watermark: an arena's free bytes say
     /// nothing of whether a page of a given size fits, since a vacant slot holds only pages of
@@ -241,12 +289,12 @@ impl Scheduler {
         for class in &classes {
             need.add_all(&class.places, class.demand);
         }
-        let Some((_, room)) = self.ask_room(&need) else {
+        let Some((room, _)) = self.ask_room(&need) else {
             return;
         };
 
-        // What each size lacks once the allocator's moves ended, beyond the places of the
-        // evictions still on their way back.
+        // What each size lacks of the room now, beyond the places of the evictions still on
+        // their way back, which are evicted once and never counted as room.
         let returning = self.reserve.returning(index, completed);
         let wanted = need.beyond(&room).beyond(&returning);
         if !wanted.is_empty() {
@@ -374,19 +422,15 @@ impl Scheduler {
 
         // Every block offered is unheld, so each is granted; the places count those that were.
         let offered = offered.len() as u64;
+        let mut returned = Places::default();
         for (&size, &pages) in freed.iter() {
-            let returned = pages
+            let pages = pages
                 .saturating_mul(evicted)
                 .checked_div(offered)
                 .unwrap_or(0);
-            if returned > 0 {
-                self.reserve
-                    .pending
-                    .entry((index, size))
-                    .or_default()
-                    .push((completed, returned));
-            }
+            returned.add(size, pages);
         }
+        self.reserve.evicted(index, completed, &returned);
     }
 
     /// The context classes group `index` places pages of, with their pages per size and the
@@ -537,5 +581,36 @@ mod tests {
         assert_eq!(chosen, vec![0, 1]);
         assert_eq!(freed.get(&STATE), 2);
         assert_eq!(freed.get(&SMALL[4]), 2);
+    }
+
+    /// The reserve evicted two recurrent-state blocks with no state place free. On their way
+    /// back their places hold off a second eviction of the same lack but are no room; once the
+    /// pool frees their pages, the allocator's room counts them and they leave the evictions on
+    /// their way back, so they count once. When the watermark then needs three places, with the
+    /// two arrived ones as the room, one more block is evicted. A freed page of another size
+    /// leaves them as they are, and an eviction whose pages never come back (a block the pool
+    /// kept) stops counting two completed batches after it.
+    #[test]
+    fn evicted_places_count_once_on_their_way_back_or_arrived() {
+        let mut reserve = Reserve::default();
+        reserve.evicted(0, 10, &places(&[(STATE, 2)]));
+
+        let need = places(&[(STATE, 2)]);
+        let returning = reserve.returning(0, 10);
+        assert!(
+            need.beyond(&Places::default())
+                .beyond(&returning)
+                .is_empty()
+        );
+
+        reserve.arrived([(0, SMALL[0].1), (0, STATE.1), (0, STATE.1)]);
+        let need = places(&[(STATE, 3)]);
+        let room = places(&[(STATE, 2)]);
+        let returning = reserve.returning(0, 11);
+        assert_eq!(need.beyond(&room).beyond(&returning), places(&[(STATE, 1)]));
+
+        reserve.evicted(0, 11, &places(&[(STATE, 1)]));
+        assert_eq!(reserve.returning(0, 12), places(&[(STATE, 1)]));
+        assert!(reserve.returning(0, 13).is_empty());
     }
 }

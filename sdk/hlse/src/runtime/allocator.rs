@@ -148,8 +148,9 @@ pub struct Fit {
     /// The pages `allocate` would place once the moves the allocator chooses at the next
     /// `migrate` with nothing unplaced, and those it chose before that are still in flight,
     /// complete: at least `now`. The allocator chooses those moves itself, for the sizes whose
-    /// `now` fell short at the last `room` (a compaction), so the base evicts no cached block
-    /// for room the allocator makes by moving pages.
+    /// `now` fell short at the last `room` (a compaction). The base places no step's pages in
+    /// room still to be made: it keeps its reserve by `now`, and asks the moves whenever `now`
+    /// falls short of this.
     pub after_moves: u64,
 }
 
@@ -198,9 +199,10 @@ pub trait Allocator {
     /// for one size of the call is not counted for another, so the base may take every size's
     /// room at once. The base keeps that many free ahead of the steps in flight by evicting cached
     /// blocks no request holds, so that a step's pages find room on their first `allocate`: it
-    /// evicts only what `after_moves` lacks, and asks the allocator's moves at the next `migrate`
-    /// with nothing unplaced whenever `now` falls short of `after_moves`. Neither count may
-    /// include a place `allocate` would refuse, and the moves the next `migrate` chooses must
+    /// evicts what `now` lacks, since the steps formed before a compaction's moves complete place
+    /// their pages in the room that is there, and asks the allocator's moves at the next
+    /// `migrate` with nothing unplaced whenever `now` falls short of `after_moves`. Neither count
+    /// may include a place `allocate` would refuse, and the moves the next `migrate` chooses must
     /// make `after_moves` true once they complete. An allocator that does not answer (the
     /// default, a reply of another length) leaves the base to count the arena's free bytes
     /// instead.
