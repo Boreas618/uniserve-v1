@@ -3,10 +3,11 @@
 (* engine (launch 1, epoch 1, layout A) on host 1, the target's world        *)
 (* (epoch 2, layout B) of a scheduler node on host 1 (launch 9) and a peer   *)
 (* on host 2 (launch 10). Two requests, two pages on host 1 and one on host  *)
-(* 2; the drain shrinks and the target grows into what it gives back; the   *)
-(* previous epoch keeps its weights alone, so a rollback after the trial    *)
-(* stopped it starts it again (launch 21); the operator commits or rolls    *)
-(* back at any step. `MC_EpochFaults` adds the faults and the refused claim. *)
+(* 2; the drain shrinks and the target grows into what it gives back; the    *)
+(* previous epoch stays parked through the trial, so a rollback promotes it, *)
+(* or starts it again (launch 21) once it exited; the operator commits or    *)
+(* rolls back at any step. `MC_EpochFaults` adds the faults and the refused  *)
+(* claim.                                                                    *)
 EXTENDS ConvergenceWitness
 
 N(l) == [launch |-> l, host |-> 1, head |-> l, layout |-> "A", epoch |-> 1,
@@ -16,7 +17,7 @@ L(l, h, s) == [launch |-> l, host |-> h, head |-> 9, layout |-> "B", epoch |-> 2
 MC_Plan == << [k |-> "apply", n |-> 1, form |-> "epoch", digest |-> "target", se |-> 1,
                nodes |-> << N(1) >>, tmods |-> "m2", te |-> 2,
                launches |-> << L(9, 1, "model/0"), L(10, 2, "model/1") >>,
-               keeps |-> "weights", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {"B"},
+               recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {"B"},
                bystanders |-> << >>, source |-> FALSE, standbys |-> << >>, replicas |-> << >>, rhosts |-> << >>] >>
 MC_Info == (1 :> [host |-> 1, head |-> 1, epoch |-> 1, replica |-> 1, layout |-> "A", kind |-> "node"])
         @@ (9 :> [host |-> 1, head |-> 9, epoch |-> 2, replica |-> 1, layout |-> "B", kind |-> "target"])

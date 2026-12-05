@@ -191,13 +191,13 @@ An update has one phase machine in the daemon (`backends/daemon/src/updates/upda
 | --- | --- | --- |
 | Preparing | Each serving engine builds and loads the new modules, verifies them in its sandbox and captures the changed buckets | Each node starts the target's engines from a launch file of the epoch's build configuration; they load, capture and park |
 | Switching | The schedule and the first buckets switch at one batch boundary, the rest as every rank captured them | Targets, warm since they parked, are promoted and take every new request at once (`the engine admits from its promotion`, with `admission_pause_ms`); each serving engine stops at its next step boundary (`the engine drains at its next step boundary`), and each request it ran continues on the target from its committed positions (`a request lends its committed positions to its continuation`, then on the target `a handoff's import starts`, `a handoff's import landed` and `a lent request's continuation sent its first tokens`) |
-| Kept during the trial | The previous generation, inside the engine | The previous epoch, per `update_config.previous_epoch`: `weights` or `host` (engines stopped, weights kept on the GPUs or in host storage) |
+| Kept during the trial | The previous generation, inside the engine | The previous epoch, parked through the trial with its processes and everything they hold; the commit stops it |
 | Rollback | Every bucket returns to its kept graph at a batch boundary | The previous epoch serves again and the targets drain at their next step boundary, their requests continuing on the previous epoch from their committed positions, and stop |
 | Commit | The previous generation's graphs and kernels are released | The previous epoch's storage is retired, each target gives back its KV cache's tail past its share and returns the lend, and the target's KV caches grow into the rest |
 
 ### Steering an update
 
-An epoch update in flight takes three options while it runs: `update_config.previous_epoch`, `in_flight` and `share`. A package that differs from the one that started the update in these alone steers it instead of being refused: its command writes no revision and follows the update to its end. A controller's answer during the trial that changes only these steers it likewise.
+An epoch update in flight takes two options while it runs: `update_config.in_flight` and `share`. A package that differs from the one that started the update in these alone steers it instead of being refused: its command writes no revision and follows the update to its end. A controller's answer during the trial that changes only these steers it likewise.
 
 With `share` below `1`, each target serves beside the replica it replaces, which serves on in the previous epoch, and the targets take exactly their share of every thousand new requests. A steer to `1`, or the commit, sends every new request to the targets and drains the previous epoch; a rollback sends them all back. A target lost while it serves a part share rolls the update back, or is started again when the trial controller's `target_lost` is `Relaunch`. A generation update refuses a share below `1`.
 

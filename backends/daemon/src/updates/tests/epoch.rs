@@ -566,7 +566,7 @@ fn a_refused_spawn_or_claim_abandons_the_update() {
         spawn: Some("no device is free".to_owned()),
         ..Default::default()
     });
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
     assert_eq!(deployment.status()["phase"], "abandoned");
     assert_eq!(deployment.status()["failure"]["kind"], "spawn_failed");
@@ -577,7 +577,7 @@ fn a_refused_spawn_or_claim_abandons_the_update() {
         claim: Some("the Storage Server refused".to_owned()),
         ..Default::default()
     });
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
     assert_eq!(deployment.status()["failure"]["kind"], "claim_failed");
     assert_eq!(deployment.engines.stops(), vec![Some(SPAWNED)]);
@@ -591,7 +591,7 @@ fn a_refused_spawn_or_claim_abandons_the_update() {
 #[test]
 fn a_target_lost_while_preparing_abandons_the_update() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment
         .updater
         .apply(update)
@@ -625,7 +625,7 @@ fn a_target_that_lacks_room_parks_once_the_serving_engines_made_it() {
     deployment
         .engines
         .arm_spawned(|engine| engine.want_room(1, &[(GPU, 8 << 30)]));
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
 
     assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Preparing)));
@@ -675,7 +675,7 @@ fn room_the_serving_engines_cannot_make_abandons_the_update_and_they_grow_back()
     deployment
         .engines
         .arm_spawned(|engine| engine.want_room(1, &[(GPU, 8 << 30)]));
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
     let wanted = asks
         .try_recv()
@@ -749,7 +749,7 @@ fn a_target_of_the_same_layout_takes_the_memory_only_when_its_regions_are_its_ow
         deployment
             .engines
             .arm_spawned(move |engine| engine.state_shares_regions(shares));
-        let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+        let update = deployment.epoch(1, LONG);
         deployment.apply(update);
 
         assert_eq!(
@@ -793,7 +793,7 @@ fn a_target_of_the_same_layout_takes_the_memory_only_when_its_regions_are_its_ow
 #[test]
 fn a_target_that_exits_as_it_starts_names_its_error_in_the_failure() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment
         .updater
         .apply(update)
@@ -824,7 +824,7 @@ fn a_target_that_exits_as_it_starts_names_its_error_in_the_failure() {
 #[test]
 fn a_rollback_before_the_switch_abandons_an_epoch_update() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment
         .updater
         .apply(update)
@@ -848,7 +848,7 @@ fn a_rollback_before_the_switch_abandons_an_epoch_update() {
 fn a_rollback_while_switching_promotes_the_previous_epoch_before_the_target_drains() {
     let mut deployment = Deployment::new(Refusals::default());
     deployment.engines.engine(PREVIOUS).withhold();
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
     assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
     deployment
@@ -969,7 +969,7 @@ fn a_trial_publishes_its_readings_from_the_switchs_end_and_the_status_keeps_them
     );
 
     observer.record(SERVING, 0, &steps(10_666, 400));
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment
         .updater
         .apply(update)
@@ -1047,7 +1047,7 @@ fn a_trial_publishes_its_readings_from_the_switchs_end_and_the_status_keeps_them
 #[test]
 fn a_target_that_faults_on_trial_is_stopped_instead_of_drained() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
 
     let fault = deployment
@@ -1082,7 +1082,7 @@ fn a_target_lost_on_trial_starts_only_the_previous_epoch_again() {
     const RELAUNCHED: u64 = 12;
 
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
     deployment.engines.exit(HOST, PREVIOUS, "exit status: 0");
     deployment.run();
@@ -1104,7 +1104,7 @@ fn a_target_lost_on_trial_starts_only_the_previous_epoch_again() {
 #[test]
 fn a_target_lost_while_switching_rolls_the_update_back_without_starting_it_again() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment
         .updater
         .apply(update)
@@ -1131,7 +1131,7 @@ fn a_target_lost_on_trial_starts_again_and_the_trial_goes_on() {
     const STARTED: u64 = 22;
 
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch_losing(1, PreviousEpoch::Weights, LONG, true);
+    let update = deployment.epoch_losing(1, LONG, true);
     deployment.apply(update);
 
     deployment.engines.exit(HOST, SPAWNED, "signal: 11");
@@ -1153,7 +1153,7 @@ fn a_target_lost_on_trial_starts_again_and_the_trial_goes_on() {
 #[test]
 fn a_target_lost_on_trial_that_does_not_start_again_rolls_the_update_back() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch_losing(1, PreviousEpoch::Weights, LONG, true);
+    let update = deployment.epoch_losing(1, LONG, true);
     deployment.apply(update);
 
     deployment.engines.exit(HOST, SPAWNED, "signal: 11");
@@ -1180,7 +1180,7 @@ fn a_target_lost_while_switching_starts_again_and_the_switch_goes_on() {
     const STARTED: u64 = 22;
 
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch_losing(1, PreviousEpoch::Weights, LONG, true);
+    let update = deployment.epoch_losing(1, LONG, true);
     deployment
         .updater
         .apply(update)
@@ -1208,7 +1208,7 @@ fn a_target_lost_while_switching_starts_again_and_the_switch_goes_on() {
 #[test]
 fn a_target_that_fails_while_switching_leaves_the_serving_engine_serving() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment
         .updater
         .apply(update)
@@ -1242,7 +1242,7 @@ fn a_serving_engine_whose_regions_the_target_maps_rolls_the_update_back_when_it_
         .engines
         .arm_spawned(|engine| engine.state_shares_regions(Some(true)));
     deployment.engines.engine(PREVIOUS).withhold();
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
     assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
 
@@ -1271,7 +1271,7 @@ fn a_serving_engine_whose_regions_no_target_maps_leaves_the_update_going_when_it
         .engines
         .arm_spawned(|engine| engine.state_shares_regions(Some(false)));
     deployment.engines.engine(PREVIOUS).withhold();
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
 
     let fault = deployment
@@ -1291,7 +1291,7 @@ fn a_serving_engine_whose_regions_no_target_maps_leaves_the_update_going_when_it
 #[test]
 fn an_epoch_trial_commits_at_its_end() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, Duration::ZERO);
+    let update = deployment.epoch(1, Duration::ZERO);
     deployment.apply(update);
     deployment.updater.conclude(1);
     deployment.run();
@@ -1306,7 +1306,7 @@ fn an_epoch_trial_commits_at_its_end() {
 #[test]
 fn a_rollback_on_trial_promotes_the_parked_previous_epoch_and_only_a_commit_stops_it() {
     let mut rolled_back = Deployment::new(Refusals::default());
-    let update = rolled_back.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = rolled_back.epoch(1, LONG);
     rolled_back.apply(update);
     assert_eq!(rolled_back.updater.in_flight(), Some((1, Phase::Trial)));
     assert!(rolled_back.engines.stops().is_empty());
@@ -1351,7 +1351,7 @@ fn a_rollback_on_trial_promotes_the_parked_previous_epoch_and_only_a_commit_stop
     assert_eq!(rolled_back.stopped(), vec![Some(SPAWNED)]);
 
     let mut committed = Deployment::new(Refusals::default());
-    let update = committed.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = committed.epoch(1, LONG);
     committed.apply(update);
     assert_eq!(committed.updater.in_flight(), Some((1, Phase::Trial)));
     assert!(committed.engines.stops().is_empty());
@@ -1369,7 +1369,7 @@ fn a_previous_engine_that_exited_on_trial_is_started_again_for_a_rollback() {
     const RELAUNCHED: u64 = 12;
 
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
     deployment.engines.exit(HOST, PREVIOUS, "exit status: 0");
     deployment.run();
@@ -1403,7 +1403,7 @@ fn a_previous_engine_that_exited_on_trial_is_started_again_for_a_rollback() {
 #[test]
 fn a_serving_engine_lost_during_the_switch_is_not_drained() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment
         .updater
         .apply(update)
@@ -1471,7 +1471,7 @@ fn the_unavailable_marks_cross_a_daemon_handover() {
 #[test]
 fn a_rollback_whose_target_stop_is_unproven_ends_once_the_target_is_revoked() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
     assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
     deployment.engines.refuse(Refusals {
@@ -1520,7 +1520,7 @@ fn a_rollback_whose_target_stop_is_unproven_ends_once_the_target_is_revoked() {
 #[test]
 fn a_previous_epoch_that_does_not_start_again_is_reported_unserved() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
     deployment.engines.exit(HOST, PREVIOUS, "exit status: 0");
     deployment.run();
@@ -1556,7 +1556,7 @@ fn a_previous_epoch_that_does_not_start_again_is_reported_unserved() {
 #[test]
 fn a_relaunch_stated_at_the_launch_it_replaces_is_no_start() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
     deployment.engines.exit(HOST, PREVIOUS, "exit status: 0");
     deployment.run();
@@ -1592,7 +1592,7 @@ fn a_stop_without_proof_leaves_the_previous_epochs_storage_held() {
         stop: Some("host-0: the processes of launch generations [4] did not end".to_owned()),
         ..Refusals::default()
     });
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
     assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
 
@@ -1627,7 +1627,7 @@ fn a_change_waits_for_a_committed_update_in_flight_to_end() {
     use futures::FutureExt as _;
 
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
     assert!(matches!(
         deployment.updater.committed_ended().now_or_never(),
@@ -1652,7 +1652,7 @@ fn a_committed_update_is_settled_once_it_left_the_flight() {
     use futures::FutureExt as _;
 
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
     let mut settled = Box::pin(deployment.updater.settled(1));
     assert!((&mut settled).now_or_never().is_none(), "settled on trial");
@@ -1684,7 +1684,7 @@ fn an_epoch_update_renames_the_deployment_once_it_commits() {
     let name = |served: &std::sync::Mutex<Arc<str>>| served.lock().unwrap().to_string();
 
     let mut committed = Deployment::new(Refusals::default());
-    let update = committed.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = committed.epoch(1, LONG);
     committed.apply(update);
     let served = std::sync::Mutex::new(Arc::from("serving"));
     assert!(!rename(&committed, &served), "the update is on trial");
@@ -1695,7 +1695,7 @@ fn an_epoch_update_renames_the_deployment_once_it_commits() {
     assert_eq!(name(&served), "renamed");
 
     let mut rolled_back = Deployment::new(Refusals::default());
-    let update = rolled_back.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = rolled_back.epoch(1, LONG);
     rolled_back.apply(update);
     rolled_back
         .updater
@@ -1711,7 +1711,7 @@ fn an_epoch_update_renames_the_deployment_once_it_commits() {
 #[test]
 fn a_proven_stop_lets_the_commit_retire_the_previous_epoch() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment.apply(update);
     assert!(deployment.updater.commit().is_some());
     deployment.run();
@@ -1732,7 +1732,6 @@ fn a_commit_keeps_the_storage_an_unproven_engine_uses_where_no_bystander_runs() 
     deployment.engines.serve(SECOND);
     let nodes = deployment.nodes(1);
     let mut switch = deployment.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
-    switch.keeps = PreviousEpoch::Weights;
     switch.bystanders = vec![Node::new(
         OTHER.to_owned(),
         1,
@@ -1786,7 +1785,7 @@ fn an_epoch_update_with_no_target_is_abandoned_at_preparation() {
     assert_ne!(*deployment.epochs.served().borrow(), TARGET);
     assert!(names(&deployment.engines.received(PREVIOUS)).is_empty());
 
-    let update = deployment.epoch(2, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(2, LONG);
     deployment.apply(update);
     assert_eq!(deployment.status()["phase"], "trial");
 }
@@ -1812,9 +1811,7 @@ fn a_part_share_keeps_the_previous_epoch_serving_until_it_is_whole() {
     assert_eq!(*deployment.epochs.share().borrow(), WHOLE / 2);
     assert!(names(&deployment.engines.received(PREVIOUS)).is_empty());
 
-    deployment
-        .updater
-        .steer(PreviousEpoch::Weights, false, WHOLE);
+    deployment.updater.steer(false, WHOLE);
     deployment.run();
     assert_eq!(*deployment.epochs.share().borrow(), WHOLE);
     assert_eq!(names(&deployment.engines.received(PREVIOUS)), ["drain"]);
@@ -1845,7 +1842,7 @@ fn a_commit_makes_a_part_share_whole_and_drains_the_previous_epoch_first() {
 #[tokio::test]
 async fn wait_quiescent_waits_for_abandoned_update_to_clear() {
     let mut deployment = Deployment::new(Refusals::default());
-    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    let update = deployment.epoch(1, LONG);
     deployment
         .updater
         .apply(update)

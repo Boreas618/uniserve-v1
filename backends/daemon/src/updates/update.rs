@@ -13,7 +13,7 @@ use std::time::Duration;
 use hlse_core::updater as core;
 use proto::admin::{
     ChangeForm, EngineCounts, EpochState, EpochSwitchReport, Failure, FailureKind, Phase,
-    PreviousEpoch, UpdateReport,
+    UpdateReport,
 };
 use proto::process::{self, Report, command, report};
 use serde_json::{Value, json};
@@ -78,7 +78,6 @@ pub(crate) struct EpochSwitch {
     pub(crate) epoch: u64,
     pub(crate) record: EpochRecord,
     pub(crate) launches: Vec<(proto::config::EngineArgs, Vec<u64>)>,
-    pub(crate) keeps: PreviousEpoch,
     pub(crate) recompute: bool,
     pub(crate) complete: bool,
     /// The thousandths of new requests the targets take while the previous epoch serves the
@@ -307,7 +306,6 @@ impl Update {
                     epoch: switch.epoch,
                     modules: config_name(&switch.record.config),
                     launches: target_launches,
-                    keeps: previous_to_keep(switch.keeps),
                     recompute: switch.recompute,
                     complete: switch.complete,
                     share: switch.share,
@@ -375,20 +373,6 @@ pub(crate) fn epoch_state_to_status(state: EpochState) -> core::EpochStatus {
         EpochState::Serving => core::EpochStatus::Serving,
         EpochState::Trial => core::EpochStatus::Trial,
         EpochState::Released => core::EpochStatus::Released,
-    }
-}
-
-pub(crate) fn keep_to_previous(keep: core::KeepPrevious) -> PreviousEpoch {
-    match keep {
-        core::KeepPrevious::Weights => PreviousEpoch::Weights,
-        core::KeepPrevious::Host => PreviousEpoch::Host,
-    }
-}
-
-pub(crate) fn previous_to_keep(prev: PreviousEpoch) -> core::KeepPrevious {
-    match prev {
-        PreviousEpoch::Weights => core::KeepPrevious::Weights,
-        PreviousEpoch::Host => core::KeepPrevious::Host,
     }
 }
 
@@ -579,17 +563,13 @@ pub(crate) fn snapshot_to_report(
             }
         })
         .collect();
-    // An epoch update's snapshot, and only one, states what its previous epoch keeps.
-    let epoch_form = snap.kept.map(|kept| EpochSwitchReport {
+    let epoch_form = snap.is_epoch.then(|| EpochSwitchReport {
         build: snap.build.clone().or(build_fallback).unwrap_or_default(),
         engines: EngineCounts {
             serving: snap.serving_count,
             target: snap.target_launch_count,
         },
         shrink: snap.shrink,
-        previous_epoch_kept: keep_to_previous(kept),
-        host_refused: snap.host_refused.clone(),
-        moved_to_host_bytes: snap.moved_bytes,
     });
     let deadline_s = (snap.stage == core::Stage::Trial)
         .then(|| {
@@ -733,7 +713,7 @@ pub(crate) fn spec_model_json(spec: &core::UpdateSpec, queued_retire: &[u64]) ->
         "nodes": spec.nodes.iter().map(core_node_json).collect::<Vec<_>>(),
         "tmods": spec.target_modules,
         "source": spec.has_package_source,
-        "te": 0, "launches": [], "keeps": "weights", "recompute": false, "complete": false,
+        "te": 0, "launches": [], "recompute": false, "complete": false,
         "share": core::WHOLE, "relaunch": false,
         "tlayouts": [], "retire": sorted(queued_retire), "bystanders": [], "standbys": [],
         "replicas": [], "rhosts": [],
@@ -768,7 +748,6 @@ pub(crate) fn spec_model_json(spec: &core::UpdateSpec, queued_retire: &[u64]) ->
                             .collect::<Vec<_>>()
                     ),
                 ),
-                ("keeps", json!(plan.keeps.name())),
                 ("recompute", json!(plan.recompute)),
                 ("complete", json!(plan.complete)),
                 ("share", json!(plan.share)),
@@ -826,7 +805,7 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
         "te": 0, "launches": [], "targets": [], "build": "", "parked": [], "tserving": [],
         "draining": false, "drained": [], "tdraining": false, "tleft": [], "texited": [],
         "prevExited": [], "relaunchDue": [],
-        "claimed": false, "keeps": "weights", "recompute": false, "complete": false,
+        "claimed": false, "recompute": false, "complete": false,
         "share": core::WHOLE, "relaunch": false, "tlost": [], "trelaunchDue": [],
         "tlayouts": [], "retire": [], "bystanders": [],
         "replicas": [], "rhosts": [], "started": [], "rfailed": false,
@@ -884,7 +863,6 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
             ("prevExited", json!(indices_json(&ep.previous_exited))),
             ("relaunchDue", json!(indices_json(&ep.relaunch_due))),
             ("claimed", json!(ep.claimed)),
-            ("keeps", json!(ep.keeps.name())),
             ("recompute", json!(ep.recompute)),
             ("complete", json!(ep.complete)),
             ("share", json!(ep.share)),

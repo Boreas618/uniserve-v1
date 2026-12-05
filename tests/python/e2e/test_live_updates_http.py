@@ -166,13 +166,11 @@ def _serve(
     options: Config = OPTIONS,
     runtime: Path | None = None,
     host_gib: int | None = HOST_CACHE_GIB,
-    calibration: Path | None = None,
     **package: Any,
 ) -> AbstractContextManager[Server]:
-    """The deployment `name` of Qwen3 serving `name` with `options`, its
-    Storage Server copying by the transfer calibration `calibration` when
-    one is given, and its package's ``dependencies`` and ``main`` as
-    `package` states them (:func:`_trial_controller`).
+    """The deployment `name` of Qwen3 serving `name` with `options`, and its
+    package's ``dependencies`` and ``main`` as `package` states them
+    (:func:`_trial_controller`).
     """  # noqa: D205
     return deployments.serve(
         merged(
@@ -185,7 +183,6 @@ def _serve(
         name=name,
         runtime=runtime,
         host_gib=host_gib,
-        calibration=calibration,
         **package,
     )
 
@@ -1221,14 +1218,11 @@ def test_a_relaunched_epoch_hands_its_own_storage_to_the_next_target(
 
     The epoch that replaces it maps that storage. So it does after a target's
     process is lost, when the first epoch's storage is gone with it, and after a
-    rollback that started the epoch again on the weights it kept: the target
+    rollback that returned to the epoch parked through the trial: the target
     of the second update is lost on trial, which rolls it back.
     """
     name = "qwen3-live-relaunched-storage"
-    options = merged(
-        OPTIONS,
-        {"update_config": {"previous_epoch": "weights", "trial": FAULT_TRIAL}},
-    )
+    options = merged(OPTIONS, {"update_config": {"trial": FAULT_TRIAL}})
     with _serve(deployments, name, options=options) as server:
         revisions = [updates.epoch_change(index + 1) for index in range(3)]
         response = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
@@ -1247,31 +1241,20 @@ def test_a_relaunched_epoch_hands_its_own_storage_to_the_next_target(
         )
 
 
-@pytest.mark.parametrize("previous_epoch", ["weights", "host"])
 def test_a_fault_on_trial_returns_to_the_previous_epoch_under_a_request(
-    deployments: Deployments, previous_epoch: str
+    deployments: Deployments,
 ):
     """A target lost on trial rolls back with no request lost.
 
-    The previous epoch's drained processes exit, its weights kept as
-    ``update_config.previous_epoch`` states, and the rollback starts them
-    again on those. The trial
-    outlasts the case, which ends it by ending the target's main process.
+    The previous epoch's drained processes stay parked through the trial, and
+    the rollback promotes them again. The trial outlasts the case, which ends
+    it by ending the target's main process.
     """
     name = "qwen3-live-rollback"
-    options = merged(
-        OPTIONS,
-        {
-            "update_config": {
-                "previous_epoch": previous_epoch,
-                "trial": HELD_TRIAL,
-            }
-        },
-    )
+    options = merged(OPTIONS, {"update_config": {"trial": HELD_TRIAL}})
     with _serve(deployments, name, options=options) as server:
         revision = updates.epoch_change(1)
         before = updates.running_engine_pids(server)
-        previous = admin.replica(server).epoch
         response = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
         stream = _start_count(server, name)
         applying = admin.now(server)
@@ -1280,50 +1263,14 @@ def test_a_fault_on_trial_returns_to_the_previous_epoch_under_a_request(
                 server, "update", after=applying, phase="trial"
             ).fields
             assert trial["change"] == "epoch", trial
-            # The previous epoch's processes end.
-            for pid in before:
-                updates.wait_for_end(pid)
-
-            if previous_epoch == "weights":
-                # The previous epoch keeps its weights alone: each GPU's
-                # quota reserves nothing else of it once its processes
-                # exited, the segments the target maps being the target's.
-                # The Storage Server releases a process's reservations once
-                # it saw the process end, and the leader's gauges state the
-                # quotas every second.
-                def kept() -> set[str]:
-                    return {
-                        sample.labels["item"]
-                        for sample in updates.reservations(server)
-                        if previous
-                        in updates.epochs_label(sample.labels["epochs"])
-                    }
-
-                try:
-                    server.wait_until(
-                        lambda: kept() == {"weights"},
-                        ADMITTED_S,
-                        "the previous epoch kept more than its weights",
-                    )
-                except TimeoutError as timeout:
-                    held = [
-                        sample
-                        for sample in updates.reservations(server)
-                        if previous
-                        in updates.epochs_label(sample.labels["epochs"])
-                    ]
-                    raise AssertionError(
-                        f"the previous epoch keeps {held}"
-                    ) from timeout
-            # The previous epoch serves again once its processes stopped for
-            # the trial started again; the target serves until it is lost.
+            # The target serves until it is lost, and the previous epoch then
+            # serves again.
             update = _fail_the_target(server, applying)
             print("rolled back:", json.dumps(update))
         _rolled_back(applied.result())
-        # A node that cannot move the weights keeps them on its GPUs, and
-        # says why: the update states what the previous epoch kept.
-        if not update["host_refused"]:
-            assert update["previous_epoch_kept"] == previous_epoch, update
+        # The rollback promoted the parked previous epoch: its processes are
+        # the ones that serve again, none of them started anew.
+        assert before <= updates.running_engine_pids(server)
         _assert_whole(stream)
         assert _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32) == (
             response
@@ -1407,11 +1354,11 @@ def test_a_trial_rolls_back_once_its_failed_requests_pass_the_registered_rate(
 def test_an_epoch_update_refuses_a_previous_epoch_that_does_not_exit(
     deployments: Deployments,
 ):
-    """An epoch update's targets settle their memory only once the previous
-    epoch's processes exited, so an epoch update that would keep them
-    serving a part of the new requests beside the targets
-    (``update_config.share`` below 1) is refused by name before anything
-    starts, and the deployment serves on as before.
+    """An epoch update hands every request over to its targets at one step
+    boundary, so an epoch update that would keep the previous epoch serving a
+    part of the new requests beside the targets (``update_config.share``
+    below 1) is refused by name before anything starts, and the deployment
+    serves on as before.
     """  # noqa: D205
     name = "qwen3-live-refusal"
     options = merged(OPTIONS, {"update_config": {"share": 0.5}})
@@ -1693,78 +1640,6 @@ def test_a_weight_update_keeps_the_stream_in_flight_going(
         f"the stream in flight waited {longest:.3f} s, longer than the update "
         f"took ({took:.3f} s)"
     )
-
-
-def test_a_previous_epoch_in_host_storage_moves_its_weights_and_returns(
-    deployments: Deployments,
-):
-    """``previous_epoch = "host"`` moves bytes, and a rollback brings them back.
-
-    A target of other model files maps none of the serving epoch's weights, so
-    the weights that epoch alone retains leave its GPU for host storage while
-    the target serves. The target is lost on trial, and the rollback returns
-    the weights and starts the epoch on them, under a stream that crosses
-    both moves whole, and it responds as it did.
-    """
-    other = CHECKPOINTS["qwen3-other-weights"].model
-    name = "qwen3-live-host-weights"
-    # The target loads its checkpoint beside the serving one, and the
-    # deployment's quota of the GPU holds both only past the default share.
-    options = merged(
-        OPTIONS,
-        {
-            "mem_fraction_static": 0.9,
-            "update_config": {"previous_epoch": "host", "trial": HELD_TRIAL},
-        },
-    )
-    # The weights move to host storage and back as Transfer Server copies,
-    # which copy by the calibration of the case's GPU and host.
-    with _serve(
-        deployments,
-        name,
-        options=options,
-        calibration=deployments.calibration(),
-    ) as server:
-        response = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
-        stream = _start_count(server, name)
-        previous = admin.replica(server).epoch
-        before = admin.now(server)
-        with admin.changing(server, {"model": other}) as applied:
-            trial = admin.wait_for_log(
-                server, "update", after=before, phase="trial"
-            ).fields
-            assert trial["change"] == "epoch", trial
-
-            def moved() -> bool:
-                return not any(
-                    sample.labels["item"] == "weights"
-                    and set(updates.epochs_label(sample.labels["epochs"]))
-                    == {previous}
-                    for sample in updates.reservations(server)
-                )
-
-            # The weights move once the previous epoch's processes exited,
-            # during the trial: its GPUs' quotas then reserve no weights of
-            # the previous epoch alone, which the leader's gauges state every
-            # second.
-            server.wait_until(
-                moved,
-                ADMITTED_S,
-                "the previous epoch's weights did not move",
-            )
-            update = _fail_the_target(server, before)
-        _rolled_back(applied.result())
-        print("kept:", json.dumps(update))
-        # The update states the move: the bytes moved, and no host that
-        # refused it.
-        assert not update["host_refused"], update
-        assert update["previous_epoch_kept"] == "host", update
-        assert update["moved_to_host_bytes"] > 0, update
-        _assert_whole(stream)
-        assert _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32) == (
-            response
-        )
-        assert update["phase"] == "rolled_back", update
 
 
 def test_step_changes_under_a_request_keep_its_stream_whole(

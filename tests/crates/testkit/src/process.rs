@@ -327,17 +327,10 @@ pub struct Refusals {
     pub spawn: Option<String>,
     /// Every `Claim`.
     pub claim: Option<String>,
-    /// Moving retained weights to host storage: the node keeps them on its
-    /// GPUs and says why (`WeightsKept::refused`).
-    pub host_storage: Option<String>,
     /// Every `Stop`: the node does not end the process in time, and names it
     /// not as exited.
     pub stop: Option<String>,
 }
-
-/// The bytes of weights a fake node moves to host storage when it is asked to
-/// and does not refuse.
-pub const MOVED_BYTES: u64 = 1 << 30;
 
 /// The process id a fake node gives the engine of launch generation
 /// `generation`.
@@ -400,16 +393,10 @@ pub fn node_reply(request: &process::Request, refusals: &Refusals) -> process::R
         (Some(Kind::CopySource(_)), _) => {
             reply.kind = Some(reply::Kind::SourceCopied(process::SourceCopied {}));
         }
-        (Some(Kind::KeepWeights(keep)), _) => {
-            let refused = keep
-                .to_host
-                .then(|| refusals.host_storage.clone())
-                .flatten();
-            let moved = keep.to_host && refused.is_none();
+        (Some(Kind::KeepWeights(_)), _) => {
             reply.kind = Some(reply::Kind::WeightsKept(process::WeightsKept {
                 released: 1,
-                moved_bytes: if moved { MOVED_BYTES } else { 0 },
-                refused: refused.unwrap_or_default(),
+                ..process::WeightsKept::default()
             }));
         }
         (other, _) => reply.error = format!("a node replies to no {other:?}"),

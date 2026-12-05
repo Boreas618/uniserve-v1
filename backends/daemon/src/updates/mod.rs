@@ -1035,15 +1035,10 @@ impl Updater {
     }
 
     /// Steers the epoch update in flight while it has not ended or turned back (`Input::Steer`):
-    /// what the previous epoch keeps, how migrated requests continue, and the thousandths of new requests the targets take, which change until the previous epoch
-    /// drains. Returns the update's number when it is such an update; any other update, and none,
-    /// is left as it is and gives `None`.
-    pub(crate) fn steer(
-        &self,
-        keeps: proto::admin::PreviousEpoch,
-        recompute: bool,
-        share: u32,
-    ) -> Option<u64> {
+    /// how migrated requests continue, and the thousandths of new requests the targets take,
+    /// which change until the previous epoch drains. Returns the update's number when it is such
+    /// an update; any other update, and none, is left as it is and gives `None`.
+    pub(crate) fn steer(&self, recompute: bool, share: u32) -> Option<u64> {
         let mut state = self.lock();
         let steered = state
             .core
@@ -1051,16 +1046,14 @@ impl Updater {
             .filter(|update| update.is_epoch && !update.back && !update.stage.ended())
             .map(|update| update.number)?;
         let now_ns = self.now_ns();
-        let keeps = update::previous_to_keep(keeps);
         let driven = self.drive(
             &mut state,
             core::Input::Steer {
-                keeps,
                 recompute,
                 share,
                 now_ns,
             },
-            json!({"k": "steer", "keeps": keeps.name(), "recompute": recompute, "share": share}),
+            json!({"k": "steer", "recompute": recompute, "share": share}),
         );
         self.publish(&state, driven, now_ns);
         Some(steered)

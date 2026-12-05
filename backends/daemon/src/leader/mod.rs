@@ -184,13 +184,12 @@ impl Leader {
     }
 
     /// Steers the epoch update in flight with the step options of `options`
-    /// ([`crate::updates::steer`]): what its previous epoch keeps, how the requests its drain
-    /// migrates continue and the share of new requests its targets take.
+    /// ([`crate::updates::steer`]): how the requests its drain migrates continue and the share of
+    /// new requests its targets take.
     /// Returns the update's number, or `None` while no epoch update that has neither ended nor
     /// turned back is in flight, which nothing then changes.
     pub(crate) fn steer_update(&self, options: &crate::config::UpdateConfig) -> Option<u64> {
         self.updates.steer(
-            options.previous_epoch,
             options.in_flight == proto::admin::InFlight::Recompute,
             self::updates::share_thousandths(options.share),
         )

@@ -4752,7 +4752,7 @@ LEMMA SteerUpdateR ==
   PROVE  WorldR(SteerUpdate(w, input), b)
   <1> DEFINE u == U(w)
              share == IF u.draining THEN u.share ELSE input.share
-             w1 == SetU(SetU(SetU(w, "keeps", input.keeps), "recompute", input.recompute), "share", share)
+             w1 == SetU(SetU(w, "recompute", input.recompute), "share", share)
              w2 == IF share # u.share /\ u.tserving # {} THEN Route(w1, u.te, share) ELSE w1
   <1>1. WorldR(w1, b)
     BY SetUR DEF UFields, SeqUFields, TrackedU

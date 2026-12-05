@@ -1592,7 +1592,6 @@ impl Node {
             update = number,
             submitter,
             share = options.share,
-            previous_epoch = ?options.previous_epoch,
             in_flight = ?options.in_flight,
             "the update in flight was steered"
         );

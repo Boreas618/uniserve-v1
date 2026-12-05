@@ -18,7 +18,7 @@ EXTENDS FoldLemmas
 UFields == {"n", "form", "digest", "se", "phase", "back", "failed", "commitAsked", "rollbackAsked",
             "trialBegan", "switchBegan", "nodes", "acked", "tmods", "source", "te", "launches",
             "targets", "build", "parked", "tserving", "draining", "drained", "tdraining", "tleft",
-            "texited", "prevExited", "relaunchDue", "claimed", "keeps", "recompute", "complete",
+            "texited", "prevExited", "relaunchDue", "claimed", "recompute", "complete",
             "tlayouts", "retire", "bystanders", "program", "replicas", "rhosts", "started", "rfailed",
             "share", "relaunch", "tlost", "trelaunchDue"}
 SeqUFields == {"nodes", "targets", "bystanders", "rhosts", "program"}
@@ -1686,7 +1686,7 @@ LEMMA SteerUpdateW ==
   PROVE  WorldOK(SteerUpdate(w, input))
   <1> DEFINE u == U(w)
              share == IF u.draining THEN u.share ELSE input.share
-             w1 == SetU(SetU(SetU(w, "keeps", input.keeps), "recompute", input.recompute), "share", share)
+             w1 == SetU(SetU(w, "recompute", input.recompute), "share", share)
              w2 == IF share # u.share /\ u.tserving # {} THEN Route(w1, u.te, share) ELSE w1
   <1>1. WorldOK(w1)
     BY SetUW DEF UFields, SeqUFields

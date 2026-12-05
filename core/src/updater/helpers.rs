@@ -38,17 +38,6 @@ pub(super) fn epoch_status_eq(a: EpochStatus, b: EpochStatus) -> (res: bool)
     }
 }
 
-pub(super) fn keep_previous_eq(a: KeepPrevious, b: KeepPrevious) -> (res: bool)
-    ensures
-        res <==> (a == b),
-{
-    match (a, b) {
-        (KeepPrevious::Weights, KeepPrevious::Weights)
-        | (KeepPrevious::Host, KeepPrevious::Host) => true,
-        _ => false,
-    }
-}
-
 pub(super) fn str_eq(a: &str, b: &str) -> (res: bool)
     ensures
         res <==> (a@ == b@),

@@ -425,13 +425,12 @@ A token request moves to the engine that serves next when its epoch parks for an
 
 ### `update_config`
 
-How an update keeps and judges what it replaces ([admin](admin.md#updates)); when a trial rolls back by itself is [the trial controller](#the-trial-controller)'s decision. Effect: `step`, from the next update on; during an epoch update, a package that differs in `previous_epoch`, `in_flight` and `share` alone steers that update.
+How an update keeps and judges what it replaces ([admin](admin.md#updates)); when a trial rolls back by itself is [the trial controller](#the-trial-controller)'s decision. Effect: `step`, from the next update on; during an epoch update, a package that differs in `in_flight` and `share` alone steers that update.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `trial` | `"30s"` | How long an update is on trial before it commits by itself |
 | `in_flight` | `"keep"` | How requests an epoch's switch migrates continue on a target of other numerics: `keep`, with the state they reached; `recompute`, computing their state again from their tokens |
-| `previous_epoch` | `"weights"` | What the previous epoch keeps during the trial, once its processes exited ([Epochs](architecture.md#epochs)): `weights`, its weights alone, which a rollback binds in new processes; `host`, its weights moved to host storage |
 | `share` | `1` | Fraction of the moved replicas' new requests the targets take during the trial, in `[0, 1]`. Every update refuses a share below `1`: a generation moves every request at once, and an epoch update hands every request over at one step boundary |
 | `transfer_slowdown` | Unset | How much longer than before the change a serving scheduler's step may take while the successor prepares, as a positive fraction, past which the leader halves the byte budgets of the change's transfer links until the steps are back within it. Measure it on the target hardware and workload by comparing serving step times with the Transfer Server copying into the serving GPU at fractions of a link's budget; unset, transfers take their links' whole budgets |
 | `baseline` | `"60s"` | Span of serving steps before a preparation or switch that the baseline step times are read from |

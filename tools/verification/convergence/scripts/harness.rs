@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use hlse_core::machine::Machine;
 use hlse_core::updater::{
     EngineCommand, EngineEvent, EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure,
-    FailureKind, Input, KeepPrevious, Node, Output, Scope, Stage, TargetLaunch, UpdateForm,
+    FailureKind, Input, Node, Output, Scope, Stage, TargetLaunch, UpdateForm,
     UpdateSpec, Updater,
 };
 
@@ -904,7 +904,6 @@ impl EpochEnv {
                 epoch: 2,
                 modules: "m2".to_owned(),
                 launches,
-                keeps: KeepPrevious::Weights,
                 recompute: false,
                 complete: false,
                 share: hlse_core::updater::WHOLE,
@@ -1715,7 +1714,6 @@ fn check_unproven_scenarios() {
                     layout: "B".to_owned(),
                     epoch: 2,
                 }],
-                keeps: KeepPrevious::Weights,
                 recompute: false,
                 complete: false,
                 share: hlse_core::updater::WHOLE,

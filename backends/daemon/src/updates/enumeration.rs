@@ -18,7 +18,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use proto::admin::{EpochState, Failure, FailureKind, PreviousEpoch};
+use proto::admin::{EpochState, Failure, FailureKind};
 use proto::process::{self, report};
 use serde_json::Value;
 use testkit::process::Refusals;
@@ -66,7 +66,6 @@ struct Configuration {
     /// The epoch form's targets; their layout is the serving engines' unless `across`.
     targets: Vec<Engine>,
     across: bool,
-    keeps: PreviousEpoch,
     /// Whether the continuations of the requests a drain migrates recompute their state rather
     /// than keep it (`EpochSwitch::recompute`); across layouts a drain lends them only when not.
     recompute: bool,
@@ -151,14 +150,13 @@ fn configurations() -> Vec<Configuration> {
         head: launch,
         epoch,
     };
-    let epoch = |name, keeps| Configuration {
+    let epoch = |name| Configuration {
         name,
         form: Form::Epoch,
         serving: vec![engine(HOST, 4, 0, SERVING)],
         bystanders: Vec::new(),
         targets: vec![engine(HOST, 9, 0, TARGET)],
         across: false,
-        keeps,
         recompute: false,
         share: WHOLE,
         refusals: Refusals::default(),
@@ -176,7 +174,6 @@ fn configurations() -> Vec<Configuration> {
             bystanders: Vec::new(),
             targets: Vec::new(),
             across: false,
-            keeps: PreviousEpoch::Weights,
             recompute: false,
             share: WHOLE,
             refusals: Refusals::default(),
@@ -187,7 +184,7 @@ fn configurations() -> Vec<Configuration> {
         },
         Configuration {
             relaunch: Some((4, 20)),
-            ..epoch("epoch-weights", PreviousEpoch::Weights)
+            ..epoch("epoch-weights")
         },
         Configuration {
             targets: vec![
@@ -200,11 +197,11 @@ fn configurations() -> Vec<Configuration> {
             across: true,
             relaunch: Some((4, 20)),
             depth: 8,
-            ..epoch("epoch-hosts", PreviousEpoch::Weights)
+            ..epoch("epoch-hosts")
         },
         Configuration {
             bystanders: vec![engine(HOST, 5, 1, SERVING)],
-            ..epoch("epoch-replicas", PreviousEpoch::Weights)
+            ..epoch("epoch-replicas")
         },
         // One target of another layout on the serving engine's host: the drain gives memory back
         // and lends the requests it still runs at its deadline, or, with the update recomputing
@@ -213,14 +210,14 @@ fn configurations() -> Vec<Configuration> {
             across: true,
             relaunch: Some((4, 20)),
             depth: 8,
-            ..epoch("epoch-across", PreviousEpoch::Weights)
+            ..epoch("epoch-across")
         },
         Configuration {
             across: true,
             recompute: true,
             relaunch: Some((4, 20)),
             depth: 8,
-            ..epoch("epoch-across-recompute", PreviousEpoch::Weights)
+            ..epoch("epoch-across-recompute")
         },
         // The target takes half of the new requests until the operator sets the share whole or
         // a commit does; lost on trial, the leader starts it again at launch 22.
@@ -228,12 +225,12 @@ fn configurations() -> Vec<Configuration> {
             share: WHOLE / 2,
             relaunch: Some((9, 22)),
             depth: 7,
-            ..epoch("epoch-share", PreviousEpoch::Weights)
+            ..epoch("epoch-share")
         },
         Configuration {
             toggles_claims: true,
             depth: 8,
-            ..epoch("epoch-claims", PreviousEpoch::Weights)
+            ..epoch("epoch-claims")
         },
         Configuration {
             refusals: Refusals {
@@ -241,21 +238,21 @@ fn configurations() -> Vec<Configuration> {
                 ..Refusals::default()
             },
             depth: 4,
-            ..epoch("epoch-refused-spawn", PreviousEpoch::Weights)
+            ..epoch("epoch-refused-spawn")
         },
         Configuration {
             form: Form::Program,
             serving: replicas.clone(),
             targets: Vec::new(),
             depth: 8,
-            ..epoch("program", PreviousEpoch::Weights)
+            ..epoch("program")
         },
         Configuration {
             form: Form::Recovery,
             serving: Vec::new(),
             targets: Vec::new(),
             depth: 6,
-            ..epoch("recovery", PreviousEpoch::Weights)
+            ..epoch("recovery")
         },
         Configuration {
             form: Form::Retention,
@@ -263,7 +260,7 @@ fn configurations() -> Vec<Configuration> {
             targets: Vec::new(),
             depth: 6,
             toggles_stops: true,
-            ..epoch("retention", PreviousEpoch::Weights)
+            ..epoch("retention")
         },
     ]
 }
@@ -425,7 +422,6 @@ impl Deployment {
                     epoch: TARGET,
                     record,
                     launches,
-                    keeps: configuration.keeps,
                     recompute: configuration.recompute,
                     complete: false,
                     share: configuration.share,
@@ -529,7 +525,7 @@ impl Deployment {
                 );
             }
             Input::Steer => {
-                self.updater.steer(configuration.keeps, false, WHOLE);
+                self.updater.steer(false, WHOLE);
             }
             Input::Relaunched(previous, launch) => {
                 // The owner of the previous epoch, or the leader of a lost target, starts again

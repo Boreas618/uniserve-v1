@@ -6,8 +6,8 @@
 (* whole, or a commit does, and it drains. The plan relaunches lost        *)
 (* targets: the target may be lost on trial and is then started again in   *)
 (* its place (launch 22), or its start fails, which rolls the trial back.  *)
-(* The previous epoch keeps its weights alone: a rollback after the trial  *)
-(* stopped it starts it again (launch 21). One request.                    *)
+(* The previous epoch stays parked through the trial: a rollback promotes  *)
+(* it, or starts it again (launch 21) once it exited. One request.         *)
 EXTENDS ConvergenceWitness
 
 MC_Plan == << [k |-> "apply", n |-> 1, form |-> "epoch", digest |-> "target", se |-> 1,
@@ -16,7 +16,7 @@ MC_Plan == << [k |-> "apply", n |-> 1, form |-> "epoch", digest |-> "target", se
                tmods |-> "m2", te |-> 2,
                launches |-> << [launch |-> 9, host |-> 1, head |-> 9, layout |-> "B", epoch |-> 2,
                                 scopes |-> {"model/0"}] >>,
-               keeps |-> "weights", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {"B"},
+               recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {"B"},
                share |-> 500, relaunch |-> TRUE,
                bystanders |-> << >>, source |-> FALSE, standbys |-> << >>, replicas |-> << >>,
                rhosts |-> << >>] >>
@@ -31,7 +31,7 @@ MC_Seed == (1 :> "s1") @@ (2 :> "s2")
 Page(owners) == [owners |-> owners, holder |-> 0, content |-> None, key |-> None]
 MC_Pages0 == (1 :> (1 :> Page({1}) @@ 2 :> Page({})))
 MC_Refusals == {[k |-> "relaunch", launch |-> 9]}
-MC_Steers == {[k |-> "steer", keeps |-> "weights", recompute |-> FALSE, share |-> Whole]}
+MC_Steers == {[k |-> "steer", recompute |-> FALSE, share |-> Whole]}
 EmptyFunction == [x \in {} |-> 0]
 RetainNothing == [engines |-> << >>, epochs |-> << >>, hosts |-> << >>]
 =============================================================================

@@ -836,19 +836,15 @@ fn an_update_lends_only_the_memory_free_outside_every_quota() {
     assert_eq!(lendable(&[first], "other", 0.9), 0.0);
 }
 
-/// An epoch update's targets settle once their predecessors exited, so the update refuses, by
-/// the option's name, a previous epoch that serves on beside the targets (a share below one),
-/// and takes either thing a previous epoch keeps once its processes exited.
+/// An epoch update hands every request over at one step boundary, so it refuses, by the option's
+/// name, a previous epoch that serves on beside the targets (a share below one), and takes a
+/// whole share.
 #[test]
 fn an_epoch_update_refuses_a_previous_epoch_that_never_exits() {
     let mut options = crate::config::UpdateConfig {
-        previous_epoch: proto::admin::PreviousEpoch::Weights,
         share: 1.0,
         ..crate::config::UpdateConfig::default()
     };
-    assert_eq!(beside_refusal(&options), None);
-
-    options.previous_epoch = proto::admin::PreviousEpoch::Host;
     assert_eq!(beside_refusal(&options), None);
 
     options.share = 0.5;
