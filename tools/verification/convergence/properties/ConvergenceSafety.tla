@@ -86,10 +86,26 @@ ReleasedAfterCommit ==
 Faithful == ~misread
 
 Holding ==
-    \A q \in Requests :
-        req[q].st \in {"running", "lent"} =>
-            /\ req[q].epoch \in pages[req[q].host][req[q].page].owners
-            /\ pages[req[q].host][req[q].page].holder = q
+    /\ \A q \in Requests :
+          req[q].st \in {"running", "lent"} =>
+              /\ req[q].epoch \in pages[req[q].host][req[q].page].owners
+              /\ pages[req[q].host][req[q].page].holder = q
+    \* A weight record a target's load mapped in place stays a record while the target may read it.
+    /\ \A s \in Sources :
+          s.borrow /\ eng[s.launch].life \in {"parked", "serving", "draining"} => IsWeights(pages[s.host][s.page])
+
+\* C12: a target's weight plan finds every record it reads: no claim or retention ends the last
+\* retainer of a record while a target that reads it starts (its load would fail or read the
+\* checkpoint, which the model takes no step for).
+SourcesFound ==
+    \A s \in Sources : eng[s.launch].life = "starting" => IsWeights(pages[s.host][s.page])
+
+\* C12: once its load ended, a target retains no record of its host it only copied from.
+CopiesReleased ==
+    \A s \in Sources :
+        /\ ~s.borrow /\ s.host = Info[s.launch].host /\ ~Borrows(s.launch, s.host, s.page)
+        /\ eng[s.launch].life \in {"parked", "serving", "draining"}
+        => ~IsWeights(pages[s.host][s.page]) \/ Retainer(s.launch) \notin pages[s.host][s.page].owners
 
 Safety == OneGeneration /\ HeldGraphs /\ NoNewAfterRollback /\ ReleasedAfterCommit /\ Faithful /\ Holding
 

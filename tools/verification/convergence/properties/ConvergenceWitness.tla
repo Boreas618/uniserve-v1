@@ -22,6 +22,15 @@ NoKeepRead == ~\E q \in Requests : req[q].keep
 NoLend == ~\E q \in Requests : req[q].st = "lent"
 \* A request computes on the target.
 NoTargetRequest == ~\E q \in Requests : req[q].st \in {"running", "done"} /\ req[q].epoch = 2
+\* A starting target retains a record of its host it copies from while its copies read it.
+NoCopyHeld == ~\E s \in Sources : /\ ~s.borrow /\ s.host = Info[s.launch].host
+                                  /\ eng[s.launch].life = "starting" /\ eng[s.launch].helloed
+                                  /\ Retainer(s.launch) \in pages[s.host][s.page].owners
+\* A target serves on a weight record it borrowed after the epoch it borrowed it from stopped
+\* retaining it: the target's retention alone keeps it.
+NoBorrowAlone == ~\E s \in Sources : /\ s.borrow /\ eng[s.launch].life = "serving"
+                                     /\ IsWeights(pages[s.host][s.page])
+                                     /\ pages[s.host][s.page].owners = {Retainer(s.launch)}
 \* The target maps the serving epoch's segments.
 NoSharedPage == ~\E k \in DOMAIN pages[1] : pages[1][k].owners = {1, 2}
 \* The previous epoch's engine is started again for a rollback.

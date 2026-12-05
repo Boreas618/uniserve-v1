@@ -46,8 +46,8 @@ the retirement of an epoch's storage; a request under way, or lent by a drain un
 continuation imported it or the lend's lease ended, holds its page in its epoch's storage, and \
 no claim or retention reclaims the storage of an engine whose stop ended without proof."""
 formulas = ["Faithful", "Holding"]
-configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery", "MC_Handover"]
-violated_by = ["RetireEarly", "ShrinkHeld", "KeepPublishes", "Rebind", "RoleFlush", "ReclaimUnproven", "RetainUnproven", "LendReleased"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery", "MC_Handover", "MC_Borrow"]
+violated_by = ["RetireEarly", "ShrinkHeld", "KeepPublishes", "Rebind", "RoleFlush", "ReclaimUnproven", "RetainUnproven", "LendReleased", "BorrowUnretained"]
 status = "checked"
 
 [[property]]
@@ -142,6 +142,20 @@ role reverts a converged revision."""
 formulas = ["CurrentKept"]
 configurations = ["MC_Revisions", "MC_Leadership"]
 violated_by = ["KeepApplying"]
+status = "checked"
+
+[[property]]
+id = "C12"
+file = "ConvergenceSafety.tla"
+name = "Weight plans retain what they read"
+kind = "safety"
+statement = """A target's weight plan finds every weight record it reads while it starts: it \
+retains each record of its host it copies from until its copies ended and then ends that \
+retention, and the records it maps in place stay retained by it, so the claim that retires the \
+epoch it read them from frees none of them while it may read them (`Holding`)."""
+formulas = ["SourcesFound", "CopiesReleased"]
+configurations = ["MC_Borrow"]
+violated_by = ["KeepCopied"]
 status = "checked"
 
 # The guarantees the data plane's model assumes of convergence
