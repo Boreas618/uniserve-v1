@@ -141,9 +141,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
         next += count;
     }
     assert_eq!(next, units);
-    for &(segment, first, count) in segments {
-        client.grant(region, segment, first, count).unwrap();
-    }
+    client.grant(region, segments).unwrap();
 
     bind(&mut ranks, &open, &opened, super::Placing::Here).unwrap();
     let (workers, spawned) = spawn(
@@ -328,9 +326,7 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     let created = open_ranks(&mut ranks, &open, &opened).unwrap();
     let (region, segments) = created[0].clone();
     assert_eq!(segments.len(), HELD as usize);
-    for &(segment, first, count) in &segments {
-        lost.grant(&region, segment, first, count).unwrap();
-    }
+    lost.grant(&region, &segments).unwrap();
 
     // The process is lost: its head's connection ends without closing the session.
     drop(ranks);

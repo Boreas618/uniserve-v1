@@ -1060,23 +1060,25 @@ pub(super) fn grant_held(
         (name, opened.segments.get(index).map_or(0, Vec::len))
     };
 
+    // The segments past those granted, each from the unit after the one before it: one run,
+    // which the Storage Server grants in one request.
     let mut first: u32 = table
         .segments
         .iter()
         .take(granted)
         .map(|segment| segment.units)
         .sum();
-    let mut count = 0;
+    let mut run = Vec::new();
     for segment in table.segments.iter().take(held as usize).skip(granted) {
         let stated = Segment {
             epoch: segment.epoch,
             ordinal: segment.ordinal,
         };
-        head.grant(&name, stated, first, segment.units)?;
+        run.push((stated, first, segment.units));
         first = first.saturating_add(segment.units);
-        count += 1;
     }
-    Ok(count)
+    head.grant(&name, &run)?;
+    Ok(run.len())
 }
 
 /// Resizes the regions each scheduler's queue pair uses to the units the session states each

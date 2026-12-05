@@ -910,20 +910,40 @@ impl Client {
         }
     }
 
-    /// See [`Request::Grant`]: the ranks created `segment` of the device
-    /// region `region`, `units` units from `first`.
-    pub fn grant(
+    /// See [`Request::Grant`]: the ranks created `run`, consecutive segments
+    /// of the device region `region` each with its units, the first from
+    /// unit `first`. A server of a version before 49 is sent one request a
+    /// segment, which grants the run's segments up to the first it refuses.
+    pub fn grant(&mut self, region: String, first: u32, run: &[(Segment, u32)]) -> Result<()> {
+        let Some((&(segment, units), following)) = run.split_first() else {
+            return Ok(());
+        };
+        if self.version < 49 {
+            let mut from = first;
+            for &(segment, units) in run {
+                self.grant_one(region.clone(), from, (segment, units), Vec::new())?;
+                from = from.saturating_add(units);
+            }
+            return Ok(());
+        }
+        self.grant_one(region, first, (segment, units), following.to_vec())
+    }
+
+    /// One [`Request::Grant`] of the run that starts with `segment` at `first` and goes on with
+    /// `following`.
+    fn grant_one(
         &mut self,
         region: String,
-        segment: Segment,
         first: u32,
-        units: u32,
+        (segment, units): (Segment, u32),
+        following: Vec<(Segment, u32)>,
     ) -> Result<()> {
         let request = Request::Grant {
             region,
             segment,
             first,
             units,
+            following,
         };
         match self.request(&request, &[])?.0 {
             Response::Granted => Ok(()),

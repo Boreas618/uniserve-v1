@@ -13,7 +13,7 @@
 //! it, each key a task reports done, each task's end and each task whose
 //! executor was lost before its end; and what else the
 //! server tells the pool: an update committed or rolled
-//! back, a KV program move's holds, a segment granted or withdrawn. An `Open`,
+//! back, a KV program move's holds, a run of segments granted or a segment withdrawn. An `Open`,
 //! a grant and a withdrawal are recorded with the pool's response to them,
 //! admitted or refused with the refusal's text, which a replay holds its own
 //! response to. A second file beside it keeps every completion the pool
@@ -144,10 +144,11 @@ pub(crate) enum Input {
     Hold(u64, Vec<Key>),
     #[allow(dead_code, reason = "decoded by buffer pool trace replay and tests")]
     ReleaseHolds(u64),
-    /// A segment of a region, by the region's name, granted with its first
-    /// unit and its units, or withdrawn; each with the pool's response, as
-    /// [`BufferPool::grant_segment`] and [`BufferPool::withdraw_segment`] gave it.
-    Grant(String, Segment, u32, u32, Result<(), String>),
+    /// A run of consecutive segments of a region, by the region's name,
+    /// granted from its first unit with each segment's units, or a segment
+    /// withdrawn; each with the pool's response, as
+    /// [`BufferPool::grant_segments`] and [`BufferPool::withdraw_segment`] gave it.
+    Grant(String, u32, Vec<(Segment, u32)>, Result<(), String>),
     Withdraw(String, Segment, Result<(), String>),
     /// Another host's server, by its connection, borrows the lend of a session's owner.
     Borrow(u64, ClientId, OwnerId),
@@ -245,10 +246,15 @@ mod recording {
                     body.extend_from_slice(&holder.to_le_bytes());
                     RELEASE_HOLDS
                 }
-                Self::Grant(region, segment, first, units, response) => {
-                    segmented(&mut body, *segment);
+                // The first unit, the run's length as a `u32`, each segment with its units.
+                Self::Grant(region, first, run, response) => {
+                    let length = u32::try_from(run.len()).map_err(io::Error::other)?;
                     body.extend_from_slice(&first.to_le_bytes());
-                    body.extend_from_slice(&units.to_le_bytes());
+                    body.extend_from_slice(&length.to_le_bytes());
+                    for &(segment, units) in run {
+                        segmented(&mut body, segment);
+                        body.extend_from_slice(&units.to_le_bytes());
+                    }
                     responded(&mut body, response)?;
                     body.extend_from_slice(region.as_bytes());
                     GRANT
@@ -528,8 +534,18 @@ mod recording {
                 Input::RollBack(13),
                 Input::Hold(14, vec![Key([1; 32]), Key([2; 32])]),
                 Input::ReleaseHolds(15),
-                Input::Grant("units".into(), segment, 16, 17, Ok(())),
-                Input::Grant("units".into(), segment, 16, 17, Err("in the table".into())),
+                Input::Grant(
+                    "units".into(),
+                    16,
+                    vec![(segment, 17), (segment, 2)],
+                    Ok(()),
+                ),
+                Input::Grant(
+                    "units".into(),
+                    16,
+                    vec![(segment, 17)],
+                    Err("in the table".into()),
+                ),
                 Input::Withdraw("units".into(), segment, Ok(())),
                 Input::Withdraw("units".into(), segment, Err("a unit is in a region".into())),
                 Input::Borrow(20, 2, OwnerId(21)),

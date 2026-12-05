@@ -1032,35 +1032,58 @@ impl StorageClient {
     }
 
     /// States that every rank that maps the device region `region` created the storages of
-    /// `segment`, `units` units from `first` of the region's memory space: they join the space's
-    /// free ranges, from which a resize grows its regions.
+    /// `segments`, each `(segment, first, units)` of the region's memory space, in the order of
+    /// their first units: they join the space's free ranges, from which a resize grows its
+    /// regions. Each run of consecutive segments goes to the server as one grant, which the server
+    /// takes whole or refuses whole.
     ///
     /// # Errors
     ///
-    /// The server's refusal: the region is no device region of the deployment's buffer pool, or
-    /// a unit of the segment lies past its numbering or in a region already.
+    /// The server's refusal of a run: the region is no device region of the deployment's buffer
+    /// pool, or a segment or a unit of it lies past its numbering, in the space's table or in a
+    /// region already. The runs before it stay granted.
     pub(crate) fn grant(
         &mut self,
         region: &str,
-        segment: Segment,
-        first: u32,
-        units: u32,
+        segments: &[(Segment, u32, u32)],
     ) -> anyhow::Result<()> {
-        lock(&self.state)
-            .client
-            .grant(region.to_owned(), segment, first, units)
-            .with_context(|| {
-                format!(
-                    "granting segment {}/{} of region {region}",
-                    segment.epoch, segment.ordinal
-                )
-            })?;
+        let mut rest = segments;
+        while let Some(&(head, first, _)) = rest.first() {
+            // The run: the segments that each start where the one before it ends.
+            let mut end = first;
+            let length = rest
+                .iter()
+                .take_while(|&&(_, from, units)| {
+                    let next = from == end;
+                    end = from.saturating_add(units);
+                    next
+                })
+                .count();
+            let (run, after) = rest.split_at(length);
+            let units: Vec<(Segment, u32)> = run
+                .iter()
+                .map(|&(segment, _, units)| (segment, units))
+                .collect();
+            lock(&self.state)
+                .client
+                .grant(region.to_owned(), first, &units)
+                .with_context(|| {
+                    format!(
+                        "granting {} segments of region {region} from segment {}/{}",
+                        run.len(),
+                        head.epoch,
+                        head.ordinal
+                    )
+                })?;
 
-        // The space's table holds the segment from here on, in the order of its first unit.
-        self.change_table(region, |table| {
-            let at = table.partition_point(|(_, from, _)| *from < first);
-            table.insert(at, (segment, first, units));
-        });
+            // The space's table holds the run from here on, in the order of the first units: it
+            // lies between the entries before its first unit and those after it.
+            self.change_table(region, |table| {
+                let at = table.partition_point(|(_, from, _)| *from < first);
+                table.splice(at..at, run.iter().copied());
+            });
+            rest = after;
+        }
         Ok(())
     }
 

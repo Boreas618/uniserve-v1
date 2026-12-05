@@ -4,6 +4,7 @@
 
 use vstd::prelude::*;
 
+use crate::collections::DenseMap;
 #[cfg(verus_keep_ghost)]
 use crate::collections::{
     lemma_seq_sum_concat, lemma_seq_sum_ext, lemma_seq_sum_le, lemma_seq_sum_push,
@@ -295,47 +296,84 @@ impl BufferPool {
         Some((offset, bytes))
     }
 
-    /// Why a segment cannot join its memory space's table and free ranges, if it cannot.
-    fn ungrantable(&self, numbering: Numbering, stated: (Segment, u32, u32)) -> Option<String>
+    /// Why the run of consecutive segments `run`, from unit `first`, cannot join its memory
+    /// space's table and free ranges, if it cannot: it states no segment, a segment's units lie
+    /// past the numbering, a segment is named twice, an entry of the table names one of its
+    /// segments or holds one of its units, or one of its units is free or in a region already.
+    ///
+    /// The run is read once (its names into a hash map), and the table, the free ranges and the
+    /// regions once each against the whole run's units, so the check costs `O(n + k + q + r)` for
+    /// a table of `n` entries, a run of `k`, `q` free ranges and `r` regions.
+    fn ungrantable(
+        &self,
+        numbering: Numbering,
+        first: u32,
+        run: &[(Segment, u32)],
+    ) -> Option<String>
         requires
             self.inv(),
     {
         let (space, _, (_, limit)) = numbering;
-        let (segment, first, units) = stated;
-        let name = format_segment_name(segment);
-        let end = match checked_add_u32(first, units) {
-            Some(e) if units > 0 && e <= limit => e,
-            _ => {
-                let mut msg = name;
-                msg.push_str(" of ");
-                push_u64(&mut msg, units as u64);
-                msg.push_str(" units from ");
-                push_u64(&mut msg, first as u64);
-                msg.push_str(" lies past a numbering of ");
-                push_u64(&mut msg, limit as u64);
+        if run.len() == 0 {
+            return Some("a run of no segment".to_owned());
+        }
+
+        // Each segment lies within the numbering from the unit after the one before it, and no
+        // segment is named twice.
+        let mut names: DenseMap<(u64, u32), ()> = DenseMap::new();
+        let mut end: u32 = first;
+        let mut i: usize = 0;
+        while i < run.len()
+            invariant
+                0 <= i <= run@.len(),
+                first <= end,
+                names.wf(),
+            decreases run@.len() - i,
+        {
+            let (segment, units) = run[i];
+            end = match checked_add_u32(end, units) {
+                Some(e) if units > 0 && e <= limit => e,
+                _ => {
+                    let mut msg = format_segment_name(segment);
+                    msg.push_str(" of ");
+                    push_u64(&mut msg, units as u64);
+                    msg.push_str(" units from ");
+                    push_u64(&mut msg, end as u64);
+                    msg.push_str(" lies past a numbering of ");
+                    push_u64(&mut msg, limit as u64);
+                    return Some(msg);
+                },
+            };
+            if names.insert((segment.epoch, segment.ordinal), ()).is_some() {
+                let mut msg = format_segment_name(segment);
+                msg.push_str(" is named twice in the run");
                 return Some(msg);
             }
-        };
+            i = i + 1;
+        }
+
         if (space as usize) < self.segments.len() {
             let table = &self.segments[space as usize];
             let mut i: usize = 0;
             while i < table.len()
                 invariant
                     0 <= i <= table@.len(),
+                    names.wf(),
                 decreases table@.len() - i,
             {
                 let (other, from, count) = table[i];
                 let other_end = sat_add_u32(from, count);
-                if segment_eq(other, segment) || (from < end && first < other_end) {
-                    let mut msg = name;
-                    msg.push_str(" or one of its units is in the table");
+                if names.contains_key(&(other.epoch, other.ordinal)) || (from < end && first
+                    < other_end) {
+                    let mut msg = format_segment_name(other);
+                    msg.push_str(" in the table is a segment of the run or holds one of its units");
                     return Some(msg);
                 }
                 i = i + 1;
             }
         }
 
-        let (offset, bytes) = match Self::segment_bytes(numbering, first, units) {
+        let (offset, bytes) = match Self::segment_bytes(numbering, first, end - first) {
             Some(pair) => pair,
             None => return None,
         };
@@ -390,8 +428,8 @@ impl BufferPool {
             ri = ri + 1;
         }
         if free || held {
-            let mut msg = "a unit of ".to_owned();
-            msg.push_str(name.as_str());
+            let mut msg = "a unit of the run from ".to_owned();
+            msg.push_str(format_segment_name(run[0].0).as_str());
             msg.push_str(" is free or in a region");
             Some(msg)
         } else {
@@ -399,8 +437,11 @@ impl BufferPool {
         }
     }
 
-    /// Enters a segment into its memory space's table and free ranges.
-    fn enter_segment(&mut self, numbering: Numbering, stated: (Segment, u32, u32))
+    /// Enters the run of consecutive segments `run`, from unit `first`, into its memory space's
+    /// table and free ranges: the whole run's units join the free ranges as one range, and the
+    /// table is built once with the run between the entries before its first unit and those
+    /// after, so entering costs `O(n + k)` for a table of `n` entries and a run of `k`.
+    fn enter_segments(&mut self, numbering: Numbering, first: u32, run: &[(Segment, u32)])
         requires
             old(self).inv(),
         ensures
@@ -414,7 +455,16 @@ impl BufferPool {
             final(self).regions@.len() == old(self).regions@.len(),
     {
         let (space, _, _) = numbering;
-        let (_, first, units) = stated;
+        let mut units: u32 = 0;
+        let mut i: usize = 0;
+        while i < run.len()
+            invariant
+                0 <= i <= run@.len(),
+            decreases run@.len() - i,
+        {
+            units = sat_add_u32(units, run[i].1);
+            i = i + 1;
+        }
         if let Some((offset, bytes)) = Self::segment_bytes(numbering, first, units) {
             self.grant(space, offset, bytes);
         }
@@ -432,17 +482,42 @@ impl BufferPool {
         {
             self.segments.push(Vec::new());
         }
-        let table = &mut self.segments[space as usize];
+
+        // The table in the order of first units: the entries before the run's first unit, the
+        // run, then the entries after it.
+        let mut table: Segments = Vec::new();
+        self.segments.set_and_swap(space as usize, &mut table);
+        let mut entered: Segments = Vec::new();
         let mut at: usize = 0;
         while at < table.len() && table[at].1 < first
             invariant
-                self.sessions == old(self).sessions,
                 0 <= at <= table@.len(),
             decreases table@.len() - at,
         {
+            entered.push(table[at]);
             at = at + 1;
         }
-        table.insert(at, stated);
+        let mut from = first;
+        let mut i: usize = 0;
+        while i < run.len()
+            invariant
+                0 <= i <= run@.len(),
+            decreases run@.len() - i,
+        {
+            let (segment, count) = run[i];
+            entered.push((segment, from, count));
+            from = sat_add_u32(from, count);
+            i = i + 1;
+        }
+        while at < table.len()
+            invariant
+                0 <= at <= table@.len(),
+            decreases table@.len() - at,
+        {
+            entered.push(table[at]);
+            at = at + 1;
+        }
+        self.segments.set_and_swap(space as usize, &mut entered);
     }
 
     /// How a region numbers its units.
@@ -459,13 +534,13 @@ impl BufferPool {
         Some((found.space, found.unit_bytes, found.span()))
     }
 
-    /// Grants a segment to device region `region`.
-    pub fn grant_segment(
+    /// Grants device region `region` the run of consecutive segments `run`, each with its
+    /// units, the first from unit `first`: all of them, or none with the refusal.
+    pub fn grant_segments(
         &mut self,
         region: u8,
-        segment: Segment,
         first: u32,
-        units: u32,
+        run: &[(Segment, u32)],
     ) -> (res: Result<(), String>)
         requires
             old(self).inv(),
@@ -483,13 +558,12 @@ impl BufferPool {
                 push_u64(&mut msg, region as u64);
                 msg.push_str(" is no device region");
                 return Err(msg);
-            }
+            },
         };
-        let stated = (segment, first, units);
-        if let Some(refusal) = self.ungrantable(numbering, stated) {
+        if let Some(refusal) = self.ungrantable(numbering, first, run) {
             return Err(refusal);
         }
-        self.enter_segment(numbering, stated);
+        self.enter_segments(numbering, first, run);
         Ok(())
     }
 
@@ -1069,7 +1143,9 @@ impl BufferPool {
             {
                 let seg = stated.segments[si];
                 if !self.tabled(space, &seg) {
-                    self.enter_segment(numbering, seg);
+                    let mut one: Vec<(Segment, u32)> = Vec::new();
+                    one.push((seg.0, seg.2));
+                    self.enter_segments(numbering, seg.1, one.as_slice());
                 }
                 si = si + 1;
             }
@@ -1585,7 +1661,9 @@ impl BufferPool {
                 if let Some(sp) = space_opt {
                     if !self.tabled(sp, &seg) {
                         let numbering = (sp, region.unit_bytes, (region.reserved, limit));
-                        if let Some(refusal) = self.ungrantable(numbering, seg) {
+                        let mut one: Vec<(Segment, u32)> = Vec::new();
+                        one.push((seg.0, seg.2));
+                        if let Some(refusal) = self.ungrantable(numbering, seg.1, one.as_slice()) {
                             let mut msg = "region ".to_owned();
                             msg.push_str(region.name.as_str());
                             msg.push_str(": ");

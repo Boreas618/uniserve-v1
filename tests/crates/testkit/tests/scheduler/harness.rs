@@ -1410,7 +1410,7 @@ impl Harness {
             ordinal,
         };
         self.pool
-            .grant_segment(region, segment, first, units)
+            .grant_segments(region, first, &[(segment, units)])
             .unwrap_or_else(|refusal| panic!("the buffer pool refuses the segment: {refusal}"));
     }
 

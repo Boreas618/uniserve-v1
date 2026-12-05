@@ -4,6 +4,7 @@
 mod derives;
 mod exec;
 mod exposures;
+mod holders;
 mod kv_storage;
 mod ledger;
 mod moves;
@@ -1008,6 +1009,7 @@ impl Server {
                     segment,
                     first,
                     units,
+                    following,
                 },
                 Role::Head {
                     deployment,
@@ -1021,14 +1023,12 @@ impl Server {
                 }
                 self.session_claim(&deployment, epoch, claim)?;
                 let holders = self.segment_holders(&deployment);
-                self.sessions.grant(
-                    id,
-                    (&deployment, epoch),
-                    region,
-                    *segment,
-                    (*first, *units),
-                    holders,
-                )
+                // The run: the request's first segment, then each that follows it.
+                let run = std::iter::once((*segment, *units))
+                    .chain(following.iter().copied())
+                    .collect();
+                self.sessions
+                    .grant(id, (&deployment, epoch), region, (*first, run), holders)
             }
             (
                 Request::Withdraw { region, segment },

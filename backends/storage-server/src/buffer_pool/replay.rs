@@ -124,9 +124,9 @@ fn act(
             pool.release_holds(*holder);
         }
         // The server records a grant or a withdrawal only of a region the pool names.
-        Input::Grant(region, segment, first, units, _) => {
+        Input::Grant(region, first, run, _) => {
             let response = match pool.region_number(region) {
-                Some(number) => pool.grant_segment(number, *segment, *first, *units),
+                Some(number) => pool.grant_segments(number, *first, run),
                 None => Err(format!("no region {region}")),
             };
             return Ok(Some(response));
@@ -501,8 +501,12 @@ impl Grants {
                     }
                 }
             }
-            Input::Grant(region, segment, first, units, Ok(())) => {
-                self.enter(region, (*segment, *first, *units))?;
+            Input::Grant(region, first, run, Ok(())) => {
+                let mut from = *first;
+                for &(segment, units) in run {
+                    self.enter(region, (segment, from, units))?;
+                    from = from.saturating_add(units);
+                }
             }
             Input::Withdraw(region, segment, Ok(())) => {
                 let (space, unit_bytes, reserved) = self.region(region)?;
@@ -681,13 +685,14 @@ impl Input {
             }
             RELEASE_HOLDS => Self::ReleaseHolds(u64::from_le_bytes(field(body)?)),
             GRANT => {
-                let segment = segment(body)?;
-                let (first, units) = (
-                    u32::from_le_bytes(field(body)?),
-                    u32::from_le_bytes(field(body)?),
-                );
+                let first = u32::from_le_bytes(field(body)?);
+                let length = u32::from_le_bytes(field(body)?);
+                let mut run = Vec::new();
+                for _ in 0..length {
+                    run.push((segment(body)?, u32::from_le_bytes(field(body)?)));
+                }
                 let response = response(body)?;
-                Self::Grant(named(body)?, segment, first, units, response)
+                Self::Grant(named(body)?, first, run, response)
             }
             WITHDRAW => {
                 let segment = segment(body)?;
