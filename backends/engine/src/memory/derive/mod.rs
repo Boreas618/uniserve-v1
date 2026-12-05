@@ -190,8 +190,10 @@ pub(crate) fn derive(
     }
 
     // The rank's records, which the lender derived retained by its own scope: the rank's scope
-    // retains them (a get) before its part of the handoff ends, after which the lender's
-    // retention of them ends ([`host`]). The lender's own records are its scope's already.
+    // retains them (a get) before its part of the handoff ends, and the end of its part ends the
+    // lender's retention of them before the conversions below, so ending the retention of a
+    // conversion's staging releases it ([`host`], [`peak`]). The lender's own records are its
+    // scope's already.
     let here = Location::Device { gpu };
     let records: Vec<Key> = part
         .derived
@@ -447,7 +449,9 @@ fn derive_host(
     // one rank's weight.
     let mut destinations: BTreeSet<(Key, Location)> = BTreeSet::new();
     let mut tensors: Vec<(Location, TensorRecord)> = Vec::new();
-    let mut lent: Vec<Key> = Vec::new();
+    // The records derived for each other member, which the lender's scope retains for it until
+    // its part of the handoff ends ([`host`]).
+    let mut lent: BTreeMap<usize, Vec<Key>> = BTreeMap::new();
     for (stated, part) in stated.iter().zip(&parts) {
         let here = Location::Device { gpu: stated.gpu };
         for position in &part.derived {
@@ -458,12 +462,13 @@ fn derive_host(
             tensors.push((here, byte_tensor(record, name, 0, bytes, Sharing::Shared)));
         }
         if stated.member != lender {
-            lent.extend(
+            let records = lent.entry(stated.member).or_default();
+            records.extend(
                 part.derived
                     .iter()
                     .map(|position| stated.records[*position]),
             );
-            lent.extend(part.stagings.iter().map(|(staging, ..)| *staging));
+            records.extend(part.stagings.iter().map(|(staging, ..)| *staging));
         }
     }
     let parted = std::time::Instant::now();
@@ -513,7 +518,9 @@ fn derive_host(
         copying = std::time::Instant::now();
         // The records of the other ranks are lent before they exist, so a lender that fails
         // after the derivation published them leaves none retained ([`host`]).
-        lend.lend(client, lent);
+        for (member, records) in lent {
+            lend.lend(client, member, records);
+        }
         let rounds: Rounds = spans.iter().map(|(round, _)| *round).collect();
         let spans: Vec<Span> = spans.into_iter().map(|(_, span)| span).collect();
         store
