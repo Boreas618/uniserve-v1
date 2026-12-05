@@ -879,6 +879,19 @@ impl DeviceLedger {
         self.take("release", DeviceInput::Release { range: range_id })
     }
 
+    /// Replaces the backing of directly addressed `range` in place, at unchanged addresses: refused
+    /// with `Rule::Unended` while a use of the range is not observed ended, and with
+    /// `Rule::Owner` unless its owner holds it mapped. Its mapping, contents and leases stay as
+    /// they were, so the range's fill state is left unchanged.
+    pub fn remap(&mut self, range: Range) -> std::result::Result<(), Refusal> {
+        if !matches!(range, Range::Address(_)) {
+            return Ok(());
+        }
+        let range_id = self.ensure_range(range)?;
+        self.follow(range_id)?;
+        self.take("remap", DeviceInput::Remap { range: range_id })
+    }
+
     /// Unmaps directly addressed `range`. When `dropped` is true (owner teardown), entries still
     /// naming an arena unit at `range` are cleared before `GiveBack`, so in-flight steps still
     /// enforce `Rule::Stamp` while teardown does not spuriously trip `Rule::Table`.
@@ -1252,6 +1265,50 @@ mod tests {
         assert_eq!(ledger.report(rank(0), 1), Ok(()));
         assert_eq!(ledger.return_lease(10), Ok(()));
         assert_eq!(ledger.unmap(direct, false), Ok(()));
+    }
+
+    #[test]
+    fn refuses_remap_under_unobserved_use_and_keeps_leases_across_it() {
+        let mut ledger = DeviceLedger::new();
+        let s0 = 0x10;
+        let direct = Range::Address(0x7f00_0000);
+
+        assert_eq!(ledger.map(direct), Ok(()));
+        assert_eq!(ledger.grant(1, direct), Ok(()));
+        assert_eq!(
+            ledger.issue(s0, None, direct, (true, true), false, Some(1), false),
+            Ok(())
+        );
+
+        // A use of the range is in flight: its backing cannot be replaced.
+        assert_eq!(
+            ledger.remap(direct),
+            Err(Refusal {
+                op: "remap",
+                rule: Rule::Unended,
+            })
+        );
+
+        // Once the use is observed ended the backing is replaced while lease 1 stays live, and a
+        // later use under that lease is taken.
+        assert_eq!(ledger.record(s0, 1), Ok(()));
+        assert_eq!(ledger.observe(1), Ok(()));
+        ledger.forget_point(1);
+        assert_eq!(ledger.remap(direct), Ok(()));
+        assert_eq!(
+            ledger.issue(s0, None, direct, (false, false), false, Some(1), false),
+            Ok(())
+        );
+
+        // A range given up is no longer its owner's to remap.
+        assert_eq!(ledger.release(direct), Ok(()));
+        assert_eq!(
+            ledger.remap(direct),
+            Err(Refusal {
+                op: "remap",
+                rule: Rule::Owner,
+            })
+        );
     }
 
     #[test]

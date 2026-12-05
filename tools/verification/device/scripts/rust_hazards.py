@@ -102,6 +102,17 @@ DEVICE_MODEL = rh.ModelSpec(
             ),
         ),
         rh.HazardSpec(
+            name="RemapUnobserved",
+            expected_prop=r"NoUnmappedUse",
+            mutations=(
+                _dev(
+                    "if other.pos >= self.observed[other.stream] {",
+                    "if false && other.pos >= self.observed[other.stream] {",
+                    2,
+                ),
+            ),
+        ),
+        rh.HazardSpec(
             name="ReadUnwritten",
             expected_prop=r"NoUninitRead",
             mutations=(
@@ -116,9 +127,9 @@ DEVICE_MODEL = rh.ModelSpec(
             expected_prop=r"NoUninitRead",
             mutations=(
                 _dev(
-                    "self.remap(x, RangeRecord "
+                    "self.set_range(x, RangeRecord "
                     "{ epoch: range.epoch + 1, written: None, ..range });",
-                    "self.remap(x, RangeRecord "
+                    "self.set_range(x, RangeRecord "
                     "{ epoch: range.epoch + 1, ..range });",
                 ),
             ),
