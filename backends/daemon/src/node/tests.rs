@@ -673,6 +673,67 @@ async fn a_peer_that_speaks_on_a_delivered_response_cancels_its_request() {
         .unwrap();
 }
 
+/// A client that closes its connection while its request computes ends the request in its
+/// engine, though the engine sent no event since the request was submitted: a response that is
+/// one document (a prompt's long prefill, `max_tokens = 1`) and a stream whose head has not
+/// left alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_closes_its_connection_cancels_its_silent_request() {
+    for request in [crate::test_support::COMPUTE, crate::test_support::STREAM] {
+        // The request computes and sends nothing.
+        let (client, engine) = scripted_client(1, |_| Vec::new());
+        let config = Config {
+            model: Some(SERVED_MODEL.to_owned()),
+            ..Config::default()
+        };
+        let leader = Arc::new(crate::test_support::leader_serving(
+            config,
+            crate::config::ModelKind::Chat,
+            vec![Arc::new(client)],
+        ));
+        let shutdown = CancellationToken::new();
+        let (address, node) = serve_node(leader, &shutdown).await;
+
+        let mut connection = TcpStream::connect(&address).await.unwrap();
+        connection.write_all(request).await.unwrap();
+        engine
+            .submitted
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the request reaches its engine");
+        // The response waits for its first event once its submission returns: closing only then
+        // leaves the request silent in that wait, rather than ending it before the wait began
+        // (a close the response finds at once).
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(connection);
+
+        let label = String::from_utf8_lossy(request);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let cancelled = engine.commands.try_iter().any(|command| {
+                matches!(
+                    command.kind,
+                    Some(proto::request::wire::command::Kind::Cancel(_))
+                )
+            });
+            if cancelled {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the engine was not told to cancel the {label:?} request its client left"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(10), node)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
 /// Reads from `client` into `read` until it holds `delimiter`; returns the bytes through it.
 async fn read_until(client: &mut TcpStream, read: &mut Vec<u8>, delimiter: &[u8]) -> Vec<u8> {
     loop {

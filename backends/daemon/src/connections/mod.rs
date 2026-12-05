@@ -268,7 +268,8 @@ struct LiveConnection {
     /// reads is copied out of the machine once in all rather than once a read.
     peeked: Vec<u8>,
     /// Whether the peer of a dialed connection sent bytes or closed its side since it was
-    /// dialed: what ends a response delivered there ([`ConnectionManager::peer_spoke`]).
+    /// dialed: what ends a response delivered there. Its close with the entry ends a response
+    /// on any connection ([`ConnectionManager::abandoned`]).
     heard: watch::Sender<bool>,
 }
 
@@ -1140,25 +1141,27 @@ impl ConnectionManager {
         }
     }
 
-    /// Waits until the peer of dialed connection `id` sends bytes or closes its side, or `id`
-    /// closes: at once when it already did or `id` is not live. A response delivered on a
-    /// dialed connection (`Request::reply_to`) goes one way, so whatever its peer sends back
-    /// asks to end it (Dynamo's response plane sends only its `stop` and `kill` control
-    /// messages). Never resolves for an accepted connection, whose peer's bytes are requests.
-    pub(crate) async fn peer_spoke(&self, id: ConnId) {
+    /// Waits until no response on connection `id` can reach its peer any more, or that peer
+    /// asks to end it: `id` closed (its peer closed it, or the daemon did), or, for a dialed
+    /// connection, its peer sent bytes or closed its side. At once when `id` is not live.
+    ///
+    /// A response delivered on a dialed connection (`Request::reply_to`) goes one way, so
+    /// whatever its peer sends back asks to end it (Dynamo's response plane sends only its
+    /// `stop` and `kill` control messages). The bytes the peer of an accepted connection sends
+    /// are its next requests, so only the connection's close ends the wait there. A handover
+    /// for an exec halts the connection's reader and writer but keeps the connection, so it
+    /// does not end the wait.
+    pub(crate) async fn abandoned(&self, id: ConnId) {
         let heard = {
             let state = service::lock(&self.state);
-            state
-                .live
-                .get(&id)
-                .map(|conn| conn.dialed.is_some().then(|| conn.heard.subscribe()))
+            state.live.get(&id).map(|conn| conn.heard.subscribe())
         };
-        let mut heard = match heard {
-            Some(Some(heard)) => heard,
-            Some(None) => return std::future::pending().await,
-            None => return,
+        let Some(mut heard) = heard else {
+            return;
         };
-        // The sender goes with the connection: a closed connection ends the wait too.
+        // The sender lives in the connection's entry, which its close removes: a closed
+        // connection ends the wait with the channel's close. Only a dialed connection's peer
+        // ever sets the flag ([`Self::peer_closed`], `on_socket_read`).
         let _ = heard.wait_for(|heard| *heard).await;
     }
 

@@ -1105,11 +1105,13 @@ async fn run_compute_loop(
         pause: mut pause_rx,
         registration: _registration,
     } = response;
-    // A response delivered on a dialed connection ends when its peer asks: its choices are
-    // cancelled, as a client's disconnect cancels them, which releases their engine requests.
+    // A response ends once nobody can receive it: its client closed the connection, or the
+    // peer of a dialed connection asked to end it. Its choices are cancelled then, which ends
+    // their engine requests, whether or not an event came since the request was submitted (a
+    // long prefill, or a request that waits for room, sends none for a long time).
     let listened = Arc::clone(&conns);
-    let spoke = std::pin::pin!(async move { listened.peer_spoke(conn_id).await });
-    let mut spoke = spoke;
+    let abandoned = std::pin::pin!(async move { listened.abandoned(conn_id).await });
+    let mut abandoned = abandoned;
     let cancelled = |choices: &mut Choices, conns: &ConnectionManager| {
         choices.cancel();
         conns.close_connection(conn_id);
@@ -1198,7 +1200,7 @@ async fn run_compute_loop(
                     &mut pause_rx,
                     head_deadline,
                     keep_alive.filter(|_| wrote),
-                    &mut spoke,
+                    &mut abandoned,
                 )
                 .await
                 {
@@ -1287,28 +1289,33 @@ async fn run_compute_loop(
         // the event the engine formats states their type and length alone.
         let mut artifact: Option<std::sync::Arc<dyn proto::request::ArtifactMedia>> = None;
         loop {
-            let (choice, ev) =
-                match next_event(&mut choices, &mut pause_rx, head_deadline, None, &mut spoke)
-                    .await
-                {
-                    NextEvent::Event(Some(next)) => next,
-                    NextEvent::Event(None) => break,
-                    NextEvent::Cancelled => {
-                        cancelled(&mut choices, &conns);
-                        return;
-                    }
-                    NextEvent::Paused(reply_tx) => {
-                        let _ = reply_tx.send(build_handoff(&mut choices, session, collected));
-                        return;
-                    }
-                    NextEvent::Expired => {
-                        choices.cancel();
-                        send_timeout_504(&conns);
-                        return;
-                    }
-                    // A response that is one document waits without a keep-alive.
-                    NextEvent::Idle => continue,
-                };
+            let (choice, ev) = match next_event(
+                &mut choices,
+                &mut pause_rx,
+                head_deadline,
+                None,
+                &mut abandoned,
+            )
+            .await
+            {
+                NextEvent::Event(Some(next)) => next,
+                NextEvent::Event(None) => break,
+                NextEvent::Cancelled => {
+                    cancelled(&mut choices, &conns);
+                    return;
+                }
+                NextEvent::Paused(reply_tx) => {
+                    let _ = reply_tx.send(build_handoff(&mut choices, session, collected));
+                    return;
+                }
+                NextEvent::Expired => {
+                    choices.cancel();
+                    send_timeout_504(&conns);
+                    return;
+                }
+                // A response that is one document waits without a keep-alive.
+                NextEvent::Idle => continue,
+            };
             if !conns.is_live(conn_id) {
                 choices.cancel();
                 return;
@@ -1364,22 +1371,23 @@ enum NextEvent {
     Expired,
     /// The stream waited its keep-alive without an event.
     Idle,
-    /// The peer of the connection the response is delivered on asked to end it
-    /// ([`ConnectionManager::peer_spoke`]).
+    /// Nobody can receive the response any more: its connection closed, or the peer of the
+    /// dialed connection it is delivered on asked to end it ([`ConnectionManager::abandoned`]).
     Cancelled,
 }
 
 /// Waits for the next event of `choices` until the response head's `deadline` (none once the
 /// head left), and at most `keep_alive` when one is stated, unless an exec's pause (`pause`)
 /// comes first: a pause is answered before any event already waiting, so the response stops at
-/// the boundary it reached. The peer of a response delivered elsewhere asking to end it
-/// (`spoke`) comes before any event too.
+/// the boundary it reached. The response's abandonment (`abandoned`: its connection closed, or
+/// the peer of a response delivered elsewhere asked to end it) comes before any event too, and
+/// ends the wait while no event comes.
 async fn next_event(
     choices: &mut Choices,
     pause: &mut PauseRx,
     deadline: Option<tokio::time::Instant>,
     keep_alive: Option<Duration>,
-    spoke: &mut std::pin::Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
+    abandoned: &mut std::pin::Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
 ) -> NextEvent {
     let event = async {
         let next = async {
@@ -1402,7 +1410,7 @@ async fn next_event(
     tokio::select! {
         biased;
         Ok(reply) = &mut *pause => NextEvent::Paused(reply),
-        () = spoke.as_mut() => NextEvent::Cancelled,
+        () = abandoned.as_mut() => NextEvent::Cancelled,
         next = event => next,
     }
 }
