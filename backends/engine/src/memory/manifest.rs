@@ -895,11 +895,12 @@ mod tests {
         assert_eq!(apply(&request, &manifest, &images), expected);
     }
 
-    /// Each rank of a new tensor-parallel degree computes its own manifest on its own GPU, as a
-    /// starting rank does ([`crate::memory::derive`]): every weight it holds is mapped where its
-    /// GPU retains it already and derived from copies of the GPUs holding it otherwise, its spans
-    /// write the weight's record on the rank's GPU, and the copies give the bytes a cold load
-    /// would.
+    /// The ranks of a new tensor-parallel degree on one host derive from one manifest whose target
+    /// holds all of them, each fixed on its GPU, as their meeting computes it
+    /// ([`crate::memory::derive::host`]): every weight a rank holds is mapped where its GPU
+    /// retains it already and derived from copies of the GPUs holding it otherwise, the spans of
+    /// each rank's derivable weights write that weight's record on the rank's GPU and nothing
+    /// another rank derives, and the copies give the bytes a cold load would.
     #[test]
     fn each_rank_of_another_degree_derives_every_weight_on_its_own_gpu() {
         let directory = tempfile::tempdir().unwrap();
@@ -908,35 +909,66 @@ mod tests {
             .map(|rank| (gpu(rank as usize), rank_keys(&checkpoint, 2, rank)))
             .collect();
         let held: Vec<WeightKey> = ranks.iter().flat_map(|(_, keys)| keys.clone()).collect();
-        for rank in 0..4 {
-            let keys = rank_keys(&checkpoint, 4, rank);
-            let own = gpu(rank as usize);
-            let request = Request {
-                source: sources(&ranks, &keys),
-                target: Epoch {
-                    ranks: vec![Rank {
-                        gpu: Some(own),
+        let targets: Vec<(Gpu, Vec<WeightKey>)> = (0..4)
+            .map(|rank| (gpu(rank as usize), rank_keys(&checkpoint, 4, rank)))
+            .collect();
+        let every: Vec<WeightKey> = targets.iter().flat_map(|(_, keys)| keys.clone()).collect();
+        let request = Request {
+            source: sources(&ranks, &every),
+            target: Epoch {
+                ranks: targets
+                    .iter()
+                    .map(|(own, keys)| Rank {
+                        gpu: Some(*own),
                         storages: keys
                             .iter()
-                            .map(|key| storage(key, record(key, own)).unwrap())
+                            .map(|key| storage(key, record(key, *own)).unwrap())
                             .collect(),
-                    }],
-                },
-                gpus: vec![own],
-                links: links(4),
-                ends: Vec::new(),
-                task_ns: 0,
-                pools: Vec::new(),
-                rows: Vec::new(),
-            };
-            let manifest = Manifest::compute(&request).unwrap();
-            let (derivable, mapped) = crate::memory::derive::derivable(&manifest, keys.len());
+                    })
+                    .collect(),
+            },
+            gpus: targets.iter().map(|(own, _)| *own).collect(),
+            links: links(4),
+            ends: Vec::new(),
+            task_ns: 0,
+            pools: Vec::new(),
+            rows: Vec::new(),
+        };
+        let manifest = Manifest::compute(&request).unwrap();
+        let images: Vec<Vec<Vec<u8>>> = request
+            .source
+            .ranks
+            .iter()
+            .map(|source| {
+                source
+                    .storages
+                    .iter()
+                    .map(|storage| {
+                        let key = held
+                            .iter()
+                            .find(|key| layout(key).unwrap() == storage.layout)
+                            .unwrap();
+                        image(&checkpoint, key)
+                    })
+                    .collect()
+            })
+            .collect();
+        let copied = apply(&request, &manifest, &images);
+        let spans: Vec<storage::protocol::Span> = manifest
+            .bind(&request, &request.source)
+            .spans()
+            .map(|spanned| spanned.unwrap().1)
+            .collect();
+
+        for (rank, (own, keys)) in targets.iter().enumerate() {
+            let (derivable, mapped) =
+                crate::memory::derive::derivable(&manifest, rank as u32, keys.len());
             // A weight the rank's GPU retains already (one both degrees hold whole) is mapped in
             // place; every other is derived.
             for (position, key) in keys.iter().enumerate() {
                 let here = ranks
                     .iter()
-                    .any(|(gpu, held)| *gpu == own && held.contains(key));
+                    .any(|(gpu, held)| gpu == own && held.contains(key));
                 assert_eq!(
                     mapped.contains(&(position as u32)),
                     here,
@@ -945,41 +977,21 @@ mod tests {
                 assert_eq!(derivable[position], !here, "rank {rank}: {key}");
             }
 
-            let records: Vec<Key> = keys.iter().map(|key| record(key, own)).collect();
-            for span in manifest.bind(&request, &request.source).spans() {
-                match span.unwrap().1.destination {
-                    storage::protocol::Region::Tensor { key, at } => {
-                        assert!(records.contains(&key), "rank {rank} writes {key:?}");
-                        assert_eq!(at, Some(Location::Device { gpu: own }));
-                    }
-                    other => panic!("rank {rank} writes {other:?}"),
+            // The spans into the rank's records lie on its GPU.
+            let records: Vec<Key> = keys.iter().map(|key| record(key, *own)).collect();
+            for span in &spans {
+                if let storage::protocol::Region::Tensor { key, at } = &span.destination
+                    && records.contains(key)
+                {
+                    assert_eq!(*at, Some(Location::Device { gpu: *own }), "rank {rank}");
                 }
             }
 
-            let images: Vec<Vec<Vec<u8>>> = request
-                .source
-                .ranks
-                .iter()
-                .map(|source| {
-                    source
-                        .storages
-                        .iter()
-                        .map(|storage| {
-                            let key = held
-                                .iter()
-                                .find(|key| layout(key).unwrap() == storage.layout)
-                                .unwrap();
-                            image(&checkpoint, key)
-                        })
-                        .collect()
-                })
-                .collect();
-            // The derived weights hold a cold load's bytes; a mapped one is the source's own.
-            let copied = apply(&request, &manifest, &images);
+            // The derived weights hold a cold load's bytes.
             for (position, key) in keys.iter().enumerate() {
                 if derivable[position] {
                     assert_eq!(
-                        copied[0][position],
+                        copied[rank][position],
                         image(&checkpoint, key),
                         "rank {rank}: {key}"
                     );

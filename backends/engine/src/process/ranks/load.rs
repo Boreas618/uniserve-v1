@@ -583,6 +583,10 @@ pub(crate) fn load_ranks(
         (Some(first), _) => (first.host_threads()?.get() / count.max(1)).max(1),
     };
 
+    // The ranks derive their weights from one copy manifest of the host, which they meet to
+    // compute ([`crate::memory::derive::host`]).
+    let mut host_shares = crate::memory::derive::host::HostPlan::shares(count).into_iter();
+
     let ranks = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(count);
         for (index, ((model_runner, meets), step_barrier)) in model_runners
@@ -616,6 +620,9 @@ pub(crate) fn load_ranks(
             let room_guard = room_batcher
                 .as_ref()
                 .map(|batcher| RoomGuard(Some(Arc::clone(batcher))));
+            let host_share = host_shares
+                .next()
+                .context("a rank of this process has no share of the host's manifest")?;
             let handle = std::thread::Builder::new()
                 .name(format!("rank-load-{index}"))
                 .spawn_scoped(scope, move || {
@@ -625,6 +632,7 @@ pub(crate) fn load_ranks(
                         union,
                         (meets, step_barrier),
                         (backing, profilers, profile_role, room_guard),
+                        (index, host_share),
                     )
                 })
                 .context("starting a rank's load")?;
@@ -1039,6 +1047,7 @@ fn load_rank(
         ProfileRole<SharedProfile>,
         Option<RoomGuard>,
     ),
+    host_share: (usize, crate::memory::derive::host::HostShare),
 ) -> Result<LoadedRank> {
     let device = model_runner
         .device()
@@ -1545,11 +1554,15 @@ fn load_rank(
         );
     }
     // The weights another epoch retains on this host's GPUs or on peer hosts (`weight_peers`)
-    // are derived on this rank's GPU from their copies, by the copy manifest, before the load
-    // maps them; the rest it reads.
-    let derived =
-        crate::memory::derive::derive(store.as_ref(), &loads, &model_runner.launch.weight_peers)
-            .context("deriving the rank's weights from another epoch's copies")?;
+    // are derived on this rank's GPU from their copies, by the copy manifest the host's ranks
+    // compute together, before the load maps them; the rest it reads.
+    let derived = crate::memory::derive::derive(
+        store.as_ref(),
+        &loads,
+        &model_runner.launch.weight_peers,
+        host_share,
+    )
+    .context("deriving the rank's weights from another epoch's copies")?;
     if derived.mapped + derived.derived > 0 {
         tracing::info!(
             rank = model_runner.rank(),

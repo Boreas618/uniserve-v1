@@ -3,10 +3,12 @@
 //! configurations.
 //!
 //! The rank states each weight its load will ask for as a storage of the copy manifest
-//! ([`super::manifest::storage`]), keyed by the record its GPU's copy is retained under, and
-//! reads the source epoch from the weights manifests the host's epochs retain
-//! ([`storage::manifest::weights::sources`]). The manifest computed from the two
-//! ([`Manifest::compute`]), with the rank's own GPU as its target, says per weight:
+//! ([`super::manifest::storage`]), keyed by the record its GPU's copy is retained under, to the
+//! meeting of this process's ranks ([`host`]). One of them reads the source epoch from the
+//! weights manifests the host's epochs retain ([`storage::manifest::weights::sources`]) and
+//! computes one manifest ([`Manifest::compute`]) whose target holds every rank of the host, each
+//! fixed on its GPU, so the copies of all ranks are planned together. For each rank's weights it
+//! says:
 //!
 //! - mapped: a source retains the weight's record on this GPU already, and the load maps it.
 //!   The host's listing says so ([`storage::manifest::weights::retained_on`]) before any manifest
@@ -35,17 +37,17 @@
 //!
 //! The rank's epoch retains each source record before its derivations (a get), so the copies
 //! read retained bytes, and ends that retention once they ended for the sources it does not map
-//! itself. Every rank computes its own manifest from what the host lists, so ranks need not
-//! agree on anything but the listing.
+//! itself.
 
 mod converted;
+pub(crate) mod host;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::FileExt as _;
 
 use nn::WeightKey;
 use platform::{Event, EventFlags};
-use storage::manifest::{Epoch, Manifest, Rank, Reason, Request, Space};
+use storage::manifest::{Epoch, Gpu, Manifest, Rank, Reason, Request, Side, Space};
 use storage::protocol::{Region, Rounds, Sharing, Span, TensorRecord};
 use storage::{Key, Location, Mode};
 
@@ -66,7 +68,9 @@ pub(crate) struct Derived {
 
 /// Derives the weights of `loads` (each `(key, writable, length)`, in the load's order) that
 /// other epochs retain on GPUs of this host or of peer hosts (`weight_peers`), on `store`'s GPU,
-/// before the load asks for them.
+/// before the load asks for them. The rank states them to the host's meeting of this process's
+/// ranks (`host`, [`host::HostShare`]), which computes one copy manifest for all of them, and
+/// derives its own part of it.
 ///
 /// A weight the model writes after its load, one of an offloaded layer stack, one whose layout
 /// the copy manifest cannot state, one with a missing region, and every weight of a read-only
@@ -75,15 +79,17 @@ pub(crate) struct Derived {
 /// # Errors
 ///
 /// When the host's listing, a peer's retained weights, a weights manifest or a source cannot be
-/// read, the manifest cannot be computed, a derivation or a conversion fails, or a weight needs
-/// a conversion this process cannot compile.
+/// read, the manifest cannot be computed, a derivation or a conversion fails, a weight needs
+/// a conversion this process cannot compile, or another rank of the meeting failed first.
 pub(crate) fn derive(
     store: &WeightStore,
     loads: &[(WeightKey, bool, u64)],
     weight_peers: &[String],
+    (member, host): (usize, host::HostShare),
 ) -> Result<Derived> {
     let mut outcome = Derived::default();
     if store.is_readonly() {
+        host.state(None, |_| Ok(None))?;
         return Ok(outcome);
     }
     let client = store.client();
@@ -93,10 +99,17 @@ pub(crate) fn derive(
     // published is granted to that epoch's processes alone, so it is neither a weight the load
     // maps in place nor a source a copy may read (`storage::protocol::TensorListing::maps_in`).
     let epoch = client.epoch();
-    let mut listing = client.call(
+    let listing = client.call(
         "listing the host's weights for their derivation",
         |client| client.list(),
-    )?;
+    );
+    let mut listing = match listing {
+        Ok(listing) => listing,
+        Err(error) => {
+            drop(host);
+            return Err(error);
+        }
+    };
     listing.tensors.retain(|tensor| tensor.maps_in(epoch));
     // What the deployment's epochs retain on this GPU under its own record the load maps as it
     // is: such a weight is mapped without a manifest, so the copy manifest is computed over the
@@ -123,80 +136,37 @@ pub(crate) fn derive(
             targets.push((key, record, storage));
         }
     }
+
+    // The rank's statement to the host: its GPU and the weights it needs there. The last rank to
+    // state computes the host's manifest, every rank fixed on its GPU.
+    let stated = (!targets.is_empty()).then(|| host::Stated {
+        member,
+        gpu,
+        storages: targets
+            .iter()
+            .map(|(.., storage)| storage.clone())
+            .collect(),
+        fingerprints: manifest::fingerprints(targets.iter().map(|(key, ..)| *key)),
+    });
+    let shared = host.state(stated, |all| plan_host(store, &listing, all, weight_peers))?;
     if targets.is_empty() {
         return Ok(outcome);
     }
-
-    let stated = manifest::fingerprints(targets.iter().map(|(key, ..)| *key));
-    let fingerprints = manifest::view(&stated);
-    // Reading a manifest's host bytes retains them for the rank's epoch; that retention ends
-    // with the derivation.
-    let mut manifests = BTreeSet::new();
-    let local = storage::manifest::weights::sources(
-        &listing,
-        client.deployment(),
-        None,
-        &fingerprints,
-        |key| {
-            manifests.insert(key);
-            read_host(store, key)
-        },
-    );
-    let ended = client.end_retention(&manifests, "releasing the weights manifests read");
-    let local = local?;
-    ended?;
-
-    let (local_links, local_reads) = listing
-        .transfer
-        .as_ref()
-        .map(|transfer| (transfer.links.clone(), transfer.reads.clone()))
-        .unwrap_or_default();
-    let Some(sources) = storage::manifest::weights::merge_peers(
-        (local, local_links, &local_reads),
-        &[gpu],
-        weight_peers,
-        (client.deployment(), None),
-        &fingerprints,
-        |endpoint| {
-            client
-                .call(
-                    &format!("reading retained weights from peer {endpoint}"),
-                    |client| client.peer_weights(endpoint.to_owned()),
-                )
-                .map(|mut weights| {
-                    weights.tensors.retain(|tensor| tensor.maps_in(epoch));
-                    weights
-                })
-        },
-    )?
-    else {
+    let Some(shared) = shared else {
         outcome.loaded = targets.len();
         return Ok(outcome);
     };
-
-    let request = Request {
-        source: sources.epoch,
-        target: Epoch {
-            ranks: vec![Rank {
-                gpu: Some(gpu),
-                storages: targets
-                    .iter()
-                    .map(|(.., storage)| storage.clone())
-                    .collect(),
-            }],
-        },
-        gpus: vec![gpu],
-        links: sources.links,
-        ends: sources.ends,
-        task_ns: sources.task_ns,
-        pools: sources.pools,
-        rows: sources.rows,
-    };
-    let plan = Manifest::compute(&request).map_err(|error| {
-        Error::Invalid(format!("computing the weights' copy manifest: {error}"))
+    let (request, plan) = (&shared.request, &shared.manifest);
+    let rank = shared.rank(member).ok_or_else(|| {
+        Error::Invariant("the host's copy manifest holds no rank for this rank's weights".into())
     })?;
+    if request.target.ranks[rank as usize].storages.len() != targets.len() {
+        return Err(Error::Invariant(
+            "the host's copy manifest states another set of this rank's weights".into(),
+        ));
+    }
 
-    let (derivable, mapped) = derivable(&plan, targets.len());
+    let (derivable, mapped) = derivable(plan, rank, targets.len());
     outcome.mapped += mapped.len();
 
     // The weights the checkpoint gives: those with a region no source holds (absent) or one a
@@ -206,7 +176,7 @@ pub(crate) fn derive(
     let missing = |reason: Reason| -> BTreeSet<u32> {
         plan.missing
             .iter()
-            .filter(|missing| missing.reason == reason)
+            .filter(|missing| missing.rank == rank && missing.reason == reason)
             .map(|missing| missing.storage)
             .collect()
     };
@@ -277,7 +247,7 @@ pub(crate) fn derive(
                 wanted.len()
             )));
         }
-        let conversions = converted::plan(&request, &plan, &wanted);
+        let conversions = converted::plan(request, plan, rank, &wanted);
         if conversions.len() != wanted.len() {
             let stated: BTreeSet<u32> = conversions.iter().map(|weight| weight.storage).collect();
             let unstated: Vec<String> = wanted
@@ -304,7 +274,7 @@ pub(crate) fn derive(
         .collect();
     let mut derived: BTreeSet<usize> = BTreeSet::new();
     let mut spans: Vec<(u32, Span)> = Vec::new();
-    for spanned in plan.bind(&request, &request.source).spans() {
+    for spanned in plan.bind(request, &request.source).spans() {
         let (round, span) = spanned
             .map_err(|error| Error::Invalid(format!("binding the weights' copies: {error}")))?;
         if let Region::Tensor { key, .. } = &span.destination
@@ -567,28 +537,34 @@ fn convert(
     })
 }
 
-/// Which of the `weights` target storages of the one-rank manifest `plan` a derivation produces:
+/// Which of the `weights` target storages of target rank `rank` of `plan` a derivation produces:
 /// those copies write and nothing else must (no region missing, no padding to fill, no conversion
-/// through a staging space); and the storages a source maps in place.
-pub(crate) fn derivable(plan: &Manifest, weights: usize) -> (Vec<bool>, BTreeSet<u32>) {
+/// through a staging space); and the storages of the rank a source maps in place.
+pub(crate) fn derivable(plan: &Manifest, rank: u32, weights: usize) -> (Vec<bool>, BTreeSet<u32>) {
     let mut copied = vec![false; weights];
     let mut whole = vec![true; weights];
-    for copy in &plan.copies {
+    for copy in plan.copies.iter().filter(|copy| copy.target.rank == rank) {
         match (copy.source.space, copy.target.space) {
             (Space::Storage { .. }, Space::Storage { storage }) => copied[storage as usize] = true,
             (_, Space::Storage { storage }) => whole[storage as usize] = false,
             _ => {}
         }
     }
-    for missing in &plan.missing {
+    for missing in plan.missing.iter().filter(|missing| missing.rank == rank) {
         whole[missing.storage as usize] = false;
     }
-    for fill in &plan.fills {
+    for fill in plan.fills.iter().filter(|fill| fill.rank == rank) {
         whole[fill.storage as usize] = false;
     }
     for decode in &plan.decodes {
-        for field in &decode.fields {
-            whole[field.storage as usize] = false;
+        let theirs = plan
+            .stagings
+            .get(decode.staging as usize)
+            .is_some_and(|staging| staging.side == Side::Target && staging.rank == rank);
+        if theirs {
+            for field in &decode.fields {
+                whole[field.storage as usize] = false;
+            }
         }
     }
     let derivable = copied
@@ -599,9 +575,126 @@ pub(crate) fn derivable(plan: &Manifest, weights: usize) -> (Vec<bool>, BTreeSet
     let mapped = plan
         .mappings
         .iter()
+        .filter(|mapping| mapping.rank == rank)
         .map(|mapping| mapping.storage)
         .collect();
     (derivable, mapped)
+}
+
+/// The host's copy manifest over every rank's statement `stated` (in the order of their
+/// members), computed by the rank of `store` from its `listing`: the sources are the weights the
+/// deployment's epochs retain on this host (whose weights manifests the rank reads, retaining
+/// their bytes only while it reads them) and on the peer hosts `weight_peers`; each rank is a
+/// target rank fixed on its GPU. `None` when no epoch retains a weight any rank needs.
+fn plan_host(
+    store: &WeightStore,
+    listing: &storage::protocol::Listing,
+    stated: &[host::Stated],
+    weight_peers: &[String],
+) -> Result<Option<host::Plan>> {
+    if stated.is_empty() {
+        return Ok(None);
+    }
+    let client = store.client();
+    let epoch = client.epoch();
+    // Every rank's tensors: the source epoch states the storages that hold any of them, so the
+    // epoch every rank binds is the one the manifest was computed from.
+    let fingerprints: storage::manifest::weights::Fingerprints<'_> = stated
+        .iter()
+        .flat_map(|stated| {
+            stated
+                .fingerprints
+                .iter()
+                .map(|(tensor, fingerprint)| (tensor.as_str(), fingerprint.as_str()))
+        })
+        .collect();
+    let mut gpus: Vec<Gpu> = Vec::with_capacity(stated.len());
+    for stated in stated {
+        if !gpus.contains(&stated.gpu) {
+            gpus.push(stated.gpu);
+        }
+    }
+
+    // Reading a manifest's host bytes retains them for the rank's epoch; that retention ends
+    // once they were read.
+    let mut manifests = BTreeSet::new();
+    let local = storage::manifest::weights::sources(
+        listing,
+        client.deployment(),
+        None,
+        &fingerprints,
+        |key| {
+            manifests.insert(key);
+            read_host(store, key)
+        },
+    );
+    let ended = client.end_retention(&manifests, "releasing the weights manifests read");
+    let local = local?;
+    ended?;
+
+    let (local_links, local_reads) = listing
+        .transfer
+        .as_ref()
+        .map(|transfer| (transfer.links.clone(), transfer.reads.clone()))
+        .unwrap_or_default();
+    let Some(sources) = storage::manifest::weights::merge_peers(
+        (local, local_links, &local_reads),
+        &gpus,
+        weight_peers,
+        (client.deployment(), None),
+        &fingerprints,
+        |endpoint| {
+            client
+                .call(
+                    &format!("reading retained weights from peer {endpoint}"),
+                    |client| client.peer_weights(endpoint.to_owned()),
+                )
+                .map(|mut weights| {
+                    weights.tensors.retain(|tensor| tensor.maps_in(epoch));
+                    weights
+                })
+        },
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let request = Request {
+        source: sources.epoch,
+        target: Epoch {
+            ranks: stated
+                .iter()
+                .map(|stated| Rank {
+                    gpu: Some(stated.gpu),
+                    storages: stated.storages.clone(),
+                })
+                .collect(),
+        },
+        gpus,
+        links: sources.links,
+        ends: sources.ends,
+        task_ns: sources.task_ns,
+        pools: sources.pools,
+        rows: sources.rows,
+    };
+    let manifest = Manifest::compute(&request).map_err(|error| {
+        Error::Invalid(format!(
+            "computing the host's weights' copy manifest: {error}"
+        ))
+    })?;
+    tracing::info!(
+        ranks = stated.len(),
+        copies = manifest.copies.len(),
+        rounds = manifest.rounds.0.len() + 1,
+        predicted_seconds = manifest.makespan,
+        planning = ?manifest.planning,
+        "computed the host's weights' copy manifest"
+    );
+    Ok(Some(host::Plan {
+        request,
+        manifest,
+        members: stated.iter().map(|stated| stated.member).collect(),
+    }))
 }
 
 /// The text of the host bytes retained under `key`, or `None` when the server retains none.
