@@ -360,8 +360,10 @@ mod tests {
 
     /// A description plans a rank's weights by the model's open alone: the open asks for every
     /// weight the rank's load asks for, in the load's order, with the same bytes and the same
-    /// writability, so the storages a placement is costed over are those the update loads. No
-    /// GPU is touched.
+    /// writability, so the storages a placement is costed over are those the update loads. Both
+    /// run on the meta device and allocate no GPU memory, but the load's shape probe runs a
+    /// forward whose kernels read the device properties of the process's first visible GPU
+    /// (`kernels::properties`), which initialises the CUDA driver: the test needs a visible GPU.
     #[test]
     fn a_ranks_open_asks_for_the_weights_its_load_asks_for() {
         let runner = ModelRunner::of(&launch(), None)
