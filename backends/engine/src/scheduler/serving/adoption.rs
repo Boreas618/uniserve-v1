@@ -4,15 +4,16 @@
 //! by position, and its import copies only the rest.
 //!
 //! Before the import, for each appended class the scheduler sends one `Request::Take` from the
-//! import's first position through the whole blocks below its top. The pool moves each committed
-//! block (shared, or a private duplicate a commit left with the lent owner) directly from the
-//! lent owner's table into the continuation owner's table at the same position with no byte
-//! copied, when this session's group reads the lent owner's group in place; a session of another
-//! layout takes none and imports every position. A taken block is the continuation owner's from
-//! then on and the lent owner's no longer: neither the lend's end nor the predecessor's exit
-//! releases it, and at no moment does neither owner hold it. The import then names only the
-//! positions the take did not hold, the tail block the lent owner still writes, and each
-//! overwritten class's live value and checkpoint.
+//! import's first position through the whole blocks below its top, and for each overwritten class
+//! sends one `Request::Take` for its committed checkpoint when the import crosses a block end. The
+//! pool moves each committed block (shared, or a private duplicate a commit left with the lent
+//! owner) directly from the lent owner's table into the continuation owner's table at the same
+//! position with no byte copied, when this session's group reads the lent owner's group in place;
+//! a session of another layout takes none and imports every position. A taken block is the
+//! continuation owner's from then on and the lent owner's no longer: neither the lend's end nor
+//! the predecessor's exit releases it, and at no moment does neither owner hold it. The import
+//! then names only the positions the take did not hold, the tail block the lent owner still
+//! writes, and each overwritten class's live value (and checkpoint if not taken).
 //!
 //! A taken block was committed on the predecessor already: the continuation's imported step
 //! publishes it as it lies without a `Commit` (the pool refuses a commit of a block the owner
@@ -56,7 +57,8 @@ impl Scheduler {
     }
 
     /// Starts the adoption of `import`'s lent blocks, whose request's owner is `owner`: for each
-    /// appended class, sends one `Request::Take` covering the whole blocks below the import's top.
+    /// appended class, sends one `Request::Take` covering the whole blocks below the import's top,
+    /// and for each overwritten class sends one `Request::Take` covering its committed checkpoint.
     /// The import is taken again once every `Take` is answered ([`Scheduler::adoption_taken`]).
     pub(super) fn adopt_in_place(
         &mut self,
@@ -71,10 +73,14 @@ impl Scheduler {
         // Only whole blocks below `top` are committed: the block `top` ends in, when it ends
         // inside one, is the lent owner's private tail, which the import copies.
         let end = u32::try_from(top / block).unwrap_or(u32::MAX);
+        let checkpoint = self.checkpoint(RequestId(request), base, top);
 
         let mut runs: Vec<(u8, u32, u32)> = Vec::new();
         for (context, &class) in self.contexts.iter().enumerate() {
             if self.overwritten.contains(&class) {
+                if checkpoint > 0 {
+                    runs.push((class, checkpoint, 1));
+                }
                 continue;
             }
             let window = self.windows.get(context).copied().unwrap_or(0);
