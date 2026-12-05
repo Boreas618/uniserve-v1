@@ -931,9 +931,11 @@ pub enum Request {
     /// The owners an `Import` may read while they run: those of the pool's other sessions whose
     /// groups address a device memory sharing a device with a memory one of the asking session's
     /// groups addresses (a target of another parallel configuration on the same GPUs names its
-    /// memory by another list of those devices), neither lent nor importing, with the blocks they hold shared (`Completion::Owners`). A shared block is
-    /// committed and keeps its bytes, so an update's target copies a running request's committed
-    /// blocks into its own representation while the request still runs on its predecessor. An
+    /// memory by another list of those devices), neither lent nor importing, with the blocks they
+    /// hold committed (`Completion::Owners`): shared blocks, and private blocks a commit left with
+    /// the owner because the pool already held the key. A committed block is full and keeps its
+    /// bytes, so an update's target copies a running request's committed blocks into its own
+    /// representation while the request still runs on its predecessor. An
     /// owner whose blocks a group of the asking session reads in place (the same memory, every
     /// class in the same region and of the same representation) is not listed: nothing needs
     /// copying.
@@ -1057,7 +1059,7 @@ pub enum Completion {
         fixed: bool,
     },
     /// The response to `Request::Owners`: per owner, each run of consecutive positions of one
-    /// class it holds shared blocks at, as `(session, owner, class, at, count)`, in the pool's
+    /// class it holds committed blocks at (shared, or private duplicates a commit left with it), as `(session, owner, class, at, count)`, in the pool's
     /// order of owners and by ascending position.
     Owners {
         runs: Vec<(u32, OwnerId, u8, u32, u32)>,

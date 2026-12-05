@@ -115,8 +115,8 @@ pub(crate) struct Import {
     pub(crate) lender: Lender,
     pub(crate) push: bool,
     pub(crate) transport: TransportCode,
-    /// Whether it reads a running owner's shared blocks rather than a standing lend
-    /// ([`BufferPool::shared_blocks`]).
+    /// Whether it reads a running owner's committed blocks rather than a standing lend
+    /// ([`BufferPool::committed_blocks`]).
     pub(crate) live: bool,
 }
 
@@ -586,13 +586,14 @@ impl BufferPool {
         Some((memory, blocks))
     }
 
-    /// The shared blocks of owner `owner` of `client` that an `Import` may read while the owner
-    /// runs, each by its class and position, with the memory its group addresses: the owner is
-    /// neither lent nor importing (`Owner::moving`). A shared block is committed and keeps its
-    /// bytes whatever the owner computes next; its private blocks (the one its steps still
-    /// write, and a committed duplicate of a cached block) are not read. The import holds what
-    /// its copies read until they end, as it holds a lent block (R9).
-    fn shared_blocks(&self, client: ClientId, owner: OwnerId) -> (res: Option<(u8, Vec<LentBlock>)>)
+    /// The committed blocks of owner `owner` of `client` that an `Import` may read while the
+    /// owner runs, each by its class and position, with the memory its group addresses: the
+    /// owner is neither lent nor importing (`Owner::moving`). A committed block keeps its bytes
+    /// whatever the owner computes next: a shared block, and a private one a commit left with
+    /// the owner as a duplicate of a cached key (`Block::committed`). The private blocks its
+    /// steps still write are not read. The import holds what its copies read until they end, as
+    /// it holds a lent block (R9).
+    fn committed_blocks(&self, client: ClientId, owner: OwnerId) -> (res: Option<(u8, Vec<LentBlock>)>)
         requires
             self.inv(),
         ensures
@@ -646,15 +647,15 @@ impl BufferPool {
                 decreases table@.len() - k,
             {
                 let (position, ref held) = table[k];
-                if !held.is_private() {
-                    let bid = held.block_id();
-                    proof {
-                        self.owners.lemma_wf_lens();
-                        lemma_seq_sum_at(table@, k as int, f_held_refs(bid));
-                        lemma_seq_sum_at(tables@, c as int, f_owner_table_refs(bid));
-                        lemma_seq_sum_at(self.owners.vals_spec(), oidx as int, f_owner_refs(bid));
-                        self.lemma_held_is_live(bid);
-                    }
+                let bid = held.block_id();
+                proof {
+                    self.owners.lemma_wf_lens();
+                    lemma_seq_sum_at(table@, k as int, f_held_refs(bid));
+                    lemma_seq_sum_at(tables@, c as int, f_owner_table_refs(bid));
+                    lemma_seq_sum_at(self.owners.vals_spec(), oidx as int, f_owner_refs(bid));
+                    self.lemma_held_is_live(bid);
+                }
+                if !held.is_private() || self.block_committed(bid) {
                     blocks.push((c as u8, position, bid));
                 }
                 k = k + 1;
@@ -779,7 +780,8 @@ impl BufferPool {
     /// address a device memory that shares a device with a memory one of `client`'s groups
     /// addresses ([`devices_meet`]), whose blocks no group of `client` reads in place
     /// ([`Self::reads_in_place`]), neither lent nor importing, each run of consecutive positions
-    /// of a class it holds shared blocks at.
+    /// of a class it holds committed blocks at: shared blocks, and private ones a commit left with
+    /// it as duplicates of cached keys (`Block::committed`).
     pub(crate) fn owners_of(&self, client: ClientId) -> (res: Completion)
         requires
             self.inv(),
@@ -861,7 +863,8 @@ impl BufferPool {
                         0 <= c <= tables@.len(),
                     decreases tables@.len() - c,
                 {
-                    // Runs of consecutive positions whose blocks the owner holds shared.
+                    // Runs of consecutive positions whose blocks the owner holds committed: shared,
+                    // or private duplicates a commit left with it (`Block::committed`).
                     let table = &tables[c];
                     let mut run: Option<(u32, u32)> = None;
                     let mut k: usize = 0;
@@ -872,16 +875,16 @@ impl BufferPool {
                         decreases table@.len() - k,
                     {
                         let (position, ref held) = table[k];
-                        let shared = !held.is_private();
+                        let committed = !held.is_private() || self.block_committed(held.block_id());
                         run = match run {
-                            Some((at, count)) if shared && at as u64 + count as u64 == position as u64 => {
+                            Some((at, count)) if committed && at as u64 + count as u64 == position as u64 => {
                                 Some((at, sat_add_u32(count, 1)))
                             }
                             Some((at, count)) => {
                                 runs.push((session, owner, c as u8, at, count));
-                                if shared { Some((position, 1)) } else { None }
+                                if committed { Some((position, 1)) } else { None }
                             }
-                            None => if shared { Some((position, 1)) } else { None },
+                            None => if committed { Some((position, 1)) } else { None },
                         };
                         k = k + 1;
                     }
@@ -1653,7 +1656,7 @@ impl BufferPool {
         if lender.endpoint.is_none() {
             let lent = match self.lent_blocks(lender.session, lender.owner) {
                 Some((_, blocks)) => blocks,
-                None => match self.shared_blocks(lender.session, lender.owner) {
+                None => match self.committed_blocks(lender.session, lender.owner) {
                     Some((_, blocks)) => {
                         live = true;
                         blocks

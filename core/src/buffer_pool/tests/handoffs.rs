@@ -430,6 +430,108 @@ fn an_import_reads_a_running_owner_s_shared_blocks_while_it_runs_on() {
     assert_eq!(fixture.free(UNITS), 3);
 }
 
+/// A commit whose key the pool already caches leaves its block private with its owner (R4), yet
+/// that block is full and keeps its bytes as a shared one does: `Owners` lists its position, and an
+/// `Import` naming the running owner reads it, so an update's target copies it ahead of the switch
+/// as it copies the owner's shared blocks, also after the Storage Server passed itself on.
+#[test]
+fn an_import_reads_a_running_owner_s_duplicate_committed_block() {
+    let mut fixture = Fixture::new();
+
+    // Owner 1 commits key 7 first and leaves its block cached; owner 2's commit of the same key
+    // answers `Duplicate` and its block stays its own.
+    fixture.cached(1, 7);
+    fixture.attach(2, PREFILL);
+    let held = fixture.allocate(2, 0, 1);
+    assert_eq!(
+        fixture.commit(2, 0, 7, Vec::new()),
+        Some(Completion::Duplicate)
+    );
+
+    // The Storage Server passes itself on in place: the image states the block committed.
+    let image = fixture.pool.to_image().unwrap();
+    let (pool, outstanding) = BufferPool::resume(image).unwrap();
+    assert!(outstanding.is_empty());
+    fixture.pool = pool;
+
+    // The target: a session over the same memories whose classes have another encoding, which
+    // reads none of the serving session's blocks in place.
+    let regions = vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]];
+    fixture.pool.open(
+        2,
+        2,
+        false,
+        laid_out([9; 32]),
+        vec![
+            (GroupId(0), group(0, 1, regions.clone(), PART)),
+            (GroupId(1), group(1, 2, regions, PART)),
+        ],
+    );
+    let target = (2, 0);
+
+    // The running owner's duplicate position is listed.
+    let id = fixture.submit(target, Request::Owners);
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Owners {
+            runs: vec![(SERVING, OwnerId(2), KV, 0, 1)],
+        })
+    );
+
+    let id = fixture.submit(
+        target,
+        Request::Attach {
+            owner: OwnerId(5),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        fixture.response(id),
+        Some(Completion::Attached { .. })
+    ));
+
+    // The import of owner 2's position reads owner 2's own block, not the cached one of key 7.
+    let import = Request::Import {
+        owner: OwnerId(5),
+        tables: vec![(KV, 0, 1)],
+        lender: lender(SERVING, 2),
+        push: false,
+        transport: crate::storage::TransportCode(0),
+        trace: 0,
+    };
+    let id = fixture.submit(target, import);
+    fixture.checked();
+    assert_eq!(drain_started(&mut fixture.pool), [(target, id)]);
+    let work = fixture.pool.import_work((target, id)).unwrap();
+    assert!(!work.lent, "an import of a running owner reads no lend");
+    let region = fixture.pool.region_name(UNITS).to_owned();
+    let written = u32::try_from(work.pages[0].2[0].1 / PAGE).unwrap();
+    assert_eq!(
+        work.pages,
+        [(
+            KV,
+            0,
+            vec![(region.clone(), u64::from(written) * PAGE, PAGE)],
+            vec![(region, u64::from(held[0]) * PAGE, PAGE)]
+        )]
+    );
+
+    // The read block stays held while the task runs, even after its owner's request ends, and
+    // returns to the free blocks with the task's end: it was never cached.
+    assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
+    fixture.checked();
+    let free = fixture.free(UNITS);
+    fixture.pool.ended((target, id), true);
+    fixture.checked();
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Imported {
+            pages: vec![page(written)]
+        })
+    );
+    assert_eq!(fixture.free(UNITS), free + 1);
+}
+
 /// A session that reads another session's blocks in place (the same memories, every class in the
 /// same region and of the same representation: an update that keeps the layout) is listed none
 /// of that session's running owners: nothing needs copying.
