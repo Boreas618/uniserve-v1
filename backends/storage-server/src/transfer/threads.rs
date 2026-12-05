@@ -71,7 +71,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ::storage::protocol::{
-    FabricExport, Link, LinkBandwidth, LinkEnd, Priority, TaskFailure, TaskStatus, Throttle,
+    FabricExport, Link, LinkBandwidth, LinkEnd, LinkShare, Priority, TaskFailure, TaskStatus,
+    Throttle,
 };
 use hlse::kv::Transport;
 use platform::{Behind, DeviceId, DeviceRange, Pitched, PitchedBatch, Stream};
@@ -254,6 +255,9 @@ struct TaskState {
     queued_pieces: usize,
     /// The links its pieces copy over, which a halving of its tasks names.
     links: HashSet<Link>,
+    /// Per-link bandwidth share caps in `[Throttle::FLOOR, 1.0]` for pre-copy tasks, combined with
+    /// each link's serving-step feedback throttle (`min(throttle_share, cap)`).
+    pre_copy: HashMap<Link, f64>,
     /// The pieces of its rounds after the one queued, by round, and the priority they queue at.
     later: BTreeMap<u32, Vec<(ThreadKey, Piece)>>,
     priority: Priority,
@@ -301,6 +305,8 @@ struct Budget {
     share: f64,
     /// When a restoration started, and the share then.
     restoring: Option<(Instant, f64)>,
+    /// Number of times serving-step feedback (`Throttle::Halve`) lowered this link's budget.
+    halvings: u64,
     /// Bytes the link may move before it waits; negative while a chunk
     /// charged ahead of its rate.
     tokens: f64,
@@ -312,6 +318,7 @@ impl Budget {
         Self {
             share: 1.0,
             restoring: None,
+            halvings: 0,
             tokens: f64::INFINITY,
             refilled: now,
         }
@@ -326,12 +333,18 @@ impl Budget {
         }
     }
 
+    /// Effective share combining serving-step feedback throttle with a task's pre-copy cap.
+    fn effective_share(&self, now: Instant, cap: f64) -> f64 {
+        self.share(now).min(cap).clamp(Throttle::FLOOR, 1.0)
+    }
+
     fn change(&mut self, throttle: Throttle, now: Instant) {
         let share = self.share(now);
         match throttle {
             Throttle::Halve => {
                 self.share = (share / 2.0).max(Throttle::FLOOR);
                 self.restoring = None;
+                self.halvings = self.halvings.saturating_add(1);
             }
             Throttle::Restore => {
                 self.share = share;
@@ -342,25 +355,25 @@ impl Budget {
         }
     }
 
-    /// Add the tokens the link earned since the last refill, at its share of
+    /// Add the tokens the link earned since the last refill, at its effective share of
     /// `bandwidth` bytes per second, up to `capacity` bytes.
-    fn refill(&mut self, bandwidth: f64, capacity: f64, now: Instant) {
-        let rate = self.share(now) * bandwidth;
+    fn refill(&mut self, bandwidth: f64, capacity: f64, now: Instant, cap: f64) {
+        let rate = self.effective_share(now, cap) * bandwidth;
         let elapsed = now.duration_since(self.refilled).as_secs_f64();
         self.refilled = now;
         self.tokens = (self.tokens + rate * elapsed).min(capacity);
     }
 
     /// Charge `bytes` of a link of `bandwidth`, whose bucket holds `capacity` bytes.
-    fn charge(&mut self, bytes: u64, bandwidth: f64, capacity: f64, now: Instant) {
-        self.refill(bandwidth, capacity, now);
+    fn charge(&mut self, bytes: u64, bandwidth: f64, capacity: f64, now: Instant, cap: f64) {
+        self.refill(bandwidth, capacity, now, cap);
         self.tokens -= bytes as f64;
     }
 
-    /// How long until the bytes charged are covered, at the link's share now.
-    fn delay(&mut self, bandwidth: f64, capacity: f64, now: Instant) -> Duration {
-        self.refill(bandwidth, capacity, now);
-        let rate = self.share(now) * bandwidth;
+    /// How long until the bytes charged are covered, at the link's effective share now.
+    fn delay(&mut self, bandwidth: f64, capacity: f64, now: Instant, cap: f64) -> Duration {
+        self.refill(bandwidth, capacity, now, cap);
+        let rate = self.effective_share(now, cap) * bandwidth;
         if self.tokens >= 0.0 || rate <= 0.0 {
             Duration::ZERO
         } else {
@@ -531,6 +544,12 @@ impl State {
                 .iter()
                 .map(|(_, copy)| (copy * 1e3).round() as u64)
                 .collect();
+            let budget_halvings: u64 = state
+                .links
+                .iter()
+                .filter_map(|link| self.budgets.get(link))
+                .map(|budget| budget.halvings)
+                .sum();
             tracing::info!(
                 task,
                 pieces = state.queued_pieces,
@@ -539,6 +558,7 @@ impl State {
                 rounds = rounds.len(),
                 round_waits_ms = (waits * 1e3).round() as u64,
                 round_copies_ms = ?copies,
+                budget_halvings,
                 "a transfer task left the threads"
             );
             self.tasks.remove(&task);
@@ -741,12 +761,18 @@ impl Shared {
         let bytes = piece.copied();
         let capacity = (sizing.depth as u64 * sizing.bytes) as f64;
         let mut state = self.lock();
+        let cap = state
+            .tasks
+            .get(&piece.task)
+            .and_then(|task| task.pre_copy.get(link))
+            .copied()
+            .unwrap_or(1.0);
         let charged = Instant::now();
         state
             .budgets
             .entry(link.clone())
             .or_insert_with(|| Budget::new(charged))
-            .charge(bytes, sizing.bandwidth, capacity, charged);
+            .charge(bytes, sizing.bandwidth, capacity, charged, cap);
         loop {
             let now = Instant::now();
             if state.ended(piece.task) {
@@ -764,7 +790,7 @@ impl Shared {
                 .budgets
                 .get_mut(link)
                 .map_or(Duration::ZERO, |budget| {
-                    budget.delay(sizing.bandwidth, capacity, now)
+                    budget.delay(sizing.bandwidth, capacity, now, cap)
                 });
             if delay.is_zero() {
                 return true;
@@ -859,8 +885,6 @@ impl CopyThreads {
         }
     }
 
-    /// Queue task `task`'s pieces, each for its copy thread, at `priority`,
-    /// and start every copy thread that does not run.
     /// Queue task `task`'s pieces at `priority`, the pieces of its earliest round first: each
     /// later round's queue once every chunk of the round before it completed.
     pub(super) fn submit(
@@ -868,6 +892,7 @@ impl CopyThreads {
         task: u64,
         priority: Priority,
         pieces: Vec<(ThreadKey, Piece)>,
+        pre_copy: Vec<LinkShare>,
     ) {
         self.reap_finished();
         let mut state = self.shared.lock();
@@ -876,6 +901,13 @@ impl CopyThreads {
         let links = pieces
             .iter()
             .map(|(thread, _)| thread.link.clone())
+            .collect();
+        let pre_copy: HashMap<Link, f64> = pre_copy
+            .into_iter()
+            .map(|entry| {
+                let share = entry.share();
+                (entry.link, share)
+            })
             .collect();
         let mut later: BTreeMap<u32, Vec<(ThreadKey, Piece)>> = BTreeMap::new();
         for (thread, piece) in pieces {
@@ -892,6 +924,7 @@ impl CopyThreads {
                 queued: now,
                 queued_pieces,
                 links,
+                pre_copy,
                 later,
                 priority,
                 timeline: Timeline::default(),
@@ -1688,4 +1721,47 @@ fn over_fabric(
 pub(super) fn fatal(what: &str, error: &dyn std::fmt::Display) -> ! {
     tracing::error!(%error, "the Transfer Server failed {what}; it ends");
     std::process::exit(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_combines_pre_copy_cap_with_throttle_halving_and_counts_triggers() {
+        let t0 = Instant::now();
+        let mut budget = Budget::new(t0);
+        let bw = 1_000_000_000.0; // 1 GB/s
+        let cap_bytes = 1_000_000.0; // 1 MB bucket
+
+        // Drain the bucket with a 2 MB charge at pre-copy cap 0.5 -> deficit 1 MB -> 2 ms delay
+        // at 0.5 GB/s, while a full-rate task (cap 1.0) on the same bucket sees 1 ms delay.
+        budget.charge(2_000_000, bw, cap_bytes, t0, 0.5);
+        let paced = budget.delay(bw, cap_bytes, t0, 0.5);
+        assert!(
+            (paced.as_secs_f64() - 0.002).abs() < 1e-6,
+            "expected 2 ms delay at 0.5 share, got {paced:?}"
+        );
+        let full = budget.delay(bw, cap_bytes, t0, 1.0);
+        assert!(
+            (full.as_secs_f64() - 0.001).abs() < 1e-6,
+            "expected 1 ms delay at 1.0 share, got {full:?}"
+        );
+
+        // Serving-step feedback halving lowers the shared budget and increments `halvings`.
+        budget.change(Throttle::Halve, t0);
+        assert_eq!(budget.halvings, 1);
+        assert!((budget.effective_share(t0, 0.8) - 0.5).abs() < 1e-9);
+        assert!((budget.effective_share(t0, 0.25) - 0.25).abs() < 1e-9);
+
+        budget.change(Throttle::Halve, t0);
+        assert_eq!(budget.halvings, 2);
+        assert!((budget.effective_share(t0, 1.0) - 0.25).abs() < 1e-9);
+
+        // Restoration grows share back toward 1.0 without clearing the halving trigger count.
+        budget.change(Throttle::Restore, t0);
+        let t_later = t0 + Duration::from_secs(1);
+        assert!(budget.effective_share(t_later, 1.0) > 0.25);
+        assert_eq!(budget.halvings, 2);
+    }
 }

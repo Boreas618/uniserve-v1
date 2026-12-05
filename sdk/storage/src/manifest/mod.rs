@@ -45,6 +45,7 @@
 //! its Transfer Server executes. The source epoch of weights is what the
 //! manifests an epoch retains name ([`weights::sources`]).
 
+pub mod budget;
 pub mod cache;
 mod compute;
 mod encode;

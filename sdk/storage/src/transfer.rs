@@ -347,6 +347,45 @@ pub struct LinkBandwidth {
     pub bytes_per_second: u64,
 }
 
+/// Pre-copy demand on one physical link: total bytes to move and an optional deadline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkDemand {
+    pub link: Link,
+    pub bytes: u64,
+    pub deadline: Option<Duration>,
+}
+
+/// Planned bandwidth share in `[Throttle::FLOOR, 1.0]` for one link of a pre-copy task,
+/// represented in parts per million (`1..=LinkShare::FULL`), enforced through the Transfer
+/// Server's per-link token bucket alongside serving-step feedback ([`Throttle`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LinkShare {
+    pub link: Link,
+    /// Share of the link's calibrated bandwidth in parts per million (`1_000_000` = 100%).
+    pub share_ppm: u32,
+}
+
+impl LinkShare {
+    /// Full link bandwidth (100% share) in parts per million.
+    pub const FULL: u32 = 1_000_000;
+
+    /// Encodes a floating-point share in `[Throttle::FLOOR, 1.0]` into parts per million.
+    pub fn from_share(link: Link, share: f64) -> Self {
+        let clamped = share.clamp(Throttle::FLOOR, 1.0);
+        let ppm = (clamped * Self::FULL as f64).round() as u32;
+        Self {
+            link,
+            share_ppm: ppm.clamp(1, Self::FULL),
+        }
+    }
+
+    /// Decodes the share as a fraction in `[Throttle::FLOOR, 1.0]`.
+    pub fn share(&self) -> f64 {
+        let raw = (self.share_ppm.min(Self::FULL) as f64) / (Self::FULL as f64);
+        raw.clamp(Throttle::FLOOR, 1.0)
+    }
+}
+
 /// What one end of a host sustains while it copies over all of its links at once, as its host's
 /// calibration states it: a GPU's egress while it copies into every other GPU of the host that
 /// it reaches, its ingress while every such GPU copies into it, and its duplex while both run
