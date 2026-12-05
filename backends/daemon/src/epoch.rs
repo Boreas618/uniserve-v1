@@ -543,6 +543,12 @@ mod tests {
             ("kv_cache_config.arena_bytes", |config: &mut Config| {
                 config.kv_cache_config.arena_bytes = std::num::NonZeroU64::new(8 << 30)
             }),
+            ("kv_cache_config.write_protection", |config: &mut Config| {
+                config.kv_cache_config.write_protection = proto::config::WriteProtection::Trial
+            }),
+            ("kv_cache_config.mutable_fraction", |config: &mut Config| {
+                config.kv_cache_config.mutable_fraction = 0.25
+            }),
             // A process subscribes to CUPTI for its counters only as it starts.
             ("profiling_config.counters", |config: &mut Config| {
                 config.profiling_config.counters = false
@@ -650,6 +656,12 @@ mod tests {
                 "kv_cache_config.boundary_interval",
                 |config: &mut Config| {
                     config.kv_cache_config.boundary_interval = NonZeroU32::new(32).unwrap()
+                },
+            ),
+            (
+                "kv_cache_config.checkpoint_interval",
+                |config: &mut Config| {
+                    config.kv_cache_config.checkpoint_interval = NonZeroU32::new(128).unwrap()
                 },
             ),
             (

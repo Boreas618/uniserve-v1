@@ -920,6 +920,13 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
         "invalid `mem_fraction_static`: {} must be finite and in (0, 1]",
         config.mem_fraction_static
     );
+    // In dual-arena mode (`write_protection = "always"`), both `ImmutableArena` and
+    // `MutableArena` must receive a strictly positive share of the physical KV budget.
+    let mutable_fraction = config.kv_cache_config.mutable_fraction;
+    anyhow::ensure!(
+        mutable_fraction.is_finite() && mutable_fraction > 0.0 && mutable_fraction < 1.0,
+        "invalid `kv_cache_config.mutable_fraction`: {mutable_fraction} must be finite and in (0, 1)"
+    );
     if config.worker_groups.is_some()
         && let Some((option, _)) = scoped_options()
             .find(|(path, scope)| *scope == Scope::Shorthand && stated.contains(path))

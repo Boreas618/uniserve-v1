@@ -549,6 +549,8 @@ message Tune {
   // The directory the processes write the kernels' CUPTI records to
   // (`profiling_config.kernel_records`); unset records none.
   optional string kernel_records = 31;
+  // Periodic recurrent-state checkpoint interval (`kv_cache_config.checkpoint_interval`).
+  optional uint32 checkpoint_interval = 32;
 }
 
 // The resident shadow sandbox's bounds (`proto::config::ShadowBounds`).

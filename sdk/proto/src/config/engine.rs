@@ -12,9 +12,9 @@ use super::device::{
 };
 use super::media::{MediaConfig, VideoConfig};
 use super::serving::{
-    ContextKind, DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_LEASE,
-    DEFAULT_PREFETCH_TIMEOUT_BASE, DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, KvCacheConfig,
-    KvEventsConfig, LoadConfig, ProfilingConfig, SpeculativeConfig,
+    ContextKind, DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_CHECKPOINT_INTERVAL,
+    DEFAULT_LEASE, DEFAULT_PREFETCH_TIMEOUT_BASE, DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
+    KvCacheConfig, KvEventsConfig, LoadConfig, ProfilingConfig, SpeculativeConfig, WriteProtection,
 };
 use super::values::{self, positive};
 use super::worker_group::{WorkerGroupConfig, WorkerGroupRole};
@@ -636,6 +636,9 @@ impl EngineConfig {
             prefetch_timeout_base: _,
             prefetch_timeout_per_ki_token: _,
             lease: _,
+            write_protection,
+            mutable_fraction,
+            checkpoint_interval: _,
         } = kv_cache;
         let DeviceConfig {
             device,
@@ -679,6 +682,8 @@ impl EngineConfig {
                 host_ratio: *host_ratio,
                 host_gib: *host_gib,
                 mooncake: mooncake.as_ref(),
+                write_protection: *write_protection,
+                mutable_fraction: *mutable_fraction,
             },
             compile,
             expert_parallel: *expert_parallel,
@@ -731,6 +736,7 @@ impl EngineConfig {
             block_size: self.kv_cache.block_size,
             dtype: self.kv_cache.dtype,
             dtypes: self.kv_cache.dtypes.clone(),
+            write_protection: self.kv_cache.write_protection,
         }
     }
 }
@@ -753,6 +759,8 @@ pub struct KvCacheBuildPart<'a> {
     pub host_ratio: f64,
     pub host_gib: Option<NonZeroU64>,
     pub mooncake: Option<&'a storage::connector::Settings>,
+    pub write_protection: WriteProtection,
+    pub mutable_fraction: f64,
 }
 
 /// The part of an [`EngineConfig`] that makes an epoch's build ([`EngineConfig::build_part`]),
@@ -875,6 +883,9 @@ pub struct Layout {
     /// empty, so a layout that states none keeps the identity it had before the option existed.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub dtypes: BTreeMap<ContextKind, PrefixCacheDtype>,
+    /// Hardware write-protection mode (`kv_cache_config.write_protection`), which determines
+    /// whether the device KV cache uses dual-arena or single-arena regions.
+    pub write_protection: WriteProtection,
 }
 
 impl Layout {
@@ -1147,6 +1158,8 @@ pub struct Tuning {
     pub lease: Duration,
     /// Sliding-window offload alignment interval (`kv_cache_config.boundary_interval`).
     pub boundary_interval: NonZeroU32,
+    /// Periodic recurrent-state checkpoint interval (`kv_cache_config.checkpoint_interval`).
+    pub checkpoint_interval: NonZeroU32,
 }
 
 impl Tuning {
@@ -1182,6 +1195,7 @@ impl Tuning {
             prefetch_timeout_per_ki_token: config.kv_cache.prefetch_timeout_per_ki_token,
             lease: config.kv_cache.lease,
             boundary_interval: config.kv_cache.boundary_interval,
+            checkpoint_interval: config.kv_cache.checkpoint_interval,
         }
     }
 
@@ -1232,6 +1246,7 @@ impl Tuning {
             prefetch_timeout_per_ki_token_ms: Some(millis(self.prefetch_timeout_per_ki_token)),
             lease_ms: Some(millis(self.lease)),
             boundary_interval: Some(self.boundary_interval.get()),
+            checkpoint_interval: Some(self.checkpoint_interval.get()),
         }
     }
 
@@ -1251,6 +1266,10 @@ impl Tuning {
         let boundary_interval = match command.boundary_interval {
             Some(interval) => NonZeroU32::new(interval)?,
             None => DEFAULT_BOUNDARY_INTERVAL,
+        };
+        let checkpoint_interval = match command.checkpoint_interval {
+            Some(interval) => NonZeroU32::new(interval)?,
+            None => DEFAULT_CHECKPOINT_INTERVAL,
         };
         Some(Self {
             revision: command.revision,
@@ -1305,6 +1324,7 @@ impl Tuning {
                 .lease_ms
                 .map_or(DEFAULT_LEASE, Duration::from_millis),
             boundary_interval,
+            checkpoint_interval,
         })
     }
 }
@@ -1410,6 +1430,7 @@ mod tests {
         step_policies.kv_cache.prefetch_timeout_per_ki_token = Duration::from_millis(100);
         step_policies.kv_cache.lease = Duration::from_secs(15);
         step_policies.kv_cache.boundary_interval = NonZeroU32::new(32).unwrap();
+        step_policies.kv_cache.checkpoint_interval = NonZeroU32::new(128).unwrap();
         assert!(!base.requires_epoch(&step_policies));
         assert_eq!(
             base.build_part().identity(),
@@ -1421,7 +1442,8 @@ mod tests {
             Some(crate::reload::Effect::Step)
         );
 
-        // Epoch-shaping fields (e.g. standby) still require an epoch and change BuildPart.
+        // Epoch-shaping fields (e.g. standby, write_protection, mutable_fraction) still require
+        // an epoch and change BuildPart.
         let mut standby = base.clone();
         standby.worker.standby = true;
         assert!(base.requires_epoch(&standby));
@@ -1429,6 +1451,24 @@ mod tests {
             base.build_part().identity(),
             standby.build_part().identity()
         );
+
+        let mut trial_wp = base.clone();
+        trial_wp.kv_cache.write_protection = WriteProtection::Trial;
+        assert!(base.requires_epoch(&trial_wp));
+        assert_ne!(
+            base.build_part().identity(),
+            trial_wp.build_part().identity()
+        );
+        assert_ne!(base.layout().identity(), trial_wp.layout().identity());
+
+        let mut larger_mut = base.clone();
+        larger_mut.kv_cache.mutable_fraction = 0.25;
+        assert!(base.requires_epoch(&larger_mut));
+        assert_ne!(
+            base.build_part().identity(),
+            larger_mut.build_part().identity()
+        );
+        assert_eq!(base.layout().identity(), larger_mut.layout().identity());
 
         // Generation options do not require an epoch and leave BuildPart unchanged.
         let mut generation = base.clone();
@@ -1476,6 +1516,9 @@ mod tests {
 
         let kv_cache = json["engine_config"]["kv_cache"].as_object().unwrap();
         assert!(!kv_cache.contains_key("dtypes"), "{json}");
+        assert!(!kv_cache.contains_key("write_protection"), "{json}");
+        assert!(!kv_cache.contains_key("mutable_fraction"), "{json}");
+        assert!(!kv_cache.contains_key("checkpoint_interval"), "{json}");
 
         let decoded: EngineArgs = serde_json::from_value(json).unwrap();
         assert_eq!(decoded, args);

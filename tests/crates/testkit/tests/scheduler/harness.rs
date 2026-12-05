@@ -924,6 +924,7 @@ impl Deployment {
             prefetch_timeout_per_ki_token: proto::config::DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
             lease: self.lease,
             boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
+            checkpoint_interval: proto::config::DEFAULT_CHECKPOINT_INTERVAL,
         }
     }
 }
