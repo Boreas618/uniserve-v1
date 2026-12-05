@@ -207,7 +207,10 @@ fn a_fresh_request_maps_the_blocks_its_catalogue_learned_from_another_engine() {
         .map(|(id, (digest, form))| (id, *digest, 0, *form))
         .collect();
     next.take(Catalogue::learned(0, blocks, Vec::new()));
-    assert!(settled(&mut next).is_empty(), "learning asks and tells nothing");
+    assert!(
+        settled(&mut next).is_empty(),
+        "learning asks and tells nothing"
+    );
 
     let out = arrive(&mut next, 8, &prompt, 8);
     assert!(!contains(&out, |o| matches!(o, Output::List(_))));
