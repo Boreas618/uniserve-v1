@@ -50,7 +50,7 @@ mod reports;
 mod requests;
 mod room;
 mod router;
-mod shadow;
+pub(crate) mod shadow;
 mod shapes;
 pub(crate) mod start;
 mod video;
@@ -2871,6 +2871,14 @@ impl MainProcess {
         if let Some(sandbox) = self.shadow.take() {
             sandbox.close();
         }
+        // A peer's member of the scheduler node's sandbox ends likewise.
+        if let Some(member) = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.shadow_member.as_ref())
+        {
+            member.close();
+        }
         if let Err(error) = ending {
             return Err(Failed {
                 error,
@@ -3205,11 +3213,18 @@ impl MainProcess {
             && shadow::ShadowSandbox::supported(&self.launch)
             && let Some(storage) = self.storage.clone()
         {
+            // An engine whose ranks span hosts starts each sandbox's members through its peers.
+            let members = self
+                .engine
+                .as_ref()
+                .filter(|engine| engine.binding.has_peers())
+                .map(|engine| Arc::clone(&engine.binding) as Arc<dyn shadow::MemberHosts>);
             self.shadow = Some(shadow::ShadowSandbox::spawn(
                 self.launch.clone(),
                 storage,
                 self.options.clone(),
                 self.serving_idle(),
+                members,
             ));
         }
     }
@@ -3385,7 +3400,12 @@ impl MainProcess {
         let engine_config = self.launch.engine_config.clone();
 
         let workers = engine.workers.clone();
-        let sandbox = self.shadow.clone();
+        // The scheduler node's sandbox verifies the generation over every rank, a peer's
+        // through the member it holds: a peer verifies nothing itself.
+        let sandbox = match engine.upstream {
+            None => Verifier::Here(self.shadow.clone()),
+            Some(_) => Verifier::SchedulerNode,
+        };
         // The scheduler node waits, before it states the generation prepared, until every rank
         // installed the buckets the switch moves first; a peer's ranks are waited for through it.
         let route = engine
@@ -3486,7 +3506,7 @@ impl MainProcess {
                 // The generation is verified in the shadow sandbox before anything of it
                 // reaches the engine.
                 verify(
-                    sandbox.as_ref(),
+                    &sandbox,
                     (generation, options.as_ref()),
                     bound,
                     (&serving_options, &engine_config),
@@ -4749,9 +4769,10 @@ impl MainProcess {
 /// passes is then judged by the controllers of the serving generation's packages, which read the
 /// sandbox's metrics as series (the kept side judges the candidate), and its `Model::forward`
 /// probe compares the tokens each side chose. Nothing to verify for a generation of the serving
-/// options (other probes alone). Returns what of the generation went unverified, with the
-/// reason: the whole generation for an engine that runs no sandbox (its ranks lie on several
-/// hosts, or its weights are no checkpoint's), which the `Prepared` report states, and the opens
+/// options (other probes alone), nor on a peer, whose ranks the scheduler node's sandbox
+/// verifies through the member the peer holds. Returns what of the generation went unverified,
+/// with the reason: the whole generation for an engine that runs no sandbox (its weights are no
+/// checkpoint's, or it computes on no device), which the `Prepared` report states, and the opens
 /// of a model the sandbox took to verify it.
 ///
 /// # Errors
@@ -4760,13 +4781,17 @@ impl MainProcess {
 /// whose logits differed most and the operator that differed most), faults on or does not
 /// compute within its bounds, or one a controller answers the kept side's options for.
 fn verify(
-    sandbox: Option<&Arc<shadow::ShadowSandbox>>,
+    verifier: &Verifier,
     (generation, options): (u64, Option<&generation::Options>),
     bound: Duration,
     (serving, config): (&proto::config::GraphOptions, &proto::config::EngineConfig),
 ) -> Result<Verification> {
     let Some(options) = options else {
         return Ok(Verification::default());
+    };
+    let sandbox = match verifier {
+        Verifier::SchedulerNode => return Ok(Verification::default()),
+        Verifier::Here(sandbox) => sandbox.as_ref(),
     };
     let Some(sandbox) = sandbox else {
         return Ok(Verification {
@@ -4851,6 +4876,16 @@ fn verify(
         uncompared: Vec::new(),
         opens: outcome.opens,
     })
+}
+
+/// Where an engine's generations are verified ([`verify`]).
+enum Verifier {
+    /// In the engine's own sandbox: the scheduler node's, which holds every rank of the engine
+    /// through its members on the peers' hosts; `None` for an engine that runs none
+    /// ([`shadow::ShadowSandbox::supported`]).
+    Here(Option<Arc<shadow::ShadowSandbox>>),
+    /// By the scheduler node: this engine is a peer.
+    SchedulerNode,
 }
 
 /// What [`verify`] found of a generation the shadow sandbox did not refuse.

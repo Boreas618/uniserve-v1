@@ -13,7 +13,7 @@ use super::probes::{ProbePlan, SuiteOutputs};
 const AGREEMENT_TOP: usize = 5;
 
 /// How a candidate's probe steps compare with the baseline's, over every logits row of every
-/// step and every rank that computes logits ([`ProbeMetrics::of`]). The distributions are the
+/// step and every rank that computes logits ([`Tally`]). The distributions are the
 /// softmax of each row's logits; a row's choice is its most likely token.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ProbeMetrics {
@@ -126,26 +126,52 @@ pub(super) fn row_metrics(kept: &[f32], next: &[f32], near_tie: f64) -> Option<R
     })
 }
 
-impl ProbeMetrics {
-    /// The metrics of `outputs`, a candidate's suites on every rank, against `baselines`, of
-    /// `plan`'s steps, with `near_tie` the near-tie bound in nats.
+/// The per-row comparisons of a candidate's probe steps with the baseline's on some of the ranks
+/// that compute logits ([`Tally::of`]), which [`Tally::metrics`] reduces to [`ProbeMetrics`]. A
+/// sandbox whose ranks span several hosts tallies each host's ranks in its own process and merges
+/// the tallies in rank order ([`Tally::merge`]) before reducing them, so its metrics are the ones a
+/// single process holding every rank would compute: the rows keep their order, and the step that
+/// differed most is chosen by the same rule.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Tally {
+    /// [`ProbeMetrics::l_inf`] over the ranks tallied.
+    l_inf: f64,
+    /// [`ProbeMetrics::worst_step`] over the ranks tallied: the first step whose difference is not
+    /// a number, else the first step of the largest difference.
+    worst_step: Option<(usize, String, f64)>,
+    /// Each compared row's Jensen–Shannon divergence, L1 distance and change of the
+    /// log-probability of the baseline's choice, in rank, step and row order.
+    js: Vec<f64>,
+    l1: Vec<f64>,
+    dlogp: Vec<f64>,
+    /// The compared rows that chose otherwise than the baseline, and those that chose alike or at
+    /// a near tie.
+    flips: usize,
+    near: usize,
+    /// [`ProbeMetrics::draft_mismatches`] and [`ProbeMetrics::diverged_rows`] over the ranks
+    /// tallied.
+    draft_mismatches: usize,
+    diverged_rows: usize,
+}
+
+impl Tally {
+    /// The comparisons of `outputs`, a candidate's suites on some ranks, against `baselines`, the
+    /// same ranks' baseline suites, of `plan`'s steps, with `near_tie` the near-tie bound in nats.
     pub(super) fn of(
         plan: &ProbePlan,
         baselines: &[Option<&SuiteOutputs>],
         outputs: &[Option<SuiteOutputs>],
         near_tie: f64,
     ) -> Self {
-        let mut metrics = Self::default();
-        let (mut js, mut l1, mut dlogp) = (Vec::new(), Vec::new(), Vec::new());
-        let mut near = 0_usize;
+        let mut tally = Self::default();
 
         for (baseline, outputs) in baselines.iter().zip(outputs) {
             let (Some(baseline), Some(outputs)) = (baseline, outputs) else {
                 continue;
             };
             if baseline.steps.len() != outputs.steps.len() {
-                metrics.l_inf = f64::NAN;
-                metrics.worst_step = Some((0, "the suite".into(), f64::NAN));
+                tally.l_inf = f64::NAN;
+                tally.note_step((0, "the suite".into(), f64::NAN));
                 continue;
             }
             // The slots whose length departed from the baseline's after a step before.
@@ -153,8 +179,8 @@ impl ProbeMetrics {
             for (index, (kept, next)) in baseline.steps.iter().zip(&outputs.steps).enumerate() {
                 let label = plan.steps.get(index).map_or("", |step| step.label.as_str());
                 if next.logits.len() != kept.logits.len() {
-                    metrics.l_inf = f64::NAN;
-                    metrics.worst_step = Some((index, label.to_owned(), f64::NAN));
+                    tally.l_inf = f64::NAN;
+                    tally.note_step((index, label.to_owned(), f64::NAN));
                     continue;
                 }
                 let width = kept.logits.len() / kept.rows.max(1);
@@ -169,7 +195,7 @@ impl ProbeMetrics {
                 let compared =
                     |row: usize| slots.get(row).is_none_or(|slot| !diverged.contains(slot));
                 let rows: Vec<usize> = (0..kept.rows).filter(|&row| compared(row)).collect();
-                metrics.diverged_rows += kept.rows - rows.len();
+                tally.diverged_rows += kept.rows - rows.len();
                 let gather = |logits: &[f32]| -> Vec<f32> {
                     rows.iter()
                         .flat_map(|&row| &logits[row * width..(row + 1) * width])
@@ -179,29 +205,22 @@ impl ProbeMetrics {
                 let (kept_logits, next_logits) = (gather(&kept.logits), gather(&next.logits));
 
                 let difference = relative_diff(&kept_logits, &next_logits);
-                metrics.l_inf = combine(metrics.l_inf, difference);
-                let worse = match &metrics.worst_step {
-                    None => true,
-                    Some((_, _, held)) if held.is_nan() => false,
-                    Some((_, _, held)) => difference.is_nan() || difference > *held,
-                };
-                if worse {
-                    metrics.worst_step = Some((index, label.to_owned(), difference));
-                }
+                tally.l_inf = combine(tally.l_inf, difference);
+                tally.note_step((index, label.to_owned(), difference));
 
                 for (kept_row, next_row) in kept_logits
                     .chunks_exact(width)
                     .zip(next_logits.chunks_exact(width))
                 {
                     let Some(row) = row_metrics(kept_row, next_row, near_tie) else {
-                        metrics.l_inf = f64::NAN;
+                        tally.l_inf = f64::NAN;
                         continue;
                     };
-                    js.push(row.js);
-                    l1.push(row.l1);
-                    dlogp.push(row.top1_dlogp);
-                    metrics.flips += usize::from(row.flipped);
-                    near += usize::from(row.near_tie);
+                    tally.js.push(row.js);
+                    tally.l1.push(row.l1);
+                    tally.dlogp.push(row.top1_dlogp);
+                    tally.flips += usize::from(row.flipped);
+                    tally.near += usize::from(row.near_tie);
                 }
 
                 // A slot's next inputs past the first are the drafts its proposer wrote, counted
@@ -214,7 +233,7 @@ impl ProbeMetrics {
                     .iter()
                     .all(|&row| kept.chosen.get(row) == next.chosen.get(row));
                 if alike {
-                    metrics.draft_mismatches += step_slots
+                    tally.draft_mismatches += step_slots
                         .iter()
                         .zip(kept.futures.iter().zip(&next.futures))
                         .filter(|(slot, _)| !diverged.contains(&(**slot as u32)))
@@ -240,22 +259,67 @@ impl ProbeMetrics {
                 }
             }
         }
+        tally
+    }
 
-        metrics.rows = js.len();
-        if metrics.rows > 0 {
-            let count = metrics.rows as f64;
-            metrics.js_mean = js.iter().sum::<f64>() / count;
-            metrics.js_max = js.iter().copied().fold(0.0, f64::max);
-            metrics.l1_mean = l1.iter().sum::<f64>() / count;
-            dlogp.sort_by(f64::total_cmp);
-            let at = |share: f64| dlogp[((dlogp.len() - 1) as f64 * share).ceil() as usize];
-            metrics.top1_dlogp_p50 = at(0.5);
-            metrics.top1_dlogp_p95 = at(0.95);
-            metrics.top1_dlogp_max = dlogp[dlogp.len() - 1];
-            metrics.near_tie_pass = near as f64 / count;
-        } else {
-            metrics.near_tie_pass = 1.0;
+    /// Takes `step`, a step's difference, as the worst step when it differs more than the one
+    /// held: a difference that is not a number is worse than any number, and the first such step
+    /// is kept; among numbers, the first of the largest is kept.
+    fn note_step(&mut self, step: (usize, String, f64)) {
+        let worse = match &self.worst_step {
+            None => true,
+            Some((_, _, held)) if held.is_nan() => false,
+            Some((_, _, held)) => step.2.is_nan() || step.2 > *held,
+        };
+        if worse {
+            self.worst_step = Some(step);
         }
+    }
+
+    /// Appends `later`, the tally of the ranks after this tally's, as if one tally had gone over
+    /// both in rank order.
+    pub(super) fn merge(&mut self, later: Self) {
+        self.l_inf = combine(self.l_inf, later.l_inf);
+        if let Some(step) = later.worst_step {
+            self.note_step(step);
+        }
+        self.js.extend(later.js);
+        self.l1.extend(later.l1);
+        self.dlogp.extend(later.dlogp);
+        self.flips += later.flips;
+        self.near += later.near;
+        self.draft_mismatches += later.draft_mismatches;
+        self.diverged_rows += later.diverged_rows;
+    }
+
+    /// The metrics of the rows tallied: their means, largest values and percentiles. With no row
+    /// compared, every row chose alike.
+    pub(super) fn metrics(mut self) -> ProbeMetrics {
+        let mut metrics = ProbeMetrics {
+            l_inf: self.l_inf,
+            rows: self.js.len(),
+            flips: self.flips,
+            draft_mismatches: self.draft_mismatches,
+            diverged_rows: self.diverged_rows,
+            worst_step: self.worst_step,
+            ..ProbeMetrics::default()
+        };
+        if metrics.rows == 0 {
+            metrics.near_tie_pass = 1.0;
+            return metrics;
+        }
+
+        let count = metrics.rows as f64;
+        metrics.js_mean = self.js.iter().sum::<f64>() / count;
+        metrics.js_max = self.js.iter().copied().fold(0.0, f64::max);
+        metrics.l1_mean = self.l1.iter().sum::<f64>() / count;
+        self.dlogp.sort_by(f64::total_cmp);
+        let dlogp = &self.dlogp;
+        let at = |share: f64| dlogp[((dlogp.len() - 1) as f64 * share).ceil() as usize];
+        metrics.top1_dlogp_p50 = at(0.5);
+        metrics.top1_dlogp_p95 = at(0.95);
+        metrics.top1_dlogp_max = dlogp[dlogp.len() - 1];
+        metrics.near_tie_pass = self.near as f64 / count;
         metrics
     }
 }

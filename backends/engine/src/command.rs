@@ -17,9 +17,11 @@
 //! (`crate::describe`).
 //!
 //! An engine starts its resident shadow sandbox from the same image, as
-//! `hlse engine --shadow-worker FD --shadow-ipc FD --lifeline FD` (`crate::process::shadow`):
+//! `hlse engine --shadow-worker FD [--shadow-ipc FD] --lifeline FD` (`crate::process::shadow`):
 //! the spec descriptor holds the sandbox's launch, the IPC descriptor is its end of a socket pair
-//! with the engine, and the lifeline the read end of a pipe whose write end the engine holds.
+//! with the engine, and the lifeline the read end of a pipe whose write end the engine holds. A
+//! peer engine starts its member of a sandbox whose ranks span hosts the same way, with no IPC
+//! descriptor: the member speaks with its leader alone.
 
 use anyhow::{Context as _, Result};
 use service::{exit_reason, logging};
@@ -49,9 +51,10 @@ pub struct Args {
     /// The descriptor of the specification of a resident shadow sandbox the engine starts
     /// (`crate::process::shadow`): a sealed file holding the sandbox's launch. The process is
     /// then the sandbox, not an engine.
-    #[arg(long, value_name = "FD", hide = true, requires = "shadow_ipc")]
+    #[arg(long, value_name = "FD", hide = true)]
     pub shadow_worker: Option<i32>,
-    /// The descriptor of the sandbox's end of its socket pair with the engine that started it.
+    /// The descriptor of the sandbox's end of its socket pair with the engine that started it;
+    /// none for the member of a sandbox across hosts, which speaks with its leader alone.
     #[arg(long, value_name = "FD", hide = true, requires = "shadow_worker")]
     pub shadow_ipc: Option<i32>,
 }
@@ -72,9 +75,9 @@ pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
     // A shadow sandbox is the engine's child, not its daemon's: the exit reason is the engine's
     // to state, and the sandbox states its NCCL files in the section of the engine's shared
     // memory file the engine lent it.
-    if let (Some(spec), Some(ipc)) = (args.shadow_worker, args.shadow_ipc) {
+    if let Some(spec) = args.shadow_worker {
         service::shared_memory::take();
-        return shadow(spec, ipc, args.lifeline, levels);
+        return shadow(spec, args.shadow_ipc, args.lifeline, levels);
     }
     if args.describe {
         return describe(levels);
@@ -127,15 +130,21 @@ fn describe(levels: &logging::Levels) -> Result<()> {
 }
 
 /// The resident shadow sandbox an engine started (`crate::process::shadow`), over the
-/// specification at `spec` and its end of the socket pair at `ipc`, until the engine shuts it
-/// down or is gone. It ends at once without destroying its communicators: their NCCL files,
-/// which it stated, are removed by the engine once it reaped the sandbox, or by the engine's
-/// daemon once the engine's session is gone (`crate::process::shadow`).
+/// specification at `spec` and its end of the socket pair at `ipc` (none for a member of a
+/// sandbox across hosts), until the engine shuts it down or is gone. It ends at once without
+/// destroying its communicators: their NCCL files, which it stated, are removed by the engine
+/// once it reaped the sandbox, or by the engine's daemon once the engine's session is gone
+/// (`crate::process::shadow`).
 ///
 /// # Errors
 ///
 /// When the specification cannot be read or the sandbox cannot start.
-fn shadow(spec: i32, ipc: i32, lifeline: Option<i32>, levels: &logging::Levels) -> Result<()> {
+fn shadow(
+    spec: i32,
+    ipc: Option<i32>,
+    lifeline: Option<i32>,
+    levels: &logging::Levels,
+) -> Result<()> {
     let lifeline = lifeline.map(take_lifeline).transpose()?;
     follow_lifeline(lifeline);
     service::raise_descriptor_limit().context("raising the descriptor limit")?;

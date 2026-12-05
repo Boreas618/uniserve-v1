@@ -22,8 +22,9 @@
 //! then connects once to every lower member another process holds, opening the connection with
 //! the two members it joins ([`Formation::Pair`]), and each process accepts the connections of
 //! the higher members on its listener. A process connects on a thread of its own while it
-//! accepts, so no two processes wait on each other's backlog. Every frame states the build and
-//! the epoch: a frame of another build or epoch fails the formation by name. A connection whose
+//! accepts, so no two processes wait on each other's backlog. Every frame states the build, the
+//! epoch and which of the epoch's groups forms (its serving ranks, or one shadow sandbox's): a
+//! frame of another build, epoch or group fails the formation by name. A connection whose
 //! first frame is no frame of the formation is closed, and it holds up nothing: the formation
 //! reads every connection as its bytes arrive.
 //!
@@ -60,6 +61,9 @@ pub(crate) struct HostGroup {
     peers: Mutex<Vec<Option<Connection>>>,
 }
 
+/// The [`Rendezvous::formation`] of the group an epoch's serving ranks form.
+pub(crate) const SERVING: u64 = 0;
+
 /// Where the members of a group whose ranks span several processes meet, and what admits a
 /// process there.
 pub(crate) struct Rendezvous {
@@ -71,6 +75,11 @@ pub(crate) struct Rendezvous {
     /// The epoch the group's ranks serve, by the engine number of its scheduler node: a frame of
     /// another epoch is refused.
     pub(crate) epoch: u64,
+    /// Which group of the epoch's ranks forms here: [`SERVING`] for the serving ranks, and a
+    /// shadow sandbox's instance number for that sandbox's ranks (`process::shadow`), so a
+    /// process of an ended sandbox that reaches a later sandbox's rendezvous is refused rather
+    /// than taken for one of its members.
+    pub(crate) formation: u64,
     /// How long the processes wait for one another to form the group
     /// (`worker_config.join_timeout`).
     pub(crate) timeout: Duration,
@@ -137,6 +146,7 @@ impl HostGroup {
         let identity = Identity {
             build: proto::ENGINE_BUILD.to_owned(),
             epoch: rendezvous.epoch,
+            formation: rendezvous.formation,
         };
         let (listener, table) = match rendezvous.listener {
             Some(listener) => {
@@ -409,13 +419,16 @@ impl service::Message for Value {
 }
 
 /// What every frame of a group's formation states: the build its process runs, since the
-/// formation's frames and the collectives' values are this build's, and the epoch.
+/// formation's frames and the collectives' values are this build's, the epoch, and which of the
+/// epoch's groups forms.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Identity {
     /// The process's build (`proto::ENGINE_BUILD`).
     build: String,
     /// The engine number of the epoch's scheduler node.
     epoch: u64,
+    /// The group of the epoch's ranks ([`Rendezvous::formation`]).
+    formation: u64,
 }
 
 /// A frame of a group's formation across processes, in MessagePack (module documentation).
@@ -453,14 +466,15 @@ impl service::Message for Formation {
     }
 }
 
-/// Refuses `identity` when it is not `ours`: a process of another build or epoch.
+/// Refuses `identity` when it is not `ours`: a process of another build, epoch or group.
 fn same_epoch(identity: &Identity, ours: &Identity) -> Result<()> {
     if identity == ours {
         return Ok(());
     }
     Err(Error::transport(format!(
-        "a process of build {} and epoch {} reached the host group of build {} and epoch {}",
-        identity.build, identity.epoch, ours.build, ours.epoch
+        "a process of build {} and epoch {} (group {}) reached the host group of build {} and \
+         epoch {} (group {})",
+        identity.build, identity.epoch, identity.formation, ours.build, ours.epoch, ours.formation
     )))
 }
 
@@ -811,6 +825,7 @@ mod tests {
             listener,
             endpoint: endpoint.to_owned(),
             epoch: 7,
+            formation: SERVING,
             timeout: Duration::from_secs(30),
         }
     }
@@ -1005,6 +1020,27 @@ mod tests {
         });
         let refused = served.unwrap_err().to_string();
         assert!(refused.contains("epoch 8"), "{refused}");
+        assert!(joined.is_err());
+    }
+
+    /// A process of another group of the same epoch (an ended shadow sandbox's) fails the
+    /// formation by name rather than joining as a member.
+    #[test]
+    fn a_process_of_another_group_fails_the_formation() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let mut sandbox = rendezvous(Some(listener), &endpoint);
+        sandbox.formation = 3;
+        let mut ended = rendezvous(None, &endpoint);
+        ended.formation = 2;
+
+        let (served, joined) = std::thread::scope(|scope| {
+            let joining = scope.spawn(|| HostGroup::world(ended, &[1], 2).map(drop));
+            let served = HostGroup::world(sandbox, &[0], 2);
+            (served.map(drop), joining.join().unwrap())
+        });
+        let refused = served.unwrap_err().to_string();
+        assert!(refused.contains("(group 2)"), "{refused}");
         assert!(joined.is_err());
     }
 

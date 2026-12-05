@@ -84,8 +84,9 @@ use super::{epoch, operations};
 use crate::executor::{Executor, WorkerExecutor};
 use crate::memory::client::{StorageClient, StorageLaunch};
 use crate::memory::room::RoomAsk;
-use crate::parallel::Rendezvous;
+use crate::parallel::{Rendezvous, SERVING};
 use crate::process::binding::{Target as LoadTarget, WeightBinding};
+use crate::process::shadow::ShadowMember;
 use crate::scheduler::{Ceilings, ceilings};
 use crate::scheduler::{Message, Output, Scheduler};
 
@@ -133,6 +134,9 @@ pub struct Engine {
     /// On a peer, synchronizes staged module loads with the scheduler node's batch boundary so
     /// `cuLibraryLoadData` / `cuKernelGetFunction` never run concurrently with active collectives.
     pub(crate) peer_modules: Option<Arc<epoch::PeerModules>>,
+    /// On a peer, its member of the scheduler node's shadow sandbox, which ends with the engine
+    /// (`crate::process::shadow::ShadowMember`).
+    pub(crate) shadow_member: Option<Arc<ShadowMember>>,
     /// Whether every peer link still serves, which ends the process when one is lost.
     pub(crate) liveness: Option<Arc<Liveness>>,
     /// CUPTI's always-on counters of the ranks' streams and of the threads that wait for the
@@ -391,6 +395,7 @@ impl Engine {
             remotes: Vec::new(),
             upstream: None,
             peer_modules: None,
+            shadow_member: None,
             liveness: None,
             counters: Arc::new(Mutex::new(None)),
             streams: Arc::new(Vec::new()),
@@ -447,6 +452,7 @@ impl Engine {
             counters,
             streams,
             peer_modules,
+            shadow_member,
             // What holds no device state: bounds, step values, stamps and descriptions.
             limits: _,
             capacities: _,
@@ -461,6 +467,12 @@ impl Engine {
             transfers: _,
         } = self;
         let mut result: Result<()> = Ok(());
+
+        // A peer's member of the scheduler node's sandbox is a process of its own on this
+        // host's devices: it ends, reaped and its NCCL files removed, before the workers close.
+        if let Some(member) = shadow_member {
+            member.close();
+        }
 
         // A scheduler holds a sender to its own channel through its executor's waiters, so its
         // loop ends at `Shutdown`, not when this side's sender goes.
@@ -1070,6 +1082,12 @@ fn start_peer(
     let mut capacities = capacities(&ranks, &open, (&[], Vec::new()))?;
     served(&mut capacities, (&ranks, &workers), &open)?;
     let binding = weight_binding(launch, model_runner, &ranks, &workers, Vec::new())?;
+    // The first rank this peer holds orders its member among the sandbox's others.
+    let first_rank = ranks
+        .iter()
+        .map(|rank| rank.model_runner.rank())
+        .min()
+        .context("a peer holds no rank")?;
     drop(ranks);
 
     let placed = MainProcessResponse::Placed {
@@ -1093,9 +1111,16 @@ fn start_peer(
         &launch.engine_config,
         launch.revision,
     )));
+    // The scheduler node's shadow sandbox holds this host's ranks in a member the peer starts
+    // and ends as the scheduler node asks.
+    let shadow_member = Arc::new(ShadowMember::new(
+        launch.clone(),
+        storage.clone(),
+        first_rank,
+    ));
     let operate = operations::operator(
         (Arc::clone(&binding), workers.clone()),
-        Arc::clone(&peer_modules),
+        (Arc::clone(&peer_modules), Arc::clone(&shadow_member)),
         Arc::clone(&tuning),
         launch.engine_config.clone(),
     );
@@ -1145,6 +1170,7 @@ fn start_peer(
         remotes: Vec::new(),
         upstream: Some(upstream),
         peer_modules: Some(peer_modules),
+        shadow_member: Some(shadow_member),
         liveness: Some(liveness),
         counters: Arc::new(Mutex::new(counters)),
         streams: Arc::new(streams),
@@ -1329,6 +1355,7 @@ fn meet(launch: &EngineArgs) -> Result<(Meeting, Links)> {
             listener,
             endpoint: world.store.clone(),
             epoch: world.scheduler,
+            formation: SERVING,
             timeout: join,
         })
     };
