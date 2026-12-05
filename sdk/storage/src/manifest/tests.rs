@@ -3338,6 +3338,7 @@ fn kv_rank(side: u8, rank: u64, ranks: u64, per_page: u64, e4m3: bool) -> Vec<St
                     strides: vec![HEAD_DIM, 1],
                 }],
                 scaled: e4m3,
+                local: false,
             };
             let page_pieces: Vec<Vec<pages::Piece>> = (0..pages)
                 .map(|page| {

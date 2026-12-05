@@ -646,124 +646,76 @@ pub mod planes {
     }
 }
 
-/// How one rank lays out its part of a KV region
-/// ([`Request::Place`](crate::protocol::Request::Place)): what a handoff between replicas of two
-/// layouts reshards a page by. Of a region of whole-unit pages, `classes` states each class's
-/// heads: layer `k` of a page, in a class's column order, lies in column `k % columns` of the
-/// page's unit `k / columns`. Of a device arena, whose pages lie inside units at offsets their
-/// allocator chose, `arena` states each class's pages by the ranges of the model's axes their bytes
-/// hold (from version 42).
+/// How one rank lays out its part of a KV region ([`Request::Place`](crate::protocol::Request::Place)):
+/// what a handoff between replicas of any two layouts copies a block by. A device arena's pages lie
+/// inside units at offsets their allocator chose; `paged` states each class's blocks in the copy
+/// manifest's vocabulary (from version 49): a block's parts, the logical tensors their entries
+/// hold, and where an E4M3 part's scales lie. A running request's pages and states, a lend's and a
+/// prefill handoff's alike, are copied through one copy manifest computed from both sides' layouts
+/// (`crate::manifest::pages`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitLayout {
-    /// Columns of one unit.
-    pub columns: u32,
-    /// Per class whose pages lie in the region, how a page of it lies on this rank.
-    pub classes: Vec<PageLayout>,
-    /// Per class of the arena whose every page the rank describes, how the axes the model splits
-    /// over the tensor-parallel group lie in its pages; a class it does not describe moves only
-    /// between replicas of one layout.
+    /// Per class of the arena whose every field the rank describes, its block; a class it does
+    /// not describe moves only between replicas of one layout.
     #[serde(default)]
-    pub arena: Vec<ArenaClass>,
+    pub paged: Vec<ArenaClass>,
 }
 
-/// The pages of one block of an arena class on one rank, in the order the session's class states
-/// them (`runtime::Class::pages`): an appended context's one per layer, an overwritten context's
-/// one per layer and field, a layer's fields in their declaration order.
+/// The block of an arena class on one rank, in the order the session's class states its pages
+/// (`runtime::Class::pages`: one page, the block).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArenaClass {
     /// The class, as the session's layout numbers it.
     pub class: u8,
+    /// The request positions one block of an appended class holds (the block size): a part of
+    /// `per_page` entries holds `positions / per_page` consecutive positions an entry, so the
+    /// entries of the positions below an import's top are exactly known, and a request's blocks
+    /// are its consecutive entries. Zero for an overwritten class, whose every block is one state
+    /// of its own.
+    pub positions: u64,
     pub pages: Vec<ArenaPage>,
+    /// Where the scales of each E4M3 part lie: the rank's scale plane of it.
+    pub scales: Vec<ScalePlane>,
 }
 
-/// One page of an arena class on one rank: its bytes, as its allocator places them, and the
-/// parts of them that hold the model's fields. Bytes no part holds are padding.
+impl ArenaClass {
+    /// Whether a block holds a request's positions (an appended context) rather than one state.
+    pub fn appended(&self) -> bool {
+        self.positions > 0
+    }
+}
+
+/// One page of an arena class on one rank: its bytes, as its allocator places them, and the parts
+/// of them that hold the model's fields, each from its offset in the page. Bytes no part holds
+/// are padding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArenaPage {
     pub bytes: u64,
-    pub parts: Vec<PagePart>,
+    pub parts: Vec<crate::manifest::pages::Part>,
 }
 
-/// One field's part of an arena page: `rows` rows of the field from byte `offset` of the page,
-/// row after row, each row the concatenation of `ranges` (a key/value plane's row is one
-/// position's heads; a convolution window's row is one input's query, key and value channels).
-/// A row's bytes are its ranges' bytes, and the part's are `rows` times them.
+/// Where the scales of an E4M3 part of every block of a class lie on one rank: the part of the
+/// block at byte `page` of the arena has its F32 scale at byte `4 · ((page + offset) / align)` of
+/// the retained tensor `key` at `location`. A scale plane holds one scale per index of its
+/// alignment; the parts of one block that use one plane (a field's part of each layer's page) lie
+/// at other `offset`s of the block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PagePart {
+pub struct ScalePlane {
+    /// The part, by its index among a page's parts.
+    pub part: u32,
+    pub key: Key,
+    pub location: Location,
     pub offset: u64,
-    pub rows: u64,
-    pub ranges: Vec<AxisRange>,
-    /// Whether the part stores FP8 values divided by one scale of the page, which the engine
-    /// keeps outside the page's bytes.
-    pub scaled: bool,
-}
-
-impl PagePart {
-    /// The bytes of one row: its ranges'.
-    pub fn row_bytes(&self) -> u64 {
-        self.ranges.iter().map(AxisRange::bytes).sum()
-    }
-}
-
-/// A range of one global axis that a row of a page part holds: entries `start .. start + count`
-/// of the axis of `extent` entries, each of `element` bytes, in order. The axis is the `axis`-th
-/// that the field's rows concatenate: two ranks' ranges of one field, axis and extent are
-/// ranges of the same axis, and entries two ranks both hold have the same values on both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AxisRange {
-    pub axis: u32,
-    pub extent: u64,
-    pub start: u64,
-    pub count: u64,
-    pub element: u64,
-}
-
-impl AxisRange {
-    /// The bytes of the range in one row.
-    pub fn bytes(&self) -> u64 {
-        self.count * self.element
-    }
-}
-
-/// How one rank holds a page of one attention class.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PageLayout {
-    /// The class, as the session's layout numbers it.
-    pub class: u8,
-    /// Tokens of one page.
-    pub block_size: u32,
-    /// The global ids of the class's layers, in column order.
-    pub layers: Vec<u32>,
-    /// Key and value heads the rank holds of each layer, from `kv_head_offset` on, of the
-    /// layer's `total_kv_heads`.
-    pub kv_heads: u32,
-    pub kv_head_offset: u32,
-    pub total_kv_heads: u32,
-    /// Bytes of one head of one token: its elements times their size.
-    pub head_bytes: u32,
-    /// Whether the planes store FP8 with one scale per plane.
-    pub quantized: bool,
-    /// Bytes of one layer's index keys of one page; zero for layers that keep none.
-    pub index_bytes: u64,
-}
-
-impl PageLayout {
-    /// The units one page takes in a region of `columns` columns.
-    pub fn units(&self, columns: u32) -> u32 {
-        (self.layers.len() as u32).div_ceil(columns.max(1))
-    }
+    pub align: u64,
 }
 
 /// The blocks a lent owner holds ([`Request::Borrow`](crate::protocol::Request::Borrow)) and where
-/// the ranks of its group hold their units: per class and position, the block's runs by the names
-/// of their regions, for a block whose pages cover whole units; per class and position, the block's
-/// pages by the names of their regions (`pages`, from version 41); per rank part, its place of the
-/// region those pages lie in.
+/// the ranks of its group hold their units: per class and position, the block's pages by the names
+/// of their regions; per rank part, its place of the region those pages lie in, with the layout of
+/// its pages a copy manifest of the import states.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lent {
-    pub blocks: Vec<(u8, u32, Vec<NamedRun>)>,
     pub ranks: Vec<LentRank>,
-    #[serde(default)]
     pub pages: Vec<(u8, u32, Vec<NamedPage>)>,
 }
 
@@ -771,9 +723,6 @@ pub struct Lent {
 /// rank's part of the region (a page of an arena region lies inside a unit, at any offset its
 /// allocator chose).
 pub type NamedPage = (String, u64, u64);
-
-/// A run of units by the name of its region: the region, the first unit and the count.
-pub type NamedRun = (String, u32, u32);
 
 /// Where one rank of a lent owner's group holds its part of the units of a region: on the host
 /// whose Storage Server listens at `endpoint` (`None` for the host that responds), in the runs

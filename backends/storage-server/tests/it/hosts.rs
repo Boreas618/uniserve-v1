@@ -1,7 +1,7 @@
-//! Buffer pools that reach other hosts: a handoff's import of a lend of
-//! another host, a worker group with a rank on another host, which a transfer
-//! reaches through that host's Transfer Server, and a product that crosses to
-//! a main process of another host.
+//! Buffer pools that reach other hosts: a worker group with a rank on another
+//! host, which a transfer reaches through that host's Transfer Server, and a
+//! product that crosses to a main process of another host. A handoff's import
+//! across hosts copies GPU storage by its copy manifest (`super::handoff`).
 //!
 //! Two Storage Servers of this host stand for two hosts, each on a thread
 //! of the test process with a socket and a TCP endpoint of its own; they
@@ -12,9 +12,8 @@
 //! other host fails to report its end play that host's server on a listener
 //! of the test ([`Peer`]) and need no NIXL.
 
-use std::fs::File;
 use std::net::TcpListener;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
@@ -22,8 +21,8 @@ use ::storage::protocol::{
     self, ClientMessage, Event, Response, ServerMessage, TaskStatus, UnitRun, Welcome,
 };
 use ::storage::runtime::{
-    Cause, Class, Completion, Context, Group, GroupId, Lender, Medium, Open, OwnerId, Page,
-    Request, RequestId, VERSIONS,
+    Cause, Class, Completion, Context, Group, GroupId, Medium, Open, OwnerId, Page, Request,
+    RequestId, VERSIONS,
 };
 use ::storage::{Claimant, Key, Location, Sharing};
 use service::Connection;
@@ -32,10 +31,7 @@ use crate::server::PutWhole as _;
 use crate::server::{
     PEER_SECRET, Running, engine_head, host, key, memfd, peer_head, scope, tensor, transfer_child,
 };
-use crate::sessions::{
-    HEADS, KV, Scheduler, assert_imported, handoff_ranks, imported_units, layout, lend_two_pages,
-    listed, rank, write_pages,
-};
+use crate::sessions::{Scheduler, listed, rank};
 use crate::transfer::{Paths, calibration, pattern, read, transfer_pid};
 
 /// A server whose Transfer Server copies on no GPU and reads other hosts'
@@ -49,106 +45,6 @@ fn network_server() -> Running {
     let server = Running::with_children(Some(children));
     transfer_pid(&server.socket, None);
     server
-}
-
-/// The two replicas of the handoff cases on two hosts: the prefill replica's engine and its
-/// rank on `lender`, the decode replica's engine and its two ranks on `importer`, each engine
-/// with its scheduler; the prefill owner lent two pages. Returns the importer's scheduler, the
-/// lender (named by its host's endpoint) and the decode ranks' tensors.
-fn two_hosts(
-    lender: &Running,
-    importer: &Running,
-) -> (Scheduler, Lender, [OwnedFd; 2], Vec<Box<dyn std::any::Any>>) {
-    let lender_claim = peer_head(&lender.socket)
-        .claim(Claimant::Head, 0, vec![scope("prefill", 0)], Vec::new())
-        .unwrap();
-    let importer_claim = peer_head(&importer.socket)
-        .claim(
-            Claimant::Head,
-            0,
-            vec![scope("decode", 1), scope("decode", 2)],
-            Vec::new(),
-        )
-        .unwrap();
-    let [(prefill, lent), ..] = handoff_ranks(&lender.socket, lender_claim);
-    let [_, (first, first_storage), (second, second_storage)] =
-        handoff_ranks(&importer.socket, importer_claim);
-
-    let mut prefill_engine = engine_head(&lender.socket, 0, lender_claim);
-    let (prefill_opened, descriptors) = prefill_engine.open_pool(layout(0)).unwrap();
-    let mut prefill_schedulers = Scheduler::all(&prefill_opened, descriptors);
-    let mut decode_engine = engine_head(&importer.socket, 0, importer_claim);
-    let (decode_opened, descriptors) = decode_engine.open_pool(layout(0)).unwrap();
-    let mut decode_schedulers = Scheduler::all(&decode_opened, descriptors);
-
-    let mut both = [prefill_schedulers.remove(0), decode_schedulers.remove(1)];
-    let mut lender_owner = lend_two_pages(&mut both, &prefill_opened, |units| {
-        write_pages(&File::from(lent.try_clone().unwrap()), units, (0, HEADS));
-    });
-    lender_owner.endpoint = Some(lender.tcp.clone());
-    let [_, decode] = both;
-    // The engines, ranks and schedulers serve on while the test holds them.
-    let held: Vec<Box<dyn std::any::Any>> = vec![
-        Box::new(prefill),
-        Box::new(first),
-        Box::new(second),
-        Box::new(prefill_engine),
-        Box::new(decode_engine),
-        Box::new(prefill_schedulers),
-        Box::new(decode_schedulers),
-    ];
-    (decode, lender_owner, [first_storage, second_storage], held)
-}
-
-#[test]
-#[ignore = "requires NIXL"]
-fn an_import_reads_a_lend_of_another_host_through_this_host_s_transfer_server() {
-    let lender = network_server();
-    let importer = network_server();
-    let (mut decode, lent, [first, second], _held) = two_hosts(&lender, &importer);
-
-    // This host's Transfer Server READs each head from the lender's host into its rank.
-    let import = Request::Import {
-        owner: OwnerId(2),
-        tables: vec![(KV, 0, 2)],
-        lender: lent.clone(),
-        push: false,
-        transport: storage::runtime::transport_code(hlse::kv::Transport::Nixl),
-        trace: 0,
-    };
-    let units = imported_units(decode.ask(import));
-    assert_imported(&[&first, &second], &units);
-
-    // The import returned the lend there: another import of it fails.
-    let again = Request::Import {
-        owner: OwnerId(2),
-        tables: vec![(KV, 2, 2)],
-        lender: lent,
-        push: false,
-        transport: storage::runtime::transport_code(hlse::kv::Transport::Nixl),
-        trace: 0,
-    };
-    assert_eq!(decode.ask(again), Completion::Failed);
-}
-
-#[test]
-#[ignore = "requires NIXL"]
-fn an_import_pushed_from_another_host_is_written_by_that_host_s_transfer_server() {
-    let lender = network_server();
-    let importer = network_server();
-    let (mut decode, lent, [first, second], _held) = two_hosts(&lender, &importer);
-
-    // The lender's host's Transfer Server WRITEs each head into this host's ranks.
-    let import = Request::Import {
-        owner: OwnerId(2),
-        tables: vec![(KV, 0, 2)],
-        lender: lent,
-        push: true,
-        transport: storage::runtime::transport_code(hlse::kv::Transport::Nixl),
-        trace: 0,
-    };
-    let units = imported_units(decode.ask(import));
-    assert_imported(&[&first, &second], &units);
 }
 
 /// The group that writes products in the main process of the session's

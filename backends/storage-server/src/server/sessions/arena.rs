@@ -1,386 +1,487 @@
-//! The copies of a handoff's arena pages between replicas of other tensor-parallel layouts.
+//! The copies of a handoff's arena pages between replicas of any two layouts, through a copy
+//! manifest.
 //!
 //! A page of a device arena lies inside a rank's units, at any offset its allocator chose, and
-//! holds a block of a context: every attention layer's keys and values of the block's positions,
-//! or every recurrent layer's state of each field, each layer's part at its place in the page.
-//! Each rank states, per class the model
-//! splits over the tensor-parallel group, which ranges of the model's axes the bytes of each
-//! page hold (`storage::protocol::UnitLayout::arena`): a page's parts, each `rows` rows that
-//! concatenate ranges of the field's axes (a key/value plane's row is one position's heads, a
-//! convolution window's row one input's query, key and value channels). Two ranks hold the same
-//! entries of an axis alike, so each range a destination rank's row holds is copied from the
-//! source ranks that hold it: per destination rank, page, part and range, one span per stretch
-//! of the range one source rank holds, its rows at each side's row pitch, or one plain copy when
-//! the stretch is the whole row on both sides. A stretch several source ranks hold (heads
-//! replicated over a group larger than their count) is read from one of them, chosen alike for
-//! every page: one on the destination's host before one of another host, then the rank of the
-//! destination's part, then the first by part.
+//! holds parts, each one field of one layer for the block's entries. Each rank states its
+//! classes' pages in the copy manifest's vocabulary (`storage::protocol::UnitLayout::paged`,
+//! `storage::manifest::pages`): the parts of a page, the logical tensors each part's entries
+//! hold, and where an E4M3 part's scales lie (a scale plane, one F32 per index of its
+//! alignment, the part's at its page's offset shifted by the part's place in the page, over the
+//! alignment). For one import, every part of every page of each side's ranks becomes one
+//! storage of a copy manifest ([`Part::storage`]): an appended class's blocks are the request's
+//! consecutive entries, its page table the storage's chunks; an overwritten class's every block
+//! is a state of its own. The manifest between the lender's ranks and the importer's, whose
+//! ranks keep their GPUs, then states the copies: heads resharded between tensor-parallel
+//! layouts, entries re-paged between page sizes, an E4M3 page copied with its scale.
 //!
-//! A page's bytes lie in its rank's one field of the region, unit after unit; a span that would
-//! cross the end of a run of the rank's units (a storage of its own) is split there. Spans that
-//! continue one another are joined.
+//! The manifest plans by what this host's Transfer Server measured of its links (a lender of
+//! another host reached at the READ rate the calibration timed into each importing GPU,
+//! [`storage::manifest::weights::add_remote_links`]): a region several of the lender's ranks
+//! hold (heads replicated over a group larger than their count) is read from the source whose
+//! links carry it soonest.
 //!
-//! Each side's pages of a block are numbered as the session's class states them (one, the block),
-//! and a page's parts in the order each rank describes them, layer by layer. An FP8 part is
-//! refused: its scale lies outside the page's bytes, in the engine's per-page state, so no copy
-//! of the page carries it.
+//! The import refuses what the manifest cannot bring by copies alone: a part whose encoding
+//! converts between the two sides, and a region no lender's rank holds. The second is a defect
+//! of the two layouts' statements, not an outcome of a running request's move: its refusal
+//! states the request's missing logical region and both layouts ([`layouts`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use hlse::kv::Transport;
-use storage::protocol::{ArenaClass, AxisRange, PagePart, Region, Span};
+use storage::Location;
+use storage::manifest::pages::{Held, Part, Piece};
+use storage::manifest::{Binding, Epoch, Gpu, Manifest, Rank as ManifestRank, Request, Storage};
+use storage::protocol::{ArenaClass, Region, Span};
 
+use super::Calibration;
 use super::handoff::{self, Rank, RunIndex};
 use crate::buffer_pool::NamedPage;
 
-/// One block a handoff copies: its class, the lender's pages of it and the importer's, each in
-/// the order the class numbers a block's pages.
-pub(super) type Block<'a> = (u8, &'a [NamedPage], &'a [NamedPage]);
+/// The entries a logical tensor of an appended class holds: a request's positions are numbered
+/// by `u32`, so no field holds more entries than positions.
+const ENTRIES: u64 = 1 << 32;
+
+/// The blocks an import copies of one class: the lender's and the importer's pages of each
+/// block, by the block's position in the class's table, each block's pages in the order the
+/// class numbers them.
+pub(super) struct Blocks<'a> {
+    pub(super) class: u8,
+    pub(super) lent: BTreeMap<u32, &'a [NamedPage]>,
+    pub(super) imported: BTreeMap<u32, &'a [NamedPage]>,
+}
 
 /// The description rank `rank` states of arena class `class`; `None` for a rank that describes
 /// no page of it.
 pub(super) fn described(rank: &Rank, class: u8) -> Option<&ArenaClass> {
     rank.layout
         .as_ref()?
-        .arena
+        .paged
         .iter()
         .find(|described| described.class == class)
 }
 
-/// One rank of a side with what locates its pages' bytes: its part, its one field of the region
-/// and its runs, indexed.
-struct Holder<'a> {
-    part: u32,
-    rank: &'a Rank,
-    field: &'a str,
-    runs: RunIndex<'a>,
-}
-
-impl<'a> Holder<'a> {
-    fn new(part: u32, rank: &'a Rank) -> Result<Self, String> {
-        Ok(Self {
-            part,
-            rank,
-            field: rank.sole_field()?,
-            runs: RunIndex::new(&rank.runs),
-        })
-    }
-}
-
-/// A source rank's part `k` of one page: the rank, the part's description, and the page's first
-/// byte in the rank's part of the region.
-struct Held<'a, 'b> {
-    holder: &'b Holder<'a>,
-    part: &'b PagePart,
-    page: u64,
-}
-
-/// One copy before it is placed in storage: `rows` rows of `bytes` from byte `source` of the
-/// source rank's part of the region to byte `destination` of the destination rank's, at the two
-/// pitches (zero for one row).
-struct Copy {
-    source: u64,
-    destination: u64,
-    bytes: u64,
-    rows: u64,
-    source_pitch: u64,
-    destination_pitch: u64,
-}
-
 /// The spans that copy `blocks` from the lender's ranks `source` into the importer's ranks
 /// `destination`, by part, each end of another host reached over `transport`, every rank of
-/// both sides describing each block's class.
+/// both sides describing each block's class, planned by this host's `calibration`. `top` is the
+/// request position past the last one the import brings: each side's appended blocks hold, as
+/// storages of the manifest, exactly the entries of the positions below it, so a last page's
+/// padding is neither read nor written.
 ///
 /// # Errors
 ///
-/// A rank that describes no page of a block's class; a block of another count of pages than a
-/// side describes, or a page of other bytes; a part another rank describes in other rows,
-/// another FP8 representation or ranges of other axes, extents or element bytes; a range of a
-/// destination part no source rank holds; an FP8 part; a byte no run of its rank holds.
+/// A rank that describes no page of a block's class, or holds its arena on no GPU; a block of
+/// another count of pages than a side describes, or a page of other bytes; an appended class's
+/// blocks that are not consecutive, hold no position below `top`, or whose positions a part's
+/// entries do not divide; a byte no run of its rank holds; a region of a destination part no
+/// lender's rank holds over a measured link (stated with both layouts); a part whose encoding
+/// converts between the two sides.
 pub(super) fn spans(
     source: &BTreeMap<u32, Rank>,
     destination: &BTreeMap<u32, Rank>,
-    blocks: &[Block<'_>],
-    transport: Transport,
+    blocks: &[Blocks<'_>],
+    (top, transport): (u32, Transport),
+    calibration: Calibration<'_>,
 ) -> Result<Vec<Span>, String> {
-    let sources = source
+    let source_epoch = epoch(source, blocks, Side::Lent, top)?;
+    let target_epoch = epoch(destination, blocks, Side::Imported, top)?;
+    let gpus = target_epoch
+        .ranks
         .iter()
-        .map(|(&part, rank)| Holder::new(part, rank))
-        .collect::<Result<Vec<_>, String>>()?;
+        .map(|rank| {
+            rank.gpu
+                .ok_or("an importing rank holds its arena on no GPU")
+        })
+        .collect::<Result<Vec<Gpu>, _>>()?;
 
-    let mut placed = Vec::new();
-    for (&part, rank) in destination {
-        let target = Holder::new(part, rank)?;
-        for &(class, lent, imported) in blocks {
-            let wanted = described(rank, class)
-                .ok_or_else(|| format!("rank {part} describes no page of class {class}"))?;
-            if imported.len() != wanted.pages.len() {
-                return Err(format!(
-                    "a block of class {class} of {} pages, where rank {part} describes {}",
-                    imported.len(),
-                    wanted.pages.len()
-                ));
-            }
-            let held = sources
-                .iter()
-                .map(|holder| {
-                    let class_of = described(holder.rank, class).ok_or_else(|| {
-                        format!(
-                            "rank {} of the lender describes no page of class {class}",
-                            holder.part
-                        )
-                    })?;
-                    if lent.len() != class_of.pages.len() {
-                        return Err(format!(
-                            "a lent block of class {class} of {} pages, where rank {} describes {}",
-                            lent.len(),
-                            holder.part,
-                            class_of.pages.len()
-                        ));
-                    }
-                    Ok((holder, class_of))
-                })
-                .collect::<Result<Vec<_>, String>>()?;
+    // The lender's GPUs of another host, which this host's calibration states no link from
+    // until a copy timed one: they are reached at the READ rate it timed into each importing GPU.
+    let remote: Vec<Gpu> = source
+        .values()
+        .zip(&source_epoch.ranks)
+        .filter(|(rank, _)| rank.endpoint.is_some())
+        .filter_map(|(_, stated)| stated.gpu)
+        .collect();
+    let mut links = calibration.links.to_vec();
+    storage::manifest::weights::add_remote_links(&mut links, &remote, &gpus, calibration.reads);
+    let request = Request {
+        source: source_epoch,
+        target: target_epoch,
+        gpus,
+        links,
+        ends: calibration.ends.to_vec(),
+        task_ns: calibration.task_ns,
+    };
 
-            for (index, ((_, at, bytes), page)) in imported.iter().zip(&wanted.pages).enumerate() {
-                if *bytes != page.bytes {
-                    return Err(format!(
-                        "a page of {bytes} bytes, where rank {part} describes {}",
-                        page.bytes
-                    ));
-                }
-                for (number, want) in page.parts.iter().enumerate() {
-                    let parts = held
-                        .iter()
-                        .map(|&(holder, class_of)| {
-                            let (_, read, lent_bytes) = &lent[index];
-                            let page = &class_of.pages[index];
-                            if *lent_bytes != page.bytes {
-                                return Err(format!(
-                                    "a lent page of {lent_bytes} bytes, where rank {} describes {}",
-                                    holder.part, page.bytes
-                                ));
-                            }
-                            let part = page.parts.get(number).ok_or_else(|| {
-                                format!(
-                                    "rank {} describes no part {number} of page {index} of class \
-                                     {class}",
-                                    holder.part
-                                )
-                            })?;
-                            alike(want, part).map_err(|reason| {
-                                format!(
-                                    "the replicas hold part {number} of page {index} of class \
-                                     {class} in other representations: {reason}"
-                                )
-                            })?;
-                            Ok(Held {
-                                holder,
-                                part,
-                                page: *read,
-                            })
-                        })
-                        .collect::<Result<Vec<_>, String>>()?;
-                    copy_part(&parts, (&target, *at, want), transport, &mut placed)?;
-                }
-            }
-        }
+    let manifest = Manifest::compute(&request)
+        .map_err(|error| format!("the handoff's copy plan cannot be computed: {error}"))?;
+    if let Some(missing) = manifest.missing.first() {
+        return Err(format!(
+            "no rank of the lender holds {:?} of {} that importing rank {} needs ({:?}); {}",
+            missing.logical,
+            missing.tensor,
+            missing.rank,
+            missing.reason,
+            layouts(source, destination, blocks)
+        ));
     }
+    if let Some(conversion) = manifest.encodes.first().or(manifest.decodes.first()) {
+        return Err(format!(
+            "the import converts {:?} between the two layouts, which copies alone do not bring; \
+             {}",
+            conversion.fields,
+            layouts(source, destination, blocks)
+        ));
+    }
+
+    // Destination storage of another host is that host's: its key names it there.
+    let remote: HashMap<storage::Key, &str> = destination
+        .values()
+        .filter_map(|rank| Some((rank.endpoint.as_deref()?, &rank.runs)))
+        .flat_map(|(endpoint, runs)| runs.iter().map(move |run| (run.key, endpoint)))
+        .collect();
+    let mut placed = Vec::new();
+    for span in manifest.bind(&request, &request.source).spans() {
+        let mut span = span.map_err(|error| format!("a copy of the handoff: {error}"))?;
+        if let Region::Remote {
+            transport: crossing,
+            ..
+        } = &mut span.source
+        {
+            *crossing = transport;
+        }
+        if let Region::Tensor { key, .. } = &span.destination
+            && let Some(endpoint) = remote.get(key)
+        {
+            span.destination = handoff::region_at(Some(endpoint), span.destination, transport);
+        }
+        placed.push(span);
+    }
+    // The copies write apart from one another, so their order is free: in the order of their
+    // storages and bytes, copies that continue one another join.
+    placed.sort_by_key(|span| {
+        (
+            stored(&span.source),
+            stored(&span.destination),
+            span.source_offset,
+            span.destination_offset,
+        )
+    });
     Ok(handoff::merge(placed))
 }
 
-/// Whether a source rank's part `part` holds what the destination's `want` holds of its axes:
-/// the same rows, FP8 representation, and axes in the same order, each of the same extent and
-/// element bytes. Why not, otherwise.
-fn alike(want: &PagePart, part: &PagePart) -> Result<(), String> {
-    if want.rows != part.rows || want.scaled != part.scaled {
-        return Err(format!(
-            "{} and {} rows, FP8 {} and {}",
-            part.rows, want.rows, part.scaled, want.scaled
-        ));
-    }
-    let axes = |part: &PagePart| -> Vec<(u32, u64, u64)> {
-        part.ranges
+/// Both sides' layouts of the classes of `blocks`, as a refusal states them: per side, its
+/// ranks, and per class the positions a block holds, a page's bytes and each part's logical
+/// tensors with the entries a page holds, its entry bytes and whether E4M3 scales it.
+fn layouts(
+    source: &BTreeMap<u32, Rank>,
+    destination: &BTreeMap<u32, Rank>,
+    blocks: &[Blocks<'_>],
+) -> String {
+    let side = |ranks: &BTreeMap<u32, Rank>| {
+        let classes: Vec<String> = blocks
             .iter()
-            .map(|range| (range.axis, range.extent, range.element))
-            .collect()
+            .map(|block| {
+                let pages: Vec<String> = ranks
+                    .values()
+                    .next()
+                    .and_then(|rank| described(rank, block.class))
+                    .map(|class| {
+                        class
+                            .pages
+                            .iter()
+                            .map(|page| {
+                                let parts: Vec<String> = page
+                                    .parts
+                                    .iter()
+                                    .map(|part| {
+                                        let tensors: Vec<&str> = part
+                                            .fields
+                                            .iter()
+                                            .map(|field| field.tensor.as_str())
+                                            .collect();
+                                        format!(
+                                            "{} ({} entries of {} bytes{})",
+                                            tensors.join("+"),
+                                            part.per_page,
+                                            part.entry_bytes,
+                                            if part.scaled { ", E4M3" } else { "" }
+                                        )
+                                    })
+                                    .collect();
+                                format!("page of {} bytes: {}", page.bytes, parts.join(", "))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let positions = ranks
+                    .values()
+                    .next()
+                    .and_then(|rank| described(rank, block.class))
+                    .map_or(0, |class| class.positions);
+                format!(
+                    "class {} of {positions} positions a block, {}",
+                    block.class,
+                    pages.join("; ")
+                )
+            })
+            .collect();
+        format!("{} ranks, {}", ranks.len(), classes.join(" | "))
     };
-    if axes(want) != axes(part) {
+    format!(
+        "the lender's layout: {}; the importer's layout: {}",
+        side(source),
+        side(destination)
+    )
+}
+
+/// The retained storage a span's region names.
+fn stored(region: &Region) -> Option<storage::Key> {
+    match region {
+        Region::Tensor { key, .. } => Some(*key),
+        Region::Remote { region, .. } => stored(region),
+        _ => None,
+    }
+}
+
+/// Which side of the handoff an epoch states.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Lent,
+    Imported,
+}
+
+/// The ranks of one side as the source or target epoch of the handoff's copy manifest: per
+/// rank, in part order, its GPU and a storage for each part of each page of each class's
+/// blocks, an appended class's holding the entries of the request's positions below `top`.
+fn epoch(
+    ranks: &BTreeMap<u32, Rank>,
+    blocks: &[Blocks<'_>],
+    side: Side,
+    top: u32,
+) -> Result<Epoch, String> {
+    let mut stated = Vec::with_capacity(ranks.len());
+    for (&part, rank) in ranks {
+        let field = rank.sole_field()?;
+        let runs = RunIndex::new(&rank.runs);
+        let gpu = rank
+            .runs
+            .iter()
+            .find_map(|run| match run.location {
+                Location::Device { gpu } => Some(gpu),
+                Location::Host { .. } => None,
+            })
+            .ok_or_else(|| format!("rank {part} holds its arena on no GPU"))?;
+        let located = Located {
+            field,
+            runs: &runs,
+            endpoint: rank.endpoint.as_deref(),
+            side,
+        };
+
+        let mut storages = Vec::new();
+        for class_blocks in blocks {
+            let class = class_blocks.class;
+            let description = described(rank, class)
+                .ok_or_else(|| format!("rank {part} describes no page of class {class}"))?;
+            let held = match side {
+                Side::Lent => &class_blocks.lent,
+                Side::Imported => &class_blocks.imported,
+            };
+            for (index, page) in description.pages.iter().enumerate() {
+                for (number, layout) in page.parts.iter().enumerate() {
+                    let scales = description
+                        .scales
+                        .iter()
+                        .find(|plane| plane.part as usize == number);
+                    // The pieces of the part in each block's page, and its scale.
+                    let mut pieces = Vec::with_capacity(held.len());
+                    let mut page_scales = Vec::new();
+                    for (position, pages) in held {
+                        let (_, at, bytes) = pages.get(index).ok_or_else(|| {
+                            format!(
+                                "a block of class {class} at {position} of {} pages, where rank \
+                                 {part} describes {}",
+                                pages.len(),
+                                description.pages.len()
+                            )
+                        })?;
+                        if *bytes != page.bytes {
+                            return Err(format!(
+                                "a page of {bytes} bytes, where rank {part} describes {}",
+                                page.bytes
+                            ));
+                        }
+                        let length = layout.per_page * layout.entry_bytes;
+                        pieces.push(located.pieces(at + layout.offset, length)?);
+                        if layout.scaled {
+                            let plane = scales.ok_or_else(|| {
+                                format!(
+                                    "rank {part} states no scale plane of part {number} of \
+                                     class {class}"
+                                )
+                            })?;
+                            // The plane holds one F32 per index of its alignment: the page's
+                            // layer page at `at + plane.offset` is index `(at + offset) / align`.
+                            page_scales.push(Piece {
+                                key: plane.key,
+                                offset: 4 * ((at + plane.offset) / plane.align.max(1)),
+                                bytes: 4,
+                                binding: located.binding(plane.location),
+                            });
+                        }
+                    }
+                    // A rank's own part names its tensors by the rank and the group: only the
+                    // rank of the same part of a group of as many ranks holds them.
+                    let owner = match layout.local {
+                        true => format!("#{part}/{}", ranks.len()),
+                        false => String::new(),
+                    };
+                    if description.appended() {
+                        let positions = (description.positions, top);
+                        storages.push(appended(
+                            layout,
+                            held,
+                            (&pieces, &page_scales),
+                            positions,
+                            &owner,
+                        )?);
+                    } else {
+                        // An overwritten class's block is one state: a storage of one entry,
+                        // its logical tensors named apart by the block's position.
+                        for (block, position) in held.keys().enumerate() {
+                            let one = Held {
+                                extent: 1,
+                                first: 0,
+                                entries: 1,
+                                pages: &pieces[block..=block],
+                                scales: page_scales.get(block..=block).unwrap_or(&[]),
+                            };
+                            storages.push(
+                                layout
+                                    .storage(one, &format!("@{position}{owner}"))
+                                    .map_err(|error| error.to_string())?,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        stated.push(ManifestRank {
+            gpu: Some(gpu),
+            storages,
+        });
+    }
+    Ok(Epoch { ranks: stated })
+}
+
+/// The storage of an appended class's part over its consecutive blocks `held`, whose pages'
+/// pieces and scales are `pieces` and `scales`, a block holding `positions` request positions:
+/// the entries of the positions below `top`, entry `e` holding positions `e · every` to
+/// `(e + 1) · every` where `every = positions / per_page`. A last block that `top` ends inside
+/// holds fewer entries than its pages: its pages past them take no part, and an E4M3 page's
+/// scale ranges over its held entries alone. `instance` follows every tensor's name.
+fn appended(
+    layout: &Part,
+    held: &BTreeMap<u32, &[NamedPage]>,
+    (pieces, scales): (&[Vec<Piece>], &[Piece]),
+    (positions, top): (u64, u32),
+    instance: &str,
+) -> Result<Storage, String> {
+    let (Some(&first), Some(&last)) = (held.keys().next(), held.keys().next_back()) else {
+        return Err("an appended class's import of no block".into());
+    };
+    if u64::from(last - first) + 1 != held.len() as u64 {
         return Err(format!(
-            "axes (index, extent, element bytes) {:?} and {:?}",
-            axes(part),
-            axes(want)
+            "the blocks of an appended class at {first} to {last} are not consecutive"
         ));
     }
-    Ok(())
-}
-
-/// The spans of one destination part `want` of the page at byte `page` of `target`'s part of the
-/// region, from the source ranks' same part of the lent page, `parts`.
-fn copy_part(
-    parts: &[Held<'_, '_>],
-    (target, page, want): (&Holder<'_>, u64, &PagePart),
-    transport: Transport,
-    placed: &mut Vec<Span>,
-) -> Result<(), String> {
-    if want.scaled {
-        return Err(
-            "an FP8 part's scale lies outside its page's bytes, which no copy of the page carries"
-                .to_owned(),
-        );
+    if layout.per_page == 0 || positions == 0 || !positions.is_multiple_of(layout.per_page) {
+        return Err(format!(
+            "a block of {positions} positions in pages of {} entries",
+            layout.per_page
+        ));
     }
-    let destination_row = want.row_bytes();
-
-    // Where each range begins in a destination row.
-    let mut within = 0;
-    for (axis, range) in want.ranges.iter().enumerate() {
-        let end = range.start + range.count;
-        let mut entry = range.start;
-        while entry < end {
-            let (held, from) = holder_of(parts, target, axis, entry).ok_or_else(|| {
-                format!(
-                    "no rank of the lender holds entry {entry} of axis {axis} (of {}) that rank {} \
-                     holds",
-                    range.extent, target.part
-                )
-            })?;
-            let last = end.min(from.start + from.count);
-            let bytes = (last - entry) * range.element;
-            let source_row = held.part.row_bytes();
-            let source_within: u64 = held.part.ranges[..axis].iter().map(AxisRange::bytes).sum();
-            let source =
-                held.page + held.part.offset + source_within + (entry - from.start) * range.element;
-            let destination = page + want.offset + within + (entry - range.start) * range.element;
-
-            // A stretch that is every row's whole on both sides is one plain copy of the part.
-            let copy = if want.rows == 1 || (bytes == source_row && bytes == destination_row) {
-                Copy {
-                    source,
-                    destination,
-                    bytes: bytes * want.rows,
-                    rows: 1,
-                    source_pitch: 0,
-                    destination_pitch: 0,
-                }
-            } else {
-                Copy {
-                    source,
-                    destination,
-                    bytes,
-                    rows: want.rows,
-                    source_pitch: source_row,
-                    destination_pitch: destination_row,
-                }
-            };
-            place(held.holder, target, copy, transport, placed)?;
-            entry = last;
-        }
-        within += range.bytes();
+    let every = positions / layout.per_page;
+    let first = u64::from(first) * layout.per_page;
+    // The entries below `top`, of those the blocks hold.
+    let below = u64::from(top).div_ceil(every);
+    let entries = (held.len() as u64 * layout.per_page).min(below.saturating_sub(first));
+    if entries == 0 {
+        return Err(format!(
+            "the blocks from entry {first} hold no position below the import's top {top}"
+        ));
     }
-    Ok(())
+    let pages = entries.div_ceil(layout.per_page) as usize;
+    let one = Held {
+        extent: ENTRIES,
+        first,
+        entries,
+        pages: &pieces[..pages],
+        scales: scales.get(..pages).unwrap_or(&[]),
+    };
+    layout
+        .storage(one, instance)
+        .map_err(|error| error.to_string())
 }
 
-/// The source rank whose part holds entry `entry` of the `axis`-th axis, with its range of the
-/// axis: of several that hold it, one on the destination's host before one of another, then the
-/// rank of the destination's part, then the first by part.
-fn holder_of<'p, 'a, 'b>(
-    parts: &'p [Held<'a, 'b>],
-    target: &Holder<'_>,
-    axis: usize,
-    entry: u64,
-) -> Option<(&'p Held<'a, 'b>, &'b AxisRange)> {
-    parts
-        .iter()
-        .filter_map(|held| {
-            let range = held.part.ranges.get(axis)?;
-            (range.start <= entry && entry < range.start + range.count).then_some((held, range))
-        })
-        .min_by_key(|(held, _)| {
-            (
-                held.holder.rank.endpoint != target.rank.endpoint,
-                held.holder.part != target.part,
-                held.holder.part,
-            )
-        })
+/// Where one rank of a side holds its part of a region: the field its runs hold, its runs, and
+/// the host of its Storage Server (`None` for this one).
+struct Located<'a> {
+    field: &'a str,
+    runs: &'a RunIndex<'a>,
+    endpoint: Option<&'a str>,
+    side: Side,
 }
 
-/// Places `copy` from `from`'s part of the region into `to`'s in the storages their runs hold,
-/// pushing its spans to `placed`, each end of another host reached over `transport`: rows that
-/// lie whole in one run on both sides are one span, and a row that crosses the end of a run on a
-/// side is copied piece by piece, a piece in each run.
-fn place(
-    from: &Holder<'_>,
-    to: &Holder<'_>,
-    copy: Copy,
-    transport: Transport,
-    placed: &mut Vec<Span>,
-) -> Result<(), String> {
-    let Copy {
-        source,
-        destination,
-        bytes,
-        rows,
-        source_pitch,
-        destination_pitch,
-    } = copy;
-    let mut push = |(read, source_offset): (Region, u64),
-                    (write, destination_offset): (Region, u64),
-                    bytes: u64,
-                    rows: u64| {
-        let pitched = rows > 1;
-        placed.push(Span {
-            source: handoff::region_at(from.rank.endpoint.as_deref(), read, transport),
-            source_offset,
-            destination: handoff::region_at(to.rank.endpoint.as_deref(), write, transport),
-            destination_offset,
-            bytes,
-            rows,
-            source_pitch: if pitched { source_pitch } else { 0 },
-            destination_pitch: if pitched { destination_pitch } else { 0 },
-        });
-    };
-    // The rows from one whose `bytes` all lie in a run that has `left` bytes from its first.
-    let fitting = |left: u64, pitch: u64| match (left >= bytes, pitch) {
-        (false, _) => 0,
-        (true, 0) => u64::MAX,
-        (true, pitch) => (left - bytes) / pitch + 1,
-    };
-
-    let mut row = 0;
-    while row < rows {
-        let (read, read_left) = from.runs.byte_at(from.field, source + row * source_pitch)?;
-        let (write, write_left) = to
-            .runs
-            .byte_at(to.field, destination + row * destination_pitch)?;
-        let whole = (rows - row)
-            .min(fitting(read_left, source_pitch))
-            .min(fitting(write_left, destination_pitch));
-        if whole > 0 {
-            push(read, write, bytes, whole);
-            row += whole;
-            continue;
+impl Located<'_> {
+    /// How the manifest binds storage at `location` of this rank: a lender's rank of another
+    /// host by its server, every other as local storage (an importing rank of another host is
+    /// named by its server once the copies are placed, [`spans`]).
+    fn binding(&self, location: Location) -> Binding {
+        match (self.side, self.endpoint) {
+            (Side::Lent, Some(endpoint)) => Binding::Remote {
+                endpoint: endpoint.to_owned(),
+                at: location,
+            },
+            _ => Binding::Local { at: location },
         }
+    }
 
+    /// The pieces of the `bytes` bytes from byte `start` of the rank's part of the region, each
+    /// in one run's storage.
+    fn pieces(&self, start: u64, bytes: u64) -> Result<Vec<Piece>, String> {
+        let mut pieces = Vec::new();
         let mut done = 0;
         while done < bytes {
-            let (read, read_left) = from
-                .runs
-                .byte_at(from.field, source + row * source_pitch + done)?;
-            let (write, write_left) = to
-                .runs
-                .byte_at(to.field, destination + row * destination_pitch + done)?;
-            let stretch = (bytes - done).min(read_left).min(write_left);
-            push(read, write, stretch, 1);
-            done += stretch;
+            let ((region, offset), left) = self.runs.byte_at(self.field, start + done)?;
+            let Region::Tensor {
+                key,
+                at: Some(location),
+            } = region
+            else {
+                return Err("a run of the arena names no located storage".into());
+            };
+            let length = (bytes - done).min(left);
+            pieces.push(Piece {
+                key,
+                offset,
+                bytes: length,
+                binding: self.binding(location),
+            });
+            done += length;
         }
-        row += 1;
+        Ok(pieces)
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use storage::protocol::{ArenaPage, UnitLayout, UnitRun};
+    use storage::manifest::Segment;
+    use storage::manifest::pages::EntryField;
+    use storage::manifest::region::Span as Indices;
+    use storage::protocol::{
+        ArenaPage, Link, LinkBandwidth, LinkEnd, ReadBandwidth, ScalePlane, UnitLayout, UnitRun,
+    };
     use storage::{Key, Location};
 
     use super::*;
@@ -388,11 +489,13 @@ mod tests {
     /// The bytes of one unit of a rank's part of the arena region. A rank's part is eight units
     /// in two storages (runs) of four, so a page across byte `4 * UNIT` crosses the end of a run.
     const UNIT: u64 = 1024;
-    /// The positions of an attention page, and the bytes of one key/value head of a position.
-    const POSITIONS: u64 = 4;
-    const HEAD: u64 = 16;
-    /// The key/value heads of the model's attention layers.
+    /// The key/value heads of the model's attention layers, the elements of a head, and the
+    /// bytes of a bfloat16 element.
     const HEADS: u64 = 4;
+    const HEAD_DIM: u64 = 8;
+    const BF16: u64 = 2;
+    /// The bytes of one layer's page of an attention block: its keys, then its values.
+    const LAYER: u64 = 512;
 
     fn key(side: u8, part: u32, storage: u8) -> Key {
         let mut key = [0; 32];
@@ -400,6 +503,11 @@ mod tests {
         key[1] = part as u8;
         key[2] = storage;
         Key(key)
+    }
+
+    /// The GPU of rank `part` of `side`.
+    fn gpu(side: u8, part: u32) -> Gpu {
+        [side * 16 + part as u8 + 1; 16]
     }
 
     /// Where byte `byte` of a rank's part lies: its storage and offset there, as the rank's two
@@ -411,107 +519,178 @@ mod tests {
         (key(side, part, storage), offset as usize)
     }
 
-    /// A rank of `side` describing `class`, its part on the host whose server is `endpoint`.
-    fn rank(side: u8, part: u32, endpoint: Option<&str>, class: ArenaClass) -> Rank {
+    /// The key of the scale plane of a rank's field `field` (keys 0, values 1): one plane a
+    /// field, which every layer's part of that field uses at its own offset.
+    fn plane_key(side: u8, part: u32, field: u32) -> Key {
+        key(side, part, 8 + field as u8)
+    }
+
+    /// A rank of `side` describing `classes`, its part on the host whose server is `endpoint`,
+    /// its scale planes keyed apart from its runs.
+    fn rank(side: u8, part: u32, endpoint: Option<&str>, classes: Vec<ArenaClass>) -> Rank {
         let run = |storage: u8| UnitRun {
-            field: "arena".to_owned(),
+            field: "arena/0".to_owned(),
             key: key(side, part, storage),
-            location: Location::Host { numa_node: None },
+            location: Location::Device {
+                gpu: gpu(side, part),
+            },
             first: 4 * u32::from(storage),
             count: 4,
             offset: 0,
             bytes: UNIT,
         };
+        let paged = classes
+            .into_iter()
+            .map(|mut class| {
+                for plane in &mut class.scales {
+                    plane.key = plane_key(side, part, plane.part % 2);
+                    plane.location = Location::Device {
+                        gpu: gpu(side, part),
+                    };
+                }
+                class
+            })
+            .collect();
         Rank {
             endpoint: endpoint.map(str::to_owned),
             runs: vec![run(0), run(1)],
-            layout: Some(UnitLayout {
-                columns: 1,
-                classes: Vec::new(),
-                arena: vec![class],
-            }),
+            layout: Some(UnitLayout { paged }),
         }
     }
 
-    fn range(axis: u32, extent: u64, (start, count): (u64, u64), element: u64) -> AxisRange {
-        AxisRange {
-            axis,
-            extent,
-            start,
-            count,
-            element,
-        }
+    fn whole(extent: u64) -> Vec<Segment> {
+        vec![Segment {
+            span: Indices::range(0, extent),
+            local: 0,
+        }]
     }
 
     /// The heads rank `rank` of `ranks` holds of [`HEADS`]: its block, or the one head
     /// consecutive ranks share when they outnumber the heads.
-    fn heads(rank: u32, ranks: u32) -> (u64, u64) {
+    fn heads(rank: u32, ranks: u32) -> Segment {
         let (rank, ranks) = (u64::from(rank), u64::from(ranks));
-        match ranks <= HEADS {
-            true => (rank * HEADS / ranks, HEADS / ranks),
-            false => (rank / (ranks / HEADS), 1),
-        }
+        let span = match ranks <= HEADS {
+            true => Indices::range(rank * HEADS / ranks, HEADS / ranks),
+            false => Indices::range(rank / (ranks / HEADS), 1),
+        };
+        Segment { span, local: 0 }
     }
 
-    /// An attention class of two layers on rank `rank` of `ranks`: a page a layer, its keys
-    /// then its values, each [`POSITIONS`] rows of the rank's heads, from a multiple of 256
-    /// bytes.
-    fn attention(rank: u32, ranks: u32, scaled: bool) -> ArenaClass {
-        let heads = range(0, HEADS, heads(rank, ranks), HEAD);
-        let part = |offset| PagePart {
-            offset,
-            rows: POSITIONS,
-            ranges: vec![heads],
+    /// An attention class of two layers on rank `rank` of `ranks`, in blocks of `positions`
+    /// positions, one page a block of two layer pages of [`LAYER`] bytes back to back: each
+    /// layer's keys from its first byte, then its values from byte 256, each a position's heads
+    /// of the rank; in bfloat16, or in E4M3 with a scale plane a field whose indices are layer
+    /// pages ([`LAYER`] bytes apart).
+    fn attention(rank: u32, ranks: u32, positions: u64, scaled: bool) -> ArenaClass {
+        let held = heads(rank, ranks);
+        let element = if scaled { 1 } else { BF16 };
+        let part = |layer: u64, plane: &str, offset: u64| Part {
+            offset: layer * LAYER + offset,
+            per_page: positions,
+            entry_bytes: held.span.count * HEAD_DIM * element,
+            fields: vec![EntryField {
+                tensor: format!("kv/{layer}/{plane}/0"),
+                dtype: "bfloat16".into(),
+                element: BF16,
+                offset: 0,
+                entry: vec![HEADS, HEAD_DIM],
+                dims: vec!["dim0".into(), "dim1".into()],
+                units: vec![1, 0],
+                held: vec![vec![held], whole(HEAD_DIM)],
+                strides: vec![HEAD_DIM, 1],
+            }],
             scaled,
+            local: false,
+        };
+        // Parts layer by layer, each layer's keys then values: part `2 · layer + field`.
+        let scales = match scaled {
+            true => (0..4)
+                .map(|part| ScalePlane {
+                    part,
+                    key: Key([0; 32]),
+                    location: Location::Host { numa_node: None },
+                    offset: u64::from(part / 2) * LAYER,
+                    align: LAYER,
+                })
+                .collect(),
+            false => Vec::new(),
         };
         ArenaClass {
             class: 0,
-            pages: vec![
-                ArenaPage {
-                    bytes: 512,
-                    parts: vec![part(0), part(256)],
-                };
-                2
-            ],
+            // A position an entry.
+            positions,
+            pages: vec![ArenaPage {
+                bytes: 2 * LAYER,
+                parts: (0..2)
+                    .flat_map(|layer| [part(layer, "keys", 0), part(layer, "values", 256)])
+                    .collect(),
+            }],
+            scales,
         }
     }
 
-    /// A gated delta network's class of one layer on rank `rank` of `ranks`: its convolution
-    /// window, three inputs of the rank's query, key and value channels, then its matrices, one
-    /// row of its value heads.
+    /// A gated delta network's class of two layers on rank `rank` of `ranks`, one page a block:
+    /// each layer's convolution window (three rows of the rank's query, key and value channels
+    /// side by side), then its matrices (the rank's value heads), the layers 256 bytes apart.
     fn recurrent(rank: u32, ranks: u32) -> ArenaClass {
         let share = |extent: u64| {
             let each = extent / u64::from(ranks);
-            (u64::from(rank) * each, each)
+            Segment {
+                span: Indices::range(u64::from(rank) * each, each),
+                local: 0,
+            }
         };
-        let window = PagePart {
-            offset: 0,
-            rows: 3,
-            ranges: vec![
-                range(0, 8, share(8), 2),
-                range(1, 8, share(8), 2),
-                range(2, 16, share(16), 2),
-            ],
-            scaled: false,
-        };
-        let matrices = PagePart {
-            offset: 0,
-            rows: 1,
-            ranges: vec![range(0, 4, share(4), 64)],
-            scaled: false,
-        };
+        let row: u64 = (8 + 8 + 16) / u64::from(ranks);
+        let mut parts = Vec::new();
+        for layer in 0..2_u64 {
+            let mut within = 0;
+            let window = [8, 8, 16]
+                .into_iter()
+                .enumerate()
+                .map(|(index, extent)| {
+                    let slice = share(extent);
+                    let field = EntryField {
+                        tensor: format!("gdn/{layer}/conv/{index}"),
+                        dtype: "bfloat16".into(),
+                        element: BF16,
+                        offset: within * BF16,
+                        entry: vec![3, extent],
+                        dims: vec!["dim0".into(), "dim1".into()],
+                        units: vec![0, 1],
+                        held: vec![whole(3), vec![slice]],
+                        strides: vec![row, 1],
+                    };
+                    within += slice.span.count;
+                    field
+                })
+                .collect();
+            let matrices = EntryField {
+                tensor: format!("gdn/{layer}/matrix/0"),
+                dtype: "bfloat16".into(),
+                element: BF16,
+                offset: 0,
+                entry: vec![4, 32],
+                dims: vec!["dim0".into(), "dim1".into()],
+                units: vec![1, 0],
+                held: vec![vec![share(4)], whole(32)],
+                strides: vec![32, 1],
+            };
+            let state = |offset: u64, fields: Vec<EntryField>, entry_bytes| Part {
+                offset: layer * 512 + offset,
+                per_page: 1,
+                entry_bytes,
+                fields,
+                scaled: false,
+                local: false,
+            };
+            parts.push(state(0, window, 3 * row * BF16));
+            parts.push(state(256, vec![matrices], 4 / u64::from(ranks) * 32 * BF16));
+        }
         ArenaClass {
             class: 1,
-            pages: vec![
-                ArenaPage {
-                    bytes: 256,
-                    parts: vec![window],
-                },
-                ArenaPage {
-                    bytes: 256,
-                    parts: vec![matrices],
-                },
-            ],
+            positions: 0,
+            pages: vec![ArenaPage { bytes: 1024, parts }],
+            scales: Vec::new(),
         }
     }
 
@@ -520,34 +699,104 @@ mod tests {
 
     fn memory(side: u8, ranks: u32) -> Memory {
         (0..ranks)
-            .flat_map(|part| (0..2).map(move |storage| key(side, part, storage)))
+            .flat_map(|part| [0, 1, 8, 9].map(|storage| key(side, part, storage)))
             .map(|key| (key, vec![0; (4 * UNIT) as usize]))
             .collect()
     }
 
-    /// Byte `byte` of entry `entry` of axis `axis` of row `row` of part `part` of a block's page
-    /// `page`: the logical content every layout holds a part of.
-    fn content(page: usize, part: usize, row: u64, axis: u32, entry: u64, byte: u64) -> u8 {
-        (page as u64 * 67 + part as u64 * 41 + row * 29 + u64::from(axis) * 13 + entry * 7 + byte)
-            as u8
+    /// Byte `byte` of logical element `index` of tensor `tensor`: the content every layout
+    /// holds a part of.
+    fn content(tensor: &str, index: &[u64], byte: u64) -> u8 {
+        let mut value = tensor
+            .bytes()
+            .fold(17_u64, |hash, byte| hash.wrapping_mul(31) ^ u64::from(byte));
+        for coordinate in index {
+            value = value.wrapping_mul(1_000_003).wrapping_add(coordinate + 1);
+        }
+        (value.wrapping_mul(7).wrapping_add(byte) % 251) as u8
     }
 
-    /// Writes a block's pages at `pages` (offsets in every rank's part) as ranks laid out as
-    /// `classes` hold them.
-    fn write(memory: &mut Memory, side: u8, classes: &[ArenaClass], pages: &[u64]) {
+    /// Writes a class's blocks, `pages[b]` the offset (in every rank's part) of block `b`'s
+    /// pages, at `positions[b]`, as ranks laid out as `classes` hold them, an appended class's
+    /// entries of the request positions below `top` alone; an E4M3 page's scale in its plane, a
+    /// byte pattern of the page's.
+    fn write(
+        memory: &mut Memory,
+        side: u8,
+        classes: &[ArenaClass],
+        (positions, pages): (&[u32], &[Vec<u64>]),
+        top: u32,
+    ) {
         for (part, class) in classes.iter().enumerate() {
-            for (index, (page, at)) in class.pages.iter().zip(pages).enumerate() {
-                for (number, held) in page.parts.iter().enumerate() {
-                    let mut byte = at + held.offset;
-                    for row in 0..held.rows {
-                        for range in &held.ranges {
-                            for entry in range.start..range.start + range.count {
-                                for within in 0..range.element {
-                                    let (key, offset) = address(side, part as u32, byte);
-                                    memory.get_mut(&key).unwrap()[offset] =
-                                        content(index, number, row, range.axis, entry, within);
-                                    byte += 1;
+            let part = part as u32;
+            for (position, at) in positions.iter().zip(pages) {
+                for (index, page) in class.pages.iter().enumerate() {
+                    for (number, layout) in page.parts.iter().enumerate() {
+                        let instance = match class.appended() {
+                            true => String::new(),
+                            false => format!("@{position}"),
+                        };
+                        let first = match class.appended() {
+                            true => u64::from(*position) * layout.per_page,
+                            false => 0,
+                        };
+                        for entry in 0..layout.per_page {
+                            let every = class.positions / layout.per_page.max(1);
+                            if class.appended() && (first + entry) * every >= u64::from(top) {
+                                continue;
+                            }
+                            for field in &layout.fields {
+                                let tensor = format!("{}{instance}", field.tensor);
+                                let element = if layout.scaled { 1 } else { field.element };
+                                let local = field.local();
+                                let count: u64 = local.iter().product();
+                                for flat in 0..count {
+                                    // The local index, row-major, and its logical index.
+                                    let mut rest = flat;
+                                    let mut index_of = vec![0; local.len()];
+                                    for dim in (0..local.len()).rev() {
+                                        index_of[dim] = rest % local[dim];
+                                        rest /= local[dim];
+                                    }
+                                    let mut logical = vec![first + entry];
+                                    for (dim, at) in index_of.iter().enumerate() {
+                                        logical.push(field.held[dim][0].span.index(*at));
+                                    }
+                                    let within: u64 = index_of
+                                        .iter()
+                                        .zip(&field.strides)
+                                        .map(|(at, stride)| at * stride)
+                                        .sum();
+                                    let base = at[index]
+                                        + layout.offset
+                                        + entry * layout.entry_bytes
+                                        + field.offset
+                                        + within * element;
+                                    for byte in 0..element {
+                                        let (key, offset) = address(side, part, base + byte);
+                                        memory.get_mut(&key).unwrap()[offset] =
+                                            content(&tensor, &logical, byte);
+                                    }
                                 }
+                            }
+                        }
+                        if layout.scaled {
+                            let plane = class
+                                .scales
+                                .iter()
+                                .find(|plane| plane.part as usize == number)
+                                .unwrap();
+                            let offset = (4 * ((at[index] + plane.offset) / plane.align)) as usize;
+                            let tensor = &layout.fields[0].tensor;
+                            let page_number = first / layout.per_page;
+                            for byte in 0..4 {
+                                memory
+                                    .get_mut(&plane_key(side, part, plane.part % 2))
+                                    .unwrap()[offset + byte] = content(
+                                    tensor,
+                                    &[page_number, u64::from(u32::MAX)],
+                                    byte as u64,
+                                );
                             }
                         }
                     }
@@ -584,47 +833,130 @@ mod tests {
             .map(|(part, class)| {
                 (
                     part as u32,
-                    rank(side, part as u32, endpoint, class.clone()),
+                    rank(side, part as u32, endpoint, vec![class.clone()]),
                 )
             })
             .collect()
     }
 
-    /// Named pages of the arena region at `offsets`, each of `bytes`.
-    fn named(offsets: &[u64], bytes: u64) -> Vec<NamedPage> {
+    /// The blocks at `positions` of `class`'s pages at `offsets` (one offset a page of a block),
+    /// each page of `bytes`.
+    fn named(offsets: &[Vec<u64>], bytes: u64) -> Vec<Vec<NamedPage>> {
         offsets
             .iter()
-            .map(|offset| ("kv".to_owned(), *offset, bytes))
+            .map(|pages| {
+                pages
+                    .iter()
+                    .map(|offset| ("kv".to_owned(), *offset, bytes))
+                    .collect()
+            })
             .collect()
     }
 
-    /// Lends a block laid out as `from` at `lent` into one laid out as `to` at `imported`, and
-    /// compares what the copies wrote with the block written directly in the destination's
-    /// layout. Returns the spans.
-    fn transfer(
-        from: &[ArenaClass],
-        to: &[ArenaClass],
-        (lent, imported): (&[u64], &[u64]),
-    ) -> Vec<Span> {
-        let class = to[0].class;
-        let bytes = to[0].pages[0].bytes;
-        let mut source = memory(1, from.len() as u32);
-        write(&mut source, 1, from, lent);
+    /// One class's blocks of a handoff: the lent blocks at `lent` (positions and page offsets)
+    /// and the imported ones at `imported`.
+    type Placed<'a> = (&'a [u32], &'a [Vec<u64>]);
 
-        let (lent, imported) = (named(lent, bytes), named(imported, bytes));
-        let placed = spans(
+    /// The importing host's calibration: every link of its GPUs among themselves (a copy within
+    /// a GPU over the link from it to itself), and READs from another host into each.
+    struct Measured {
+        links: Vec<LinkBandwidth>,
+        reads: Vec<ReadBandwidth>,
+    }
+
+    impl Measured {
+        fn of(ranks: u32) -> Self {
+            let gpus: Vec<Gpu> = (0..ranks).map(|part| gpu(2, part)).collect();
+            let links = gpus
+                .iter()
+                .flat_map(|source| {
+                    gpus.iter().map(move |destination| LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Device { gpu: *source },
+                            destination: LinkEnd::Device { gpu: *destination },
+                        },
+                        bytes_per_second: if source == destination {
+                            2_000_000_000_000
+                        } else {
+                            600_000_000_000
+                        },
+                    })
+                })
+                .collect();
+            let reads = gpus
+                .iter()
+                .map(|gpu| ReadBandwidth {
+                    destination: LinkEnd::Device { gpu: *gpu },
+                    bytes_per_second: 40_000_000_000,
+                })
+                .collect();
+            Self { links, reads }
+        }
+
+        fn calibration(&self) -> Calibration<'_> {
+            Calibration {
+                links: &self.links,
+                ends: &[],
+                reads: &self.reads,
+                task_ns: 10_000,
+            }
+        }
+    }
+
+    /// The spans of the handoff of class `class`'s `lent` blocks laid out as `from` (ranks of
+    /// another host) into its `imported` blocks laid out as `to` (this host's), of the request
+    /// positions below `top`.
+    fn plan(
+        (from, to): (&[ArenaClass], &[ArenaClass]),
+        (lent, imported): (Placed<'_>, Placed<'_>),
+        top: u32,
+    ) -> Result<Vec<Span>, String> {
+        let (lent_pages, imported_pages) = (
+            named(lent.1, from[0].pages[0].bytes),
+            named(imported.1, to[0].pages[0].bytes),
+        );
+        let blocks = Blocks {
+            class: to[0].class,
+            lent: lent
+                .0
+                .iter()
+                .zip(&lent_pages)
+                .map(|(position, pages)| (*position, pages.as_slice()))
+                .collect(),
+            imported: imported
+                .0
+                .iter()
+                .zip(&imported_pages)
+                .map(|(position, pages)| (*position, pages.as_slice()))
+                .collect(),
+        };
+        let measured = Measured::of(to.len() as u32);
+        spans(
             &side(1, Some("lender:1"), from),
             &side(2, None, to),
-            &[(class, &lent, &imported)],
-            Transport::Nixl,
+            &[blocks],
+            (top, Transport::Nixl),
+            measured.calibration(),
         )
-        .unwrap();
+    }
+
+    /// Lends blocks laid out as `from` into blocks laid out as `to`, of the request positions
+    /// below `top`, and compares what the copies wrote with those positions written directly in
+    /// the destination's layout. The lender's blocks hold every entry of theirs, so a position
+    /// the import does not bring is one it must not write. Returns the spans.
+    fn transfer_through(
+        (from, to): (&[ArenaClass], &[ArenaClass]),
+        (lent, imported): (Placed<'_>, Placed<'_>),
+        top: u32,
+    ) -> Vec<Span> {
+        let mut source = memory(1, from.len() as u32);
+        write(&mut source, 1, from, lent, u32::MAX);
+        let placed = plan((from, to), (lent, imported), top).unwrap();
 
         let mut copied = memory(2, to.len() as u32);
         run(&placed, &source, &mut copied);
         let mut expected = memory(2, to.len() as u32);
-        let at: Vec<u64> = imported.iter().map(|(_, offset, _)| *offset).collect();
-        write(&mut expected, 2, to, &at);
+        write(&mut expected, 2, to, imported, top);
         assert_eq!(
             copied,
             expected,
@@ -635,9 +967,20 @@ mod tests {
         placed
     }
 
-    fn attention_ranks(ranks: u32) -> Vec<ArenaClass> {
+    /// [`transfer_through`] of every position the imported blocks hold.
+    fn transfer(
+        (from, to): (&[ArenaClass], &[ArenaClass]),
+        (lent, imported): (Placed<'_>, Placed<'_>),
+    ) -> Vec<Span> {
+        let blocks = imported.0.last().map_or(0, |last| u64::from(*last) + 1);
+        let top = u32::try_from(blocks * to[0].positions).unwrap_or(u32::MAX);
+        let top = if to[0].appended() { top } else { u32::MAX };
+        transfer_through((from, to), (lent, imported), top)
+    }
+
+    fn attention_ranks(ranks: u32, positions: u64, scaled: bool) -> Vec<ArenaClass> {
         (0..ranks)
-            .map(|rank| attention(rank, ranks, false))
+            .map(|rank| attention(rank, ranks, positions, scaled))
             .collect()
     }
 
@@ -645,94 +988,97 @@ mod tests {
         (0..ranks).map(|rank| recurrent(rank, ranks)).collect()
     }
 
-    /// An attention page of one rank's every head splits over two ranks' halves of them, and two
-    /// ranks' halves gather into one rank's page: each destination row takes its heads from the
-    /// rank that holds them, a pitched copy of every position.
-    #[test]
-    fn attention_pages_reshard_their_heads_between_one_rank_and_two() {
-        let pages: (&[u64], &[u64]) = (&[0, 512], &[1024, 2048]);
-
-        let split = transfer(&attention_ranks(1), &attention_ranks(2), pages);
-        assert!(split.iter().all(|span| span.rows == POSITIONS));
-
-        let gathered = transfer(&attention_ranks(2), &attention_ranks(1), pages);
-        assert!(gathered.iter().all(|span| span.rows == POSITIONS));
+    /// Blocks at positions `0..offsets.len()`, block `b`'s one page at `offsets[b]`.
+    fn blocks(offsets: &[u64]) -> (Vec<u32>, Vec<Vec<u64>>) {
+        (
+            (0..offsets.len() as u32).collect(),
+            offsets.iter().map(|offset| vec![*offset]).collect(),
+        )
     }
 
-    /// Two heads held by four ranks, each head by two of them: a destination rank reads each head
-    /// from one rank that holds it, the rank of its own part when that one does, so equal
-    /// layouts copy each rank's whole page from the rank of its part.
+    /// An attention page of one rank's every head splits over two ranks' halves of them, and two
+    /// ranks' halves gather into one rank's page: each destination position's heads come from
+    /// the rank that holds them, a pitched copy of every position.
     #[test]
-    fn replicated_heads_are_read_from_one_rank_that_holds_them() {
-        let two = |rank, ranks| {
-            let mut class = attention(rank, ranks, false);
+    fn attention_pages_reshard_their_heads_between_one_rank_and_two() {
+        let (lent, imported) = (blocks(&[0, 1024]), blocks(&[2048, 3072]));
+        let pages = (
+            (&lent.0[..], &lent.1[..]),
+            (&imported.0[..], &imported.1[..]),
+        );
+
+        let split = transfer(
+            (&attention_ranks(1, 4, false), &attention_ranks(2, 4, false)),
+            pages,
+        );
+        assert!(split.iter().all(|span| span.rows > 1));
+        transfer(
+            (&attention_ranks(2, 4, false), &attention_ranks(1, 4, false)),
+            pages,
+        );
+    }
+
+    /// Two heads held by four ranks, each head by two of them, gather into one rank's page and
+    /// split back: a destination's heads are read from ranks that hold them.
+    #[test]
+    fn replicated_heads_are_read_from_ranks_that_hold_them() {
+        let two_heads = |rank: u32, ranks: u32| {
+            let mut class = attention(rank, ranks, 4, false);
             for page in &mut class.pages {
                 for part in &mut page.parts {
-                    let (start, count) = match ranks {
-                        4 => (u64::from(rank) / 2, 1),
-                        _ => (0, 2),
+                    let span = match ranks {
+                        4 => Indices::range(u64::from(rank) / 2, 1),
+                        _ => Indices::range(0, 2),
                     };
-                    part.ranges = vec![range(0, 2, (start, count), HEAD)];
+                    part.entry_bytes = span.count * HEAD_DIM * BF16;
+                    part.fields[0].entry = vec![2, HEAD_DIM];
+                    part.fields[0].held[0] = vec![Segment { span, local: 0 }];
                 }
             }
             class
         };
-        let four: Vec<ArenaClass> = (0..4).map(|rank| two(rank, 4)).collect();
-        let one = vec![two(0, 1)];
-        let pages: (&[u64], &[u64]) = (&[0, 512], &[1024, 2048]);
-
-        let gathered = transfer(&four, &one, pages);
-        // Head 0 from part 0 (the destination's own), head 1 from part 2 (the first of its two).
-        let parts: Vec<u8> = gathered
-            .iter()
-            .map(|span| match &span.source {
-                Region::Remote { region, .. } => match region.as_ref() {
-                    Region::Tensor { key, .. } => key.0[1],
-                    _ => unreachable!(),
-                },
-                _ => unreachable!(),
-            })
-            .collect();
-        assert!(parts.iter().all(|part| *part == 0 || *part == 2));
-        assert!(parts.contains(&0) && parts.contains(&2));
-
-        transfer(&one, &four, pages);
-        let same = transfer(&four, &four, pages);
-        assert!(same.iter().all(|span| {
-            let Region::Remote { region, .. } = &span.source else {
-                unreachable!()
-            };
-            let (Region::Tensor { key: read, .. }, Region::Tensor { key: write, .. }) =
-                (region.as_ref(), &span.destination)
-            else {
-                unreachable!()
-            };
-            read.0[1] == write.0[1] && span.rows == 1
-        }));
+        let four: Vec<ArenaClass> = (0..4).map(|rank| two_heads(rank, 4)).collect();
+        let one = vec![two_heads(0, 1)];
+        let (lent, imported) = (blocks(&[0, 1024]), blocks(&[2048, 3072]));
+        let pages = (
+            (&lent.0[..], &lent.1[..]),
+            (&imported.0[..], &imported.1[..]),
+        );
+        transfer((&four, &one), pages);
+        transfer((&one, &four), pages);
+        transfer((&four, &four), pages);
     }
 
-    /// A convolution window's row concatenates the rank's query, key and value channels, three
-    /// axes: each is resharded on its own between one rank and two, and the matrices by their
-    /// heads.
+    /// A convolution window's row holds the rank's query, key and value channels side by side,
+    /// three logical tensors: each is resharded on its own between one rank and two, the
+    /// matrices by their heads, and a live state apart from a checkpoint.
     #[test]
     fn a_window_of_three_slices_reshards_each_slice_on_its_own() {
-        let pages: (&[u64], &[u64]) = (&[0, 256], &[1024, 1280]);
-        transfer(&recurrent_ranks(1), &recurrent_ranks(2), pages);
-        transfer(&recurrent_ranks(2), &recurrent_ranks(1), pages);
-        transfer(&recurrent_ranks(2), &recurrent_ranks(2), pages);
+        let lent = (vec![0, 3], vec![vec![0], vec![1024]]);
+        let imported = (vec![0, 3], vec![vec![2048], vec![3072]]);
+        let pages = (
+            (&lent.0[..], &lent.1[..]),
+            (&imported.0[..], &imported.1[..]),
+        );
+        transfer((&recurrent_ranks(1), &recurrent_ranks(2)), pages);
+        transfer((&recurrent_ranks(2), &recurrent_ranks(1)), pages);
+        transfer((&recurrent_ranks(2), &recurrent_ranks(2)), pages);
     }
 
     /// A page across the end of a run of its rank's units continues in the next run's storage:
-    /// its rows are copied into each, whichever side the page crosses on.
+    /// its bytes are copied into each, whichever side the page crosses on.
     #[test]
     fn a_page_across_the_end_of_a_run_is_copied_into_each_run() {
-        // Byte 4 · UNIT is where the second run begins: the source's fourth row of keys, and the
-        // destination window's second row, lie across it.
-        let across = 4 * UNIT - 200;
+        // Byte 4 · UNIT is where the second run begins.
+        let lent = blocks(&[4 * UNIT - 200, 0]);
+        let imported = blocks(&[2048, 4 * UNIT - 100]);
+        let pages = (
+            (&lent.0[..], &lent.1[..]),
+            (&imported.0[..], &imported.1[..]),
+        );
         let placed = transfer(
-            &attention_ranks(1),
-            &attention_ranks(2),
-            (&[across, 0], &[2048, 1024]),
+            (&attention_ranks(1, 4, false), &attention_ranks(2, 4, false)),
+            pages,
         );
         let storages: std::collections::BTreeSet<u8> = placed
             .iter()
@@ -745,67 +1091,173 @@ mod tests {
             })
             .collect();
         assert_eq!(storages.len(), 2);
+    }
 
+    /// Equal layouts copy each part whole, and consecutive bytes join: one rank's two
+    /// consecutive blocks of adjacent pages are one copy.
+    #[test]
+    fn equal_layouts_copy_whole_parts_and_join_consecutive_ones() {
+        let (lent, imported) = (blocks(&[0, 1024]), blocks(&[2048, 3072]));
+        let pages = (
+            (&lent.0[..], &lent.1[..]),
+            (&imported.0[..], &imported.1[..]),
+        );
+        let one = transfer(
+            (&attention_ranks(1, 4, false), &attention_ranks(1, 4, false)),
+            pages,
+        );
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].bytes, one[0].rows), (2048, 1));
+    }
+
+    /// Blocks of 4 positions become blocks of 2 and blocks of 2 become blocks of 4, with heads
+    /// resharded alike: the importer's blocks hold the lender's positions, a last block past the
+    /// request's positions holding none there.
+    #[test]
+    fn blocks_of_one_page_size_become_blocks_of_another() {
+        // Two lent blocks of 4 positions: 8 positions, four imported blocks of 2.
+        let lent = blocks(&[0, 1024]);
+        let imported = blocks(&[2048, 3072, 4096, 5120]);
+        let pages = (
+            (&lent.0[..], &lent.1[..]),
+            (&imported.0[..], &imported.1[..]),
+        );
         transfer(
-            &recurrent_ranks(2),
-            &recurrent_ranks(1),
-            (&[1024, 1280], &[4 * UNIT - 100, 0]),
+            (&attention_ranks(2, 4, false), &attention_ranks(1, 2, false)),
+            pages,
+        );
+
+        // Three lent blocks of 2 positions, the request's six, into two imported blocks of 4:
+        // the second's last two positions are not written.
+        let lent = blocks(&[0, 1024, 2048]);
+        let imported = blocks(&[4096, 5120]);
+        transfer_through(
+            (&attention_ranks(1, 2, false), &attention_ranks(2, 4, false)),
+            ((&lent.0, &lent.1), (&imported.0, &imported.1)),
+            6,
         );
     }
 
-    /// Equal layouts copy each part whole, one plain copy, and parts and pages that follow one
-    /// another join: one rank's two consecutive pages of two adjacent parts are one copy, and
-    /// two ranks' parts apart from one another one copy each.
+    /// An import brings the request's positions below its top alone: a last block it ends inside
+    /// keeps its entries past the top unwritten, however many the lender's block holds, between
+    /// equal layouts and between resharded ones.
     #[test]
-    fn equal_layouts_copy_whole_parts_and_join_consecutive_ones() {
-        let pages: (&[u64], &[u64]) = (&[0, 512], &[1024, 1536]);
-
-        let one = transfer(&attention_ranks(1), &attention_ranks(1), pages);
-        assert_eq!(one.len(), 1);
-        assert_eq!((one[0].bytes, one[0].rows), (1024, 1));
-
-        // Each rank's part of 128 bytes lies at 0 and 256 of its page.
-        let two = transfer(&attention_ranks(2), &attention_ranks(2), pages);
-        assert_eq!(two.len(), 2 * 2 * 2);
-        assert!(two.iter().all(|span| span.rows == 1 && span.bytes == 128));
-    }
-
-    fn refused(from: &[ArenaClass], to: &[ArenaClass]) -> String {
-        let pages = named(&[0, 512], to[0].pages[0].bytes);
-        spans(
-            &side(1, None, from),
-            &side(2, None, to),
-            &[(to[0].class, &pages, &pages)],
-            Transport::Nixl,
-        )
-        .unwrap_err()
-    }
-
-    /// A destination's range no source rank holds, a source part of other axes, or an FP8 part
-    /// refuse the import, which the request then computes again.
-    #[test]
-    fn uncovered_ranges_other_axes_and_fp8_parts_are_refused() {
-        // The lender's rank of the second half of the heads is missing.
-        let half = vec![attention(0, 2, false)];
-        assert!(refused(&half, &attention_ranks(1)).contains("no rank of the lender holds"));
-
-        let mut other = attention(0, 1, false);
-        for page in &mut other.pages {
-            for part in &mut page.parts {
-                part.ranges[0].extent = 8;
-                part.ranges[0].count = 8;
-                part.ranges[0].element = HEAD / 2;
-            }
-        }
-        assert!(refused(&[other], &attention_ranks(1)).contains("other representations"));
-
-        let scaled = |ranks| {
-            (0..ranks)
-                .map(|rank| attention(rank, ranks, true))
-                .collect()
+    fn an_import_brings_the_positions_below_its_top_alone() {
+        let (lent, imported) = (blocks(&[0, 1024]), blocks(&[2048, 3072]));
+        let pages = (
+            (&lent.0[..], &lent.1[..]),
+            (&imported.0[..], &imported.1[..]),
+        );
+        transfer_through(
+            (&attention_ranks(1, 4, false), &attention_ranks(1, 4, false)),
+            pages,
+            6,
+        );
+        transfer_through(
+            (&attention_ranks(1, 4, false), &attention_ranks(2, 4, false)),
+            pages,
+            5,
+        );
+        let Err(refused) = plan(
+            (&attention_ranks(1, 4, false), &attention_ranks(1, 4, false)),
+            pages,
+            0,
+        ) else {
+            panic!("an import of no position is planned");
         };
-        let from: Vec<ArenaClass> = scaled(2);
-        let to: Vec<ArenaClass> = scaled(1);
-        assert!(refused(&from, &to).contains("FP8"));
+        assert!(refused.contains("no position below"), "{refused}");
+    }
+
+    /// An E4M3 page of the same layout copies its values and its scale, which lies in the
+    /// lender's scale plane at the layer page's index, into the importer's page and scale plane.
+    #[test]
+    fn e4m3_pages_copy_their_scales_from_plane_to_plane() {
+        let (lent, imported) = (blocks(&[0, 1024]), blocks(&[2048, 3072]));
+        let pages = (
+            (&lent.0[..], &lent.1[..]),
+            (&imported.0[..], &imported.1[..]),
+        );
+        let placed = transfer(
+            (&attention_ranks(2, 4, true), &attention_ranks(2, 4, true)),
+            pages,
+        );
+        assert!(placed.iter().any(|span| matches!(
+            &span.destination,
+            Region::Tensor { key, .. } if key.0[2] >= 8
+        )));
+    }
+
+    /// A destination's region no source rank holds refuses the import, the refusal naming the
+    /// region and both layouts.
+    #[test]
+    fn uncovered_regions_are_refused_with_both_layouts() {
+        let (lent, imported) = (blocks(&[0, 1024]), blocks(&[2048, 3072]));
+        let pages = (
+            (&lent.0[..], &lent.1[..]),
+            (&imported.0[..], &imported.1[..]),
+        );
+        // The lender's rank of the second half of the heads is missing.
+        let half = vec![attention(0, 2, 4, false)];
+        let Err(refused) = plan((&half, &attention_ranks(1, 4, false)), pages, 8) else {
+            panic!("a half of the heads is planned");
+        };
+        assert!(refused.contains("no rank of the lender holds"), "{refused}");
+        assert!(
+            refused.contains("the lender's layout: 1 ranks"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("the importer's layout: 1 ranks"),
+            "{refused}"
+        );
+    }
+
+    /// A lender of another host reached by no READ the importing host's calibration timed
+    /// reaches no importing GPU: every region it would bring is missing.
+    #[test]
+    fn a_lender_no_measured_link_reaches_is_refused() {
+        let (lent, imported) = (blocks(&[0, 1024]), blocks(&[2048, 3072]));
+        let lent_pages = named(&lent.1, 2 * LAYER);
+        let imported_pages = named(&imported.1, 2 * LAYER);
+        let blocks = Blocks {
+            class: 0,
+            lent: (0..2).zip(lent_pages.iter().map(Vec::as_slice)).collect(),
+            imported: (0..2)
+                .zip(imported_pages.iter().map(Vec::as_slice))
+                .collect(),
+        };
+        let mut measured = Measured::of(1);
+        measured.reads.clear();
+        let Err(refused) = spans(
+            &side(1, Some("lender:1"), &attention_ranks(1, 4, false)),
+            &side(2, None, &attention_ranks(1, 4, false)),
+            &[blocks],
+            (8, Transport::Nixl),
+            measured.calibration(),
+        ) else {
+            panic!("an unreachable lender is planned");
+        };
+        assert!(refused.contains("no rank of the lender holds"), "{refused}");
+    }
+
+    /// An E4M3 page of other heads, or a part of another element type, converts, which copies
+    /// alone do not bring: the import is refused.
+    #[test]
+    fn conversions_are_refused() {
+        let (lent, imported) = (blocks(&[0, 1024]), blocks(&[2048, 3072]));
+        let pages = (
+            (&lent.0[..], &lent.1[..]),
+            (&imported.0[..], &imported.1[..]),
+        );
+        for (from, to) in [
+            (attention_ranks(2, 4, true), attention_ranks(1, 4, true)),
+            (attention_ranks(1, 4, false), attention_ranks(1, 4, true)),
+            (attention_ranks(1, 4, true), attention_ranks(1, 4, false)),
+        ] {
+            let Err(refused) = plan((&from, &to), pages, 6) else {
+                panic!("a conversion is planned as copies");
+            };
+            assert!(refused.contains("converts"), "{refused}");
+        }
     }
 }

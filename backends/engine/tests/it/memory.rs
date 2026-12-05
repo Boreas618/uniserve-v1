@@ -755,6 +755,7 @@ fn two_epochs_of_one_region_address_the_same_pages() {
         position: 0,
         pages: Some(vec![block]),
         reset: true,
+        imported: false,
         writable: true,
     };
     second.apply(&[placed], Some(&stream)).unwrap();
@@ -821,6 +822,7 @@ fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
             bytes: appended.block_bytes(),
         }]),
         reset: true,
+        imported: false,
         writable: true,
     };
     cache
@@ -909,6 +911,7 @@ fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
         position: 0,
         pages: Some(vec![block]),
         reset: true,
+        imported: false,
         writable: true,
     };
     cache.apply(&[placed], Some(&stream)).unwrap();

@@ -130,6 +130,19 @@ use storage::protocol::Request;
 /// no count, and it keeps whole blocks.
 const BLOCK_TOKENS: u16 = 64;
 
+/// What this host's Transfer Server measured ([`storage::protocol::Request::Measured`]) and the
+/// fixed cost of one of its tasks the server timed: what a copy manifest of an import plans by,
+/// copying a byte only over a measured link (a lender of another host is reached at the READ
+/// rate timed into each importing GPU). Empty while no Transfer Server reported, when no import
+/// has a link to copy over.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Calibration<'a> {
+    pub(crate) links: &'a [storage::protocol::LinkBandwidth],
+    pub(crate) ends: &'a [storage::protocol::EndBandwidth],
+    pub(crate) reads: &'a [storage::protocol::ReadBandwidth],
+    pub(crate) task_ns: u64,
+}
+
 /// A task of a pool: the session's queue pair and the request that started it.
 pub(super) type PoolTask = (QueueId, RequestId);
 
@@ -531,19 +544,6 @@ impl Sessions {
     /// A region no session of the deployment stated, or a page that covers no whole units.
     pub(super) fn units(&self, deployment: &str, page: &NamedPage) -> Result<NamedRun, String> {
         handoff::units(&self.part_bytes, deployment, page)
-    }
-
-    /// The units of the pages `pages` of `deployment`, in order ([`Self::units`]).
-    ///
-    /// # Errors
-    ///
-    /// The first page that covers no whole units.
-    pub(super) fn runs(
-        &self,
-        deployment: &str,
-        pages: &[NamedPage],
-    ) -> Result<Vec<NamedRun>, String> {
-        handoff::runs(&self.part_bytes, deployment, pages)
     }
 
     /// The tensor byte ranges, on this host, of the pages `pages` of `deployment`'s regions in
@@ -1463,11 +1463,12 @@ impl Sessions {
     }
 
     /// Applies one notice to the session state and returns any local child-process work the main
-    /// loop must perform.
+    /// loop must perform; an import's copies are planned by this host's `calibration`.
     pub(super) fn prepare_notice(
         &mut self,
         Pending(notice): Pending,
         connector_connected: bool,
+        calibration: Calibration<'_>,
     ) -> Option<Dispatch> {
         match notice {
             Notice::StartTask {
@@ -1479,7 +1480,7 @@ impl Sessions {
                 session,
                 task,
                 work,
-            } => self.start_import(session, task, work),
+            } => self.start_import(session, task, work, calibration),
             Notice::StopTask { deployment, task } => self
                 .stop_pool_task(&deployment, task)
                 .map(Dispatch::CancelTransfer),
@@ -1502,7 +1503,7 @@ impl Sessions {
                 endpoint,
                 work,
                 lent,
-            } => self.borrowed(number, &endpoint, &work, lent),
+            } => self.borrowed(number, &endpoint, &work, lent, calibration),
             Notice::Returned { number, returned } => {
                 self.returned(number, returned);
                 None

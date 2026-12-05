@@ -6,7 +6,7 @@
 //! storage.
 
 #[cfg(test)]
-mod device {
+pub(crate) mod device {
     use std::path::Path;
 
     use ::storage::protocol::Location;
@@ -19,8 +19,9 @@ mod device {
         transfer_child_of, whole,
     };
     use crate::sessions::{
-        HEADS, KV, Scheduler, attach_decode, imported_units, kv_bytes, layout, lend_pages,
-        lend_two_pages, place_kv, rank, write_pages,
+        HEADS, KV, PART, PREFILL, STATE, STATE_BYTES, Scheduler, arena, attach, attach_decode,
+        hybrid_kv_layout, hybrid_layout, imported_units, kv_bytes, kv_runs, layout, lend_pages,
+        lend_two_pages, place_kv, rank, state_byte, unit, write_pages,
     };
     use crate::transfer::device::{Created, device_bytes, gpus, publish_device, record, upload};
     use crate::transfer::{Paths, calibration, read, transfer_pid};
@@ -87,7 +88,7 @@ mod device {
         // A retained allocation is a whole number of the device's multiples of the allocation
         // granularity; the units lie at its start.
         let granularity = DeviceAllocation::granularity(gpu).unwrap();
-        let bytes = (kv_bytes(heads) as usize).div_ceil(granularity) * granularity;
+        let bytes = (kv_bytes() as usize).div_ceil(granularity) * granularity;
         let name = 40 + number as u8 + if group == "decode" { 10 } else { 0 };
         let storage = publish_device(
             &mut client,
@@ -114,9 +115,9 @@ mod device {
     /// The bytes a rank of `heads` heads from `offset` holds once pages were written into
     /// `units` ([`write_pages`]).
     fn pages(units: &[u32], (offset, heads): (u32, u32)) -> Vec<u8> {
-        let file = memfd(&vec![0; kv_bytes(heads) as usize]);
+        let file = memfd(&vec![0; kv_bytes() as usize]);
         write_pages(&file, units, (offset, heads));
-        read(&file, 0, kv_bytes(heads) as usize)
+        read(&file, 0, kv_bytes() as usize)
     }
 
     /// Whether the decode ranks' GPU storage holds the two pages in `units`, each rank its own
@@ -125,7 +126,7 @@ mod device {
         for (head, rank) in decode.iter().enumerate() {
             let held = device_bytes(rank.storage.device());
             assert_eq!(
-                held[..kv_bytes(1) as usize],
+                held[..kv_bytes() as usize],
                 pages(units, (head as u32, 1)),
                 "decode rank {head} holds its head of both pages"
             );
@@ -154,8 +155,14 @@ mod device {
     /// scheduler lent, read on this host's Transfer Server, or pushed, which is the same host's
     /// here.
     fn on_one_host(push: bool) {
+        import_on_one_host(&gpu_server(&[], None), push);
+    }
+
+    /// The scenario of [`on_one_host`] on `server`, whose Transfer Server copies on the GPUs the
+    /// driver shows; the trace's case replays it (`super::super::trace`). The import ends the
+    /// lend: another import of it fails at once.
+    pub(crate) fn import_on_one_host(server: &Running, push: bool) {
         let [first, second, third] = gpus::<3>();
-        let server = gpu_server(&[], None);
         let claim = peer_head(&server.socket)
             .claim(
                 Claimant::Head,
@@ -194,8 +201,15 @@ mod device {
         let lender = lend_two_pages(&mut schedulers, &opened, |units| {
             upload(prefill.storage.device(), &pages(units, (0, HEADS)));
         });
-        let units = imported_units(schedulers[1].ask(import(lender, push, Transport::Nixl)));
+        let units =
+            imported_units(schedulers[1].ask(import(lender.clone(), push, Transport::Nixl)));
         assert_imported(&[&decode[0], &decode[1]], &units);
+
+        let mut again = import(lender, push, Transport::Nixl);
+        if let Request::Import { tables, .. } = &mut again {
+            *tables = vec![(KV, 2, 2)];
+        }
+        assert_eq!(schedulers[1].ask(again), Completion::Failed);
     }
 
     #[test]
@@ -208,6 +222,165 @@ mod device {
     #[ignore = "requires three CUDA devices whose copy engines address each other"]
     fn an_import_pushed_from_one_gpu_into_two_reshards_the_lent_pages() {
         on_one_host(true);
+    }
+
+    /// A rank of `group` on `gpu` holding a hybrid model's units (`hybrid_kv_layout`): its head
+    /// `part` of the attention pages and its own bytes of each recurrent-state block, placed in
+    /// its group's `memory` as part `part`.
+    fn hybrid_rank(
+        socket: &Path,
+        claim: Claim,
+        (group, number, memory, part): (&str, u32, &str, u32),
+        gpu: DeviceId,
+    ) -> DeviceRank {
+        let mut client = rank(socket, group, number, claim);
+        let granularity = DeviceAllocation::granularity(gpu).unwrap();
+        let bytes = (kv_bytes() as usize).div_ceil(granularity) * granularity;
+        let name = 60 + number as u8 + if group == "decode" { 10 } else { 0 };
+        let storage = publish_device(
+            &mut client,
+            vec![whole(
+                tensor(key(name), "kv", 0, 0, Sharing::Private),
+                bytes as u64,
+            )],
+            &[(record(gpu, bytes), &vec![0; bytes])],
+        )
+        .remove(0);
+        let location = Location::Device {
+            gpu: gpu.uuid().unwrap().0,
+        };
+        client
+            .place(
+                arena(group, 0),
+                memory.into(),
+                part,
+                kv_runs(key(name), location),
+                Some(hybrid_kv_layout(part, 1)),
+            )
+            .unwrap();
+        DeviceRank {
+            _client: client,
+            storage,
+        }
+    }
+
+    /// A hybrid model's handoff imports the lent recurrent-state block beside the attention
+    /// pages, both in the KV region, through one copy manifest: the pages by their heads, and the
+    /// state block, the rank's own bytes, from the lender's rank of each part into the importer's
+    /// rank of the same part. Each replica holds two parts of one head each, on a GPU of its own.
+    #[test]
+    #[ignore = "requires four CUDA devices whose copy engines address each other"]
+    fn an_import_copies_a_lent_recurrent_state_block_from_the_rank_of_its_part() {
+        let [first, second, third, fourth] = gpus::<4>();
+        let server = gpu_server(&[], None);
+        let claim = peer_head(&server.socket)
+            .claim(
+                Claimant::Head,
+                0,
+                vec![
+                    scope("prefill", 0),
+                    scope("prefill", 3),
+                    scope("decode", 1),
+                    scope("decode", 2),
+                ],
+                Vec::new(),
+            )
+            .unwrap();
+        let lenders = [
+            hybrid_rank(&server.socket, claim, ("prefill", 0, "gpu0", 0), first),
+            hybrid_rank(&server.socket, claim, ("prefill", 3, "gpu0", 1), second),
+        ];
+        let importers = [
+            hybrid_rank(&server.socket, claim, ("decode", 1, "gpu1", 0), third),
+            hybrid_rank(&server.socket, claim, ("decode", 2, "gpu1", 1), fourth),
+        ];
+
+        let mut engine = engine_head(&server.socket, 0, claim);
+        let (opened, descriptors) = engine.open_pool(hybrid_layout(0)).unwrap();
+        let mut schedulers = Scheduler::all(&opened, descriptors);
+        schedulers[0].contexts(vec![KV, STATE]);
+
+        // The prefill's owner holds two pages and the state block, which its ranks wrote, each
+        // part of the block its own bytes, and lends them.
+        attach(&mut schedulers[0], 1, PREFILL);
+        let placed = schedulers[0]
+            .grow(1, PREFILL, 1, 128)
+            .expect("the arena has room");
+        let pages: Vec<u32> = placed
+            .iter()
+            .filter(|(of, ..)| *of == KV)
+            .flat_map(|(.., pages)| pages.iter().map(unit))
+            .collect();
+        // The state's live page, at position 0 (the grow also places the checkpoints of the
+        // block boundaries it crosses, which the import does not bring).
+        let states: Vec<u32> = placed
+            .iter()
+            .filter(|(of, at, _)| *of == STATE && *at == 0)
+            .flat_map(|(.., pages)| pages.iter().map(unit))
+            .collect();
+        let [state] = states[..] else {
+            panic!("the state's live page is one page: {states:?}");
+        };
+        let block = |part: u32| -> Vec<u8> {
+            (0..STATE_BYTES)
+                .map(|byte| state_byte(part, byte))
+                .collect()
+        };
+        // A rank's bytes: its head of the pages, and its part of the state block in its unit.
+        let held = |part: u32, units: &[u32], state: u32| -> Vec<u8> {
+            let file = memfd(&vec![0; kv_bytes() as usize]);
+            write_pages(&file, units, (part, 1));
+            let mut bytes = read(&file, 0, kv_bytes() as usize);
+            let at = (u64::from(state) * PART) as usize;
+            bytes[at..at + STATE_BYTES as usize].copy_from_slice(&block(part));
+            bytes
+        };
+        for (part, lender) in (0..).zip(&lenders) {
+            upload(lender.storage.device(), &held(part, &pages, state));
+        }
+        let lend = Request::Lend {
+            owner: OwnerId(1),
+            lease: 60_000_000_000,
+            after: Vec::new(),
+        };
+        assert_eq!(schedulers[0].ask(lend), Completion::Done);
+        let lender = Lender {
+            endpoint: None,
+            session: opened.session,
+            owner: OwnerId(1),
+        };
+        attach_decode(&mut schedulers[1]);
+
+        let import = Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(KV, 0, 2), (STATE, 0, 1)],
+            lender,
+            push: false,
+            transport: ::storage::runtime::transport_code(Transport::Nixl),
+            trace: 0,
+        };
+        let Completion::Imported { pages } = schedulers[1].ask(import) else {
+            panic!("the import failed");
+        };
+        let imported = pages
+            .iter()
+            .find(|page| page.bytes == STATE_BYTES)
+            .map(unit)
+            .expect("the import holds the state block");
+        let kv: Vec<u32> = pages
+            .iter()
+            .filter(|page| page.bytes == PART)
+            .map(unit)
+            .collect();
+        for (part, importer) in (0..).zip(&importers) {
+            let bytes = device_bytes(importer.storage.device());
+            assert_eq!(
+                bytes[..kv_bytes() as usize],
+                held(part, &kv, imported),
+                "decode part {part} holds its head of the pages and the lender's part {part} of \
+                 the block"
+            );
+        }
     }
 
     /// The prefill replica's engine and rank on one server, its rank on the first GPU; the decode

@@ -1839,6 +1839,7 @@ mod tests {
         let layout = layout();
         let mut tables = PageTables::meta(&layout, 2, 3).unwrap();
         let change = |class, position, pages: Option<Vec<Page>>| Change {
+            imported: false,
             slot: 2,
             class,
             position,
@@ -1875,6 +1876,7 @@ mod tests {
     fn a_change_the_tables_cannot_address_changes_nothing() {
         let mut tables = PageTables::meta(&layout(), 2, 3).unwrap();
         let change = |position, pages| Change {
+            imported: false,
             slot: 1,
             class: 0,
             position,
@@ -2022,6 +2024,7 @@ mod tests {
                     panic!("a block of class {class} is one page");
                 };
                 Change {
+                    imported: false,
                     slot: 1,
                     class: class as u8,
                     position: 0,
@@ -2291,6 +2294,7 @@ mod tests {
             page(at, bytes)
         };
         let change = |slot, class, position, block: Page| Change {
+            imported: false,
             slot,
             class,
             position,
@@ -2424,6 +2428,7 @@ mod tests {
             position,
             pages: Some(vec![page(offset, bytes)]),
             reset: false,
+            imported: false,
             writable: true,
         };
 

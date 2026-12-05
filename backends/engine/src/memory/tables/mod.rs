@@ -86,6 +86,17 @@ use storage::runtime::{Completion, GroupId, Location, OwnerId, Page, Request, Re
 
 use crate::error::{Error, Result};
 
+/// What gave a changed entry its pages since the tables were last written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// `Place`: new pages, whose per-page state is reset.
+    Placed,
+    /// `Imported`: pages an import's copies filled, whose written flags are raised.
+    Imported,
+    /// Anything else: pages whose per-page state stays as it is.
+    Held,
+}
+
 /// One position whose entry changed since the changes were last taken: what the rank's device
 /// tables must hold there now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +117,11 @@ pub struct Change {
     /// set for a position without an entry, nor for an entry a batch may not write, since a reset
     /// writes the pages' state.
     pub reset: bool,
+    /// Whether an import's copies filled the pages since the changes were last taken: the runner
+    /// raises their written flags, as for pages a batch wrote, since the import copied their
+    /// content and its per-page scales (an E4M3 page's write grows from the scale it holds only
+    /// under a raised flag).
+    pub imported: bool,
     /// Whether a batch may write this entry. False when `pages` is `None`.
     pub writable: bool,
 }
@@ -174,7 +190,7 @@ pub struct BlockTables {
     /// The positions that changed since the tables were last written, each with whether its
     /// entry's pages were placed since then. The latest change of a position replaces the
     /// earlier ones.
-    changed: BTreeMap<(u32, u8, u32), bool>,
+    changed: BTreeMap<(u32, u8, u32), Origin>,
     /// The copies no batch has started, oldest first, each with the bytes it moves.
     queued: VecDeque<(BlockCopy, u64)>,
     /// The moves no batch has started, oldest first.
@@ -382,7 +398,7 @@ impl BlockTables {
     pub(crate) fn changes(&self) -> Vec<Change> {
         self.changed
             .iter()
-            .map(|(&(slot, class, position), &placed)| {
+            .map(|(&(slot, class, position), &origin)| {
                 let pages = self.own(slot, class, position);
                 let writable = pages.is_some() && self.writable(slot, class, position);
 
@@ -390,8 +406,9 @@ impl BlockTables {
                     slot,
                     class,
                     position,
+                    imported: origin == Origin::Imported && pages.is_some(),
                     pages,
-                    reset: placed && writable,
+                    reset: origin == Origin::Placed && writable,
                     writable,
                 }
             })
@@ -493,7 +510,7 @@ impl BlockTables {
                 }
                 // A moved page keeps its per-page state: the move copied it, and the position is
                 // stated again with its new place and no reset.
-                self.changed.entry(*key).or_insert(false);
+                self.changed.entry(*key).or_insert(Origin::Held);
             }
         }
         self.named
@@ -576,7 +593,7 @@ impl BlockTables {
 
                 self.check_held(*owner, slot)?;
                 self.check_vacant(slot, &entries)?;
-                self.put(*owner, slot, entries, true);
+                self.put(*owner, slot, entries, Origin::Placed);
                 Ok(())
             }
 
@@ -609,7 +626,7 @@ impl BlockTables {
 
                 self.check_held(*owner, slot)?;
                 self.check_vacant(slot, &entries)?;
-                self.put(*owner, slot, entries, false);
+                self.put(*owner, slot, entries, Origin::Held);
                 Ok(())
             }
 
@@ -656,8 +673,9 @@ impl BlockTables {
 
                 self.check_held(*owner, slot)?;
                 self.check_vacant(slot, &entries)?;
-                // The import's task wrote the blocks' content: nothing is reset.
-                self.put(*owner, slot, entries, false);
+                // The import's task wrote the blocks' content: nothing is reset, and their
+                // written flags are raised.
+                self.put(*owner, slot, entries, Origin::Imported);
                 Ok(())
             }
 
@@ -752,7 +770,7 @@ impl BlockTables {
 
                 // The crossing wrote the block's content into the pages here: nothing is reset,
                 // and no batch writes a copy another memory's readers hold too.
-                self.put(*owner, slot, entries, false);
+                self.put(*owner, slot, entries, Origin::Held);
                 Ok(())
             }
 
@@ -850,7 +868,7 @@ impl BlockTables {
                 // tables: the position is a change, its pages unchanged. A placement not yet
                 // written stays marked as one, and is reset by no change: it is read-only.
                 if let Some(key) = key.filter(|_| turned) {
-                    self.changed.entry(key).or_insert(false);
+                    self.changed.entry(key).or_insert(Origin::Held);
                 }
                 Ok(())
             }
@@ -1122,7 +1140,7 @@ impl BlockTables {
     /// Puts `entries` of `owner` into `slot`'s tables and records the change of each, keeping
     /// the owner's entries under `slot` from here on; `placed` states that their pages were
     /// placed by `Place`.
-    fn put(&mut self, owner: OwnerId, slot: u32, entries: Vec<Entry>, placed: bool) {
+    fn put(&mut self, owner: OwnerId, slot: u32, entries: Vec<Entry>, origin: Origin) {
         self.slots.entry(owner).or_insert((slot, false));
 
         for (class, position, pages, writable) in entries {
@@ -1134,7 +1152,7 @@ impl BlockTables {
                     .insert(key);
             }
             self.entries.insert(key, (pages, writable, owner));
-            self.changed.insert(key, placed);
+            self.changed.insert(key, origin);
         }
     }
 
@@ -1159,7 +1177,7 @@ impl BlockTables {
                     }
                 }
             }
-            self.changed.insert(key, false);
+            self.changed.insert(key, Origin::Held);
         }
     }
 
@@ -1284,7 +1302,7 @@ impl BlockTables {
 
         // The copy wrote the blocks' content: nothing is reset.
         if let Some((_, _, entries)) = self.destinations.remove(&copy) {
-            self.put(owner, slot, entries, false);
+            self.put(owner, slot, entries, Origin::Held);
         }
         Ok(())
     }
