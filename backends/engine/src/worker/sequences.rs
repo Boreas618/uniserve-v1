@@ -8,7 +8,9 @@
 //! sequence over its ranks, this node's workers and the processes on other hosts that hold the
 //! group's other ranks, each of which reports the smallest over its own. It is a level the
 //! buffer pool reads in shared memory: a request stamped with a sequence at or below it no longer
-//! names anything a batch of the group can still address.
+//! names anything a batch of the group can still address. The word is the executor's verified
+//! `hlse_core::scheduler::Word`, whose composition with the ranks' counts and the route's
+//! sequencer Verus proves against `KvExecutor.tla`.
 //!
 //! The registers are the engine's: per queue pair whose registers hold the group's word, an
 //! engine-end mapping of the queue pair ([`storage::QueuePair::open`] of the queue pair's
@@ -17,9 +19,10 @@
 //! host that holds no register (an engine process whose ranks belong to a group scheduled on
 //! another host), the value is reported to the scheduler node instead.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use hlse_core::scheduler::Word;
 use platform::Done;
 use storage::QueuePair;
 use storage::runtime::GroupId;
@@ -30,12 +33,14 @@ use service::lock;
 /// documentation).
 pub struct Sequences {
     group: GroupId,
-    /// Per rank that reports here, in the order the engine numbered them: this node's workers
-    /// of the group, then each peer link that holds ranks of it. Each only rises.
-    ended: Vec<AtomicU64>,
-    /// The value last written into the registers, with the registers: a write is taken under the
-    /// lock, so the word only rises whichever rank's thread writes it.
-    registers: Mutex<(u64, Vec<(QueuePair, usize)>)>,
+    /// The group's word (the executor's verified [`Word`]), whose reporters are the ranks that
+    /// report here, in the order the engine numbered them: this node's workers of the group, then
+    /// each peer link that holds ranks of it; with the registers it is written into. A report is
+    /// taken under the lock, so the word only rises whichever rank's thread raises it, and the
+    /// registers hold every value it rose to in order.
+    registers: Mutex<(Word, Vec<(QueuePair, usize)>)>,
+    /// How many ranks report here.
+    ranks: usize,
     /// The memory trace's number of these sequences, which names their ranks there.
     traced: u32,
 }
@@ -45,11 +50,20 @@ impl Sequences {
     /// `registers`: per queue pair whose registers hold it, the engine's mapping of the queue
     /// pair and the word's index, which must be one of its registers. Every rank starts at 0:
     /// nothing has ended, and a request stamped 0 waits for nothing.
+    ///
+    /// # Panics
+    ///
+    /// When no rank reports here: a group has at least one rank.
     pub fn new(group: GroupId, ranks: usize, registers: Vec<(QueuePair, usize)>) -> Arc<Self> {
+        assert!(
+            ranks >= 1,
+            "the sequences of group {} count no rank",
+            group.0
+        );
         Arc::new(Self {
             group,
-            ended: (0..ranks).map(|_| AtomicU64::new(0)).collect(),
-            registers: Mutex::new((0, registers)),
+            registers: Mutex::new((Word::new(ranks), registers)),
+            ranks,
             traced: platform::trace::instance(),
         })
     }
@@ -71,16 +85,12 @@ impl Sequences {
 
     /// How many ranks report here.
     pub(crate) fn ranks(&self) -> usize {
-        self.ended.len()
+        self.ranks
     }
 
     /// The group's `completed`: the smallest ended sequence over its ranks.
     pub fn completed(&self) -> u64 {
-        self.ended
-            .iter()
-            .map(|ended| ended.load(Ordering::Acquire))
-            .min()
-            .unwrap_or_default()
+        lock(&self.registers).0.word()
     }
 
     /// States that `rank`, a rank of this process, has ended every numbered job up to the one
@@ -113,22 +123,16 @@ impl Sequences {
     /// Raises the ended sequence of the ranks reported as `rank` to `sequence`, and the group's
     /// word when the smallest over the ranks rose.
     fn raise(&self, rank: usize, sequence: u64) {
-        let Some(ended) = self.ended.get(rank) else {
-            return;
-        };
-        let before = ended.fetch_max(sequence, Ordering::AcqRel);
-        if sequence > before {
+        let mut registers = lock(&self.registers);
+        let (rose, word) = registers.0.report(rank, sequence);
+        if rose {
             // The memory trace states the report before the word it may raise is stored.
             platform::trace::report(self.trace_rank(rank), sequence);
         }
 
-        let mut registers = lock(&self.registers);
-        let completed = self.completed();
-        if completed <= registers.0 {
+        let Some(completed) = word else {
             return;
-        }
-
-        registers.0 = completed;
+        };
         for (pair, index) in &registers.1 {
             pair.register(*index).store(completed, Ordering::Release);
             // A buffer pool asleep with requests waiting for this stamp wakes.

@@ -305,15 +305,16 @@ fn stamps(request: &Request) -> Option<&storage::runtime::Stamps> {
 }
 
 /// Adds `sequence` to the stamps of `request`, a request the workers stamp, as the stamp of
-/// `group`: the larger of it and the stamp the request states for the group already. A request
-/// the workers do not stamp is left as it is.
+/// `group`: the larger of it and the stamp the request states for the group already (the
+/// executor's verified [`hlse_core::scheduler::merge`]), so a release reaches the buffer pool with
+/// the largest stamp over the group's ranks. A request the workers do not stamp is left as it is.
 pub(crate) fn add_stamp(request: &mut Request, group: GroupId, sequence: u64) {
     let Some(after) = stamps_mut(request) else {
         return;
     };
 
     match after.iter_mut().find(|(stamped, _)| *stamped == group) {
-        Some((_, stamp)) => *stamp = (*stamp).max(sequence),
+        Some((_, stamp)) => *stamp = hlse_core::scheduler::merge(*stamp, sequence),
         None => after.push((group, sequence)),
     }
 }

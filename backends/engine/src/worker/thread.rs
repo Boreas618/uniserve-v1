@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use hlse_core::scheduler::Rank;
 use ops::Generation;
 use platform::cupti::blocking::{Calls, Watched};
 use platform::{DeviceId, Done, Pending};
@@ -75,11 +76,11 @@ pub(super) struct Thread {
     /// Where the rank states its ended sequence, as rank `rank`.
     sequences: Arc<Sequences>,
     rank: usize,
-    /// The number of the last numbered job the rank launched: the stamp of a request it applies.
-    launched: u64,
-    /// The numbered jobs the rank launched that have not ended: a job of several turns ends with
-    /// its last, after later jobs; a failed job ends once the device has passed it.
-    open: BTreeSet<u64>,
+    /// The rank's numbered jobs (the executor's verified [`Rank`]): the last it launched, the stamp
+    /// of a request it applies; those still open, since a job of several turns ends with its last,
+    /// after later jobs, and a failed job once the device has passed it; and the number up to
+    /// which every one it launched ended.
+    numbered: Rank,
     /// Gates for earlier subset-dispatched local jobs (such as `encode_image` on a sibling TP
     /// rank) that this worker passed; drained before entering any subsequent collective batch.
     pending_passes: Vec<PassGate>,
@@ -150,8 +151,7 @@ impl Thread {
             tables,
             sequences,
             rank,
-            launched: 0,
-            open: BTreeSet::new(),
+            numbered: Rank::new(),
             pending_passes: Vec::new(),
             moved: BTreeMap::new(),
         }
@@ -424,23 +424,34 @@ impl Thread {
         }
     }
 
-    /// The rank launched the group's job number `sequence`.
+    /// The rank launched the group's job number `sequence`. The group hands its ranks its numbers
+    /// in rising order; a number at or below the last is refused, and so is its end, so what the
+    /// rank states ended never covers a job it did not count.
     fn launch(&mut self, sequence: u64) {
-        self.launched = self.launched.max(sequence);
-        self.open.insert(sequence);
+        if !self.numbered.launch(sequence) {
+            tracing::error!(
+                device = ?self.device,
+                sequence,
+                launched = self.numbered.launched(),
+                "a job's number is not above the last the rank launched: its end is not counted"
+            );
+        }
     }
 
     /// The job whose observed end is `end` ended: the rank states the last number it has ended
     /// with every earlier one ended, from that observation.
     fn end(&mut self, end: Done<BatchEnd>) {
-        self.open.remove(&end.value().sequence());
-        // Numbers start at 1: the one before the first open job is at least 0, which names none.
-        let through = match self.open.first() {
-            Some(first) => first.saturating_sub(1),
-            None => self.launched,
-        };
-        self.sequences
-            .ended(self.rank, end.map(|end| end.through(through)));
+        let sequence = end.value().sequence();
+        match self.numbered.end(sequence) {
+            Some(through) => self
+                .sequences
+                .ended(self.rank, end.map(|end| end.through(through))),
+            None => tracing::error!(
+                device = ?self.device,
+                sequence,
+                "a job ended that the rank did not launch: nothing more counts as ended"
+            ),
+        }
     }
 
     /// The group's job number `sequence` failed. It ends only once the device has passed
@@ -576,7 +587,7 @@ impl Thread {
                 }
             }
             self.tables.apply(request)?;
-            add_stamp(request, group, self.launched);
+            add_stamp(request, group, self.numbered.launched());
         }
         Ok(requests)
     }
@@ -696,7 +707,7 @@ impl Thread {
         }
         let result = self.ended(
             &batch,
-            sequence.unwrap_or(self.launched),
+            sequence.unwrap_or(self.numbered.launched()),
             output,
             copies,
             queued,
@@ -890,7 +901,7 @@ impl Thread {
 
         // Applying a `Finish` that gives a copy up cannot be refused.
         let given_up = copies.into_iter().map(|(copy, _)| (copy, false)).collect();
-        match self.finish(given_up, sequence.unwrap_or(self.launched)) {
+        match self.finish(given_up, sequence.unwrap_or(self.numbered.launched())) {
             Ok(mut finished) => {
                 // The device ran each move's copy (`settle`): its entries name the new place, and
                 // it is reported as carried out.
