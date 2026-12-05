@@ -302,6 +302,7 @@ impl Engine {
             generation: self.generation,
             shares_regions: self.shares_regions,
             module_keys: Vec::new(),
+            uncompared: Vec::new(),
         }))
     }
 

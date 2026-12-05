@@ -42,7 +42,11 @@ use super::probes::{
     tokenize_probe_passages,
 };
 use super::progress::{Progress, Watch};
-use super::{Role, ShadowFrame, ShadowRequest, ShadowSpec, VerifyOutcome, read_frame, write_frame};
+use super::published::{Identity, Publisher};
+use super::{
+    Role, ShadowFrame, ShadowRequest, ShadowSpec, Succession, VerifyOutcome, read_frame,
+    write_frame,
+};
 
 /// What a rank's region holds beside a candidate's peak, so a candidate whose forwards allocate a
 /// little more computes in a region of the same size.
@@ -633,6 +637,7 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()> {
                 suite_ms: suite.as_millis() as u64,
                 held_ms: held.as_millis() as u64,
             })?;
+            session.publish();
         }
         Err(error) => {
             engine.fail(&peers, &format!("{error:#}"));
@@ -652,6 +657,7 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()> {
                 ShadowRequest::Verify { .. }
                     | ShadowRequest::Commit { .. }
                     | ShadowRequest::Discard { .. }
+                    | ShadowRequest::Succeed { .. }
             )
             && let Err(error) = leader.relay(request.clone())
         {
@@ -661,6 +667,9 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()> {
             );
             return Err(error);
         }
+        // The committed generation is the baseline the epoch that succeeds the engine's compares
+        // with: it is published once the engine has its acknowledgement.
+        let commits = matches!(request, ShadowRequest::Commit { .. });
         let outcome = match request {
             // The reader applies the grant and answers a diagnosis itself (`listen`); a ready
             // sandbox needs no grant.
@@ -676,6 +685,12 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()> {
             ShadowRequest::Commit { generation, .. } => session
                 .commit(generation, &peers)
                 .map(|()| ShadowFrame::Ack),
+            ShadowRequest::Succeed {
+                predecessor,
+                bounds,
+            } => session
+                .succeed(predecessor, &bounds, &peers)
+                .map(|succession| ShadowFrame::Succeeded(Box::new(succession))),
             ShadowRequest::Discard { generation } => session
                 .discard(generation, &peers)
                 .map(|()| ShadowFrame::Ack),
@@ -688,7 +703,12 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()> {
             }
         };
         match outcome {
-            Ok(frame) => engine.send(&frame)?,
+            Ok(frame) => {
+                engine.send(&frame)?;
+                if commits {
+                    session.publish();
+                }
+            }
             // A failure every process agreed is the leader's to report: the processes still
             // act as one, and a poisoned one ends the leader, whose link ends every member.
             Err(failure) if failure.agreed && !peers.speaks() => {}
@@ -1156,6 +1176,12 @@ pub(super) struct Session {
     ranks: Vec<ShadowRank>,
     plan: ProbePlan,
     staged: Option<Staged>,
+    /// What the suite's logits rows are of, which a successor epoch's sandbox compares its own
+    /// with before it compares the suites (`super::published`).
+    identity: Identity,
+    /// This process's baseline on its host's Storage Server, for the epoch that succeeds its
+    /// engine's, and the predecessor's this engine succeeds.
+    publisher: Publisher,
 }
 
 impl Session {
@@ -1270,6 +1296,18 @@ impl Session {
             "the shadow sandbox's probe suite"
         );
 
+        let identity = Identity {
+            checkpoint: loaded[0].model_runner.checkpoint().display().to_string(),
+            tokens: text.digest(),
+            suite: plan.digest(),
+        };
+        let first_rank = loaded
+            .iter()
+            .map(|rank| rank.model_runner.rank())
+            .min()
+            .unwrap_or_default();
+        let publisher = Publisher::new(spec.storage.clone(), first_rank);
+
         let mut ranks = Vec::with_capacity(loaded.len());
         for (rank, memory) in loaded.into_iter().zip(memories) {
             let device = rank
@@ -1312,7 +1350,26 @@ impl Session {
             ranks,
             plan,
             staged: None,
+            identity,
+            publisher,
         })
+    }
+
+    /// Publishes the baseline of this process's first rank that computes logits on its host's
+    /// Storage Server, for the epoch that succeeds the engine's (`super::published`); a process
+    /// of no such rank publishes nothing. A baseline that does not publish leaves the successor
+    /// with nothing to compare with, which its update states as uncompared: the sandbox serves
+    /// on.
+    fn publish(&mut self) {
+        let Some(outputs) = self.ranks.iter().find_map(|rank| rank.baseline.as_ref()) else {
+            return;
+        };
+        if let Err(error) = self.publisher.publish(&self.identity, outputs) {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "the shadow sandbox did not publish its baseline for the epoch that succeeds its                  engine's"
+            );
+        }
     }
 
     /// Computes the serving generation's baseline, each probe step as `grant` passes it.
@@ -1323,7 +1380,7 @@ impl Session {
     /// What the suite fails with, or the engine ending while it was held.
     fn compute_baseline(&mut self, grant: &Grant) -> Result<(Duration, Duration)> {
         let began = Instant::now();
-        let baselines = run_suites(&mut self.ranks, None, &self.plan, Some(grant))?;
+        let baselines = run_suites(&mut self.ranks, None, &self.plan, (None, Some(grant)))?;
         for (rank, baseline) in self.ranks.iter_mut().zip(baselines) {
             rank.baseline = baseline;
         }
@@ -1521,7 +1578,7 @@ impl Session {
             &mut self.ranks,
             Some(&mut staged.candidates),
             &self.plan,
-            None,
+            (None, None),
         )
         .map_err(|error| Failure::poisoned(format!("{error:#}")));
         let outputs = match outputs {
@@ -1942,7 +1999,7 @@ impl Session {
             let began = Instant::now();
             // Part of the update that committed, as its candidate's suite was: no grant paces it.
             let baselines =
-                run_suites(&mut self.ranks, None, &self.plan, None).map_err(|error| {
+                run_suites(&mut self.ranks, None, &self.plan, (None, None)).map_err(|error| {
                     Failure::poisoned(format!("recomputing the committed baseline: {error:#}"))
                 })?;
             for (rank, baseline) in self.ranks.iter_mut().zip(baselines) {
@@ -1956,6 +2013,93 @@ impl Session {
             );
         }
         peers.agree((), drop)
+    }
+
+    /// Compares the baseline with the one the engine of epoch `predecessor` published, which
+    /// this engine succeeds (`super::published`), judged under `bounds` as a candidate generation
+    /// is. Each process that holds a rank computing logits reads the predecessor's baseline on
+    /// its host; when every such process found one of the same checkpoint, prompt tokens and
+    /// steps, every rank runs the suite once more with the serving generation, each rank that
+    /// computes logits going on from the predecessor's choices, so its rows read the inputs the
+    /// predecessor's did. The rows are tallied against the predecessor's on every such rank and
+    /// the tallies merged over the processes, as a candidate's are. The ranks keep their own
+    /// baseline, which the engine's next generation update is verified against.
+    ///
+    /// # Errors
+    ///
+    /// A suite that fails, or an agreement across the hosts that breaks.
+    fn succeed(
+        &mut self,
+        predecessor: u64,
+        bounds: &ShadowBounds,
+        peers: &Peers,
+    ) -> std::result::Result<Succession, Failure> {
+        let computes_logits = self.ranks.iter().any(|rank| rank.baseline.is_some());
+        let read = match computes_logits {
+            false => None,
+            true => Some(match self.publisher.read(predecessor) {
+                Ok(Some(published)) => {
+                    match self.identity.uncompared(&published.identity, predecessor) {
+                        Some(reason) => Err(reason),
+                        None => Ok(published),
+                    }
+                }
+                Ok(None) => Err(format!(
+                    "epoch {predecessor} published no shadow baseline on the host of rank {}",
+                    self.ranks[0].model_runner.rank()
+                )),
+                Err(error) => Err(format!(
+                    "epoch {predecessor}'s shadow baseline on the host of rank {} could not be \
+                     read: {error:#}",
+                    self.ranks[0].model_runner.rank()
+                )),
+            }),
+        };
+
+        // The suites are compared only when every process that computes logits holds the
+        // predecessor's: the first reason of a process in rank order otherwise.
+        let stated: Option<std::result::Result<(), String>> = read
+            .as_ref()
+            .map(|read| read.as_ref().map(drop).map_err(Clone::clone));
+        let compared = peers.agree(stated, |parts| {
+            let mut parts = parts.into_iter().flatten().peekable();
+            match parts.peek() {
+                None => Err("no rank of the sandbox computes logits".to_owned()),
+                Some(_) => parts
+                    .collect::<std::result::Result<Vec<()>, String>>()
+                    .map(drop),
+            }
+        })?;
+        if let Err(reason) = compared {
+            return Ok(Succession::Uncompared(reason));
+        }
+
+        let published = read.and_then(std::result::Result::ok);
+        let forced = published.as_ref().map(|published| &published.outputs);
+        let outputs =
+            run_suites(&mut self.ranks, None, &self.plan, (forced, None)).map_err(|error| {
+                Failure::poisoned(format!(
+                    "running the suite against epoch {predecessor}'s: {error:#}"
+                ))
+            })?;
+        let baselines: Vec<Option<&SuiteOutputs>> = self
+            .ranks
+            .iter()
+            .map(|rank| forced.filter(|_| rank.baseline.is_some()))
+            .collect();
+        let tally = Tally::of(&self.plan, &baselines, &outputs, bounds.near_tie);
+        let metrics = peers.agree(tally, |parts| {
+            let mut parts = parts.into_iter();
+            let mut tally = parts.next().unwrap_or_default();
+            for later in parts {
+                tally.merge(later);
+            }
+            tally.metrics()
+        })?;
+        // No per-operator comparison: the two epochs' functions run in two processes, one of
+        // which has ended.
+        let verdict = judge(&metrics, None, bounds, false).verdict;
+        Ok(Succession::Judged { metrics, verdict })
     }
 
     /// Drops the staged candidate `generation`; the discard ends once every process of a
@@ -2150,8 +2294,11 @@ fn compare_rank(
 }
 
 /// Runs the probe suite on every rank at once, each on a thread of its own: with the baseline's
-/// generation and runner when `candidates` is `None`, else with each rank's candidate. With
-/// `grant`, the baseline's suite starts and computes each step only as the grant passes it.
+/// generation and runner when `candidates` is `None`, else with each rank's candidate (which
+/// goes on from the rank's baseline's choices). The baseline's generation goes on from
+/// `forced`'s choices on each rank that computes logits when it is given (a predecessor epoch's
+/// suite, [`Session::succeed`]), and from its own otherwise. With `grant`, the baseline's suite
+/// starts and computes each step only as the grant passes it.
 ///
 /// A rank whose suite fails reports its error at once, on its own thread: the other ranks may be
 /// waiting inside a collective for it, so the join that returns every rank's result may never
@@ -2160,7 +2307,7 @@ fn run_suites(
     ranks: &mut [ShadowRank],
     candidates: Option<&mut [Candidate]>,
     plan: &ProbePlan,
-    grant: Option<&Grant>,
+    (forced, grant): (Option<&SuiteOutputs>, Option<&Grant>),
 ) -> Result<Vec<Option<SuiteOutputs>>> {
     if let Some(grant) = grant {
         grant.begin();
@@ -2199,6 +2346,9 @@ fn run_suites(
                 .enumerate()
                 .map(|(index, rank)| {
                     let kernels = Arc::clone(&rank.kernels);
+                    // A rank computing logits goes on from `forced`'s choices, as a candidate's
+                    // goes on from the baseline's.
+                    let forced = forced.filter(|_| rank.baseline.is_some());
                     spawn_rank(scope, index, move || {
                         reported(
                             index,
@@ -2207,7 +2357,7 @@ fn run_suites(
                                 (&rank.cache, &rank.region, &rank.tables, &rank.stream),
                                 (kernels, &rank.watch),
                                 plan,
-                                (None, grant),
+                                (forced, grant),
                             ),
                         )
                     })
