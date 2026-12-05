@@ -27,10 +27,12 @@ use super::Copy;
 const EPSILON: f64 = 1e-9;
 
 /// The copies in round order and the rounds' starts ([`crate::transfer::Rounds`]): the index of
-/// the first copy of each round after the first.
+/// the first copy of each round after the first; and the seconds the rounds take in sum, each
+/// round as long as its slowest pair of GPUs (the bound of the copies between GPUs, `L`).
 pub(super) struct Schedule {
     pub(super) copies: Vec<Copy>,
     pub(super) starts: Vec<u32>,
+    pub(super) seconds: f64,
 }
 
 /// The rounds of `copies`, each with the source and destination GPU (indices below `gpus`) of
@@ -59,12 +61,14 @@ pub(super) fn schedule(
     }
 
     let rounds = decompose(&time);
+    let seconds = rounds.iter().map(|(_, duration)| duration).sum();
     if rounds.len() < 2 {
         let mut copies: Vec<Copy> = pairs.into_values().flatten().collect();
         copies.extend(others);
         return Schedule {
             copies,
             starts: Vec::new(),
+            seconds,
         };
     }
 
@@ -101,7 +105,11 @@ pub(super) fn schedule(
         }
         copies.extend(part);
     }
-    Schedule { copies, starts }
+    Schedule {
+        copies,
+        starts,
+        seconds,
+    }
 }
 
 /// The permutation rounds of the square time matrix `time`, each the destination of every

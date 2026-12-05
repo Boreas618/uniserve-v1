@@ -3065,6 +3065,8 @@ fn a_placement_costs_the_time_through_the_pools_of_its_inbound_links() {
 /// each target rank kept on its GPU: every GPU sends a quarter of its rows to every other. The
 /// spans carry rounds in which each GPU sends to one GPU and receives from one, as many rounds as
 /// GPUs other than itself, and the copies applied in their rounds give the target's regions.
+/// With no end limit stated, the links all run at once in the bound, and the prediction counts
+/// the three rounds one after another.
 #[test]
 fn spans_between_gpus_carry_permutation_rounds() {
     let (rows, columns) = (64, 16);
@@ -3106,6 +3108,18 @@ fn spans_between_gpus_carry_permutation_rounds() {
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &manifest));
+    // Each pair carries a quarter of a GPU's rows' quarter: 16 rows of 4 elements.
+    let pair_seconds = (16 * 4 * 4) as f64 / 400_000_000_000.0;
+    assert!(
+        (manifest.bound - pair_seconds).abs() <= 1e-9 * pair_seconds,
+        "{manifest:?}"
+    );
+    assert!(manifest.makespan >= manifest.bound);
+    assert!(
+        (manifest.predicted - 3.0 * pair_seconds).abs() <= 1e-9 * pair_seconds,
+        "{}",
+        manifest.predicted
+    );
 
     let device = |region: &Region| match region {
         Region::Tensor {

@@ -247,9 +247,10 @@ impl Rates {
     }
 
     /// The division of `demands` among their links of the least makespan: for each demand, the
-    /// bytes of it each of its pairs carries, in the order of its pairs. Fails when a pair of a
-    /// demand is not measured.
-    pub(super) fn divide(&self, demands: &[Demand]) -> Result<Vec<Vec<f64>>> {
+    /// bytes of it each of its pairs carries, in the order of its pairs; and that least makespan
+    /// in seconds, which no division of the demands over the measured links, ends and pools
+    /// undercuts. Fails when a pair of a demand is not measured.
+    pub(super) fn divide(&self, demands: &[Demand]) -> Result<(Vec<Vec<f64>>, f64)> {
         let mut loads: BTreeMap<Pair, Load> = BTreeMap::new();
         for demand in demands {
             // Each demand whole over its fastest link: a makespan the optimum does not exceed,
@@ -276,10 +277,11 @@ impl Rates {
             .map(|demand| demand.bytes)
             .fold(0.0_f64, f64::max);
         if time <= 0.0 || unit <= 0.0 {
-            return Ok(demands
+            let none = demands
                 .iter()
                 .map(|demand| vec![0.0; demand.pairs.len()])
-                .collect());
+                .collect();
+            return Ok((none, 0.0));
         }
         // A rate in bytes per second, as units of bytes per unit of time.
         let scaled = |rate: f64| rate * time / unit;
@@ -389,7 +391,7 @@ impl Rates {
         );
         let objective: Vec<(usize, f64)> = busy.into_iter().collect();
         let values = program.minimize(&objective)?;
-        Ok(shares
+        let divided = shares
             .into_iter()
             .map(|columns| {
                 columns
@@ -397,6 +399,8 @@ impl Rates {
                     .map(|column| values[column] * unit)
                     .collect()
             })
-            .collect())
+            .collect();
+        // The makespan variable counts units of `time` seconds.
+        Ok((divided, least * time))
     }
 }

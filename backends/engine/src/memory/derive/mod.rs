@@ -686,7 +686,8 @@ fn plan_host(
         ranks = stated.len(),
         copies = manifest.copies.len(),
         rounds = manifest.rounds.0.len() + 1,
-        predicted_seconds = manifest.makespan,
+        predicted_seconds = manifest.predicted,
+        bound_seconds = manifest.bound,
         planning = ?manifest.planning,
         "computed the host's weights' copy manifest"
     );

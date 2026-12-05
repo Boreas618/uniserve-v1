@@ -586,6 +586,18 @@ pub struct Manifest {
     /// pool's bytes over its rate ([`Request::pools`]); zero when nothing is copied. No division of the blocks among their sources finishes earlier,
     /// but by the rounding of the division to whole rows ([`sources`]).
     pub makespan: f64,
+    /// The least seconds any division of the blocks among their sources takes over the measured
+    /// links, ends and pools: the optimum of the division's linear program ([`sources`]), before
+    /// the task's fixed cost, the cut of the division at whole rows and the rounds' order. What a
+    /// migration's measured time is compared with.
+    #[serde(default)]
+    pub bound: f64,
+    /// The seconds the plan predicts its copies take as it orders them: the task's fixed cost,
+    /// then the longer of the division's time over every link, end and pool (the makespan
+    /// without the fixed cost) and the rounds' durations in sum ([`rounds`]); zero when nothing
+    /// is copied.
+    #[serde(default)]
+    pub predicted: f64,
     /// How long computing the manifest took, which an update waits for before its first copy.
     /// None for a manifest a previous image computed and retained.
     #[serde(default)]
