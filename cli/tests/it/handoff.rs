@@ -1,91 +1,100 @@
-//! A daemon's hot restart (`hlse serve --exec FD`): the next image that cannot go on with the
-//! handoff its previous image wrote hands it back to that image, refused, and the previous image
-//! goes on with it.
+//! A daemon's succession (`hlse serve --succeed FD`): a successor process started under the
+//! supervisor shell refuses a proposal it cannot read, reports its refusal over the channel, and
+//! exits without taking anything over.
 
-use std::io::{Seek as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 
-/// A handoff the next image cannot read whole (its replicas are no list of replicas, and the
-/// fields of the daemon's state are missing) is refused like one it reads and does not accept:
-/// the next image executes the previous image again, named by its descriptor, with the handoff
-/// that states the refusal, and that image reads the refusal and goes on as it was.
-///
-/// The previous image here is this executable, which cannot read the handoff either: it reads
-/// that it was refused and ends there, where an image that wrote the handoff goes on serving.
+/// Raw MessagePack frame passed over the succession channel in tests without coupling to private
+/// enum types inside `daemon`.
+struct RawFrame(Vec<u8>);
+
+impl service::Message for RawFrame {
+    fn encode(&self) -> std::io::Result<Vec<u8>> {
+        Ok(self.0.clone())
+    }
+
+    fn decode(payload: &[u8]) -> std::io::Result<Self> {
+        Ok(Self(payload.to_vec()))
+    }
+}
+
+/// A successor that receives a proposal it cannot decode answers with a refusal frame over its
+/// succession channel and exits with a failure status.
 #[test]
-fn a_handoff_the_next_image_cannot_read_is_handed_back_to_the_previous_image() {
+fn a_successor_refuses_an_unreadable_proposal_over_its_channel() {
+    crate::shell();
+    let shell = service::shell::get().unwrap();
     let runtime = tempfile::tempdir().unwrap();
-    let previous = OwnedFd::from(std::fs::File::open(env!("CARGO_BIN_EXE_hlse")).unwrap());
-    let written = serde_json::json!({
-        "format": 1,
-        "replicas": "no list of replicas",
-        "previous": 0,
-        "descriptors": [previous.as_raw_fd()],
+    let image = OwnedFd::from(std::fs::File::open(env!("CARGO_BIN_EXE_hlse")).unwrap());
+    let (ours, theirs) = UnixStream::pair().unwrap();
+
+    let mut command = service::shell::Command::new(env!("CARGO_BIN_EXE_hlse"));
+    command
+        .args(["serve", "--succeed", &theirs.as_raw_fd().to_string()])
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("XDG_STATE_HOME", runtime.path())
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .session()
+        .inherit_owned(OwnedFd::from(theirs));
+    let (pid, pidfd) = shell.spawn_successor(image.as_fd(), command).unwrap();
+
+    let mut channel = service::Connection::new(ours).unwrap();
+    let invalid = serde_json::json!({
+        "Propose": {
+            "format": 0,
+            "replicas": "not a valid proposal",
+        }
     });
-    let mut handoff = std::fs::File::from(service::memfd(c"handoff").unwrap());
-    handoff
-        .write_all(&service::msgpack::encode(&written).unwrap())
+    channel
+        .deliver(&RawFrame(service::msgpack::encode(&invalid).unwrap()))
         .unwrap();
-    handoff.rewind().unwrap();
+
+    // The successor replies with a refusal naming why the proposal was not read, then exits.
+    let reply = channel.recv_next::<RawFrame>().unwrap();
+    let decoded: serde_json::Value = service::msgpack::decode(&reply.0).unwrap();
+    let refused = decoded.get("Refused").and_then(|v| v.get("reason"));
+    assert!(
+        refused
+            .and_then(|v| v.as_str())
+            .is_some_and(|reason| reason.contains("reading the proposal")),
+        "expected refusal for unreadable proposal, got: {decoded}"
+    );
+
+    let mut ready = [rustix::event::PollFd::new(
+        &pidfd,
+        rustix::event::PollFlags::IN,
+    )];
+    while let Err(rustix::io::Errno::INTR) = rustix::event::poll(&mut ready, None) {}
+    let status = shell.reap(pid).unwrap().expect("successor exited");
+    assert!(!status.success(), "expected non-zero exit, got {status}");
+}
+
+/// A successor started with `hlse serve --succeed FD` without a supervisor shell fails at once
+/// rather than taking over anything.
+#[test]
+fn a_successor_without_a_supervisor_shell_is_refused() {
+    let runtime = tempfile::tempdir().unwrap();
+    let (_ours, theirs) = UnixStream::pair().unwrap();
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_hlse"));
     command
-        .args(["serve", "--exec", &handoff.as_raw_fd().to_string()])
+        .args(["serve", "--succeed", &theirs.as_raw_fd().to_string()])
+        .env_remove(service::shell::ENVIRONMENT)
         .env("XDG_RUNTIME_DIR", runtime.path())
         .env("XDG_STATE_HOME", runtime.path())
         .env("CUDA_VISIBLE_DEVICES", "")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    service::inherit(&mut command, [previous.as_fd(), handoff.as_fd()]);
+    service::inherit(&mut command, [theirs.as_fd()]);
     let ended = command.output().unwrap();
-    // The daemon logs to its standard output and states the error it ends with on its standard
-    // error.
-    let log = String::from_utf8_lossy(&ended.stdout);
 
-    let refused = log
-        .find("this image refuses the handoff: decoding the handoff")
-        .unwrap_or_else(|| panic!("the next image refuses the handoff:\n{log}"));
-    let handed_back = log
-        .find("the next image refused the handoff; this image goes on as it was")
-        .unwrap_or_else(|| panic!("the previous image reads the refusal:\n{log}"));
-    assert!(refused < handed_back, "{log}");
-    assert!(!ended.status.success());
-}
-
-/// An image asked to read a handoff (`serve --read-handoff`, which an image asks an image it
-/// replaced before executing it again on a rollback) reads it from its standard input and states
-/// whether it goes on with it by its exit status: a handoff it cannot read whole it refuses, saying
-/// why, and it takes nothing over.
-#[test]
-fn an_image_asked_to_read_a_handoff_it_cannot_read_states_that_it_refuses_it() {
-    let runtime = tempfile::tempdir().unwrap();
-    let written = serde_json::json!({
-        "format": 2,
-        "replicas": "no list of replicas",
-        "descriptors": [],
-    });
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_hlse"))
-        .args(["serve", "--read-handoff"])
-        .env("XDG_RUNTIME_DIR", runtime.path())
-        .env("XDG_STATE_HOME", runtime.path())
-        .env("CUDA_VISIBLE_DEVICES", "")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&service::msgpack::encode(&written).unwrap())
-        .unwrap();
-    let ended = child.wait_with_output().unwrap();
-
-    let said = String::from_utf8_lossy(&ended.stderr);
-    assert!(!ended.status.success(), "{said}");
-    assert!(said.contains("decoding the handoff"), "{said}");
+    let stderr = String::from_utf8_lossy(&ended.stderr);
+    assert!(!ended.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("supervisor shell"),
+        "expected missing supervisor shell error, got: {stderr}"
+    );
 }

@@ -239,78 +239,6 @@ fn inferred_previous_build_finds_adopted_replica_build_when_handoff_predates_pre
     };
     assert_eq!(inferred_previous_build(&[current_replica], current), None);
 }
-
-/// The next image runs in this image's environment but for the sysroot the exec states: a
-/// named directory replaces `HLSE_SYSROOT`, an unset one removes it so the image serves
-/// its own sysroot, and none keeps it; the exec's time stamp is the exec's own.
-#[test]
-fn the_next_image_runs_with_the_sysroot_the_exec_states() {
-    let variables = || {
-        [
-            ("PATH", "/bin"),
-            (compile::sysroot::VARIABLE, "/srv/serving"),
-            (EXEC_MONO_NS_ENV, "1"),
-        ]
-        .into_iter()
-        .map(|(name, value)| (name.into(), value.into()))
-    };
-    let values = |pairs: &[std::ffi::OsString], name: &str| -> Vec<String> {
-        let prefix = format!("{name}=");
-        pairs
-            .iter()
-            .filter_map(|pair| pair.to_str()?.strip_prefix(&prefix).map(str::to_owned))
-            .collect()
-    };
-
-    let moved = environment(
-        variables(),
-        Some(&Named::Path(PathBuf::from("/srv/submitted"))),
-    );
-    assert_eq!(
-        values(&moved, compile::sysroot::VARIABLE),
-        ["/srv/submitted"]
-    );
-    assert_eq!(values(&moved, "PATH"), ["/bin"]);
-    assert!(values(&moved, EXEC_MONO_NS_ENV).is_empty());
-
-    let own = environment(variables(), Some(&Named::Unset));
-    assert!(values(&own, compile::sysroot::VARIABLE).is_empty());
-
-    let kept = environment(variables(), None);
-    assert_eq!(values(&kept, compile::sysroot::VARIABLE), ["/srv/serving"]);
-}
-
-#[test]
-fn cloexec_guard_restores_cloexec_on_failed_exec() {
-    let first = OwnedFd::from(tempfile::tempfile().expect("first file"));
-    let second = OwnedFd::from(tempfile::tempfile().expect("second file"));
-    {
-        let mut guard = CloexecGuard::new();
-        guard.inherit(first.as_fd()).expect("clear first");
-        guard.inherit(second.as_fd()).expect("clear second");
-        assert!(
-            !rustix::io::fcntl_getfd(&first)
-                .expect("getfd")
-                .contains(rustix::io::FdFlags::CLOEXEC)
-        );
-        assert!(
-            !rustix::io::fcntl_getfd(&second)
-                .expect("getfd")
-                .contains(rustix::io::FdFlags::CLOEXEC)
-        );
-    }
-    assert!(
-        rustix::io::fcntl_getfd(&first)
-            .expect("getfd")
-            .contains(rustix::io::FdFlags::CLOEXEC)
-    );
-    assert!(
-        rustix::io::fcntl_getfd(&second)
-            .expect("getfd")
-            .contains(rustix::io::FdFlags::CLOEXEC)
-    );
-}
-
 #[tokio::test]
 async fn connections_handoff_msgpack_does_not_duplicate_buffered_socket_bytes() {
     use tokio::io::AsyncWriteExt as _;
@@ -501,24 +429,19 @@ fn handover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() {
     assert_eq!(decoded_old.highest_epoch, 0);
 }
 
-/// The map field `name` of the MessagePack map `value`.
-fn field<'a>(value: &'a mut refusal::Raw, name: &str) -> &'a mut refusal::Raw {
-    let refusal::Raw::Map(entries) = value else {
-        panic!("{value:?} is no map");
-    };
-    entries
-        .iter_mut()
-        .find(|(key, _)| *key == refusal::Raw::Str(name.to_owned()))
-        .map(|(_, value)| value)
+/// The map field `name` of the map `value`.
+fn field<'a>(value: &'a mut serde_json::Value, name: &str) -> &'a mut serde_json::Value {
+    value
+        .get_mut(name)
         .unwrap_or_else(|| panic!("no field `{name}`"))
 }
 
-/// Adds the field `name` to the MessagePack map `value`.
-fn add_field(value: &mut refusal::Raw, name: &str, added: refusal::Raw) {
-    let refusal::Raw::Map(entries) = value else {
+/// Adds the field `name` to the map `value`.
+fn add_field(value: &mut serde_json::Value, name: &str, added: serde_json::Value) {
+    let serde_json::Value::Object(entries) = value else {
         panic!("{value:?} is no map");
     };
-    entries.push((refusal::Raw::Str(name.to_owned()), added));
+    entries.insert(name.to_owned(), added);
 }
 
 /// A replica's handoff that a previous image wrote with configuration fields this image's types
@@ -543,13 +466,13 @@ fn a_handoff_with_configuration_this_image_lacks_reads_as_what_it_hands_over() {
         unavailable: Vec::new(),
         relaunch: false,
     };
-    let mut written: refusal::Raw =
+    let mut written: serde_json::Value =
         service::msgpack::decode(&service::msgpack::encode(&replica).unwrap()).unwrap();
-    add_field(&mut written, "removed", refusal::Raw::Bool(true));
+    add_field(&mut written, "removed", serde_json::Value::Bool(true));
     let launch = field(&mut written, "served");
-    add_field(launch, "removed", refusal::Raw::Unsigned(1));
+    add_field(launch, "removed", serde_json::json!(1));
     let engine = field(launch, "engine_config");
-    add_field(engine, "latent_page_bytes", refusal::Raw::Unsigned(1 << 20));
+    add_field(engine, "latent_page_bytes", serde_json::json!(1_u64 << 20));
     let written = service::msgpack::encode(&written).unwrap();
 
     assert!(service::msgpack::decode::<ReplicaHandoff>(&written).is_err());
@@ -684,63 +607,23 @@ async fn a_replica_whose_engine_was_lost_after_a_rollback_starts_in_the_image_th
     assert_eq!(supervision.spawns(), vec![6]);
 }
 
-/// The handoff a refusal gives back is the previous image's own, field for field, fields this
-/// image does not know included, with the refusal stated and no image named to go back to; the
-/// descriptors the exec kept stay where the handoff names them.
-#[test]
-fn a_refused_handoff_is_the_previous_images_own_with_the_refusal_stated() {
-    use refusal::Raw;
-
-    let written = Raw::Map(vec![
-        (Raw::Str("format".to_owned()), Raw::Unsigned(1)),
-        (Raw::Str("previous".to_owned()), Raw::Unsigned(2)),
-        (
-            Raw::Str("descriptors".to_owned()),
-            Raw::Array(vec![Raw::Unsigned(7), Raw::Unsigned(8), Raw::Unsigned(9)]),
-        ),
-        (
-            Raw::Str("unknown to this image".to_owned()),
-            Raw::Map(vec![(Raw::Str("delay".to_owned()), Raw::F64(0.5))]),
-        ),
-        (Raw::Str("offset".to_owned()), Raw::Signed(-3)),
-    ]);
-    let given_back = refusal::refused(
-        &service::msgpack::encode(&written).unwrap(),
-        "cannot read it",
-    )
-    .unwrap();
-
-    let envelope: refusal::Envelope = service::msgpack::decode_lenient(&given_back).unwrap();
-    assert_eq!(envelope.refused.as_deref(), Some("cannot read it"));
-    assert_eq!(envelope.previous, None);
-    assert_eq!(envelope.descriptors, vec![7, 8, 9]);
-
-    let Raw::Map(mut entries) = service::msgpack::decode::<Raw>(&given_back).unwrap() else {
-        panic!("the handoff given back is no map");
-    };
-    let Raw::Map(mut expected) = written else {
-        unreachable!()
-    };
-    expected.retain(|(key, _)| *key != Raw::Str("previous".to_owned()));
-    entries.retain(|(key, _)| {
-        *key != Raw::Str("previous".to_owned()) && *key != Raw::Str("refused".to_owned())
-    });
-    assert_eq!(entries, expected);
-}
-
-/// The client listener moves to the address the options this image serves with state while the
-/// image accepts the handoff, before it takes any descriptor: the address the exec handed over
-/// binds nothing, an address another socket holds fails, which refuses the handoff, so the
-/// previous image goes on serving where it was, and an address no socket holds is bound.
+/// The client listener moves to the address the options the successor serves with state while
+/// it checks the proposal, before it takes any descriptor: the address the predecessor hands
+/// over binds nothing, an address another socket holds fails, which refuses the succession, so
+/// the predecessor goes on serving where it was, and an address no socket holds is bound.
 #[tokio::test]
-async fn a_client_address_that_cannot_be_bound_refuses_the_handoff() {
+async fn a_client_address_that_cannot_be_bound_refuses_the_succession() {
     let bound_at = AdminConfig {
         host: "127.0.0.1".to_owned(),
         port: 1,
         ..AdminConfig::default()
     };
-    let at_port =
-        |port: u16| format!("model = \"m\"\n[admin_config]\nhost = \"127.0.0.1\"\nport = {port}\n");
+    let at_port = |port: u16| {
+        read_config(&format!(
+            "model = \"m\"\n[admin_config]\nhost = \"127.0.0.1\"\nport = {port}\n"
+        ))
+        .unwrap()
+    };
 
     let unmoved = bind_moved_client_listener(&bound_at, &at_port(1))
         .await
@@ -762,10 +645,11 @@ async fn a_client_address_that_cannot_be_bound_refuses_the_handoff() {
     // A Unix socket in a directory of this test's own, which no other socket can hold.
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("client.sock");
-    let at_path = format!(
+    let at_path = read_config(&format!(
         "model = \"m\"\n[admin_config]\nuds = {:?}\n",
         path.to_str().unwrap()
-    );
+    ))
+    .unwrap();
     let moved = bind_moved_client_listener(&bound_at, &at_path)
         .await
         .unwrap()
@@ -774,49 +658,10 @@ async fn a_client_address_that_cannot_be_bound_refuses_the_handoff() {
     drop(held);
 }
 
-/// An image executed again on a rollback states first whether it reads the handoff: one that
-/// exits unsuccessfully when asked (as an image older than the option does, refusing an option
-/// it does not know) is not confirmed, with what it said, and one that exits successfully is.
-#[test]
-fn an_image_is_confirmed_only_when_it_states_that_it_reads_the_handoff() {
-    let encoded = service::msgpack::encode(&serde_json::json!({ "format": 2 })).unwrap();
-    let image = |path: &str| OwnedFd::from(std::fs::File::open(path).unwrap());
-
-    let refused = confirm(&encoded, &image("/bin/false"), None).unwrap_err();
-    assert!(
-        format!("{refused:#}").contains("does not state that it reads the handoff"),
-        "{refused:#}"
-    );
-    confirm(&encoded, &image("/bin/true"), None).unwrap();
-}
-
-/// What an image asked to read a handoff reads: a leader's or a member's handoff it cannot read
-/// whole is one it refuses, as it would refuse it executed with it.
-#[test]
-fn a_handoff_this_image_cannot_read_whole_is_one_it_refuses() {
-    let unreadable = service::msgpack::encode(&serde_json::json!({
-        "format": 2,
-        "replicas": "no list of replicas",
-    }))
-    .unwrap();
-    let leader = reads(&unreadable).unwrap_err();
-    assert!(
-        format!("{leader:#}").contains("decoding the handoff"),
-        "{leader:#}"
-    );
-
-    let member = [MEMBER_HANDOFF_MAGIC.as_slice(), &unreadable].concat();
-    let member = reads(&member).unwrap_err();
-    assert!(
-        format!("{member:#}").contains("decoding the member handoff"),
-        "{member:#}"
-    );
-}
-
-/// An exec names the next image by the executable it runs: the program name it passes is the
+/// A successor is named by the executable it runs: the program name it is started with is the
 /// path the image's descriptor was opened at, whatever this process was started from.
 #[test]
-fn an_exec_names_the_image_it_runs() {
+fn a_successor_is_named_by_the_image_it_runs() {
     let directory = tempfile::tempdir().expect("a directory");
     let path = directory.path().join("hlse");
     std::fs::write(&path, b"image").expect("an image");
@@ -827,8 +672,8 @@ fn an_exec_names_the_image_it_runs() {
     assert_eq!(std::path::Path::new(&name), path.as_path());
     assert_ne!(Some(name), std::env::args_os().next());
 
-    // A copy of an image resident in memory, which an exec runs, is named by the path the image
-    // was installed at.
+    // A copy of an image resident in memory, which a successor runs from, is named by the path
+    // the image was installed at.
     let installed = std::path::Path::new("/bin/true");
     let resident = service::image::resident(installed).expect("a resident copy");
     let name = image_name(&resident).expect("the resident copy's name");

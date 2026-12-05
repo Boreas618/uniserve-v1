@@ -29,7 +29,7 @@ use crate::buffer_pool::{NamedPage, NamedRun};
 
 /// Where a rank states the units of a device region lie: its deployment, the
 /// region, the device memory and the part (the rank's index in its group).
-pub(super) type Place = (String, String, String, u32);
+pub(in crate::server) type Place = (String, String, String, u32);
 
 /// Where a part of a host region lies: its index, the endpoint of its host's
 /// Storage Server (none for this host) and its bytes of a unit.
@@ -43,7 +43,7 @@ pub(super) type PlannedTransfers = BTreeMap<Option<String>, Vec<(Span, Here)>>;
 /// units lay out the pages of each class, when it states that. A side of a handoff is the ranks
 /// of its region, by part.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct Rank {
+pub(in crate::server) struct Rank {
     pub(super) endpoint: Option<String>,
     pub(super) runs: Vec<UnitRun>,
     pub(super) layout: Option<UnitLayout>,

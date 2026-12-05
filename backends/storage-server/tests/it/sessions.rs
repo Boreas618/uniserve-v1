@@ -1857,9 +1857,9 @@ fn a_retired_epoch_s_segments_leave_the_table_unless_a_successor_maps_them() {
 /// abandoned before it serves. The claim that returns the deployment to the predecessor retires
 /// the target, which ends the segment's storage: the entry the target granted leaves the table
 /// with it although the predecessor's name is on it, and the predecessor grows into its units
-/// again. With `exec`, the Storage Server passes itself on to its next image between the
-/// abandoned update and the claim, and the next image knows who granted the entry.
-fn an_abandoned_update_s_grants_leave_the_table(exec: bool) {
+/// again. With `handed`, the Storage Server hands itself over to a successor between the
+/// abandoned update and the claim, and the successor knows who granted the entry.
+fn an_abandoned_update_s_grants_leave_the_table(handed: bool) {
     let mut server = with_stand_in();
     let ranks = vec![scope("text", 0)];
     let mut daemon = head(&server.socket);
@@ -1901,8 +1901,8 @@ fn an_abandoned_update_s_grants_leave_the_table(exec: bool) {
     // the table, and the deployment returns to the predecessor, which retires the target.
     target.close_pool().unwrap();
     target_rank.close().unwrap();
-    if exec {
-        server.exec(Some(stand_in_program()));
+    if handed {
+        server.hand_over(Some(stand_in_program()));
     }
     daemon
         .claim(Claimant::Head, 1, ranks.clone(), vec![2])
@@ -1922,19 +1922,19 @@ fn an_abandoned_update_s_grants_leave_the_table_and_the_predecessor_grows_again(
 }
 
 #[test]
-fn an_abandoned_update_s_grants_leave_the_table_across_an_exec() {
+fn an_abandoned_update_s_grants_leave_the_table_across_a_server_handover() {
     an_abandoned_update_s_grants_leave_the_table(true);
 }
 
 /// The tables a deployment's sessions open with as its epochs change, with the Storage Server
-/// passing itself on to its next image before each change when `exec`: the next image counts who
-/// holds each segment's storage afresh from the ledger it restores, where the server that goes on
-/// keeps it as the ledger changes. Each stage's table is what the holders decided.
-fn tables_through_changes(exec: bool) -> Vec<Vec<(Segment, u32, u32)>> {
+/// handing itself over to a successor before each change when `handed`: the successor counts who
+/// holds each segment's storage afresh from the ledger it takes over, where the server that goes
+/// on keeps it as the ledger changes. Each stage's table is what the holders decided.
+fn tables_through_changes(handed: bool) -> Vec<Vec<(Segment, u32, u32)>> {
     let mut server = with_stand_in();
     let pass_on = |server: &mut Running| {
-        if exec {
-            server.exec(Some(stand_in_program()));
+        if handed {
+            server.hand_over(Some(stand_in_program()));
         }
     };
     let ranks = vec![scope("text", 0)];
@@ -2010,7 +2010,7 @@ fn tables_through_changes(exec: bool) -> Vec<Vec<(Segment, u32, u32)>> {
 /// Who holds each segment's storage, as the server keeps it while storages are created, mapped
 /// by a successor, allocated and not put, and retired with their epoch, decides the pool's tables
 /// as a count afresh from the ledger does: the tables match, stage by stage, those of the same
-/// changes with an exec of the Storage Server before each.
+/// changes with a handover of the Storage Server before each.
 #[test]
 fn a_pool_s_holders_kept_as_storages_change_decide_its_tables_as_a_count_afresh() {
     let kept = tables_through_changes(false);

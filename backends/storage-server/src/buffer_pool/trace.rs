@@ -39,7 +39,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use storage::protocol::{Key, Segment};
 #[cfg(feature = "verification")]
 use storage::runtime::Completion;
-use storage::runtime::{GroupId, Open, OwnerId, RequestId};
+use storage::runtime::{GroupId, HostAttachment, Open, OwnerId, RequestId};
 
 #[cfg(feature = "verification")]
 use super::BufferPool;
@@ -87,6 +87,8 @@ pub(super) const LOST: u8 = 26;
 pub(super) const BORROWER_GONE: u8 = 27;
 pub(super) const REVOKED: u8 = 28;
 pub(super) const RETIRE_REGION: u8 = 29;
+pub(super) const ATTACH_HOST: u8 = 30;
+pub(super) const DETACH_HOST: u8 = 31;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
 pub(crate) enum Input {
@@ -134,6 +136,11 @@ pub(crate) enum Input {
     /// The host region of this name, which no session names, is retired
     /// ([`BufferPool::retire_region`]): the host tiers outgrew their share of the host's memory.
     RetireRegion(String),
+    /// A temporary switch-time host region attached to open session `client`
+    /// ([`BufferPool::attach_host`]).
+    AttachHost(ClientId, HostAttachment),
+    /// A host region detached from open session `client` ([`BufferPool::detach_host`]).
+    DetachHost(ClientId, String),
 }
 
 /// The directory the traces of the node `node` are recorded in under `directory`, the one a
@@ -263,6 +270,16 @@ impl Input {
                 body.extend_from_slice(region.as_bytes());
                 RETIRE_REGION
             }
+            Self::AttachHost(client, attach) => {
+                body.extend_from_slice(&client.to_le_bytes());
+                rmp_serde::encode::write(&mut body, attach).map_err(io::Error::other)?;
+                ATTACH_HOST
+            }
+            Self::DetachHost(client, region) => {
+                body.extend_from_slice(&client.to_le_bytes());
+                body.extend_from_slice(region.as_bytes());
+                DETACH_HOST
+            }
         };
         Ok((kind, body))
     }
@@ -380,6 +397,16 @@ impl Input {
             }
             BORROWER_GONE => Self::BorrowerGone(u64::from_le_bytes(field(body)?)),
             RETIRE_REGION => Self::RetireRegion(named(body)?),
+            ATTACH_HOST => {
+                let client = u32::from_le_bytes(field(body)?);
+                let attach =
+                    rmp_serde::from_slice(&rest(body)).map_err(|error| error.to_string())?;
+                Self::AttachHost(client, attach)
+            }
+            DETACH_HOST => {
+                let client = u32::from_le_bytes(field(body)?);
+                Self::DetachHost(client, named(body)?)
+            }
             other => return Err(format!("no input is of the kind {other}")),
         };
         if body.is_empty() {
@@ -689,6 +716,26 @@ mod tests {
             Input::BorrowerGone(20),
             Input::Revoked(20, (2, OwnerId(21))),
             Input::RetireRegion("host kv 0 0123456789abcdef".into()),
+            Input::AttachHost(
+                2,
+                storage::runtime::HostAttachment {
+                    region: storage::runtime::Region {
+                        name: "switch-host".into(),
+                        tier: storage::runtime::Medium::Host,
+                        space: "switch-host".into(),
+                        unit_bytes: 64,
+                        part_bytes: 64,
+                        reserved: 0,
+                        units: 4,
+                        limit: 4,
+                        segments: Vec::new(),
+                        memory: String::new(),
+                    },
+                    bindings: vec![(0, 1)],
+                    parts: vec![(GroupId(0), vec![(0, vec![("h0".into(), 0)])])],
+                },
+            ),
+            Input::DetachHost(2, "switch-host".into()),
         ];
         let mut kinds = std::collections::BTreeMap::new();
         for input in inputs {

@@ -40,7 +40,7 @@ async fn hand_over(
     (handoff, fds, held, driving, accepting)
 }
 
-/// The previous image as `fexecve` leaves it: replaced without running a destructor, so the
+/// The previous process as succession leaves it: ended without running a destructor, so the
 /// held connections are never given back to it.
 fn replaced(held: Held, driving: AcceptDriveStop, accepting: AcceptStop) {
     let _replaced = std::mem::ManuallyDrop::new((held, driving, accepting));

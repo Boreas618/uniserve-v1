@@ -798,6 +798,12 @@ impl LeaderService {
                 HandoverOp::Cancel => {
                     self.handover = None;
                 }
+                HandoverOp::HandStorage { channel, reply } => {
+                    let _ = reply.send(self.local.claims.hand_storage(channel));
+                }
+                HandoverOp::TakeStorageBack(storage) => {
+                    self.local.claims.take_storage_back(*storage);
+                }
                 HandoverOp::MemberExec {
                     image,
                     digest,

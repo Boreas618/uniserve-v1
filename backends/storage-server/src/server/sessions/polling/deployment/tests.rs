@@ -267,19 +267,23 @@ fn resumed_from_format_13(newest: u32) -> (Deployment, QueueId) {
     let image = format_13_of(hosted.pool.to_image().expect("the pool makes its image"));
     let (pool, outstanding) =
         BufferPool::resume_format_13(image).expect("the image of format 13 resumes");
+    let mut held = log::Held::default();
+    held.outstanding.resume(outstanding);
+    hosted
+        .snapshot(DEPLOYMENT)
+        .expect("the pool starts its log");
     let mut descriptors = Vec::new();
-    let (_, _, next, queues) = hosted
-        .hand_over(DEPLOYMENT, &mut descriptors)
+    let boundary = hosted
+        .boundary(DEPLOYMENT, &mut descriptors)
         .expect("the queue pairs are handed over");
-    let resumed = Deployment::resume(
+    let resumed = Deployment::take_over(
         DEPLOYMENT,
-        PoolOwned(pool, outstanding),
-        next,
-        queues,
+        (pool, held),
+        boundary,
         &mut descriptors.into_iter(),
         (1_000, 1_000),
     )
-    .expect("the deployment resumes");
+    .expect("the deployment takes over");
 
     (resumed, queue)
 }
@@ -312,19 +316,19 @@ fn a_queue_pair_handed_over_without_its_version_goes_on_in_version_16() {
     #[derive(Serialize)]
     struct Unversioned {
         queue: QueueId,
-        completed: Vec<(GroupId, u64)>,
+        completed: Vec<(GroupId, u64, u64)>,
         pending: Vec<Vec<u8>>,
         broken: bool,
     }
 
     let bytes = rmp_serde::to_vec(&Unversioned {
         queue: (1, 0),
-        completed: vec![(GroupId(0), 0)],
+        completed: vec![(GroupId(0), 0, 0)],
         pending: Vec::new(),
         broken: false,
     })
     .unwrap();
-    let handed: QueueHandoff = rmp_serde::from_slice(&bytes).unwrap();
+    let handed: QueueState = rmp_serde::from_slice(&bytes).unwrap();
 
     assert_eq!(handed.version, 16);
 }
@@ -424,7 +428,7 @@ fn open(hosted: &mut Deployment) -> Engine {
 /// The pool's thread turns with the clock at `now` until a turn finds no work.
 fn settle(hosted: &mut Deployment, now: u64) {
     loop {
-        let (busy, _) = hosted.turn(DEPLOYMENT, false, now);
+        let (busy, _) = hosted.turn(DEPLOYMENT, now);
         hosted.deliver(DEPLOYMENT);
         if !busy {
             return;
@@ -466,7 +470,7 @@ fn a_snapshot_and_its_log_reach_the_pool_at_the_boundary() {
     let first = engine.question();
 
     // The snapshot holds the first question open.
-    let snapshot = hosted.snapshot().unwrap();
+    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
 
     let answer = |question, offset| Request::Reply {
         question,
@@ -542,7 +546,7 @@ fn a_snapshot_and_its_log_reach_the_pool_at_the_boundary() {
 fn a_log_closes_only_after_a_snapshot() {
     let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, None);
     assert!(hosted.close_log(DEPLOYMENT).is_err());
-    hosted.snapshot().unwrap();
+    hosted.snapshot(DEPLOYMENT).unwrap();
     hosted.close_log(DEPLOYMENT).unwrap();
     // A closed log records no more: the next boundary needs a snapshot of its own.
     assert!(hosted.close_log(DEPLOYMENT).is_err());

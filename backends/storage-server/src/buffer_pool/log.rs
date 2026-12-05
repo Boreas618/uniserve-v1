@@ -181,6 +181,14 @@ fn act(
                 pool.retire_region(number);
             }
         }
+        Input::AttachHost(client, attach) => {
+            pool.attach_host(*client, attach)?;
+        }
+        Input::DetachHost(client, region) => {
+            if let Some(number) = pool.region_number(region) {
+                pool.detach_host(*client, number);
+            }
+        }
     }
     Ok(None)
 }
@@ -255,16 +263,31 @@ impl Log {
     }
 }
 
-/// The successor's pool from a snapshot ([`Log::start`]): the image restored, with the tokens of
-/// what its ledgers asked held as the thread holds them, and its deadlines set from the settings
-/// both processes serve with, `limits` in nanoseconds ([`super::limits`]).
+/// The successor's pool from a snapshot ([`Log::start`]) in image format `format`: the image
+/// restored, with the tokens of what its ledgers asked held as the thread holds them, and its
+/// deadlines set from the settings both processes serve with, `limits` in nanoseconds
+/// ([`super::limits`]).
 ///
 /// # Errors
 ///
-/// Fails on an image that does not read as a pool's.
-pub(crate) fn restore(image: &[u8], limits: (u64, u64)) -> Result<(BufferPool, Held), String> {
-    let (mut pool, outstanding) =
-        super::serde_image::from_slice(image).map_err(|error| error.to_string())?;
+/// Fails on an unsupported format or an image that does not read as a pool's.
+pub(crate) fn restore_format(
+    image: &[u8],
+    format: u32,
+    limits: (u64, u64),
+) -> Result<(BufferPool, Held), String> {
+    let (mut pool, outstanding) = match format {
+        13 => super::serde_image::from_slice_format_13(image).map_err(|error| error.to_string())?,
+        newest if newest == super::FORMATS.newest() => {
+            super::serde_image::from_slice(image).map_err(|error| error.to_string())?
+        }
+        other => {
+            return Err(format!(
+                "the buffer pools' image is of format {other}; this build reads formats {}",
+                super::FORMATS
+            ));
+        }
+    };
     pool.set_deadlines(
         Duration::from_nanos(limits.0),
         Duration::from_nanos(limits.1),
@@ -272,6 +295,16 @@ pub(crate) fn restore(image: &[u8], limits: (u64, u64)) -> Result<(BufferPool, H
     let mut held = Held::default();
     held.outstanding.resume(outstanding);
     Ok((pool, held))
+}
+
+/// The successor's pool from a snapshot ([`Log::start`]) in this build's newest image format.
+///
+/// # Errors
+///
+/// Fails on an image that does not read as a pool's.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn restore(image: &[u8], limits: (u64, u64)) -> Result<(BufferPool, Held), String> {
+    restore_format(image, super::FORMATS.newest(), limits)
 }
 
 /// Acts on a batch of a pool's log (`records`, [`Log::take`] or [`Log::close`]) as the

@@ -1,5 +1,5 @@
 //! The node runtime: lifecycle of a leader or member daemon process, its admin & command
-//! listeners, policy convergence, status sampling, and in-place exec handoff.
+//! listeners, policy convergence, status sampling, and the daemon's succession.
 
 mod bridge;
 pub(crate) mod choices;
@@ -14,33 +14,25 @@ mod tests;
 
 pub use serve::serve;
 
-/// In-place exec handoff entry points exposed on `daemon::exec`.
-pub mod exec {
-    use std::os::fd::RawFd;
+/// The successor's side of a daemon's succession, exposed on `daemon::succession`.
+pub mod succession {
+    use std::os::fd::OwnedFd;
 
     use tokio_util::sync::CancellationToken;
 
-    pub use super::handoff::{OPTION, READ_OPTION};
+    pub use super::handoff::OPTION;
 
-    /// Reads the handoff `encoded` as an image executed with it would, and takes nothing over:
-    /// what an image run with [`READ_OPTION`] does, so that the image that wrote the handoff
-    /// learns whether this one goes on with it before executing it.
+    /// Succeeds the daemon at the other end of `channel`, this process's end of the channel its
+    /// predecessor started it with ([`OPTION`]), and serves the deployment it passes on until
+    /// `shutdown` is cancelled. A succession this process does not go on with ends it, the
+    /// predecessor serving on.
     ///
     /// # Errors
     ///
-    /// Why this image would refuse the handoff: it cannot read it whole, or does not accept it.
-    pub fn read(encoded: &[u8]) -> anyhow::Result<()> {
-        super::handoff::reads(encoded)
-    }
-
-    /// Continues serving the deployment described by the handoff file at `descriptor` until
-    /// `shutdown` is cancelled.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the handoff cannot be read or the deployment fails after adoption.
-    pub async fn resume(descriptor: RawFd, shutdown: CancellationToken) -> anyhow::Result<()> {
-        let resumed = super::handoff::resume_handoff(descriptor, &shutdown).await?;
+    /// Fails when `channel` is not the predecessor's, or the deployment fails once this process
+    /// serves it.
+    pub async fn succeed(channel: OwnedFd, shutdown: CancellationToken) -> anyhow::Result<()> {
+        let resumed = super::handoff::succeed(channel, &shutdown).await?;
         // The shell runs the image the serving process runs, so the two speak one build's link.
         tokio::task::spawn_blocking(super::handoff::follow_shell)
             .await

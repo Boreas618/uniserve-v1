@@ -85,7 +85,6 @@ pub(crate) struct Deployment {
     pub(crate) streams: Vec<StreamHandoff>,
     pub(crate) token: CancellationToken,
     pub(crate) next: Next,
-    pub(crate) refused: Option<String>,
     pub(crate) commanded: Option<OwnedFd>,
     pub(crate) previous: Option<handoff::Previous>,
 }
@@ -335,7 +334,6 @@ pub(crate) async fn run_resumed(resumed: Resumed, shutdown: CancellationToken) -
         admin,
         command,
         next,
-        refused,
         commanded,
         previous,
     } = resumed;
@@ -358,7 +356,6 @@ pub(crate) async fn run_resumed(resumed: Resumed, shutdown: CancellationToken) -
         streams,
         token,
         next,
-        refused,
         commanded,
         previous,
     };
@@ -714,7 +711,6 @@ impl Node {
             leader: Arc::clone(&live.leader),
             daemon: Arc::clone(&live.daemon),
             stated: live.stated.clone(),
-            status_stop: live.status_stop.clone(),
         })
     }
 
@@ -1008,7 +1004,6 @@ impl Node {
             streams: Vec::new(),
             token,
             next: Next::Serve,
-            refused: None,
             commanded: None,
             previous: None,
         }))
@@ -1027,7 +1022,6 @@ impl Node {
             streams,
             token,
             next,
-            refused,
             commanded,
             previous,
         } = brought;
@@ -1146,13 +1140,13 @@ impl Node {
             Next::Converge(change) => {
                 let node = Arc::clone(&self);
                 tokio::spawn(async move {
-                    Box::pin(node.resume(change, refused, commanded, previous)).await;
+                    Box::pin(node.resume(change, commanded, previous)).await;
                 });
             }
             Next::Apply(submitted) => {
                 let node = Arc::clone(&self);
                 tokio::spawn(async move {
-                    Box::pin(node.apply_submitted(submitted, refused, commanded, previous)).await;
+                    Box::pin(node.apply_submitted(submitted, commanded, previous)).await;
                 });
             }
         }
@@ -1771,7 +1765,6 @@ impl Node {
     async fn resume(
         self: Arc<Self>,
         change: Change,
-        refused: Option<String>,
         commanded: Option<OwnedFd>,
         previous: Option<handoff::Previous>,
     ) {
@@ -1785,27 +1778,8 @@ impl Node {
                 .inspect_err(|error| warn!("the command's connection does not go on: {error:#}"))
                 .ok()
         });
-        let began = Instant::now();
-        let ended: Result<Record, ChangeError> = match refused {
-            Some(reason) => {
-                let message = format!("the next image refused the deployment: {reason}");
-                let recorded = self
-                    .revisions
-                    .ended(
-                        number,
-                        Status::RolledBack,
-                        message.clone(),
-                        began.elapsed().as_secs_f64(),
-                    )
-                    .map_err(ChangeError::state);
-                self.observe_revision(number);
-                recorded.and(Err(ChangeError::new(message)))
-            }
-            None => {
-                let converged = self.converge_after_exec(number, force, command.as_ref());
-                Box::pin(converged).await
-            }
-        };
+        let converged = self.converge_after_exec(number, force, command.as_ref());
+        let ended: Result<Record, ChangeError> = Box::pin(converged).await;
         match &ended {
             Ok(record) => {
                 info!(revision = number, result = ?record.result, "the change after the exec ended");

@@ -220,8 +220,7 @@ impl StorageServer {
         let serving = Arc::clone(&control);
         let thread = std::thread::spawn(move || {
             // The socket's lock is held for as long as the server serves.
-            let _lock = lock;
-            server.run(&serving).unwrap();
+            server.run(&serving, &lock).unwrap();
         });
 
         Self {

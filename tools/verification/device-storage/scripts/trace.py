@@ -239,7 +239,9 @@ def records(run_dir):
         while path is not None:
             chain.append(path)
             handovers = [
-                rec for rec in files[path] if rec["event"]["kind"] == "handover"
+                rec
+                for rec in files[path]
+                if rec["event"]["kind"] == "handed_over"
             ]
             current, path = path, None
             if handovers:
@@ -248,7 +250,7 @@ def records(run_dir):
                     p
                     for p in files
                     if pid(p) == successor
-                    and files[p][0]["event"]["kind"] == "resumed"
+                    and files[p][0]["event"]["kind"] == "taken_over"
                     and p not in chain
                     and (pid(p) != pid(current) or number(p) > number(current))
                 ]
@@ -386,7 +388,7 @@ class Run:
                 self.roles[ev["client"]] = ev["role"]
                 if ev["role"] == "transfer":
                     self.ts_starts += 1
-            elif kind == "exec_agreed":
+            elif kind == "handed_over":
                 self.restarts += 1
             elif kind == "input":
                 self.collect_input(ev["parsed"])
@@ -860,7 +862,6 @@ class Run:
         """
         steps, ended = [], {}
         start = None
-        handing_over = False
         for index, rec in enumerate(self.recs):
             ev, st = rec["event"], rec["state"]
             kind = ev["kind"]
@@ -880,15 +881,6 @@ class Run:
                         "a run whose last record is an input, "
                         "with no image after it"
                     )
-                if handing_over:
-                    # The reset of the Transfer Server's reservations an exec
-                    # makes is part of the handover (`Handover`), checked once
-                    # its successor resumed.
-                    if ev["parsed"]["_"] != "TransferServerReset":
-                        raise Outside(
-                            f"an input {ev['parsed']['_']} during a handover"
-                        )
-                    continue
                 acts = self.input_steps(
                     ev["parsed"], st["ledger"], after["ledger"]
                 )
@@ -903,11 +895,6 @@ class Run:
                     act["view"] = view if act["check"] == "ledger" else "none"
                     steps.append(act)
                 continue
-            if kind == "handover":
-                handing_over = True
-                continue
-            if kind == "resumed":
-                handing_over = False
             acts = self.event_steps(ev, rec, self.recs[index - 1]["state"])
             # A task the server held before and holds no more ended, with what
             # it was when last held.
@@ -1221,9 +1208,15 @@ class Run:
             return [{"act": "TsOut"}, {"act": "TsReap"}]
         if kind == "tasks_settled":
             return [{"act": "TsSettle"}]
-        if kind == "exec_agreed":
+        if kind in ("handover_begun", "boundary", "handover_refused"):
+            return [{"act": "Same"}]
+        if kind == "handed_over":
             return [{"act": "BeginRestart"}, {"act": "Agree"}]
-        if kind == "resumed":
+        if kind == "taken_over":
+            if rec["state"]["transfer"]["up"]:
+                raise Outside(
+                    "a handover that kept its Transfer Server running"
+                )
             return [{"act": "Handover"}]
         if kind == "request":
             return self.request_steps(ev, rec, before)

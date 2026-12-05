@@ -91,6 +91,8 @@
 //! ([`ErrorKind::Unavailable`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 use ::storage::protocol::{
     Allocation, ContextBytes, EndBandwidth, ErrorKind, Event, Exposed, Extent, FabricExport, Link,
@@ -98,8 +100,8 @@ use ::storage::protocol::{
     Sharing, Span, TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
 };
 
-use super::exposures::{self, Bytes, Exposures, RegisteredOutcome, UnexposeOutcome};
 pub(super) use super::exposures::Exposing;
+use super::exposures::{self, Bytes, Exposures, RegisteredOutcome, UnexposeOutcome};
 use super::{Attachment, Handling, Server, StorageId, invalid, stale_claim};
 use crate::ClientId;
 use crate::buffer_pool::Revoke;
@@ -155,6 +157,26 @@ pub(super) struct PendingPoolTransfer {
     pub(super) remote: super::sessions::RemoteTransfers,
 }
 
+/// The Transfer Server's state as a handover passes it to the successor, nothing of it in
+/// flight ([`Transfers::hand_over`]).
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct TransfersHandoff {
+    process: crate::child::ProcessHandoff,
+    client: Option<ClientId>,
+    next_task: u64,
+    sessions: Vec<(u64, ClientId)>,
+    next_session: u64,
+    links: Vec<LinkBandwidth>,
+    ends: Vec<EndBandwidth>,
+    reads: Vec<::storage::protocol::ReadBandwidth>,
+    task_ns: Option<u64>,
+    timed: bool,
+    contexts: Vec<ContextBytes>,
+    measured: bool,
+    exposures: exposures::ExposuresHandoff,
+    totals: Vec<(String, Vec<TaskTotal>)>,
+}
+
 /// The Transfer Server process, its connection and its tasks.
 pub(super) struct Transfers {
     pub(super) process: Process,
@@ -166,6 +188,9 @@ pub(super) struct Transfers {
     next_session: u64,
     /// The allocations the connected Transfer Server was given.
     given: BTreeSet<Allocation>,
+    /// Incremented whenever `given` changes, so a handover's ledger pre-copy detects stale
+    /// snapshots before placing the boundary.
+    given_version: u64,
     /// What it measured: every link of this host when it started, and the
     /// links from other hosts it timed since.
     links: Vec<LinkBandwidth>,
@@ -261,6 +286,7 @@ impl Transfers {
             sessions: BTreeMap::new(),
             next_session: 1,
             given: BTreeSet::new(),
+            given_version: 0,
             links: Vec::new(),
             ends: Vec::new(),
             reads: Vec::new(),
@@ -310,18 +336,92 @@ impl Transfers {
             .collect()
     }
 
-    /// Every deployment's totals, as an exec of the process passes them over.
-    pub(super) fn task_totals(&self) -> Vec<(String, Vec<TaskTotal>)> {
-        self.totals
-            .keys()
-            .map(|deployment| (deployment.clone(), self.totals(deployment)))
-            .collect()
+    /// Whether nothing of the Transfer Server is in flight: no task runs or lingers, no pool
+    /// transfer waits for it, no freed storage waits for its release, and no exposure waits for
+    /// its registration, landing or deregistration, nor a revocation for its readers.
+    pub(super) fn quiescent(&self) -> bool {
+        self.tasks.is_empty()
+            && self.pending_pool_transfers.is_empty()
+            && self.lingering.is_empty()
+            && self.freeing.is_none()
+            && self.unsent.is_empty()
+            && self.releasing.is_empty()
+            && self.unreleased.is_empty()
+            && self.exposures.quiescent()
     }
 
-    /// Takes over the totals a predecessor passed on.
-    pub(super) fn resume_totals(&mut self, handoff: Vec<(String, Vec<TaskTotal>)>) {
-        for (deployment, totals) in handoff {
-            let entry = self.totals.entry(deployment).or_default();
+    /// The current mutation version of `given`, tracked by a handover's pre-copy phase.
+    pub(in crate::server) fn given_version(&self) -> u64 {
+        self.given_version
+    }
+
+    /// A snapshot of every allocation given to the Transfer Server for a handover's pre-copy
+    /// phase.
+    pub(in crate::server) fn given_snapshot(&self) -> Vec<Allocation> {
+        self.given.iter().cloned().collect()
+    }
+
+    /// The Transfer Server's state as a handover's successor takes it, once nothing of it is in
+    /// flight ([`Self::quiescent`]): its supervisor, its connected client, its sessions, what it
+    /// measured, the live exposures it registered, and the totals of what each deployment's tasks
+    /// copied. The allocations it was given travel ahead of the boundary in the pre-copied ledger
+    /// snapshot. The process goes on with its connection, its reservations and its registrations.
+    pub(super) fn hand_over(&self, pidfd: impl FnOnce(&Arc<OwnedFd>) -> usize) -> TransfersHandoff {
+        TransfersHandoff {
+            process: self.process.hand_over(pidfd),
+            client: self.client,
+            next_task: self.next_task,
+            sessions: self
+                .sessions
+                .iter()
+                .map(|(number, client)| (*number, *client))
+                .collect(),
+            next_session: self.next_session,
+            links: self.links.clone(),
+            ends: self.ends.clone(),
+            reads: self.reads.clone(),
+            task_ns: self.task_ns,
+            timed: self.timed,
+            contexts: self.contexts.clone(),
+            measured: self.measured,
+            exposures: self.exposures.hand_over(),
+            totals: self
+                .totals
+                .keys()
+                .map(|deployment| (deployment.clone(), self.totals(deployment)))
+                .collect(),
+        }
+    }
+
+    /// The Transfer Server a predecessor handed over ([`Self::hand_over`]), its supervisor
+    /// waiting as `restart_after` states, the running process's pidfd given by `pidfd` from its
+    /// index.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Process::take_over`] does.
+    pub(super) fn take_over(
+        handoff: TransfersHandoff,
+        given: BTreeSet<Allocation>,
+        restart_after: crate::child::Backoff,
+        pidfd: impl FnOnce(usize) -> std::io::Result<Arc<OwnedFd>>,
+    ) -> std::io::Result<Self> {
+        let mut transfers = Self::new(Process::take_over(handoff.process, restart_after, pidfd)?);
+        transfers.client = handoff.client;
+        transfers.next_task = handoff.next_task;
+        transfers.sessions = handoff.sessions.into_iter().collect();
+        transfers.next_session = handoff.next_session;
+        transfers.given = given;
+        transfers.links = handoff.links;
+        transfers.ends = handoff.ends;
+        transfers.reads = handoff.reads;
+        transfers.task_ns = handoff.task_ns;
+        transfers.timed = handoff.timed;
+        transfers.contexts = handoff.contexts;
+        transfers.measured = handoff.measured;
+        transfers.exposures = Exposures::take_over(handoff.exposures);
+        for (deployment, totals) in handoff.totals {
+            let entry = transfers.totals.entry(deployment).or_default();
             for total in totals {
                 entry[total.priority.rank()] = Total {
                     bytes: total.bytes,
@@ -329,6 +429,7 @@ impl Transfers {
                 };
             }
         }
+        Ok(transfers)
     }
 
     /// Records task `task` and counts its bytes in its deployment's total.
@@ -826,10 +927,10 @@ impl Server {
                 }
             }
             let cancel_tasks = tasks.clone();
-            let to_deregister =
-                self.transfers
-                    .exposures
-                    .revoke(deployment, revoke, bytes, unplaced, tasks);
+            let to_deregister = self
+                .transfers
+                .exposures
+                .revoke(deployment, revoke, bytes, unplaced, tasks);
             for number in to_deregister {
                 self.deregister(number, false);
             }
@@ -1155,6 +1256,7 @@ impl Server {
                 Ok((descriptor, _)) => {
                     let storage = self.next_part;
                     self.next_part += 1;
+                    self.note_ledger_change();
                     self.storages.insert(
                         storage,
                         super::ledger::Backing {
@@ -1172,7 +1274,9 @@ impl Server {
                 Err(error) => {
                     tracing::warn!(%error, "no host storage to time a task by: its cost is unknown");
                     for storage in storages {
-                        self.storages.remove(&storage);
+                        if self.storages.remove(&storage).is_some() {
+                            self.note_ledger_change();
+                        }
                     }
                     return;
                 }
@@ -1239,7 +1343,9 @@ impl Server {
             tracing::warn!(?status, "the task timing a task's cost did not complete");
         }
         for storage in [storages.0, storages.1] {
-            self.storages.remove(&storage);
+            if self.storages.remove(&storage).is_some() {
+                self.note_ledger_change();
+            }
             self.allocation_released(Allocation::Storage { storage });
         }
     }
@@ -1276,6 +1382,7 @@ impl Server {
         if !self.transfers.given.insert(allocation.clone()) {
             return;
         }
+        self.transfers.given_version += 1;
         let Some(attachment) = mapping.attachment else {
             return;
         };
@@ -1547,7 +1654,10 @@ impl Server {
     pub(super) fn transfer_server_gone(&mut self) {
         tracing::warn!("the Transfer Server disconnected");
         self.transfers.client = None;
-        self.transfers.given.clear();
+        if !self.transfers.given.is_empty() {
+            self.transfers.given.clear();
+            self.transfers.given_version += 1;
+        }
         // No report of a release comes any more: the creating handles it held go with its
         // process, which the held responses wait for ([`Self::settle_lost_tasks`]).
         self.transfers.unsent.clear();
@@ -1662,6 +1772,7 @@ impl Server {
         if !self.transfers.given.remove(&allocation) {
             return;
         }
+        self.transfers.given_version += 1;
         if let Some(transfer_server) = self.transfers.client {
             self.events.push((
                 transfer_server,

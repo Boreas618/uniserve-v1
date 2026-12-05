@@ -21,8 +21,8 @@
 //! - The main loop sends work ([`Thread::send`]) and waits for the result
 //!   of what it responds to a client with at once ([`Thread::call`]): a session
 //!   opened or closed, an engine found gone, a task's progress and end, a
-//!   peer's holds, the pools' listing, and at an exec of the process the
-//!   freeze and the handoff. The thread takes work at the start of each turn, and
+//!   peer's holds, the pools' listing, and at a handover of the server the
+//!   snapshot and the boundary. The thread takes work at the start of each turn, and
 //!   a send fires the thread's wake, which ends its sleep.
 //! - The thread sends notices ([`Thread::notices`]): a task to start, with
 //!   what it copies, and a task to stop. A notice wakes the main loop
@@ -60,15 +60,17 @@
 //! ring comes to that, and it changed nothing. A queue pair whose indices the engine broke is
 //! served no more.
 //!
-//! An exec of the process freezes the thread: it takes no request and reads
-//! no `completed` word, so no work starts, while the tasks run to their end
-//! and their completions are written. Once no task is outstanding, but those
-//! whose end can no longer be heard (a task of another host whose helper's
-//! connection failed, [`BufferPool::lost`]), the thread's whole state, every
-//! pool's image with its queue pairs and the blocks such tasks hold, passes to
-//! the process's next image ([`Pools::hand_over`], [`Thread::start`]); the
-//! queue pairs keep their indices, and requests submitted meanwhile wait in
-//! the rings.
+//! A two-process handover of the server carries the thread's pools to the successor while they
+//! serve (`crate::buffer_pool::log`): the thread snapshots each pool and, from then on, sends the
+//! inputs it acted on in batches as it goes idle ([`Pools::snapshot`]); the successor's thread
+//! restores and replays them as they arrive ([`Pools::restore`], [`Pools::replay`]). The boundary
+//! is placed in one call from the main loop once no task of any pool is outstanding
+//! ([`Pools::boundary`]): the thread delivers its pools' completions, closes their logs and stops
+//! serving, without a turn between the check and the stop. The successor replays the last
+//! records, opens the queue pairs and serves from the indices the predecessor published
+//! ([`Pools::take_over`]); requests submitted meanwhile wait in the rings. A successor that
+//! refuses the boundary leaves the pools to the predecessor, whose thread serves them again
+//! ([`Pools::resume_serving`]).
 
 mod deployment;
 
@@ -80,33 +82,23 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use service::{Wake, Waker};
 use storage::protocol::{BufferPoolListing, ErrorKind, Holding, RetainedWeights, Segment};
 use storage::runtime::{Open, Opened, OwnerId, RequestId};
 
-use self::deployment::{Deployment, QueueHandoff};
-#[cfg(doc)]
-use crate::buffer_pool::BufferPool;
-use crate::buffer_pool::serde_image::{PoolOwned, PoolOwnedFormat13};
-use crate::buffer_pool::{ClientId, FORMATS, LentBlocks, QueueId, Revoke};
+pub(in crate::server) use self::deployment::Boundary;
+use self::deployment::Deployment;
+use crate::buffer_pool::log::Held;
+use crate::buffer_pool::{BufferPool, ClientId, LentBlocks, QueueId, Revoke};
 use crate::server::holders::Holders;
 use crate::timer::monotonic;
 
 pub(in crate::server) use self::deployment::Grant;
-pub(super) use self::deployment::{Copy, Granters, HostPart, Notice, Seen};
+pub(super) use self::deployment::{Copy, HostPart, Notice};
+use crate::server::succession::{Message, Outbox};
 
 /// Work the main loop sends the thread, run with the thread's state.
 pub(super) type Work = Box<dyn FnOnce(&mut Pools) + Send>;
-
-/// The thread's state as it crosses an exec of the process: per deployment,
-/// its pool `P` (borrowed to write it, owned to read it), the number of its
-/// next session and its queue pairs; the queue pairs' descriptors
-/// (`storage::QueueDescriptors`) travel apart, in this order.
-#[derive(Serialize, Deserialize)]
-struct Handoff<P> {
-    deployments: Vec<(String, P, ClientId, Vec<QueueHandoff>)>,
-}
 
 /// What sends the main loop notices and wakes it: the buffer pool's
 /// thread, and the helpers that talk to other hosts for its tasks.
@@ -153,20 +145,14 @@ pub(super) struct Thread {
 }
 
 impl Thread {
-    /// Starts the thread: with no pool, or going on with the state a
-    /// predecessor passed on (`image`, the bytes of [`Pools::hand_over`] in
-    /// an image format this build reads, that format, and the queue pairs'
-    /// descriptors in its order). `limits` is how long a transfer and a put to the remote store
-    /// may take, in nanoseconds.
+    /// Starts the thread with no pool; a handover's successor gives it the predecessor's pools
+    /// ([`Pools::restore`], [`Pools::take_over`]). `limits` is how long a transfer and a put to
+    /// the remote store may take, in nanoseconds.
     ///
     /// # Errors
     ///
-    /// Fails when the pipe or the thread cannot be made, or the state
-    /// passed on cannot be made again.
-    pub(super) fn start(
-        limits: (u64, u64),
-        image: Option<(Vec<u8>, u32, Vec<OwnedFd>)>,
-    ) -> io::Result<Self> {
+    /// Fails when the pipe or the thread cannot be made.
+    pub(super) fn start(limits: (u64, u64)) -> io::Result<Self> {
         use rustix::pipe::{PipeFlags, pipe_with};
 
         let (reader, writer) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
@@ -179,38 +165,20 @@ impl Thread {
         let thread_notifier = notifier.clone();
         let waker = Waker::new()?;
         let awake = waker.wake();
-        let (started, result) = mpsc::channel::<io::Result<()>>();
         let thread = std::thread::Builder::new()
             .name("buffer-pool".into())
             .spawn(move || {
-                let pools = match image {
-                    Some((bytes, format, descriptors)) => {
-                        Pools::resume(&bytes, format, descriptors, limits)
-                    }
-                    None => Ok(BTreeMap::new()),
-                };
-                let deployments = match pools {
-                    Ok(deployments) => {
-                        let _ = started.send(Ok(()));
-                        deployments
-                    }
-                    Err(error) => {
-                        let _ = started.send(Err(error));
-                        return;
-                    }
-                };
                 let pools = Pools {
-                    deployments,
-                    frozen: false,
+                    deployments: BTreeMap::new(),
+                    stopped: false,
+                    outbox: None,
+                    restoring: BTreeMap::new(),
                     limits,
                     notifier: thread_notifier,
                     trace: None,
                 };
                 serve(&jobs, waker, pools);
             })?;
-        result
-            .recv()
-            .map_err(|_| io::Error::other("the buffer pool's thread ended at its start"))??;
         Ok(Self {
             work: Some(work),
             awake,
@@ -274,9 +242,14 @@ impl Drop for Thread {
     }
 }
 
+/// Each pool's boundary by its deployment, and every queue pair's descriptors in the order of the
+/// pools and their queue pairs: what a handover's boundary takes of the pools' thread.
+pub(in crate::server) type Boundaries = (Vec<(String, Boundary)>, Vec<OwnedFd>);
+
 /// The thread's loop: work first, then a turn; after a turn that found
 /// nothing, the sleep ([`Pools::sleep`]), which `waker` ends when the main
-/// loop sends work.
+/// loop sends work. A thread stopped at a handover's boundary turns no more
+/// and waits for work alone.
 fn serve(jobs: &mpsc::Receiver<Work>, mut waker: Waker, mut pools: Pools) {
     loop {
         loop {
@@ -286,7 +259,11 @@ fn serve(jobs: &mpsc::Receiver<Work>, mut waker: Waker, mut pools: Pools) {
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
         }
-        if !pools.turn() {
+        if pools.stopped {
+            let mut descriptors = [waker.poll_fd()];
+            let _ = ::service::wait_ready(&mut descriptors, None);
+            waker.drain();
+        } else if !pools.turn() {
             pools.sleep(&mut waker);
         }
     }
@@ -296,9 +273,14 @@ fn serve(jobs: &mpsc::Receiver<Work>, mut waker: Waker, mut pools: Pools) {
 /// pairs.
 pub(super) struct Pools {
     deployments: BTreeMap<String, Deployment>,
-    /// An exec of the process is under way: no request is taken and no
-    /// `completed` word read.
-    frozen: bool,
+    /// The boundary of a handover was placed: the thread turns no more, so it makes no ring
+    /// operation the successor does not see.
+    stopped: bool,
+    /// Where the pools' snapshots and logs go while a handover carries them to a successor.
+    outbox: Option<Outbox>,
+    /// In a handover's successor, each pool restored from the predecessor's snapshot and
+    /// replayed up to the last batch of its log, with what the thread holds between its inputs.
+    restoring: BTreeMap<String, (BufferPool, Held)>,
     /// How long a transfer and a put to the remote store may take.
     limits: (u64, u64),
     notifier: Notifier,
@@ -314,7 +296,7 @@ impl Pools {
         let mut busy = false;
         let mut notices = Vec::new();
         for (deployment, hosted) in &mut self.deployments {
-            let (working, sent) = hosted.turn(deployment, self.frozen, now);
+            let (working, sent) = hosted.turn(deployment, now);
             busy |= working;
             notices.extend(sent);
         }
@@ -322,6 +304,11 @@ impl Pools {
             self.notify(notice);
         }
         self.report_retired();
+        // The logs leave in batches as the thread goes idle, so a turn that responds steps
+        // sends nothing; the successor replays them as they arrive.
+        if !busy {
+            self.send_logs();
+        }
         // A trace writes out as its buffers fill, and the rest once the thread has nothing to do,
         // so a turn that responds steps writes no more than a full buffer.
         if !busy {
@@ -359,11 +346,7 @@ impl Pools {
     /// sends work (`waker`), or the earliest task deadline of any pool
     /// passes.
     fn sleep(&mut self, waker: &mut Waker) {
-        let frozen = self.frozen;
-        let armed = self
-            .deployments
-            .values()
-            .all(|hosted| hosted.arm_queues(frozen));
+        let armed = self.deployments.values().all(Deployment::arm_queues);
 
         if armed {
             let mut descriptors = vec![waker.poll_fd()];
@@ -430,45 +413,6 @@ impl Pools {
         hosted.withdraw(deployment, region, segment)
     }
 
-    /// The granter of each entry of every deployment's pool tables ([`Deployment::granters`]),
-    /// which an exec passes on beside the pools' images.
-    pub(super) fn granters(&self) -> Vec<(String, Granters)> {
-        self.deployments
-            .iter()
-            .map(|(deployment, hosted)| (deployment.clone(), hosted.granters()))
-            .collect()
-    }
-
-    /// Takes the granters a predecessor image passed on ([`Self::granters`]). A pool's entry
-    /// passed on without one has no granter: no live epoch granted it.
-    pub(super) fn resume_granters(&mut self, granters: Vec<(String, Granters)>) {
-        for (deployment, granted) in granters {
-            if let Some(hosted) = self.deployments.get_mut(&deployment) {
-                hosted.resume_granters(granted);
-            }
-        }
-    }
-
-    /// The entries of every deployment's pool tables whose storage this host's ledger held at
-    /// their grant ([`Deployment::seen`]), which an exec passes on beside the pools' images.
-    pub(super) fn seen(&self) -> Vec<(String, Seen)> {
-        self.deployments
-            .iter()
-            .map(|(deployment, hosted)| (deployment.clone(), hosted.seen()))
-            .collect()
-    }
-
-    /// Takes the entries a predecessor image passed on as seen at their grant
-    /// ([`Self::seen`]). An entry passed on without that record is judged by whether this host
-    /// sees its region's storage.
-    pub(super) fn resume_seen(&mut self, seen: Vec<(String, Seen)>) {
-        for (deployment, entries) in seen {
-            if let Some(hosted) = self.deployments.get_mut(&deployment) {
-                hosted.resume_seen(entries);
-            }
-        }
-    }
-
     /// See [`Deployment::reclaim`], for the pool of `deployment`.
     pub(super) fn reclaim(&mut self, deployment: &str, holders: &Holders<'_>) {
         if let Some(hosted) = self.deployments.get_mut(deployment) {
@@ -494,11 +438,27 @@ impl Pools {
         open: &Open,
     ) -> Result<(ClientId, Opened, Vec<OwnedFd>), String> {
         let (limits, trace) = (self.limits, self.trace.as_deref());
+        let created = !self.deployments.contains_key(deployment);
         let hosted = self
             .deployments
             .entry(deployment.to_owned())
             .or_insert_with(|| Deployment::new(deployment, limits, trace));
-        hosted.open(deployment, open)
+        let opened = hosted.open(deployment, open)?;
+        // A pool made while a handover carries the pools leaves as a snapshot of its own, from
+        // which its log goes on.
+        if created && let Some(outbox) = &self.outbox {
+            let image = hosted
+                .snapshot(deployment)
+                .map_err(|error| error.to_string())?;
+            outbox.send(
+                &Message::Pool {
+                    deployment: deployment.to_owned(),
+                    image,
+                },
+                Vec::new(),
+            );
+        }
+        Ok(opened)
     }
 
     /// Ends the session `client` of the pool of `deployment` and drops its
@@ -567,14 +527,6 @@ impl Pools {
         self.deployments
             .get(deployment)
             .is_none_or(|hosted| hosted.still_retired(region))
-    }
-
-    /// Goes on waiting for the host region `region` of `deployment`'s pool to retire, as a
-    /// predecessor of this process asked ([`Self::retire_region`]).
-    pub(super) fn watch_retiring(&mut self, deployment: &str, region: &str) {
-        if let Some(hosted) = self.deployments.get_mut(deployment) {
-            hosted.watch_retiring(region);
-        }
     }
 
     /// The update of an epoch on trial is committed
@@ -686,94 +638,182 @@ impl Pools {
             .collect()
     }
 
-    /// An exec of the process is under way: no request is taken and no
-    /// `completed` word read from now on.
-    pub(super) fn freeze(&mut self) {
-        self.frozen = true;
-    }
-
-    /// Whether the thread is frozen and no task of any pool is outstanding but those of
-    /// `quarantined` (by deployment), whose end can no longer be heard: its state may pass to
-    /// the process's next image, which keeps the blocks those tasks hold.
-    pub(super) fn quiet(&self, quarantined: &BTreeSet<(String, (QueueId, RequestId))>) -> bool {
-        self.frozen
-            && self
-                .deployments
-                .iter()
-                .all(|(deployment, hosted)| hosted.is_quiet(deployment, quarantined))
-    }
-
-    /// The thread's whole state for the process's next image: the bytes of every
-    /// pool's image with its queue pairs, and the queue pairs' descriptors in
-    /// their order. The thread is frozen first, and holds nothing afterwards, so
-    /// that it writes nothing the next image writes again.
+    /// Starts carrying the pools to a handover's successor through `outbox`: each pool's
+    /// snapshot leaves now, and its log in batches from then on ([`Self::send_logs`]).
     ///
     /// # Errors
     ///
-    /// Fails when a pool cannot be written or a descriptor duplicated.
-    pub(super) fn hand_over(&mut self) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
-        self.frozen = true;
-        // The completions the pools produced go into the queue pairs'
-        // pending records, which travel in order, and the traces keep them.
+    /// Fails when a pool has no image; no snapshot that left is then followed by a log.
+    pub(super) fn snapshot(&mut self, outbox: Outbox) -> io::Result<()> {
         for (deployment, hosted) in &mut self.deployments {
-            hosted.deliver(deployment);
+            let image = hosted.snapshot(deployment)?;
+            outbox.send(
+                &Message::Pool {
+                    deployment: deployment.clone(),
+                    image,
+                },
+                Vec::new(),
+            );
         }
-        let mut descriptors = Vec::new();
-        let mut deployments = Vec::with_capacity(self.deployments.len());
-        for (deployment, hosted) in &self.deployments {
-            deployments.push(hosted.hand_over(deployment, &mut descriptors)?);
-        }
-        let bytes = rmp_serde::to_vec(&Handoff { deployments }).map_err(io::Error::other)?;
-        self.deployments.clear();
-        Ok((bytes, descriptors))
+        self.outbox = Some(outbox);
+        Ok(())
     }
 
-    /// The pools a predecessor passed on in image format `format`, which
-    /// this build reads ([`FORMATS`]: the state's reader checked it), each
-    /// checked, with their queue pairs, which go on from the indices the
-    /// predecessor published.
-    fn resume(
-        bytes: &[u8],
-        format: u32,
-        descriptors: Vec<OwnedFd>,
-        limits: (u64, u64),
-    ) -> io::Result<BTreeMap<String, Deployment>> {
-        let passed: Vec<(String, PoolOwned, ClientId, Vec<QueueHandoff>)> = match format {
-            13 => {
-                let handoff: Handoff<PoolOwnedFormat13> =
-                    rmp_serde::from_slice(bytes).map_err(io::Error::other)?;
-                handoff
-                    .deployments
-                    .into_iter()
-                    .map(|(deployment, PoolOwnedFormat13(pool), next, queues)| {
-                        (deployment, pool, next, queues)
-                    })
-                    .collect()
-            }
-            newest if newest == FORMATS.newest() => {
-                let handoff: Handoff<PoolOwned> =
-                    rmp_serde::from_slice(bytes).map_err(io::Error::other)?;
-                handoff.deployments
-            }
-            other => {
-                return Err(io::Error::other(format!(
-                    "the buffer pools' image is of format {other}; this build reads formats {FORMATS}"
-                )));
-            }
+    /// Sends each pool's inputs logged since its last batch, while a handover carries the pools.
+    fn send_logs(&mut self) {
+        let Some(outbox) = &self.outbox else {
+            return;
         };
+        for (deployment, hosted) in &mut self.deployments {
+            let records = hosted.take_log();
+            if !records.is_empty() {
+                outbox.send(
+                    &Message::Log {
+                        deployment: deployment.clone(),
+                        records,
+                    },
+                    Vec::new(),
+                );
+            }
+        }
+    }
+
+    /// Places the boundary of a handover when no task of any pool is outstanding but those of
+    /// `quarantined` (by deployment), whose end can no longer be heard: the thread stops
+    /// serving at once, in this call, and returns what it holds beside each pool, with every
+    /// queue pair's descriptors in their order. `None` while a task is outstanding; the thread
+    /// goes on serving then.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a pool's log cannot be closed or a descriptor duplicated; the thread goes on
+    /// serving, its logs closed, so no boundary is placed on this handover.
+    pub(super) fn boundary(
+        &mut self,
+        quarantined: &BTreeSet<(String, (QueueId, RequestId))>,
+    ) -> io::Result<Option<Boundaries>> {
+        let quiet = self
+            .deployments
+            .iter()
+            .all(|(deployment, hosted)| hosted.is_quiet(deployment, quarantined));
+        if !quiet {
+            return Ok(None);
+        }
+        // The last batches leave before the boundary, which carries only what the thread
+        // logged since.
+        self.send_logs();
+        self.outbox = None;
+        let mut descriptors = Vec::new();
+        let mut boundaries = Vec::with_capacity(self.deployments.len());
+        for (deployment, hosted) in &mut self.deployments {
+            boundaries.push((
+                deployment.clone(),
+                hosted.boundary(deployment, &mut descriptors)?,
+            ));
+        }
+        self.stopped = true;
+        Ok(Some((boundaries, descriptors)))
+    }
+
+    /// The successor refused the boundary: the thread serves its pools again, as it held them.
+    pub(super) fn resume_serving(&mut self) {
+        self.stopped = false;
+        self.end_precopy();
+    }
+
+    /// The handover that carries the pools ended: their snapshots and logs leave no more.
+    pub(super) fn end_precopy(&mut self) {
+        self.outbox = None;
+        for hosted in self.deployments.values_mut() {
+            hosted.drop_log();
+        }
+    }
+
+    /// The successor serves the pools: the thread lets go of them without another ring
+    /// operation, its queue pairs' mappings closing with them.
+    pub(super) fn retire(&mut self) {
+        self.deployments.clear();
+    }
+
+    /// In a handover's successor, restores `deployment`'s pool from the predecessor's snapshot
+    /// `image` of format `format`, replacing an earlier one
+    /// ([`crate::buffer_pool::log::restore_format`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails on an image that does not read as a pool's.
+    pub(super) fn restore(
+        &mut self,
+        deployment: String,
+        format: u32,
+        image: &[u8],
+    ) -> io::Result<()> {
+        let (mut pool, mut held) =
+            crate::buffer_pool::log::restore_format(image, format, self.limits).map_err(
+                |error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("the snapshot of {deployment}'s buffer pool: {error}"),
+                    )
+                },
+            )?;
+        crate::buffer_pool::log::discard_effects(&mut pool, &mut held);
+        self.restoring.insert(deployment, (pool, held));
+        Ok(())
+    }
+
+    /// In a handover's successor, replays a batch of `deployment`'s log on its restored pool.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no snapshot of the pool was restored or a record does not replay.
+    pub(super) fn replay(&mut self, deployment: &str, records: &[u8]) -> io::Result<()> {
+        let invalid = |what: String| io::Error::new(io::ErrorKind::InvalidData, what);
+        let (pool, held) = self.restoring.get_mut(deployment).ok_or_else(|| {
+            invalid(format!(
+                "a log of {deployment}'s buffer pool came before its snapshot"
+            ))
+        })?;
+        crate::buffer_pool::log::replay(pool, held, records)
+            .map(drop)
+            .map_err(|error| invalid(format!("the log of {deployment}'s buffer pool: {error}")))
+    }
+
+    /// In a handover's successor, takes over every pool at the boundary
+    /// ([`Deployment::take_over`]), the queue pairs' descriptors in `descriptors` in their
+    /// order, and serves them from now on. Every restored pool has its boundary.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a pool's boundary or snapshot is missing or a pool cannot be taken over; the
+    /// thread serves no pool then.
+    pub(super) fn take_over(
+        &mut self,
+        boundaries: Vec<(String, Boundary)>,
+        descriptors: Vec<OwnedFd>,
+    ) -> io::Result<()> {
+        let invalid = |what: String| io::Error::new(io::ErrorKind::InvalidData, what);
         let mut descriptors = descriptors.into_iter();
         let mut deployments = BTreeMap::new();
-        for (deployment, pool_owned, next, queues) in passed {
-            let hosted = Deployment::resume(
+        for (deployment, boundary) in boundaries {
+            let restored = self.restoring.remove(&deployment).ok_or_else(|| {
+                invalid(format!("no snapshot of {deployment}'s buffer pool came"))
+            })?;
+            let hosted = Deployment::take_over(
                 &deployment,
-                pool_owned,
-                next,
-                queues,
+                restored,
+                boundary,
                 &mut descriptors,
-                limits,
+                self.limits,
             )?;
             deployments.insert(deployment, hosted);
         }
-        Ok(deployments)
+        if let Some(deployment) = self.restoring.keys().next() {
+            return Err(invalid(format!(
+                "{deployment}'s buffer pool came without its boundary"
+            )));
+        }
+        self.deployments = deployments;
+        Ok(())
     }
 }

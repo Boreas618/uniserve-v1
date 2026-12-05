@@ -15,8 +15,8 @@ pub(super) struct Followed {
 }
 
 impl Node {
-    /// Coordinates all connected member daemons to `fexecve` in place into this leader's own
-    /// executable and sysroot. If any member fails or refuses, rolls back every member that
+    /// Coordinates all connected member daemons to hand over to a successor running this leader's
+    /// own executable and sysroot. If any member fails or refuses, rolls back every member that
     /// already upgraded before returning the refusal so leader rollback restores a uniform cluster.
     pub(super) async fn upgrade_members(&self, live: &LiveDeployment) -> Result<(), String> {
         // The members execute the file this leader's image was installed at, which their hosts
@@ -138,7 +138,6 @@ impl Node {
                 let target = handoff::Target {
                     image,
                     sysroot: Some(sysroot),
-                    reading: handoff::Reading::Refused,
                     members: handoff::Members::Stay,
                 };
                 Box::pin(handoff::exec(
@@ -158,7 +157,6 @@ impl Node {
             Err(error) => format!("the daemon could not execute the submitted image: {error:#}"),
         }
     }
-
 
     /// Executes a planned leader handover from this leader to joined member `target`
     /// (`Leadership.tla`, `Handover.tla`): applies any non-handover changes first (e.g., moving
@@ -620,7 +618,6 @@ impl Node {
                         let target = handoff::Target {
                             image,
                             sysroot: None,
-                            reading: handoff::Reading::Refused,
                             members: handoff::Members::Stay,
                         };
                         Box::pin(handoff::exec(
@@ -649,18 +646,15 @@ impl Node {
         }
     }
 
-
-    /// Goes on with a submission an image executed this one for ([`Next::Apply`]): reads the
-    /// package at its address with this image's configuration, validates it and applies it, as
-    /// [`Node::submit_package`] does for a submission of this image's own executable, the
-    /// command's connection resumed from `commanded` hearing how the change ended. `refused`
-    /// states why this image did not take the deployment over, when the exec failed and the image
-    /// that executed it goes on instead. A change that does not converge here has the image
-    /// `previous` executed again, which serves the current revision.
+    /// Goes on with a submission a predecessor of another image passed on to this daemon for
+    /// ([`Next::Apply`]): reads the package at its address with this image's configuration,
+    /// validates it and applies it, as [`Node::submit_package`] does for a submission of this
+    /// image's own executable, the command's connection resumed from `commanded` hearing how the
+    /// change ended. A change that does not converge here passes the deployment back to a
+    /// successor of the image `previous`, which serves the current revision.
     pub(super) async fn apply_submitted(
         self: Arc<Self>,
         submitted: Submitted,
-        refused: Option<String>,
         commanded: Option<OwnedFd>,
         previous: Option<handoff::Previous>,
     ) {
@@ -675,76 +669,70 @@ impl Node {
                 .inspect_err(|error| warn!("the command's connection does not go on: {error:#}"))
                 .ok()
         });
-        let ended = match refused {
-            Some(reason) => Err(format!(
-                "the submitted image refused the deployment: {reason}"
-            )),
-            None => {
-                // An older daemon image that predates sysroot forwarding hands off a new binary
-                // under its own `HLSE_SYSROOT`. If the waiting CLI still declares another
-                // sysroot on its command socket, re-exec once into that sysroot before reading
-                // the package or built-ins.
-                let sysroot_redirect =
-                    match chained_connection.as_ref().and_then(command::peer_sysroot) {
-                        Some(sysroot) => match other_sysroot(&sysroot) {
-                            Ok(true) => Some(Ok(sysroot)),
-                            Ok(false) => None,
-                            Err(reason) => Some(Err(reason)),
-                        },
-                        None => None,
-                    };
-                match sysroot_redirect {
-                    Some(Ok(sysroot)) => match service::image::installed_path() {
-                        Ok(image) => Err(self
-                            .hand_submission(submitted.address, image, sysroot, chained_connection)
-                            .await),
-                        Err(error) => Err(format!("reading this daemon's executable: {error:#}")),
-                    },
-                    Some(Err(reason)) => Err(reason),
-                    None => match self.read_and_validate_package(submitted.address).await {
-                        Ok(package) => {
-                            // Upgrade all connected member daemons into this leader's image and
-                            // sysroot before starting standbys or new-epoch workers on them.
-                            let upgraded = match self.live() {
-                                Some(live) => self.upgrade_members(&live).await,
-                                None => Ok(()),
-                            };
-                            match upgraded {
-                                Ok(()) => {
-                                    // The standby the handed-over epoch keeps starts as the change
-                                    // begins, as after the exec of a change this image's
-                                    // predecessor began.
-                                    if let Some(live) = self.live() {
-                                        live.leader.replicas()[0].start_standby();
-                                    }
-                                    let held = command.as_ref().map_or_else(
-                                        CancellationToken::new,
-                                        command::Connection::held,
-                                    );
-                                    let submission = Submission {
-                                        held,
-                                        connection: chained_connection,
-                                        executed: true,
-                                        previous: previous
-                                            .as_ref()
-                                            .and_then(|prev| prev.clone_backup().ok()),
-                                    };
-                                    Box::pin(self.apply(
-                                        package,
-                                        OPERATOR,
-                                        None,
-                                        submitted.force,
-                                        Some(&submission),
-                                    ))
-                                    .await
-                                    .map_err(|refused| refused.message)
+        let ended = {
+            // An older daemon image that predates sysroot forwarding hands off a new binary
+            // under its own `HLSE_SYSROOT`. If the waiting CLI still declares another
+            // sysroot on its command socket, re-exec once into that sysroot before reading
+            // the package or built-ins.
+            let sysroot_redirect = match chained_connection.as_ref().and_then(command::peer_sysroot)
+            {
+                Some(sysroot) => match other_sysroot(&sysroot) {
+                    Ok(true) => Some(Ok(sysroot)),
+                    Ok(false) => None,
+                    Err(reason) => Some(Err(reason)),
+                },
+                None => None,
+            };
+            match sysroot_redirect {
+                Some(Ok(sysroot)) => match service::image::installed_path() {
+                    Ok(image) => Err(self
+                        .hand_submission(submitted.address, image, sysroot, chained_connection)
+                        .await),
+                    Err(error) => Err(format!("reading this daemon's executable: {error:#}")),
+                },
+                Some(Err(reason)) => Err(reason),
+                None => match self.read_and_validate_package(submitted.address).await {
+                    Ok(package) => {
+                        // Upgrade all connected member daemons into this leader's image and
+                        // sysroot before starting standbys or new-epoch workers on them.
+                        let upgraded = match self.live() {
+                            Some(live) => self.upgrade_members(&live).await,
+                            None => Ok(()),
+                        };
+                        match upgraded {
+                            Ok(()) => {
+                                // The standby the handed-over epoch keeps starts as the change
+                                // begins, as after the exec of a change this image's
+                                // predecessor began.
+                                if let Some(live) = self.live() {
+                                    live.leader.replicas()[0].start_standby();
                                 }
-                                Err(reason) => Err(reason),
+                                let held = command
+                                    .as_ref()
+                                    .map_or_else(CancellationToken::new, command::Connection::held);
+                                let submission = Submission {
+                                    held,
+                                    connection: chained_connection,
+                                    executed: true,
+                                    previous: previous
+                                        .as_ref()
+                                        .and_then(|prev| prev.clone_backup().ok()),
+                                };
+                                Box::pin(self.apply(
+                                    package,
+                                    OPERATOR,
+                                    None,
+                                    submitted.force,
+                                    Some(&submission),
+                                ))
+                                .await
+                                .map_err(|refused| refused.message)
                             }
+                            Err(reason) => Err(reason),
                         }
-                        Err(reason) => Err(reason),
-                    },
-                }
+                    }
+                    Err(reason) => Err(reason),
+                },
             }
         };
         match &ended {
@@ -767,15 +755,14 @@ impl Node {
         }
     }
 
-    /// Executes `previous`, the image that executed this one, again with the current revision's
-    /// configuration, after a change this image was executed for did not converge. `previous`
-    /// is executed only once it states that it reads the handoff (`handoff::Reading::Confirmed`),
-    /// and this image is the one the handoff goes back to should it not, so the deployment goes
-    /// on either way.
+    /// Passes the deployment back to a successor of `previous`, the image whose daemon passed it
+    /// on to this one, with the current revision's configuration, after a change this image was
+    /// passed it for did not converge. The successor goes on only once it accepted the proposal,
+    /// and this daemon serves on should it not, so the deployment goes on either way.
     pub(super) async fn execute_previous(&self, previous: handoff::Previous) {
         Box::pin(self.execute_previous_image(previous)).await;
-        // The exec returns only when it did not replace this image, which serves on: the
-        // engines lost while its launches were held start here.
+        // The succession returns only when the successor did not serve, and this daemon serves
+        // on: the engines lost while its launches were held start here.
         if let Some(live) = self.live() {
             live.leader.release_launches();
         }
@@ -798,8 +785,8 @@ impl Node {
         }
     }
 
-    /// Executes `previous` again ([`Self::execute_previous`]); returns only when the exec did
-    /// not replace this image.
+    /// Passes the deployment back to a successor of `previous` ([`Self::execute_previous`]);
+    /// returns only when the successor did not serve.
     async fn execute_previous_image(&self, previous: handoff::Previous) {
         let (previous, sysroot, _within) = previous.into_parts();
         let current = self
@@ -834,12 +821,9 @@ impl Node {
             .and_then(|own| Ok((self.exec_context(&live)?, own)));
         let executed = match prepared {
             Ok((ctx, own)) => {
-                // The previous image may be older than the fields this image writes and than
-                // the refusal of a handoff it cannot read, so it reads the handoff first.
                 let target = handoff::Target {
                     image: previous,
                     sysroot,
-                    reading: handoff::Reading::Confirmed,
                     members: handoff::Members::RollBack(self.shutdown.clone()),
                 };
                 Box::pin(handoff::exec(

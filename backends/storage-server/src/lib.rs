@@ -44,7 +44,7 @@ use ::storage::protocol::PeerSecret;
 
 pub use child::{Children, Program};
 pub use error::Error;
-pub use server::{Control, Handoff, Rendering, Server, Storage, list};
+pub use server::{Control, Handle, Handover, Rendering, Server, Storage, Succession, list};
 
 pub(crate) type ClientId = u64;
 

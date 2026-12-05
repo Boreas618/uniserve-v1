@@ -904,12 +904,12 @@ fn a_put_frees_a_named_storage_no_tensor_lies_in() {
     assert_eq!(quota_of(&mut head).usage(), 70);
 }
 
-/// Device storage outlives the head that claimed its deployment and an exec of the
-/// state-holding process: a new head of the deployment that names the storage's scope finds it
-/// retained at the size its creator made it, its quota counting it once, and after an exec the
-/// next image maps the same bytes.
+/// Device storage outlives the head that claimed its deployment and the Storage Server's
+/// handover to a successor: a new head of the deployment that names the storage's scope finds it
+/// retained at the size its creator made it, its quota counting it once, and after the server's
+/// handover the successor maps the same bytes.
 #[test]
-fn device_storage_survives_a_head_handover_and_an_exec() {
+fn device_storage_survives_a_head_handover_and_a_server_handover() {
     use crate::server::stand_in_program;
 
     let mut server = with_stand_in();
@@ -946,8 +946,8 @@ fn device_storage_survives_a_head_handover_and_an_exec() {
         .unwrap();
     assert_eq!(quota_of(&mut second).usage(), 130);
 
-    // The exec: the next image holds the same storage, its quota and the claim.
-    server.exec(Some(stand_in_program()));
+    // The server's handover: the successor holds the same storage, its quota and the claim.
+    server.hand_over(Some(stand_in_program()));
     let (got, descriptors) = reader.get(vec![key(1)], Mode::Read, Vec::new()).unwrap();
     assert_eq!(got.storages[0].bytes, 30);
     let bytes = contents(descriptors.into_iter().next().unwrap());
@@ -1191,8 +1191,8 @@ fn every_quota(operator: &mut Client) -> Vec<Stated> {
 }
 
 /// The quotas the server states as storages are created, mapped by a successor epoch, put,
-/// released and retired equal the quotas an exec's next image counts afresh from the ledger it
-/// restores: what the server keeps as the ledger changes is what a count of every storage
+/// released and retired equal the quotas a successor of the server counts afresh from the ledger
+/// it takes over: what the server keeps as the ledger changes is what a count of every storage
 /// states.
 #[test]
 fn quotas_kept_through_changes_equal_a_count_afresh() {
@@ -1200,10 +1200,10 @@ fn quotas_kept_through_changes_equal_a_count_afresh() {
 
     let mut server = with_stand_in();
     let mut operator = Client::connect(&server.socket, Role::Operator).unwrap();
-    // The quotas the server kept, checked against those its next image counts afresh.
+    // The quotas the server kept, checked against those its successor counts afresh.
     fn checked(server: &mut Running, operator: &mut Client, stage: &str) -> Vec<Stated> {
         let kept = every_quota(operator);
-        server.exec(Some(stand_in_program()));
+        server.hand_over(Some(stand_in_program()));
         assert_eq!(kept, every_quota(operator), "{stage}");
         kept
     }
@@ -1282,9 +1282,9 @@ fn quotas_kept_through_changes_equal_a_count_afresh() {
 }
 
 /// `Item::Shadow` lies outside its deployment's quota while counting against the GPU's calibrated
-/// whole-device room, which spans deployments and survives an `exec` handover.
+/// whole-device room, which spans deployments and survives a handover.
 #[test]
-fn calibrated_gpu_room_counts_shadow_outside_quota_and_survives_exec() {
+fn calibrated_gpu_room_counts_shadow_outside_quota_and_survives_handover() {
     use crate::server::{stand_in_program, with_stand_in_configured};
 
     let mut server = with_stand_in_configured(|server| {
@@ -1359,9 +1359,9 @@ fn calibrated_gpu_room_counts_shadow_outside_quota_and_survives_exec() {
         ErrorKind::Quota
     );
 
-    // After an `exec`, the calibrated 200-byte room still holds: 30 bytes is still refused, while
+    // After a handover, the calibrated 200-byte room still holds: 30 bytes is still refused, while
     // 20 bytes fits.
-    server.exec(Some(stand_in_program()));
+    server.hand_over(Some(stand_in_program()));
     assert_eq!(
         server_error(other_worker.allocate(device(30, None).location, 30, None)),
         ErrorKind::Quota

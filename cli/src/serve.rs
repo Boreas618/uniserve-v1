@@ -15,8 +15,9 @@
 //!   daemon reports them,
 //!   and ends with the change: normally once it converged, which commits it, with a failure
 //!   status when it was refused or rolled back. While it runs the change is on trial;
-//!   interrupting it rolls the change back. A change that takes the daemon's exec goes on on the
-//!   same connection: the daemon's next image reports the rest of it.
+//!   interrupting it rolls the change back. A change that passes the deployment on to a successor
+//!   of the daemon's next image goes on on the same connection: the successor reports the rest of
+//!   it.
 //!
 //! A command that becomes a node's daemon runs as two processes: it stays in the foreground as the
 //! daemon's supervisor shell (`service::shell`), which keeps the process id the operator started
@@ -24,13 +25,12 @@
 //! serving process, which runs the deployment. The shell executes the image the serving process
 //! runs whenever that changes, as `serve --shell FD`.
 //!
-//! A daemon that executes its next image runs it as `serve --exec FD` (`daemon::exec`), which
-//! goes on with the deployment the handoff at that descriptor states. One that executes an image
-//! it replaced again first runs it as `serve --read-handoff`, which reads the handoff from its
-//! standard input and states whether it would go on with it.
+//! A daemon that passes its deployment on to its next image has the shell start that image as
+//! `serve --succeed FD` (`daemon::succession`), the successor, which goes on with the deployment
+//! its predecessor passes on over the channel at that descriptor.
 
 use std::future::Future;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
@@ -49,20 +49,17 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
         let ended = service::shell::resume(held).context("going on as the supervisor shell")?;
         return Ok(shell_ended(ended));
     }
-    if args.read_handoff {
-        let mut encoded = Vec::new();
-        std::io::stdin()
-            .read_to_end(&mut encoded)
-            .context("reading the handoff from the standard input")?;
-        daemon::exec::read(&encoded)?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if let Some(descriptor) = args.exec {
-        // The shell's descriptors are taken while the process is still single-threaded. An image
-        // a daemon with no shell executed has none, and refuses that daemon's handoff by its
-        // format (`daemon::exec`), so the daemon goes on as it was.
-        service::shell::inherit().context("taking the daemon's supervisor shell")?;
-        return run_daemon(log, |shutdown| daemon::exec::resume(descriptor, shutdown));
+    if let Some(descriptor) = args.succeed {
+        // The shell's descriptors and the channel are taken while the process is still
+        // single-threaded.
+        service::shell::inherit()
+            .context("taking the daemon's supervisor shell")?
+            .context("the successor names no supervisor shell")?;
+        let channel = service::take_inherited_fd(descriptor)
+            .context("taking the channel to the predecessor")?;
+        return run_daemon(log, |shutdown| {
+            daemon::succession::succeed(channel, shutdown)
+        });
     }
 
     let address = args

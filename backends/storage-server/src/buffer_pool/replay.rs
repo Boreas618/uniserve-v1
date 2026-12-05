@@ -505,5 +505,15 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
         }
         Input::BorrowerGone(_) => "borrower-gone".into(),
         Input::RetireRegion(region) => format!("retire-region r={region}"),
+        Input::AttachHost(client, attach) => {
+            format!(
+                "attach-host s={} r={}",
+                session(*client),
+                attach.region.name
+            )
+        }
+        Input::DetachHost(client, region) => {
+            format!("detach-host s={} r={region}", session(*client))
+        }
     }
 }

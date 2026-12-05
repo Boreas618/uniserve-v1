@@ -1,8 +1,8 @@
 //! The host tiers' share of the host's memory: which host regions keep their parts when no
 //! session names them, and which retire, as the sessions and their buffer pool decide it. The
 //! host's memory is the room each case states ([`Sessions::fit_host_tiers`]); the parts are
-//! numbers, of storages the main loop would hold. Which pool table entries nothing live holds
-//! after an exec takes the pools over, as the sessions decide it from what the ledger records.
+//! numbers, of storages the main loop would hold. Which pool table entries nothing live holds,
+//! as the sessions decide it from what the ledger records.
 
 use storage::ServerSettings;
 use storage::protocol::Segment;
@@ -193,22 +193,23 @@ fn segment(ordinal: u32) -> Segment {
 }
 
 /// What the server's ledger records as holding the memory of the pool tables of the
-/// deployment the ledger numbers `deployment`: epoch 1 is live and holds storage for `held`.
-fn held_by_epoch_1(deployment: u32, held: &[u32]) -> SegmentHolders {
+/// deployment the ledger numbers `deployment`: epoch `epoch` is live and holds storage for
+/// `held`.
+fn held_by(epoch: u64, deployment: u32, held: &[u32]) -> SegmentHolders {
     let mut index = SegmentIndex::default();
     for &ordinal in held {
-        index.add(deployment, segment(ordinal), &[1]);
+        index.add(deployment, segment(ordinal), &[epoch]);
     }
-    SegmentHolders::new([1].into(), deployment, Arc::new(Mutex::new(index)))
+    SegmentHolders::new([epoch].into(), deployment, Arc::new(Mutex::new(index)))
 }
 
-/// A Storage Server whose predecessor image recorded no granters takes over two pools: one of a
-/// deployment whose ranks lie on another host, whose segments this host's ledger never held, and
-/// one of a deployment whose ranks lie here, of which an engine that ended left one entry behind.
-/// The first pool's entries stay, held for all this host can tell; the second's orphan leaves
-/// while the entry its live epoch holds stays.
+/// Two deployments' pools, each with two segments epoch 1 granted, once epoch 1 retired and
+/// epoch 2 serves: one of a deployment whose ranks lie on another host, whose segments this
+/// host's ledger never held, and one of a deployment whose ranks lie here, whose epoch 2 holds
+/// only the first segment. The first pool's entries stay, held for all this host can tell; the
+/// second's orphan leaves while the entry its live epoch holds stays.
 #[test]
-fn a_takeover_without_granters_reclaims_only_entries_whose_storage_this_host_sees() {
+fn reclaiming_withdraws_only_entries_whose_storage_this_host_sees() {
     let mut sessions = Sessions::new(&ServerSettings::default()).unwrap();
     let (remote, local) = ("remote", "local");
     let region = "units 1";
@@ -220,8 +221,8 @@ fn a_takeover_without_granters_reclaims_only_entries_whose_storage_this_host_see
 
     // Both heads grant two segments; only the local deployment's are this host's storage.
     for (id, deployment, holders) in [
-        (1, remote, held_by_epoch_1(1, &[])),
-        (2, local, held_by_epoch_1(2, &[0, 1])),
+        (1, remote, held_by(1, 1, &[])),
+        (2, local, held_by(1, 2, &[0, 1])),
     ] {
         let run = vec![(segment(0), 4), (segment(1), 4)];
         sessions
@@ -229,22 +230,11 @@ fn a_takeover_without_granters_reclaims_only_entries_whose_storage_this_host_see
             .unwrap();
     }
 
-    // The next image takes the pools over from a predecessor that recorded no granters.
-    let (mut handoff, queues) = sessions.hand_over().unwrap();
-    handoff.granters.clear();
-    handoff.seen.clear();
-    let mut sessions = Sessions::resume(
-        handoff,
-        crate::buffer_pool::FORMATS.newest(),
-        queues,
-        &ServerSettings::default(),
-    )
-    .unwrap();
-
-    // This host's ledger holds none of the remote deployment's storage, and only the local
-    // deployment's first segment: the local engine's second segment ended without its withdrawal.
-    sessions.reclaim(remote, held_by_epoch_1(1, &[]));
-    sessions.reclaim(local, held_by_epoch_1(2, &[0]));
+    // Epoch 1 retired. This host's ledger holds none of the remote deployment's storage, and
+    // only the local deployment's first segment, for epoch 2: the local engine's second segment
+    // ended without its withdrawal.
+    sessions.reclaim(remote, held_by(2, 1, &[]));
+    sessions.reclaim(local, held_by(2, 2, &[0]));
 
     for ordinal in [1, 0] {
         sessions

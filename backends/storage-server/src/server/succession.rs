@@ -1,0 +1,1477 @@
+//! The storage server's handover to a successor process: the server goes on serving while its
+//! state is copied to the process that serves after it, and stops only at a boundary that hands
+//! over what is left, a few milliseconds of the buffer pools' thread and one encoding of the main
+//! loop's state. No client sees a connection close and no child process restarts: the listening
+//! sockets, every client's connection and pidfd, every storage's descriptor, every queue pair's
+//! memfd and doorbells, and the connector's and the Transfer Server's processes with their
+//! channels pass to the successor as they are.
+//!
+//! The predecessor and its successor speak over a Unix socket pair the process's owner gives
+//! both ([`crate::serve::Storage::hand_to`], [`crate::serve::Storage::take`]), in frames of the
+//! storage protocol's encoding with their descriptors (`service::frame`):
+//!
+//! 1. **Versions.** The predecessor states the versions its connections and sessions agreed on,
+//!    the format of its pools' images and the settings it serves with after the handover
+//!    ([`Message::Versions`]). The successor refuses them when its windows do not hold every
+//!    version, and the predecessor goes on serving.
+//! 2. **Pre-copy.** While it serves, the predecessor sends every storage's descriptor in batches
+//!    of [`BATCH`] a main-loop turn ([`Message::Storages`]), and then has the buffer pools'
+//!    thread snapshot each pool and send its input log in batches as it goes idle
+//!    ([`Message::Pool`], [`Message::Log`]). The successor's thread restores each snapshot and
+//!    replays each batch as it arrives (`crate::buffer_pool::log`). A storage number is never
+//!    taken again once its storage left (the ledger's and the host parts' numbers only grow), so
+//!    a storage sent before the boundary is the one the server holds under its number then; one
+//!    made later travels with the boundary.
+//! 3. **Boundary.** Once nothing of the main loop is in flight (no request waits or is held, no
+//!    output of the ledger is unanswered, no reply or event is unwritten, neither child runs a
+//!    task or waits for a release, no exposure waits for the Transfer Server and no revocation
+//!    for its readers), the main loop asks the pools' thread to stop if no task of a pool is
+//!    outstanding, in one call, so no task starts between the check and the stop
+//!    (`sessions::Sessions::boundary`). It then encodes its own state afresh
+//!    ([`Message::Boundary`]): the clients, the ledger's image and what its numbers stand for,
+//!    the storages' records, the sessions with each pool's last log records, the supervisors of
+//!    its children and the Transfer Server's and the connector's state; with the listeners, the
+//!    socket's lock, the pidfds, the connections, the storages made since the pre-copy and the
+//!    queue pairs' descriptors. Only the main loop's clients wait for this encoding; the pools'
+//!    thread stops just for the time from its stop to the successor's take-over of the pools.
+//! 4. **Take-over.** The successor checks the versions again, replays each pool's last records,
+//!    opens the queue pairs (after the predecessor's last ring operation) and serves them,
+//!    rebuilds the main loop, and states it serves ([`Reply::Serving`]); the predecessor lets go
+//!    of everything without another write. A successor that cannot take the boundary over
+//!    refuses it before it serves anything, and the predecessor serves on with everything it
+//!    held.
+//!
+//! The predecessor converges on a boundary within [`CONVERGENCE`] of the request; past it, it
+//! refuses the handover and serves on. A storage client whose peer process is the predecessor
+//! itself (its daemon's own connections) passes over with it; the successor's owner re-binds
+//! those to the successor's process once the predecessor ends ([`Server::rebind`]).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::io;
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use ::storage::protocol::{Allocation, Child, Role, StorageRecord, VERSIONS};
+use ::storage::runtime;
+use hlse_core::device_storage::{DeviceStorage, Image as LedgerImage};
+use serde::{Deserialize, Serialize};
+use service::host::SocketLock;
+use service::{Connection, SocketHandoff};
+
+use super::kv_storage::{KvHandoff, KvStorage};
+use super::ledger::{Backing, Names};
+use super::moves::Moves;
+use super::sessions::{Places, PlacesMap, Restoring, Sessions, SessionsHandoff};
+use super::shoot::ShootDowns;
+use super::trace::Trace;
+use super::transfers::{Transfers, TransfersHandoff};
+use super::{Client, Server, StorageId};
+use crate::ClientId;
+use crate::buffer_pool::FORMATS;
+use crate::child::{Backoff, Program};
+
+/// How many storages' descriptors one pre-copy batch duplicates and sends: a main-loop turn
+/// spends at most one batch's duplications on the handover.
+const BATCH: usize = 1024;
+
+/// How long a handover may take from its request to its boundary; past it the predecessor
+/// refuses the handover and serves on.
+pub(crate) const CONVERGENCE: Duration = Duration::from_secs(60);
+
+/// How long the main loop waits at most while a handover converges, so it places the boundary
+/// within this of the pools' thread going quiet.
+const STEP: Duration = Duration::from_millis(1);
+
+/// The version of the ledger, interned names, placed device-region runs, and Transfer Server
+/// allocations a pre-copied [`Message::Ledger`] snapshot captured.
+type LedgerVersion = (u64, usize, u64, u64);
+
+/// The ledger, interned names, storage records, GPU totals, placed device-region runs, and
+/// Transfer Server allocations pre-copied before the boundary so the successor validates and
+/// indexes all large tables while the predecessor's buffer pools keep serving.
+#[derive(Serialize, Deserialize)]
+pub(in crate::server) struct LedgerSnapshot {
+    version: LedgerVersion,
+    ledger: LedgerImage,
+    names: Names,
+    storages: Vec<(StorageId, StorageRecord)>,
+    totals: Vec<([u8; 16], u64)>,
+    places: Places,
+    given: Vec<Allocation>,
+}
+
+/// What the predecessor sends its successor, in order.
+#[derive(Serialize, Deserialize)]
+pub(in crate::server) enum Message {
+    /// The versions the predecessor's connections and sessions agreed on, the format of its
+    /// pools' images and the settings the server serves with after the handover.
+    Versions {
+        protocol: Vec<u32>,
+        runtime: Vec<u32>,
+        format: u32,
+        settings: Box<::storage::Settings>,
+    },
+    /// A batch of storages by their numbers, their descriptors travelling with the frame in
+    /// this order.
+    Storages(Vec<StorageId>),
+    /// A pool's snapshot, from which its log goes on.
+    Pool {
+        deployment: String,
+        #[serde(with = "serde_bytes")]
+        image: Vec<u8>,
+    },
+    /// A batch of a pool's log.
+    Log {
+        deployment: String,
+        #[serde(with = "serde_bytes")]
+        records: Vec<u8>,
+    },
+    /// A pre-copy of the ledger, interned names, storage records, and GPU totals, restored and
+    /// tallied in the successor before the buffer pools pause for the boundary.
+    Ledger(Box<LedgerSnapshot>),
+    /// The boundary: the remaining main loop's state, its descriptors travelling with the frame
+    /// in the order [`State`] names them.
+    Boundary(Box<State>),
+}
+
+/// What the successor answers.
+#[derive(Debug, Serialize, Deserialize)]
+enum Reply {
+    /// It speaks every version the predecessor stated.
+    Accepted,
+    /// It restored and tallied the pre-copied [`Message::Ledger`] snapshot of this version.
+    LedgerReady(LedgerVersion),
+    /// It does not go on with the handover, for this reason; it serves nothing.
+    Refused(String),
+    /// It serves from the boundary on, under this process id.
+    Serving(u32),
+}
+
+/// The main loop's state at the boundary, its descriptors travelling with the frame: the
+/// listener and its lock, the TCP listener when there is one, every pidfd of [`State::pidfds`],
+/// every client's connection and every queue pair's memfd and doorbells.
+#[derive(Serialize, Deserialize)]
+pub(in crate::server) struct State {
+    /// The versions in use, which the successor checks again: a connection may have agreed on
+    /// one since [`Message::Versions`].
+    protocol: Vec<u32>,
+    runtime: Vec<u32>,
+    format: u32,
+    /// The path the listening socket is bound to.
+    socket: PathBuf,
+    /// What the server serves with.
+    settings: ::storage::Settings,
+    /// The address the TCP listener for other hosts is bound to, whose descriptor travels.
+    tcp: Option<std::net::SocketAddr>,
+    /// How many pidfds travel; clients, peers and the children's supervisors name theirs by
+    /// index.
+    pidfds: usize,
+    clients: Vec<ClientHandoff>,
+    next_client: ClientId,
+    /// The version of the pre-copied [`Message::Ledger`] snapshot this boundary matches.
+    ledger_version: LedgerVersion,
+    /// The process behind each worker and head the ledger may name: its pid and its pidfd's
+    /// index.
+    peers: Vec<(ClientId, i32, usize)>,
+    /// The number the next part of a host region takes.
+    next_part: StorageId,
+    sessions: SessionsHandoff,
+    connector: KvHandoff,
+    transfers: TransfersHandoff,
+}
+
+/// A client's connection as the boundary passes it, its descriptor travelling apart.
+#[derive(Serialize, Deserialize)]
+struct ClientHandoff {
+    id: ClientId,
+    unix: bool,
+    pid: i32,
+    pidfd: Option<usize>,
+    role: Option<Role>,
+    /// The version of the protocol the connection agreed on at its hello.
+    version: u32,
+    /// The server's child whose channel the connection is.
+    child: Option<Child>,
+    /// Bytes received and not yet taken as frames.
+    #[serde(with = "serde_bytes")]
+    received: Vec<u8>,
+}
+
+/// Whether this build speaks every protocol version `protocol` the connections agreed on and
+/// every runtime version `sessions` the sessions agreed on, and reads the buffer pools' image of
+/// format `format`; the reason it does not otherwise.
+fn speaks(protocol: &[u32], sessions: &[u32], format: u32) -> Result<(), String> {
+    if let Some(version) = protocol.iter().find(|version| !VERSIONS.speaks(**version)) {
+        return Err(format!(
+            "a connection speaks protocol {version}; this build speaks protocol versions {VERSIONS}"
+        ));
+    }
+    if let Some(version) = sessions
+        .iter()
+        .find(|version| !runtime::VERSIONS.speaks(**version))
+    {
+        return Err(format!(
+            "a session speaks version {version} of the buffer pool's interface; this build \
+             speaks versions {}",
+            runtime::VERSIONS
+        ));
+    }
+    if !FORMATS.speaks(format) {
+        return Err(format!(
+            "the buffer pools' image is of format {format}; this build reads formats {FORMATS}"
+        ));
+    }
+    Ok(())
+}
+
+/// The pidfds a boundary names, each once.
+#[derive(Default)]
+struct Pidfds {
+    descriptors: Vec<Arc<OwnedFd>>,
+}
+
+impl Pidfds {
+    fn index(&mut self, pidfd: &Arc<OwnedFd>) -> usize {
+        if let Some(index) = self
+            .descriptors
+            .iter()
+            .position(|known| Arc::ptr_eq(known, pidfd))
+        {
+            return index;
+        }
+        self.descriptors.push(Arc::clone(pidfd));
+        self.descriptors.len() - 1
+    }
+}
+
+/// Writes one frame of `payload` with `descriptors` to `socket`, waiting for room as long as it
+/// takes.
+fn send_frame(socket: BorrowedFd<'_>, payload: &[u8], descriptors: Vec<OwnedFd>) -> io::Result<()> {
+    for mut segment in service::frame::segments(payload, descriptors)? {
+        while !segment.sent() {
+            match segment.send(socket) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    wait(socket, rustix::event::PollFlags::OUT, None)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Waits until `socket` is ready for `flags`, at most `timeout`.
+fn wait(
+    socket: BorrowedFd<'_>,
+    flags: rustix::event::PollFlags,
+    timeout: Option<Duration>,
+) -> io::Result<()> {
+    let timeout = timeout.map(|timeout| rustix::time::Timespec {
+        tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+        tv_nsec: i64::from(timeout.subsec_nanos()),
+    });
+    let mut fds = [rustix::event::PollFd::new(&socket, flags)];
+    match rustix::event::poll(&mut fds, timeout.as_ref()) {
+        Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// One end of the handover's socket pair: frames received and not yet taken.
+struct Link {
+    stream: UnixStream,
+    bytes: Vec<u8>,
+    descriptors: VecDeque<OwnedFd>,
+}
+
+impl Link {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            bytes: Vec::new(),
+            descriptors: VecDeque::new(),
+        }
+    }
+
+    /// Sends `message` with `descriptors`.
+    fn send<T: Serialize>(&self, message: &T, descriptors: Vec<OwnedFd>) -> io::Result<()> {
+        let payload = ::storage::protocol::encode(message)?;
+        send_frame(self.stream.as_fd(), &payload, descriptors)
+    }
+
+    /// The next frame, decoded, with its descriptors: waits for it on a blocking stream, and is
+    /// `None` on a non-blocking one until it arrived whole.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the peer closed its end, the stream fails or the frame does not decode.
+    fn receive<T: for<'de> Deserialize<'de>>(&mut self) -> io::Result<Option<(T, Vec<OwnedFd>)>> {
+        loop {
+            if let Some((payload, descriptors)) =
+                service::frame::take(&mut self.bytes, &mut self.descriptors)
+            {
+                return Ok(Some((::storage::protocol::decode(&payload)?, descriptors)));
+            }
+            let mut buffer = vec![0_u8; 1 << 16];
+            match service::frame::receive_with_descriptors(
+                self.stream.as_fd(),
+                &mut buffer,
+                &mut self.descriptors,
+            ) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the other end of the handover closed its link",
+                    ));
+                }
+                Ok(received) => self.bytes.extend_from_slice(&buffer[..received]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// Where the predecessor's main loop and its pools' thread send what the successor reads: a
+/// thread of its own writes each frame in the order it was sent, so neither waits for the
+/// socket. A message that cannot be encoded fails the outbox, and no boundary is placed on it.
+#[derive(Clone)]
+pub(in crate::server) struct Outbox {
+    frames: mpsc::Sender<(Vec<u8>, Vec<OwnedFd>)>,
+    failed: Arc<AtomicBool>,
+}
+
+impl Outbox {
+    /// The outbox of `stream`, whose writing thread ends once every outbox of it dropped or a
+    /// write failed.
+    fn start(stream: UnixStream) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
+        let (frames, written) = mpsc::channel::<(Vec<u8>, Vec<OwnedFd>)>();
+        let writer = std::thread::Builder::new()
+            .name("storage-handover".into())
+            .spawn(move || {
+                for (payload, descriptors) in written {
+                    send_frame(stream.as_fd(), &payload, descriptors)?;
+                }
+                Ok(())
+            })?;
+        let outbox = Self {
+            frames,
+            failed: Arc::new(AtomicBool::new(false)),
+        };
+        Ok((outbox, writer))
+    }
+
+    /// Sends `message` with `descriptors` after everything sent before, returning its encoded
+    /// byte length (0 on encoding failure).
+    pub(in crate::server) fn send(&self, message: &Message, descriptors: Vec<OwnedFd>) -> usize {
+        match ::storage::protocol::encode(message) {
+            Ok(payload) => {
+                let len = payload.len();
+                if self.frames.send((payload, descriptors)).is_err() {
+                    self.failed.store(true, Ordering::Release);
+                }
+                len
+            }
+            Err(error) => {
+                tracing::error!(%error, "a message of the storage server's handover cannot be encoded");
+                self.failed.store(true, Ordering::Release);
+                0
+            }
+        }
+    }
+
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+}
+
+/// A server a successor took over ([`Server::succeed`]).
+pub struct Succession {
+    /// The server, which serves once it runs.
+    pub server: Server,
+    /// The lock of the listening socket, which the successor holds from then on.
+    pub lock: SocketLock,
+    /// The highest epoch the ledger names for each deployment, by the deployment's name.
+    pub highest: Vec<(String, u64)>,
+}
+
+/// A handover the process's owner asks of a running server ([`crate::Control::hand_to`]).
+pub struct Handover {
+    /// The predecessor's end of the socket pair.
+    pub channel: UnixStream,
+    /// The settings the server serves with after the handover; its own when unset.
+    pub settings: Option<::storage::Settings>,
+    /// Told how the handover ended: `Ok` once the successor serves, and the reason the
+    /// predecessor serves on otherwise.
+    pub outcome: mpsc::Sender<Result<(), String>>,
+}
+
+/// Where a handover under way stands.
+enum Phase {
+    /// The versions were sent; the successor has not answered.
+    Proposed,
+    /// The storages left to send, by number.
+    Copying(Vec<StorageId>),
+    /// A pre-copied [`Message::Ledger`] snapshot was sent; waiting for [`Reply::LedgerReady`]
+    /// while the server and its buffer pools keep serving.
+    SyncingLedger(LedgerVersion),
+    /// The pools' snapshots were sent; `prepared` names the ledger version the successor already
+    /// restored and tallied, if any.
+    Converging { prepared: Option<LedgerVersion> },
+}
+
+/// A ledger snapshot already validated, restored, and tallied in the successor before the
+/// boundary arrives.
+struct PreparedLedger {
+    version: LedgerVersion,
+    ledger: DeviceStorage,
+    names: Names,
+    storages: HashMap<StorageId, Backing>,
+    totals: BTreeMap<[u8; 16], u64>,
+    tally: super::quota::Tally,
+    highest: Vec<(String, u64)>,
+    places: PlacesMap,
+    given: BTreeSet<Allocation>,
+}
+
+/// A client the boundary took its connection from: what the server keeps of it beside the
+/// connection, nothing being queued or held for it then.
+struct Parked {
+    pid: i32,
+    pidfd: Option<Arc<OwnedFd>>,
+    role: Option<Role>,
+    version: u32,
+    child: Option<Child>,
+}
+
+impl Parked {
+    fn of(client: Client) -> (Self, Connection) {
+        let Client {
+            connection,
+            pid,
+            pidfd,
+            role,
+            version,
+            child,
+            ..
+        } = client;
+        let parked = Self {
+            pid,
+            pidfd,
+            role,
+            version,
+            child,
+        };
+        (parked, connection)
+    }
+
+    fn client(self, connection: Connection) -> Client {
+        Client {
+            connection,
+            pid: self.pid,
+            pidfd: self.pidfd,
+            role: self.role,
+            version: self.version,
+            child: self.child,
+            queue: VecDeque::new(),
+            held: false,
+            challenge: None,
+        }
+    }
+}
+
+/// What the predecessor gave up to send the boundary, which it takes back should the successor
+/// refuse it: its clients with their connections' handoffs.
+struct Taken {
+    clients: Vec<(ClientId, Parked, SocketHandoff)>,
+}
+
+/// Where a step left a handover.
+enum Step {
+    /// It goes on.
+    Going,
+    /// The successor serves under this process id.
+    Serving(u32),
+    /// It ended without the successor serving, for this reason; what the boundary took when one
+    /// left.
+    Refused(String, Option<Taken>),
+}
+
+/// A handover under way on the predecessor.
+pub(super) struct Handing {
+    settings: ::storage::Settings,
+    link: Link,
+    outbox: Outbox,
+    writer: Option<JoinHandle<io::Result<()>>>,
+    phase: Phase,
+    /// The storages whose descriptors left, by number.
+    sent: HashSet<StorageId>,
+    /// How many [`Message::Ledger`] pre-copy rounds have been sent; from the second round on,
+    /// new non-child client requests pause while the buffer pools keep serving so continuous
+    /// ledger mutations cannot livelock convergence.
+    ledger_rounds: u8,
+    began: Instant,
+    outcome: mpsc::Sender<Result<(), String>>,
+}
+
+impl Handing {
+    /// The handover link's descriptor, polled so the successor's replies wake the main loop
+    /// immediately.
+    pub(super) fn link_fd(&self) -> BorrowedFd<'_> {
+        self.link.stream.as_fd()
+    }
+
+    /// Whether the main loop pauses reading new non-child client requests so a follow-up ledger
+    /// pre-copy round is guaranteed to converge without livelock while the buffer pools serve on.
+    pub(super) fn pause_client_intake(&self) -> bool {
+        self.ledger_rounds >= 2
+            && matches!(
+                self.phase,
+                Phase::SyncingLedger(_) | Phase::Converging { .. }
+            )
+    }
+
+    /// How long the main loop may wait while the handover converges: not at all while storages
+    /// are left to send.
+    pub(super) fn wait(&self) -> Duration {
+        match self.phase {
+            Phase::Copying(_) => Duration::ZERO,
+            Phase::Proposed | Phase::SyncingLedger(_) | Phase::Converging { .. } => STEP,
+        }
+    }
+}
+
+impl Server {
+    /// The versions the clients' connections agreed on, the children's among them, which go on
+    /// with the handover, and the runtime versions the sessions agreed on.
+    fn versions_in_use(&self) -> (Vec<u32>, Vec<u32>) {
+        let protocol: BTreeSet<u32> = self
+            .clients
+            .values()
+            .filter(|client| client.role.is_some())
+            .map(|client| client.version)
+            .collect();
+        (
+            protocol.into_iter().collect(),
+            self.sessions.versions().into_iter().collect(),
+        )
+    }
+
+    /// Starts the handover `handover` asks for; one asked while another is under way is refused.
+    pub(super) fn begin_handover(&mut self, handover: Handover) {
+        let Handover {
+            channel,
+            settings,
+            outcome,
+        } = handover;
+        if self.handing.is_some() {
+            let _ = outcome.send(Err("a handover of the storage server is under way".into()));
+            return;
+        }
+        let started = (|| -> io::Result<Handing> {
+            let (outbox, writer) = Outbox::start(channel.try_clone()?)?;
+            channel.set_nonblocking(true)?;
+            let settings = settings.unwrap_or_else(|| self.settings.clone());
+            let (protocol, runtime) = self.versions_in_use();
+            outbox.send(
+                &Message::Versions {
+                    protocol,
+                    runtime,
+                    format: FORMATS.newest(),
+                    settings: Box::new(settings.clone()),
+                },
+                Vec::new(),
+            );
+            Ok(Handing {
+                settings,
+                link: Link::new(channel),
+                outbox,
+                writer: Some(writer),
+                phase: Phase::Proposed,
+                sent: HashSet::new(),
+                ledger_rounds: 0,
+                began: Instant::now(),
+                outcome: outcome.clone(),
+            })
+        })();
+        match started {
+            Ok(handing) => {
+                self.traced(|_| serde_json::json!({ "kind": "handover_begun" }));
+                tracing::info!("the storage server hands itself over to its successor");
+                self.handing = Some(handing);
+            }
+            Err(error) => {
+                let _ = outcome.send(Err(format!("the handover cannot start: {error}")));
+            }
+        }
+    }
+
+    /// Advances the handover under way by one step: reads the successor's answer, sends the next
+    /// batch of storages, or places the boundary once nothing is in flight. Returns, once the
+    /// successor serves, where its success is told: this server then holds nothing it may act
+    /// on, and the caller lets it go ([`Server::retire`]) before it tells the success. A handover
+    /// that fails or is refused ends here, its outcome told, and the server serves on with
+    /// everything it held.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the successor's link ends after the boundary left without its answer: the
+    /// successor may serve the pools then, so this server serves nothing any more.
+    pub(super) fn step_handover(
+        &mut self,
+        lock: &SocketLock,
+    ) -> io::Result<Option<mpsc::Sender<Result<(), String>>>> {
+        let Some(mut handing) = self.handing.take() else {
+            return Ok(None);
+        };
+        match self.advance(&mut handing, lock) {
+            Ok(Step::Going) => {
+                self.handing = Some(handing);
+                Ok(None)
+            }
+            Ok(Step::Serving(successor)) => {
+                self.traced(
+                    |_| serde_json::json!({ "kind": "handed_over", "successor": successor }),
+                );
+                Ok(Some(handing.outcome))
+            }
+            Ok(Step::Refused(refusal, taken)) => {
+                self.refused(handing, &refusal, taken);
+                Ok(None)
+            }
+            Err(error) => {
+                let _ = handing.outcome.send(Err(error.to_string()));
+                Err(error)
+            }
+        }
+    }
+
+    /// One step of `handing`: whether it goes on, the successor serves, or the handover ends
+    /// with a refusal and what the boundary took, if one left.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the successor's answer to the boundary does not come.
+    fn advance(&mut self, handing: &mut Handing, lock: &SocketLock) -> io::Result<Step> {
+        match self.converge(handing, lock) {
+            Ok(Some(taken)) => self.answer(handing, taken),
+            Ok(None) => Ok(Step::Going),
+            Err(refusal) => Ok(Step::Refused(refusal, None)),
+        }
+    }
+
+    /// Waits for the successor's answer to the boundary that left, with what it took: the
+    /// main loop serves nothing meanwhile, since its clients and its pools are the successor's
+    /// once it serves.
+    fn answer(&mut self, handing: &mut Handing, taken: Taken) -> io::Result<Step> {
+        handing.link.stream.set_nonblocking(false)?;
+        match handing.link.receive::<Reply>() {
+            Ok(Some((Reply::Serving(successor), _))) => Ok(Step::Serving(successor)),
+            Ok(Some((Reply::Refused(reason), _))) => Ok(Step::Refused(
+                format!("the successor refuses the boundary: {reason}"),
+                Some(taken),
+            )),
+            Ok(Some((reply, _))) => Err(io::Error::other(format!(
+                "the successor answered the boundary with {reply:?}"
+            ))),
+            Ok(None) => Err(io::Error::other("the successor's link does not block")),
+            Err(error) => Err(io::Error::other(format!(
+                "the successor did not answer the boundary, and may serve its pools: {error}"
+            ))),
+        }
+    }
+
+    /// Converges `handing` on its boundary: the taken state once the boundary left, `None`
+    /// while the handover goes on, and the reason it ends otherwise.
+    fn converge(
+        &mut self,
+        handing: &mut Handing,
+        lock: &SocketLock,
+    ) -> Result<Option<Taken>, String> {
+        let failed = |what: &str, error: io::Error| format!("{what}: {error}");
+        if handing.outbox.failed() || handing.writer.as_ref().is_some_and(JoinHandle::is_finished) {
+            let ended = handing
+                .writer
+                .take()
+                .map(|writer| match writer.join() {
+                    Ok(Err(error)) => error.to_string(),
+                    _ => "the handover's writer ended".to_owned(),
+                })
+                .unwrap_or_default();
+            return Err(format!("the handover's link failed: {ended}"));
+        }
+        let reply = handing
+            .link
+            .receive::<Reply>()
+            .map_err(|error| failed("the successor's link", error))?
+            .map(|(reply, _)| reply);
+        match (&mut handing.phase, reply) {
+            (_, Some(Reply::Refused(reason))) => Err(format!("the successor refuses: {reason}")),
+            (Phase::Proposed, Some(Reply::Accepted)) => {
+                // The storages the pre-copy sends: every one but those whose allocation is under
+                // way, which the boundary carries once it settled.
+                let pending: Vec<StorageId> = self
+                    .storages
+                    .keys()
+                    .filter(|storage| !self.allocating.contains_key(storage))
+                    .copied()
+                    .collect();
+                handing.phase = Phase::Copying(pending);
+                Ok(None)
+            }
+            (Phase::SyncingLedger(expected), Some(Reply::LedgerReady(ready))) => {
+                if ready != *expected {
+                    return Err(format!(
+                        "the successor prepared ledger {ready:?} instead of {expected:?}"
+                    ));
+                }
+                handing.phase = Phase::Converging {
+                    prepared: Some(ready),
+                };
+                self.try_converge(handing, lock)
+            }
+            (_, Some(reply)) => Err(format!("the successor answered {reply:?} out of turn")),
+            (Phase::Copying(pending), None) => {
+                let batch: Vec<StorageId> = pending
+                    .drain(pending.len().saturating_sub(BATCH)..)
+                    .filter(|storage| self.storages.contains_key(storage))
+                    .collect();
+                let mut descriptors = Vec::with_capacity(batch.len());
+                for storage in &batch {
+                    let backing = &self.storages[storage];
+                    descriptors.push(
+                        backing
+                            .descriptor
+                            .try_clone()
+                            .map_err(|error| failed("duplicating a storage's descriptor", error))?,
+                    );
+                }
+                handing.sent.extend(batch.iter().copied());
+                handing.outbox.send(&Message::Storages(batch), descriptors);
+                if pending.is_empty() {
+                    self.sessions
+                        .precopy(handing.outbox.clone())
+                        .map_err(|error| failed("snapshotting the buffer pools", error))?;
+                    handing.phase = Phase::Converging { prepared: None };
+                }
+                Ok(None)
+            }
+            (Phase::SyncingLedger(_), None) => {
+                if handing.began.elapsed() > CONVERGENCE {
+                    return Err(format!(
+                        "no boundary within {CONVERGENCE:?}: the successor did not finish \
+                         preparing the ledger"
+                    ));
+                }
+                Ok(None)
+            }
+            (Phase::Converging { .. }, None) => self.try_converge(handing, lock),
+            (Phase::Proposed, None) => Ok(None),
+        }
+    }
+
+    /// The current version of the ledger, storage table, GPU totals, interned names, placed
+    /// device-region runs, and Transfer Server allocations.
+    fn ledger_state_version(&self) -> LedgerVersion {
+        (
+            self.ledger_version,
+            self.names.count(),
+            self.sessions.places_version(),
+            self.transfers.given_version(),
+        )
+    }
+
+    /// Advances `Phase::Converging`: pre-copies the ledger once the main loop is quiet (while
+    /// the buffer pools keep serving), and places the boundary once the successor has prepared
+    /// the current ledger version.
+    fn try_converge(
+        &mut self,
+        handing: &mut Handing,
+        lock: &SocketLock,
+    ) -> Result<Option<Taken>, String> {
+        let failed = |what: &str, error: io::Error| format!("{what}: {error}");
+        if handing.began.elapsed() > CONVERGENCE {
+            return Err(format!(
+                "no boundary within {CONVERGENCE:?}: something of the server stayed in flight"
+            ));
+        }
+        if !self.main_loop_quiet() {
+            return Ok(None);
+        }
+        let prepared = match handing.phase {
+            Phase::Converging { prepared } => prepared,
+            _ => return Ok(None),
+        };
+        let current = self.ledger_state_version();
+        if prepared != Some(current) {
+            // Send any storage descriptors created since the previous pre-copy round so the
+            // successor has every descriptor referenced by `LedgerSnapshot`.
+            let unsent: Vec<StorageId> = self
+                .storages
+                .keys()
+                .filter(|id| !handing.sent.contains(id))
+                .copied()
+                .collect();
+            for chunk in unsent.chunks(BATCH) {
+                let mut descriptors = Vec::with_capacity(chunk.len());
+                for id in chunk {
+                    descriptors.push(
+                        self.storages[id]
+                            .descriptor
+                            .try_clone()
+                            .map_err(|error| failed("duplicating a storage's descriptor", error))?,
+                    );
+                }
+                handing.sent.extend(chunk.iter().copied());
+                handing
+                    .outbox
+                    .send(&Message::Storages(chunk.to_vec()), descriptors);
+            }
+            let snapshot = LedgerSnapshot {
+                version: current,
+                ledger: self.ledger.image(),
+                names: self.names.clone(),
+                storages: self
+                    .storages
+                    .iter()
+                    .map(|(id, backing)| (*id, backing.record))
+                    .collect(),
+                totals: self
+                    .totals
+                    .iter()
+                    .map(|(gpu, bytes)| (*gpu, *bytes))
+                    .collect(),
+                places: self.sessions.places_snapshot(),
+                given: self.transfers.given_snapshot(),
+            };
+            handing
+                .outbox
+                .send(&Message::Ledger(Box::new(snapshot)), Vec::new());
+            handing.ledger_rounds = handing.ledger_rounds.saturating_add(1);
+            handing.phase = Phase::SyncingLedger(current);
+            return Ok(None);
+        }
+        let Some((sessions, queues)) = self
+            .sessions
+            .boundary()
+            .map_err(|error| failed("placing the buffer pools' boundary", error))?
+        else {
+            return Ok(None);
+        };
+        let stopped = Instant::now();
+        let (taken, boundary_bytes) =
+            match self.send_boundary(handing, lock, sessions, queues, current) {
+                Ok(sent) => sent,
+                Err(error) => {
+                    // The pools' thread stopped for a boundary that did not leave.
+                    self.sessions.resume_serving();
+                    return Err(failed("sending the boundary", error));
+                }
+            };
+        // How long the main loop stops for the boundary's encoding; the successor's
+        // take-over follows.
+        let encoded_ms = stopped.elapsed().as_secs_f64() * 1e3;
+        self.traced(|_| serde_json::json!({ "kind": "boundary", "encoded_ms": encoded_ms }));
+        tracing::info!(
+            encoded_ms,
+            boundary_bytes,
+            since_request_ms = handing.began.elapsed().as_secs_f64() * 1e3,
+            "the storage server's boundary left for its successor"
+        );
+        Ok(Some(taken))
+    }
+
+    /// Whether nothing of the main loop is in flight: no request waits or is held, the ledger
+    /// has no output out (no fence, no follow of a session's engine, no allocation, no move and
+    /// no derivation runs), neither child runs a task nor waits for a release, no exposure waits
+    /// for the Transfer Server, no revocation waits for its readers, and every reply and event
+    /// was written. The ledger's image crosses the boundary, and an output it gave cannot.
+    fn main_loop_quiet(&self) -> bool {
+        self.shootdowns.is_empty()
+            && self.reclaim.is_quiescent()
+            && self.allocating.is_empty()
+            && self.moves.is_empty()
+            && self.derives.is_empty()
+            && self.peer_weights == 0
+            && self.kv_storage.is_quiescent()
+            && self.transfers.quiescent()
+            && self.events.is_empty()
+            && self.clients.values().all(|client| {
+                !client.held
+                    && client.queue.is_empty()
+                    && client.challenge.is_none()
+                    && client.connection.passes_on()
+            })
+    }
+
+    /// Encodes the main loop's state with `sessions` and sends it with its descriptors, the
+    /// queue pairs' `queues` last. The clients' connections are taken out to send them, and kept
+    /// to be taken back should the successor refuse.
+    fn send_boundary(
+        &mut self,
+        handing: &Handing,
+        lock: &SocketLock,
+        sessions: SessionsHandoff,
+        queues: Vec<OwnedFd>,
+        ledger_version: LedgerVersion,
+    ) -> io::Result<(Taken, usize)> {
+        let (protocol, runtime) = self.versions_in_use();
+        let socket = self.socket()?;
+        let mut pidfds = Pidfds::default();
+        let mut parked = Vec::with_capacity(self.clients.len());
+        let mut clients = Vec::with_capacity(self.clients.len());
+        let mut client_descriptors = Vec::with_capacity(self.clients.len());
+        let mut failure = None;
+        for (id, client) in std::mem::take(&mut self.clients) {
+            let (client, connection) = Parked::of(client);
+            // The connection passes on: nothing waits to be written to it, and no descriptor
+            // waits to be taken from it (`main_loop_quiet`), which nothing changed since.
+            let handoff = match connection.hand_over() {
+                Ok(handoff) => handoff,
+                Err(error) => {
+                    tracing::error!(%error, client = id, "a storage client's connection does not pass on");
+                    failure.get_or_insert(error);
+                    continue;
+                }
+            };
+            match handoff.descriptor.try_clone() {
+                Ok(descriptor) => client_descriptors.push(descriptor),
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+            clients.push(ClientHandoff {
+                id,
+                unix: handoff.unix,
+                pid: client.pid,
+                pidfd: client.pidfd.as_ref().map(|pidfd| pidfds.index(pidfd)),
+                role: client.role.clone(),
+                version: client.version,
+                child: client.child,
+                received: handoff.received.clone(),
+            });
+            parked.push((id, client, handoff));
+        }
+        let taken = Taken { clients: parked };
+        if let Some(error) = failure {
+            self.take_back(taken);
+            return Err(error);
+        }
+        let encoded = (|| -> io::Result<(State, Vec<OwnedFd>)> {
+            let peers = self
+                .peers
+                .iter()
+                .map(|(id, (pid, pidfd))| (*id, *pid, pidfds.index(pidfd)))
+                .collect();
+            let connector = self.kv_storage.hand_over(|pidfd| pidfds.index(pidfd));
+            let transfers = self.transfers.hand_over(|pidfd| pidfds.index(pidfd));
+            // A listener for other hosts the next settings state otherwise is bound by the
+            // successor; this one closes with this server.
+            let tcp = self
+                .tcp
+                .as_ref()
+                .filter(|_| handing.settings.server.tcp == self.settings.server.tcp);
+            let mut descriptors: Vec<OwnedFd> =
+                vec![OwnedFd::from(self.listener.try_clone()?), lock.duplicate()?];
+            if let Some((listener, _)) = tcp {
+                descriptors.push(OwnedFd::from(listener.try_clone()?));
+            }
+            for pidfd in &pidfds.descriptors {
+                descriptors.push(pidfd.as_fd().try_clone_to_owned()?);
+            }
+            descriptors.extend(client_descriptors);
+            descriptors.extend(queues);
+            let state = State {
+                protocol,
+                runtime,
+                format: FORMATS.newest(),
+                socket,
+                settings: handing.settings.clone(),
+                tcp: tcp.map(|(_, address)| *address),
+                pidfds: pidfds.descriptors.len(),
+                clients,
+                next_client: self.next_client,
+                ledger_version,
+                peers,
+                next_part: self.next_part,
+                sessions,
+                connector,
+                transfers,
+            };
+            Ok((state, descriptors))
+        })();
+        match encoded {
+            Ok((state, descriptors)) => {
+                let message = Message::Boundary(Box::new(state));
+                let boundary_bytes = handing.outbox.send(&message, descriptors);
+                Ok((taken, boundary_bytes))
+            }
+            Err(error) => {
+                self.take_back(taken);
+                Err(error)
+            }
+        }
+    }
+
+    /// Takes back what a boundary the successor did not take took: each client with its
+    /// connection resumed from its handoff.
+    fn take_back(&mut self, taken: Taken) {
+        for (id, client, handoff) in taken.clients {
+            match Connection::resume(handoff) {
+                Ok(connection) => {
+                    self.clients.insert(id, client.client(connection));
+                }
+                Err(error) => {
+                    tracing::error!(%error, client = id, "a storage client's connection cannot be taken back");
+                }
+            }
+        }
+    }
+
+    /// A handover that ended without the successor serving: its outcome is told with
+    /// `refusal`, and the server serves on with everything it held, its pools' thread too.
+    fn refused(&mut self, handing: Handing, refusal: &str, taken: Option<Taken>) {
+        tracing::warn!(%refusal, "the storage server serves on: its handover ended");
+        self.traced(|_| serde_json::json!({ "kind": "handover_refused" }));
+        let Handing {
+            outbox,
+            writer,
+            outcome,
+            link,
+            ..
+        } = handing;
+        if let Some(taken) = taken {
+            self.take_back(taken);
+            self.sessions.resume_serving();
+        }
+        // The pools' thread may still hold an outbox while its snapshots left: it sends no more.
+        self.sessions.end_precopy();
+        drop((outbox, link));
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
+        let _ = outcome.send(Err(refusal.to_owned()));
+    }
+
+    /// Lets go of everything after the successor took it over, without another write to a
+    /// client, a ring or a child: the pools' thread lets go of its pools and the supervisors of
+    /// their processes, which go on under the successor. What is left of this server closes
+    /// only its own copies of the descriptors.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the pools' thread ended.
+    pub(super) fn retire(&mut self) -> io::Result<()> {
+        self.sessions.retire()?;
+        self.kv_storage.let_go();
+        self.transfers.process.let_go();
+        tracing::info!("the storage server's successor serves");
+        Ok(())
+    }
+
+    /// Re-binds every client and peer whose process is `predecessor` to this process: the
+    /// connections the predecessor's process held as a client of its own server passed to this
+    /// process with the rest of it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this process's pidfd cannot be opened.
+    pub(super) fn rebind(&mut self, predecessor: i32) -> io::Result<()> {
+        let own = rustix::process::getpid();
+        let pidfd = Arc::new(rustix::process::pidfd_open(
+            own,
+            rustix::process::PidfdFlags::empty(),
+        )?);
+        let pid = own.as_raw_nonzero().get();
+        for client in self
+            .clients
+            .values_mut()
+            .filter(|client| client.pid == predecessor)
+        {
+            client.pid = pid;
+            client.pidfd = Some(Arc::clone(&pidfd));
+        }
+        for (peer, peer_pidfd) in self
+            .peers
+            .values_mut()
+            .filter(|(peer, _)| *peer == predecessor)
+        {
+            *peer = pid;
+            *peer_pidfd = Arc::clone(&pidfd);
+        }
+        Ok(())
+    }
+
+    /// Takes the server over from the predecessor at the other end of `channel` as a successor:
+    /// reads the versions, the pre-copy and the boundary, and serves from then on, running its
+    /// children from `program` once one of them ends.
+    ///
+    /// # Errors
+    ///
+    /// Fails, having told the predecessor why, when this build does not speak the versions in
+    /// use or the state cannot be taken over; fails also when the predecessor closed the link.
+    pub fn succeed(
+        channel: UnixStream,
+        node: String,
+        program: Option<Program>,
+    ) -> io::Result<Succession> {
+        let mut link = Link::new(channel);
+        let mut restoring: Option<Restoring> = None;
+        let mut image_format = FORMATS.newest();
+        let mut stored: HashMap<StorageId, OwnedFd> = HashMap::new();
+        let mut prepared: Option<PreparedLedger> = None;
+        // The first restore or replay that failed: the boundary is refused then.
+        let mut failure: Option<String> = None;
+        loop {
+            let (message, descriptors) = link
+                .receive::<Message>()?
+                .ok_or_else(|| io::Error::other("the handover's link does not block"))?;
+            match message {
+                Message::Versions {
+                    protocol,
+                    runtime,
+                    format,
+                    settings,
+                } => {
+                    if let Err(reason) = speaks(&protocol, &runtime, format) {
+                        link.send(&Reply::Refused(reason.clone()), Vec::new())?;
+                        return Err(io::Error::other(reason));
+                    }
+                    image_format = format;
+                    restoring = Some(Restoring::start(&settings.server)?);
+                    link.send(&Reply::Accepted, Vec::new())?;
+                }
+                Message::Storages(numbers) => {
+                    if numbers.len() != descriptors.len() {
+                        failure.get_or_insert_with(|| {
+                            "a batch of storages lacks descriptors".to_owned()
+                        });
+                    }
+                    stored.extend(numbers.into_iter().zip(descriptors));
+                }
+                Message::Pool { deployment, image } => {
+                    if let (Some(restoring), None) = (&restoring, &failure)
+                        && let Err(error) = restoring.restore(deployment, image_format, image)
+                    {
+                        failure = Some(error.to_string());
+                    }
+                }
+                Message::Log {
+                    deployment,
+                    records,
+                } => {
+                    if let (Some(restoring), None) = (&restoring, &failure)
+                        && let Err(error) = restoring.replay(deployment, records)
+                    {
+                        failure = Some(error.to_string());
+                    }
+                }
+                Message::Ledger(snapshot) => {
+                    if let Some(reason) = failure.take() {
+                        link.send(&Reply::Refused(reason.clone()), Vec::new())?;
+                        return Err(io::Error::other(reason));
+                    }
+                    // Return descriptors from any earlier pre-copy round so still-live storages
+                    // remain available to the fresh snapshot.
+                    if let Some(previous) = prepared.take() {
+                        for (id, backing) in previous.storages {
+                            stored.insert(id, backing.descriptor);
+                        }
+                    }
+                    match Self::prepare_ledger(*snapshot, &mut stored) {
+                        Ok(ready) => {
+                            let version = ready.version;
+                            prepared = Some(ready);
+                            link.send(&Reply::LedgerReady(version), Vec::new())?;
+                        }
+                        Err(error) => {
+                            link.send(&Reply::Refused(error.to_string()), Vec::new())?;
+                            return Err(error);
+                        }
+                    }
+                }
+                Message::Boundary(state) => {
+                    // What the predecessor sent and let go of before the boundary closes here.
+                    drop(stored);
+                    let taken = match (restoring.take(), prepared.take(), failure) {
+                        (Some(restoring), Some(prepared), None) => Self::take_boundary(
+                            *state,
+                            descriptors,
+                            prepared,
+                            restoring,
+                            node,
+                            program,
+                        ),
+                        (None, _, _) => {
+                            Err(io::Error::other("the boundary came before the versions"))
+                        }
+                        (_, None, _) => {
+                            Err(io::Error::other("the boundary came before the ledger"))
+                        }
+                        (_, _, Some(failure)) => Err(io::Error::other(failure)),
+                    };
+                    return match taken {
+                        Ok(taken) => {
+                            link.send(&Reply::Serving(std::process::id()), Vec::new())?;
+                            Ok(taken)
+                        }
+                        Err(error) => {
+                            link.send(&Reply::Refused(error.to_string()), Vec::new())?;
+                            Err(error)
+                        }
+                    };
+                }
+            }
+        }
+    }
+
+    /// Validates, restores, and tallies a pre-copied [`LedgerSnapshot`] against the descriptors
+    /// in `stored` while the predecessor keeps serving.
+    fn prepare_ledger(
+        snapshot: LedgerSnapshot,
+        stored: &mut HashMap<StorageId, OwnedFd>,
+    ) -> io::Result<PreparedLedger> {
+        let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
+        let mut storages = HashMap::with_capacity(snapshot.storages.len());
+        for (id, record) in snapshot.storages {
+            let descriptor = stored
+                .remove(&id)
+                .ok_or_else(|| invalid("a storage's descriptor did not come"))?;
+            storages.insert(id, Backing { record, descriptor });
+        }
+        let highest = highest_epochs(&snapshot.ledger, &snapshot.names);
+        // The image is checked against the ledger's invariant before the ledger is rebuilt
+        // from it: a state that does not hold it is not gone on with.
+        let mut ledger = DeviceStorage::restore(snapshot.ledger)
+            .ok_or_else(|| invalid("the boundary's ledger does not hold the ledger's invariant"))?;
+        let tally = super::quota::Tally::from_ledger(&ledger, &snapshot.names, &storages);
+        ledger.track_changes();
+        Ok(PreparedLedger {
+            version: snapshot.version,
+            ledger,
+            names: snapshot.names,
+            storages,
+            totals: snapshot.totals.into_iter().collect(),
+            tally,
+            highest,
+            places: snapshot.places.into_iter().collect(),
+            given: snapshot.given.into_iter().collect(),
+        })
+    }
+
+    /// The server the boundary `state` states, its descriptors `descriptors` in the order it
+    /// names them, the already-restored ledger `prepared`, and its pools taken over by
+    /// `restoring`.
+    fn take_boundary(
+        state: State,
+        descriptors: Vec<OwnedFd>,
+        prepared: PreparedLedger,
+        restoring: Restoring,
+        node: String,
+        program: Option<Program>,
+    ) -> io::Result<Succession> {
+        let started = Instant::now();
+        let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
+        speaks(&state.protocol, &state.runtime, state.format).map_err(io::Error::other)?;
+        if prepared.version != state.ledger_version {
+            return Err(invalid(
+                "the boundary's ledger version does not match the prepared ledger",
+            ));
+        }
+        let mut descriptors = descriptors.into_iter();
+        let mut next = || {
+            descriptors
+                .next()
+                .ok_or_else(|| invalid("the boundary lacks a descriptor"))
+        };
+        let listener = UnixListener::from(next()?);
+        listener.set_nonblocking(true)?;
+        let lock = next()?;
+        let tcp = match (state.tcp, &state.settings.server.tcp) {
+            (Some(address), _) => {
+                let listener = std::net::TcpListener::from(next()?);
+                listener.set_nonblocking(true)?;
+                Some((listener, address))
+            }
+            // The predecessor accepted other hosts elsewhere or not at all: the successor binds
+            // the endpoint its settings state now.
+            (None, Some(endpoint)) => {
+                let listener = super::bind_tcp(endpoint)?;
+                listener.set_nonblocking(true)?;
+                let address = listener.local_addr()?;
+                tracing::info!(%address, "accepting other hosts' connections");
+                Some((listener, address))
+            }
+            (None, None) => None,
+        };
+        let pidfds: Vec<Arc<OwnedFd>> = (0..state.pidfds)
+            .map(|_| next().map(Arc::new))
+            .collect::<io::Result<_>>()?;
+        let pidfd = |index: usize| {
+            pidfds
+                .get(index)
+                .cloned()
+                .ok_or_else(|| invalid("a pidfd index is out of range"))
+        };
+        let mut clients = BTreeMap::new();
+        for client in state.clients {
+            let connection = Connection::resume(SocketHandoff {
+                descriptor: next()?,
+                unix: client.unix,
+                received: client.received,
+            })?;
+            clients.insert(
+                client.id,
+                Client {
+                    connection,
+                    pid: client.pid,
+                    pidfd: client.pidfd.map(pidfd).transpose()?,
+                    role: client.role,
+                    version: client.version,
+                    child: client.child,
+                    queue: VecDeque::new(),
+                    held: false,
+                    challenge: None,
+                },
+            );
+        }
+        let mut peers = HashMap::with_capacity(state.peers.len());
+        for (id, pid, index) in state.peers {
+            peers.insert(id, (pid, pidfd(index)?));
+        }
+        let PreparedLedger {
+            ledger,
+            names,
+            storages,
+            totals,
+            tally,
+            highest,
+            places,
+            given,
+            ..
+        } = prepared;
+        let backoff = Backoff::of(&state.settings.server);
+        let kv_storage = KvStorage::take_over(state.connector, backoff, pidfd)?;
+        let transfers = Transfers::take_over(state.transfers, given, backoff, pidfd)?;
+        let shootdowns = ShootDowns::new(state.settings.server.shoot_down())?;
+        let directory = crate::directory::Directory::new(node.clone(), &state.settings)?;
+        let queues = (0..state.sessions.queues * ::storage::QueueDescriptors::COUNT)
+            .map(|_| next())
+            .collect::<io::Result<Vec<_>>>()?;
+        // The pools are served from here on: nothing above may refuse the boundary after the
+        // successor's first ring operation.
+        let sessions = Sessions::take_over(
+            state.sessions,
+            places,
+            restoring,
+            queues,
+            &state.settings.server,
+        )?;
+        let mut server = Self {
+            listener,
+            tcp,
+            clients,
+            next_client: state.next_client,
+            storages,
+            next_part: state.next_part,
+            ledger,
+            ledger_version: 0,
+            names,
+            tally,
+            peers,
+            allocating: BTreeMap::new(),
+            totals,
+            reclaim: super::reclaim::Coordinator::new()?,
+            shootdowns,
+            kv_storage,
+            transfers,
+            program,
+            moves: Moves::default(),
+            derives: super::derives::Derives::default(),
+            peer_weights: 0,
+            events: Vec::new(),
+            handing: None,
+            trace: Trace::default(),
+            sessions,
+            readiness: None,
+            // The directory is not passed on: every node, this one among them, states its
+            // pages again with its next report, on the connections the server goes on with.
+            directory,
+            settings: state.settings.clone(),
+            node,
+        };
+        // Re-register connected local workers and engine heads with the reclaim coordinator.
+        let connected: Vec<(ClientId, String, u64, bool)> = server
+            .clients
+            .iter()
+            .filter_map(|(&cid, client)| {
+                client.pidfd.as_ref()?;
+                match &client.role {
+                    Some(Role::Worker { scope, epoch, .. }) => {
+                        Some((cid, scope.deployment.clone(), *epoch, false))
+                    }
+                    Some(Role::Head {
+                        deployment, epoch, ..
+                    }) if *epoch > 0 => Some((cid, deployment.clone(), *epoch, true)),
+                    _ => None,
+                }
+            })
+            .collect();
+        for (cid, deployment, epoch, is_engine_head) in connected {
+            let dep_id = server.names.deployment_id(&deployment);
+            server
+                .reclaim
+                .note_connected_proc(cid, dep_id, epoch, is_engine_head);
+        }
+        server.watch_pools(state.settings.server.buffer_pool_trace.clone());
+        // The trace goes on in a new file, whose first record is the state the server took over.
+        server.trace = Trace::open(state.settings.server.server_trace.as_deref());
+        server.traced(|_| serde_json::json!({ "kind": "taken_over" }));
+        tracing::info!(
+            clients = server.clients.len(),
+            tensors = server.ledger.list_tensors().count(),
+            take_over_ms = started.elapsed().as_secs_f64() * 1e3,
+            "the storage server serves after its predecessor"
+        );
+        Ok(Succession {
+            server,
+            lock: SocketLock::resume(lock, state.socket),
+            highest,
+        })
+    }
+}
+
+/// The highest epoch the ledger image `ledger` names for each deployment across its claimed,
+/// published, discarded and tensor-publisher epochs, by the deployment's name.
+fn highest_epochs(ledger: &LedgerImage, names: &Names) -> Vec<(String, u64)> {
+    let mut highest: BTreeMap<String, u64> = BTreeMap::new();
+    let mut note = |deployment: u32, epoch: u64| {
+        let name = names.deployment(deployment).to_owned();
+        let entry = highest.entry(name).or_default();
+        *entry = (*entry).max(epoch);
+    };
+    for (deployment, epochs) in &ledger.deployments {
+        for epoch in epochs
+            .epochs
+            .iter()
+            .chain(epochs.published.iter())
+            .chain(epochs.discarded.iter())
+        {
+            note(*deployment, *epoch);
+        }
+    }
+    for (_, tensor) in &ledger.tensors {
+        note(tensor.publisher.0, tensor.publisher.1);
+    }
+    highest.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests;
