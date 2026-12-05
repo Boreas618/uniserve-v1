@@ -276,7 +276,11 @@ impl Runner for TinyRunner {
         Ok(bucket)
     }
 
-    fn execute(&mut self, _batch: &Batch, _tables: &BlockTables) -> Result<BatchOutput> {
+    fn execute(
+        &mut self,
+        _batch: &Batch,
+        _tables: &BlockTables,
+    ) -> Result<platform::Done<BatchOutput>> {
         Err(Error::State("a runner with no device executes nothing"))
     }
 }
@@ -596,7 +600,11 @@ impl Runner for Writes {
         Err(Error::State("the runner only profiles"))
     }
 
-    fn execute(&mut self, _batch: &Batch, _tables: &BlockTables) -> Result<BatchOutput> {
+    fn execute(
+        &mut self,
+        _batch: &Batch,
+        _tables: &BlockTables,
+    ) -> Result<platform::Done<BatchOutput>> {
         Err(Error::State("the runner only profiles"))
     }
 }

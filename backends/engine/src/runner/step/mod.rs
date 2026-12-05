@@ -73,9 +73,11 @@
 //! 6. the padded columns are written into the input block, with the host values the forward
 //!    computes, and the bucket's graph is replayed;
 //! 7. the step's outputs are copied to page-locked host memory behind it (`readback`);
-//! 8. the event behind that copy is waited for, and the copies the batch took
-//!    ([`PageWork::Ended`]); one `CallOutput` per call is assembled from the outputs on the
-//!    host, in the batch's order, a refused call's as a failure.
+//! 8. the point behind that copy is observed, which is the step's end on the runner's stream;
+//!    one `CallOutput` per call is assembled from the outputs on the host, in the batch's order,
+//!    a refused call's as a failure. The copies the batch took end with the batch: the worker,
+//!    or for a step that lands on the runner's lander thread that thread, observes their pending
+//!    work.
 //!
 //! Steps 4 to 7 are issued on one stream in that order, which is the only synchronization
 //! between them: the replay reads the slot state, the pooled page tables and the pages as the
@@ -181,7 +183,7 @@ use crate::batch::{Batch, BatchOutput, Shape as BatchShape, TimingCounters};
 use hlse::progress::{KeptEntries, KeptEntriesArgs};
 use hlse::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 use nn::TokenBatch;
-use platform::Stream;
+use platform::{Done, Stream};
 use service::span::{self, Stage};
 use tensor::{DType, Shape, Tensor};
 
@@ -200,7 +202,7 @@ use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
 use crate::runner::model::{Sampling, Scores};
 use crate::runner::policy::{self, Decision, Policy};
-use crate::runner::{CopyWait, Forward, GraphOptions, Measure, Runner};
+use crate::runner::{Forward, GraphOptions, Measure, Runner};
 use service::lock;
 
 /// The tokens one chunk of a scoring bucket's prompt projection holds: a chunk's logits and
@@ -248,17 +250,15 @@ pub enum PageWork<'a> {
         &'a mut Option<platform::Pending<()>>,
     ),
     /// The copies of blocks that start with the next batch ([`BlockTables::start_copy`]): each
-    /// from its first page to its second, returning this batch's [`CopyWait`] handles.
-    Copies(&'a [BlockCopy], &'a mut Vec<Arc<CopyWait>>),
+    /// from its first page to its second. The hook joins the pending work of every copy it
+    /// issued (their leases and the points behind them) into the given pending work, also when
+    /// it fails after issuing part of them.
+    Copies(&'a [BlockCopy], &'a mut platform::Pending<()>),
     /// What the forward of the batch reads: its state restores are resolved through the tables,
     /// each a checkpoint's pages and the live pages of the request that continues from it, and
     /// refused where an entry is missing or the live pages are read-only; each checkpoint is
     /// copied into the live pages.
     BeforeReplay(&'a Batch, &'a BlockTables),
-    /// The batch ended, or failed, or the batch another runner served that the copies started
-    /// with ([`Runner::wait_copies`]): the copies issued since the last end are waited for, so
-    /// the device has completed them when the runner returns.
-    Ended,
     /// Whether the cache's memory holds the region of this number (`KvCacheMemory::holds`): the
     /// hook sets the flag when it does, and issues nothing.
     Holds(u8, &'a Cell<bool>),
@@ -270,9 +270,8 @@ pub enum PageWork<'a> {
 /// The runner calls the hook on the worker thread: with [`PageWork::Tables`] for the changes of
 /// the device block table the worker hands it, with [`PageWork::Copies`] for the copies that
 /// start with a batch, and for every batch it serves with [`PageWork::BeforeReplay`] after the
-/// slot state's writes and before the replay, and with [`PageWork::Ended`] once the batch ended
-/// or failed; between batches, with [`PageWork::Holds`] for the regions the worker asks the
-/// runner whether it maps, and with [`PageWork::Ended`] when the worker waits for its copies.
+/// slot state's writes and before the replay; between batches, with [`PageWork::Holds`] for the
+/// regions the worker asks the runner whether it maps.
 /// The hook issues on the stream the runner's graphs replay on, or on the rank's copy stream,
 /// and waits for nothing but at the end: the stream's order places the table writes, unit resets
 /// and state copies ahead of the replay that reads the pooled tables, the planes and the live
@@ -390,9 +389,6 @@ pub struct StepRunner {
     /// The thread that wakes the worker once a step in `flights` completed on the device,
     /// started with the runner's first such step.
     lander: Option<super::Lander<Landing>>,
-    /// Per-batch asynchronous copy wait handles from the immediately preceding [`Runner::copy`]
-    /// call, awaiting handoff via [`Runner::take_copy_waits`] to an overlapping batch's lander.
-    pending_copy_waits: Option<Vec<Arc<CopyWait>>>,
     /// The shape a kernel generation of other options prepared beside the serving one, with
     /// the generation's number ([`Runner::reshape`]).
     prepared: Option<(u64, Form)>,
@@ -454,9 +450,10 @@ struct Flight {
 }
 
 /// The outputs of a step the runner's lander thread landed, which the batch's settling turn
-/// takes ([`Runner::execute`]).
+/// takes ([`Runner::execute`]), with the observed end of the step and of the copies that started
+/// with its batch.
 #[derive(Default)]
-struct Landed(Mutex<Option<Result<BatchOutput>>>);
+struct Landed(Mutex<Option<Result<platform::Done<BatchOutput>>>>);
 
 /// A step the lander thread lands: its flight, the batch it serves, the readback its outputs
 /// are copied to, where it leaves them and whom it wakes then.
@@ -465,9 +462,9 @@ struct Landing {
     batch: Arc<Batch>,
     /// The point behind the copy of the step's outputs to the host.
     event: platform::Watch,
-    /// Asynchronous copy waits issued with this batch alone, awaited here on the lander thread
-    /// rather than on the device worker thread.
-    copy_waits: Vec<Arc<CopyWait>>,
+    /// The pending work of the copies that started with this batch, observed here on the lander
+    /// thread rather than on the worker thread, which issues the next steps meanwhile.
+    copies: Option<platform::Pending<()>>,
     readback: Arc<Mutex<Readback>>,
     landed: Arc<Landed>,
     resume: Waker,
@@ -482,20 +479,17 @@ impl Landing {
         // A failed wait is the read's to report: it waits on the same event, and the device's
         // failure fails the batch there.
         let _ = self.event.synchronize();
-        let mut copy_error: Option<Error> = None;
-        for wait in &self.copy_waits {
-            if let Err(error) = wait.wait()
-                && copy_error.is_none()
-            {
-                copy_error = Some(error);
-            }
-        }
+        let copied = self
+            .copies
+            .unwrap_or_else(|| platform::Pending::new((), Vec::new(), Vec::new()))
+            .wait()
+            .map_err(Error::from);
         let landed_output = land(&mut lock(&self.readback), &self.batch, self.flight);
-        let output = match (landed_output, copy_error) {
-            (Err(error), _) => Err(error),
-            (Ok(_), Some(error)) => Err(error),
-            (Ok(output), None) => Ok(output),
-        };
+        // The batch's end is the step's joined with its copies'.
+        let output = landed_output.and_then(|output| {
+            let copied = copied?;
+            Ok(output.join(copied).split().0)
+        });
         *lock(&self.landed.0) = Some(output);
         (self.resume)();
     }
@@ -504,8 +498,12 @@ impl Landing {
 /// Lands `flight`, the step a runner launched for `batch`: waits until the device completed it
 /// and its outputs reached `readback`'s host memory, and assembles one `CallOutput` per call, in
 /// the batch's order, a refused call's as a failure (step 8 of the module documentation, but
-/// for the copies the batch took).
-fn land(readback: &mut Readback, batch: &Batch, flight: Flight) -> Result<BatchOutput> {
+/// for the copies the batch took). Returns the outputs with the observed end of the step.
+fn land(
+    readback: &mut Readback,
+    batch: &Batch,
+    flight: Flight,
+) -> Result<platform::Done<BatchOutput>> {
     let Flight {
         bucket,
         refused,
@@ -516,11 +514,13 @@ fn land(readback: &mut Readback, batch: &Batch, flight: Flight) -> Result<BatchO
         launched,
     } = flight;
 
-    let (landed, (mut calls, denied)) = readback.read_with(pending, |read| {
+    let observed = readback.read_with(pending, |read| {
         let read = output::read(&bucket, candidates, read)?;
         let calls = output::calls_output(&batch.columns, &bucket, vocabulary, candidates, &read)?;
         Ok((calls, read.refused.to_vec()))
     })?;
+    let (end, (mut calls, denied)) = observed.split();
+    let landed = *end.value();
     span::end(Stage::CopyOut, batch.id.0);
     let _postprocess = span::enter(Stage::Postprocess, batch.id.0);
 
@@ -528,7 +528,7 @@ fn land(readback: &mut Readback, batch: &Batch, flight: Flight) -> Result<BatchO
     output::deny(&mut calls, &batch.columns, &denied);
 
     let host = launched.duration_since(started) + landed.elapsed();
-    Ok(BatchOutput {
+    Ok(end.map(|_| BatchOutput {
         calls,
         timing: TimingCounters {
             // The worker states the wait it saw before it called the runner.
@@ -539,7 +539,7 @@ fn land(readback: &mut Readback, batch: &Batch, flight: Flight) -> Result<BatchO
             host_us: host.as_micros() as u64,
         },
         forward_stats: None,
-    })
+    }))
 }
 
 impl StepRunner {
@@ -767,7 +767,6 @@ impl StepRunner {
             readback,
             flights: VecDeque::new(),
             lander: None,
-            pending_copy_waits: None,
             prepared: None,
             kept: None,
             next_model: None,
@@ -1121,7 +1120,6 @@ impl StepRunner {
             readback: None,
             flights: VecDeque::new(),
             lander: None,
-            pending_copy_waits: None,
             prepared: None,
             kept: None,
             next_model: None,
@@ -1466,7 +1464,11 @@ impl StepRunner {
 
     /// One step of a member with no batch of its own: the join of the step `batch` asks it to
     /// take part in, or nothing when the member already took part in that step.
-    fn join_step(&mut self, batch: &Batch, started: Instant) -> Result<BatchOutput> {
+    fn join_step(
+        &mut self,
+        batch: &Batch,
+        started: Instant,
+    ) -> Result<platform::Done<BatchOutput>> {
         let member = self.union.as_mut().ok_or_else(|| {
             Error::Invalid(format!(
                 "batch {} asks a runner outside an expert union to join a step",
@@ -1474,7 +1476,10 @@ impl StepRunner {
             ))
         })?;
         let Some(agreed) = member.join(batch)? else {
-            return Ok(BatchOutput::default());
+            // The member took part in the step already, and issues nothing for it.
+            return Ok(
+                platform::Pending::new(BatchOutput::default(), Vec::new(), Vec::new()).wait()?,
+            );
         };
 
         let join_bucket = self
@@ -1498,9 +1503,9 @@ impl StepRunner {
 
         let launched = Instant::now();
         self.graphs.replay(&bucket)?;
-        self.graphs.wait()?;
+        let end = self.graphs.observe()?;
 
-        Ok(BatchOutput {
+        Ok(end.map(|()| BatchOutput {
             calls: Vec::new(),
             timing: TimingCounters {
                 queued_us: 0,
@@ -1509,7 +1514,7 @@ impl StepRunner {
                 host_us: launched.duration_since(started).as_micros() as u64,
             },
             forward_stats: None,
-        })
+        }))
     }
 
     /// The appended contexts of a forward: every attention group's page-table rows of the

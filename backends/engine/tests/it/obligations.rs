@@ -80,7 +80,7 @@ use engine::executor::upstream::Upstream;
 use engine::memory::tables::{BlockCopy, BlockTables, Change};
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::Graphs;
-use engine::runner::{CopyWait, Forward, HostForward, Runner};
+use engine::runner::{Forward, HostForward, Runner};
 use engine::worker::completion::{Status, Submission};
 use engine::worker::{Error, Result};
 use engine::worker::{Sequences, Worker};
@@ -1137,7 +1137,7 @@ impl Runner for Reader {
         &mut self,
         batch: &Arc<Batch>,
         tables: &BlockTables,
-        _copy_waits: &mut Vec<Arc<CopyWait>>,
+        _copies: &mut Option<platform::Pending<()>>,
         resume: Resume,
     ) -> Result<bool> {
         if self.turns == Turns::One {
@@ -1158,14 +1158,18 @@ impl Runner for Reader {
         Ok(true)
     }
 
-    fn execute(&mut self, batch: &Batch, tables: &BlockTables) -> Result<BatchOutput> {
+    fn execute(
+        &mut self,
+        batch: &Batch,
+        tables: &BlockTables,
+    ) -> Result<platform::Done<BatchOutput>> {
         let number = batch.id.0;
 
         // The landing of a step `start` launched, which the test's release woke: it reads no
         // table.
         if self.launched.remove(&number) {
             self.left(number);
-            return Ok(BatchOutput::default());
+            return issued_nothing();
         }
 
         // The batch's device work ends when the test releases it, or drops its end at a close.
@@ -1175,10 +1179,10 @@ impl Runner for Reader {
             let _ = release.recv();
         }
         self.left(number);
-        Ok(BatchOutput::default())
+        issued_nothing()
     }
 
-    fn write_tables(&mut self, changes: &[Change]) -> Result<()> {
+    fn write_tables(&mut self, changes: &[Change]) -> Result<platform::Pending<()>> {
         for change in changes {
             let position = (change.slot, change.class, change.position);
             match &change.pages {
@@ -1189,7 +1193,7 @@ impl Runner for Reader {
                 self.resets.insert(position);
             }
         }
-        Ok(())
+        Ok(platform::Pending::new((), Vec::new(), Vec::new()))
     }
 
     /// The rank's device arena and the host pool of its copies, which its tables map.
@@ -1197,14 +1201,22 @@ impl Runner for Reader {
         [KV, HOST].contains(&region)
     }
 
-    fn copy(&mut self, copies: &[BlockCopy]) -> Result<()> {
+    fn copy(&mut self, copies: &[BlockCopy]) -> platform::Pending<Result<()>> {
         self.copies.extend(
             copies
                 .iter()
                 .map(|copy| (copy.request.0, copy.pages.clone())),
         );
-        Ok(())
+        platform::Pending::new(Ok(()), Vec::new(), Vec::new())
     }
+}
+
+/// The end of a batch of the reader, which holds no device and issues nothing: its work ends as
+/// it is made.
+fn issued_nothing() -> Result<platform::Done<BatchOutput>> {
+    platform::Pending::new(BatchOutput::default(), Vec::new(), Vec::new())
+        .wait()
+        .map_err(Error::from)
 }
 
 /// The test's ends of a rank: the batches it runs, their release, and the report of their end.

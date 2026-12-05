@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use ops::allocator::ALIGNMENT;
-use platform::{Behind, CopyBatch, DeviceId, PinnedBuffer, Stream, Watch};
+use platform::{Behind, CopyBatch, DeviceId, Done, PinnedBuffer, Stream, Watch};
 use tensor::{DType, Tensor};
 
 use crate::error::{Error, Result};
@@ -177,21 +177,30 @@ impl Readback {
     }
 
     /// Waits for the copy of `pending` and passes zero-copy borrowed slices over the turn's
-    /// 256-byte-aligned page-locked memory to `consume`, returning both the completion instant and
-    /// `consume`'s result. The turn is always released before returning.
+    /// 256-byte-aligned page-locked memory to `consume`, returning the observed end of the step
+    /// with the completion instant and `consume`'s result: the copy was issued behind everything
+    /// the step's stream held, so its point is the step's end there. The turn is always released
+    /// before returning.
     pub(crate) fn read_with<R>(
         &mut self,
         pending: Pending,
         consume: impl FnOnce(&[HostSlice<'_>]) -> Result<R>,
-    ) -> Result<(std::time::Instant, R)> {
+    ) -> Result<Done<(std::time::Instant, R)>> {
         let turn = &mut self.turns[pending.turn];
         // The copy's leases return once its point was observed.
-        let waited = turn.copies.take().map_or(Ok(()), Behind::wait);
+        let copied = turn.copies.take().map_or_else(
+            || platform::Pending::new((), Vec::new(), Vec::new()),
+            |copies| copies.into_pending(()),
+        );
+        let waited = copied.wait();
         let landed = std::time::Instant::now();
-        if let Err(error) = waited {
-            turn.taken = false;
-            return Err(error.into());
-        }
+        let observed = match waited {
+            Ok(observed) => observed,
+            Err(error) => {
+                turn.taken = false;
+                return Err(error.into());
+            }
+        };
 
         let base = turn
             .memory
@@ -214,7 +223,8 @@ impl Readback {
         }
         let result = consume(&slices);
         turn.taken = false;
-        Ok((landed, result?))
+        let result = result?;
+        Ok(observed.map(|()| (landed, result)))
     }
 
     /// A turn no step holds, with at least `bytes` of memory: the first free one, its memory grown

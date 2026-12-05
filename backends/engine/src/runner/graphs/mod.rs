@@ -953,6 +953,30 @@ impl Graphs {
         self.settle()
     }
 
+    /// The pending work of everything issued on these graphs' stream so far (forwards, device
+    /// table writes, resets): a point recorded behind it, observed with the work it ends. Graphs
+    /// that hold no device issue nothing, and their work has no point.
+    ///
+    /// # Errors
+    ///
+    /// The driver's refusal to record the point.
+    pub fn behind(&self) -> Result<platform::Pending<()>> {
+        let points = match &self.device {
+            Some(cuda) => vec![platform::Point::record(&cuda.stream)?],
+            None => Vec::new(),
+        };
+        Ok(platform::Pending::new((), Vec::new(), points))
+    }
+
+    /// The observed end of everything issued on these graphs' stream so far ([`Graphs::behind`]).
+    ///
+    /// # Errors
+    ///
+    /// The driver's refusal to record the point, or a device fault reported for the work.
+    pub fn observe(&self) -> Result<platform::Done<()>> {
+        Ok(self.behind()?.wait()?)
+    }
+
     /// States the step the next replay or eager forward of these graphs is: its batch's
     /// number. The forward is then issued between the step's two range markers, the end marker
     /// right behind its last launch, which name the step the stamps between them belong to.

@@ -109,7 +109,7 @@ impl Runner for Stub {
         &mut self,
         batch: &Arc<Batch>,
         _: &BlockTables,
-        _: &mut Vec<Arc<crate::runner::CopyWait>>,
+        _: &mut Option<platform::Pending<()>>,
         resume: crate::error::Waker,
     ) -> crate::worker::Result<bool> {
         if batch.id.0 == RUNNING {
@@ -123,21 +123,27 @@ impl Runner for Stub {
         Ok(false)
     }
 
-    fn execute(&mut self, batch: &Batch, _: &BlockTables) -> crate::worker::Result<BatchOutput> {
+    fn execute(
+        &mut self,
+        batch: &Batch,
+        _: &BlockTables,
+    ) -> crate::worker::Result<platform::Done<BatchOutput>> {
         if batch.id.0 == FAILING {
             return Err(crate::worker::Error::Invalid(
                 "the runner fails this batch".to_owned(),
             ));
         }
 
-        Ok(BatchOutput {
+        // The runner holds no device and issues nothing: its work ends as it is made.
+        let output = BatchOutput {
             calls: batch.requests.iter().map(|_| sampled(batch.id.0)).collect(),
             ..BatchOutput::default()
-        })
+        };
+        Ok(platform::Pending::new(output, Vec::new(), Vec::new()).wait()?)
     }
 
-    fn copy(&mut self, _: &[BlockCopy]) -> crate::worker::Result<()> {
-        Ok(())
+    fn copy(&mut self, _: &[BlockCopy]) -> platform::Pending<crate::worker::Result<()>> {
+        platform::Pending::new(Ok(()), Vec::new(), Vec::new())
     }
 
     /// The test's runner holds the device and host regions every copy of these tests names.

@@ -25,7 +25,6 @@ use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::pool::{KvCacheMemory, ShapePages};
 use crate::memory::tables::BlockTables;
-use crate::runner::CopyWait;
 use crate::runner::graphs::Graphs;
 use service::lock;
 
@@ -320,19 +319,14 @@ impl State {
 /// - [`PageWork::Moves`]: the arena copies each moved page to its new place, and the wait on the
 ///   event behind the copies is handed back: the moves' completion, which the worker's end of
 ///   the carrying batch waits for.
-/// - [`PageWork::Copies`]: the arena issues the copies of the pages the batch takes; their
-///   events are kept for [`PageWork::Ended`].
+/// - [`PageWork::Copies`]: the arena issues the copies of the pages the batch takes, and their
+///   pending work (leases and the points behind them) is joined into the batch's.
 /// - [`PageWork::BeforeReplay`]: the batch's state restores are resolved through the tables
 ///   ([`state_copies`]), each a checkpoint's pages and the live pages of the request that
 ///   continues from it, and issued, ahead of the forward that reads the live pages.
-/// - [`PageWork::Ended`]: the copies issued since the last end are waited for.
 /// - [`PageWork::Holds`]: the flag is set when the region is the arena's
 ///   (`KvCacheMemory::holds`).
 pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>) -> PageWorkHook {
-    // In-flight copy waits kept for `settle()` barriers; overlapping batches await their own
-    // `CopyWait`s on the lander thread and completed entries are pruned on subsequent copy issues.
-    let mut copied: Vec<Arc<CopyWait>> = Vec::new();
-
     Box::new(move |work: PageWork<'_>| {
         let mut cache = lock(&cache);
 
@@ -341,7 +335,7 @@ pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>
             PageWork::Moves(moves, completion) => {
                 *completion = cache.move_pages(moves, stream.as_ref())?;
             }
-            PageWork::Copies(copies, waits) => {
+            PageWork::Copies(copies, copied) => {
                 // The arena copies a page's bytes as its own layout holds them: a copy of another
                 // encoding is refused, and the worker reports it failed.
                 if let Some(copy) = copies.iter().find(|copy| copy.encodings.is_some()) {
@@ -351,15 +345,12 @@ pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>
                         copy.request.0
                     )));
                 }
-                copied.retain(|wait| !wait.is_done());
                 let pages: Vec<(Page, Page)> = copies
                     .iter()
                     .flat_map(|copy| copy.pages.iter().copied())
                     .collect();
-                for event in cache.copy(&pages, stream.as_ref())? {
-                    let wait = Arc::new(CopyWait::new(event));
-                    copied.push(Arc::clone(&wait));
-                    waits.push(wait);
+                for issued in cache.copy(&pages, stream.as_ref())? {
+                    copied.join(issued.into_pending(()));
                 }
             }
             PageWork::BeforeReplay(batch, tables) => {
@@ -368,11 +359,6 @@ pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>
                     cache.copy_states(&restores, stream.as_ref())?;
                 }
                 cache.trace_forward_pages(batch, tables, stream.as_ref())?;
-            }
-            PageWork::Ended => {
-                for wait in copied.drain(..) {
-                    wait.wait()?;
-                }
             }
             PageWork::Holds(region, held) => held.set(cache.holds(region)),
         }

@@ -93,9 +93,10 @@
 //! Each copy a batch starts is run by a runner whose memory holds both runs of each of its pairs
 //! ([`Runner::maps`]), whichever runner serves the batch: the batch's own when it does, otherwise
 //! the first that does (`crate::runner`, "Which runner runs a copy"). The batch ends with the
-//! copies: once its runner returned, the worker waits for the copies of every runner it passed
-//! some to ([`Runner::wait_copies`]) before it applies their `Finish`. A copy is reported run
-//! when its runner issued it, and failed when the runner refused it or no runner maps it.
+//! copies: each runner returns the pending work of the copies it issued ([`Runner::copy`]), and
+//! the worker joins it into the batch's end, which it observes once, before it applies their
+//! `Finish`. A copy is reported run when its runner issued it, and failed when the runner refused
+//! it or no runner maps it.
 //!
 //! No copy runs outside a batch. A group whose worker holds copies not yet finished, and for which
 //! a step formed no other batch, is sent a batch with no rows: it takes its number, hands the
@@ -205,18 +206,29 @@ use crate::runner::{GraphOptions, Runner};
 
 use self::capture::{Capturer, Key, Readiness};
 
-/// The copies one batch started: the request of each, in the order they were queued, with
-/// whether it was issued; and the runners, by index, that were passed copies, whose copies the
-/// batch's end waits for.
-/// What starting the copies of a batch returned: each copy's request and whether its runner
-/// issued it, the runners that still require synchronous [`Runner::wait_copies`] at batch end,
-/// and the asynchronous per-batch [`CopyWait`] handles that an overlapping batch hands to its
-/// lander thread.
-pub(super) type Started = (
-    Vec<(RequestId, bool)>,
-    Vec<usize>,
-    Vec<Arc<crate::runner::CopyWait>>,
-);
+/// What starting a batch's copies and writing the tables before it issued, which the batch's end
+/// covers.
+pub(super) struct Started {
+    /// Each copy's request, in the order they were queued, with whether its runner issued it.
+    pub(super) copies: Vec<(RequestId, bool)>,
+    /// The pending work of the copies issued; `None` once the batch's runner took it to observe
+    /// on the thread that lands the batch ([`Runner::start`]).
+    pub(super) copied: Option<platform::Pending<()>>,
+    /// The pending work of the table writes and resets issued on each runner's stream before the
+    /// batch.
+    pub(super) written: platform::Pending<()>,
+}
+
+impl Started {
+    /// What a batch that starts no copy and follows `written` holds.
+    pub(super) fn written(written: platform::Pending<()>) -> Self {
+        Self {
+            copies: Vec::new(),
+            copied: None,
+            written,
+        }
+    }
+}
 
 /// How often a rank states with a batch result what its serving forwards accumulated beside the
 /// batches: their operator launches (`ForwardStats::kernel_launches`) and the tokens their routed

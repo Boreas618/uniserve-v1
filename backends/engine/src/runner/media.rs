@@ -80,7 +80,7 @@ use std::sync::{Arc, Mutex};
 use hlse::model::Decoding;
 use hlse::processor::{Decoded, Muxing};
 use hlse::request::Media;
-use platform::{Event, EventFlags, Stream};
+use platform::{Done, Pending, Point, Stream};
 use proto::MappedMedia;
 use proto::request::ArtifactMedia as _;
 use proto::request::RequestId;
@@ -310,21 +310,21 @@ type Started = (MediaRow, Arc<Landed>, Vec<(String, u32, u32)>);
 
 /// What a started call's landing found: `None` until the device completed the call, then the
 /// wait's outcome.
-type Landed = Mutex<Option<std::result::Result<(), String>>>;
+type Landed = Mutex<Option<std::result::Result<Done<()>, String>>>;
 
 /// A started call to land: the event behind its last copy, where its outcome goes, and what wakes
 /// the worker once it is there.
 struct Landing {
-    event: Event,
+    /// The point behind the call's work on the runner's stream.
+    point: Point,
     landed: Arc<Landed>,
     resume: crate::error::Waker,
 }
 
 impl Landing {
     fn land(self) {
-        let outcome = self
-            .event
-            .synchronize()
+        let outcome = Pending::new((), Vec::new(), vec![self.point])
+            .wait()
             .map_err(|error| error.to_string());
         *lock(&self.landed) = Some(outcome);
         (self.resume)();
@@ -745,6 +745,16 @@ impl MediaRunner {
             stream.synchronize()?;
         }
         Ok(())
+    }
+
+    /// The pending work of everything issued on the runner's stream so far: a point behind it.
+    /// A runner that holds no device issues nothing, and its work has no point.
+    fn behind(&self) -> Result<Pending<()>> {
+        let points = match &self.stream {
+            Some(stream) => vec![Point::record(stream)?],
+            None => Vec::new(),
+        };
+        Ok(Pending::new((), Vec::new(), points))
     }
 
     /// The buffers of `row`'s request on its slot: those it holds, or for a request the slot
@@ -1272,15 +1282,17 @@ impl MediaRunner {
             .stream
             .as_ref()
             .ok_or(Error::State("a runner that holds no device starts no call"))?;
-        let event = Event::new(EventFlags::default());
-        if let Err(error) = event.record(stream) {
-            // A call that is not landed leaves nothing running: it is waited for here.
-            self.synchronize()?;
-            return Err(error.into());
-        }
+        let point = match Point::record(stream) {
+            Ok(point) => point,
+            Err(error) => {
+                // A call that is not landed leaves nothing running: it is waited for here.
+                self.synchronize()?;
+                return Err(error.into());
+            }
+        };
         let landed = Arc::new(Landed::default());
         let landing = Landing {
-            event,
+            point,
             landed: Arc::clone(&landed),
             resume,
         };
@@ -2031,7 +2043,7 @@ impl Runner for MediaRunner {
         &mut self,
         batch: &Arc<Batch>,
         _tables: &BlockTables,
-        _copy_waits: &mut Vec<Arc<super::CopyWait>>,
+        _copies: &mut Option<Pending<()>>,
         resume: crate::error::Waker,
     ) -> Result<bool> {
         let [row] = batch.media.as_slice() else {
@@ -2051,12 +2063,16 @@ impl Runner for MediaRunner {
             })
     }
 
-    fn execute(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<BatchOutput> {
-        // A started call's device work ended: its landing states how.
+    fn execute(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<Done<BatchOutput>> {
+        // A started call's device work ended: its landing observed it, or states why it could
+        // not be observed, which fails the batch: its end is unknown.
         if let Some((row, landed, finished)) = self.started.remove(&batch.id) {
-            let outcome = lock(&landed)
+            let end = lock(&landed)
                 .take()
-                .unwrap_or_else(|| Err("the call was ended before its landing".to_owned()));
+                .unwrap_or_else(|| Err("the call was ended before its landing".to_owned()))
+                .map_err(|error| {
+                    Error::Invariant(format!("the device failed the call: {error}"))
+                })?;
             // The frames the call finished are on the device now, and their units start encoding.
             // A started call is a model-parallel block's: every rank of the block computed it.
             let computing = self
@@ -2064,24 +2080,19 @@ impl Runner for MediaRunner {
                 .get(batch.function.as_ref())
                 .map(|placement| placement.computing(None))
                 .unwrap_or_default();
-            let call = match outcome {
-                Ok(()) => self
-                    .encode_finished(&row, &computing, &finished)
-                    .and_then(|()| self.ended(&row, &computing)),
-                Err(error) => Err(Error::Invariant(format!(
-                    "the device failed the call: {error}"
-                ))),
-            };
+            let call = self
+                .encode_finished(&row, &computing, &finished)
+                .and_then(|()| self.ended(&row, &computing));
             let call = call.or_else(|error| {
                 Ok::<_, Error>(super::refused(format!(
                     "the call of `{}` of request {} failed: {error}",
                     batch.function, row.request.0
                 )))
             })?;
-            return Ok(BatchOutput {
+            return Ok(end.map(|()| BatchOutput {
                 calls: vec![call],
                 ..BatchOutput::default()
-            });
+            }));
         }
         if !batch.shape.is_media() {
             return Err(Error::Invalid(format!(
@@ -2111,13 +2122,15 @@ impl Runner for MediaRunner {
                 })
             })
             .collect::<Result<_>>()?;
-        Ok(BatchOutput {
+        // The calls ran on the runner's stream: the batch ends once the device passed them.
+        let end = self.behind()?.wait()?;
+        Ok(end.map(|()| BatchOutput {
             calls,
             ..BatchOutput::default()
-        })
+        }))
     }
 
-    fn write_tables(&mut self, changes: &[Change]) -> Result<()> {
+    fn write_tables(&mut self, changes: &[Change]) -> Result<Pending<()>> {
         // A slot whose live pages the arena gave back holds no request: its buffers go with it.
         for change in changes {
             if change.position == 0 && change.pages.is_none() {
@@ -2127,7 +2140,8 @@ impl Runner for MediaRunner {
                 self.encoding.remove(&change.slot);
             }
         }
-        lock(&self.cache).apply(changes, self.stream.as_ref())
+        lock(&self.cache).apply(changes, self.stream.as_ref())?;
+        self.behind()
     }
 
     fn move_pages(

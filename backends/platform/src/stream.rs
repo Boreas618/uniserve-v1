@@ -1287,6 +1287,15 @@ impl<T> Pending<T> {
         }
     }
 
+    /// What the work is for, to change before it ends: its value is host data, which no point
+    /// covers.
+    pub fn value_mut(&mut self) -> &mut T {
+        // `value` is taken only by `end`, which consumes the pending value.
+        self.value
+            .as_mut()
+            .unwrap_or_else(|| unreachable!("a pending value ends once"))
+    }
+
     /// Takes over the leases and points of `other`: this work ends only once the device has
     /// passed every point of both, and returns both sets of leases then.
     pub fn join<U>(&mut self, mut other: Pending<U>) {
@@ -1395,5 +1404,22 @@ impl<T> Done<T> {
         Done {
             value: f(self.value),
         }
+    }
+
+    /// The end of both observed works, with both values: work that ends only once each of two
+    /// observed ends was observed.
+    pub fn join<U>(self, other: Done<U>) -> Done<(T, U)> {
+        Done {
+            value: (self.value, other.value),
+        }
+    }
+}
+
+impl<A, B> Done<(A, B)> {
+    /// The observed end with its first value, and its second value apart: what the host takes out
+    /// of work it knows ended, while the end itself is stated on.
+    pub fn split(self) -> (Done<A>, B) {
+        let (first, second) = self.value;
+        (Done { value: first }, second)
     }
 }
