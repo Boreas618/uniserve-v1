@@ -29,6 +29,7 @@
 // direct kernels run and its RDMA contexts are never requested.
 
 #include <hlse_expert_exchange.h>
+#include <hlse_plan.h>
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -38,6 +39,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -239,16 +241,8 @@ template <typename Kernel, typename... Arguments>
 cudaError_t launch(Kernel kernel, int blocks, int threads, int shared, int cluster,
                    bool cooperative, bool programmatic, cudaStream_t stream,
                    Arguments... arguments) {
-  // Each launch raises the kernel's dynamic shared-memory limit to what it takes. The limit is
-  // an attribute of the function, not work on a stream, so a launch being captured sets it as
-  // an eager one does.
-  if (shared > 0) {
-    const cudaError_t raised = cudaFuncSetAttribute(
-        reinterpret_cast<const void*>(kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
-    if (raised != cudaSuccess) {
-      return raised;
-    }
-  }
+  // A kernel launched with `shared` bytes above the default limit has had its limit raised on
+  // the device first (`raise_shared`).
   cudaLaunchAttribute attributes[3];
   int count = 0;
   if (cluster > 1) {
@@ -275,6 +269,46 @@ cudaError_t launch(Kernel kernel, int blocks, int threads, int shared, int clust
   config.numAttrs = count;
   void* parameters[] = {&arguments...};
   return cudaLaunchKernelExC(&config, reinterpret_cast<const void*>(kernel), parameters);
+}
+
+/// The devices whose raised limits `raise_shared` records.
+constexpr int kMaxDevices = 64;
+
+/// Raises the dynamic shared-memory limit of the two DeepEP kernels a step in `mode` launches
+/// (the dispatch and its copy epilogue, or the combine and its reduce epilogue) to the
+/// `kSharedBytes` they take, once per device and mode. The limit is an attribute of the function
+/// on the current device, a constant of the build, and setting it takes a driver lock a stream
+/// capture open meanwhile can deadlock against: the plan entry raises it before any capture, and
+/// a launch on a device whose limits are raised changes nothing. Per-device records are atomic,
+/// as plan entries for different devices run on different threads at once.
+cudaError_t raise_shared(int64_t mode) {
+  static std::atomic<bool> raised[2][kMaxDevices]{};
+  const int which = mode == HLSE_EXCHANGE_DISPATCH ? 0 : 1;
+  int device = 0;
+  cudaError_t status = cudaGetDevice(&device);
+  if (status != cudaSuccess) {
+    return status;
+  }
+  if (device < 0 || device >= kMaxDevices) {
+    return cudaErrorInvalidDevice;
+  }
+  if (kSharedBytes <= 0 || raised[which][device].load(std::memory_order_acquire)) {
+    return cudaSuccess;
+  }
+  const void* kernels[2] = {
+      which == 0 ? reinterpret_cast<const void*>(HLSE_DISPATCH)
+                 : reinterpret_cast<const void*>(HLSE_COMBINE),
+      which == 0 ? reinterpret_cast<const void*>(HLSE_COPY)
+                 : reinterpret_cast<const void*>(HLSE_REDUCE),
+  };
+  for (const void* kernel : kernels) {
+    status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes);
+    if (status != cudaSuccess) {
+      return status;
+    }
+  }
+  raised[which][device].store(true, std::memory_order_release);
+  return cudaSuccess;
 }
 
 /// The threads of a block of this file's own kernels, which traverse their elements by the grid's
@@ -545,6 +579,12 @@ extern "C" int32_t hlse_launch(hlse_exchange_call* call, void* stream) {
   }
   int rank = transport->rank;
   cudaError_t status = cudaSuccess;
+  if (call->mode == HLSE_EXCHANGE_DISPATCH || call->mode == HLSE_EXCHANGE_COMBINE) {
+    status = raise_shared(call->mode);
+    if (status != cudaSuccess) {
+      return cuda_refusal(call->error, "raising the exchange kernels' shared memory", status);
+    }
+  }
   if (call->mode == HLSE_EXCHANGE_DISPATCH) {
     if (tokens > 0) {
       route_kernel<<<stride_blocks(static_cast<int64_t>(tokens) * kTop), kStrideThreads, 0, raw>>>(
@@ -589,4 +629,27 @@ extern "C" int32_t hlse_launch(hlse_exchange_call* call, void* stream) {
     status = cudaGetLastError();
   }
   return status == cudaSuccess ? 0 : cuda_refusal(call->error, "the exchange's launch", status);
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch in the call's mode does first
+/// on the current device, done before any capture of a launch. The exchange meets the other ranks
+/// of its group on the device, so the entry runs nothing (`plan->runs` stays 0) and reads no
+/// transport, which a planning walk does not hold: it raises the shared-memory limit of the
+/// mode's kernels (`raise_shared`).
+extern "C" int32_t hlse_plan(const hlse_exchange_call* call, struct hlse_plan* plan, void* stream) {
+  (void)plan;
+  (void)stream;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_exchange_call*>(call);
+  if (call->mode != HLSE_EXCHANGE_DISPATCH && call->mode != HLSE_EXCHANGE_COMBINE) {
+    return refuse(reported->error,
+                  "expert_exchange's deepep transport launches a dispatch or a combine");
+  }
+  const cudaError_t status = raise_shared(call->mode);
+  return status == cudaSuccess
+             ? 0
+             : cuda_refusal(reported->error, "raising the exchange kernels' shared memory", status);
 }

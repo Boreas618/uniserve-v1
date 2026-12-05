@@ -2,7 +2,7 @@
 //!
 //! Every worker of a device starts one capture thread beside its own. The thread holds two
 //! instances of each runner's forward (`Runner::capturer`): one over graphs beside the runner's
-//! ([`Graphs::beside`]) and one over a rehearsal's graphs ([`Graphs::rehearsal`]). It is passed a
+//! ([`Graphs::beside`]) and one over planning graphs ([`Graphs::planning`]). It is passed a
 //! generation's buckets in order ([`Work`]) at warm-up and when a generation update is prepared,
 //! and for each bucket in turn:
 //!
@@ -11,11 +11,10 @@
 //!    bucket of a warm-up, whose launches the start's one profile pass states, and one a
 //!    generation of another model examined before handing it over ([`Work::buckets`]), is
 //!    captured without an examination;
-//! 2. rehearses it when it launches a native kernel whose first use has not run on the device
-//!    ([`Graphs::first_uses`]): its forward runs once over idle inputs on a stream of its own, in
-//!    memory of its own, so the kernel's first use happens outside any capture
-//!    ([`Graphs::rehearse`]); the thread records the kernels it rehearsed, so each native kernel
-//!    is rehearsed once on the device, by the first bucket that launches it;
+//! 2. plans it ([`Graphs::plan`]): its forward is walked once over idle inputs under a planning
+//!    context, which hands each native call to its module's plan entry, so the host work a
+//!    launch of the call's shape does on its first use happens outside any capture; a warm-up
+//!    plans every bucket, and a later generation the buckets named below;
 //! 3. captures it on the capture stream ([`Graphs::capture`]);
 //! 4. hands the result to its worker as a job (`Job::Captured`), which installs it in the
 //!    runner's graphs between two batches ([`Graphs::install`]) and states the bucket ready
@@ -28,25 +27,26 @@
 //! the thread instances of what serves, which capture every later generation
 //! ([`Capturer::renew`]).
 //!
-//! A warm-up rehearses before it captures anything: every worker's capture thread rehearses
+//! A warm-up plans before it captures anything: every worker's capture thread plans
 //! every bucket of its warm-up at once with the process's other workers, each on its own device,
-//! and captures only once every worker of the process has rehearsed ([`Rehearsals`]). So every
+//! and captures only once every worker of the process has planned ([`Plans`]). So every
 //! kernel's first use, and every plan a native module builds for a shape on its first launch
-//! (cuBLASLt's algorithm choice, the loading of the kernels the algorithm runs), happens while no
-//! capture of the process is open. Such a first use waits for its device under a lock of the
-//! whole process (the driver's when it sets a kernel's attributes, cuBLASLt's while it loads a
-//! kernel library). Taken while another thread of the process held a capture open, that lock
-//! held the capturing thread in front of it, and the capture never ended; taken beside other
-//! rehearsals, it holds them only while the first use runs, since a rehearsal waits for nothing
-//! but its own device. A capture then finds every plan built and loads nothing. A bucket of a
-//! later generation is rehearsed before its capture when it launches a kernel whose first use
-//! has not run on the device, when it is captured over the generation's own instances, or when
-//! it was never rehearsed on the device.
+//! (cuBLASLt's algorithm choice, the loading of the kernels the algorithm runs, a collective
+//! module's function attributes), happens while no capture of the process is open. Such work
+//! waits for its device under a lock of the whole process (the driver's when it sets a kernel's
+//! attributes, cuBLASLt's while it loads a kernel library). Taken while another thread of the
+//! process held a capture open, that lock held the capturing thread in front of it, and the
+//! capture never ended; taken beside other planning walks, it holds them only while the work
+//! runs, since a planning walk waits for nothing but its own device. A capture then finds every
+//! plan built and loads nothing. A bucket of a later generation is planned before its capture
+//! when it launches a native kernel whose first use was not planned on the device
+//! ([`Graphs::first_uses`]), when it is captured over the generation's own instances, or when it
+//! was never planned on the device.
 //!
 //! The thread touches nothing of the runners' graphs, which the worker thread alone does: it
 //! captures over its own instances, and a graph reaches the runner only through the worker's
-//! queue. Its device work is a rehearsal's, on streams no serving forward uses. A capture records
-//! and runs nothing.
+//! queue. Its device work is the plan entries' runs, on streams no serving forward uses. A capture
+//! records and runs nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -98,7 +98,7 @@ pub(crate) struct Work {
     /// runners' buckets in place of the thread's own for this work.
     pub(crate) instances: Instances,
     /// Additional independent capture instances per runner used during warm-up to record
-    /// CUDA graphs concurrently across threads once all first-use rehearsals have completed.
+    /// CUDA graphs concurrently across threads once every planning walk has completed.
     pub(crate) extra_capturers: BTreeMap<usize, Vec<Box<dyn Forward>>>,
     /// Whether every bucket is captured again, whatever its examination finds: CUPTI samples
     /// the generation's graphs otherwise than the serving ones.
@@ -112,27 +112,27 @@ pub(crate) struct Work {
     pub(crate) resident: BTreeMap<Key, u64>,
     /// Set once the generation was rolled back: the thread examines no further bucket of it.
     pub(crate) cancelled: Arc<AtomicBool>,
-    /// A warm-up's part in the process's rehearsals ([`Rehearser`]): the thread rehearses every
-    /// bucket and captures once every worker of the process rehearsed. `None` for a generation
+    /// A warm-up's part in the process's planning walks ([`PlanPart`]): the thread plans every
+    /// bucket and captures once every worker of the process planned. `None` for a generation
     /// prepared beside serving.
-    pub(crate) rehearser: Option<Rehearser>,
+    pub(crate) plan_part: Option<PlanPart>,
 }
 
-/// The rehearsals of one warm-up of a process: each of its workers rehearses every bucket of its
-/// warm-up on its own device, all at once, and captures once every worker's rehearsals ended
-/// ([`Rehearser`]), so no rehearsal of the process runs while a capture of it is open. Each
-/// worker records whether its rehearsals succeeded.
+/// The planning walks of one warm-up of a process: each of its workers plans every bucket of its
+/// warm-up on its own device, all at once, and captures once every worker's planning walks ended
+/// ([`PlanPart`]), so no planning of the process runs while a capture of it is open. Each
+/// worker records whether its planning walks succeeded.
 ///
-/// No lock is held across device work: a worker rehearses holding nothing, states its end, and
+/// No lock is held across device work: a worker plans holding nothing, states its end, and
 /// waits for the others' ends.
-pub(crate) struct Rehearsals {
-    /// Each worker's end: `None` until it ends, then whether its rehearsals succeeded.
+pub(crate) struct Plans {
+    /// Each worker's end: `None` until it ends, then whether its planning walks succeeded.
     ended: Mutex<Vec<Option<bool>>>,
     changed: Condvar,
 }
 
-impl Rehearsals {
-    /// The rehearsals of a warm-up of `workers` workers, each known by its index.
+impl Plans {
+    /// The planning walks of a warm-up of `workers` workers, each known by its index.
     pub(crate) fn new(workers: usize) -> Arc<Self> {
         Arc::new(Self {
             ended: Mutex::new(vec![None; workers]),
@@ -140,18 +140,18 @@ impl Rehearsals {
         })
     }
 
-    /// The part of worker `index` in the rehearsals.
+    /// The part of worker `index` in the planning walks.
     ///
     /// # Panics
     ///
     /// When `index` is not below the workers' count.
-    pub(crate) fn rehearser(self: &Arc<Self>, index: usize) -> Rehearser {
+    pub(crate) fn part(self: &Arc<Self>, index: usize) -> PlanPart {
         assert!(
             index < lock(&self.ended).len(),
             "worker {index} of a warm-up"
         );
-        Rehearser {
-            rehearsals: Arc::clone(self),
+        PlanPart {
+            plans: Arc::clone(self),
             index,
             ended: false,
         }
@@ -170,50 +170,48 @@ impl Rehearsals {
     }
 }
 
-/// A worker's part in a warm-up's [`Rehearsals`]. A part dropped before it ended ends as failed,
-/// so a worker whose warm-up failed before its rehearsals holds no other worker back.
-pub(crate) struct Rehearser {
-    rehearsals: Arc<Rehearsals>,
+/// A worker's part in a warm-up's [`Plans`]. A part dropped before it ended ends as failed,
+/// so a worker whose warm-up failed before its planning walks holds no other worker back.
+pub(crate) struct PlanPart {
+    plans: Arc<Plans>,
     index: usize,
     ended: bool,
 }
 
-impl Rehearser {
+impl PlanPart {
     /// The only part of a warm-up of one worker.
     #[cfg(test)]
     pub(crate) fn alone() -> Self {
-        Rehearsals::new(1).rehearser(0)
+        Plans::new(1).part(0)
     }
 
-    /// Whether another worker's rehearsals already failed, which fails the warm-up whatever
-    /// this worker's rehearsals give, so it rehearses no further bucket.
+    /// Whether another worker's planning walks already failed, which fails the warm-up whatever
+    /// this worker's planning walks give, so it plans no further bucket.
     fn failed_elsewhere(&self) -> bool {
-        lock(&self.rehearsals.ended)
+        lock(&self.plans.ended)
             .iter()
             .enumerate()
             .any(|(index, end)| index != self.index && *end == Some(false))
     }
 
-    /// Ends this worker's rehearsals, which `succeeded` or not.
+    /// Ends this worker's planning walks, which `succeeded` or not.
     fn end(&mut self, succeeded: bool) {
         if self.ended {
             return;
         }
         self.ended = true;
-        lock(&self.rehearsals.ended)[self.index] = Some(succeeded);
-        self.rehearsals.changed.notify_all();
+        lock(&self.plans.ended)[self.index] = Some(succeeded);
+        self.plans.changed.notify_all();
     }
 
-    /// Waits until every worker's rehearsals ended: whether they all succeeded.
+    /// Waits until every worker's planning walks ended: whether they all succeeded.
     fn finished(&self) -> bool {
-        let ended = self
-            .rehearsals
-            .wait(|ended| ended.iter().all(Option::is_some));
+        let ended = self.plans.wait(|ended| ended.iter().all(Option::is_some));
         ended.iter().all(|end| *end == Some(true))
     }
 }
 
-impl Drop for Rehearser {
+impl Drop for PlanPart {
     fn drop(&mut self) {
         self.end(false);
     }
@@ -237,7 +235,7 @@ pub(crate) struct Capturer {
 
 impl Capturer {
     /// Starts the capture thread of `device` (`None` for a worker of no device) over
-    /// `instances`, each runner's capture instance and rehearsal instance in the worker's order
+    /// `instances`, each runner's capture instance and planning instance in the worker's order
     /// of runners, handing what it makes to the worker through `queue`.
     ///
     /// # Errors
@@ -269,24 +267,19 @@ impl Capturer {
                 // the capture arena, apart from the serving threads' (`crate::heap`).
                 crate::heap::bind();
 
-                // The native kernels whose first use ran on the device, over every generation
-                // the thread captures: each is rehearsed once. And the buckets rehearsed on the
-                // device: the plans native modules build for a bucket's shapes on its first
-                // launch are built by its rehearsal.
+                // The native kernels whose first use was planned on the device, over every
+                // generation the thread captures, and the buckets planned on the device: the
+                // plans native modules build for a bucket's shapes on its first launch are built
+                // by its planning walk.
                 let mut used = FirstUses::new();
-                let mut rehearsed = BTreeSet::new();
+                let mut planned = BTreeSet::new();
                 for job in jobs {
                     match job {
                         CaptureJob::Work(work) => {
-                            capture(
-                                device,
-                                &instances,
-                                &queue,
-                                work,
-                                (&mut used, &mut rehearsed),
-                            );
-                            // What the capture and its rehearsals freed goes back to the system
-                            // here, on this thread, rather than waiting for the next boundary.
+                            capture(device, &instances, &queue, work, (&mut used, &mut planned));
+                            // What the capture and its planning walks freed goes back to the
+                            // system here, on this thread, rather than waiting for the next
+                            // boundary.
                             crate::heap::purge();
                         }
                         CaptureJob::Renew(runner, pair, done) => {
@@ -347,30 +340,29 @@ impl Drop for Capturer {
     }
 }
 
-/// Examines, rehearses and captures each bucket of `work` in order, and hands each result to
+/// Examines, plans and captures each bucket of `work` in order, and hands each result to
 /// the worker. The first failure is passed too, and ends the work: no later bucket of the
 /// generation is examined.
 ///
 /// During warm-up (`work.serving.is_none()`) when `work.extra_capturers` provides additional
-/// independent capture instances, any bucket that triggers a native kernel's first-use rehearsal
-/// is rehearsed and captured sequentially first, and all remaining buckets (which execute nothing
-/// on the GPU and only record CUDA graphs under `CaptureMode::Relaxed`) are captured concurrently
-/// across the primary and extra capture instances.
+/// independent capture instances, any bucket that launches a native kernel whose first use was
+/// not planned is planned and captured sequentially first, and all remaining buckets (which
+/// execute nothing on the GPU and only record CUDA graphs under `CaptureMode::Relaxed`) are
+/// captured concurrently across the primary and extra capture instances.
 fn capture(
     device: Option<DeviceId>,
     instances: &Instances,
     queue: &Queue,
     mut work: Work,
-    (used, rehearsed): (&mut FirstUses, &mut BTreeSet<Key>),
+    (used, planned): (&mut FirstUses, &mut BTreeSet<Key>),
 ) {
     let generation = work.kernels.number();
 
-    // A warm-up rehearses every bucket and captures once every worker of the process rehearsed.
-    if let Some(rehearser) = work.rehearser.take()
-        && let Err(failure) =
-            rehearse_warm_up(device, instances, &work, (used, rehearsed), rehearser)
+    // A warm-up plans every bucket and captures once every worker of the process planned.
+    if let Some(plan_part) = work.plan_part.take()
+        && let Err(failure) = plan_warm_up(device, instances, &work, (used, planned), plan_part)
     {
-        let RehearsalFailure { key, error } = *failure;
+        let PlanningFailure { key, error } = *failure;
         if let Some(key) = key {
             let _ = queue.submit(Job::Captured {
                 generation,
@@ -473,12 +465,12 @@ fn capture(
             }
 
             let result = match work.instances.get(runner).or_else(|| instances.get(runner)) {
-                Some((capture, rehearsal)) => capture_bucket(
+                Some((capture, planning)) => capture_bucket(
                     device,
-                    (&**capture, &**rehearsal),
+                    (&**capture, &**planning),
                     (*runner, bucket),
                     (held.as_ref(), *examined),
-                    (&work, used, rehearsed),
+                    (&work, used, planned),
                 ),
                 None => Err(Error::Invariant(format!(
                     "generation {generation} names runner {runner}, and the worker holds {}",
@@ -497,8 +489,9 @@ fn capture(
             }
         }
     } else {
-        // Phase 1: run every bucket that needs a first-use rehearsal sequentially on this thread
-        // so all native kernels complete their one-time GPU init before parallel recording starts.
+        // Phase 1: plan and capture every bucket that launches a native kernel whose first use was
+        // not planned, sequentially on this thread, so every native kernel's one-time host work
+        // is done before parallel recording starts.
         let mut deferred: BTreeMap<usize, Vec<Bucket>> = BTreeMap::new();
         let mut stopped = false;
         for ((runner, bucket), held, examined) in &work.buckets {
@@ -506,7 +499,7 @@ fn capture(
                 stopped = true;
                 break;
             }
-            let Some((primary, rehearsal)) =
+            let Some((primary, planning)) =
                 work.instances.get(runner).or_else(|| instances.get(runner))
             else {
                 let err = Err(Error::Invariant(format!(
@@ -521,7 +514,7 @@ fn capture(
                 stopped = true;
                 break;
             };
-            let needs_rehearsal =
+            let needs_planning =
                 match primary
                     .graphs()
                     .first_uses(bucket, None, &work.kernels, used)
@@ -537,13 +530,13 @@ fn capture(
                         break;
                     }
                 };
-            if !*examined || held.is_some() || needs_rehearsal {
+            if !*examined || held.is_some() || needs_planning {
                 let result = capture_bucket(
                     device,
-                    (&**primary, &**rehearsal),
+                    (&**primary, &**planning),
                     (*runner, bucket),
                     (held.as_ref(), *examined),
-                    (&work, used, rehearsed),
+                    (&work, used, planned),
                 );
                 let failed = result.is_err();
                 let job = Job::Captured {
@@ -656,117 +649,128 @@ fn capture(
     }
 }
 
-/// A warm-up rehearsal's failure: the bucket it is reported for, if the work has one, and its
+/// A warm-up planning's failure: the bucket it is reported for, if the work has one, and its
 /// error.
 ///
 /// It is boxed where it is returned: the cold failure path carries it, and the success path
 /// returns no more than a pointer.
-struct RehearsalFailure {
+struct PlanningFailure {
     key: Option<Key>,
     error: Error,
 }
 
-/// Rehearses every bucket of the warm-up `work` on this device, beside the other workers of the
-/// process rehearsing theirs, records the kernels and buckets it rehearsed, ends the worker's
-/// part (`rehearser`), and waits until every worker's rehearsals ended, so that the thread
-/// captures only once no worker of the process rehearses any more ([`Rehearsals`]).
+/// Plans every bucket of the warm-up `work` on this device, beside the other workers of the
+/// process planning theirs, records the kernels and buckets it planned, ends the worker's
+/// part (`plan_part`), and waits until every worker's planning walks ended, so that the thread
+/// captures only once no worker of the process plans any more ([`Plans`]).
 ///
 /// # Errors
 ///
-/// The first bucket whose rehearsal failed, with its key; or, keyed by the work's first bucket
-/// (none for a work of no bucket), the failure of another worker's rehearsals.
-fn rehearse_warm_up(
+/// The first bucket whose planning failed, with its key; or, keyed by the work's first bucket
+/// (none for a work of no bucket), the failure of another worker's planning walks.
+fn plan_warm_up(
     device: Option<DeviceId>,
     instances: &Instances,
     work: &Work,
-    (used, rehearsed): (&mut FirstUses, &mut BTreeSet<Key>),
-    mut rehearser: Rehearser,
-) -> std::result::Result<(), Box<RehearsalFailure>> {
+    (used, planned): (&mut FirstUses, &mut BTreeSet<Key>),
+    mut plan_part: PlanPart,
+) -> std::result::Result<(), Box<PlanningFailure>> {
     let first_key = work.buckets.first().map(|(key, _, _)| key.clone());
     let elsewhere = || {
-        Box::new(RehearsalFailure {
+        Box::new(PlanningFailure {
             key: first_key.clone(),
-            error: Error::State("another worker of the process failed its warm-up rehearsals"),
+            error: Error::State(
+                "another worker of the process failed the planning walks of its warm-up",
+            ),
         })
     };
 
     let began = Instant::now();
+    // What the device's plan entries did over the warm-up: the calls, the runs they enqueued
+    // (each a load or a measurement done once per device) and the time of those runs.
+    let mut total = ops::plan::Planned::default();
     for ((runner, bucket), _, _) in &work.buckets {
         if work.cancelled.load(Ordering::Acquire) {
             break;
         }
-        // The warm-up fails with another worker's rehearsals: this one's would only delay it.
-        if rehearser.failed_elsewhere() {
-            rehearser.end(false);
+        // The warm-up fails with another worker's planning walks: this one's would only delay
+        // it.
+        if plan_part.failed_elsewhere() {
+            plan_part.end(false);
             return Err(elsewhere());
         }
         let key = (*runner, bucket.clone());
-        let Some((capture, rehearsal)) =
+        let Some((capture, planning)) =
             work.instances.get(runner).or_else(|| instances.get(runner))
         else {
-            rehearser.end(false);
+            plan_part.end(false);
             let error = Error::Invariant(format!(
                 "generation {} names runner {runner}, and the worker holds {}",
                 work.kernels.number(),
                 instances.len()
             ));
-            return Err(Box::new(RehearsalFailure {
+            return Err(Box::new(PlanningFailure {
                 key: Some(key),
                 error,
             }));
         };
-        let rehearsed_bucket = capture
+        let planned_bucket = capture
             .graphs()
             .first_uses(bucket, None, &work.kernels, used)
             .and_then(|first| {
-                let cost = rehearsal
-                    .graphs()
-                    .rehearse(&**rehearsal, bucket, &work.kernels)?;
+                let cost = planning.graphs().plan(&**planning, bucket, &work.kernels)?;
                 Ok((first, cost))
             });
-        match rehearsed_bucket {
+        match planned_bucket {
             Ok((first, cost)) => {
-                // Issue time holds the bucket's first uses and the plans its shapes build, both
-                // host work; wait time is what the device ran past the forward's last launch.
+                // The walk's time holds the plan entries' host work and their runs; the runs'
+                // own share is `run_ms`.
                 tracing::info!(
                     device = ?device,
                     runner,
                     %bucket,
                     first_uses = first.len(),
-                    issue_ms = cost.issued.as_secs_f64() * 1e3,
-                    wait_ms = cost.waited.as_secs_f64() * 1e3,
-                    "the warm-up rehearsed a bucket"
+                    plan_ms = cost.walk.as_secs_f64() * 1e3,
+                    calls = cost.planned.calls,
+                    runs = cost.planned.runs,
+                    run_ms = cost.planned.run_time.as_secs_f64() * 1e3,
+                    "the warm-up planned a bucket"
                 );
+                total.calls += cost.planned.calls;
+                total.runs += cost.planned.runs;
+                total.run_time += cost.planned.run_time;
                 for kernel in &first {
                     used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
                 }
-                rehearsed.insert(key);
+                planned.insert(key);
             }
             Err(error) => {
-                rehearser.end(false);
-                return Err(Box::new(RehearsalFailure {
+                plan_part.end(false);
+                return Err(Box::new(PlanningFailure {
                     key: Some(key),
                     error,
                 }));
             }
         }
     }
-    rehearser.end(true);
+    plan_part.end(true);
     tracing::info!(
         device = ?device,
         buckets = work.buckets.len(),
         elapsed_ms = began.elapsed().as_millis() as u64,
-        "the warm-up rehearsed every bucket on the device"
+        calls = total.calls,
+        runs = total.runs,
+        run_ms = total.run_time.as_millis() as u64,
+        "the warm-up planned every bucket on the device"
     );
 
-    if !rehearser.finished() {
+    if !plan_part.finished() {
         return Err(elsewhere());
     }
     Ok(())
 }
 
-/// Records `bucket`'s CUDA graph on `capture` when the bucket is already examined and all native
-/// kernels it launches have completed their first-use rehearsal.
+/// Records `bucket`'s CUDA graph on `capture` when the bucket is already examined and planned.
 fn capture_bucket_recorded(
     device: Option<DeviceId>,
     capture: &dyn Forward,
@@ -784,7 +788,7 @@ fn capture_bucket_recorded(
         %bucket,
         generation,
         examine_ms = 0.0_f64,
-        rehearse_ms = 0.0_f64,
+        plan_ms = 0.0_f64,
         first_uses = 0_usize,
         capture_ms = costs.capture.as_secs_f64() * 1e3,
         segments = costs.segments,
@@ -798,17 +802,17 @@ fn capture_bucket_recorded(
 /// The result of one bucket: its graph under `work`'s generation, or `None` when it keeps the
 /// graph it serves from. A bucket the generation `examined` already (every bucket of a warm-up,
 /// whose launches the start's profile pass states, and one a generation of another model
-/// profiled) is captured without another examination. A bucket is rehearsed first when it
-/// launches a native kernel whose first use has not run on the device (`used`), when it is
-/// captured over the generation's own instances, or when it was never rehearsed on the device
-/// (`rehearsed`): its rehearsal builds the plans native modules make for its shapes, which a
-/// capture does not build. The kernels and the bucket it rehearsed are recorded there.
+/// profiled) is captured without another examination. A bucket is planned first when it
+/// launches a native kernel whose first use was not planned on the device (`used`), when it is
+/// captured over the generation's own instances, or when it was never planned on the device
+/// (`planned`): its planning builds the plans native modules make for its shapes, which a
+/// capture does not build. The kernels and the bucket it planned are recorded there.
 fn capture_bucket(
     device: Option<DeviceId>,
-    (capture, rehearsal): (&dyn Forward, &dyn Forward),
+    (capture, planning): (&dyn Forward, &dyn Forward),
     (runner, bucket): (usize, &Bucket),
     (held, examined): (Option<&Launches>, bool),
-    (work, used, rehearsed): (&Work, &mut FirstUses, &mut BTreeSet<Key>),
+    (work, used, planned): (&Work, &mut FirstUses, &mut BTreeSet<Key>),
 ) -> Result<Option<Graph>> {
     let generation = work.kernels.number();
     let began = Instant::now();
@@ -825,16 +829,14 @@ fn capture_bucket(
     let first = graphs.first_uses(bucket, serving, &work.kernels, used)?;
     let key = (runner, bucket.clone());
     let own_instances = work.instances.contains_key(&runner);
-    if !first.is_empty() || own_instances || !rehearsed.contains(&key) {
-        rehearsal
-            .graphs()
-            .rehearse(rehearsal, bucket, &work.kernels)?;
+    if !first.is_empty() || own_instances || !planned.contains(&key) {
+        planning.graphs().plan(planning, bucket, &work.kernels)?;
         for kernel in &first {
             used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
         }
-        rehearsed.insert(key);
+        planned.insert(key);
     }
-    let rehearsal_time = began.elapsed();
+    let plan_time = began.elapsed();
 
     // The capture runs the forward once, on this thread: the crossings of the module boundary it
     // makes are its forward's (none for a model of the base's built-in packages).
@@ -864,7 +866,7 @@ fn capture_bucket(
         %bucket,
         generation,
         examine_ms = examined.as_secs_f64() * 1e3,
-        rehearse_ms = rehearsal_time.as_secs_f64() * 1e3,
+        plan_ms = plan_time.as_secs_f64() * 1e3,
         first_uses = first.len(),
         capture_ms = costs.capture.as_secs_f64() * 1e3,
         segments = costs.segments,
@@ -1022,30 +1024,30 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use super::Rehearsals;
+    use super::Plans;
 
     /// How long a worker that must not capture yet is given to finish anyway.
     const HELD: Duration = Duration::from_millis(200);
 
-    /// Every worker rehearses from the start, none waiting for another, and none captures
-    /// before every worker's rehearsals ended: a worker that ended its own waits for the rest.
+    /// Every worker plans from the start, none waiting for another, and none captures
+    /// before every worker's planning walks ended: a worker that ended its own waits for the rest.
     #[test]
-    fn workers_rehearse_at_once_and_capture_once_every_one_ended() {
-        let rehearsals = Rehearsals::new(2);
-        let mut first = rehearsals.rehearser(0);
-        let second = rehearsals.rehearser(1);
+    fn workers_plan_at_once_and_capture_once_every_one_ended() {
+        let plans = Plans::new(2);
+        let mut first = plans.part(0);
+        let second = plans.part(1);
 
         let (finished, finishing) = mpsc::channel();
         let waiting = std::thread::spawn(move || {
             let mut second = second;
-            // The second worker rehearses while the first still does.
+            // The second worker plans while the first still does.
             assert!(!second.failed_elsewhere());
             second.end(true);
             finished.send(second.finished()).unwrap();
         });
         assert!(
             finishing.recv_timeout(HELD).is_err(),
-            "a worker captured before every worker's rehearsals ended"
+            "a worker captured before every worker's planning walks ended"
         );
 
         first.end(true);
@@ -1055,13 +1057,13 @@ mod tests {
     }
 
     /// A part dropped before it ended, as by a worker whose warm-up failed before its
-    /// rehearsals, ends as failed: every other worker learns it while it rehearses, so it stops,
+    /// planning walks, ends as failed: every other worker learns it while it plans, so it stops,
     /// and learns the warm-up failed once every worker ended.
     #[test]
     fn a_dropped_part_fails_the_warm_up_of_every_worker() {
-        let rehearsals = Rehearsals::new(2);
-        drop(rehearsals.rehearser(0));
-        let mut second = rehearsals.rehearser(1);
+        let plans = Plans::new(2);
+        drop(plans.part(0));
+        let mut second = plans.part(1);
 
         assert!(second.failed_elsewhere());
         second.end(true);

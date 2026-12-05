@@ -361,9 +361,9 @@ impl Op for SparseExperts {
 ///
 /// `ids` and `weights` are `[tokens, top]` as [`TopkSoftmax`] writes them: each route's slot
 /// (U32) and weight (FP32). The operator reads them as data: a slot outside the held slots
-/// `first .. first + held` adds nothing, whatever its value, so a router whose launch a forward
-/// skips (a collective in a rehearsal) leaves the products memory-safe. `live` bounds the rows
-/// the products route (`compute::live_rows`); the other operands are [`SparseExperts`]'.
+/// `first .. first + held` adds nothing, whatever its value, so routes to slots another rank
+/// holds, or of any other value, address nothing outside the step's tensors. `live` bounds the
+/// rows the products route (`compute::live_rows`); the other operands are [`SparseExperts`]'.
 pub struct RoutedExperts;
 
 pub struct RoutedExpertsArgs<'a> {

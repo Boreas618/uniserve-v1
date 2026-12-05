@@ -1134,10 +1134,7 @@ impl PackageModel {
     /// # Errors
     ///
     /// The model's refusal, or a plan longer than `u32::MAX` calls.
-    pub fn plan(
-        &self,
-        media: &Arc<hlse::request::Media>,
-    ) -> nn::Result<Vec<hlse::model::Forward>> {
+    pub fn plan(&self, media: &Arc<hlse::request::Media>) -> nn::Result<Vec<hlse::model::Forward>> {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
             let mut plan = Vec::new();

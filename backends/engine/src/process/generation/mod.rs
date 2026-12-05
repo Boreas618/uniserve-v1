@@ -305,7 +305,7 @@ pub(crate) fn kernels(
         Plan::Kernels | Plan::Model(..) | Plan::Sources(_) => Shapes::new(),
     };
     // A generation of other kernel sources made the room of the copies of the graphs that launch
-    // its modules while they compiled; a bucket it captures again instead takes a rehearsal's
+    // its modules while they compiled; a bucket it captures again instead takes a planning walk's
     // memory beside, which its modules state once they are loaded.
     let recaptured = match &plan {
         Plan::Sources(replaced) => {
@@ -698,7 +698,7 @@ fn remodel(
     }
     tracing::info!(
         generation,
-        "the generation's model outgrows a runner's region, input slots or rehearsal region: its \
+        "the generation's model outgrows a runner's region, input slots or planning region: its \
          runners compute it in shapes of their own"
     );
     drop(profiles);
@@ -1025,7 +1025,7 @@ fn shaped_keys(
 
 /// What each worker prepares of a generation of `options` whose shapes `shapes` measured: the
 /// options, and for each runner the region its shape computes in with the bytes of a replay's
-/// input values and of the rehearsal region its captured buckets rehearse in. A shape whose
+/// input values and of the planning region its captured buckets plan in. A shape whose
 /// peak its runner's region holds computes there; any other in a region of its own, which
 /// `binding` maps on the runner's device for `generation` until the generation commits, which
 /// replaces the runner's region with it, or is given back.
@@ -1067,7 +1067,7 @@ fn regions(
             } else {
                 None
             };
-            regions.push((region, shape.values, shape.rehearsal));
+            regions.push((region, shape.values, shape.planning));
         }
         reshapes.push(Some(Arc::new(Reshape {
             options: options.runners.clone(),
@@ -1301,11 +1301,11 @@ fn serving_kernels(workers: &[Arc<Worker>]) -> Result<Vec<Arc<ops::Generation>>>
 
 /// What a generation update that captures `recaptured` again on each of this process's workers
 /// asks of every rank's device until its commit, this process's ranks then every peer's, in rank
-/// order: the device bytes its graphs and rehearsals take beside the serving graphs, and the room
+/// order: the device bytes its graphs and planning walks take beside the serving graphs, and the room
 /// the device has for them (`binding::UpdateRoom`), which [`refuse_lacking`] holds the
 /// generation to. A generation of other graph options (`stated`, which every peer measures its
 /// own runners under) counts, for each runner its options shape, what `shapes` measured of it in
-/// place of its graphs' own figure: every graph of the shape, its rehearsal, its storage and its
+/// place of its graphs' own figure: every graph of the shape, its planning, its storage and its
 /// region. A peer counts
 /// every graph of the runners the options keep the shape of: its own preparation, from its own
 /// daemon's command, is what states which of them its ranks capture again. What a validation of

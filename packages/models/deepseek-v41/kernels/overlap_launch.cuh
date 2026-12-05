@@ -9,16 +9,46 @@
 // so far, and orders the forward after it where the model waits for it (`Started::wait`). Under
 // CUDA graph capture the two orderings are the graph's branch edges. A module launches on the
 // stream it is given and keeps no stream or event of its own, so two forwards computing at once
-// (serving and a rehearsal, a paired forward) never share one.
+// (serving and a paired forward) never share one.
 
 #pragma once
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 
 namespace hlse_overlap {
+
+/// The devices a module's per-device records of its host work cover.
+constexpr int kMaxDevices = 64;
+
+/// Runs `set`, which sets function attributes that are constants of a module's kernels, once on
+/// the current device: `done` records the devices whose attributes are set, and a device found
+/// there keeps them (nothing else in the process changes them), so a later call sets nothing.
+/// The module's plan entry calls it before any capture of a launch, since setting an attribute
+/// takes a driver lock a stream capture open meanwhile can deadlock against. The record is
+/// atomic: plan entries for different devices run on different threads at once.
+template <typename Set>
+cudaError_t once_per_device(std::atomic<bool> (&done)[kMaxDevices], Set set) {
+  int device = 0;
+  cudaError_t status = cudaGetDevice(&device);
+  if (status != cudaSuccess) {
+    return status;
+  }
+  if (device < 0 || device >= kMaxDevices) {
+    return cudaErrorInvalidDevice;
+  }
+  if (done[device].load(std::memory_order_acquire)) {
+    return cudaSuccess;
+  }
+  status = set();
+  if (status == cudaSuccess) {
+    done[device].store(true, std::memory_order_release);
+  }
+  return status;
+}
 
 /// Records a message into a call structure's `error` field and returns the failure code.
 inline int32_t fail(char* error, size_t bytes, const char* message) {

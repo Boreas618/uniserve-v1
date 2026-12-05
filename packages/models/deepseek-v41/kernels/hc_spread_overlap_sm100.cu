@@ -12,10 +12,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <mutex>
 
 #include "overlap_launch.cuh"
 #include "hlse_pdl.h"
+#include "hlse_plan.h"
 
 
 
@@ -706,51 +706,39 @@ extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_warp_sm100(
   DSV41_PDL_RELEASE();
 }
 
-// Configure `cudaSharedmemCarveoutMaxShared` once per device under `cudaStreamCaptureModeRelaxed`
+// Configure `cudaSharedmemCarveoutMaxShared` once per device (`hlse_overlap::once_per_device`)
 // so started spread kernels never force a 32 KiB SMEM carveout eviction barrier against
 // main-stream `RouterOverlap`, `ExpertUp`, `shared_overlap`, or `BlockLinear` on Blackwell SMs.
-cudaError_t ensure_max_shared_carveout(int device) {
-  static std::atomic<uint32_t> configured_mask{0u};
-  static std::mutex carveout_mu;
-  const bool trackable = (device >= 0 && device < 32);
-  const uint32_t bit = trackable ? (1u << static_cast<unsigned>(device)) : 0u;
-  if (trackable && (configured_mask.load(std::memory_order_acquire) & bit) != 0u) {
-    return cudaSuccess;
-  }
-  std::lock_guard<std::mutex> lock(carveout_mu);
-  if (trackable && (configured_mask.load(std::memory_order_relaxed) & bit) != 0u) {
-    return cudaSuccess;
-  }
-  cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-  const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-  const void* const kernels[5] = {
-      reinterpret_cast<const void*>(hc_mix_bt4_sm100),
-      reinterpret_cast<const void*>(hc_mix_bt8_sm100),
-      reinterpret_cast<const void*>(hc_mix_bt16_sm100),
-      reinterpret_cast<const void*>(hc_mix_weights_sm100),
-      reinterpret_cast<const void*>(hc_mix_weights_warp_sm100),
-  };
-  cudaError_t err = cudaSuccess;
-  for (int i = 0; i < 5; ++i) {
-    err = cudaFuncSetAttribute(
-        kernels[i],
-        cudaFuncAttributePreferredSharedMemoryCarveout,
-        cudaSharedmemCarveoutMaxShared);
-    if (err != cudaSuccess) {
-      break;
+// The plan entry sets it before any capture of a launch; a launch without a plan before it sets
+// it under `cudaStreamCaptureModeRelaxed`, so a capture open elsewhere does not refuse the call.
+cudaError_t ensure_max_shared_carveout() {
+  static std::atomic<bool> done[hlse_overlap::kMaxDevices]{};
+  return hlse_overlap::once_per_device(done, [] {
+    cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+    const void* const kernels[5] = {
+        reinterpret_cast<const void*>(hc_mix_bt4_sm100),
+        reinterpret_cast<const void*>(hc_mix_bt8_sm100),
+        reinterpret_cast<const void*>(hc_mix_bt16_sm100),
+        reinterpret_cast<const void*>(hc_mix_weights_sm100),
+        reinterpret_cast<const void*>(hc_mix_weights_warp_sm100),
+    };
+    cudaError_t err = cudaSuccess;
+    for (int i = 0; i < 5; ++i) {
+      err = cudaFuncSetAttribute(
+          kernels[i],
+          cudaFuncAttributePreferredSharedMemoryCarveout,
+          cudaSharedmemCarveoutMaxShared);
+      if (err != cudaSuccess) {
+        break;
+      }
     }
-  }
-  if (swapped) {
-    cudaStreamCaptureMode restore_mode = prev_mode;
-    (void)cudaThreadExchangeStreamCaptureMode(&restore_mode);
-  }
-  if (err != cudaSuccess) {
+    if (swapped) {
+      cudaStreamCaptureMode restore_mode = prev_mode;
+      (void)cudaThreadExchangeStreamCaptureMode(&restore_mode);
+    }
     return err;
-  }
-  if (trackable) {
-    configured_mask.fetch_or(bit, std::memory_order_release);
-  }
-  return cudaSuccess;
+  });
 }
 
 cudaError_t launch_mix(hlse_hc_spread_overlap_call* call, cudaStream_t stream) {
@@ -824,16 +812,11 @@ extern "C" int32_t hlse_launch(hlse_hc_spread_overlap_call* call, void* raw_stre
   call->error[0] = '\0';
 
   cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
-  int device = 0;
-  if (!hlse_overlap::device_of(&device)) {
-    return hlse_overlap::fail(call->error, sizeof(call->error),
-                                  "hc_spread_overlap cannot read the device");
-  }
 
   if (call->phase == 0) {
     // Started beside the forward: `raw_stream` is the forward's branch stream, and the forward
     // waits for it before it reads the weights (`Started::wait`).
-    const cudaError_t carve_err = ensure_max_shared_carveout(device);
+    const cudaError_t carve_err = ensure_max_shared_carveout();
     if (carve_err != cudaSuccess) {
       return hlse_overlap::fail(call->error, sizeof(call->error),
                                     cudaGetErrorString(carve_err));
@@ -849,7 +832,7 @@ extern "C" int32_t hlse_launch(hlse_hc_spread_overlap_call* call, void* raw_stre
   }
 
   if (call->phase == 2) {
-    const cudaError_t carve_err = ensure_max_shared_carveout(device);
+    const cudaError_t carve_err = ensure_max_shared_carveout();
     if (carve_err != cudaSuccess) {
       return hlse_overlap::fail(call->error, sizeof(call->error),
                                     cudaGetErrorString(carve_err));
@@ -863,4 +846,26 @@ extern "C" int32_t hlse_launch(hlse_hc_spread_overlap_call* call, void* raw_stre
 
   return hlse_overlap::fail(call->error, sizeof(call->error),
                                 "hc_spread_overlap takes phase 0 or 2");
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch of the call does first on the
+/// current device, done before any capture of a launch: the carveout of the spread's kernels,
+/// which both phases share, set once per device (`ensure_max_shared_carveout`). The entry runs
+/// nothing on the device (`plan->runs` stays 0).
+extern "C" int32_t hlse_plan(const hlse_hc_spread_overlap_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  (void)raw_stream;
+  if (call == nullptr) {
+    return 1;
+  }
+  if (call->phase != 0 && call->phase != 2) {
+    return 0;
+  }
+  const cudaError_t err = ensure_max_shared_carveout();
+  if (err != cudaSuccess) {
+    // The call structure is the caller's writable one; only its message is written.
+    auto* reported = const_cast<hlse_hc_spread_overlap_call*>(call);
+    return hlse_overlap::fail(reported->error, sizeof(reported->error), cudaGetErrorString(err));
+  }
+  return 0;
 }

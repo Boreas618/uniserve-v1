@@ -58,6 +58,7 @@
 
 #include "lamport_rings.cuh"
 #include "hlse_pdl.h"
+#include "hlse_plan.h"
 
 typedef struct hlse_dsv41_lamport_call {
   const void* f;          // op0/3/4: BF16 or F32 (kFlagInputF32) [rows, 5120]; op1: unused; op2: I32 [rows, 2]
@@ -202,8 +203,10 @@ int cached_sm_count() {
 // Match `cudaSharedmemCarveoutMaxShared` (`228 KiB` SMEM / `28 KiB` L1D on `sm_100a`) across
 // surrounding `tcgen05` / cuBLASLt / `RouterOverlap` / `SharedOverlap` kernels so PDL entry from
 // `wo_b`/`ExpertDown` and early `PREEXIT` into `wq_kv`/`RouterOverlap` never trigger a hardware
-// SMEM/L1 carveout drain. Capture-safe via `cudaStreamCaptureModeRelaxed` and lock-free once-init
-// per `(device, Fn)` instantiation; when `non_portable_cluster` is true, also opts the kernel into
+// SMEM/L1 carveout drain. Lock-free once-init per `(device, Fn)` instantiation, which the plan
+// entry reaches for the instances the call selects before any capture of a launch; a launch
+// without a plan before it sets them here with the thread's capture mode relaxed
+// (`cudaStreamCaptureModeRelaxed`). When `non_portable_cluster` is true, also opts the kernel into
 // cluster sizes > 8 (e.g. `ClusterY = 10` on `sm_100a`) and returns whether that succeeded.
 template <auto Fn>
 bool ensure_kernel_attrs(bool non_portable_cluster = false) {
@@ -3798,7 +3801,11 @@ cudaError_t launch_pdl_cluster(
   return cudaLaunchKernelEx(&cfg, fn, args...);
 }
 
-template <int NRanks, bool WriteHOut, bool DoNorm, bool DoQuant, bool HasRoutes>
+// What the dispatch over the call's kernel instances does with the instances it selects: the plan
+// entry's host work alone (`ensure_kernel_attrs`), or that work and the launches.
+enum class Use { kPlan, kLaunch };
+
+template <Use U, int NRanks, bool WriteHOut, bool DoNorm, bool DoQuant, bool HasRoutes>
 cudaError_t dispatch_hc_mode(
     const hlse_dsv41_lamport_call* call,
     int sms,
@@ -3846,7 +3853,7 @@ cudaError_t dispatch_hc_mode(
         call->rows_or_count * 10LL <= static_cast<int64_t>(sms)) {
       constexpr auto publish = &dsv41_lamport_routed_publish<NRanks>;
       ensure_kernel_attrs<publish>(false);
-      const cudaError_t st = launch_pdl(
+      const cudaError_t st = (U == Use::kPlan) ? cudaSuccess : launch_pdl(
           publish, dim3(rows_u * 10u, 1u, 1u), dim3(128u, 1u, 1u), stream,
           static_cast<const float*>(f), routes, top, uc_base, mc_base, lstate, call->rank);
       if (st != cudaSuccess) {
@@ -3855,6 +3862,7 @@ cudaError_t dispatch_hc_mode(
       constexpr auto consume =
           &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, false, 5, true>;
       ensure_kernel_attrs<consume>(false);
+      if (U == Use::kPlan) return cudaSuccess;
       return launch_pdl_cluster<5>(
           consume, dim3(rows_u, 5u, 1u), dim3(128u, 1u, 1u), stream,
           f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
@@ -3873,6 +3881,7 @@ cudaError_t dispatch_hc_mode(
           constexpr auto fn =
               &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, false, 10, false>;
           if (ensure_kernel_attrs<fn>(true)) {
+            if (U == Use::kPlan) return cudaSuccess;
             return launch_pdl_cluster<10>(
                 fn, dim3(rows_u, 10u, 1u), dim3(64u, 1u, 1u), stream,
                 f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
@@ -3883,6 +3892,7 @@ cudaError_t dispatch_hc_mode(
         constexpr auto fn =
             &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, true, 10, HasRoutes>;
         if (ensure_kernel_attrs<fn>(true)) {
+          if (U == Use::kPlan) return cudaSuccess;
           return launch_pdl_cluster<10>(
               fn, dim3(rows_u, 10u, 1u), dim3(64u, 1u, 1u), stream,
               f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
@@ -3902,6 +3912,7 @@ cudaError_t dispatch_hc_mode(
           constexpr auto fn =
               &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, false, 5, false>;
           ensure_kernel_attrs<fn>(false);
+          if (U == Use::kPlan) return cudaSuccess;
           return launch_pdl_cluster<5>(
               fn, dim3(rows_u, 5u, 1u), dim3(128u, 1u, 1u), stream,
               f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
@@ -3911,6 +3922,7 @@ cudaError_t dispatch_hc_mode(
       constexpr auto fn =
           &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, true, 5, HasRoutes>;
       ensure_kernel_attrs<fn>(false);
+      if (U == Use::kPlan) return cudaSuccess;
       return launch_pdl_cluster<5>(
           fn, dim3(rows_u, 5u, 1u), dim3(128u, 1u, 1u), stream,
           f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
@@ -3922,6 +3934,7 @@ cudaError_t dispatch_hc_mode(
         } else {
           constexpr auto fn = &dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 128, false, false>;
           ensure_kernel_attrs<fn>(false);
+          if (U == Use::kPlan) return cudaSuccess;
           return launch_pdl(
               fn, dim3(rows_u, 5u, 1u), dim3(128u, 1u, 1u), stream,
               f, routes, top, res, w, ho, uc_base, mc_base, lstate, call->rank, flags);
@@ -3929,6 +3942,7 @@ cudaError_t dispatch_hc_mode(
       }
       constexpr auto fn = &dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 128, true, HasRoutes>;
       ensure_kernel_attrs<fn>(false);
+      if (U == Use::kPlan) return cudaSuccess;
       return launch_pdl(
           fn, dim3(rows_u, 5u, 1u), dim3(128u, 1u, 1u), stream,
           f, routes, top, res, w, ho, uc_base, mc_base, lstate, call->rank, flags);
@@ -3945,6 +3959,7 @@ cudaError_t dispatch_hc_mode(
           constexpr auto fn =
               &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, false, 4, false>;
           ensure_kernel_attrs<fn>(false);
+          if (U == Use::kPlan) return cudaSuccess;
           return launch_pdl_cluster<4>(
               fn, dim3(rows_u, 4u, 1u), dim3(160u, 1u, 1u), stream,
               f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
@@ -3954,6 +3969,7 @@ cudaError_t dispatch_hc_mode(
       constexpr auto fn =
           &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, true, 4, HasRoutes>;
       ensure_kernel_attrs<fn>(false);
+      if (U == Use::kPlan) return cudaSuccess;
       return launch_pdl_cluster<4>(
           fn, dim3(rows_u, 4u, 1u), dim3(160u, 1u, 1u), stream,
           f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
@@ -3965,6 +3981,7 @@ cudaError_t dispatch_hc_mode(
         } else {
           constexpr auto fn = &dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 160, false, false>;
           ensure_kernel_attrs<fn>(false);
+          if (U == Use::kPlan) return cudaSuccess;
           return launch_pdl(
               fn, dim3(rows_u, 4u, 1u), dim3(160u, 1u, 1u), stream,
               f, routes, top, res, w, ho, uc_base, mc_base, lstate, call->rank, flags);
@@ -3972,6 +3989,7 @@ cudaError_t dispatch_hc_mode(
       }
       constexpr auto fn = &dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 160, true, HasRoutes>;
       ensure_kernel_attrs<fn>(false);
+      if (U == Use::kPlan) return cudaSuccess;
       return launch_pdl(
           fn, dim3(rows_u, 4u, 1u), dim3(160u, 1u, 1u), stream,
           f, routes, top, res, w, ho, uc_base, mc_base, lstate, call->rank, flags);
@@ -3989,6 +4007,7 @@ cudaError_t dispatch_hc_mode(
           constexpr auto fn =
               &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, false, 2, false>;
           ensure_kernel_attrs<fn>(false);
+          if (U == Use::kPlan) return cudaSuccess;
           return launch_pdl_cluster<2>(
               fn, dim3(rows_u, 2u, 1u), dim3(320u, 1u, 1u), stream,
               f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
@@ -3998,6 +4017,7 @@ cudaError_t dispatch_hc_mode(
       constexpr auto fn =
           &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, true, 2, HasRoutes>;
       ensure_kernel_attrs<fn>(false);
+      if (U == Use::kPlan) return cudaSuccess;
       return launch_pdl_cluster<2>(
           fn, dim3(rows_u, 2u, 1u), dim3(320u, 1u, 1u), stream,
           f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
@@ -4009,6 +4029,7 @@ cudaError_t dispatch_hc_mode(
         } else {
           constexpr auto fn = &dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 320, false, false>;
           ensure_kernel_attrs<fn>(false);
+          if (U == Use::kPlan) return cudaSuccess;
           return launch_pdl(
               fn, dim3(rows_u, 2u, 1u), dim3(320u, 1u, 1u), stream,
               f, routes, top, res, w, ho, uc_base, mc_base, lstate, call->rank, flags);
@@ -4016,6 +4037,7 @@ cudaError_t dispatch_hc_mode(
       }
       constexpr auto fn = &dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 320, true, HasRoutes>;
       ensure_kernel_attrs<fn>(false);
+      if (U == Use::kPlan) return cudaSuccess;
       return launch_pdl(
           fn, dim3(rows_u, 2u, 1u), dim3(320u, 1u, 1u), stream,
           f, routes, top, res, w, ho, uc_base, mc_base, lstate, call->rank, flags);
@@ -4037,6 +4059,7 @@ cudaError_t dispatch_hc_mode(
         call->rows_or_count <= static_cast<int64_t>(2 * sms)) {
       constexpr auto fn = &dsv41_bt_fused_320<NRanks, WriteHOut, DoQuant, HasRoutes>;
       ensure_kernel_attrs<fn>(false);
+      if (U == Use::kPlan) return cudaSuccess;
       return launch_pdl(
           fn,
           dim3(rows_u, 1u, 1u),
@@ -4053,6 +4076,7 @@ cudaError_t dispatch_hc_mode(
       call->rows_or_count <= std::min<int>(kArrivalStride, sms)) {
     constexpr auto fn = &dsv41_ar_hc_lamport_1k<NRanks, WriteHOut, DoNorm, DoQuant, HasRoutes>;
     ensure_kernel_attrs<fn>(false);
+    if (U == Use::kPlan) return cudaSuccess;
     return launch_pdl(
         fn,
         dim3(rows_u, 1u, 1u),
@@ -4073,7 +4097,7 @@ cudaError_t dispatch_hc_mode(
     if (owned_rows_i64 <= 30LL && owned_rows_i64 * 5LL <= static_cast<int64_t>(sms)) {
       constexpr auto fn_pub = &dsv41_bt_pub_reduce<NRanks, 128, HasRoutes>;
       ensure_kernel_attrs<fn_pub>(false);
-      st = launch_pdl(
+      st = (U == Use::kPlan) ? cudaSuccess : launch_pdl(
           fn_pub,
           dim3(owned_rows, 5u, 1u),
           dim3(128u, 1u, 1u),
@@ -4083,7 +4107,7 @@ cudaError_t dispatch_hc_mode(
     } else if (owned_rows_i64 <= 37LL && owned_rows_i64 * 4LL <= static_cast<int64_t>(sms)) {
       constexpr auto fn_pub = &dsv41_bt_pub_reduce<NRanks, 160, HasRoutes>;
       ensure_kernel_attrs<fn_pub>(false);
-      st = launch_pdl(
+      st = (U == Use::kPlan) ? cudaSuccess : launch_pdl(
           fn_pub,
           dim3(owned_rows, 4u, 1u),
           dim3(160u, 1u, 1u),
@@ -4093,7 +4117,7 @@ cudaError_t dispatch_hc_mode(
     } else if (owned_rows_i64 * 2LL <= static_cast<int64_t>(sms)) {
       constexpr auto fn_pub = &dsv41_bt_pub_reduce<NRanks, 320, HasRoutes>;
       ensure_kernel_attrs<fn_pub>(false);
-      st = launch_pdl(
+      st = (U == Use::kPlan) ? cudaSuccess : launch_pdl(
           fn_pub,
           dim3(owned_rows, 2u, 1u),
           dim3(320u, 1u, 1u),
@@ -4103,7 +4127,7 @@ cudaError_t dispatch_hc_mode(
     } else {
       constexpr auto fn_pub = &dsv41_bt_pub_reduce<NRanks, 640, HasRoutes>;
       ensure_kernel_attrs<fn_pub>(false);
-      st = launch_pdl(
+      st = (U == Use::kPlan) ? cudaSuccess : launch_pdl(
           fn_pub,
           dim3(owned_rows, 1u, 1u),
           dim3(640u, 1u, 1u),
@@ -4115,6 +4139,7 @@ cudaError_t dispatch_hc_mode(
     if constexpr (DoNorm) {
       constexpr auto fn_con = &dsv41_bt_consumer_320<NRanks, WriteHOut, DoQuant>;
       ensure_kernel_attrs<fn_con>(false);
+      if (U == Use::kPlan) return cudaSuccess;
       return launch_pdl(
           fn_con,
           dim3(rows_u, 1u, 1u),
@@ -4125,6 +4150,7 @@ cudaError_t dispatch_hc_mode(
     } else {
       constexpr auto fn_con = &dsv41_bt_consumer_320_nonorm<NRanks>;
       ensure_kernel_attrs<fn_con>(false);
+      if (U == Use::kPlan) return cudaSuccess;
       return launch_pdl(
           fn_con,
           dim3(rows_u, 1u, 1u),
@@ -4143,6 +4169,7 @@ cudaError_t dispatch_hc_mode(
 
   constexpr auto fn_ts = &dsv41_ar_hc_twoshot<NRanks, WriteHOut, DoNorm, DoQuant, HasRoutes>;
   ensure_kernel_attrs<fn_ts>(false);
+  if (U == Use::kPlan) return cudaSuccess;
   auto* mc_flag = reinterpret_cast<uint64_t*>(
       static_cast<char*>(call->two_shot_multicast) + kTwoShotFlagOffset);
   auto* uc_flag = reinterpret_cast<uint64_t*>(
@@ -4159,7 +4186,7 @@ cudaError_t dispatch_hc_mode(
       call->rank, call->rows_or_count, call->eps, kArrivalStride, flags);
 }
 
-template <bool WriteHOut, bool DoNorm, bool DoQuant>
+template <Use U, bool WriteHOut, bool DoNorm, bool DoQuant>
 cudaError_t dispatch_hc_ranks(
     const hlse_dsv41_lamport_call* call,
     int sms,
@@ -4167,20 +4194,20 @@ cudaError_t dispatch_hc_ranks(
     cudaStream_t stream) {
   if (call->routes != nullptr) {
     if (call->ranks == 4) {
-      return dispatch_hc_mode<4, WriteHOut, DoNorm, DoQuant, true>(call, sms, flags, stream);
+      return dispatch_hc_mode<U, 4, WriteHOut, DoNorm, DoQuant, true>(call, sms, flags, stream);
     }
     if (call->ranks == 2) {
-      return dispatch_hc_mode<2, WriteHOut, DoNorm, DoQuant, true>(call, sms, flags, stream);
+      return dispatch_hc_mode<U, 2, WriteHOut, DoNorm, DoQuant, true>(call, sms, flags, stream);
     }
-    return dispatch_hc_mode<8, WriteHOut, DoNorm, DoQuant, true>(call, sms, flags, stream);
+    return dispatch_hc_mode<U, 8, WriteHOut, DoNorm, DoQuant, true>(call, sms, flags, stream);
   }
   if (call->ranks == 4) {
-    return dispatch_hc_mode<4, WriteHOut, DoNorm, DoQuant, false>(call, sms, flags, stream);
+    return dispatch_hc_mode<U, 4, WriteHOut, DoNorm, DoQuant, false>(call, sms, flags, stream);
   }
   if (call->ranks == 2) {
-    return dispatch_hc_mode<2, WriteHOut, DoNorm, DoQuant, false>(call, sms, flags, stream);
+    return dispatch_hc_mode<U, 2, WriteHOut, DoNorm, DoQuant, false>(call, sms, flags, stream);
   }
-  return dispatch_hc_mode<8, WriteHOut, DoNorm, DoQuant, false>(call, sms, flags, stream);
+  return dispatch_hc_mode<U, 8, WriteHOut, DoNorm, DoQuant, false>(call, sms, flags, stream);
 }
 
 template <int NRanks>
@@ -4252,7 +4279,11 @@ cudaError_t dispatch_allgather_i32(
       call->rank, n_u4, kArrivalStride);
 }
 
-int32_t launch_impl(hlse_dsv41_lamport_call* call, cudaStream_t stream) {
+// Checks the call and dispatches it to the kernel instances its op, ranks, rows and flags select,
+// which `U` plans or launches. Only the fused HC ops (0, 3, 4) launch kernels with attributes of
+// their own; a plan of any other op does its checks and the multiprocessor count alone.
+template <Use U>
+int32_t use_impl(hlse_dsv41_lamport_call* call, cudaStream_t stream) {
   call->error[0] = '\0';
 
   if (call->ranks != 2 && call->ranks != 4 && call->ranks != 8) {
@@ -4315,6 +4346,9 @@ int32_t launch_impl(hlse_dsv41_lamport_call* call, cudaStream_t stream) {
     }
   }
 
+  if (U == Use::kPlan && base_op != 0 && base_op != 3 && base_op != 4) {
+    return 0;
+  }
   if (base_op == 0 || base_op == 3 || base_op == 4) {
     const int64_t bytes = call->rows_or_count * 5120 * 2;
     if (bytes > kTwoShotBytes) {
@@ -4343,7 +4377,7 @@ int32_t launch_impl(hlse_dsv41_lamport_call* call, cudaStream_t stream) {
         return fail_msg(call->error, sizeof(call->error),
                         "dsv41_lamport op=0 requires 16-byte aligned outputs");
       }
-      st = dispatch_hc_ranks<true, true, true>(call, sms, flags, stream);
+      st = dispatch_hc_ranks<U, true, true, true>(call, sms, flags, stream);
     } else if (base_op == 3) {
       if ((flags64 & kFlagSwizzleScales) != 0) {
         return fail_msg(call->error, sizeof(call->error),
@@ -4356,7 +4390,7 @@ int32_t launch_impl(hlse_dsv41_lamport_call* call, cudaStream_t stream) {
         return fail_msg(call->error, sizeof(call->error),
                         "dsv41_lamport op=3 requires 16-byte aligned gamma/x_out");
       }
-      st = dispatch_hc_ranks<false, true, false>(call, sms, flags, stream);
+      st = dispatch_hc_ranks<U, false, true, false>(call, sms, flags, stream);
     } else {
       if ((flags64 & kFlagSwizzleScales) != 0) {
         return fail_msg(call->error, sizeof(call->error),
@@ -4366,7 +4400,7 @@ int32_t launch_impl(hlse_dsv41_lamport_call* call, cudaStream_t stream) {
         return fail_msg(call->error, sizeof(call->error),
                         "dsv41_lamport op=4 requires non-null 16-byte aligned h_out");
       }
-      st = dispatch_hc_ranks<true, false, false>(call, sms, flags, stream);
+      st = dispatch_hc_ranks<U, true, false, false>(call, sms, flags, stream);
     }
   } else if (base_op == 1) {
     if (flags != 0) {
@@ -4472,10 +4506,30 @@ int32_t launch_impl(hlse_dsv41_lamport_call* call, cudaStream_t stream) {
 extern "C" int32_t hlse_launch(hlse_dsv41_lamport_call* call, void* raw_stream) {
   if (call == nullptr) return 1;
   try {
-    return launch_impl(call, static_cast<cudaStream_t>(raw_stream));
+    return use_impl<Use::kLaunch>(call, static_cast<cudaStream_t>(raw_stream));
   } catch (const std::exception& e) {
     return fail_msg(call->error, sizeof(call->error), e.what());
   } catch (...) {
     return fail_msg(call->error, sizeof(call->error), "dsv41_lamport threw an unknown exception");
+  }
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch of the call does first on the
+/// current device, done before any capture of a launch. It reads the multiprocessor count into
+/// its per-device cache and sets the carveout (and, for the ten-CTA clusters, the non-portable
+/// cluster size) of the kernel instances the call selects, once per device and instance
+/// (`ensure_kernel_attrs`), refusing the calls the launch refuses. The module is issued as a
+/// collective, so the entry runs nothing on the device (`plan->runs` stays 0).
+extern "C" int32_t hlse_plan(const hlse_dsv41_lamport_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  if (call == nullptr) return 1;
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_dsv41_lamport_call*>(call);
+  try {
+    return use_impl<Use::kPlan>(reported, static_cast<cudaStream_t>(raw_stream));
+  } catch (const std::exception& e) {
+    return fail_msg(reported->error, sizeof(reported->error), e.what());
+  } catch (...) {
+    return fail_msg(reported->error, sizeof(reported->error), "dsv41_lamport's plan threw an unknown exception");
   }
 }

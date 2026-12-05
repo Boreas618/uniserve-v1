@@ -167,7 +167,7 @@ struct TinyRunner {
     graphs: Graphs,
     /// The key bound of the step being prepared: the plain value the model's host value holds.
     bound: Cell<u32>,
-    /// The native kernels whose first use the runner's captures rehearsed, as the capture thread
+    /// The native kernels whose first use the runner's captures planned, as the capture thread
     /// of its device records them.
     used: RefCell<FirstUses>,
 }
@@ -353,9 +353,9 @@ fn replacing(
 /// What the worker's capture thread does for `runner`'s buckets of generation `kernels` beside
 /// `serving` (`None` at warm-up): each is examined over a capture instance of the runner's
 /// forward (a warm-up's are captured unexamined, their launches the profile run's), captured when
-/// it needs it, rehearsed first when it launches a native kernel no earlier rehearsal of the
+/// it needs it, planned first when it launches a native kernel no earlier planning of the
 /// runner ran, and installed in the runner's graphs. Returns, for each bucket, whether it was
-/// captured, and whether a rehearsal preceded the capture.
+/// captured, and whether a planning walk preceded the capture.
 fn captured_beside(
     runner: &TinyRunner,
     buckets: &[Bucket],
@@ -379,7 +379,7 @@ fn captured_beside(
                 .unwrap(),
             false => Vec::new(),
         };
-        let rehearse = !first.is_empty();
+        let plan = !first.is_empty();
         for kernel in &first {
             runner
                 .used
@@ -397,7 +397,7 @@ fn captured_beside(
             .graphs
             .install(bucket, kernels.number(), graph)
             .unwrap();
-        examined.push((capture, rehearse));
+        examined.push((capture, plan));
     }
     examined
 }
@@ -626,24 +626,24 @@ fn a_forward_s_shadow_region_holds_its_largest_call_s_shadow_outputs() {
 }
 
 #[test]
-fn a_rehearsal_region_holds_the_forwards_of_the_buckets_it_rehearses_alone() {
+fn a_planning_region_holds_the_forwards_of_the_buckets_it_plans_alone() {
     let writes = Writes::new(1);
     writes.graphs.profile_run(&writes).unwrap();
-    let four = writes.graphs.rehearsal_peak(&[Bucket::decode(4, true)]);
-    let two = writes.graphs.rehearsal_peak(&[Bucket::decode(2, true)]);
+    let four = writes.graphs.planning_peak(&[Bucket::decode(4, true)]);
+    let two = writes.graphs.planning_peak(&[Bucket::decode(2, true)]);
 
     // The widest bucket's forward is the furthest any profiled forward reached: a region for it
     // is the runner's whole peak.
     assert_eq!(four, writes.graphs.peak());
-    assert_eq!(writes.graphs.rehearsal_peak(&writes.buckets()), four);
+    assert_eq!(writes.graphs.planning_peak(&writes.buckets()), four);
 
-    // Rehearsing two rows alone needs no room for the four-row forward: its fill writes 4096
+    // Planning two rows alone needs no room for the four-row forward: its fill writes 4096
     // bytes fewer, and none of its tensors is larger.
     assert!(
         two + 4096 <= four,
         "{two} bytes for two rows against {four} for four"
     );
-    assert_eq!(writes.graphs.rehearsal_peak(&[]), 0);
+    assert_eq!(writes.graphs.planning_peak(&[]), 0);
 }
 
 #[test]
@@ -784,15 +784,15 @@ fn graphs_with_no_device_replay_nothing() {
 }
 
 #[test]
-fn a_changed_kernel_is_captured_again_beside_the_serving_graph_and_rehearsed_first() {
+fn a_changed_kernel_is_captured_again_beside_the_serving_graph_and_planned_first() {
     let (runner, serving) = captured();
     let next = replacing(&runner, &serving, 2, "elementwise_binary");
 
     // Both buckets launch the normalization, whose kernel is another: each is captured again,
-    // and the first rehearsed first, since the new kernel is a native entry nothing has used.
+    // and the first planned first, since the new kernel is a native entry nothing has used.
     let (buckets, examined) = prepared(&runner, &serving, &next);
     assert_eq!(buckets.len(), 2);
-    // Every bucket is captured again; the new image is rehearsed before its first capture, and
+    // Every bucket is captured again; the new image is planned before its first capture, and
     // the buckets after it launch it as one that ran.
     assert!(examined.iter().all(|&(capture, _)| capture));
     assert_eq!(examined.first(), Some(&(true, true)));
@@ -822,11 +822,7 @@ fn a_generation_that_changes_no_launched_kernel_keeps_every_graph() {
     );
 
     let (_, examined) = prepared(&runner, &serving, &next);
-    assert!(
-        examined
-            .iter()
-            .all(|&(capture, rehearse)| !capture && !rehearse)
-    );
+    assert!(examined.iter().all(|&(capture, plan)| !capture && !plan));
     runner.graphs.switch(2).unwrap();
     assert_eq!(runner.graphs.generation(), 2);
 
@@ -847,15 +843,11 @@ fn a_changed_launch_table_is_captured_again() {
     let bucket = Bucket::decode(4, true);
 
     // The forward itself launches differently for the new generation, under the same kernels:
-    // the bucket is captured again, and rehearsed by nothing, since the device ran each of its
-    // native kernels' first use when the warm-up rehearsed them.
+    // the bucket is captured again, and planned by nothing, since the device ran each of its
+    // native kernels' first use when the warm-up planned them.
     runner.model.deep.store(true, Ordering::Relaxed);
     let (_, examined) = prepared(&runner, &serving, &next);
-    assert!(
-        examined
-            .iter()
-            .all(|&(capture, rehearse)| capture && !rehearse)
-    );
+    assert!(examined.iter().all(|&(capture, plan)| capture && !plan));
 
     // The serving graph is untouched until the switch, and the new one serves after it.
     let before = runner.graphs.launch_table(&bucket).unwrap();

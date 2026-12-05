@@ -24,6 +24,7 @@
 #include <mutex>
 
 #include "hlse_pdl.h"
+#include "hlse_plan.h"
 
 #ifndef HLSE_MARKOV_ROUNDED
 #define HLSE_MARKOV_ROUNDED 0
@@ -746,8 +747,14 @@ int32_t fail_markov(hlse_dspark_markov_call* call, const char* msg) {
   return 1;
 }
 
-template <int BM, bool SINGLE_TILE>
-cudaError_t launch_markov_bm(
+// What the dispatch over the call's kernel instance does with the instance it selects: the plan
+// entry's host work alone, or that work and the launch.
+enum class Use { kPlan, kLaunch };
+
+// Raises the selected instance's dynamic shared memory on the device once (`ensure_smem`), then,
+// for a launch, launches it and the reduction of its parts.
+template <Use U, int BM, bool SINGLE_TILE>
+cudaError_t use_markov_bm(
     DeviceState& state,
     int kid,
     const hlse_dspark_markov_call* call,
@@ -757,7 +764,7 @@ cudaError_t launch_markov_bm(
   constexpr int kThreads = SINGLE_TILE ? 160 : 192;
   auto* kernel = dspark_markov_tma_kernel<BM, SINGLE_TILE>;
   cudaError_t err = ensure_smem(state, kid, kernel, kSmem);
-  if (err != cudaSuccess) {
+  if (err != cudaSuccess || U == Use::kPlan) {
     return err;
   }
   err = launch_pdl(
@@ -793,17 +800,15 @@ cudaError_t launch_markov_bm(
       call->parts);
 }
 
-}  // namespace
-
-extern "C" int32_t hlse_launch(hlse_dspark_markov_call* call, void* raw_stream) {
-  if (call == nullptr) {
-    return 1;
-  }
+// Checks the call and dispatches it to the kernel instance (and its per-device slot) its rows
+// and its single- or multi-tile split select, which `U` plans or launches. A call of no rows or
+// no columns does nothing.
+template <Use U>
+int32_t use_markov(hlse_dspark_markov_call* call, cudaStream_t stream) {
   call->error[0] = '\0';
   if (call->rows <= 0 || call->valid_cols <= 0) {
     return 0;
   }
-  const cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
     return fail_markov(call, "markov_argmax: invalid CUDA device");
@@ -826,9 +831,13 @@ extern "C" int32_t hlse_launch(hlse_dspark_markov_call* call, void* raw_stream) 
     return fail_markov(call, "markov_argmax: operand pointer alignment violation");
   }
 
+  // The weight's tensor map is a launch's own work on the call's addresses; a plan encodes none.
   CUtensorMap w_tmap{};
-  if (!encode_tmap_w_2d(&w_tmap, call->markov_weight_ptr, static_cast<uint64_t>(call->valid_cols))) {
-    return fail_markov(call, "markov_argmax: cuTensorMapEncodeTiled failed");
+  if constexpr (U == Use::kLaunch) {
+    if (!encode_tmap_w_2d(
+            &w_tmap, call->markov_weight_ptr, static_cast<uint64_t>(call->valid_cols))) {
+      return fail_markov(call, "markov_argmax: cuTensorMapEncodeTiled failed");
+    }
   }
 
   const int64_t n_tiles = (call->valid_cols + 127) / 128;
@@ -836,27 +845,51 @@ extern "C" int32_t hlse_launch(hlse_dspark_markov_call* call, void* raw_stream) 
   cudaError_t err = cudaSuccess;
   if (single_tile) {
     if (call->rows <= 8) {
-      err = launch_markov_bm<8, true>(state, 0, call, w_tmap, stream);
+      err = use_markov_bm<U, 8, true>(state, 0, call, w_tmap, stream);
     } else if (call->rows <= 16) {
-      err = launch_markov_bm<16, true>(state, 1, call, w_tmap, stream);
+      err = use_markov_bm<U, 16, true>(state, 1, call, w_tmap, stream);
     } else if (call->rows <= 32) {
-      err = launch_markov_bm<32, true>(state, 2, call, w_tmap, stream);
+      err = use_markov_bm<U, 32, true>(state, 2, call, w_tmap, stream);
     } else {
-      err = launch_markov_bm<64, true>(state, 3, call, w_tmap, stream);
+      err = use_markov_bm<U, 64, true>(state, 3, call, w_tmap, stream);
     }
   } else {
     if (call->rows <= 8) {
-      err = launch_markov_bm<8, false>(state, 4, call, w_tmap, stream);
+      err = use_markov_bm<U, 8, false>(state, 4, call, w_tmap, stream);
     } else if (call->rows <= 16) {
-      err = launch_markov_bm<16, false>(state, 5, call, w_tmap, stream);
+      err = use_markov_bm<U, 16, false>(state, 5, call, w_tmap, stream);
     } else if (call->rows <= 32) {
-      err = launch_markov_bm<32, false>(state, 6, call, w_tmap, stream);
+      err = use_markov_bm<U, 32, false>(state, 6, call, w_tmap, stream);
     } else {
-      err = launch_markov_bm<64, false>(state, 7, call, w_tmap, stream);
+      err = use_markov_bm<U, 64, false>(state, 7, call, w_tmap, stream);
     }
   }
   if (err != cudaSuccess) {
     return fail_markov(call, cudaGetErrorString(err));
   }
   return 0;
+}
+
+}  // namespace
+
+extern "C" int32_t hlse_launch(hlse_dspark_markov_call* call, void* raw_stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  return use_markov<Use::kLaunch>(call, static_cast<cudaStream_t>(raw_stream));
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch of the call does first on the
+/// current device, done before any capture of a launch. It raises the dynamic shared memory of
+/// the kernel instance the call's rows and tile split select (once per device and instance), and
+/// runs nothing on the device (`plan->runs` stays 0), refusing the calls the launch refuses.
+extern "C" int32_t hlse_plan(
+    const hlse_dspark_markov_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_dspark_markov_call*>(call);
+  return use_markov<Use::kPlan>(reported, static_cast<cudaStream_t>(raw_stream));
 }

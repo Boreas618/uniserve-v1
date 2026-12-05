@@ -355,7 +355,8 @@ extern "C" __global__ void __launch_bounds__(32) dsv41_argmax_reduce_parts(
 
 // Grid: (ceil(rows / 32), 1, 1), Block: (32, 1, 1).
 // Reduces rank-major `all_best` `[ranks, rows, 2]` I32 -> `out_tok` `[rows]` U32.
-// Guards against out-of-range/NaN entries (e.g. rehearsal buffers where `all_gather` is a no-op).
+// Skips an entry whose token lies outside the vocabulary, such as a rank's `0xFFFFFFFF` when no
+// value of its shard compared (all NaN), and writes token 0 for a row no rank has a token for.
 extern "C" __global__ void __launch_bounds__(32) dsv41_dspark_reduce_argmax(
     const int32_t* __restrict__ all_best,
     uint32_t* __restrict__ out_tok,

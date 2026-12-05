@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The C entry of `nvfp4_gemm`'s module: checks the call against the compiled
-// problem, then launches the exported product.
+// The C entries of `nvfp4_gemm`'s module: the launch checks the call against
+// the compiled problem, then launches the exported product; the plan loads the
+// exported module (`cute_dsl_plan`).
 //
 // `nvfp4_product.h` is the header the CuTe DSL export writes during the build
 // (`build.py`), declaring the module handle, its loader and the launcher;
@@ -13,6 +14,7 @@
 #include "nvfp4_gemm.h"
 
 #include <hlse_cute_dsl.h>
+#include <hlse_plan.h>
 
 #if !defined(HLSE_NVFP4_N) || !defined(HLSE_NVFP4_K) || !defined(HLSE_NVFP4_BIAS)
 #error "the build defines the module's compiled problem"
@@ -53,4 +55,12 @@ int32_t launch(const HlseNvfp4GemmCall* call, void* stream) {
 
 extern "C" int32_t hlse_launch(const HlseNvfp4GemmCall* call, void* stream) {
   return cute_dsl_entry<HlseNvfp4GemmCall, launch>(call, stream);
+}
+
+extern "C" int32_t hlse_plan(const HlseNvfp4GemmCall* call, struct hlse_plan* plan,
+                             void* stream) {
+  (void)call;
+  (void)plan;
+  (void)stream;
+  return cute_dsl_plan<nvfp4_product_Kernel_Module_t, nvfp4_product_Kernel_Module_Load>();
 }

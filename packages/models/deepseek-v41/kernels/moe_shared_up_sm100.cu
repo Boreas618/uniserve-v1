@@ -27,6 +27,7 @@
 #include <cstring>
 #include <mutex>
 #include "hlse_pdl.h"
+#include "hlse_plan.h"
 
 typedef struct hlse_shared_up_call {
   const void* a_ptr;
@@ -86,7 +87,8 @@ cudaError_t ensure_smem(DeviceState& state, int kid, KernelFn kernel, size_t sme
   if (state.smem_ready[kid].load(std::memory_order_relaxed)) {
     return cudaSuccess;
   }
-  // `cudaFuncSetAttribute` can run on first graph capture; swap to `Relaxed` and restore.
+  // The plan entry raises the attributes before any capture of a launch; a launch no plan
+  // preceded raises them itself, possibly while a capture is open: swap to `Relaxed` and restore.
   // Align `MaxShared` (`228 KiB` SMEM) with `router_gate_tcgen05`, concurrent `route_align_sk_16w`,
   // `SharedDown`, and `ExpertUp` to eliminate per-layer SMEM/L1 carveout drains (`84`/step at BS=64).
   cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
@@ -1956,7 +1958,11 @@ static_assert(
         shared_up_c4_dsmem_smem_bytes<128>() <= 106496u,
     "shared_up_c4_dsmem_kernel dynamic SMEM must stay <= 104 KiB (228 KiB MaxShared carveout)");
 
-template <int BM, bool SWIZZLE>
+// What the dispatch over the call's kernel instance does with the instance it selects: the plan
+// entry's host work alone, or that work and the launch.
+enum class Use { kPlan, kLaunch };
+
+template <Use U, int BM, bool SWIZZLE>
 cudaError_t launch_shared_up_c4_dsmem(
     DeviceState& state,
     int kid,
@@ -1970,7 +1976,7 @@ cudaError_t launch_shared_up_c4_dsmem(
   constexpr size_t kSmem = shared_up_c4_dsmem_smem_bytes<BM>();
   auto kernel = shared_up_c4_dsmem_kernel<BM, SWIZZLE>;
   const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
-  if (attr_err != cudaSuccess) {
+  if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
   return launch_pdl_cluster_z4(
@@ -1991,7 +1997,7 @@ cudaError_t launch_shared_up_c4_dsmem(
       limit);
 }
 
-template <bool SWIZZLE>
+template <Use U, bool SWIZZLE>
 cudaError_t launch_shared_up_c2_dsmem(
     DeviceState& state,
     int kid,
@@ -2005,7 +2011,7 @@ cudaError_t launch_shared_up_c2_dsmem(
   constexpr size_t kSmem = shared_up_c2_dsmem_smem_bytes();
   auto kernel = shared_up_bm64_c2_dsmem_kernel<SWIZZLE>;
   const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
-  if (attr_err != cudaSuccess) {
+  if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
   return launch_pdl_cluster_z2(
@@ -2026,7 +2032,7 @@ cudaError_t launch_shared_up_c2_dsmem(
       limit);
 }
 
-template <int BM, bool SPLIT_K, bool SWIZZLE>
+template <Use U, int BM, bool SPLIT_K, bool SWIZZLE>
 cudaError_t launch_shared_up_variant(
     DeviceState& state,
     int kid,
@@ -2040,7 +2046,7 @@ cudaError_t launch_shared_up_variant(
   if constexpr (BM <= 16) {
     auto kernel = shared_up_small_kernel<BM, STAGES, SPLIT_K, SWIZZLE>;
     const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
-    if (attr_err != cudaSuccess) {
+    if (attr_err != cudaSuccess || U == Use::kPlan) {
       return attr_err;
     }
     return launch_pdl(
@@ -2065,7 +2071,7 @@ cudaError_t launch_shared_up_variant(
   } else {
     auto kernel = shared_up_tma_kernel<BM, STAGES, SPLIT_K, SWIZZLE>;
     const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
-    if (attr_err != cudaSuccess) {
+    if (attr_err != cudaSuccess || U == Use::kPlan) {
       return attr_err;
     }
     return launch_pdl(
@@ -2090,7 +2096,7 @@ cudaError_t launch_shared_up_variant(
   }
 }
 
-template <bool SPLIT_K, bool SWIZZLE>
+template <Use U, bool SPLIT_K, bool SWIZZLE>
 cudaError_t dispatch_shared_up_bm(
     DeviceState& state,
     int base_kid,
@@ -2101,28 +2107,27 @@ cudaError_t dispatch_shared_up_bm(
     cudaStream_t stream) {
   switch (call->bm) {
     case 8:
-      return launch_shared_up_variant<8, SPLIT_K, SWIZZLE>(
+      return launch_shared_up_variant<U, 8, SPLIT_K, SWIZZLE>(
           state, base_kid + 0, call, w_tmap, a_tmap, limit, stream);
     case 16:
-      return launch_shared_up_variant<16, SPLIT_K, SWIZZLE>(
+      return launch_shared_up_variant<U, 16, SPLIT_K, SWIZZLE>(
           state, base_kid + 1, call, w_tmap, a_tmap, limit, stream);
     case 32:
-      return launch_shared_up_variant<32, SPLIT_K, SWIZZLE>(
+      return launch_shared_up_variant<U, 32, SPLIT_K, SWIZZLE>(
           state, base_kid + 2, call, w_tmap, a_tmap, limit, stream);
     case 64:
-      return launch_shared_up_variant<64, SPLIT_K, SWIZZLE>(
+      return launch_shared_up_variant<U, 64, SPLIT_K, SWIZZLE>(
           state, base_kid + 3, call, w_tmap, a_tmap, limit, stream);
     default:
       return cudaErrorInvalidValue;
   }
 }
 
-}  // namespace
-
-extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
-  if (call == nullptr) {
-    return 1;
-  }
+// Checks the call and dispatches it to the kernel instance (and its per-device slot) its rows,
+// block rows, split and scale layout select, which `U` plans or launches. A call of no rows does
+// nothing.
+template <Use U>
+int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
   call->error[0] = '\0';
   if (call->rows <= 0) {
     return 0;
@@ -2157,29 +2162,34 @@ extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
     return fail_sh_up(call, "shared_up_native: split-K requires 16-byte aligned part_ptr");
   }
 
+  // The tensor maps are a launch's own work on the call's addresses; a plan encodes none.
   CUtensorMap w_tmap{};
-  if (!encode_tmap_u8_2d(
-          &w_tmap,
-          call->w_ptr,
-          static_cast<uint64_t>(call->depth),
-          static_cast<uint64_t>(2 * call->inter),
-          static_cast<uint64_t>(call->depth),
-          128u,
-          64u)) {
-    return fail_sh_up(call, "shared_up_native: cuTensorMapEncodeTiled failed for w_tmap");
+  if constexpr (U == Use::kLaunch) {
+    if (!encode_tmap_u8_2d(
+            &w_tmap,
+            call->w_ptr,
+            static_cast<uint64_t>(call->depth),
+            static_cast<uint64_t>(2 * call->inter),
+            static_cast<uint64_t>(call->depth),
+            128u,
+            64u)) {
+      return fail_sh_up(call, "shared_up_native: cuTensorMapEncodeTiled failed for w_tmap");
+    }
   }
   CUtensorMap a_tmap{};
   const CUtensorMap* a_tmap_ptr = nullptr;
   if (call->bm >= 32) {
-    if (!encode_tmap_u8_2d(
-            &a_tmap,
-            call->a_ptr,
-            static_cast<uint64_t>(call->depth),
-            static_cast<uint64_t>(call->rows),
-            static_cast<uint64_t>(call->depth),
-            128u,
-            static_cast<uint32_t>(call->bm))) {
-      return fail_sh_up(call, "shared_up_native: cuTensorMapEncodeTiled failed for a_tmap");
+    if constexpr (U == Use::kLaunch) {
+      if (!encode_tmap_u8_2d(
+              &a_tmap,
+              call->a_ptr,
+              static_cast<uint64_t>(call->depth),
+              static_cast<uint64_t>(call->rows),
+              static_cast<uint64_t>(call->depth),
+              128u,
+              static_cast<uint32_t>(call->bm))) {
+        return fail_sh_up(call, "shared_up_native: cuTensorMapEncodeTiled failed for a_tmap");
+      }
     }
     a_tmap_ptr = &a_tmap;
   }
@@ -2205,7 +2215,7 @@ extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
   cudaError_t err = cudaSuccess;
   if (use_c4_dsmem) {
     if (call->bm == 32) {
-      err = swizzle ? launch_shared_up_c4_dsmem<32, true>(
+      err = swizzle ? launch_shared_up_c4_dsmem<U, 32, true>(
                           state,
                           15,
                           call,
@@ -2215,7 +2225,7 @@ extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
                           static_cast<unsigned>(tiles_m),
                           limit,
                           stream)
-                    : launch_shared_up_c4_dsmem<32, false>(
+                    : launch_shared_up_c4_dsmem<U, 32, false>(
                           state,
                           14,
                           call,
@@ -2226,7 +2236,7 @@ extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
                           limit,
                           stream);
     } else if (call->bm == 64) {
-      err = swizzle ? launch_shared_up_c4_dsmem<64, true>(
+      err = swizzle ? launch_shared_up_c4_dsmem<U, 64, true>(
                           state,
                           17,
                           call,
@@ -2236,7 +2246,7 @@ extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
                           static_cast<unsigned>(tiles_m),
                           limit,
                           stream)
-                    : launch_shared_up_c4_dsmem<64, false>(
+                    : launch_shared_up_c4_dsmem<U, 64, false>(
                           state,
                           16,
                           call,
@@ -2247,7 +2257,7 @@ extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
                           limit,
                           stream);
     } else {
-      err = swizzle ? launch_shared_up_c4_dsmem<128, true>(
+      err = swizzle ? launch_shared_up_c4_dsmem<U, 128, true>(
                           state,
                           19,
                           call,
@@ -2257,7 +2267,7 @@ extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
                           static_cast<unsigned>(tiles_m),
                           limit,
                           stream)
-                    : launch_shared_up_c4_dsmem<128, false>(
+                    : launch_shared_up_c4_dsmem<U, 128, false>(
                           state,
                           18,
                           call,
@@ -2274,7 +2284,7 @@ extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
     return 0;
   }
   if (use_c2_dsmem) {
-    err = swizzle ? launch_shared_up_c2_dsmem<true>(
+    err = swizzle ? launch_shared_up_c2_dsmem<U, true>(
                         state,
                         13,
                         call,
@@ -2284,7 +2294,7 @@ extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
                         static_cast<unsigned>(tiles_m),
                         limit,
                         stream)
-                  : launch_shared_up_c2_dsmem<false>(
+                  : launch_shared_up_c2_dsmem<U, false>(
                         state,
                         12,
                         call,
@@ -2301,16 +2311,16 @@ extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
   }
 
   if (is_split) {
-    err = dispatch_shared_up_bm<true, false>(state, 0, call, w_tmap, a_tmap_ptr, limit, stream);
+    err = dispatch_shared_up_bm<U, true, false>(state, 0, call, w_tmap, a_tmap_ptr, limit, stream);
   } else if (swizzle) {
-    err = dispatch_shared_up_bm<false, true>(state, 8, call, w_tmap, a_tmap_ptr, limit, stream);
+    err = dispatch_shared_up_bm<U, false, true>(state, 8, call, w_tmap, a_tmap_ptr, limit, stream);
   } else {
-    err = dispatch_shared_up_bm<false, false>(state, 4, call, w_tmap, a_tmap_ptr, limit, stream);
+    err = dispatch_shared_up_bm<U, false, false>(state, 4, call, w_tmap, a_tmap_ptr, limit, stream);
   }
   if (err != cudaSuccess) {
     return fail_sh_up(call, cudaGetErrorString(err));
   }
-  if (is_split) {
+  if (is_split && U == Use::kLaunch) {
     auto reduce_kernel = swizzle ? shared_swiglu_quant_reduce_kernel<true>
                                  : shared_swiglu_quant_reduce_kernel<false>;
     // Launch 1 warp per 32-element MXFP8 group when `inter_s <= 18` (`576` threads = 18 warps
@@ -2336,4 +2346,28 @@ extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
     }
   }
   return 0;
+}
+
+}  // namespace
+
+extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  return use_shared_up<Use::kLaunch>(call, raw_stream);
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch of the call does first on the
+/// current device, done before any capture of a launch. It raises the dynamic shared memory and
+/// carveout of the kernel instance the call selects (once per device and instance), runs nothing
+/// on the device (`plan->runs` stays 0) and refuses the calls the launch refuses.
+extern "C" int32_t hlse_plan(
+    const hlse_shared_up_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_shared_up_call*>(call);
+  return use_shared_up<Use::kPlan>(reported, raw_stream);
 }

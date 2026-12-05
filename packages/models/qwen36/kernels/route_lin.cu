@@ -929,8 +929,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) hlse_oproj_rlin_publish_64_
 // writes into `combined` and writes them into `weights` and `ids` as `topk_softmax` does. `map`
 // is the block's `[256]` slot of each expert (null for none), `live` the step's `[1]` live rows
 // (null: every row) and `load` its expert load (null for none). The routes are data the MoE
-// block's products bound on the rank: a forward that skips this collective (a rehearsal) leaves
-// them unwritten and the products memory-safe.
+// block's products bound on the rank by the slots it holds, never an index they trust.
 extern "C" __global__ void __launch_bounds__(384) hlse_lamport_ar_norm_rlin_bf16(
     __nv_bfloat16* residual_ptr,
     const __nv_bfloat16* __restrict__ weight_ptr,

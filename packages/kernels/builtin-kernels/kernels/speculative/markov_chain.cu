@@ -43,6 +43,7 @@
 
 #include "lamport.cuh"
 #include "markov_chain.h"
+#include "hlse_plan.h"
 #include "hlse_pdl.h"
 
 namespace {
@@ -457,30 +458,61 @@ int refuse(hlse_markov_chain_call* call, const char* message) {
   return 1;
 }
 
+// The current device's multiprocessor count, read once per device; `0` when it cannot be read.
 int multiprocessors() {
-  static std::atomic<int> cached{0};
-  int count = cached.load(std::memory_order_relaxed);
+  static std::atomic<int> counts[64]{};
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+    return 0;
+  }
+  int count = counts[device].load(std::memory_order_relaxed);
   if (count > 0) {
     return count;
   }
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+  if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
       count <= 0) {
     return 0;
   }
-  cached.store(count, std::memory_order_relaxed);
+  counts[device].store(count, std::memory_order_relaxed);
   return count;
 }
 
+// Raises the dynamic shared memory the kernel instance may take on the current device to its
+// `Smem<NT>`, once per device: the attribute is a constant of the instance, so a later launch on
+// the device finds it raised and changes nothing (the plan entry raises it before any capture).
 template <int NT, int NRanks, bool Rounded>
-cudaError_t launch_typed(const hlse_markov_chain_call* call, int ctas, cudaStream_t stream) {
+cudaError_t raise_shared_memory() {
+  static std::atomic<bool> raised[64]{};
+  int device = 0;
+  cudaError_t err = cudaGetDevice(&device);
+  if (err != cudaSuccess) {
+    return err;
+  }
+  if (device < 0 || device >= 64) {
+    return cudaErrorInvalidDevice;
+  }
+  if (raised[device].load(std::memory_order_acquire)) {
+    return cudaSuccess;
+  }
+  err = cudaFuncSetAttribute(
+      reinterpret_cast<const void*>(hlse_markov_chain_kernel<NT, NRanks, Rounded>),
+      cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Smem<NT>)));
+  if (err == cudaSuccess) {
+    raised[device].store(true, std::memory_order_release);
+  }
+  return err;
+}
+
+// What the dispatch over the call's kernel instance does with the instance it selects: the plan
+// entry's host work alone, or that work and the launch.
+enum class Use { kPlan, kLaunch };
+
+template <Use U, int NT, int NRanks, bool Rounded>
+cudaError_t use_typed(const hlse_markov_chain_call* call, int ctas, cudaStream_t stream) {
   auto kernel = hlse_markov_chain_kernel<NT, NRanks, Rounded>;
   const size_t smem = sizeof(Smem<NT>);
-  cudaError_t err = cudaFuncSetAttribute(
-      reinterpret_cast<const void*>(kernel), cudaFuncAttributeMaxDynamicSharedMemorySize,
-      static_cast<int>(smem));
-  if (err != cudaSuccess) {
+  cudaError_t err = raise_shared_memory<NT, NRanks, Rounded>();
+  if (err != cudaSuccess || U == Use::kPlan) {
     return err;
   }
 
@@ -519,33 +551,36 @@ cudaError_t launch_typed(const hlse_markov_chain_call* call, int ctas, cudaStrea
       static_cast<int32_t>(call->vocab));
 }
 
-template <int NT, bool Rounded>
-cudaError_t launch_ranks(const hlse_markov_chain_call* call, int ctas, cudaStream_t stream) {
+template <Use U, int NT, bool Rounded>
+cudaError_t use_ranks(const hlse_markov_chain_call* call, int ctas, cudaStream_t stream) {
   switch (call->ranks) {
     case 2:
-      return launch_typed<NT, 2, Rounded>(call, ctas, stream);
+      return use_typed<U, NT, 2, Rounded>(call, ctas, stream);
     case 4:
-      return launch_typed<NT, 4, Rounded>(call, ctas, stream);
+      return use_typed<U, NT, 4, Rounded>(call, ctas, stream);
     default:
-      return launch_typed<NT, 8, Rounded>(call, ctas, stream);
+      return use_typed<U, NT, 8, Rounded>(call, ctas, stream);
   }
 }
 
-template <bool Rounded>
-cudaError_t launch_rows(const hlse_markov_chain_call* call, int ctas, cudaStream_t stream) {
+template <Use U, bool Rounded>
+cudaError_t use_rows(const hlse_markov_chain_call* call, int ctas, cudaStream_t stream) {
   if (call->rows <= 8) {
-    return launch_ranks<1, Rounded>(call, ctas, stream);
+    return use_ranks<U, 1, Rounded>(call, ctas, stream);
   }
   if (call->rows <= 16) {
-    return launch_ranks<2, Rounded>(call, ctas, stream);
+    return use_ranks<U, 2, Rounded>(call, ctas, stream);
   }
   if (call->rows <= 32) {
-    return launch_ranks<4, Rounded>(call, ctas, stream);
+    return use_ranks<U, 4, Rounded>(call, ctas, stream);
   }
-  return launch_ranks<8, Rounded>(call, ctas, stream);
+  return use_ranks<U, 8, Rounded>(call, ctas, stream);
 }
 
-int launch_impl(hlse_markov_chain_call* call, void* stream) {
+// Checks the call and dispatches it to the kernel instance its rows, ranks and rounding select,
+// which `U` plans or launches. A call of no rows or no depths does nothing.
+template <Use U>
+int use_impl(hlse_markov_chain_call* call, void* stream) {
   call->error[0] = '\0';
   if (call->rows <= 0 || call->depths <= 0) {
     return 0;
@@ -583,8 +618,8 @@ int launch_impl(hlse_markov_chain_call* call, void* stream) {
   }
 
   cudaStream_t cs = reinterpret_cast<cudaStream_t>(stream);
-  const cudaError_t err = call->rounded ? launch_rows<true>(call, static_cast<int>(ctas), cs)
-                                        : launch_rows<false>(call, static_cast<int>(ctas), cs);
+  const cudaError_t err = call->rounded ? use_rows<U, true>(call, static_cast<int>(ctas), cs)
+                                        : use_rows<U, false>(call, static_cast<int>(ctas), cs);
   if (err != cudaSuccess) {
     return refuse(call, cudaGetErrorString(err));
   }
@@ -598,10 +633,31 @@ extern "C" int hlse_launch(hlse_markov_chain_call* call, void* stream) {
     return 1;
   }
   try {
-    return launch_impl(call, stream);
+    return use_impl<Use::kLaunch>(call, stream);
   } catch (const std::exception& e) {
     return refuse(call, e.what());
   } catch (...) {
     return refuse(call, "markov_chain threw an unknown exception");
+  }
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch of the call does first on the
+/// current device, done before any capture of a launch. The module is issued as a collective, so
+/// the entry runs nothing on the device (`plan->runs` stays 0): it reads the multiprocessor count
+/// into its per-device cache and raises the dynamic shared memory of the kernel instance the
+/// call's rows, ranks and rounding select, refusing the calls the launch refuses.
+extern "C" int hlse_plan(const hlse_markov_chain_call* call, struct hlse_plan* plan, void* stream) {
+  (void)plan;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_markov_chain_call*>(call);
+  try {
+    return use_impl<Use::kPlan>(reported, stream);
+  } catch (const std::exception& e) {
+    return refuse(reported, e.what());
+  } catch (...) {
+    return refuse(reported, "markov_chain's plan threw an unknown exception");
   }
 }

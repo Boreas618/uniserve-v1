@@ -1089,7 +1089,7 @@ def test_fp8_gemm_graphs_captured_at_once_keep_their_own_scales_and_bias(
         )
 
     # The shape's first launch runs outside a capture, as the engine's
-    # rehearsal makes it.
+    # planning makes it.
     for product, out in zip(products, outs, strict=True):
         product(out[0])()
     torch.cuda.synchronize()
@@ -1155,7 +1155,7 @@ def test_mxfp8_gemm_graphs_captured_at_once_keep_their_own_scales(
         )
 
     # The shape's first launch runs outside a capture, as the engine's
-    # rehearsal makes it: it builds the shape's plan and leaves each set's
+    # planning makes it: it builds the shape's plan and leaves each set's
     # swizzled scales in that set's own scratch.
     for product, out in zip(products, outs, strict=True):
         product(out[0])()

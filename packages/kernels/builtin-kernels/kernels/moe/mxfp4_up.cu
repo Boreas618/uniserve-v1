@@ -55,6 +55,15 @@ struct FirstMatrixMxfp4 {
 
   static int32_t rows(Call const* call) { return static_cast<int32_t>(call->tokens); }
 
+  // The rows' MXFP8 E4M3 codes: `[rows, intermediate]` bytes.
+  static uint64_t out_bytes(uint64_t rows) { return rows * routed::kIntermediate; }
+
+  // Their UE8M0 scales, one per 32 codes, in the 128x4-swizzled table: rows padded to 128 and
+  // scale columns to 4.
+  static uint64_t out_scale_bytes(uint64_t rows) {
+    return (rows + 127) / 128 * 128 * ((routed::kIntermediate / 32 + 3) / 4 * 4);
+  }
+
   static bool counts(Call const* call) {
     return call->tokens > 0 && call->routes >= call->tokens * call->top;
   }
@@ -81,4 +90,8 @@ struct FirstMatrixMxfp4 {
 
 extern "C" int hlse_launch(hlse_gather_gemm_mxfp4_call* call, void* stream) {
   return routed::entry<FirstMatrixMxfp4>(call, stream);
+}
+
+extern "C" int hlse_plan(hlse_gather_gemm_mxfp4_call* call, struct hlse_plan* plan, void* stream) {
+  return routed::plan_entry<FirstMatrixMxfp4>(call, plan, stream);
 }

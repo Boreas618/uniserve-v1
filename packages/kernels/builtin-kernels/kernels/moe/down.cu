@@ -32,6 +32,9 @@ struct SecondMatrixBf16 {
 
   static int32_t rows(Call const* call) { return static_cast<int32_t>(call->tokens); }
 
+  // The routes' BF16 rows: `[rows, hidden]`.
+  static uint64_t out_bytes(uint64_t rows) { return rows * routed::kHidden * 2; }
+
   static bool counts(Call const* call) {
     return call->tokens > 0 && call->routes >= call->tokens * call->top;
   }
@@ -55,4 +58,8 @@ struct SecondMatrixBf16 {
 
 extern "C" int hlse_launch(hlse_route_gemm_bf16_call* call, void* stream) {
   return routed::entry<SecondMatrixBf16>(call, stream);
+}
+
+extern "C" int hlse_plan(hlse_route_gemm_bf16_call* call, struct hlse_plan* plan, void* stream) {
+  return routed::plan_entry<SecondMatrixBf16>(call, plan, stream);
 }

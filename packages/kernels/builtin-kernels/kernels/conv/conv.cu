@@ -22,7 +22,8 @@
 //
 // The executable (the finalized `CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR`) is
 // built once per shape and device and reused, so service calls
-// `cudnnBackendExecute` and nothing else. The workspace comes from the stream's
+// `cudnnBackendExecute` and nothing else. The plan entry (`hlse_plan`) builds the
+// handle and the executable before any capture of a call. The workspace comes from the stream's
 // pool, so a captured graph records it like any other work.
 //
 // The call structure (`launch_conv` in `src/functional.rs`, `hlse_conv_call`) carries three spatial axes for every convolution, so this
@@ -63,6 +64,7 @@
 // after rounding.
 
 #include "conv.h"
+#include "hlse_plan.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -744,13 +746,9 @@ std::string executable_key(const hlse_conv_call& call, int32_t device) {
   return key;
 }
 
-}  // namespace
-
-extern "C" int32_t hlse_launch(const hlse_conv_call* call, void* stream) {
-  if (call == nullptr) {
-    return 1;
-  }
-  char* error = const_cast<char*>(call->error);
+/// Checks the call's element types, addresses and extents; returns 0, or 1 with the message in
+/// `error`.
+int32_t check(const hlse_conv_call* call, char* error) {
   // `tf32` is a permission, not a requirement: it says an FP32 convolution *may*
   // narrow its inputs to TF32. A convolution whose inputs are half precision has no
   // such choice, so asking for it there is not a call this module can honour. An FP32
@@ -796,6 +794,19 @@ extern "C" int32_t hlse_launch(const hlse_conv_call* call, void* stream) {
     if (value <= 0) {
       return refuse(error, "a convolution's output extents are positive");
     }
+  }
+  return 0;
+}
+
+}  // namespace
+
+extern "C" int32_t hlse_launch(const hlse_conv_call* call, void* stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  char* error = const_cast<char*>(call->error);
+  if (const int32_t refused = check(call, error); refused != 0) {
+    return refused;
   }
   int32_t device = 0;
   if (cudaGetDevice(&device) != cudaSuccess) {
@@ -927,5 +938,37 @@ extern "C" int32_t hlse_launch(const hlse_conv_call* call, void* stream) {
     }
   }
   release();
+  return 0;
+}
+
+/// Plans a call: the launch's checks, the device's cuDNN handle, and the call's executable (the
+/// heuristic's engine, the finalized execution plan and its workspace size), which are the host
+/// work a first launch of the call's shape does before it executes. It runs nothing: what a
+/// launch does after it - the workspace and FP32 buffers from the stream's pool, the variant pack,
+/// `cudnnBackendExecute` and the bias kernel - is the launch's own enqueued work.
+extern "C" int32_t hlse_plan(const hlse_conv_call* call, struct hlse_plan* plan, void* stream) {
+  (void)stream;
+  if (call == nullptr || plan == nullptr) {
+    return 1;
+  }
+  char* error = const_cast<char*>(call->error);
+  if (const int32_t refused = check(call, error); refused != 0) {
+    return refused;
+  }
+  int32_t device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    return refuse(error, "a convolution needs the caller's device");
+  }
+  int32_t status = 0;
+  cudnnHandle_t handle = handle_of(device, error, &status);
+  if (handle == nullptr) {
+    return status;
+  }
+  const Executable executable =
+      executable_of(*call, executable_key(*call, device), handle, error, &status);
+  if (executable.descriptor == nullptr) {
+    return status != 0 ? status
+                       : refuse(error, "the convolution's executable could not be built");
+  }
   return 0;
 }

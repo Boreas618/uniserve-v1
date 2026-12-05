@@ -24,6 +24,7 @@
 #include <exception>
 
 #include "vocab_embedding.h"
+#include "hlse_plan.h"
 #include "hlse_pdl.h"
 
 namespace {
@@ -916,4 +917,23 @@ extern "C" int32_t hlse_launch(hlse_vocab_embedding_call* call, void* stream) {
   } catch (...) {
     return refuse(call, "vocab_embedding's launch failed without stating why");
   }
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch does first on the current
+/// device, done before any capture of a launch. The module is issued as a collective, so the
+/// entry runs nothing on the device (`plan->runs` stays 0); it reads the multiprocessor count the launch sizes its grid by into its per-device
+/// cache, whatever the call's shape.
+extern "C" int32_t hlse_plan(
+    const hlse_vocab_embedding_call* call, struct hlse_plan* plan, void* stream) {
+  (void)plan;
+  (void)stream;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_vocab_embedding_call*>(call);
+  if (ctas() <= 0) {
+    return refuse(reported, "vocab_embedding cannot read the device's multiprocessors");
+  }
+  return 0;
 }

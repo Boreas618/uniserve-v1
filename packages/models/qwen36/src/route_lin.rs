@@ -28,8 +28,8 @@
 //! (`route_select.cuh` of the built-in kernels, the code `topk_sort` and `topk_softmax` choose
 //! with), writing them as `topk_softmax` does, so the block's products follow the consumer with
 //! no router launch between them. The block sorts them on the rank
-//! ([`layers::ops::RoutedExperts`]): the consumer is a collective, which a rehearsal skips, so
-//! what it writes is data the rank's products bound, never an index they trust.
+//! ([`layers::ops::RoutedExperts`]): what the consumer writes is data the rank's products bound
+//! by the slots the rank holds, never an index they trust.
 
 use std::ops::Range;
 

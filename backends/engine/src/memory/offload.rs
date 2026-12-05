@@ -391,7 +391,8 @@ impl HostLayers {
     }
 
     /// The layers' address ranges on `device`, each mapping its slot: the slots this process
-    /// creates, zeroed, so a rehearsal that reads a slot before any copy filled it reads zeros.
+    /// creates, zeroed: a plan entry's run reads a call's weights where they lie
+    /// (`ops::plan`), which may be a slot no copy filled yet, and reads zeros there.
     fn slots(plan: &Plan, device: DeviceId) -> Result<Arc<Storage>> {
         let extent = usize::try_from(plan.extent)
             .map_err(|_| Error::Invalid("a layer's range overflows an address".into()))?;

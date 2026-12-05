@@ -1702,7 +1702,7 @@ fn lent(
 impl Forward for MediaRunner {
     /// None: the runner captures its buckets itself, at its warm-up (`Runner::warm`), after an
     /// eager forward that runs its first uses with its group's ranks, which the capture thread's
-    /// rehearsal, issuing no collective, does not.
+    /// planning walk, meeting no other rank, does not.
     fn buckets(&self) -> Vec<Bucket> {
         Vec::new()
     }

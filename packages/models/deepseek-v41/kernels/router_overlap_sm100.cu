@@ -41,6 +41,7 @@
 #include <cstdio>
 #include <mutex>
 #include "hlse_pdl.h"
+#include "hlse_plan.h"
 
 #include "routed_route.cuh"
 
@@ -104,8 +105,8 @@ constexpr size_t kMaxPartialFloats = 1048576;  // 4.0 MiB L2-resident split-K pa
 constexpr size_t kCounters = 64;               // The counters' words (256 B).
 
 // The split-K scratch of one launch: the launching forward's memory (the call's `partials` and
-// `counters`), so two forwards computing at once (serving and a rehearsal, a paired forward)
-// never share partials or arrival counters. The split-K gate kernels zero all `kCounters` words
+// `counters`), so two forwards computing at once (a paired forward) never share partials or
+// arrival counters. The split-K gate kernels zero all `kCounters` words
 // on CTA `(0,0,0)` right after `griddepcontrol.wait` (keeping the Blackwell PDL chain unbroken
 // and also providing `counters[32]` pre-zeroed for downstream dynamic `ExpertUp`); paths that do
 // not run a split-K gate (`phase == 3`, 1-kernel `m <= 8`, fallback `launch_gate`) zero them with
@@ -4881,6 +4882,9 @@ RouterTcgen05DeviceState& router_tcgen05_state(int device) {
   return states[device];
 }
 
+// Raises the `tcgen05` gate's dynamic shared memory and carveout on `device` once. The plan entry
+// raises them before any capture of a launch; a launch no plan preceded raises them itself,
+// possibly while a capture is open, under a relaxed capture mode.
 template <typename KernelFn>
 cudaError_t ensure_tcgen05_smem(int device, KernelFn kernel, size_t smem) {
   RouterTcgen05DeviceState& st = router_tcgen05_state(device);
@@ -4914,9 +4918,10 @@ cudaError_t ensure_tcgen05_smem(int device, KernelFn kernel, size_t smem) {
   return err;
 }
 
-// Capture-safe per-device once-init setting `cudaSharedmemCarveoutMaxShared` on all 6 high-BS
-// (`tokens > 64`) 512-thread `route_align_sk_16w_*` kernels so they stay on the same `228 KiB`
-// SMEM partition as `router_gate_tcgen05`, `SharedOverlapFork`, and `ExpertUp`.
+// Per-device once-init setting `cudaSharedmemCarveoutMaxShared` on the split-K route-align kernels
+// so they stay on the same `228 KiB` SMEM partition as `router_gate_tcgen05`, `SharedOverlapFork`,
+// and `ExpertUp`. The plan entry runs it before any capture of a launch; a launch no plan preceded
+// runs it itself, possibly while a capture is open, under a relaxed capture mode.
 void ensure_route_align_max_shared(int device) {
   if (device < 0 || device >= kRouterMaxDevices) {
     return;
@@ -6093,4 +6098,39 @@ extern "C" int32_t hlse_launch(hlse_router_overlap_call* call, void* raw_stream)
   }
 
   return fail(call->error, sizeof(call->error), "router_overlap_sm100 takes phase 0, 2, 3, 4, 5, 6 or 7");
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch does first on the current
+/// device, done before any capture of a launch. It raises the `tcgen05` gate's shared memory
+/// (`ensure_tcgen05_smem`) and the route-align kernels' carveout (`ensure_route_align_max_shared`)
+/// once per device: both are constants of the kernels, set here for every phase and shape, a
+/// superset of what any one call's path sets. A launch falls back to the gate without tensor
+/// memory when the gate's attributes cannot be set, so the plan refuses nothing for them either.
+/// It runs nothing on the device (`plan->runs` stays 0): a phase-3 launch's counter clear is the
+/// launch's own work on the call's memory.
+extern "C" int32_t hlse_plan(
+    const hlse_router_overlap_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  (void)raw_stream;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_router_overlap_call*>(call);
+  reported->error[0] = '\0';
+  if (call->tokens <= 0 || call->held <= 0) {
+    return 0;
+  }
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    return fail(reported->error, sizeof(reported->error),
+                "router_overlap_sm100 cannot read CUDA device");
+  }
+  if (device >= 0 && device < kRouterMaxDevices &&
+      ensure_tcgen05_smem(device, router_gate_tcgen05_w128x32_sk_f32, kTcgen05SmemBytes) !=
+          cudaSuccess) {
+    (void)cudaGetLastError();
+  }
+  ensure_route_align_max_shared(device);
+  return 0;
 }

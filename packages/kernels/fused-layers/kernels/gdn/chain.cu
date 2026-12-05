@@ -6,6 +6,8 @@
 // its call structure is `gdn_layer.h`'s, the packed weights `weights.cuh`'s.
 #include "common.cuh"
 #include "gdn_layer.h"
+#include "hlse_plan.h"
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -2697,8 +2699,9 @@ cudaError_t launch(void (*kernel)(P), const P& p, int grid, int threads, int sme
 // an SM runs CTAs of two kernels together only if their carveouts agree, and the chain relies on a kernel staging its
 // weights beside its predecessor. An attribute is set only where it differs: setting one waits for the device to
 // drain, and a call issued while an earlier launch of this layer waits in its all-reduce for another rank would wait
-// on that rank's thread (as the first use of a kernel does, which loads it under a lock of the whole process). So the
-// first call of a process sets them, before any of its kernels is launched, and every later call only reads them.
+// on that rank's thread; it also takes a driver lock that a stream capture open in the process meanwhile can deadlock
+// against. So they are set once per device before any capture of a launch (`attributes_on_device`, which the plan
+// entry calls).
 cudaError_t set_attributes() {
   const std::pair<const void*, int> kernels[] = {{(const void*)k_combine<1, false>, 0},
                                                  {(const void*)k_combine<1, true>, 0},
@@ -2724,6 +2727,21 @@ cudaError_t set_attributes() {
       if (cudaError_t e = cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared)) return e;
     }
   }
+  return cudaSuccess;
+}
+
+// Sets the kernels' attributes on the current device once (`set_attributes`). The attributes are constants of the
+// kernels, which nothing else in the process changes, so a device whose attributes are set keeps them and a launch on
+// it sets and reads none. The record is atomic per device: plan entries for different devices run on different
+// threads at once.
+cudaError_t attributes_on_device() {
+  static std::atomic<bool> set[64]{};
+  int device = 0;
+  if (cudaError_t e = cudaGetDevice(&device)) return e;
+  if (device < 0 || device >= 64) return cudaErrorInvalidDevice;
+  if (set[device].load(std::memory_order_acquire)) return cudaSuccess;
+  if (cudaError_t e = set_attributes()) return e;
+  set[device].store(true, std::memory_order_release);
   return cudaSuccess;
 }
 
@@ -3108,7 +3126,7 @@ int32_t run(hlse_gdn_layer_call* call, cudaStream_t stream) {
   if (call->part != 3 && call->snap_scratch_bytes < (int64_t)kS.total) return refuse(call, "the snap scratch is smaller than the layer chain lays out");
   if (call->part != 2 && call->region_bytes < AR_BYTES) return refuse(call, "the symmetric buffer is smaller than the layer's two all-reduces take");
   if (call->multiprocessors < 1 || call->part < 0 || call->part > 3) return refuse(call, "a call of no multiprocessors or no part");
-  if (cudaError_t e = set_attributes()) return refuse(call, cudaGetErrorString(e));
+  if (cudaError_t e = attributes_on_device()) return refuse(call, cudaGetErrorString(e));
 
   Runner r{};
   r.call = call; r.s = stream;
@@ -3161,5 +3179,24 @@ extern "C" int32_t hlse_launch(hlse_gdn_layer_call* call, void* stream) {
     return run(call, static_cast<cudaStream_t>(stream));
   } catch (...) {
     return refuse(call, "the layer chain's launch failed without stating why");
+  }
+}
+
+// The module's plan entry (`hlse_plan.h`): the host work a launch does first on the current device, done before any
+// capture of a launch. Under a tensor split the chain is issued as a collective, so the entry runs nothing on the
+// device (`plan->runs` stays 0): it sets the kernels' function attributes (`attributes_on_device`), which every call
+// shape shares, so a launch after it changes no attribute.
+extern "C" int32_t hlse_plan(const hlse_gdn_layer_call* call, struct hlse_plan* plan, void* stream) {
+  (void)plan;
+  (void)stream;
+  if (call == nullptr) return 1;
+
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_gdn_layer_call*>(call);
+  try {
+    if (cudaError_t e = attributes_on_device()) return refuse(reported, cudaGetErrorString(e));
+    return 0;
+  } catch (...) {
+    return refuse(reported, "the layer chain's plan failed without stating why");
   }
 }

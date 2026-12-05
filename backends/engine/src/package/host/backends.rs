@@ -583,6 +583,13 @@ impl InterfaceBackend for ModuleBackend {
                     &arguments,
                 )))
             }
+            4 => {
+                let (arguments,): (Vec<Argument>,) =
+                    hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                check_operator_arguments(handles, &arguments)?;
+                let mut host = lock(&self.0);
+                Ok(reply(host.plan_module(handles, handle, &arguments)))
+            }
             _ => Ok(self.call(handles, handle, method, input)),
         }
     }
@@ -613,6 +620,10 @@ impl InterfaceBackend for ModuleBackend {
                 let (axis, grid, arguments): (u32, [u64; 3], Vec<Argument>) =
                     hlse::abi::decode(input)?;
                 reply(host.start_along(handles, (handle, axis), grid, &arguments))
+            }
+            4 => {
+                let (arguments,): (Vec<Argument>,) = hlse::abi::decode(input)?;
+                reply(host.plan_module(handles, handle, &arguments))
             }
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }

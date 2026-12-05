@@ -989,7 +989,7 @@ impl Runner for StepRunner {
 
     /// Prepares the shape of `options` for generation `number`, whose kernels are `kernels`,
     /// beside the serving one: its graphs over `region` (the runner's own when `None`) with an
-    /// input buffer of `values` bytes a slot, rehearsing in `rehearsal` bytes of rehearsal
+    /// input buffer of `values` bytes a slot, planning in `planning` bytes of planning
     /// region ([`Graphs::over`]), and every storage of the shape
     /// that differs from the serving one's allocated on the runner's device. The shape computes
     /// with `model` when the generation loads one, else with the serving model.
@@ -1002,7 +1002,7 @@ impl Runner for StepRunner {
         number: u64,
         (options, model): (&GraphOptions, Option<&crate::runner::model::Model>),
         kernels: Arc<ops::Generation>,
-        (region, values, rehearsal): (Option<platform::Lease>, u64, u64),
+        (region, values, planning): (Option<platform::Lease>, u64, u64),
     ) -> Result<bool> {
         if self.prepared.is_some() || self.kept.is_some() {
             return Err(Error::State(
@@ -1016,7 +1016,7 @@ impl Runner for StepRunner {
         let model = Arc::clone(model);
         let shape = self.shape(options, &model, true, |inputs| {
             self.graphs
-                .over(kernels, region, inputs, (values, rehearsal))
+                .over(kernels, region, inputs, (values, planning))
         })?;
         self.prepared = Some((number, shape));
         Ok(true)
@@ -1056,7 +1056,7 @@ impl Runner for StepRunner {
         Ok(Box::new(self.instance(shape)))
     }
 
-    /// The capture and rehearsal instances of the serving shape computing with `model`, each
+    /// The capture and planning instances of the serving shape computing with `model`, each
     /// with the runner policy of `model`'s modules: the buckets the capture instance states are
     /// those that policy captures, or a vision runner's own fixed encoder buckets.
     fn instances(
@@ -1068,12 +1068,11 @@ impl Runner for StepRunner {
         };
 
         let capture: Box<dyn Forward> = self.remodeled(model, self.graphs.beside()?)?;
-        // The rehearsal region is the runner's standing one, made at the worker's start for the
+        // The planning region is the runner's standing one, made at the worker's start for the
         // buckets it captures; a model whose buckets outgrow it computes in a shape of its own.
         let captured = Forward::buckets(self);
-        let rehearsal: Box<dyn Forward> =
-            self.remodeled(model, self.graphs.rehearsal(&captured)?)?;
-        Ok(Some((capture, rehearsal)))
+        let planning: Box<dyn Forward> = self.remodeled(model, self.graphs.planning(&captured)?)?;
+        Ok(Some((capture, planning)))
     }
 
     /// Holds the instance of the serving shape computing with `model` over graphs beside the

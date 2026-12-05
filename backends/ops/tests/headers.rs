@@ -11,7 +11,7 @@ use cbindgen::{Builder, Config, DocumentationStyle, ItemType, Language, RenameRu
 use expect_test::{ExpectFile, expect_file};
 
 use ops::abi::Layout;
-use ops::{kernel, moe, selection};
+use ops::{kernel, moe, plan, selection};
 
 /// The committed header `$name` inside `backends/compile/python/kernels/src/hlse_kernels/include/`.
 macro_rules! committed {
@@ -218,6 +218,13 @@ fn headers() -> Vec<Header> {
              that chooses among equivalent kernels",
         )
         .structure::<selection::Table>("hlse_selection_table"),
+        Header::new(
+            committed!("hlse_plan.h"),
+            "src/plan.rs",
+            "What a planning walk hands a native module's plan entry, which does the host work the \
+             module's launch of a shape would do first, before any capture of it",
+        )
+        .structure::<plan::Plan>("hlse_plan"),
         Header::new(
             committed!("hlse_expert_exchange.h"),
             "src/moe/exchange/mod.rs",

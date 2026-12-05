@@ -197,6 +197,31 @@ pub fn launch(module: &Module, grid: Grid, arguments: &mut [Arg<'_>]) -> Result<
     base::launch(module.id, grid.extents(), &listed(arguments))
 }
 
+/// What a native module's plan entry states of one call before its launch ([`plan`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Planned {
+    /// The bytes of device workspace the launch takes, which the caller allocates (a
+    /// [`Tensor::temporary`] of them) and passes in the call's workspace operand; zero for a
+    /// call that takes none.
+    pub workspace_bytes: u64,
+}
+
+/// Asks a compiled native module what a launch of it over `arguments` takes, before launching
+/// it: the arguments are those of the launch, with the workspace operand empty. The module's
+/// plan entry answers for the call's shape on the rank's device and runs nothing there: outside
+/// a capture it does its host work for the shape, under one it reads what the planning before
+/// the capture recorded. A module without a plan entry takes no workspace.
+///
+/// # Errors
+///
+/// The base's refusal, among them a forward that loads no module (a profile's, a meta model's),
+/// which has no device to size the workspace on, and the entry's refusal of the shape.
+pub fn plan(module: &Module, arguments: &mut [Arg<'_>]) -> Result<Planned> {
+    Ok(Planned {
+        workspace_bytes: base::plan(module.id, &listed(arguments))?,
+    })
+}
+
 /// Starts a compiled kernel over `grid` beside the forward, which goes on at once, as a
 /// `torch.cuda.Stream` side stream joined by an event: the base runs it on a stream of the
 /// forward's own after everything the forward issued so far, and [`Started::wait`] orders the
@@ -208,7 +233,7 @@ pub fn launch(module: &Module, grid: Grid, arguments: &mut [Arg<'_>]) -> Result<
 /// after [`Started::wait`]. Dropping it waits for it too.
 ///
 /// The base may run it in the forward's order instead, where running it beside would break
-/// that order's guarantees (a rehearsal, a step cut into parts, a launch reading a layer
+/// that order's guarantees (a step cut into parts, a launch reading a layer
 /// streamed from the host): the numbers are the same either way.
 pub fn start<'a>(module: &Module, grid: Grid, arguments: Vec<Arg<'a>>) -> Result<Started<'a>> {
     let id = base::start(module.id, grid.extents(), &listed(&arguments))?;
@@ -302,7 +327,7 @@ pub fn live_rows() -> Result<Tensor> {
 /// device, the routes each expert of the block took, in the model's own expert ids, which a
 /// router adds its live rows' routes into in place. The base reads and clears it behind the
 /// stream (the forward's expert-load statistics). Unbound where the step counts none (a
-/// rehearsal, a compared forward, a rank whose tensor group another rank counts for).
+/// planning walk, a compared forward, a rank whose tensor group another rank counts for).
 ///
 /// # Errors
 ///

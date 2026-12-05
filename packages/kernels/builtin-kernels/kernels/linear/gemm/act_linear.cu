@@ -13,6 +13,9 @@
 // applying `relu(x)^2`, matching the bit-exact rounding of a separate BF16 up-projection followed
 // by `hlse_relu2_bf16` (used when slicing the shared expert's pre-activations from a fused
 // FP32 `[router; shared_up]` projection).
+//
+// The plan entry (`hlse_plan`) plans the embedded product (`hlse_gemm::plan`): the activation
+// kernel is a plain launch and keeps no state of its own.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -24,6 +27,7 @@
 
 #include "act_linear.h"
 #include "gemm.h"
+#include "hlse_plan.h"
 
 #if !defined(HLSE_PRE_INPUT_F32)
 #error "HLSE_PRE_INPUT_F32 must be defined by act_linear_build.py"
@@ -31,6 +35,7 @@
 
 namespace hlse_gemm {
 int run(HlseGemmCall* call, void* stream);
+int plan(HlseGemmCall* call, hlse_plan* plan, void* stream);
 }  // namespace hlse_gemm
 
 namespace {
@@ -38,6 +43,28 @@ namespace {
 int fail(HlseActLinearCall* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
+}
+
+/// The call of the embedded product: `out = alpha * activated @ weight`, over the contiguous
+/// activated rows the activation kernel writes.
+HlseGemmCall product_of(const HlseActLinearCall* call) {
+  HlseGemmCall gemm_call{};
+  gemm_call.out = call->out;
+  gemm_call.input = call->activated;
+  gemm_call.weight = call->weight;
+  gemm_call.bias = nullptr;
+  gemm_call.weight_scale = nullptr;
+  gemm_call.input_scale = nullptr;
+  gemm_call.workspace = call->workspace;
+  gemm_call.m = call->m;
+  gemm_call.n = call->n;
+  gemm_call.k = call->k;
+  gemm_call.input_row_stride = call->k;
+  gemm_call.weight_row_stride = call->weight_row_stride;
+  gemm_call.out_row_stride = call->out_row_stride;
+  gemm_call.workspace_bytes = call->workspace_bytes;
+  gemm_call.alpha = call->alpha;
+  return gemm_call;
 }
 
 __device__ __forceinline__ __nv_bfloat162 relu2_f32_pair(float a, float b) {
@@ -197,24 +224,22 @@ extern "C" int hlse_launch(HlseActLinearCall* call, void* stream) {
     return 1;
   }
 
-  HlseGemmCall gemm_call{};
-  gemm_call.out = call->out;
-  gemm_call.input = call->activated;
-  gemm_call.weight = call->weight;
-  gemm_call.bias = nullptr;
-  gemm_call.weight_scale = nullptr;
-  gemm_call.input_scale = nullptr;
-  gemm_call.workspace = call->workspace;
-  gemm_call.m = call->m;
-  gemm_call.n = call->n;
-  gemm_call.k = call->k;
-  gemm_call.input_row_stride = call->k;
-  gemm_call.weight_row_stride = call->weight_row_stride;
-  gemm_call.out_row_stride = call->out_row_stride;
-  gemm_call.workspace_bytes = call->workspace_bytes;
-  gemm_call.alpha = call->alpha;
-
+  HlseGemmCall gemm_call = product_of(call);
   const int rc = hlse_gemm::run(&gemm_call, stream);
+  if (rc != 0) {
+    std::snprintf(call->error, sizeof(call->error), "%s", gemm_call.error);
+  }
+  return rc;
+}
+
+// Plans the embedded product: the activation is a plain kernel launch with no host state.
+extern "C" int32_t hlse_plan(HlseActLinearCall* call, struct hlse_plan* plan, void* stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  call->error[0] = '\0';
+  HlseGemmCall gemm_call = product_of(call);
+  const int rc = hlse_gemm::plan(&gemm_call, plan, stream);
   if (rc != 0) {
     std::snprintf(call->error, sizeof(call->error), "%s", gemm_call.error);
   }

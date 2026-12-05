@@ -15,10 +15,23 @@
 // the multi-CTA counter and the split-KV scratch, and the refusal of a call the
 // module does not serve. The call arrives packed by the module's positional
 // signature (`build.py`), laid out as `paged_attention.h` declares it.
+//
+// The plan entry (`hlse_plan`, `hlse_planning.h`) does before any capture what a
+// call's first launch does on the host: it builds the device's runner for the
+// call's element types, reads the multiprocessor count, latches the multi-wave
+// KV split as a qualifying launch would, and runs the call's configuration once
+// per device. The run is what loads the selected kernels: trtllm-gen loads a
+// kernel's cubin (`cuModuleLoadData`, `cuModuleGetFunction`, and its shared
+// memory attribute) inside `run`, keyed by its private kernel hash, which only
+// its selection computes. The plan therefore keys its runs by every call field
+// that selection reads (the key, `Configuration`), so each kernel a launch can
+// select has been loaded by a run of the same selection.
 
+#include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +43,7 @@
 
 #include "flashinfer/trtllm/fmha/fmhaRunner.cuh"
 
+#include <hlse_planning.h>
 #include <hlse_trtllm/cubins.h>
 
 #include "paged_attention.h"
@@ -127,19 +141,56 @@ int64_t counter_bytes(int64_t batch, int64_t q_heads, int64_t sm_count) {
   return ((slots + 7) / 8) * 8 * static_cast<int64_t>(sizeof(uint32_t));
 }
 
-}  // namespace
+// The bytes of one element of an operator element type the module serves.
+int64_t element_bytes(Data_type dtype) { return dtype == DATA_TYPE_E4M3 ? 1 : 2; }
 
-extern "C" int32_t hlse_launch(const hlse_paged_attention_call* call, void* stream) {
-  if (call == nullptr) {
-    return 1;
-  }
-  auto refuse_call = [&](const std::string& message) {
-    return refuse(const_cast<hlse_paged_attention_call*>(call), message);
-  };
+// The elements a `[rows, heads, head_dim]` tensor spans from its base through its strides.
+int64_t span(int64_t rows, int64_t heads, int64_t head_dim, int64_t row_stride,
+             int64_t head_stride) {
+  return (rows - 1) * row_stride + (heads - 1) * head_stride + head_dim;
+}
 
+// A call checked and turned into the runner's parameters, over the call's own operands.
+struct Prepared {
   Data_type query_type{};
   Data_type key_value_type{};
   Data_type output_type{};
+  TllmGenFmhaRunnerParams params{};
+  // The bytes of the decode's multi-CTA counter at the workspace's head; 0 for the prefill.
+  int64_t counter = 0;
+  // Whether the call is a decode that FlashInfer's multi-wave KV split serves
+  // (`latch_multi_wave`).
+  bool multi_wave = false;
+};
+
+// Sets FlashInfer's multi-wave KV split switch, once for the process. FlashInfer serves the
+// cluster-SMEM split (`CgaSmemReduction`, zero GMEM partial reduction) for unwindowed BF16-Q decode
+// with `256 <= head_dim < 512` (e.g. 128K global layers of head_dim 256 with one KV head a rank).
+// Native FP8-Q and head_dim 128 attention (e.g. 9-token verification) stay on the 1-wave policy,
+// where the multi-wave split costs a GMEM reduction. The switch is process-wide and trtllm-gen
+// reads it once, at the first `run` of a module: it is set before the first qualifying decode
+// runs, by that call's plan or, unplanned, its launch, and a process none of whose decodes
+// qualify never sets it.
+void latch_multi_wave() {
+  static const bool multi_wave_env = []() {
+    ::setenv("FLASHINFER_TRTLLM_GEN_MULTI_WAVE_KV_SPLIT", "1", 0);
+    return true;
+  }();
+  (void)multi_wave_env;
+}
+
+// Checks the call and fills `prepared` with the runner's parameters over the call's operands;
+// returns 0, or 1 with `refusal` stating why the module does not serve the call.
+int32_t prepare(const hlse_paged_attention_call* call, void* stream, Prepared* prepared,
+                std::string* refusal) {
+  auto refuse_call = [&](const std::string& message) {
+    *refusal = message;
+    return 1;
+  };
+
+  Data_type& query_type = prepared->query_type;
+  Data_type& key_value_type = prepared->key_value_type;
+  Data_type& output_type = prepared->output_type;
   if (!dtype_of(call->dtype_query, query_type) || !dtype_of(call->dtype_key_value, key_value_type) ||
       !dtype_of(call->dtype_output, output_type)) {
     return refuse_call("the trtllm module serves bf16, fp16 and fp8 e4m3");
@@ -204,7 +255,7 @@ extern "C" int32_t hlse_launch(const hlse_paged_attention_call* call, void* stre
   // then the split-KV scratch. The prefill needs the scratch alone.
   auto* arena = static_cast<char*>(call->workspace);
   const bool decode = call->phase == HLSE_PHASE_DECODE;
-  int64_t counter = 0;
+  int64_t& counter = prepared->counter;
   if (decode) {
     // Size the multi-CTA arrival counter for `tokens * q_heads` (always >= `batch * q_heads`),
     // covering both single-token decode and multi-token speculative verification.
@@ -217,24 +268,7 @@ extern "C" int32_t hlse_launch(const hlse_paged_attention_call* call, void* stre
     return refuse_call("the workspace is too small for the call's counter and scratch");
   }
 
-  // A capture records launches, not host work. The trtllm-gen runner is built on first use and
-  // its construction reads the artifact's cubins and initialises the kernel, so a graph captured
-  // before this operator ran these dtypes would replay a launch whose runner does not exist in
-  // the replay -- a graph that writes nothing. Refuse it by name: the caller's warmup runs this
-  // operator once, outside a capture, on the dtypes the graph will use.
-  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
-  if (stream != nullptr &&
-      cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture_status) ==
-          cudaSuccess &&
-      capture_status == cudaStreamCaptureStatusActive &&
-      !runner_is_built(query_type, key_value_type, output_type)) {
-    return refuse_call(
-        "this graph was captured before paged_attention ran these dtypes: the trtllm-gen runner "
-        "is built on first use and its construction is host work a capture cannot record; run "
-        "the operator once outside a capture first");
-  }
-
-  TllmGenFmhaRunnerParams params{};
+  TllmGenFmhaRunnerParams& params = prepared->params;
   params.lseScale = 1.0f;
   const bool bf16q_fp8kv_decode = decode && query_type == DATA_TYPE_BF16 &&
                                   key_value_type == DATA_TYPE_E4M3 &&
@@ -305,21 +339,10 @@ extern "C" int32_t hlse_launch(const hlse_paged_attention_call* call, void* stre
     // at 64 SMs so each CTA keeps a large KV tile (~2K tokens at 128K) and avoids GMEM partial
     // reduction overhead across all 148 SMs.
     const int64_t base_ctas = call->batch * call->kv_heads;
-    // FlashInfer's multi-wave KV split (cluster-SMEM `CgaSmemReduction`, zero GMEM partial
-    // reduction) serves unwindowed BF16-Q decode with `256 <= head_dim < 512` (e.g. 128K global
-    // layers of head_dim 256 with one KV head a rank). Native FP8-Q and head_dim 128 attention
-    // (e.g. 9-token verification) stay on the 1-wave policy, where the multi-wave split costs a
-    // GMEM reduction. The environment switch is process-wide: it is set before the first
-    // qualifying decode launches, and a process none of whose decodes qualify never sets it.
+    // The decodes FlashInfer's multi-wave KV split serves (`latch_multi_wave`).
     const bool multi_wave = !windowed && query_type != DATA_TYPE_E4M3 && call->head_dim >= 256 &&
                             call->head_dim < 512;
-    if (multi_wave) {
-      static const bool multi_wave_env = []() {
-        ::setenv("FLASHINFER_TRTLLM_GEN_MULTI_WAVE_KV_SPLIT", "1", 0);
-        return true;
-      }();
-      (void)multi_wave_env;
-    }
+    prepared->multi_wave = multi_wave;
     if (!windowed && base_ctas == 1 && call->head_dim < 512) {
       params.mMultiProcessorCount = std::min(sm_count, 64);
     } else if (multi_wave && base_ctas > 0) {
@@ -367,6 +390,69 @@ extern "C" int32_t hlse_launch(const hlse_paged_attention_call* call, void* stre
     params.cumSeqLensKvPtr = nullptr;
   }
 
+  return 0;
+}
+
+// The call fields trtllm-gen's kernel selection reads, directly or through the parameters
+// `prepare` derives from them (mask, scheduler, multi-CTA mode, reported SM count, split-KV
+// scratch bytes): two calls of one configuration on one device select the same kernels. Strides,
+// the pool's page count and the operands' addresses enter only the kernel's arguments.
+using Configuration = std::array<int64_t, 15>;
+
+Configuration configuration_of(const hlse_paged_attention_call* call) {
+  return {call->batch,     call->tokens,          call->max_q_len,       call->max_kv_len,
+          call->page_size, call->q_heads,         call->kv_heads,        call->head_dim,
+          call->window_left, call->causal,        call->workspace_bytes, call->dtype_query,
+          call->dtype_key_value, call->dtype_output, call->phase};
+}
+
+// The configurations a plan ran on each device.
+hlse::DeviceSet<Configuration>& configurations() {
+  static hlse::DeviceSet<Configuration> set;
+  return set;
+}
+
+}  // namespace
+
+extern "C" int32_t hlse_launch(const hlse_paged_attention_call* call, void* stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  auto refuse_call = [&](const std::string& message) {
+    return refuse(const_cast<hlse_paged_attention_call*>(call), message);
+  };
+
+  Prepared prepared;
+  std::string refusal;
+  if (prepare(call, stream, &prepared, &refusal) != 0) {
+    return refuse_call(refusal);
+  }
+  const Data_type query_type = prepared.query_type;
+  const Data_type key_value_type = prepared.key_value_type;
+  const Data_type output_type = prepared.output_type;
+
+  // A capture records launches, not host work. The trtllm-gen runner is built on first use and
+  // its construction reads the artifact's cubins and initialises the kernel, so a graph captured
+  // before this operator ran these dtypes would replay a launch whose runner does not exist in
+  // the replay -- a graph that writes nothing. Refuse it by name: the planning walk hands the call
+  // to `hlse_plan` before any capture, which builds the runner for the dtypes the graph will use.
+  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+  if (stream != nullptr &&
+      cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture_status) ==
+          cudaSuccess &&
+      capture_status == cudaStreamCaptureStatusActive &&
+      !runner_is_built(query_type, key_value_type, output_type)) {
+    return refuse_call(
+        "this graph was captured before paged_attention ran these dtypes: the trtllm-gen runner "
+        "is built on first use and its construction is host work a capture cannot record; plan "
+        "the call (hlse_plan) or run the operator once outside a capture first");
+  }
+
+  if (prepared.multi_wave) {
+    latch_multi_wave();
+  }
+  const TllmGenFmhaRunnerParams& params = prepared.params;
+
   try {
     TllmGenFmhaRunner& runner = runner_of(query_type, key_value_type, output_type);
     const auto [supported, reason] = runner.isSupportedWithInfo(params);
@@ -377,5 +463,146 @@ extern "C" int32_t hlse_launch(const hlse_paged_attention_call* call, void* stre
   } catch (const std::exception& failure) {
     return refuse_call(failure.what());
   }
+  return 0;
+}
+
+// Plans the call: builds the device's runner for the call's element types and reads the
+// multiprocessor count (`prepare`), refuses a configuration no kernel serves, latches the
+// multi-wave KV split for a qualifying decode before its run, and runs the call's configuration
+// once per device, which loads the kernels its selection picks.
+//
+// The run reads and writes the plan's scratch alone, laid out front to back:
+//   query       span of the call's query rows through its strides, zeroed;
+//   output      the call's output rows, `[rows, q_heads, head_dim]`;
+//   key, value  one page each, through the call's token and head strides, zeroed;
+//   page table  `batch * ceil(max_kv_len / page_size)` int32, zeroed: every page is the one page;
+//   seq_lens    `batch` int32, each `max_q_len` clamped to `[1, max_kv_len]`;
+//   cum_seq_lens_q (prefill) `batch + 1` int32, zeroed: no query rows to attend;
+//   workspace   the call's `workspace_bytes`, its multi-CTA counter zeroed,
+// where `rows` is `tokens`, or for a decode the larger of it and `batch * max_q_len`. The
+// workspace keeps the call's size because the split-KV scratch bytes enter the selection.
+extern "C" int32_t hlse_plan(const hlse_paged_attention_call* call, struct hlse_plan* plan,
+                             void* stream) {
+  if (call == nullptr || plan == nullptr) {
+    return 1;
+  }
+  auto refuse_call = [&](const std::string& message) {
+    return refuse(const_cast<hlse_paged_attention_call*>(call), message);
+  };
+
+  Prepared prepared;
+  std::string refusal;
+  if (prepare(call, stream, &prepared, &refusal) != 0) {
+    return refuse_call(refusal);
+  }
+  const bool decode = call->phase == HLSE_PHASE_DECODE;
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    return refuse_call("planning paged_attention could not read the current device");
+  }
+
+  TllmGenFmhaRunner* runner = nullptr;
+  try {
+    runner = &runner_of(prepared.query_type, prepared.key_value_type, prepared.output_type);
+    const auto [supported, reason] = runner->isSupportedWithInfo(prepared.params);
+    if (!supported) {
+      return refuse_call(std::string("no trtllm-gen kernel for this call: ") + reason);
+    }
+  } catch (const std::exception& failure) {
+    return refuse_call(failure.what());
+  }
+  if (prepared.multi_wave) {
+    latch_multi_wave();
+  }
+
+  // A call with no sequence, query row or key selects nothing a run could load.
+  if (call->batch <= 0 || call->tokens <= 0 || call->max_q_len <= 0 || call->max_kv_len <= 0) {
+    return 0;
+  }
+  const Configuration configuration = configuration_of(call);
+  if (configurations().contains(device, configuration)) {
+    return 0;
+  }
+
+  const int64_t rows =
+      decode ? std::max(call->tokens, call->batch * call->max_q_len) : call->tokens;
+  const int64_t pages_per_sequence = (call->max_kv_len + call->page_size - 1) / call->page_size;
+  const uint64_t query_bytes = static_cast<uint64_t>(
+      span(rows, call->q_heads, call->head_dim, call->q_stride_tokens, call->q_stride_heads) *
+      element_bytes(prepared.query_type));
+  const uint64_t output_bytes = static_cast<uint64_t>(
+      rows * call->q_heads * call->head_dim * element_bytes(prepared.output_type));
+  const uint64_t page_bytes = static_cast<uint64_t>(
+      span(call->page_size, call->kv_heads, call->head_dim, call->kv_stride_tokens,
+           call->kv_stride_heads) *
+      element_bytes(prepared.key_value_type));
+  const uint64_t table_bytes =
+      static_cast<uint64_t>(call->batch * pages_per_sequence) * sizeof(int32_t);
+  const uint64_t cumulative_bytes = static_cast<uint64_t>(call->batch + 1) * sizeof(int32_t);
+
+  hlse::Scratch scratch(*plan);
+  void* query = scratch.take(query_bytes);
+  void* output = scratch.take(output_bytes);
+  void* key = scratch.take(page_bytes);
+  void* value = scratch.take(page_bytes);
+  void* page_table = scratch.take(table_bytes);
+  void* seq_lens = scratch.take(static_cast<uint64_t>(call->batch) * sizeof(int32_t));
+  void* cum_seq_lens_q = decode ? nullptr : scratch.take(cumulative_bytes);
+  auto* workspace =
+      static_cast<char*>(scratch.take(static_cast<uint64_t>(call->workspace_bytes)));
+  if (!scratch.fits()) {
+    char message[160];
+    std::snprintf(message, sizeof(message),
+                  "planning paged_attention needs %llu bytes of scratch and the plan holds %llu",
+                  static_cast<unsigned long long>(scratch.needed()),
+                  static_cast<unsigned long long>(scratch.held()));
+    return refuse_call(message);
+  }
+
+  const auto run_stream = reinterpret_cast<cudaStream_t>(stream);
+  const auto seq_len =
+      static_cast<unsigned int>(std::clamp<int64_t>(call->max_q_len, 1, call->max_kv_len));
+  bool zeroed = cudaMemsetAsync(query, 0, query_bytes, run_stream) == cudaSuccess &&
+                cudaMemsetAsync(key, 0, page_bytes, run_stream) == cudaSuccess &&
+                cudaMemsetAsync(value, 0, page_bytes, run_stream) == cudaSuccess &&
+                cudaMemsetAsync(page_table, 0, table_bytes, run_stream) == cudaSuccess &&
+                cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(seq_lens), seq_len,
+                                 static_cast<size_t>(call->batch),
+                                 reinterpret_cast<CUstream>(stream)) == CUDA_SUCCESS;
+  if (zeroed && cum_seq_lens_q != nullptr) {
+    zeroed = cudaMemsetAsync(cum_seq_lens_q, 0, cumulative_bytes, run_stream) == cudaSuccess;
+  }
+  if (zeroed && prepared.counter > 0) {
+    zeroed = cudaMemsetAsync(workspace, 0, static_cast<size_t>(prepared.counter), run_stream) ==
+             cudaSuccess;
+  }
+  if (!zeroed) {
+    return refuse_call("planning paged_attention could not clear its scratch operands");
+  }
+
+  // The call's parameters over the scratch operands: the selection reads none of these fields.
+  TllmGenFmhaRunnerParams params = prepared.params;
+  params.qPtr = query;
+  params.oPtr = output;
+  params.kPtr = key;
+  params.vPtr = value;
+  params.kvPageIdxPtr = static_cast<int32_t*>(page_table);
+  params.seqLensKvPtr = static_cast<int32_t*>(seq_lens);
+  params.mNumPagesInMemPool = 1;
+  if (decode) {
+    params.multiCtasKvCounterPtr = reinterpret_cast<int32_t*>(workspace);
+    params.multiCtasKvScratchPtr = workspace + prepared.counter;
+  } else {
+    params.multiCtasKvScratchPtr = workspace;
+    params.cumSeqLensQPtr = static_cast<int32_t*>(cum_seq_lens_q);
+  }
+
+  try {
+    runner->run(params);
+  } catch (const std::exception& failure) {
+    return refuse_call(failure.what());
+  }
+  plan->runs += 1;
+  configurations().insert(device, configuration);
   return 0;
 }

@@ -6,8 +6,9 @@
 # operands, the CuTe DSL grouped GEMM the routed experts' two products share,
 # and C++ headers native sources include (`include/`: the C ABI headers
 # generated from the operators' call structures by the package's `headers`
-# check, the CuTe DSL modules' entry support and the trtllm-gen modules'
-# cubin loader). A source imports it as it imports Triton (`from
+# check, the CuTe DSL modules' entry support, the trtllm-gen modules'
+# cubin loader and the plan entries' per-device record and scratch placement,
+# `hlse_planning.h`). A source imports it as it imports Triton (`from
 # hlse_kernels import dependent_launch`), or includes its headers from the
 # include path every native compilation is given, so no source reaches
 # outside its package and none carries a copy.

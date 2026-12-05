@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <mutex>
 #include "hlse_pdl.h"
+#include "hlse_plan.h"
 
 typedef struct hlse_expert_dn_accum_call {
   const void* h_codes_ptr;
@@ -120,8 +121,9 @@ cudaError_t ensure_smem(
   if (state.smem_ready[kid].load(std::memory_order_relaxed)) {
     return cudaSuccess;
   }
-  // `cudaFuncSetAttribute` can be invoked on the first captured graph replay; exchange capture
-  // mode to `Relaxed` and unconditionally restore before returning.
+  // The plan entry raises the attributes before any capture of a launch. A launch no plan
+  // preceded raises them itself, possibly while a capture is open: exchange the thread's capture
+  // mode to `Relaxed` and unconditionally restore it before returning.
   cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
   const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
   cudaError_t err = cudaSuccess;
@@ -2824,6 +2826,10 @@ static_assert(
     dn_accum_2sm_lpt_smem_bytes<9, true>() <= 232448u,
     "expert_dn_accum_2sm_lpt_kernel dynamic SMEM must stay <= 232,448 B (1 KiB reserved headroom on sm_100a)");
 
+// What the dispatch over the call's kernel instance does with the instance it selects: the plan
+// entry's host work alone, or that work and the launch.
+enum class Use { kPlan, kLaunch };
+
 // Combines the routes' products on a grid of at most 8 CTAs per multiprocessor of the device's
 // `sms`.
 cudaError_t launch_dn_combine(
@@ -2847,7 +2853,7 @@ cudaError_t launch_dn_combine(
       call->width);
 }
 
-template <int TOP, bool TMA_WS>
+template <Use U, int TOP, bool TMA_WS>
 cudaError_t launch_dn_accum_s3c3(
     DeviceState& state,
     int kid,
@@ -2859,7 +2865,7 @@ cudaError_t launch_dn_accum_s3c3(
   constexpr size_t kSmem = dn_accum_s3c3_smem_bytes<3, TMA_WS>();
   auto kernel = expert_dn_accum_s3c3_kernel<TOP, 3, 3, TMA_WS>;
   const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
-  if (attr_err != cudaSuccess) {
+  if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
   return launch_pdl(
@@ -2882,7 +2888,7 @@ cudaError_t launch_dn_accum_s3c3(
       call->num_tiles);
 }
 
-template <int TOP, bool TMA_WS>
+template <Use U, int TOP, bool TMA_WS>
 cudaError_t launch_dn_accum_s3c3_nb2(
     DeviceState& state,
     int kid,
@@ -2894,7 +2900,7 @@ cudaError_t launch_dn_accum_s3c3_nb2(
   constexpr size_t kSmem = dn_accum_s3c3_nb2_smem_bytes<3, TMA_WS>();
   auto kernel = expert_dn_accum_s3c3_nb2_kernel<TOP, 3, 3, TMA_WS>;
   const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
-  if (attr_err != cudaSuccess) {
+  if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
   return launch_pdl(
@@ -2917,7 +2923,7 @@ cudaError_t launch_dn_accum_s3c3_nb2(
       call->num_tiles);
 }
 
-template <int TOP, bool TMA_WS>
+template <Use U, int TOP, bool TMA_WS>
 cudaError_t launch_dn_accum_2sm_lpt(
     DeviceState& state,
     int kid,
@@ -2930,7 +2936,7 @@ cudaError_t launch_dn_accum_2sm_lpt(
   constexpr size_t kSmem = dn_accum_2sm_lpt_smem_bytes<9, TMA_WS>();
   auto kernel = expert_dn_accum_2sm_lpt_kernel<TOP, 9, TMA_WS>;
   const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
-  if (attr_err != cudaSuccess) {
+  if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
   return launch_pdl_cluster_2sm(
@@ -2953,12 +2959,11 @@ cudaError_t launch_dn_accum_2sm_lpt(
       call->num_tiles);
 }
 
-}  // namespace
-
-extern "C" int32_t hlse_launch(hlse_expert_dn_accum_call* call, void* raw_stream) {
-  if (call == nullptr) {
-    return 1;
-  }
+// Checks the call and dispatches it to the operation its mode selects and, for the down
+// projection, to the kernel instance (and its per-device slot) its tokens, width, `top` and
+// weight-scale alignment select, which `U` plans or launches.
+template <Use U>
+int32_t use_dn_accum(hlse_expert_dn_accum_call* call, void* raw_stream) {
   call->error[0] = '\0';
   if (call->mode != 0 && call->mode != 1) {
     return fail_dn_accum(
@@ -2990,6 +2995,9 @@ extern "C" int32_t hlse_launch(hlse_expert_dn_accum_call* call, void* raw_stream
     if (sms <= 0) {
       return fail_dn_accum(
           call, "expert_dn_accum_native: cannot read the device's multiprocessor count");
+    }
+    if constexpr (U == Use::kPlan) {
+      return 0;
     }
     const cudaError_t err = launch_dn_combine(sms, call, stream);
     if (err != cudaSuccess) {
@@ -3023,19 +3031,23 @@ extern "C" int32_t hlse_launch(hlse_expert_dn_accum_call* call, void* raw_stream
         call, "expert_dn_accum_native: requires tile=16, depth=576, width%128==0, top in {3,6}");
   }
 
+  // The tensor maps are a launch's own work on the call's addresses; a plan encodes none.
   const uint64_t total_w_rows = static_cast<uint64_t>(call->held * call->width);
   const uint64_t w_stride = 288u;
   CUtensorMap w_tmap{};
-  if (!encode_tmap_u4_2d(
-          &w_tmap, call->w_ptr, 512u, total_w_rows, w_stride, 128u, 128u)) {
-    return fail_dn_accum(call, "expert_dn_accum_native: cuTensorMapEncodeTiled failed for w_tmap");
-  }
-  const uint8_t* tail_base = static_cast<const uint8_t*>(call->w_ptr) + 256u;
   CUtensorMap w_tail_tmap{};
-  if (!encode_tmap_u4_2d(
-          &w_tail_tmap, tail_base, 128u, total_w_rows - 1u, w_stride, 128u, 128u)) {
-    return fail_dn_accum(
-        call, "expert_dn_accum_native: cuTensorMapEncodeTiled failed for w_tail_tmap");
+  if constexpr (U == Use::kLaunch) {
+    if (!encode_tmap_u4_2d(
+            &w_tmap, call->w_ptr, 512u, total_w_rows, w_stride, 128u, 128u)) {
+      return fail_dn_accum(
+          call, "expert_dn_accum_native: cuTensorMapEncodeTiled failed for w_tmap");
+    }
+    const uint8_t* tail_base = static_cast<const uint8_t*>(call->w_ptr) + 256u;
+    if (!encode_tmap_u4_2d(
+            &w_tail_tmap, tail_base, 128u, total_w_rows - 1u, w_stride, 128u, 128u)) {
+      return fail_dn_accum(
+          call, "expert_dn_accum_native: cuTensorMapEncodeTiled failed for w_tail_tmap");
+    }
   }
   const bool use_tma_ws = ((reinterpret_cast<uintptr_t>(call->ws_raw_ptr) & 15u) == 0u);
   const int sms = dn_device_sms(device);
@@ -3054,15 +3066,18 @@ extern "C" int32_t hlse_launch(hlse_expert_dn_accum_call* call, void* raw_stream
   const bool use_super =
       !use_2sm && (call->tokens > 128) && (call->tokens * call->top > call->held);
   CUtensorMap a_tmap{};
-  if (!encode_tmap_u8_2d(
-          &a_tmap,
-          call->h_codes_ptr,
-          576u,
-          static_cast<uint64_t>(call->capacity),
-          576u,
-          128u,
-          use_2sm ? 8u : 16u)) {
-    return fail_dn_accum(call, "expert_dn_accum_native: cuTensorMapEncodeTiled failed for a_tmap");
+  if constexpr (U == Use::kLaunch) {
+    if (!encode_tmap_u8_2d(
+            &a_tmap,
+            call->h_codes_ptr,
+            576u,
+            static_cast<uint64_t>(call->capacity),
+            576u,
+            128u,
+            use_2sm ? 8u : 16u)) {
+      return fail_dn_accum(
+          call, "expert_dn_accum_native: cuTensorMapEncodeTiled failed for a_tmap");
+    }
   }
 
   cudaError_t err = cudaSuccess;
@@ -3081,46 +3096,71 @@ extern "C" int32_t hlse_launch(hlse_expert_dn_accum_call* call, void* raw_stream
     const unsigned grid_2sm = static_cast<unsigned>(clusters * 2);
     if (call->top == 6) {
       err = use_tma_ws
-                ? launch_dn_accum_2sm_lpt<6, true>(
+                ? launch_dn_accum_2sm_lpt<U, 6, true>(
                       state, 8, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream)
-                : launch_dn_accum_2sm_lpt<6, false>(
+                : launch_dn_accum_2sm_lpt<U, 6, false>(
                       state, 9, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream);
     } else {
       err = use_tma_ws
-                ? launch_dn_accum_2sm_lpt<3, true>(
+                ? launch_dn_accum_2sm_lpt<U, 3, true>(
                       state, 10, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream)
-                : launch_dn_accum_2sm_lpt<3, false>(
+                : launch_dn_accum_2sm_lpt<U, 3, false>(
                       state, 11, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream);
     }
   } else if (use_super) {
     if (call->top == 6) {
       err = use_tma_ws
-                ? launch_dn_accum_s3c3_nb2<6, true>(
+                ? launch_dn_accum_s3c3_nb2<U, 6, true>(
                       state, 4, call, w_tmap, w_tail_tmap, a_tmap, stream)
-                : launch_dn_accum_s3c3_nb2<6, false>(
+                : launch_dn_accum_s3c3_nb2<U, 6, false>(
                       state, 5, call, w_tmap, w_tail_tmap, a_tmap, stream);
     } else {
       err = use_tma_ws
-                ? launch_dn_accum_s3c3_nb2<3, true>(
+                ? launch_dn_accum_s3c3_nb2<U, 3, true>(
                       state, 6, call, w_tmap, w_tail_tmap, a_tmap, stream)
-                : launch_dn_accum_s3c3_nb2<3, false>(
+                : launch_dn_accum_s3c3_nb2<U, 3, false>(
                       state, 7, call, w_tmap, w_tail_tmap, a_tmap, stream);
     }
   } else if (call->top == 6) {
     err = use_tma_ws
-              ? launch_dn_accum_s3c3<6, true>(
+              ? launch_dn_accum_s3c3<U, 6, true>(
                     state, 0, call, w_tmap, w_tail_tmap, a_tmap, stream)
-              : launch_dn_accum_s3c3<6, false>(
+              : launch_dn_accum_s3c3<U, 6, false>(
                     state, 1, call, w_tmap, w_tail_tmap, a_tmap, stream);
   } else {
     err = use_tma_ws
-              ? launch_dn_accum_s3c3<3, true>(
+              ? launch_dn_accum_s3c3<U, 3, true>(
                     state, 2, call, w_tmap, w_tail_tmap, a_tmap, stream)
-              : launch_dn_accum_s3c3<3, false>(
+              : launch_dn_accum_s3c3<U, 3, false>(
                     state, 3, call, w_tmap, w_tail_tmap, a_tmap, stream);
   }
   if (err != cudaSuccess) {
     return fail_dn_accum(call, cudaGetErrorString(err));
   }
   return 0;
+}
+
+}  // namespace
+
+extern "C" int32_t hlse_launch(hlse_expert_dn_accum_call* call, void* raw_stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  return use_dn_accum<Use::kLaunch>(call, raw_stream);
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch of the call does first on the
+/// current device, done before any capture of a launch. It reads the device's multiprocessor
+/// count into its per-device cache and, for the down projection, raises the dynamic shared memory
+/// and carveout of the kernel instance the call selects (once per device and instance); it runs
+/// nothing on the device (`plan->runs` stays 0) and refuses the calls the launch refuses.
+extern "C" int32_t hlse_plan(
+    const hlse_expert_dn_accum_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_expert_dn_accum_call*>(call);
+  return use_dn_accum<Use::kPlan>(reported, raw_stream);
 }

@@ -281,7 +281,9 @@ fn reached(
     }
     drop(state);
 
-    if context.is_meta() {
+    // A planning context hands native calls to their modules' plan entries, so it takes the
+    // images a launching context takes.
+    if context.is_meta() && context.planner().is_none() {
         return Ok(Module { key, image: None });
     }
     let image = generation
@@ -345,9 +347,52 @@ pub fn launch(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> R
     fold_launch(module, grid, arguments);
     let Some(stream) = context.stream() else {
         note_written(arguments);
-        return Ok(());
+        return plan(&context, module, arguments);
     };
     launch_on_stream(&context, module, grid, arguments, stream)
+}
+
+/// Hands a native call to its module's plan entry under a planning context ([`crate::plan`]),
+/// in place of the launch a meta context skips; any other meta context plans nothing.
+fn plan(context: &context::Context, module: &Module, arguments: &mut [Arg<'_>]) -> Result<()> {
+    let (Some(planner), Some(image)) = (context.planner(), module.image.as_ref()) else {
+        return Ok(());
+    };
+    image.plan(planner, arguments)
+}
+
+/// The bytes of device workspace a launch of the native call in `arguments` takes, which the
+/// module's plan entry states for the call's shape on the installed context's device
+/// ([`crate::plan`]); zero for a cubin and a module that exports no plan entry. The entry runs
+/// nothing here: outside a capture it does its host work for the shape, and under one it reads
+/// what an earlier plan of the shape recorded.
+///
+/// # Errors
+///
+/// [`Error::NoContext`] when no context is installed; [`Error::Unsupported`] under a meta
+/// context that loads no module (a profile's forward, a meta model), which has no device for
+/// the entry to size the workspace on; the entry's refusal.
+pub fn workspace(module: &Module, arguments: &mut [Arg<'_>]) -> Result<u64> {
+    let context = context::current("a call's workspace")?;
+    let stream = match (context.stream(), context.planner()) {
+        (Some(stream), _) => stream.clone(),
+        (None, Some(planner)) => planner.stream().clone(),
+        (None, None) => {
+            return Err(Error::Unsupported {
+                operation: "a native call's workspace",
+                reason: format!(
+                    "module {} is sized by its plan entry on a device, and a meta context \
+                     loads no module",
+                    module.key
+                ),
+            });
+        }
+    };
+    let image = module.image.as_ref().ok_or_else(|| Error::MissingModule {
+        name: String::new(),
+        key: module.key.to_string(),
+    })?;
+    image.workspace(arguments, &stream)
 }
 
 /// The started launch [`finish`] has nothing to wait for: one that ran on the context's stream,
@@ -365,11 +410,10 @@ const INLINE: usize = 0;
 /// segment ends ([`graph_break`] refuses a break while one is outstanding).
 ///
 /// It runs on the context's stream instead, as [`launch`] does, where a branch would break what
-/// the stream's order guarantees: under a rehearsal (which runs each kernel's first use on a
-/// stream of its own and no other), inside a cut step's parts (whose kernels run one at a time,
+/// the stream's order guarantees: inside a cut step's parts (whose kernels run one at a time,
 /// [`crate::microbatch`]), and for a launch that reads an offloaded layer (whose slot the stream
-/// marks read behind it, [`crate::offload`]). A meta context launches nothing. Either way the
-/// result is the same numbers.
+/// marks read behind it, [`crate::offload`]). A meta context launches nothing, and a planning
+/// one plans the call as [`launch`] does. Either way the result is the same numbers.
 ///
 /// # Errors
 ///
@@ -382,11 +426,12 @@ pub fn start(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> Re
     fold_launch(module, grid, arguments);
     let Some(stream) = context.stream() else {
         note_written(arguments);
+        plan(&context, module, arguments)?;
         return Ok(INLINE);
     };
 
     let cut = context.state().order.is_some();
-    let inline = context.is_rehearsal() || cut || !crate::offload::reads(arguments).is_empty();
+    let inline = cut || !crate::offload::reads(arguments).is_empty();
     let branch = match inline {
         true => None,
         false => context.branch()?,
@@ -473,20 +518,9 @@ fn launch_on_stream(
         key: module.key.to_string(),
     })?;
 
-    // A rehearsal copies nothing: it runs beside the serving stream, whose copies the slots
-    // belong to.
-    let offloaded = match context.is_rehearsal() {
-        true => Vec::new(),
-        false => crate::offload::reads(arguments),
-    };
+    let offloaded = crate::offload::reads(arguments);
     if !offloaded.is_empty() {
         crate::offload::before(&mut context.state().offload, &offloaded, stream)?;
-    }
-
-    // A rehearsal loads no kernel library behind kernels still in flight ([`Context::rehearsal`]):
-    // a native module's first call on a shape may load one, so it finds its stream idle.
-    if context.is_rehearsal() && matches!(**image, Image::Native { .. }) {
-        stream.synchronize()?;
     }
 
     let launched = launch_image(image, grid, arguments, stream);

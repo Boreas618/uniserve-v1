@@ -1,6 +1,6 @@
 //! `Graphs` on a device: a capture launches what its profile run stated and a replay computes
 //! what the eager forward computes; a replay's columns and host values reach the device through
-//! the input buffer; a generation is rehearsed and captured on a thread beside the one that
+//! the input buffer; a generation is planned and captured on a thread beside the one that
 //! replays, switched to bucket by bucket and whole, and rolled back.
 //!
 //! Every case needs GPU 0; the cases that launch kernels compile their modules through the
@@ -35,7 +35,7 @@ use tensor::{DType, Device, Tensor};
 
 use device::{DEVICE, Kernels, TestResult};
 
-/// Whether a bucket is captured (`Graphs::examine`), and whether a rehearsal precedes its capture
+/// Whether a bucket is captured (`Graphs::examine`), and whether a planning walk precedes its capture
 /// (`Graphs::first_uses`).
 type Examination = (bool, bool);
 
@@ -365,7 +365,7 @@ struct Bench {
     runner: TinyRunner,
     serving: Arc<Generation>,
     kernels: Kernels,
-    /// The native kernels whose first use the bench's rehearsals ran on the device.
+    /// The native kernels whose first use the bench's planning walks planned on the device.
     used: FirstUses,
     /// The runner's region, which its graphs and tensors lease.
     region: std::sync::Arc<DeviceAllocation>,
@@ -434,7 +434,7 @@ impl Bench {
 
 /// What a worker's capture thread makes of `bucket` of `runner` for generation `kernels` beside
 /// `serving` (`None` at warm-up): a capture instance of the runner's forward examines it, a
-/// rehearsal instance rehearses it when it launches a native kernel whose first use `used` does
+/// planning instance plans it when it launches a native kernel whose first use `used` does
 /// not hold, and the capture instance captures it. `None` for a bucket that keeps its graph.
 fn beside(
     runner: &dyn Runner,
@@ -443,14 +443,14 @@ fn beside(
     kernels: &Arc<Generation>,
     used: &mut FirstUses,
 ) -> Result<Option<Graph>> {
-    let (capture, rehearsal) = instances(runner)?;
+    let (capture, planning) = instances(runner)?;
     let held = serving.and_then(|_| runner.graphs().served_launches(bucket));
     let examination = examined(&*capture, bucket, (held.as_ref(), serving), kernels, used)?;
-    capture_examined(&*capture, &*rehearsal, bucket, examination, kernels)
+    capture_examined(&*capture, &*planning, bucket, examination, kernels)
 }
 
 /// What a capture thread finds of `bucket` for generation `kernels` beside `serving`, whose graph
-/// of it launches `held`: whether it is captured again, and whether a rehearsal runs a native
+/// of it launches `held`: whether it is captured again, and whether a planning walk plans a native
 /// kernel's first use before the capture, which `used` (the device's kernels whose first use ran)
 /// then records.
 fn examined(
@@ -472,28 +472,28 @@ fn examined(
     Ok((captured, !first.is_empty()))
 }
 
-/// The capture and rehearsal instances of `runner`'s forward, as its worker makes them.
+/// The capture and planning instances of `runner`'s forward, as its worker makes them.
 fn instances(runner: &dyn Runner) -> Result<(Box<dyn Forward>, Box<dyn Forward>)> {
     let graphs = runner.graphs();
     Ok((
         runner.capturer(graphs.beside()?)?,
-        runner.capturer(graphs.rehearsal(&runner.buckets())?)?,
+        runner.capturer(graphs.planning(&runner.buckets())?)?,
     ))
 }
 
-/// The graph `examination` (whether to capture, whether to rehearse first) asks of `bucket`.
+/// The graph `examination` (whether to capture, whether to plan first) asks of `bucket`.
 fn capture_examined(
     capture: &dyn Forward,
-    rehearsal: &dyn Forward,
+    planning: &dyn Forward,
     bucket: &Bucket,
-    (capture_it, rehearse): Examination,
+    (capture_it, plan): Examination,
     kernels: &Arc<Generation>,
 ) -> Result<Option<Graph>> {
     if !capture_it {
         return Ok(None);
     }
-    if rehearse {
-        rehearsal.graphs().rehearse(rehearsal, bucket, kernels)?;
+    if plan {
+        planning.graphs().plan(planning, bucket, kernels)?;
     }
     let graph = capture.graphs().capture(capture, bucket, kernels)?;
     Ok(Some(graph))
@@ -715,7 +715,7 @@ fn a_region_outlives_its_graphs() -> TestResult {
 }
 
 /// A generation of the same modules loaded again holds other kernels under every key: every
-/// bucket is captured again on a thread beside the one that replays, the first rehearsed before
+/// bucket is captured again on a thread beside the one that replays, the first planned before
 /// its capture (the product, a native entry of the generation, runs its first use there) and the
 /// second captured at once, and the steps replayed meanwhile compute what they computed.
 #[test]
@@ -735,7 +735,7 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
     assert_eq!(buckets.len(), 2);
 
     // The capture thread's work, on a thread of its own, while this one replays steps.
-    let (capture, rehearsal) = instances(&bench.runner)?;
+    let (capture, planning) = instances(&bench.runner)?;
     let held: Vec<_> = buckets
         .iter()
         .map(|bucket| bench.runner.graphs.served_launches(bucket))
@@ -759,8 +759,7 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
                     next_ref,
                     used_ref,
                 )?;
-                let graph =
-                    capture_examined(&*capture, &*rehearsal, bucket, examination, next_ref)?;
+                let graph = capture_examined(&*capture, &*planning, bucket, examination, next_ref)?;
                 graphs.push((examination, graph));
             }
             Ok(graphs)
@@ -826,16 +825,16 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
 /// A generation that adds a bucket under the serving kernels: the new bucket runs the product's
 /// native entry at a shape no serving bucket ran, whose algorithm choice and workspace the entry
 /// makes at that shape's first run, inside the relaxed capture; the device ran the entry's first
-/// use when the serving buckets were rehearsed, so the bucket is captured without a rehearsal,
+/// use when the serving buckets were planned, so the bucket is captured without a planning walk,
 /// and the capture succeeds.
 #[test]
 #[ignore = "requires a GPU"]
-fn a_generation_captures_a_bucket_it_adds_without_a_rehearsal() -> TestResult {
+fn a_generation_captures_a_bucket_it_adds_without_a_planning_walk() -> TestResult {
     let mut bench = Bench::open()?;
     let next = Arc::new(bench.serving.next(2));
     let added = Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, 3, 3);
 
-    let (capture, rehearsal) = instances(&bench.runner)?;
+    let (capture, planning) = instances(&bench.runner)?;
     let examination = examined(
         &*capture,
         &added,
@@ -844,7 +843,7 @@ fn a_generation_captures_a_bucket_it_adds_without_a_rehearsal() -> TestResult {
         &mut bench.used,
     )?;
     assert_eq!(examination, (true, false));
-    let graph = capture_examined(&*capture, &*rehearsal, &added, examination, &next)?;
+    let graph = capture_examined(&*capture, &*planning, &added, examination, &next)?;
     assert!(graph.is_some());
 
     // A bucket the serving generation captured, of unchanged launches and kernels, is kept.

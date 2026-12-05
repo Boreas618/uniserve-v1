@@ -39,9 +39,8 @@
 //! the stack's, and two streams computing over them at once would overwrite each other's layers.
 //! A stretch that copies on another stream than the one whose stretch is open is refused
 //! ([`claim`]); a capture copies nothing until its graph replays on the stream that serves, in
-//! turn with its other work, and claims nothing. A rehearsal ([`crate::Context::rehearsal`]), which runs on a stream of its own beside the
-//! serving one, therefore copies nothing: its launches read what the slots hold, a layer's
-//! weights or the zeros the owner fills them with, and its outputs are discarded.
+//! turn with its other work, and claims nothing. A planning walk ([`crate::Context::planning`])
+//! is a meta forward and copies nothing either.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};

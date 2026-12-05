@@ -13,8 +13,17 @@
 // type they write, the rows the runner sizes its tactics by, what the call's counts must satisfy
 // and the operands the runner takes. An entry unit includes its call structure's header, then
 // this one, states those differences as a `Product` (`using Runner`, `kOutput`, `runner()`,
-// `rows(call)`, `counts(call)`, `run(...)`) and defines its C entry as
-// `hlse::trtllm::routed::entry<Product>(call, stream)`.
+// `rows(call)`, `counts(call)`, `out_bytes(rows)`, `run(...)`, and `out_scale_bytes(rows)` when
+// the call has an `out_scale`) and defines its C entries as
+// `hlse::trtllm::routed::entry<Product>(call, stream)` and
+// `hlse::trtllm::routed::plan_entry<Product>(call, plan, stream)`.
+//
+// The plan entry (`hlse_plan`, `hlse_planning.h`) makes, before any capture, the host work of a
+// call's first launch: the runner's construction and its tactic choice, and the load of the chosen
+// tactic's cubin, which the library makes inside its first `run` of the tactic on a context
+// (`BatchedGemmInterface::run`'s module cache, keyed by context and kernel name). It runs each
+// tactic once per device, with the routing counts zeroed so every CTA exits before reading an
+// operand (`plan`).
 //
 // The build states the shape as definitions (`hlse_compile.trtllm.shape_definitions`).
 
@@ -30,10 +39,12 @@
 #include <exception>
 #include <mutex>
 #include <type_traits>
+#include <utility>
 
 #include "flashinfer/trtllm/batched_gemm/trtllmGen_bmm_export/BatchedGemmInterface.h"
 #include "flashinfer/trtllm/fused_moe/runner.h"
 
+#include <hlse_planning.h>
 #include <hlse_trtllm/cubins.h>
 
 #ifndef HLSE_HIDDEN
@@ -129,18 +140,17 @@ int refuse_shape(Call* call) {
 // `TrtllmGenBatchedGemmRunner::run` reads and inserts into a module-global
 // `globalTrtllmGenBatchedGemmModuleCache` (`std::unordered_map`) without
 // internal locking. Serialize `Product::run` across ranks of the same process
-// so concurrent multi-GPU rehearsal/capture threads cannot corrupt the table.
+// so the plan entries and launches of concurrent device threads cannot corrupt the table.
 std::mutex& runner_mutex() {
   static std::mutex mutex;
   return mutex;
 }
 
-// The launch itself: every check the entry makes, then the library's product.
-//
-// It returns 0 or a refusal with `call->error` filled, and it may throw: the library's runner
-// construction and its own `TLLM_CHECK`s raise `TllmException`, which `entry` turns into a message.
+// Every check of the call the entries make before they choose a tactic: the output's element
+// type, the compiled shape and counts, and the compiled tile and cluster. Returns 0 or a refusal
+// with `call->error` filled.
 template <typename Product, typename Call>
-int launch(Call* call, void* stream) {
+int check(Call* call) {
   std::memset(call->error, 0, sizeof(call->error));
   // The element type of the call's output tensor (`abi::code`) is the one the module's cubins
   // write: BF16 rows, or the bytes of NVFP4 codes.
@@ -168,18 +178,28 @@ int launch(Call* call, void* stream) {
                   static_cast<long long>(call->cluster_m), static_cast<long long>(call->cluster_n));
     return refuse(call, message);
   }
+  return 0;
+}
 
-  Problem const problem{
+// The problem a checked call states.
+template <typename Product, typename Call>
+Problem problem_of(Call const* call) {
+  return Problem{
       static_cast<int32_t>(call->top),          static_cast<int32_t>(call->hidden_size),
       static_cast<int32_t>(call->intermediate), static_cast<int32_t>(call->experts),
       Product::rows(call),
   };
+}
 
-  auto& runner = Product::runner();
+// The tactic (the runner's config index) the entries run for `problem`, or a negative index when
+// no compiled tactic serves it. The choice is host work over the runner's table alone, so the
+// plan entry and a launch of one problem choose the same tactic.
+template <typename Product>
+int32_t tactic(typename Product::Runner& runner, Problem const& problem) {
   int32_t config = runner.getDefaultValidConfigIndex(
       problem.top, problem.hidden, problem.intermediate, problem.experts, problem.rows);
   if (config < 0) {
-    return refuse(call, "no compiled tactic serves this problem's shape");
+    return config;
   }
 
   // Blackwell SM100 tactic refinements over FlashInfer's generic default heuristic:
@@ -252,20 +272,49 @@ int launch(Call* call, void* stream) {
       }
     }
   }
-  // The library's own requirement for the chosen tactic. A buffer shorter than that is refused
-  // with both numbers -- the caller sizes it from the bucket's route count
-  // (`nn::functional::moe`), and a step that grows one is a host allocation inside a captured
-  // graph. No bias table: the kernels index one per expert, the operator has none, and a null
-  // pointer is what the runner takes for that.
-  size_t const needed = runner.getWorkspaceSizeInBytes(
-      problem.top, problem.hidden, problem.intermediate, problem.experts, problem.rows, config);
-  if (static_cast<size_t>(call->workspace_bytes) < needed) {
+  return config;
+}
+
+// The library's own workspace requirement for the chosen tactic, or a refusal (nonzero, with
+// `call->error` filled) when the call's workspace is shorter. A buffer shorter than that is
+// refused with both numbers -- the caller sizes it from the bucket's route count
+// (`nn::functional::moe`), and a step that grows one is a host allocation inside a captured
+// graph. No bias table: the kernels index one per expert, the operator has none, and a null
+// pointer is what the runner takes for that.
+template <typename Product, typename Call>
+int workspace_of(Call* call, typename Product::Runner& runner, Problem const& problem,
+                 int32_t config, size_t* needed) {
+  *needed = runner.getWorkspaceSizeInBytes(problem.top, problem.hidden, problem.intermediate,
+                                           problem.experts, problem.rows, config);
+  if (static_cast<size_t>(call->workspace_bytes) < *needed) {
     char message[512];
     std::snprintf(message, sizeof(message),
                   "the product's tactic needs %zu bytes of scratch and the step provided %lld: the "
                   "caller sizes this buffer, and the entry never grows one",
-                  needed, static_cast<long long>(call->workspace_bytes));
+                  *needed, static_cast<long long>(call->workspace_bytes));
     return refuse(call, message);
+  }
+  return 0;
+}
+
+// The launch itself: every check the entry makes, then the library's product.
+//
+// It returns 0 or a refusal with `call->error` filled, and it may throw: the library's runner
+// construction and its own `TLLM_CHECK`s raise `TllmException`, which `entry` turns into a message.
+template <typename Product, typename Call>
+int launch(Call* call, void* stream) {
+  if (int const refused = check<Product>(call)) {
+    return refused;
+  }
+  Problem const problem = problem_of<Product>(call);
+  auto& runner = Product::runner();
+  int32_t const config = tactic<Product>(runner, problem);
+  if (config < 0) {
+    return refuse(call, "no compiled tactic serves this problem's shape");
+  }
+  size_t needed = 0;
+  if (int const refused = workspace_of<Product>(call, runner, problem, config, &needed)) {
+    return refused;
   }
   cudaStream_t const order = reinterpret_cast<cudaStream_t>(stream);
 
@@ -302,6 +351,129 @@ int entry(Call* call, void* stream) {
     return refuse(call, thrown.what());
   } catch (...) {
     return refuse(call, "the library's launch failed without stating why");
+  }
+}
+
+// Whether a call gathers its routes' tokens through a permuted index (the first products), and
+// whether it writes block scales beside its output (the NVFP4 and MXFP4 first products).
+template <typename Call, typename = void>
+struct Gathers : std::false_type {};
+template <typename Call>
+struct Gathers<Call, std::void_t<decltype(std::declval<Call&>().permuted_to_token)>>
+    : std::true_type {};
+
+template <typename Call, typename = void>
+struct Scales : std::false_type {};
+template <typename Call>
+struct Scales<Call, std::void_t<decltype(std::declval<Call&>().out_scale)>> : std::true_type {};
+
+// The tactics a plan ran on each device: a tactic is one kernel of the runner's table, and the
+// library loads its cubin once per context.
+hlse::DeviceSet<int32_t>& planned_tactics() {
+  static hlse::DeviceSet<int32_t> set;
+  return set;
+}
+
+// The plan itself: the launch's checks and tactic choice, then, once per device and tactic, the
+// library's product over the plan's scratch.
+//
+// The run reads the call's weights, weight scales and activations where they lie, and nothing
+// else of the call. Its routing operands are on the scratch, zeroed: no CTA is non-exiting and the
+// padded route count is zero, so every CTA of the grid exits before it reads an operand or writes
+// a row. The scratch holds, front to back,
+//   tile_to_expert, tile_to_limit  `ctas` int32 each, zeroed;
+//   num_non_exiting_tiles, total_padded_tokens  one int32 each, zeroed;
+//   permuted_to_token (first products)  `padded` int32, zeroed;
+//   workspace  the tactic's `getWorkspaceSizeInBytes`, zeroed;
+//   out  `Product::out_bytes(padded)`;
+//   out_scale (block-scaled first products)  `Product::out_scale_bytes(padded)`,
+// where `ctas` is the library's bound on the grid's tiles for the problem
+// (`Routing::getMaxNumCtasInBatchDim`) and `padded = ctas * tile_tokens` its bound on the padded
+// routes, the sizes the runner builds its descriptors over.
+template <typename Product, typename Call>
+int plan(Call* call, hlse_plan* plan, void* stream) {
+  if (int const refused = check<Product>(call)) {
+    return refused;
+  }
+  Problem const problem = problem_of<Product>(call);
+  auto& runner = Product::runner();
+  int32_t const config = tactic<Product>(runner, problem);
+  if (config < 0) {
+    return refuse(call, "no compiled tactic serves this problem's shape");
+  }
+  size_t needed = 0;
+  if (int const refused = workspace_of<Product>(call, runner, problem, config, &needed)) {
+    return refused;
+  }
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    return refuse(call, "the entry could not read the device the call runs on");
+  }
+  if (planned_tactics().contains(device, config)) {
+    return 0;
+  }
+
+  int32_t const ctas = tensorrt_llm::kernels::trtllmgen_moe::Routing::getMaxNumCtasInBatchDim(
+      problem.rows, problem.top, problem.experts, kTileTokens);
+  uint64_t const padded = static_cast<uint64_t>(ctas) * static_cast<uint64_t>(kTileTokens);
+  uint64_t const tile_bytes = static_cast<uint64_t>(ctas) * sizeof(int32_t);
+
+  // The operands the run reads as indices and counts first, so that one clear covers them.
+  hlse::Scratch scratch(*plan);
+  Call planned = *call;
+  auto* tile_to_expert = static_cast<int32_t*>(scratch.take(tile_bytes));
+  auto* tile_to_limit = static_cast<int32_t*>(scratch.take(tile_bytes));
+  auto* counts = static_cast<int32_t*>(scratch.take(2 * sizeof(int32_t)));
+  planned.tile_to_expert = tile_to_expert;
+  planned.tile_to_limit = tile_to_limit;
+  planned.num_non_exiting_tiles = counts;
+  planned.total_padded_tokens = counts + 1;
+  if constexpr (Gathers<Call>::value) {
+    planned.permuted_to_token = static_cast<int32_t*>(scratch.take(padded * sizeof(int32_t)));
+  }
+  planned.workspace = scratch.take(needed);
+  planned.workspace_bytes = static_cast<int64_t>(needed);
+  uint64_t const cleared = scratch.needed();
+
+  planned.out = scratch.take(Product::out_bytes(padded));
+  if constexpr (Scales<Call>::value) {
+    planned.out_scale = scratch.take(Product::out_scale_bytes(padded));
+  }
+  if (!scratch.fits()) {
+    char message[256];
+    std::snprintf(message, sizeof(message),
+                  "planning the routed product needs %llu bytes of scratch and the plan holds %llu",
+                  static_cast<unsigned long long>(scratch.needed()),
+                  static_cast<unsigned long long>(scratch.held()));
+    return refuse(call, message);
+  }
+
+  cudaStream_t const order = reinterpret_cast<cudaStream_t>(stream);
+  if (cudaMemsetAsync(tile_to_expert, 0, cleared, order) != cudaSuccess) {
+    return refuse(call, "planning the routed product could not clear its routing operands");
+  }
+  {
+    std::lock_guard<std::mutex> held(runner_mutex());
+    Product::run(runner, &planned, problem, counts + 1, planned.workspace, device, order, config);
+  }
+  plan->runs += 1;
+  planned_tactics().insert(device, config);
+  return 0;
+}
+
+// The operator's plan entry: the plan, and the library's exceptions turned into messages, as
+// `entry` turns a launch's.
+template <typename Product, typename Call>
+int plan_entry(Call* call, hlse_plan* plan_record, void* stream) {
+  if (call == nullptr || plan_record == nullptr) {
+    return 1;
+  }
+  try {
+    return plan<Product>(call, plan_record, stream);
+  } catch (std::exception const& thrown) {
+    return refuse(call, thrown.what());
+  } catch (...) {
+    return refuse(call, "the library's plan failed without stating why");
   }
 }
 

@@ -52,9 +52,11 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
+#include "hlse_plan.h"
 #include "overlap_launch.cuh"
 
 /// The module's call: the query row's inputs, the step's place and the source plane.
@@ -711,27 +713,49 @@ __global__ __launch_bounds__(kThreads, 1) void dsv41_reindex_select(
 #endif  // __CUDA_ARCH_FEAT_SM100_ALL
 }
 
-// cuTensorMapEncodeTiled through the runtime's driver entry point (the module links cudart only)
+// cuTensorMapEncodeTiled through the runtime's driver entry point (the module links cudart only), resolved once per
+// process (the plan entry resolves it before any capture); atomic, as plan entries for different devices run on
+// different threads at once.
 PFN_cuTensorMapEncodeTiled_v12000 encode_tiled() {
-  static PFN_cuTensorMapEncodeTiled_v12000 encode = nullptr;
+  static std::atomic<PFN_cuTensorMapEncodeTiled_v12000> resolved{nullptr};
+  PFN_cuTensorMapEncodeTiled_v12000 encode = resolved.load(std::memory_order_acquire);
   if (encode == nullptr) {
     void* entry = nullptr;
     cudaDriverEntryPointQueryResult found;
     if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &entry, 12000, cudaEnableDefault, &found) ==
             cudaSuccess &&
-        found == cudaDriverEntryPointSuccess)
+        found == cudaDriverEntryPointSuccess) {
       encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(entry);
+      resolved.store(encode, std::memory_order_release);
+    }
   }
   return encode;
 }
 
-}  // namespace
+// Raises the kernel's dynamic shared memory to `kSmemBytes` and allows its 16-CTA clusters on the current device, once
+// per device: both are constants of the kernel, so a later launch on the device finds them set and changes nothing
+// (the plan entry sets them before any capture).
+cudaError_t raise_attributes() {
+  static std::atomic<bool> raised[64]{};
+  int device = 0;
+  if (!hlse_overlap::device_of(&device)) return cudaErrorInvalidDevice;
+  if (device < 0 || device >= 64) return cudaErrorInvalidDevice;
+  if (raised[device].load(std::memory_order_acquire)) return cudaSuccess;
+  cudaError_t status = cudaFuncSetAttribute(dsv41_reindex_select, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(kSmemBytes));
+  if (status == cudaSuccess)
+    status = cudaFuncSetAttribute(dsv41_reindex_select, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+  if (status == cudaSuccess) raised[device].store(true, std::memory_order_release);
+  return status;
+}
 
-/// Launches the fused candidate consumer on `raw_stream`: grid (16, rows) of 16-CTA clusters
-/// with programmatic dependent launch. Rows past 8, a top-k past 2048, or a plane layout the TMA
-/// cannot address are refused with a message in `call->error`.
-extern "C" int32_t hlse_launch(hlse_reindex_select_call* call, void* raw_stream) {
-  if (call == nullptr) return 1;
+// What a call of the module does: the plan entry's host work alone, or that work and the launch.
+enum class Use { kPlan, kLaunch };
+
+// Checks the call; resolves the tensor-map encoder and raises the kernel's attributes (`raise_attributes`); for a
+// launch, encodes the keys' tensor map and launches. A call of no rows does nothing.
+template <Use U>
+int32_t use_reindex_select(hlse_reindex_select_call* call, void* raw_stream) {
   call->error[0] = '\0';
   char* error = call->error;
   const size_t bytes = sizeof(call->error);
@@ -760,6 +784,12 @@ extern "C" int32_t hlse_launch(hlse_reindex_select_call* call, void* raw_stream)
   const PFN_cuTensorMapEncodeTiled_v12000 encode = encode_tiled();
   if (encode == nullptr)
     return hlse_overlap::fail(error, bytes, "reindex_select_sm100: no cuTensorMapEncodeTiled");
+
+  cudaError_t status = raise_attributes();
+  if (status != cudaSuccess) return hlse_overlap::fail(error, bytes, cudaGetErrorString(status));
+  if constexpr (U == Use::kPlan) return 0;
+
+  // The keys' tensor map is a launch's own work on the call's addresses; a plan encodes none.
   CUtensorMap k_map;
   const cuuint64_t dims[3] = {kIndex, kPage, static_cast<cuuint64_t>(call->pages)};
   const cuuint64_t strides[2] = {row_bytes, page_bytes};
@@ -769,12 +799,6 @@ extern "C" int32_t hlse_launch(hlse_reindex_select_call* call, void* raw_stream)
              element, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
              CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
     return hlse_overlap::fail(error, bytes, "reindex_select_sm100: cuTensorMapEncodeTiled failed");
-
-  cudaError_t status = cudaFuncSetAttribute(dsv41_reindex_select, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(kSmemBytes));
-  if (status == cudaSuccess)
-    status = cudaFuncSetAttribute(dsv41_reindex_select, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
-  if (status != cudaSuccess) return hlse_overlap::fail(error, bytes, cudaGetErrorString(status));
 
   cudaLaunchConfig_t config = {};
   config.gridDim = dim3(kCluster, static_cast<unsigned>(rows), 1);
@@ -801,4 +825,27 @@ extern "C" int32_t hlse_launch(hlse_reindex_select_call* call, void* raw_stream)
       static_cast<int32_t>(call->topk), call->scale);
   if (status != cudaSuccess) return hlse_overlap::fail(error, bytes, cudaGetErrorString(status));
   return 0;
+}
+
+}  // namespace
+
+/// Launches the fused candidate consumer on `raw_stream`: grid (16, rows) of 16-CTA clusters
+/// with programmatic dependent launch. Rows past 8, a top-k past 2048, or a plane layout the TMA
+/// cannot address are refused with a message in `call->error`.
+extern "C" int32_t hlse_launch(hlse_reindex_select_call* call, void* raw_stream) {
+  if (call == nullptr) return 1;
+  return use_reindex_select<Use::kLaunch>(call, raw_stream);
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch does first, done before any
+/// capture of a launch. It resolves the tensor-map encoder and raises the kernel's attributes on
+/// the current device (`raise_attributes`), runs nothing on the device (`plan->runs` stays 0) and
+/// refuses the calls the launch refuses.
+extern "C" int32_t hlse_plan(const hlse_reindex_select_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  if (call == nullptr) return 1;
+
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_reindex_select_call*>(call);
+  return use_reindex_select<Use::kPlan>(reported, raw_stream);
 }

@@ -1234,6 +1234,13 @@ impl InterfaceBackend for ShapeModuleBackend {
         match method {
             0 | 1 => ok_reply(&()),
             2 => ok_reply(&0u32),
+            // A plan's workspace is sized by the module's plan entry on a device, and a meta
+            // model loads no module: it has no answer to give, and a guessed one would size the
+            // model's memory wrong.
+            4 => reply::<u64>(Err(
+                "a meta model loads no module, so no plan entry sizes a call's workspace"
+                    .to_owned(),
+            )),
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }

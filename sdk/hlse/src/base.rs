@@ -764,6 +764,12 @@ pub fn start(module: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<u32>
     Proxy::<dyn ModuleObject>::new(module).start(grid, arguments)
 }
 
+/// The bytes of device workspace a launch of `module` over `arguments` takes, which its plan
+/// entry states.
+pub fn plan(module: u32, arguments: &[Argument]) -> Result<u64> {
+    Proxy::<dyn ModuleObject>::new(module).plan(arguments)
+}
+
 /// Orders the forward after the launch [`start`] returned `started` for.
 pub fn finish(started: u32) -> Result<()> {
     Proxy::<dyn DeviceObject>::startup()?.finish(started)

@@ -30,7 +30,7 @@
 //! ([`platform::CaptureNode::precede`]). The parts' work begins at one point and the step goes on
 //! after the ends of every part ([`platform::resume`]).
 //!
-//! Outside a capture (a meta context, a rehearsal, an eager forward), the parts run one after
+//! Outside a capture (a meta or planning context, an eager forward), the parts run one after
 //! another as they are issued: a launching stream's order is the host's, and every rank issues the
 //! same order. The allocator keeps the parts' blocks apart under every context, so a forward
 //! receives the same addresses and reaches the same peak whichever way it is computed
@@ -78,7 +78,7 @@ pub fn interleave<T, E: From<Error>>(
     }
 
     // Only a stream being captured is ordered by the capture's nodes.
-    let stream = match context.collective_stream() {
+    let stream = match context.stream() {
         Some(stream) if stream.capture_status().map_err(Error::from)? == CaptureStatus::Active => {
             Some(stream.clone())
         }
