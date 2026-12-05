@@ -67,7 +67,7 @@ import signal
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,7 +80,7 @@ from hlse_testing.assets import CHECKPOINTS
 from hlse_testing.deployments import HOST_CACHE_GIB, Deployments, two_hosts
 from hlse_testing.packages import Config, merged
 from hlse_testing.remote import RemoteHost
-from hlse_testing.servers import Server
+from hlse_testing.servers import Server, log_tail
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 
@@ -375,29 +375,57 @@ class Trial:
     began: int
 
 
-def _streamed_until_trial(
-    server: Server, after: int, streams: list[Streaming]
+def _until_trial(
+    server: Server,
+    after: int,
+    response: Future[admin.Result],
+    streams: list[Streaming] | None = None,
 ) -> admin.Event:
-    """Keep the count streaming until the update begun after the moment
-    `after` enters its trial, or ends without one: whenever the last of
+    """The update begun after the moment `after` as it entered its trial, or
+    ended without one (its log event). A change whose command ended before
+    either, refused or failed, fails the case at once with the command's
+    reason and output.
+
+    With `streams`, the count streams meanwhile: whenever the last of
     `streams` ends first, its result is read and the next count starts and
     is appended, so a request is in flight however long the target
-    prepares. The update's log event as it entered that phase.
+    prepares.
     """  # noqa: D205
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        on_trial = executor.submit(
-            admin.wait_for_log,
-            server,
-            "update",
-            after=after,
-            phase=("trial", "abandoned", "rolled_back"),
+    phases = ("trial", "abandoned", "rolled_back")
+    deadline = time.monotonic() + server.scaled(900)
+
+    def entered() -> admin.Event | None:
+        return next(
+            (
+                event
+                for event in admin.logs(server, "update", after=after)
+                if event.fields.get("phase") in phases
+            ),
+            None,
         )
-        while True:
-            wait((on_trial, streams[-1].done), return_when=FIRST_COMPLETED)
-            if on_trial.done():
-                return on_trial.result()
+
+    while True:
+        if (event := entered()) is not None:
+            return event
+        if response.done():
+            # The command prints its outcome after the update logged its
+            # phases, so a trial that came first is in the log by now.
+            if (event := entered()) is not None:
+                return event
+            ended = response.result()
+            pytest.fail(
+                f"the change ended before its trial (exit {ended.code}, "
+                f"refused: {ended.refused}):\n{ended.output}"
+            )
+        if streams is not None and streams[-1].done.done():
             streams[-1].join()
             streams.append(Streaming(server))
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"no update log of phase in {phases} within "
+                f"{server.scaled(900):.0f} s{log_tail(server.log_path)}"
+            )
+        time.sleep(admin.POLL_S)
 
 
 @contextmanager
@@ -409,20 +437,12 @@ def _on_trial(
     block runs. The block's end waits for the change's response.
 
     With `streams`, the count streams until the trial begins, the next count
-    starting whenever the last ends (:func:`_streamed_until_trial`), so the
+    starting whenever the last ends (:func:`_until_trial`), so the
     last of `streams` is in flight across the switch.
     """  # noqa: D205
     after = admin.now(server)
     with admin.changing(server, changes) as response:
-        if streams is None:
-            entered = admin.wait_for_log(
-                server,
-                "update",
-                after=after,
-                phase=("trial", "abandoned", "rolled_back"),
-            )
-        else:
-            entered = _streamed_until_trial(server, after, streams)
+        entered = _until_trial(server, after, response, streams)
         update = entered.fields
         assert update["phase"] == "trial", update
         assert update["change"] == "epoch", update
@@ -503,7 +523,7 @@ def _change_under_traffic(
     streams = [streaming]
     after = admin.now(server)
     with admin.changing(server, changes) as response:
-        update = _streamed_until_trial(server, after, streams).fields
+        update = _until_trial(server, after, response, streams).fields
         assert update["phase"] == "trial", update
         streams[-1].mark()
         epoch = update["epoch"]
