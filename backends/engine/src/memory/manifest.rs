@@ -36,7 +36,7 @@
 //! [`storage::manifest::weights::NAME`], which [`storage::manifest::weights::sources`] reads as
 //! the source epoch of a copy manifest.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use nn::{Layout, Region, WeightKey};
 use storage::Key;
@@ -52,14 +52,20 @@ use crate::error::{Error, Result};
 /// and its canonical form is the BF16 values, row-major.
 pub(crate) const WIDENED: &str = "widened-bfloat16";
 
-/// The name a field of `region` of the weight `key` gives its logical tensor: the tensor's name
-/// and the hexadecimal digest of what determines its values ([`nn::WeightKey::fingerprint`]).
-pub(crate) fn tensor_id(key: &WeightKey, region: &Region) -> String {
-    format!(
-        "{}#{}",
-        region.tensor,
-        hex(&key.fingerprint(&region.tensor))
-    )
+/// The name a field of a region of the logical tensor `tensor` gives it: the tensor's name and
+/// `fingerprint`, the hexadecimal digest of what determines its values in the weight that holds
+/// the region ([`nn::WeightKey::fingerprint`]).
+fn tensor_id(tensor: &str, fingerprint: &str) -> String {
+    format!("{tensor}#{fingerprint}")
+}
+
+/// The hexadecimal fingerprint of every logical tensor the regions of `key` hold, each computed
+/// once ([`nn::WeightKey::fingerprints`]).
+fn hex_fingerprints(key: &WeightKey) -> HashMap<&str, String> {
+    key.fingerprints()
+        .into_iter()
+        .map(|(tensor, fingerprint)| (tensor, hex(&fingerprint)))
+        .collect()
 }
 
 /// Every field's tensor of `storage`, a weight's storage ([`storage()`]), with its fingerprint, as
@@ -76,9 +82,18 @@ pub(crate) fn stated_fingerprints(
     })
 }
 
-/// `bytes` in lowercase hexadecimal.
+/// `bytes` in lowercase hexadecimal. A rank's manifest names every field by a digest (hundreds
+/// of thousands for a checkpoint of one module an expert), so each byte is two table lookups
+/// rather than a formatted string of its own.
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        text.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    text
 }
 
 /// The row-major strides, in elements, of a tensor of `shape`.
@@ -154,12 +169,14 @@ pub(crate) fn layout(key: &WeightKey) -> Result<StorageLayout> {
 
     // Each region's local tensor, back to back from the weight's first byte in the canonical
     // (row-major) form.
+    let fingerprints = hex_fingerprints(key);
     let mut offset = 0;
     let mut placed = Vec::with_capacity(key.regions.len());
     for region in &key.regions {
         let local = region.local();
+        let id = tensor_id(&region.tensor, &fingerprints[region.tensor.as_str()]);
         let field = Field {
-            tensor: format!("{}/data", tensor_id(key, region)),
+            tensor: format!("{id}/data"),
             source: region.tensor.clone(),
             dtype: ops::abi::name(key.dtype).to_owned(),
             element,
@@ -375,11 +392,8 @@ pub(crate) fn fingerprints<'k>(
 ) -> BTreeMap<String, String> {
     let mut fingerprints = BTreeMap::new();
     for key in keys {
-        for region in &key.regions {
-            fingerprints.insert(
-                tensor_id(key, region),
-                hex(&key.fingerprint(&region.tensor)),
-            );
+        for (tensor, fingerprint) in hex_fingerprints(key) {
+            fingerprints.insert(tensor_id(tensor, &fingerprint), fingerprint);
         }
     }
     fingerprints
@@ -590,12 +604,10 @@ mod tests {
         let fingerprints: BTreeMap<String, String> = model
             .iter()
             .flat_map(|key| {
-                key.regions.iter().map(|region| {
-                    (
-                        tensor_id(key, region),
-                        hex(&key.fingerprint(&region.tensor)),
-                    )
-                })
+                hex_fingerprints(key)
+                    .into_iter()
+                    .map(|(tensor, fingerprint)| (tensor_id(tensor, &fingerprint), fingerprint))
+                    .collect::<Vec<_>>()
             })
             .collect();
 
