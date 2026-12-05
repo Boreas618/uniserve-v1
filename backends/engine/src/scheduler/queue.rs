@@ -1400,6 +1400,7 @@ impl Pair {
             runtime::Request::Detach { .. }
             | runtime::Request::Release { .. }
             | runtime::Request::Commit { .. }
+            | runtime::Request::Lend { .. }
             | runtime::Request::Reply { .. }
             | runtime::Request::Moved { .. }
             | runtime::Request::Instance
@@ -1425,6 +1426,23 @@ impl Pair {
             runtime::Request::Take { class, count, .. } => self
                 .shape(*class)
                 .map(|shape| LIST + (*count as usize).saturating_mul(LIST + PAGE * shape.pages)),
+            // One `Imported { pages }` (or smaller `Shortage`/`Failed`/`Refused`), plus one
+            // allocator `Upcall` per table run (`BufferPool::import` calls `alloc_pages` per run).
+            runtime::Request::Import { tables, .. } => {
+                let mut total_pages: usize = 0;
+                let mut upcalls: usize = 0;
+                for &(class, _, count) in tables {
+                    let Some(shape) = self.shape(class) else {
+                        return ring;
+                    };
+                    let pages = (count as usize).saturating_mul(shape.pages);
+                    total_pages = total_pages.saturating_add(pages);
+                    let ask = record_bytes(ring, 8 + 1 + LIST + DEMAND.saturating_mul(pages) + 1);
+                    upcalls = upcalls.saturating_add(ask);
+                }
+                let imported = record_bytes(ring, LIST + PAGE.saturating_mul(total_pages));
+                return imported.saturating_add(upcalls).min(ring);
+            }
             // One `Place` (or `Shortage`) per item, and before them the allocator's question
             // about their pages ([`GrowBytes`]).
             runtime::Request::Grow { items, .. } => {
@@ -1731,5 +1749,60 @@ mod tests {
             }
             other => panic!("expected coalesced Request::Grow, got {other:?}"),
         }
+    }
+
+    /// Multiple `Request::Import`s and a following `Request::Grow` reserve only their actual
+    /// `Imported` + `Upcall` completion bytes rather than the whole completion ring, so all of
+    /// them post concurrently without serializing imports or blocking grows of landed requests.
+    #[test]
+    fn imports_and_following_grows_post_concurrently_within_ring_room() {
+        let (mut pair, mut pool) = test_pair();
+        let group = GroupId(0);
+        let owners = [OwnerId(1), OwnerId(2), OwnerId(3)];
+
+        for &owner in &owners {
+            pair.submit(runtime::Request::Attach { owner, group });
+        }
+        pair.post().unwrap();
+        let _ = drain_pool(&mut pool);
+
+        let import = |owner: OwnerId, lent: u64| runtime::Request::Import {
+            owner,
+            tables: vec![(0, 0, 2)],
+            lender: runtime::Lender {
+                endpoint: None,
+                session: 1,
+                owner: OwnerId(lent),
+            },
+            push: false,
+            transport: runtime::TransportCode(0),
+            trace: 0,
+        };
+        pair.submit(import(OwnerId(1), 10));
+        pair.submit(import(OwnerId(2), 11));
+        pair.submit_grows(group, 1, vec![(OwnerId(3), vec![(0, 16)])]);
+        pair.post().unwrap();
+
+        let written = drain_pool(&mut pool);
+        assert_eq!(
+            written.len(),
+            3,
+            "both imports and the following grow must post concurrently: {written:?}"
+        );
+        assert!(matches!(
+            written[0],
+            runtime::Request::Import {
+                owner: OwnerId(1),
+                ..
+            }
+        ));
+        assert!(matches!(
+            written[1],
+            runtime::Request::Import {
+                owner: OwnerId(2),
+                ..
+            }
+        ));
+        assert!(matches!(written[2], runtime::Request::Grow { .. }));
     }
 }
