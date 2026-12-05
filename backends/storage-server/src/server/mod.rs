@@ -1993,6 +1993,7 @@ impl Server {
                     transfers::Owner::Pool { number },
                     &session.0,
                     &spans,
+                    &::storage::protocol::Rounds::default(),
                     Priority::Request,
                     None,
                     None,

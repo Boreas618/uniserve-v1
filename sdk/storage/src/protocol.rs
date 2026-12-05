@@ -1157,6 +1157,10 @@ pub enum Event {
         task: u64,
         priority: Priority,
         moves: Vec<Move>,
+        /// The rounds the moves copy in ([`Rounds`]), one move per span the task was submitted
+        /// or derived with; none: one round.
+        #[serde(default)]
+        rounds: Rounds,
     },
     /// Retain local GPU contexts between tasks of an operation. A session
     /// with no GPUs ends its holds; task holds remain independent.

@@ -96,8 +96,8 @@ use std::sync::Arc;
 
 use ::storage::protocol::{
     Allocation, ContextBytes, EndBandwidth, ErrorKind, Event, Exposed, Extent, FabricExport, Link,
-    LinkBandwidth, LinkEnd, Move, Priority, Region, Registration, Response, Role, STAGING_BYTES,
-    Sharing, Span, TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
+    LinkBandwidth, LinkEnd, Move, Priority, Region, Registration, Response, Role, Rounds,
+    STAGING_BYTES, Sharing, Span, TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
 };
 
 pub(super) use super::exposures::Exposing;
@@ -514,8 +514,15 @@ impl Server {
                     return Ok(Handling::Wait);
                 }
                 let owner = Owner::Client(id);
-                let task =
-                    self.submit_for(owner, &deployment, spans, *priority, Some(*update), None)?;
+                let task = self.submit_for(
+                    owner,
+                    &deployment,
+                    spans,
+                    &Rounds::default(),
+                    *priority,
+                    Some(*update),
+                    None,
+                )?;
                 Ok(Handling::Response(Response::Submitted { task }, Vec::new()))
             }
             Request::OpenSession { gpus } => {
@@ -1008,15 +1015,20 @@ impl Server {
             .collect()
     }
 
-    /// Check and forward a transfer of `owner`'s; returns its task.
+    /// Check and forward a transfer of `owner`'s, its spans copied in `rounds`; returns its task.
     /// `target`, for a derivation: the storage it fills, which no tensor lies in yet, as the
     /// region the spans' destinations name (each the derived key at its location), and its size;
     /// a span with any other destination is refused.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a task's owner, scope, spans, rounds, priority, update and target are each its own"
+    )]
     pub(super) fn submit_for(
         &mut self,
         owner: Owner,
         deployment: &str,
         spans: &[Span],
+        rounds: &Rounds,
         priority: Priority,
         update: Option<u64>,
         target: Option<(&Region, StorageId)>,
@@ -1027,6 +1039,9 @@ impl Server {
         if spans.is_empty() {
             return Err(invalid("a transfer copies at least one span"));
         }
+        rounds
+            .of(spans.len())
+            .map_err(|reason| invalid(&format!("a transfer's rounds: {reason}")))?;
 
         // Every span is checked before anything is given or forwarded, so
         // a refused task copies nothing.
@@ -1195,7 +1210,7 @@ impl Server {
             lost: None,
             touches,
         };
-        Ok(self.forward_task(transfer_server, task, moves))
+        Ok(self.forward_task(transfer_server, task, moves, rounds.clone()))
     }
 
     /// The storage a derivation fills, mapped writable for its copies: all of it, from its
@@ -1278,7 +1293,7 @@ impl Server {
             lost: None,
             touches,
         };
-        self.forward_task(transfer_server, task, moves);
+        self.forward_task(transfer_server, task, moves, Rounds::default());
         Ok(())
     }
 
@@ -1365,7 +1380,7 @@ impl Server {
             lost: None,
             touches,
         };
-        self.forward_task(transfer_server, task, moves);
+        self.forward_task(transfer_server, task, moves, Rounds::default());
     }
 
     /// The task timing a task's cost ended: its cost is the time since its hand-off, when it
@@ -1396,7 +1411,13 @@ impl Server {
 
     /// Numbers `task`, keeps it, and hands its moves to the Transfer Server, whose client is
     /// `transfer_server`, once the request being handled gets its response. Returns its number.
-    fn forward_task(&mut self, transfer_server: ClientId, task: Task, moves: Vec<Move>) -> u64 {
+    fn forward_task(
+        &mut self,
+        transfer_server: ClientId,
+        task: Task,
+        moves: Vec<Move>,
+        rounds: Rounds,
+    ) -> u64 {
         let number = self.transfers.next_task;
         self.transfers.next_task += 1;
         let priority = task.priority;
@@ -1414,6 +1435,7 @@ impl Server {
                 task: number,
                 priority,
                 moves,
+                rounds,
             },
             Vec::new(),
         ));
