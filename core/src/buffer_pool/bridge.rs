@@ -1294,6 +1294,49 @@ impl BufferPool {
         };
     }
 
+    /// Full P3 unit coverage (`free ∪ held == member`) isolated from the remaining conservation
+    /// obligations so its `regions_covered` witness search stays well within the default rlimit.
+    proof fn lemma_free_union_held_eq_member(&self)
+        requires
+            self.inv(),
+        ensures
+            self.spec_view().free.union(self.spec_view().held) =~= self.spec_view().member,
+    {
+        let s = self.spec_view();
+        lemma_pool_regions_sets(self.regions@);
+        lemma_blocks_units_contained_and_disjoint(self.blocks@, self.regions@);
+        assert forall|u: SpecUnit| s.member.contains(u) implies s.free.contains(u) || s.held.contains(u) by {
+            assert((u.0 as int) < self.regions@.len());
+            assert(self.regions@[u.0 as int].member_set().contains(u.1 as int));
+            if !s.free.contains(u) {
+                assert(!self.regions@[u.0 as int].free_set().contains(u.1 as int));
+                assert(!super::runs_hold_unit(Seq::empty(), u.0, u.1 as int));
+                let bid = choose|bid: int|
+                    0 <= bid < self.blocks@.len()
+                        && (#[trigger] self.blocks@[bid]).is_some()
+                        && super::runs_hold_unit(self.blocks@[bid].unwrap().runs@, u.0, u.1 as int);
+                let b = self.blocks@[bid].unwrap();
+                let k = choose|k: int|
+                    0 <= k < b.runs@.len()
+                        && (#[trigger] b.runs@[k]).region == u.0
+                        && b.runs@[k].unit_set().contains(u.1 as int);
+                assert forall|m: int| 0 <= m < b.runs@.len() implies
+                    (#[trigger] b.runs@[m]).end_spec() <= u32::MAX as int + 1
+                by {
+                    let rm = b.runs@[m];
+                    assert(rm.wf(
+                        rm.region,
+                        self.regions@[rm.region as int].span_spec().0,
+                        self.regions@[rm.region as int].span_spec().1,
+                    ));
+                };
+                lemma_runs_units_membership(b.runs@);
+                assert(spec_runs_units(b.runs@).contains(u));
+                Self::lemma_blocks_units_contains_block(self.blocks@, bid, u);
+            }
+        };
+    }
+
     /// Concrete-to-abstract invariant bridge: for every reachable [`BufferPool`] satisfying
     /// [`BufferPool::inv`], its [`BufferPool::spec_view`] obeys [`spec_kv_conserved`], full P3
     /// conservation ([`spec::spec_p3_conservation`]), exact P7 capacity identity
@@ -1314,40 +1357,7 @@ impl BufferPool {
         lemma_region_id_set_membership(self.regions@.len());
         lemma_pool_regions_sets(self.regions@);
         lemma_blocks_units_contained_and_disjoint(self.blocks@, self.regions@);
-
-        // Full P3 coverage (`free ∪ held == member`) from `regions_covered`.
-        assert(s.free.union(s.held) =~= s.member) by {
-            assert forall|u: SpecUnit| s.member.contains(u) implies s.free.contains(u) || s.held.contains(u) by {
-                assert((u.0 as int) < self.regions@.len());
-                assert(self.regions@[u.0 as int].member_set().contains(u.1 as int));
-                if !s.free.contains(u) {
-                    assert(!self.regions@[u.0 as int].free_set().contains(u.1 as int));
-                    assert(!super::runs_hold_unit(Seq::empty(), u.0, u.1 as int));
-                    let bid = choose|bid: int|
-                        0 <= bid < self.blocks@.len()
-                            && (#[trigger] self.blocks@[bid]).is_some()
-                            && super::runs_hold_unit(self.blocks@[bid].unwrap().runs@, u.0, u.1 as int);
-                    let b = self.blocks@[bid].unwrap();
-                    let k = choose|k: int|
-                        0 <= k < b.runs@.len()
-                            && (#[trigger] b.runs@[k]).region == u.0
-                            && b.runs@[k].unit_set().contains(u.1 as int);
-                    assert forall|m: int| 0 <= m < b.runs@.len() implies
-                        (#[trigger] b.runs@[m]).end_spec() <= u32::MAX as int + 1
-                    by {
-                        let rm = b.runs@[m];
-                        assert(rm.wf(
-                            rm.region,
-                            self.regions@[rm.region as int].span_spec().0,
-                            self.regions@[rm.region as int].span_spec().1,
-                        ));
-                    };
-                    lemma_runs_units_membership(b.runs@);
-                    assert(spec_runs_units(b.runs@).contains(u));
-                    Self::lemma_blocks_units_contains_block(self.blocks@, bid, u);
-                }
-            };
-        };
+        self.lemma_free_union_held_eq_member();
 
         assert forall|r: u8| #[trigger] s.region_cap.dom().contains(r) implies {
             &&& spec::spec_region_units(s.member, r).len() == s.region_cap[r]
