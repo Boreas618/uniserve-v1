@@ -200,6 +200,98 @@ pub(super) fn push_listing_entries(out: &mut Vec<u8>, keys: &[(Key, u8, u16, u8,
     }
 }
 
+pub(super) fn push_owner_runs(out: &mut Vec<u8>, runs: &[(u32, OwnerId, u8, u32, u32)])
+    ensures
+        final(out)@ =~= old(out)@ + spec_u32_to_le_bytes(runs@.len() as u32)
+            + spec_owner_runs_body(runs@),
+{
+    let ghost base = out@ + spec_u32_to_le_bytes(runs@.len() as u32);
+    push_u32_le(out, runs.len() as u32);
+    let mut i: usize = 0;
+    while i < runs.len()
+        invariant
+            i <= runs@.len(),
+            out@ =~= base + spec_owner_runs_body(runs@.subrange(0, i as int)),
+        decreases runs@.len() - i,
+    {
+        let ghost prev = runs@.subrange(0, i as int);
+        let ghost next = runs@.subrange(0, (i + 1) as int);
+        let (session, owner, class, at, count) = runs[i];
+        push_u32_le(out, session);
+        push_u64_le(out, owner.0);
+        out.push(class);
+        push_u32_le(out, at);
+        push_u32_le(out, count);
+        proof {
+            assert(next.drop_last() =~= prev);
+            assert(next.last() == runs@[i as int]);
+            assert(spec_owner_runs_body(next)
+                =~= spec_owner_runs_body(prev) + spec_encode_owner_run(runs@[i as int]));
+            assert((base + spec_owner_runs_body(prev)) + spec_encode_owner_run(runs@[i as int])
+                =~= base + spec_owner_runs_body(next));
+        }
+        i += 1;
+    }
+    proof {
+        assert(runs@.subrange(0, runs@.len() as int) =~= runs@);
+    }
+}
+
+pub(super) fn read_owner_runs(
+    reader: &mut Reader<'_>,
+) -> (res: Result<Vec<(u32, OwnerId, u8, u32, u32)>, WireError>)
+    requires
+        old(reader).wf(),
+    ensures
+        final(reader).wf(),
+        final(reader).buf == old(reader).buf,
+        match res {
+            Ok(rs) => {
+                &&& rs@.len() <= u32::MAX
+                &&& old(reader).rem() =~= spec_u32_to_le_bytes(rs@.len() as u32)
+                    + spec_owner_runs_body(rs@) + final(reader).rem()
+            }
+            Err(_) => true,
+        },
+{
+    let count = reader.length(21)?;
+    let ghost after_len = reader.rem();
+    let mut runs: Vec<(u32, OwnerId, u8, u32, u32)> = Vec::with_capacity(count);
+    let mut i: usize = 0;
+    while i < count
+        invariant
+            i <= count,
+            count <= u32::MAX,
+            reader.wf(),
+            reader.buf == old(reader).buf,
+            runs@.len() == i,
+            after_len =~= spec_owner_runs_body(runs@) + reader.rem(),
+        decreases count - i,
+    {
+        let session = reader.word()?;
+        let owner = OwnerId(reader.long()?);
+        let class = reader.byte()?;
+        let at = reader.word()?;
+        let held = reader.word()?;
+        let run = (session, owner, class, at, held);
+        let ghost prev = runs@;
+        runs.push(run);
+        proof {
+            assert(runs@.drop_last() =~= prev);
+            assert(runs@.last() == run);
+            assert(spec_owner_runs_body(runs@)
+                =~= spec_owner_runs_body(prev) + spec_encode_owner_run(run));
+            assert(after_len =~= spec_owner_runs_body(runs@) + reader.rem());
+        }
+        i += 1;
+    }
+    proof {
+        assert(old(reader).rem() =~= spec_u32_to_le_bytes(runs@.len() as u32)
+            + spec_owner_runs_body(runs@) + reader.rem());
+    }
+    Ok(runs)
+}
+
 pub(super) fn read_blocks(reader: &mut Reader<'_>) -> (res: Result<Vec<Vec<Page>>, WireError>)
     requires
         old(reader).wf(),
@@ -619,7 +711,11 @@ impl Request {
 
     pub(super) fn encode_part_d(&self, id: RequestId, record: &mut Vec<u8>)
         requires
-            matches!(*self, Self::Grow {.. } | Self::Reply {.. } | Self::Moved {.. } | Self::Instance | Self::Lease {.. }),
+            matches!(
+                *self,
+                Self::Grow {.. } | Self::Reply {.. } | Self::Moved {.. } | Self::Instance | Self::Lease {.. }
+                    | Self::Owners
+            ),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_request(id, *self),
     {
@@ -655,6 +751,9 @@ impl Request {
                 record.push(25);
                 push_u32_le(record, *arena);
             }
+            Self::Owners => {
+                record.push(26);
+            }
             _ => {}
         }
     }
@@ -683,9 +782,12 @@ impl Request {
             | Self::Resize {.. }
             | Self::Replicate {.. }
             | Self::Import {.. } => self.encode_part_c(id, record),
-            Self::Grow {.. } | Self::Reply {.. } | Self::Moved {.. } | Self::Instance | Self::Lease {.. } => {
-                self.encode_part_d(id, record)
-            }
+            Self::Grow {.. }
+            | Self::Reply {.. }
+            | Self::Moved {.. }
+            | Self::Instance
+            | Self::Lease {.. }
+            | Self::Owners => self.encode_part_d(id, record),
         }
     }
 
@@ -1474,7 +1576,7 @@ impl Request {
     ) -> (res: Result<DecodedRequest, WireError>)
         requires
             old(reader).wf(),
-            21 <= tag && tag <= 25,
+            21 <= tag && tag <= 26,
         ensures
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
@@ -1489,7 +1591,8 @@ impl Request {
             22 => Self::decode_answer(Ghost(id), reader),
             23 => Self::decode_moved(Ghost(id), reader),
             24 => Ok(DecodedRequest::Ready(Self::Instance)),
-            _ => Ok(DecodedRequest::Ready(Self::Lease { arena: reader.word()? })),
+            25 => Ok(DecodedRequest::Ready(Self::Lease { arena: reader.word()? })),
+            _ => Ok(DecodedRequest::Ready(Self::Owners)),
         }
     }
 
@@ -1511,7 +1614,7 @@ impl Request {
             Self::decode_tag_b(Ghost(id), tag, &mut reader)?
         } else if tag <= 20 {
             Self::decode_tag_c(Ghost(id), tag, &mut reader)?
-        } else if tag <= 25 {
+        } else if tag <= 26 {
             Self::decode_tag_d(Ghost(id), tag, &mut reader)?
         } else {
             return Err(wire_err_u8(

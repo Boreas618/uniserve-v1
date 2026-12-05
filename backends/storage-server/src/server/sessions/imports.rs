@@ -15,9 +15,11 @@
 //!   lender's host, whose Transfer Server WRITEs them into this host's units, which it reaches
 //!   at the address the connection leaves this host from.
 //!
-//! Every import ends its lend once its task's parts ended, whatever its result: a lend of this
-//! host by the pool ([`crate::buffer_pool::BufferPool::give_back`]) once the pool took the
-//! task's end, one of another host by the helper's return before it.
+//! Every import of a lend ends its lend once its task's parts ended, whatever its result: a lend
+//! of this host by the pool ([`crate::buffer_pool::BufferPool::give_back`]) once the pool took
+//! the task's end, one of another host by the helper's return before it. An import that reads a
+//! running owner of this host's shared blocks (`ImportWork::lent` false, an update's pre-copy)
+//! ends no lend.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -191,7 +193,10 @@ impl Sessions {
         let mut running = Running::new(session.clone(), task, Vec::new());
         running.import = Some(ImportClock::new());
         let lender = work.lender.clone();
-        if lender.endpoint.is_none() {
+        // A lend of this host ends once the task ended; an import that read a running owner's
+        // shared blocks (an update's pre-copy) ends no lend, and must not end the one that owner
+        // may stand in by then.
+        if lender.endpoint.is_none() && work.lent {
             running.lend = Some((lender.session, lender.owner));
         }
         self.running.insert(number, running);

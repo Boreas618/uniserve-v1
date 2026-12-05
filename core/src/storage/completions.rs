@@ -325,6 +325,11 @@ impl Completion {
             | Self::Shortage {.. }
             | Self::Returned {.. } => self.encode_part_d(id, record),
             Self::Fixed {.. } => self.encode_fixed(id, record),
+            Self::Owners { runs } => {
+                push_u64_le(record, id.0);
+                record.push(28);
+                push_owner_runs(record, runs.as_slice());
+            }
         }
     }
 
@@ -815,6 +820,14 @@ impl Completion {
             Self::decode_tag_c(Ghost(id), tag, &mut reader)?
         } else if tag <= 27 {
             Self::decode_tag_d(Ghost(id), tag, &mut reader)?
+        } else if tag == 28 {
+            let ghost rem = reader.rem();
+            let runs = read_owner_runs(&mut reader)?;
+            proof {
+                assert(spec_u64_to_le_bytes(id.0) + seq![tag] + rem
+                    =~= spec_encode_completion(id, Self::Owners { runs }) + reader.rem());
+            }
+            Self::Owners { runs }
         } else if tag == 30 {
             Self::decode_fixed(Ghost(id), &mut reader)?
         } else {

@@ -173,6 +173,7 @@ mod tests {
                 after: after.clone(),
             },
             Request::Instance,
+            Request::Owners,
             Request::Pin {
                 owner: OwnerId(1),
                 class: 0,
@@ -377,6 +378,10 @@ mod tests {
                 owner: Some(OwnerId(3)),
             },
             Completion::Returned { owner: OwnerId(3) },
+            Completion::Owners {
+                runs: vec![(2, OwnerId(5), 0, 0, 12), (2, OwnerId(5), 1, 4, 8)],
+            },
+            Completion::Owners { runs: Vec::new() },
         ];
 
         for completion in &completions {

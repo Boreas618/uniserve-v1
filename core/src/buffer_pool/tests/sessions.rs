@@ -1308,7 +1308,8 @@ fn a_session_of_another_encoding_neither_lists_nor_pins_a_block_written_in_the_s
         panic!("a list responds with the listing")
     };
     assert!(
-        keys.iter().all(|listed| listed.0 != key(7) || listed.4 == 0),
+        keys.iter()
+            .all(|listed| listed.0 != key(7) || listed.4 == 0),
         "the target's group is listed as holding a block of another encoding: {keys:?}"
     );
 
