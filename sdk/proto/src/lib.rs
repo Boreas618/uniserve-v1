@@ -560,6 +560,13 @@ pub const LIFELINE_OPTION: &str = "--lifeline";
 /// process's [`config::EngineArgs`] (JSON). The process reads it whole as it starts.
 pub const LAUNCH_OPTION: &str = "--launch";
 
+/// The worker group of the Storage Server scope under which an engine's shadow sandbox publishes
+/// its baseline on a host, for the epoch that succeeds the engine's: the scope's rank is the
+/// first rank the epoch places on the host. A claim of the epoch names it beside its ranks'
+/// scopes, so the baseline is retained as long as the epoch is on the host. A `.` keeps it apart
+/// from every worker group's identity (`config::WorkerGroupId`).
+pub const SHADOW_BASELINE_GROUP: &str = "shadow.baseline";
+
 /// The build this crate is compiled in: the package version, then `+` and a
 /// digest of the workspace sources every artifact of the build is compiled
 /// from, as a daemon's registration states it.

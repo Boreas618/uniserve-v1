@@ -103,8 +103,9 @@ pub type Start = Box<dyn FnOnce(&EngineArgs) -> Result<Engine> + Send>;
 enum Completed {
     Started(Box<Result<Engine>>),
     /// The shadow sandbox the start began holds its baseline, or failed to
-    /// ([`shadow::ShadowSandbox::baseline_ready`]).
-    Shadowed(Result<()>),
+    /// ([`shadow::ShadowSandbox::baseline_ready`]); an epoch update's target's sandbox has also
+    /// compared it with its predecessor's ([`shadow::ShadowSandbox::succeed`]).
+    Shadowed(Result<Option<shadow::Succession>>),
     Suspended(std::result::Result<(), crate::worker::Error>),
     /// The start that parks for its promotion was readied before it reports `Parked`
     /// ([`epoch::ready_promotion`]), or failed to be.
@@ -1217,6 +1218,10 @@ pub(crate) struct MainProcess {
     /// Whether the leader holds the shadow sandbox ended while an epoch update prepares
     /// (`HoldShadow`): no sandbox starts until the hold is released.
     shadow_held: bool,
+    /// What an epoch update's target could not compare with the epoch it succeeds, with the
+    /// reason, which its `Parked` report states (`shadowed`); empty once its sandbox judged it,
+    /// and for any other start.
+    succession_uncompared: Vec<String>,
     /// Cached end-sorted span snapshots so multi-page `ReadSpans` queries do not re-read rings or
     /// chase newly appended spans on every page.
     span_pager: Arc<std::sync::Mutex<service::span::Pager>>,
@@ -1373,6 +1378,7 @@ impl MainProcess {
             storage: None,
             shadow: None,
             shadow_held: false,
+            succession_uncompared: Vec::new(),
             span_pager: Arc::new(std::sync::Mutex::new(service::span::Pager::new())),
             ending: None,
             terminated: false,
@@ -3008,39 +3014,141 @@ impl MainProcess {
         if !suspends {
             self.spawn_shadow();
         }
+        // An epoch update's target compares its baseline with the one its predecessor's sandbox
+        // published, and that comparison is the update's verdict. Its scheduler node judges it,
+        // over every rank; a peer's ranks are its sandbox's members.
+        let predecessor = ranks::beside(&self.launch);
+        let config = &self.launch.engine_config;
+        let bounds = (config.worker.shadow, config.worker.compare_timeout);
         if let Some(sandbox) = self.shadow.clone() {
             return self.serial(Box::new(move || {
-                Completed::Shadowed(sandbox.baseline_ready())
+                let succeeded = sandbox
+                    .baseline_ready()
+                    .context("the shadow sandbox holds no baseline")
+                    .and_then(|()| {
+                        predecessor
+                            .map(|predecessor| sandbox.succeed(predecessor, bounds))
+                            .transpose()
+                    });
+                Completed::Shadowed(succeeded)
             }));
+        }
+        if let Some(predecessor) = predecessor
+            && self
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.upstream.is_none())
+        {
+            self.succession_uncompared = vec![format!(
+                "epoch {predecessor}: the engine runs no shadow sandbox to compare with it in"
+            )];
         }
         self.start_ended();
     }
 
-    /// The sandbox the start began holds its baseline, or failed. An epoch update's target that
-    /// holds none fails its start: it would serve with nothing to verify its generation updates
-    /// against, and its probe suite did not compute, so the update is abandoned and its
-    /// predecessor serves on, the failure naming the sandbox's. Any other start serves without a
-    /// baseline, and the next update starts another sandbox
+    /// The sandbox the start began holds its baseline, or failed; an epoch update's target's
+    /// compared it with its predecessor's. A target whose sandbox holds no baseline, failed to
+    /// compare, or refused the comparison fails its start: the update is abandoned and its
+    /// predecessor serves on, the failure naming the sandbox's reason. A target whose suite could
+    /// not be compared (another checkpoint, tokenizer or probe suite, or no baseline of its
+    /// predecessor) parks with the reason as its `uncompared`. Any other start serves without a
+    /// baseline when its sandbox holds none, and the next update starts another sandbox
     /// ([`shadow::ShadowSandbox::verify`]).
-    fn shadowed(&mut self, shadowed: Result<()>) {
-        if let Err(error) = shadowed {
-            if ranks::beside(&self.launch).is_some() && self.lifecycle == Lifecycle::Starting {
+    fn shadowed(&mut self, shadowed: Result<Option<shadow::Succession>>) {
+        let target = ranks::beside(&self.launch).filter(|_| self.lifecycle == Lifecycle::Starting);
+        match (shadowed, target) {
+            (Err(error), Some(predecessor)) => {
                 let reason = format!(
-                    "the shadow sandbox holds no baseline at the epoch update target's start: \
-                     {error:#}"
+                    "the epoch update target's shadow sandbox did not judge it against epoch \
+                     {predecessor}: {error:#}"
                 );
                 return self.fail(
                     reason.clone(),
                     lifecycle::fault(proto::process::FaultKind::Start, reason, None),
                 );
             }
-            tracing::warn!(
+            (Err(error), None) => tracing::warn!(
                 error = %format!("{error:#}"),
                 "the shadow sandbox holds no baseline at the engine's start"
-            );
+            ),
+            (Ok(Some(succession)), Some(predecessor)) => {
+                if let Err(reason) = self.succeeded(predecessor, succession) {
+                    return self.fail(
+                        reason.clone(),
+                        lifecycle::fault(proto::process::FaultKind::Start, reason, None),
+                    );
+                }
+            }
+            (Ok(_), _) => {}
         }
         if self.lifecycle == Lifecycle::Starting {
             self.start_ended();
+        }
+    }
+
+    /// States how an epoch update's target compared with its predecessor, the epoch
+    /// `predecessor` (the verdict line), and keeps what went uncompared for its `Parked` report.
+    ///
+    /// # Errors
+    ///
+    /// The reason of a refused comparison, naming the bounds it failed and the probe step that
+    /// differed most: the target fails its start.
+    fn succeeded(
+        &mut self,
+        predecessor: u64,
+        succession: shadow::Succession,
+    ) -> std::result::Result<(), String> {
+        let (metrics, verdict) = match succession {
+            shadow::Succession::Uncompared(reason) => {
+                tracing::warn!(
+                    predecessor,
+                    reason,
+                    "the shadow sandbox did not compare the epoch update's target with its \
+                     predecessor"
+                );
+                self.succession_uncompared = vec![format!("epoch {predecessor}: {reason}")];
+                return Ok(());
+            }
+            shadow::Succession::Judged { metrics, verdict } => (metrics, verdict),
+        };
+        let (worst_step, step_difference) = metrics
+            .worst_step
+            .as_ref()
+            .map_or(("", 0.0), |(_, label, difference)| {
+                (label.as_str(), *difference)
+            });
+        tracing::info!(
+            predecessor,
+            verdict = ?verdict,
+            l_inf = metrics.l_inf,
+            js_mean = metrics.js_mean,
+            js_max = metrics.js_max,
+            l1_mean = metrics.l1_mean,
+            top1_dlogp_p50 = metrics.top1_dlogp_p50,
+            top1_dlogp_p95 = metrics.top1_dlogp_p95,
+            top1_dlogp_max = metrics.top1_dlogp_max,
+            near_tie_pass = metrics.near_tie_pass,
+            rows = metrics.rows,
+            flips = metrics.flips,
+            draft_mismatches = metrics.draft_mismatches,
+            diverged_rows = metrics.diverged_rows,
+            worst_step,
+            step_difference,
+            "the shadow sandbox judged the epoch update's target against its predecessor"
+        );
+        match verdict {
+            shadow::Verdict::Refused(reason) => Err(format!(
+                "the shadow sandbox refused the epoch update's target against epoch \
+                 {predecessor}: {reason}; probe step {worst_step} differed most, by \
+                 {step_difference} (l_inf={}, js_max={}, l1_mean={}, top1_dlogp_p95={}, \
+                 near_tie_pass={})",
+                metrics.l_inf,
+                metrics.js_max,
+                metrics.l1_mean,
+                metrics.top1_dlogp_p95,
+                metrics.near_tie_pass
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -3107,10 +3215,12 @@ impl MainProcess {
             .engine
             .as_ref()
             .and_then(|engine| engine.shares_regions);
+        let uncompared = std::mem::take(&mut self.succession_uncompared);
         self.report(lifecycle::parked(
             self.launch.engine,
             self.generation,
             shares,
+            uncompared,
         ));
     }
 

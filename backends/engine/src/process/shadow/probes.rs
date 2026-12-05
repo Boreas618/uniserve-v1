@@ -9,6 +9,8 @@ use std::path::Path;
 
 use anyhow::Result;
 use hlse::sampling::parameters::PARAMETER_COLUMNS;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId};
 
 use crate::batch::philox::DrawAddress;
@@ -93,7 +95,7 @@ const PASSAGE_VOCABULARY: u32 = 1024;
 /// model agrees with, so where a candidate chose otherwise at a near tie of a verification its
 /// slot continues from another length than the baseline's, and its later rows compare with none
 /// of the baseline's ([`super::judge::ProbeMetrics::diverged_rows`]).
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct StepOutputs {
     pub(super) rows: usize,
     pub(super) chosen: Vec<u32>,
@@ -103,7 +105,7 @@ pub(super) struct StepOutputs {
 }
 
 /// A rank's outputs of every step of the probe suite.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct SuiteOutputs {
     pub(super) steps: Vec<StepOutputs>,
 }
@@ -148,6 +150,28 @@ pub(super) enum ProbeText {
 }
 
 impl ProbeText {
+    /// The digest of the suite's prompt tokens: the passages as the checkpoint's tokenizer
+    /// encodes them, or the formula's vocabulary. Another tokenizer (or none) changes it.
+    pub(super) fn digest(&self) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        match self {
+            Self::Passages(passages) => {
+                digest.update([0]);
+                for passage in passages {
+                    digest.update((passage.len() as u64).to_le_bytes());
+                    for token in passage {
+                        digest.update(token.to_le_bytes());
+                    }
+                }
+            }
+            Self::Formula { vocabulary } => {
+                digest.update([1]);
+                digest.update(vocabulary.to_le_bytes());
+            }
+        }
+        digest.finalize().into()
+    }
+
     /// The token slot `slot` reads at `position` of its prompt: slot `s` reads passage
     /// `(s − 1) mod n` and then the others in turn, cycling, so the slots' prompts differ and any
     /// prompt length is covered.
@@ -260,6 +284,40 @@ impl ProbePlan {
     /// ([`StepOutputs::futures`]).
     pub(super) fn speculates(&self) -> bool {
         self.buckets.iter().any(|bucket| bucket.stride() > 1)
+    }
+
+    /// The digest of what the suite's logits rows are of: each step's name, the token ids its
+    /// rows read with their slots and positions, which rows compute logits, and whether the
+    /// suite verifies drafts. Two deployments whose suites share it compute their logits rows of
+    /// the same inputs, row for row, whatever their buckets, page size or capacity, so one's
+    /// baseline is compared with the other's (an epoch update's, `super::published`).
+    pub(super) fn digest(&self) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update([u8::from(self.speculates())]);
+        for step in &self.steps {
+            let rows = &step.columns.rows;
+            // Each field is length-prefixed, so no two suites hash the same bytes.
+            let mut field = |bytes: &[u8]| {
+                digest.update((bytes.len() as u64).to_le_bytes());
+                digest.update(bytes);
+            };
+            field(step.label.as_bytes());
+            for column in [
+                &step.columns.input_ids,
+                &step.columns.slots,
+                &rows.positions,
+                &rows.seq_lens,
+                &rows.query_offsets,
+                &rows.logits_rows,
+            ] {
+                let bytes: Vec<u8> = column
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect();
+                field(&bytes);
+            }
+        }
+        digest.finalize().into()
     }
 }
 

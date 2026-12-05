@@ -74,6 +74,7 @@ mod judge;
 mod member;
 mod probes;
 mod progress;
+mod published;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -207,6 +208,12 @@ enum ShadowRequest {
     },
     /// Drop the candidate `generation`.
     Discard { generation: u64 },
+    /// Compare the baseline with the one the engine of the epoch `predecessor` published, which
+    /// this engine succeeds, under `bounds` ([`ShadowFrame::Succeeded`]).
+    Succeed {
+        predecessor: u64,
+        bounds: ShadowBounds,
+    },
     /// Answer where every rank stands now ([`ShadowFrame::Diagnosis`]): the sandbox's reader
     /// thread answers it whatever the ranks compute, so the engine asks before it kills a
     /// sandbox that sent no frame within a bound.
@@ -229,6 +236,8 @@ enum ShadowFrame {
     Executing,
     /// The candidate's outcome.
     Verified(Box<VerifyOutcome>),
+    /// The comparison with the predecessor epoch's baseline ended.
+    Succeeded(Box<Succession>),
     /// A commit or a discard ended.
     Ack,
     /// A request failed: `poisoned` when the sandbox's device context may be faulted, after
@@ -267,6 +276,22 @@ pub(crate) struct VerifyOutcome {
     /// included: none for a candidate of the serving modules with other kernel sources, which
     /// replaces modules in the serving model.
     pub(crate) opens: u64,
+}
+
+/// How an epoch update's target compares with the epoch it succeeds ([`ShadowSandbox::succeed`]):
+/// the target's probe suite, forced onto the predecessor's choices, judged against the baseline
+/// the predecessor's sandbox published, or why the two suites are not compared.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum Succession {
+    /// The suites compared: the metrics over every rank that computes logits, and the verdict
+    /// under the engine's bounds.
+    Judged {
+        metrics: ProbeMetrics,
+        verdict: Verdict,
+    },
+    /// Why the suites were not compared: another checkpoint, tokenizer or probe suite, or no
+    /// baseline of the predecessor on a host of the target's.
+    Uncompared(String),
 }
 
 /// The sandbox's process as the engine holds it.
@@ -935,6 +960,60 @@ impl ShadowSandbox {
             self.replace(slot, generation, error);
         }
         verified
+    }
+
+    /// Compares the sandbox's baseline with the one the engine of epoch `predecessor` published,
+    /// which this engine succeeds, under `bounds`: the sandbox reads the predecessor's baseline
+    /// on its hosts, runs its suite once more forced onto the predecessor's choices, and judges
+    /// it as it judges a candidate generation (`published`). The suite's forwards end within
+    /// `forward_timeout`.
+    ///
+    /// # Errors
+    ///
+    /// A sandbox that holds no baseline, fails or misses its bound, which is killed and replaced
+    /// in the background.
+    pub(crate) fn succeed(
+        self: &Arc<Self>,
+        predecessor: u64,
+        (bounds, forward_timeout): (ShadowBounds, Duration),
+    ) -> Result<Succession> {
+        // Reading the predecessor's baseline from the Storage Server comes before the forwards.
+        let bound = forward_timeout.max(MIN_FORWARD_TIMEOUT) + REPLY_TIMEOUT;
+        let mut slot = self.ready()?;
+        let succeeded = (|| -> Result<Succession> {
+            let Slot::Ready(child) = &mut *slot else {
+                bail!("the shadow sandbox is not running");
+            };
+            let request = ShadowRequest::Succeed {
+                predecessor,
+                bounds,
+            };
+            write_frame(&mut child.ipc, &request).with_context(|| {
+                format!(
+                    "asking the shadow sandbox to compare with epoch {predecessor}{}",
+                    child.stderr_tail()
+                )
+            })?;
+            let answer = read_frame_within(&mut child.ipc, bound).map_err(|error| {
+                anyhow!(
+                    "the shadow sandbox's comparison with epoch {predecessor} did not end:                      {error:#}{}{}",
+                    child.diagnosis(&error),
+                    child.stderr_tail()
+                )
+            })?;
+            match answer {
+                ShadowFrame::Succeeded(succession) => Ok(*succession),
+                ShadowFrame::Failed { reason, .. } => Err(anyhow!(
+                    "the shadow sandbox failed to compare with epoch {predecessor}: {reason}{}",
+                    child.stderr_tail()
+                )),
+                other => bail!("the shadow sandbox answered a comparison with {other:?}"),
+            }
+        })();
+        if let Err(error) = &succeeded {
+            self.replace(slot, 0, error);
+        }
+        succeeded
     }
 
     /// Makes the candidate `generation` of graph options `options`, which committed, the

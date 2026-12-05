@@ -1563,7 +1563,9 @@ fn a_verification_after_a_commit_is_judged_against_the_committed_generation() {
                     write_frame(&mut sandbox_end, &ShadowFrame::Verified(Box::new(outcome)))
                         .unwrap();
                 }
-                Ok(ShadowRequest::Shutdown) | Err(_) => return judged,
+                Ok(ShadowRequest::Succeed { .. } | ShadowRequest::Shutdown) | Err(_) => {
+                    return judged;
+                }
             }
         }
     });
@@ -1962,4 +1964,105 @@ fn an_update_whose_sandbox_across_hosts_does_not_start_is_refused() {
     let checked = unsafe { libc::kill(pid, 0) };
     assert_eq!(checked, -1, "the leader is not reaped");
     sandbox.close();
+}
+
+/// A suite of `value` in every logit of its one step, as a rank's baseline.
+fn constant_suite(value: f32) -> SuiteOutputs {
+    SuiteOutputs {
+        steps: vec![StepOutputs {
+            rows: 1,
+            chosen: vec![0],
+            logits: vec![value; 4],
+            ..StepOutputs::default()
+        }],
+    }
+}
+
+/// The epoch that succeeds an engine's finds, on the host's Storage Server, the baseline the
+/// engine's sandbox published last (a commit's replaces its start's), after the predecessor
+/// epoch was published and its sandbox gone; an epoch that published none has none.
+#[test]
+fn a_successor_reads_the_latest_baseline_its_predecessor_published() {
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use super::published::{Identity, Publisher};
+
+    let server = StorageServer::start();
+    let mut daemon = storage::ClaimClient::connect(&server.socket, DEPLOYMENT).unwrap();
+    let scopes = vec![storage::Scope {
+        deployment: DEPLOYMENT.into(),
+        group: proto::SHADOW_BASELINE_GROUP.into(),
+        rank: 0,
+    }];
+    let launch = |epoch: u64, claim: storage::Claim| StorageLaunch {
+        socket: server.socket.to_string_lossy().into_owned(),
+        deployment: DEPLOYMENT.into(),
+        claim: claim.0,
+        tcp: None,
+        peers: Vec::new(),
+        epoch,
+        standby: false,
+        standby_storage: Default::default(),
+    };
+    let identity = Identity {
+        checkpoint: "/checkpoints/model".into(),
+        tokens: [1; 32],
+        suite: [2; 32],
+    };
+
+    let first = daemon
+        .claim(Claimant::Head, 1, scopes.clone(), Vec::new())
+        .unwrap();
+    let mut predecessor = Publisher::new(launch(1, first), 0);
+    predecessor
+        .publish(&identity, &constant_suite(1.0))
+        .unwrap();
+    predecessor
+        .publish(&identity, &constant_suite(2.0))
+        .unwrap();
+    drop(predecessor);
+    daemon.publish(vec![1]).unwrap();
+
+    let second = daemon.claim(Claimant::Head, 2, scopes, Vec::new()).unwrap();
+    let mut successor = Publisher::new(launch(2, second), 0);
+    let read = successor
+        .read(1)
+        .unwrap()
+        .expect("the predecessor's baseline is on the host");
+    assert_eq!(read.identity, identity);
+    assert_eq!(read.outputs.steps[0].logits, vec![2.0; 4]);
+    assert!(successor.read(3).unwrap().is_none());
+}
+
+/// Suites compare only when their rows read the same inputs of the same checkpoint: another
+/// page size computes the same rows, while another checkpoint, another tokenizer's prompt tokens
+/// or another number of rows decoded together each state why the suites are not compared.
+#[test]
+fn a_suite_of_another_checkpoint_tokenizer_or_steps_is_not_compared() {
+    use super::published::Identity;
+
+    let identity = |checkpoint: &str, text: &ProbeText, (page, rows): (u32, u32)| Identity {
+        checkpoint: checkpoint.into(),
+        tokens: text.digest(),
+        suite: ProbePlan::build(&shape(4096, rows, 0), (page, text)).digest(),
+    };
+    let text = formula(129_280);
+    let ours = identity("/checkpoints/model", &text, (64, 2));
+
+    let paged = identity("/checkpoints/model", &text, (16, 2));
+    assert_eq!(ours.uncompared(&paged, 1), None);
+
+    let other = identity("/checkpoints/other", &text, (64, 2));
+    let reason = ours.uncompared(&other, 1).unwrap();
+    assert!(reason.contains("checkpoint changed"), "{reason}");
+
+    let tokenized = ProbeText::Passages(vec![vec![5, 6, 7, 8], vec![9, 10, 11]]);
+    let retokenized = identity("/checkpoints/model", &tokenized, (64, 2));
+    let reason = ours.uncompared(&retokenized, 1).unwrap();
+    assert!(reason.contains("tokenizer"), "{reason}");
+
+    let fewer_rows = identity("/checkpoints/model", &text, (64, 1));
+    let reason = ours.uncompared(&fewer_rows, 1).unwrap();
+    assert!(reason.contains("steps differ"), "{reason}");
 }

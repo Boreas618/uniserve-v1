@@ -1647,17 +1647,26 @@ pub(crate) struct HostRanks {
 /// group and its number in the deployment, its place among the ranks of the
 /// deployment's groups in their order
 /// ([`proto::config::WorkerGroupConfig::first_ranks`]), as the engine numbers
-/// its ranks. A rank's workers retain their tensors under this scope, and a
-/// claim of the epoch states the scopes it places on the node: one that leaves
-/// a scope out ends the epoch's retention of it.
+/// its ranks; then the scope the engine's shadow sandbox publishes its
+/// baseline under on the host ([`proto::SHADOW_BASELINE_GROUP`], numbered by
+/// the host's first rank). A rank's workers retain their tensors under its
+/// scope, and a claim of the epoch states the scopes it places on the node:
+/// one that leaves a scope out ends the epoch's retention of it.
 pub(crate) fn host_scopes(
     config: &proto::config::EngineConfig,
     host: &str,
 ) -> Vec<proto::process::Scope> {
-    host_ranks(config, host)
+    let mut scopes: Vec<proto::process::Scope> = host_ranks(config, host)
         .into_iter()
         .map(|(scope, _)| scope)
-        .collect()
+        .collect();
+    if let Some(first) = scopes.first().map(|scope| scope.rank) {
+        scopes.push(proto::process::Scope {
+            group: proto::SHADOW_BASELINE_GROUP.to_owned(),
+            rank: first,
+        });
+    }
+    scopes
 }
 
 /// The ranks of `config` on `host`, in the order of their numbers: each rank's
