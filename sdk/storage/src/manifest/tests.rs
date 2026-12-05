@@ -2597,6 +2597,25 @@ fn dense_rank(tp: u64, t: u64) -> Vec<Storage> {
     ]
 }
 
+/// What tensor-parallel rank `t` of `tp` holds of a mixture-of-experts layer whose checkpoint
+/// stacks its experts along the first dimension of one tensor: a field per expert, each the
+/// expert's rows split evenly, in one storage per expert.
+fn stacked_rank(tp: u64, t: u64) -> Vec<Storage> {
+    let (experts, rows, columns) = (32, 64, 16);
+    let share = rows / tp;
+    (0..experts)
+        .map(|expert| {
+            storage(vec![field(
+                "experts",
+                0,
+                &[experts, rows, columns],
+                vec![part(expert, 1), part(t * share, share), whole(columns)],
+                vec![1, 1, 1],
+            )])
+        })
+        .collect()
+}
+
 /// Every placement of `ranks` ranks on as many GPUs, as each rank's index of its GPU.
 fn permutations(ranks: usize) -> Vec<Vec<usize>> {
     if ranks == 0 {
@@ -2667,6 +2686,53 @@ fn a_change_of_tensor_degree_places_the_ranks_on_the_gpus_holding_their_rows() {
         assert_eq!(manifest.gpus, taken);
         assert_fields_equal(&request, &apply(&request, &manifest));
     }
+}
+
+/// The same change of tensor degree over a layer whose experts are stacked in one tensor, each
+/// side holding a field per expert of it: each target rank's experts are found on the GPU of
+/// the serving rank whose rows they split, every expert of them, and on no other.
+#[test]
+fn a_change_of_tensor_degree_over_stacked_experts_places_the_ranks_on_their_rows() {
+    let host: Vec<Gpu> = (0..4).map(gpu).collect();
+    let shuffled = [2, 0, 3, 1];
+    let bytes = |tp: u64| -> u64 {
+        stacked_rank(tp, 0)
+            .iter()
+            .flat_map(|storage| &storage.layout.fields)
+            .map(|field| field.shape.iter().product::<u64>() * field.element)
+            .sum()
+    };
+    let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
+        source: epoch(
+            (0..4)
+                .map(|rank| (Some(gpu(shuffled[rank])), stacked_rank(4, rank as u64)))
+                .collect(),
+        ),
+        target: epoch((0..4).map(|rank| (None, stacked_rank(8, rank))).collect()),
+        gpus: host.clone(),
+        links: links(4),
+    };
+
+    let costs = Manifest::costs(&request).unwrap();
+    // Target rank r splits the rows of serving rank r / 2, which lies on GPU shuffled[r / 2].
+    for (rank, local) in costs.local.iter().enumerate() {
+        let expected: Vec<u64> = (0..4)
+            .map(|gpu| {
+                if gpu == shuffled[rank / 2] {
+                    bytes(8)
+                } else {
+                    0
+                }
+            })
+            .collect();
+        assert_eq!(local, &expected, "target rank {rank}");
+    }
+    let placement = place(&costs).unwrap();
+    assert_eq!(costs.local_bytes(&placement), 2 * bytes(8));
+    let manifest = Manifest::compute(&request).unwrap();
+    assert_fields_equal(&request, &apply(&request, &manifest));
 }
 
 /// Costs that are no entry per rank and GPU, or that leave a rank no GPU, place nothing.

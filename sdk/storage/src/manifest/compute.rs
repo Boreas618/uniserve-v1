@@ -349,14 +349,11 @@ impl<'r> Context<'r> {
 
     /// The bytes of target rank `rank`'s regions that the source ranks on
     /// GPU `gpu` hold.
-    fn local_bytes(&self, rank: usize, gpu: Gpu) -> u64 {
+    fn local_bytes(&self, overlaps: &Overlaps<'_>, rank: usize, gpu: Gpu) -> u64 {
         let mut bytes = 0;
         for held in &self.request.target.ranks[rank].storages {
             for field in &held.layout.fields {
-                let Some(sources) = self.sources.get(field.tensor.as_str()) else {
-                    continue;
-                };
-                for source in sources {
+                for source in &overlaps.meeting(field) {
                     let rank = &self.request.source.ranks[source.rank as usize];
                     if !rank.storages[source.storage as usize]
                         .chunks
@@ -384,15 +381,12 @@ impl<'r> Context<'r> {
     /// link no bandwidth is measured for carries nothing a manifest can use and adds nothing.
     /// It is what placing the rank on `gpu` loads the links into `gpu` with, and the GPU
     /// assignment breaks ties of local bytes by it.
-    fn inbound_seconds(&self, rank: usize, gpu: Gpu) -> f64 {
+    fn inbound_seconds(&self, overlaps: &Overlaps<'_>, rank: usize, gpu: Gpu) -> f64 {
         let receiver = LinkEnd::Device { gpu };
         let mut loads: BTreeMap<LinkEnd, f64> = BTreeMap::new();
         for held in &self.request.target.ranks[rank].storages {
             for field in &held.layout.fields {
-                let Some(sources) = self.sources.get(field.tensor.as_str()) else {
-                    continue;
-                };
-                for source in sources {
+                for source in &overlaps.meeting(field) {
                     let source_rank = &self.request.source.ranks[source.rank as usize];
                     let storage = &source_rank.storages[source.storage as usize];
                     let other = self.field(Side::Source, *source);
@@ -425,6 +419,101 @@ impl<'r> Context<'r> {
         }
         loads.into_values().fold(0.0, f64::max)
     }
+}
+
+/// The source fields of each logical tensor ordered along the tensor's first dimension, so that
+/// a target field visits only the source fields whose first-dimension indices can meet its own
+/// ([`Context::costs`]). A checkpoint that stacks a layer's experts along a tensor's first
+/// dimension gives each side one field per expert and rank of that one tensor: visiting every
+/// source field of the tensor from every target field would be quadratic in the experts, for
+/// every rank and GPU the costs are computed over. A source field the index leaves out shares
+/// no element with the target field, so its costs are the same either way.
+struct Overlaps<'r> {
+    by_tensor: HashMap<&'r str, Ordered>,
+}
+
+/// One tensor's source fields: those with first-dimension indices, as `(first index, last
+/// index, position among the tensor's sources, field)` ordered by first index, the widest
+/// `last - first` among them, and the fields that hold no first-dimension index (a scalar),
+/// which every target field meets.
+struct Ordered {
+    fields: Vec<(u64, u64, usize, FieldRef)>,
+    widest: u64,
+    unordered: Vec<(usize, FieldRef)>,
+}
+
+impl<'r> Overlaps<'r> {
+    fn of(context: &Context<'r>) -> Self {
+        let by_tensor = context
+            .sources
+            .iter()
+            .map(|(tensor, sources)| {
+                let mut ordered = Ordered {
+                    fields: Vec::with_capacity(sources.len()),
+                    widest: 0,
+                    unordered: Vec::new(),
+                };
+                for (position, source) in sources.iter().enumerate() {
+                    match first_indices(&context.field(Side::Source, *source).logical) {
+                        Some((first, last)) => {
+                            ordered.widest = ordered.widest.max(last - first);
+                            ordered.fields.push((first, last, position, *source));
+                        }
+                        None => ordered.unordered.push((position, *source)),
+                    }
+                }
+                ordered
+                    .fields
+                    .sort_unstable_by_key(|entry| (entry.0, entry.2));
+                (*tensor, ordered)
+            })
+            .collect();
+        Self { by_tensor }
+    }
+
+    /// The source fields of `field`'s tensor whose first-dimension indices can meet `field`'s,
+    /// in the order the request states them, so sums over them add in one order.
+    fn meeting(&self, field: &Field) -> Vec<FieldRef> {
+        let Some(ordered) = self.by_tensor.get(field.tensor.as_str()) else {
+            return Vec::new();
+        };
+        let mut met: Vec<(usize, FieldRef)> = ordered.unordered.clone();
+        match first_indices(&field.logical) {
+            Some((first, last)) => {
+                // A source meets `first..=last` only if it begins at or before `last` and ends
+                // at or after `first`, so it begins no earlier than `first - widest`.
+                let low = ordered
+                    .fields
+                    .partition_point(|entry| entry.0.saturating_add(ordered.widest) < first);
+                let high = ordered.fields.partition_point(|entry| entry.0 <= last);
+                met.extend(
+                    ordered.fields[low..high.max(low)]
+                        .iter()
+                        .filter(|entry| entry.1 >= first)
+                        .map(|entry| (entry.2, entry.3)),
+                );
+            }
+            None => met.extend(ordered.fields.iter().map(|entry| (entry.2, entry.3))),
+        }
+        met.sort_unstable_by_key(|entry| entry.0);
+        met.into_iter().map(|(_, source)| source).collect()
+    }
+}
+
+/// The first and last first-dimension indices `logical` holds; `None` for a tensor of no
+/// dimension or one holding no index of its first.
+fn first_indices(logical: &Logical) -> Option<(u64, u64)> {
+    let segments = logical.segments.first()?;
+    let first = segments
+        .iter()
+        .filter(|segment| segment.span.count > 0)
+        .map(|segment| segment.span.start)
+        .min()?;
+    let last = segments
+        .iter()
+        .filter_map(|segment| segment.span.last())
+        .max()?;
+    Some((first, last))
 }
 
 /// The number of logical elements both parts hold.
@@ -597,6 +686,7 @@ pub(super) fn place(costs: &Costs) -> Result<Vec<usize>> {
 impl Context<'_> {
     /// Each target rank's local bytes and inbound link seconds on each of the request's GPUs.
     fn costs(&self) -> Costs {
+        let overlaps = Overlaps::of(self);
         let ranks = 0..self.request.target.ranks.len();
         let local = ranks
             .clone()
@@ -604,7 +694,7 @@ impl Context<'_> {
                 self.request
                     .gpus
                     .iter()
-                    .map(|gpu| self.local_bytes(rank, *gpu))
+                    .map(|gpu| self.local_bytes(&overlaps, rank, *gpu))
                     .collect()
             })
             .collect();
@@ -613,7 +703,7 @@ impl Context<'_> {
                 self.request
                     .gpus
                     .iter()
-                    .map(|gpu| self.inbound_seconds(rank, *gpu))
+                    .map(|gpu| self.inbound_seconds(&overlaps, rank, *gpu))
                     .collect()
             })
             .collect();
