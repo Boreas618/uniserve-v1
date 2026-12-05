@@ -28,7 +28,8 @@ fn meets_stop(stop: &Stop, count: usize, token: Token) -> bool {
         || (!stop.ignore_eos && stop.eos.contains(&token) && count >= stop.min_tokens as usize)
 }
 
-/// Checks Q1-Q5 on the state after one input, Q2 and Q5_EndsOnce against the state before it.
+/// Checks Q1-Q3 and Q5 on the state after one input, Q2 and Q5_EndsOnce against the state
+/// before it.
 fn check(m: &Requests, before: &Snapshot, ranks: &[u32], seeds: &[(u64, u64)]) {
     for (q, rec) in m.records().iter() {
         if rec.generated.len() != rec.origins.len() {
@@ -66,15 +67,8 @@ fn check(m: &Requests, before: &Snapshot, ranks: &[u32], seeds: &[(u64, u64)]) {
         }
     }
     for (q, exp_seed) in seeds {
-        if let Some(rec) = m.get(*q) {
-            if rec.state == RecordState::Running {
-                if rec.seed != *exp_seed {
-                    fail("Q4_ResumableAfterLoss", "running request lost its RNG seed");
-                }
-                if !m.engine_alive() && (rec.mounted || !rec.steps.is_empty()) {
-                    fail("Q4_ResumableAfterLoss", "volatile mount or step survived LoseEngine");
-                }
-            }
+        if m.get(*q).is_some_and(|rec| rec.seed != *exp_seed) {
+            fail("Q2_TokensAppendOnly", "a record's RNG seed changed after admission");
         }
     }
     for (_, rec) in m.records().iter() {
@@ -100,7 +94,8 @@ fn check(m: &Requests, before: &Snapshot, ranks: &[u32], seeds: &[(u64, u64)]) {
                 fail(prop, &err);
             }
         }
-        fail("Q4_ResumableAfterLoss", &err);
+        // The violations `check` names no property for are the step queue invariants.
+        fail("StepInv", &err);
     }
 }
 
@@ -111,7 +106,7 @@ struct Run {
 }
 
 impl Run {
-    /// Takes one input, checks Q1-Q5 and returns whether it was refused.
+    /// Takes one input, checks Q1-Q3 and Q5 and returns whether it was refused.
     fn take(&mut self, input: Input) -> bool {
         let before = snapshot(&self.m);
         self.m.take(input);
@@ -206,12 +201,10 @@ fn main() {
     run.accepted(Input::Lose { request: 2 });
     run.accepted(Input::Mount { request: 2 });
 
-    // DropSeedOnLoss, DropBlocksOnLoss, KeepStepOnLoss, TruncateTokensOnLoss: the engine is lost
-    // with a step of request 2 in flight.
+    // Request 2's steps are lost again with one rank finished, then it runs to its end.
     run.accepted(Input::Launch { request: 2, bound: 1 });
     run.accepted(Input::RankFinish { request: 2, rank: 0 });
-    run.accepted(Input::LoseEngine);
-    run.accepted(Input::RestartEngine);
+    run.accepted(Input::Lose { request: 2 });
     run.accepted(Input::Mount { request: 2 });
     run.accepted(Input::Launch { request: 2, bound: 1 });
     run.finish(2);

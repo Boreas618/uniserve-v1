@@ -46,9 +46,6 @@ where
 }
 
 fn assert_state_matches_tla(m: &Requests, st: &JVal, ids: &Ids, ctx: &str) {
-    assert_eq!(m.engine_alive(), st.get("engineAlive").as_bool(), "{ctx}: engine_alive");
-    assert_eq!(m.engine_gen(), st.get("engineGen").as_u64(), "{ctx}: engine_gen");
-    assert_eq!(m.loss_count(), st.get("lossCount").as_u64(), "{ctx}: loss_count");
     m.check().unwrap_or_else(|e| panic!("{ctx}: Requests::check failed: {e}"));
 
     for (q_str, &q_id) in &ids.reqs {
@@ -85,7 +82,6 @@ fn assert_state_matches_tla(m: &Requests, st: &JVal, ids: &Ids, ctx: &str) {
         let steps = st.get("steps").tla_fn_get(q_str).as_arr();
         assert_eq!(rec.steps.len(), steps.len(), "{ctx}: steps[{q_str}] length");
         for (k, (got, exp)) in rec.steps.iter().zip(steps).enumerate() {
-            assert_eq!(got.engine_gen, exp.get("gen").as_u64(), "{ctx}: steps[{q_str}][{k}].gen");
             assert_eq!(got.bound, exp.get("bound").as_usize(), "{ctx}: steps[{q_str}][{k}].bound");
             assert_eq!(got.context_committed, exp.get("ctxDone").as_bool(), "{ctx}: steps[{q_str}][{k}].ctxDone");
             assert_eq!(got.committed, exp.get("committed").as_usize(), "{ctx}: steps[{q_str}][{k}].committed");
@@ -93,15 +89,6 @@ fn assert_state_matches_tla(m: &Requests, st: &JVal, ids: &Ids, ctx: &str) {
             assert_eq!(got_ranks, ids.ranks(exp.get("ranks")), "{ctx}: steps[{q_str}][{k}].ranks");
         }
     }
-}
-
-/// The running requests of a state, in id order (`EngineLost`, `EngineRestarted`).
-fn running(st: &JVal, ids: &Ids) -> Vec<u64> {
-    ids.reqs
-        .iter()
-        .filter(|(q, _)| st.get("rstate").tla_fn_get(q).as_str() == "running")
-        .map(|(_, &id)| id)
-        .collect()
 }
 
 fn main() {
@@ -144,7 +131,6 @@ fn main() {
             let q_str = args.first().map(|a| a.as_str().to_owned()).unwrap_or_default();
             let q = ids.reqs.get(&q_str).copied().unwrap_or(0);
             let post = |var: &str| post_st.get(var).tla_fn_get(&q_str);
-            let after_loss = post_st.get("lossCount").as_u64() > 0;
 
             let expected_out: Vec<Output> = match act {
                 "Admit" => {
@@ -157,7 +143,7 @@ fn main() {
                 }
                 "Mount" => {
                     m.take(Input::Mount { request: q });
-                    vec![Output::Mounted { request: q, resume_pos: post("recPos").as_usize(), after_loss }]
+                    vec![Output::Mounted { request: q, resume_pos: post("recPos").as_usize() }]
                 }
                 "Mapped" => {
                     let prefix = args[1].as_usize();
@@ -167,7 +153,7 @@ fn main() {
                 "Launch" => {
                     let bound = args[1].as_usize();
                     m.take(Input::Launch { request: q, bound });
-                    vec![Output::Launched { request: q, engine_gen: post_st.get("engineGen").as_u64(), bound }]
+                    vec![Output::Launched { request: q, bound }]
                 }
                 "RankFinish" => {
                     let rank = ids.ranks[args[1].as_str()];
@@ -190,7 +176,7 @@ fn main() {
                     if tokens.is_empty() {
                         vec![Output::PosCommitted { request: q, pos }]
                     } else {
-                        vec![Output::TokensCommitted { request: q, tokens, pos, after_loss }]
+                        vec![Output::TokensCommitted { request: q, tokens, pos }]
                     }
                 }
                 "RecordStop" => {
@@ -200,13 +186,13 @@ fn main() {
                     let pos = post("recPos").as_usize();
                     m.take(Input::RecordCommitTokens { request: q, tokens, named_outputs: BTreeMap::new() });
                     vec![
-                        Output::TokensCommitted { request: q, tokens: kept, pos, after_loss },
-                        Output::Stopped { request: q, pos, after_loss },
+                        Output::TokensCommitted { request: q, tokens: kept, pos },
+                        Output::Stopped { request: q, pos },
                     ]
                 }
                 "RecordFinish" => {
                     m.take(Input::RecordFinish { request: q, named_outputs: BTreeMap::new() });
-                    vec![Output::Finished { request: q, pos: post("recPos").as_usize(), after_loss }]
+                    vec![Output::Finished { request: q, pos: post("recPos").as_usize() }]
                 }
                 "Discard" => {
                     m.take(Input::Discard { request: q });
@@ -225,17 +211,6 @@ fn main() {
                 "Lose" => {
                     m.take(Input::Lose { request: q });
                     vec![Output::Lost { request: q, pos: post("recPos").as_usize() }]
-                }
-                "LoseEngine" => {
-                    m.take(Input::LoseEngine);
-                    vec![Output::EngineLost { resumable: running(post_st, &ids) }]
-                }
-                "RestartEngine" => {
-                    m.take(Input::RestartEngine);
-                    vec![Output::EngineRestarted {
-                        engine_gen: post_st.get("engineGen").as_u64(),
-                        resumable: running(post_st, &ids),
-                    }]
                 }
                 other => panic!("{ctx}: unhandled Requests action {other:?}"),
             };

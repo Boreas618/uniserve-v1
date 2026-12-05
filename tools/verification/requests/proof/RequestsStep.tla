@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* Inductive step of Requests for every action of Next, plus assembly:     *)
 (*   THEOREM Invariant   == Spec => []IndInv                               *)
-(*   THEOREM Safe        == Spec => []Safety         (Q1, Q3, Q4, Q5)      *)
+(*   THEOREM Safe        == Spec => []Safety         (Q1, Q3, Q5)          *)
 (*   THEOREM AppendOnly  == Spec => Q2_TokensAppendOnly   (Q2)             *)
 (*   THEOREM EndsOnce    == Spec => Q5_EndsOnce           (Q5)             *)
 (***************************************************************************)
@@ -66,7 +66,6 @@ LEMMA HeadSum ==
 StepsOf(s) ==
     /\ \A i, j \in 1..Len(s) : i < j /\ s[j].ctxDone => s[i].ctxDone
     /\ \A i \in 1..Len(s) :
-          /\ s[i].gen = engineGen
           /\ s[i].bound >= 1
           /\ IF s[i].ctxDone
              THEN /\ s[i].ranks = Ranks
@@ -96,15 +95,13 @@ LEMMA TailInv ==
     <2> QED
       BY <1>1, <2>1 DEF StepsOf
   <1>3. \A i \in 1..Len(Tail(s)) :
-          /\ Tail(s)[i].gen = engineGen
           /\ Tail(s)[i].bound >= 1
           /\ IF Tail(s)[i].ctxDone
              THEN /\ Tail(s)[i].ranks = Ranks
                   /\ Tail(s)[i].committed \in 1..Tail(s)[i].bound
              ELSE Tail(s)[i].committed = 0
     <2> SUFFICES ASSUME NEW i \in 1..Len(Tail(s))
-                 PROVE  /\ Tail(s)[i].gen = engineGen
-                        /\ Tail(s)[i].bound >= 1
+                 PROVE  /\ Tail(s)[i].bound >= 1
                         /\ IF Tail(s)[i].ctxDone
                            THEN /\ Tail(s)[i].ranks = Ranks
                                 /\ Tail(s)[i].committed \in 1..Tail(s)[i].bound
@@ -121,7 +118,7 @@ LEMMA Stutter ==
   ASSUME IndInv, UNCHANGED vars
   PROVE  IndInv'
   BY DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, Q3_PositionCommitted,
-         Q4_ResumableAfterLoss, Q5_RunningMeetsNoStop, StepInv, RecordInv, TotalLen, vars
+         Q5_RunningMeetsNoStop, StepInv, RecordInv, TotalLen, vars
 
 (***************************************************************************)
 (* Admission, mounting and a cached prefix.                                *)
@@ -141,16 +138,14 @@ LEMMA StepAdmit ==
     BY DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, Admit
   <1>4. Q3_PositionCommitted'
     BY <1>1 DEF IndInv, TypeOK, Q3_PositionCommitted, RecordInv, StepInv, Admit, TotalLen, engineVars
-  <1>5. Q4_ResumableAfterLoss'
-    BY <1>1 DEF IndInv, TypeOK, Q4_ResumableAfterLoss, RecordInv, StepInv, Admit, TotalLen, engineVars
-  <1>6. StepInv'
+  <1>5. StepInv'
     BY <1>1 DEF IndInv, TypeOK, StepInv, Sizes, RecordInv, Admit, TotalLen, engineVars
-  <1>7. RecordInv'
+  <1>6. RecordInv'
     BY <1>1 DEF IndInv, TypeOK, RecordInv, Admit
-  <1>8. Q5_RunningMeetsNoStop'
+  <1>7. Q5_RunningMeetsNoStop'
     BY DEF IndInv, TypeOK, Q5_RunningMeetsNoStop, RecordInv, Admit
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF IndInv
 
 LEMMA StepMount ==
   ASSUME IndInv, NEW q \in Requests, Mount(q)
@@ -163,12 +158,10 @@ LEMMA StepMount ==
     BY DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, RecordInv, Q5_RunningMeetsNoStop, Mount, daemonVars
   <1>3. Q3_PositionCommitted'
     BY DEF IndInv, TypeOK, Q3_PositionCommitted, Mount, daemonVars, TotalLen
-  <1>4. Q4_ResumableAfterLoss'
-    BY DEF IndInv, TypeOK, Q4_ResumableAfterLoss, Mount, daemonVars, TotalLen
-  <1>5. StepInv'
+  <1>4. StepInv'
     BY <1>0 DEF IndInv, TypeOK, StepInv, Sizes, Mount, daemonVars, TotalLen
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF IndInv
+    BY <1>1, <1>2, <1>3, <1>4 DEF IndInv
 
 LEMMA StepMapped ==
   ASSUME IndInv, NEW q \in Requests, NEW n \in 1..(PromptLen[q] + MaxGen), Mapped(q, n)
@@ -184,12 +177,10 @@ LEMMA StepMapped ==
     BY DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, RecordInv, Q5_RunningMeetsNoStop, Mapped
   <1>4. Q3_PositionCommitted'
     BY <1>1 DEF IndInv, TypeOK, Q3_PositionCommitted, Mapped, TotalLen
-  <1>5. Q4_ResumableAfterLoss'
-    BY <1>1 DEF IndInv, TypeOK, Q4_ResumableAfterLoss, Mapped, TotalLen
-  <1>6. StepInv'
+  <1>5. StepInv'
     BY <1>0, <1>1 DEF IndInv, TypeOK, StepInv, Sizes, Mapped, TotalLen
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>5 DEF IndInv
 
 (***************************************************************************)
 (* Launch, rank completion and context commit.                             *)
@@ -198,7 +189,7 @@ LEMMA StepMapped ==
 LEMMA StepLaunch ==
   ASSUME IndInv, NEW q \in Requests, NEW b \in 1..MaxBound, Launch(q, b)
   PROVE  IndInv'
-  <1> DEFINE x == NewStep(engineGen, b)
+  <1> DEFINE x == NewStep(b)
              A == Append(steps[q], x)
   <1>0. /\ steps[q] \in Seq(StepRecs) /\ Len(steps[q]) \in Nat
         /\ CommittedSum(steps[q]) \in Nat
@@ -218,17 +209,16 @@ LEMMA StepLaunch ==
     <2> QED
       BY <1>0, <2>1, <2>2
   <1>a. /\ steps' = [steps EXCEPT ![q] = A]
-        /\ engineAlive /\ rstate[q] = "running" /\ mounted[q]
+        /\ rstate[q] = "running" /\ mounted[q]
         /\ Len(steps[q]) < MaxInFlight
-        /\ UNCHANGED <<daemonVars, engineAlive, engineGen, lossCount, mounted, ctxCommitted, preempts>>
+        /\ UNCHANGED <<daemonVars, lossCount, mounted, ctxCommitted, preempts>>
     BY DEF Launch
   <1> HIDE DEF Launch, A, x
   <1>4. TypeOK'
     BY <1>2, <1>a DEF IndInv, TypeOK, daemonVars
-  <1>5. Q1_TokenFromCompletedStep' /\ Q4_ResumableAfterLoss' /\ RecordInv'
-        /\ Q5_RunningMeetsNoStop'
-    BY <1>a DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, Q4_ResumableAfterLoss, RecordInv,
-           Q5_RunningMeetsNoStop, daemonVars, TotalLen
+  <1>5. Q1_TokenFromCompletedStep' /\ RecordInv' /\ Q5_RunningMeetsNoStop'
+    BY <1>a DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, RecordInv, Q5_RunningMeetsNoStop,
+           daemonVars, TotalLen
   <1>6. Q3_PositionCommitted'
     <2> SUFFICES ASSUME NEW r \in Requests, rstate'[r] # "new"
                  PROVE  /\ recPos'[r] <= durablePos'[r]
@@ -263,14 +253,13 @@ LEMMA StepLaunch ==
       BY <2>1, <2>2
   <1>7. StepInv'
     <2> SUFFICES ASSUME NEW r \in Requests
-                 PROVE  /\ (mounted'[r] => engineAlive' /\ rstate'[r] = "running")
+                 PROVE  /\ (mounted'[r] => rstate'[r] = "running")
                         /\ (~mounted'[r] => steps'[r] = <<>>)
                         /\ Len(steps'[r]) <= MaxInFlight
                         /\ (mounted'[r] => ctxCommitted'[r] = recPos'[r] + CommittedSum(steps'[r]))
                         /\ \A i, j \in 1..Len(steps'[r]) :
                                i < j /\ steps'[r][j].ctxDone => steps'[r][i].ctxDone
                         /\ \A i \in 1..Len(steps'[r]) :
-                              /\ steps'[r][i].gen = engineGen'
                               /\ steps'[r][i].bound >= 1
                               /\ IF steps'[r][i].ctxDone
                                  THEN /\ steps'[r][i].ranks = Ranks
@@ -285,7 +274,7 @@ LEMMA StepLaunch ==
       <3>2. \A i \in 1..Len(A) :
               A[i] = IF i = Len(steps[q]) + 1 THEN x ELSE steps[q][i]
         BY <1>0, <1>2
-      <3>3. x.gen = engineGen /\ x.bound >= 1 /\ ~x.ctxDone /\ x.committed = 0
+      <3>3. x.bound >= 1 /\ ~x.ctxDone /\ x.committed = 0
         BY DEF x, NewStep
       <3>4. StepsOf(A)
         <4>1. StepsOf(steps[q])
@@ -299,15 +288,13 @@ LEMMA StepLaunch ==
           <5> QED
             BY <1>2, <4>1, <5>1 DEF StepsOf
         <4>3. \A i \in 1..Len(A) :
-                /\ A[i].gen = engineGen
                 /\ A[i].bound >= 1
                 /\ IF A[i].ctxDone
                    THEN /\ A[i].ranks = Ranks
                         /\ A[i].committed \in 1..A[i].bound
                    ELSE A[i].committed = 0
           <5> SUFFICES ASSUME NEW i \in 1..Len(A)
-                       PROVE  /\ A[i].gen = engineGen
-                              /\ A[i].bound >= 1
+                       PROVE  /\ A[i].bound >= 1
                               /\ IF A[i].ctxDone
                                  THEN /\ A[i].ranks = Ranks
                                       /\ A[i].committed \in 1..A[i].bound
@@ -348,7 +335,7 @@ LEMMA StepRankFinish ==
   <1> DEFINE y == [steps[q][i] EXCEPT !.ranks = @ \cup {r}]
              U == [steps[q] EXCEPT ![i] = y]
   <1>2. y \in StepRecs /\ y.ctxDone = steps[q][i].ctxDone /\ y.committed = steps[q][i].committed
-        /\ y.gen = steps[q][i].gen /\ y.bound = steps[q][i].bound
+        /\ y.bound = steps[q][i].bound
     BY <1>0 DEF StepRecs
   <1>3. /\ U \in Seq(StepRecs) /\ Len(U) = Len(steps[q])
         /\ \A j \in 1..Len(steps[q]) : U[j] = IF j = i THEN y ELSE steps[q][j]
@@ -359,16 +346,15 @@ LEMMA StepRankFinish ==
     BY <1>0, <1>2, <1>3, SumExt
   <1>6. ~steps[q][i].ctxDone
     BY <1>1 DEF AwaitsRank
-  <1>a. /\ engineAlive /\ mounted[q]
-        /\ UNCHANGED <<daemonVars, engineAlive, engineGen, lossCount, mounted, ctxCommitted, preempts>>
+  <1>a. /\ mounted[q]
+        /\ UNCHANGED <<daemonVars, lossCount, mounted, ctxCommitted, preempts>>
     BY DEF RankFinish
   <1> HIDE DEF RankFinish, U, y
   <1>7. TypeOK'
     BY <1>3, <1>4, <1>a DEF IndInv, TypeOK, daemonVars
-  <1>8. Q1_TokenFromCompletedStep' /\ Q4_ResumableAfterLoss' /\ RecordInv'
-        /\ Q5_RunningMeetsNoStop'
-    BY <1>a DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, Q4_ResumableAfterLoss, RecordInv,
-           Q5_RunningMeetsNoStop, daemonVars, TotalLen
+  <1>8. Q1_TokenFromCompletedStep' /\ RecordInv' /\ Q5_RunningMeetsNoStop'
+    BY <1>a DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, RecordInv, Q5_RunningMeetsNoStop,
+           daemonVars, TotalLen
   <1>9. Q3_PositionCommitted'
     <2> SUFFICES ASSUME NEW p \in Requests, rstate'[p] # "new"
                  PROVE  /\ recPos'[p] <= durablePos'[p]
@@ -394,14 +380,13 @@ LEMMA StepRankFinish ==
       BY <2>1, <2>2
   <1>10. StepInv'
     <2> SUFFICES ASSUME NEW p \in Requests
-                 PROVE  /\ (mounted'[p] => engineAlive' /\ rstate'[p] = "running")
+                 PROVE  /\ (mounted'[p] => rstate'[p] = "running")
                         /\ (~mounted'[p] => steps'[p] = <<>>)
                         /\ Len(steps'[p]) <= MaxInFlight
                         /\ (mounted'[p] => ctxCommitted'[p] = recPos'[p] + CommittedSum(steps'[p]))
                         /\ \A a, c \in 1..Len(steps'[p]) :
                                a < c /\ steps'[p][c].ctxDone => steps'[p][a].ctxDone
                         /\ \A a \in 1..Len(steps'[p]) :
-                              /\ steps'[p][a].gen = engineGen'
                               /\ steps'[p][a].bound >= 1
                               /\ IF steps'[p][a].ctxDone
                                  THEN /\ steps'[p][a].ranks = Ranks
@@ -437,7 +422,7 @@ LEMMA StepContextCommit ==
   <1> DEFINE y == [steps[q][i] EXCEPT !.ctxDone = TRUE, !.committed = c]
              U == [steps[q] EXCEPT ![i] = y]
   <1>2. /\ y \in StepRecs /\ y.ctxDone /\ y.committed = c
-        /\ y.gen = steps[q][i].gen /\ y.bound = steps[q][i].bound /\ y.ranks = Ranks
+        /\ y.bound = steps[q][i].bound /\ y.ranks = Ranks
     BY <1>0, <1>1 DEF StepRecs
   <1>3. /\ U \in Seq(StepRecs) /\ Len(U) = Len(steps[q])
         /\ \A j \in 1..Len(steps[q]) : U[j] = IF j = i THEN y ELSE steps[q][j]
@@ -448,11 +433,11 @@ LEMMA StepContextCommit ==
     BY <1>0, <1>1 DEF IndInv, TypeOK, StepInv, Sizes
   <1>6. CommittedSum(U) = CommittedSum(steps[q]) + c
     BY <1>0, <1>2, <1>3, <1>5, SumUpdate
-  <1>a. /\ engineAlive /\ rstate[q] = "running" /\ mounted[q]
+  <1>a. /\ rstate[q] = "running" /\ mounted[q]
         /\ ctxCommitted' = [ctxCommitted EXCEPT ![q] = @ + c]
         /\ durablePos' = [durablePos EXCEPT ![q] = Max2(@, ctxCommitted[q] + c)]
         /\ UNCHANGED <<rstate, prompt, seed, stopOf, recTokens, recPos, tokenOrigin,
-                       engineAlive, engineGen, lossCount, mounted, preempts>>
+                       lossCount, mounted, preempts>>
     BY DEF ContextCommit
   <1>b. /\ ctxCommitted[q] = recPos[q] + CommittedSum(steps[q])
         /\ ctxCommitted[q] \in Nat /\ durablePos[q] \in Nat /\ recPos[q] \in Nat
@@ -466,9 +451,7 @@ LEMMA StepContextCommit ==
     BY <1>3, <1>4, <1>a, <1>b DEF IndInv, TypeOK
   <1>8. Q1_TokenFromCompletedStep' /\ RecordInv' /\ Q5_RunningMeetsNoStop'
     BY <1>a DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, RecordInv, Q5_RunningMeetsNoStop
-  <1>9. Q4_ResumableAfterLoss'
-    BY <1>a, <1>b DEF IndInv, TypeOK, Q4_ResumableAfterLoss, TotalLen
-  <1>10. Q3_PositionCommitted'
+  <1>9. Q3_PositionCommitted'
     <2> SUFFICES ASSUME NEW p \in Requests, rstate'[p] # "new"
                  PROVE  /\ recPos'[p] <= durablePos'[p]
                         /\ recPos'[p] <= TotalLen(p)'
@@ -497,16 +480,15 @@ LEMMA StepContextCommit ==
            TotalLen
     <2> QED
       BY <2>1, <2>2
-  <1>11. StepInv'
+  <1>10. StepInv'
     <2> SUFFICES ASSUME NEW p \in Requests
-                 PROVE  /\ (mounted'[p] => engineAlive' /\ rstate'[p] = "running")
+                 PROVE  /\ (mounted'[p] => rstate'[p] = "running")
                         /\ (~mounted'[p] => steps'[p] = <<>>)
                         /\ Len(steps'[p]) <= MaxInFlight
                         /\ (mounted'[p] => ctxCommitted'[p] = recPos'[p] + CommittedSum(steps'[p]))
                         /\ \A a, d \in 1..Len(steps'[p]) :
                                a < d /\ steps'[p][d].ctxDone => steps'[p][a].ctxDone
                         /\ \A a \in 1..Len(steps'[p]) :
-                              /\ steps'[p][a].gen = engineGen'
                               /\ steps'[p][a].bound >= 1
                               /\ IF steps'[p][a].ctxDone
                                  THEN /\ steps'[p][a].ranks = Ranks
@@ -531,15 +513,13 @@ LEMMA StepContextCommit ==
         <4> QED
           BY <4>1, <4>2, <4>3
       <3>3. \A a \in 1..Len(U) :
-              /\ U[a].gen = engineGen
               /\ U[a].bound >= 1
               /\ IF U[a].ctxDone
                  THEN /\ U[a].ranks = Ranks
                       /\ U[a].committed \in 1..U[a].bound
                  ELSE U[a].committed = 0
         <4> SUFFICES ASSUME NEW a \in 1..Len(U)
-                     PROVE  /\ U[a].gen = engineGen
-                            /\ U[a].bound >= 1
+                     PROVE  /\ U[a].bound >= 1
                             /\ IF U[a].ctxDone
                                THEN /\ U[a].ranks = Ranks
                                     /\ U[a].committed \in 1..U[a].bound
@@ -565,7 +545,7 @@ LEMMA StepContextCommit ==
     <2> QED
       BY <2>1, <2>2
   <1> QED
-    BY <1>7, <1>8, <1>9, <1>10, <1>11 DEF IndInv
+    BY <1>7, <1>8, <1>9, <1>10 DEF IndInv
 
 (***************************************************************************)
 (* Record commits: tokens, a stop, the final step.                         *)
@@ -650,14 +630,14 @@ LEMMA StepRecordCommitTokens ==
              T == recTokens[q] \o toks
              O == tokenOrigin[q] \o Origins(q, n)
              R == Tail(steps[q])
-  <1>a. /\ engineAlive /\ rstate[q] = "running" /\ mounted[q] /\ RecordReady(q)
+  <1>a. /\ rstate[q] = "running" /\ mounted[q] /\ RecordReady(q)
         /\ \A j \in 1..Len(toks) : ~Meets(q, toks, j)
         /\ recPos' = [recPos EXCEPT ![q] = NewRecPos(q)]
         /\ recTokens' = [recTokens EXCEPT ![q] = T]
         /\ tokenOrigin' = [tokenOrigin EXCEPT ![q] = O]
         /\ steps' = [steps EXCEPT ![q] = R]
         /\ UNCHANGED <<rstate, prompt, seed, stopOf, durablePos,
-                       engineAlive, engineGen, lossCount, mounted, ctxCommitted, preempts>>
+                       lossCount, mounted, ctxCommitted, preempts>>
     BY DEF RecordCommitTokens
   <1>f. /\ steps[q] # <<>> /\ s0.ctxDone /\ s0.ranks = Ranks /\ s0.committed \in Nat
         /\ NewRecPos(q) = recPos[q] + s0.committed
@@ -732,25 +712,18 @@ LEMMA StepRecordCommitTokens ==
       BY <1>a, <2>2 DEF IndInv, TypeOK, Q1_TokenFromCompletedStep
     <2> QED
       BY <2>1, <2>2
-  <1>3. Q3_PositionCommitted' /\ Q4_ResumableAfterLoss'
-    <2> SUFFICES ASSUME NEW p \in Requests
-                 PROVE  /\ rstate'[p] # "new" =>
-                              /\ recPos'[p] <= durablePos'[p]
-                              /\ recPos'[p] <= TotalLen(p)'
-                              /\ mounted'[p] =>
-                                     /\ recPos'[p] <= ctxCommitted'[p]
-                                     /\ ctxCommitted'[p] <= durablePos'[p]
-                                     /\ (steps'[p] = <<>> \/ ~Head(steps'[p]).ctxDone)
-                                            => recPos'[p] = ctxCommitted'[p]
-                        /\ rstate'[p] = "running" =>
-                              /\ Len(prompt'[p]) = PromptLen[p]
-                              /\ seed'[p] \in Seeds
-                              /\ recPos'[p] <= TotalLen(p)'
-                              /\ recPos'[p] <= durablePos'[p]
-                              /\ (~engineAlive' => ~mounted'[p] /\ steps'[p] = <<>>)
-      BY DEF Q3_PositionCommitted, Q4_ResumableAfterLoss
+  <1>3. Q3_PositionCommitted'
+    <2> SUFFICES ASSUME NEW p \in Requests, rstate'[p] # "new"
+                 PROVE  /\ recPos'[p] <= durablePos'[p]
+                        /\ recPos'[p] <= TotalLen(p)'
+                        /\ mounted'[p] =>
+                               /\ recPos'[p] <= ctxCommitted'[p]
+                               /\ ctxCommitted'[p] <= durablePos'[p]
+                               /\ (steps'[p] = <<>> \/ ~Head(steps'[p]).ctxDone)
+                                      => recPos'[p] = ctxCommitted'[p]
+      BY DEF Q3_PositionCommitted
     <2>1. CASE p # q
-      BY <1>a, <2>1 DEF IndInv, TypeOK, Q3_PositionCommitted, Q4_ResumableAfterLoss, TotalLen
+      BY <1>a, <2>1 DEF IndInv, TypeOK, Q3_PositionCommitted, TotalLen
     <2>2. CASE p = q
       <3>1. recPos'[q] = NewRecPos(q) /\ steps'[q] = R /\ TotalLen(q)' = Len(prompt[q]) + Len(T)
         BY <1>a DEF IndInv, TypeOK, TotalLen
@@ -768,19 +741,18 @@ LEMMA StepRecordCommitTokens ==
         <4> QED
           BY <1>f, <4>1, <4>2, <4>3, FifoZero
       <3> QED
-        BY <1>a, <1>f, <1>h, <2>2, <3>1, <3>2 DEF IndInv, TypeOK, Q4_ResumableAfterLoss, RecordInv
+        BY <1>a, <1>f, <1>h, <2>2, <3>1, <3>2 DEF IndInv, TypeOK, RecordInv
     <2> QED
       BY <2>1, <2>2
   <1>4. StepInv'
     <2> SUFFICES ASSUME NEW p \in Requests
-                 PROVE  /\ (mounted'[p] => engineAlive' /\ rstate'[p] = "running")
+                 PROVE  /\ (mounted'[p] => rstate'[p] = "running")
                         /\ (~mounted'[p] => steps'[p] = <<>>)
                         /\ Len(steps'[p]) <= MaxInFlight
                         /\ (mounted'[p] => ctxCommitted'[p] = recPos'[p] + CommittedSum(steps'[p]))
                         /\ \A a, d \in 1..Len(steps'[p]) :
                                a < d /\ steps'[p][d].ctxDone => steps'[p][a].ctxDone
                         /\ \A a \in 1..Len(steps'[p]) :
-                              /\ steps'[p][a].gen = engineGen'
                               /\ steps'[p][a].bound >= 1
                               /\ IF steps'[p][a].ctxDone
                                  THEN /\ steps'[p][a].ranks = Ranks
@@ -797,7 +769,6 @@ LEMMA StepRecordCommitTokens ==
       <3>2. \A a, d \in 1..Len(R) : a < d /\ R[d].ctxDone => R[a].ctxDone
         BY <3>0 DEF StepsOf
       <3>3. \A a \in 1..Len(R) :
-              /\ R[a].gen = engineGen
               /\ R[a].bound >= 1
               /\ IF R[a].ctxDone
                  THEN /\ R[a].ranks = Ranks
@@ -849,7 +820,7 @@ LEMMA StepRecordStop ==
   <1> DEFINE K == SubSeq(toks, 1, j)
              T == recTokens[q] \o K
              O == tokenOrigin[q] \o Origins(q, j)
-  <1>a. /\ engineAlive /\ rstate[q] = "running" /\ mounted[q] /\ RecordReady(q)
+  <1>a. /\ rstate[q] = "running" /\ mounted[q] /\ RecordReady(q)
         /\ recPos' = [recPos EXCEPT ![q] = TotalLen(q) + j - 1]
         /\ recTokens' = [recTokens EXCEPT ![q] = T]
         /\ tokenOrigin' = [tokenOrigin EXCEPT ![q] = O]
@@ -857,7 +828,7 @@ LEMMA StepRecordStop ==
         /\ mounted' = [mounted EXCEPT ![q] = FALSE]
         /\ ctxCommitted' = [ctxCommitted EXCEPT ![q] = 0]
         /\ steps' = [steps EXCEPT ![q] = <<>>]
-        /\ UNCHANGED <<prompt, seed, stopOf, durablePos, engineAlive, engineGen, lossCount, preempts>>
+        /\ UNCHANGED <<prompt, seed, stopOf, durablePos, lossCount, preempts>>
     BY DEF RecordStop
   <1>f. /\ Sampled(q) \in Nat /\ NewRecPos(q) \in Nat
         /\ (Sampled(q) > 0 => Sampled(q) = NewRecPos(q) - TotalLen(q) + 1)
@@ -929,14 +900,12 @@ LEMMA StepRecordStop ==
       BY <2>1, <2>2
   <1>3. Q3_PositionCommitted'
     BY <1>a, <1>h DEF IndInv, TypeOK, Q3_PositionCommitted, TotalLen
-  <1>4. Q4_ResumableAfterLoss'
-    BY <1>a DEF IndInv, TypeOK, Q4_ResumableAfterLoss, TotalLen
-  <1>5. StepInv'
+  <1>4. StepInv'
     BY <1>a, EmptySeq DEF IndInv, TypeOK, StepInv, Sizes
-  <1>6. RecordInv' /\ Q5_RunningMeetsNoStop'
+  <1>5. RecordInv' /\ Q5_RunningMeetsNoStop'
     BY <1>a DEF IndInv, TypeOK, RecordInv, Q5_RunningMeetsNoStop
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6 DEF IndInv
+    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF IndInv
 
 LEMMA StepRecordFinish ==
   ASSUME IndInv, NEW q \in Requests, RecordFinish(q)
@@ -953,15 +922,13 @@ LEMMA StepRecordFinish ==
     BY DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, RecordInv, Q5_RunningMeetsNoStop, RecordFinish
   <1>3. Q3_PositionCommitted'
     BY <1>f DEF IndInv, TypeOK, Q3_PositionCommitted, RecordFinish, TotalLen
-  <1>4. Q4_ResumableAfterLoss'
-    BY DEF IndInv, TypeOK, Q4_ResumableAfterLoss, RecordFinish, TotalLen
-  <1>5. StepInv'
+  <1>4. StepInv'
     BY EmptySeq DEF IndInv, TypeOK, StepInv, Sizes, RecordFinish
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF IndInv
+    BY <1>1, <1>2, <1>3, <1>4 DEF IndInv
 
 (***************************************************************************)
-(* Discard, forgetting, preemption, losses and recovery.                   *)
+(* Discard, forgetting, preemption and step losses.                        *)
 (***************************************************************************)
 
 LEMMA StepDiscard ==
@@ -975,12 +942,10 @@ LEMMA StepDiscard ==
     BY DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, RecordInv, Q5_RunningMeetsNoStop, Discard
   <1>3. Q3_PositionCommitted'
     BY DEF IndInv, TypeOK, Q3_PositionCommitted, Discard, TotalLen
-  <1>4. Q4_ResumableAfterLoss'
-    BY DEF IndInv, TypeOK, Q4_ResumableAfterLoss, Discard, TotalLen
-  <1>5. StepInv'
+  <1>4. StepInv'
     BY <1>0 DEF IndInv, TypeOK, StepInv, Sizes, Discard, TotalLen
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF IndInv
+    BY <1>1, <1>2, <1>3, <1>4 DEF IndInv
 
 LEMMA StepForget ==
   ASSUME IndInv, NEW q \in Requests, Forget(q)
@@ -994,12 +959,10 @@ LEMMA StepForget ==
     BY DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, RecordInv, Q5_RunningMeetsNoStop, Forget
   <1>3. Q3_PositionCommitted'
     BY DEF IndInv, TypeOK, Q3_PositionCommitted, Forget, TotalLen
-  <1>4. Q4_ResumableAfterLoss'
-    BY DEF IndInv, TypeOK, Q4_ResumableAfterLoss, Forget, TotalLen
-  <1>5. StepInv'
+  <1>4. StepInv'
     BY <1>0 DEF IndInv, TypeOK, StepInv, Sizes, Forget, TotalLen
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF IndInv
+    BY <1>1, <1>2, <1>3, <1>4 DEF IndInv
 
 LEMMA StepPreempt ==
   ASSUME IndInv, NEW q \in Requests, Preempt(q)
@@ -1010,12 +973,10 @@ LEMMA StepPreempt ==
     BY DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, RecordInv, Q5_RunningMeetsNoStop, Preempt
   <1>3. Q3_PositionCommitted'
     BY DEF IndInv, TypeOK, Q3_PositionCommitted, Preempt, TotalLen
-  <1>4. Q4_ResumableAfterLoss'
-    BY DEF IndInv, TypeOK, Q4_ResumableAfterLoss, Preempt, TotalLen
-  <1>5. StepInv'
+  <1>4. StepInv'
     BY DEF IndInv, TypeOK, StepInv, Sizes, Preempt, TotalLen
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF IndInv
+    BY <1>1, <1>2, <1>3, <1>4 DEF IndInv
 
 LEMMA StepLose ==
   ASSUME IndInv, NEW q \in Requests, Lose(q)
@@ -1027,9 +988,8 @@ LEMMA StepLose ==
         /\ ctxCommitted' = [ctxCommitted EXCEPT ![q] = 0]
         /\ steps' = [steps EXCEPT ![q] = <<>>]
         /\ durablePos' = durablePos
-        /\ UNCHANGED <<rstate, prompt, seed, stopOf, recTokens, recPos, tokenOrigin,
-                       engineAlive, engineGen, preempts>>
-        /\ engineAlive /\ rstate[q] = "running" /\ mounted[q]
+        /\ UNCHANGED <<rstate, prompt, seed, stopOf, recTokens, recPos, tokenOrigin, preempts>>
+        /\ rstate[q] = "running" /\ mounted[q]
     BY <1>0 DEF Lose
   <1> HIDE DEF Lose
   <1>1. TypeOK'
@@ -1038,54 +998,10 @@ LEMMA StepLose ==
     BY <1>a DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, RecordInv, Q5_RunningMeetsNoStop
   <1>3. Q3_PositionCommitted'
     BY <1>a DEF IndInv, TypeOK, Q3_PositionCommitted, TotalLen
-  <1>4. Q4_ResumableAfterLoss'
-    BY <1>a DEF IndInv, TypeOK, Q4_ResumableAfterLoss, TotalLen
-  <1>5. StepInv'
+  <1>4. StepInv'
     BY <1>0, <1>a DEF IndInv, TypeOK, StepInv, Sizes, TotalLen
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF IndInv
-
-LEMMA StepLoseEngine ==
-  ASSUME IndInv, LoseEngine
-  PROVE  IndInv'
-  <1>0. <<>> \in Seq(StepRecs) /\ Len(<<>>) = 0
-    BY EmptySeq
-  <1>a. /\ engineAlive /\ engineAlive' = FALSE /\ lossCount' = lossCount + 1
-        /\ mounted' = [q \in Requests |-> FALSE]
-        /\ ctxCommitted' = [q \in Requests |-> 0]
-        /\ steps' = [q \in Requests |-> <<>>]
-        /\ UNCHANGED daemonVars
-        /\ UNCHANGED <<engineGen, preempts>>
-    BY DEF LoseEngine
-  <1> HIDE DEF LoseEngine
-  <1>1. TypeOK'
-    BY <1>0, <1>a DEF IndInv, TypeOK, daemonVars
-  <1>2. Q1_TokenFromCompletedStep' /\ RecordInv' /\ Q5_RunningMeetsNoStop'
-    BY <1>a DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, RecordInv, Q5_RunningMeetsNoStop, daemonVars
-  <1>3. Q3_PositionCommitted'
-    BY <1>a DEF IndInv, TypeOK, Q3_PositionCommitted, daemonVars, TotalLen
-  <1>4. Q4_ResumableAfterLoss'
-    BY <1>a DEF IndInv, TypeOK, Q4_ResumableAfterLoss, daemonVars, TotalLen
-  <1>5. StepInv'
-    BY <1>0, <1>a DEF IndInv, TypeOK, StepInv, Sizes, daemonVars
-  <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF IndInv
-
-LEMMA StepRestartEngine ==
-  ASSUME IndInv, RestartEngine
-  PROVE  IndInv'
-  <1>0. \A q \in Requests : steps[q] = <<>> /\ ~mounted[q]
-    BY DEF IndInv, TypeOK, StepInv, Sizes, RestartEngine
-  <1>1. TypeOK'
-    BY DEF IndInv, TypeOK, RestartEngine, daemonVars
-  <1>2. Q1_TokenFromCompletedStep' /\ Q3_PositionCommitted' /\ Q4_ResumableAfterLoss' /\ RecordInv'
-        /\ Q5_RunningMeetsNoStop'
-    BY <1>0 DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, Q3_PositionCommitted, Q4_ResumableAfterLoss,
-           RecordInv, Q5_RunningMeetsNoStop, RestartEngine, daemonVars, TotalLen
-  <1>3. StepInv'
-    BY <1>0, EmptySeq DEF IndInv, TypeOK, StepInv, Sizes, RestartEngine, daemonVars
-  <1> QED
-    BY <1>1, <1>2, <1>3 DEF IndInv
+    BY <1>1, <1>2, <1>3, <1>4 DEF IndInv
 
 LEMMA StepHazards ==
   ASSUME IndInv,
@@ -1139,27 +1055,25 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
       BY <2>1, StepRecordStop
   <1>8. CASE \E q \in Requests : RecordFinish(q)
     BY <1>8, StepRecordFinish
-  <1>9. CASE LoseEngine \/ RestartEngine
-    BY <1>9, StepLoseEngine, StepRestartEngine
-  <1>10. CASE (\E q \in Requests, tok \in Tokens : HazardUnlaunchedToken(q, tok))
+  <1>9. CASE (\E q \in Requests, tok \in Tokens : HazardUnlaunchedToken(q, tok))
               \/ (\E q, q2 \in Requests, tok \in Tokens : HazardWrongRequestToken(q, q2, tok))
               \/ (\E q \in Requests : HazardOverwriteToken(q))
-    BY <1>10, StepHazards
-  <1>11. CASE UNCHANGED vars
-    BY <1>11, Stutter
-  <1>12. CASE \E q \in Requests : \E n \in 1..(PromptLen[q] + MaxGen) : Mapped(q, n)
-    BY <1>12, StepMapped
-  <1>13. CASE \E q \in Requests : Discard(q)
-    BY <1>13, StepDiscard
-  <1>14. CASE \E q \in Requests : Forget(q)
-    BY <1>14, StepForget
-  <1>15. CASE \E q \in Requests : Preempt(q)
-    BY <1>15, StepPreempt
-  <1>16. CASE \E q \in Requests : Lose(q)
-    BY <1>16, StepLose
+    BY <1>9, StepHazards
+  <1>10. CASE UNCHANGED vars
+    BY <1>10, Stutter
+  <1>11. CASE \E q \in Requests : \E n \in 1..(PromptLen[q] + MaxGen) : Mapped(q, n)
+    BY <1>11, StepMapped
+  <1>12. CASE \E q \in Requests : Discard(q)
+    BY <1>12, StepDiscard
+  <1>13. CASE \E q \in Requests : Forget(q)
+    BY <1>13, StepForget
+  <1>14. CASE \E q \in Requests : Preempt(q)
+    BY <1>14, StepPreempt
+  <1>15. CASE \E q \in Requests : Lose(q)
+    BY <1>15, StepLose
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14,
-       <1>15, <1>16
+       <1>15
     DEF Next
 
 THEOREM Invariant == Spec => []IndInv
@@ -1239,10 +1153,8 @@ LEMMA NextAppendOnly ==
              \/ (\E q \in Requests : Discard(q))
              \/ (\E q \in Requests : Forget(q))
              \/ (\E q \in Requests : Preempt(q))
-             \/ LoseEngine \/ RestartEngine
     BY <1>2 DEF IndInv, TypeOK, Admit, Mount, Mapped, Launch, RankFinish, ContextCommit,
-                RecordFinish, Discard, Forget, Preempt, LoseEngine, RestartEngine,
-                daemonVars, AppendOnlyAction
+                RecordFinish, Discard, Forget, Preempt, daemonVars, AppendOnlyAction
   <1>5. CASE \E q \in Requests : Lose(q)
     BY <1>5 DEF IndInv, TypeOK, Lose, AppendOnlyAction
   <1>3. CASE (\E q \in Requests, tok \in Tokens : HazardUnlaunchedToken(q, tok))
@@ -1283,10 +1195,8 @@ LEMMA NextEndsOnce ==
              \/ (\E q \in Requests : Forget(q))
              \/ (\E q \in Requests : Preempt(q))
              \/ (\E q \in Requests : Lose(q))
-             \/ LoseEngine \/ RestartEngine
     BY <1>1 DEF IndInv, TypeOK, Admit, Mount, Mapped, Launch, RankFinish, ContextCommit,
-                RecordFinish, Discard, Forget, Preempt, Lose, LoseEngine, RestartEngine,
-                daemonVars, EndsOnceAction
+                RecordFinish, Discard, Forget, Preempt, Lose, daemonVars, EndsOnceAction
   <1>4. CASE \/ \E q \in Requests : \E k \in 0..MaxBound : \E toks \in [1..k -> Tokens] :
                   RecordCommitTokens(q, toks)
              \/ \E q \in Requests : \E k \in 1..MaxBound : \E toks \in [1..k -> Tokens] : \E j \in 1..k :

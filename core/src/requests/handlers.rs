@@ -66,9 +66,6 @@ impl Requests {
         let res = Self {
             ranks,
             max_in_flight,
-            engine_alive: true,
-            engine_gen: 0,
-            loss_count: 0,
             records: RecordMap::new(),
             outputs: FifoQueue::new(),
         };
@@ -96,30 +93,6 @@ impl Requests {
         self.max_in_flight
     }
 
-    /// Whether an engine process is currently alive.
-    pub fn engine_alive(&self) -> (res: bool)
-        ensures
-            res == self.engine_alive_spec(),
-    {
-        self.engine_alive
-    }
-
-    /// Generation number of the active engine (increments on each restart).
-    pub fn engine_gen(&self) -> (res: u64)
-        ensures
-            res == self.engine_gen_spec(),
-    {
-        self.engine_gen
-    }
-
-    /// Number of engine losses survived.
-    pub fn loss_count(&self) -> (res: u64)
-        ensures
-            res == self.loss_count_spec(),
-    {
-        self.loss_count
-    }
-
     /// Look up one request record by ID.
     pub fn get(&self, request: RequestId) -> (res: Option<&RequestRecord>)
         requires
@@ -143,50 +116,6 @@ impl Requests {
         &self.records
     }
 
-    /// Running requests not yet mounted on the active engine, in ascending `RequestId` order.
-    pub fn unmounted_running(&self) -> (res: Vec<RequestId>)
-        requires
-            self.wf(),
-        ensures
-            forall|k: int| 0 <= k < res@.len() ==> {
-                let id = #[trigger] res@[k];
-                &&& self.records_spec().dom().contains(id)
-                &&& self.records_spec()[id].state == RecordState::Running
-                &&& !self.records_spec()[id].mounted
-            },
-    {
-        proof {
-            self.records.lemma_map_view_spec();
-        }
-        let mut out = Vec::new();
-        let n = self.records.entries.len();
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                self.wf(),
-                0 <= i <= n,
-                n == self.records.entries@.len(),
-                forall|k: int| 0 <= k < out@.len() ==> {
-                    let id = #[trigger] out@[k];
-                    &&& self.records_spec().dom().contains(id)
-                    &&& self.records_spec()[id].state == RecordState::Running
-                    &&& !self.records_spec()[id].mounted
-                },
-            decreases n - i,
-        {
-            let id = self.records.entries[i].0;
-            let rec = &self.records.entries[i].1;
-            if matches!(rec.state, RecordState::Running) && !rec.mounted {
-                proof {
-                    self.records.lemma_map_view_spec();
-                }
-                out.push(id);
-            }
-            i += 1;
-        }
-        out
-    }
-
     pub(super) fn emit(&mut self, output: Output)
         requires
             old(self).outputs.wf(),
@@ -195,9 +124,6 @@ impl Requests {
             final(self).outputs.view() == old(self).outputs.view().push(output),
             final(self).ranks == old(self).ranks,
             final(self).max_in_flight == old(self).max_in_flight,
-            final(self).engine_alive == old(self).engine_alive,
-            final(self).engine_gen == old(self).engine_gen,
-            final(self).loss_count == old(self).loss_count,
             final(self).records == old(self).records,
     {
         self.outputs.push_back(output);
@@ -276,10 +202,6 @@ impl Requests {
             final(self).inv(),
             spec_take(*old(self), *final(self), Input::Mount { request }),
     {
-        if !self.engine_alive {
-            self.reject("engine is not alive");
-            return;
-        }
         let (pos, found) = self.records.find_pos(request);
         if !found {
             self.reject("unknown request");
@@ -295,11 +217,9 @@ impl Requests {
         let resume_pos = self.records.entries[pos].1.rec_pos;
         self.records.entries[pos].1.mounted = true;
         self.records.entries[pos].1.ctx_committed = resume_pos;
-        let after_loss = self.loss_count > 0;
         self.emit(Output::Mounted {
             request,
             resume_pos,
-            after_loss,
         });
         proof {
             RecordMap::lemma_update_at_preserves_map(&old(self).records, &self.records, pos as int);
@@ -316,10 +236,6 @@ impl Requests {
             final(self).inv(),
             spec_take(*old(self), *final(self), Input::Mapped { request, prefix }),
     {
-        if !self.engine_alive {
-            self.reject("engine is not alive");
-            return;
-        }
         let (pos, found) = self.records.find_pos(request);
         if !found {
             self.reject("unknown request");
@@ -356,10 +272,6 @@ impl Requests {
             final(self).inv(),
             spec_take(*old(self), *final(self), Input::Launch { request, bound }),
     {
-        if !self.engine_alive {
-            self.reject("engine is not alive");
-            return;
-        }
         let (pos, found) = self.records.find_pos(request);
         if !found {
             self.reject("unknown request");
@@ -378,19 +290,13 @@ impl Requests {
             self.reject("invalid launch parameters or request state");
             return;
         }
-        let engine_gen = self.engine_gen;
         self.records.entries[pos].1.steps.push(ActiveStep {
-            engine_gen,
             bound,
             ranks_done: RankSet::new(),
             context_committed: false,
             committed: 0,
         });
-        self.emit(Output::Launched {
-            request,
-            engine_gen,
-            bound,
-        });
+        self.emit(Output::Launched { request, bound });
         proof {
             RecordMap::lemma_update_at_preserves_map(&old(self).records, &self.records, pos as int);
             assert(spec_launch(*old(self), *self, request, bound));
@@ -406,8 +312,8 @@ impl Requests {
             final(self).inv(),
             spec_take(*old(self), *final(self), Input::RankFinish { request, rank }),
     {
-        if !self.engine_alive || !self.ranks.contains(rank) {
-            self.reject("engine not alive or unknown rank");
+        if !self.ranks.contains(rank) {
+            self.reject("unknown rank");
             return;
         }
         let (pos, found) = self.records.find_pos(request);
@@ -480,8 +386,8 @@ impl Requests {
             final(self).inv(),
             spec_take(*old(self), *final(self), Input::ContextCommit { request, committed }),
     {
-        if !self.engine_alive || committed == 0 {
-            self.reject("engine not alive or zero commit");
+        if committed == 0 {
+            self.reject("zero commit");
             return;
         }
         let (pos, found) = self.records.find_pos(request);
@@ -638,10 +544,6 @@ impl Requests {
             final(self).inv(),
             spec_take(*old(self), *final(self), Input::RecordCommitTokens { request, tokens, named_outputs }),
     {
-        if !self.engine_alive {
-            self.reject("engine not alive");
-            return;
-        }
         let (pos, found) = self.records.find_pos(request);
         if !found {
             self.reject("unknown request");
@@ -756,16 +658,12 @@ impl Requests {
                         == old(self).records.entries@[pos as int].1.origins@[j],
                 forall|j: int| orig_orig_len <= j < self.records.entries@[pos as int].1.origins@.len() ==> {
                     let orig = #[trigger] self.records.entries@[pos as int].1.origins@[j];
-                    &&& orig.engine_gen == step.engine_gen
                     &&& orig.request == request
                     &&& orig.ranks.wf()
                     &&& orig.ranks.set_view() =~= step.ranks_done.set_view()
                 },
                 self.ranks == old(self).ranks,
                 self.max_in_flight == old(self).max_in_flight,
-                self.engine_alive == old(self).engine_alive,
-                self.engine_gen == old(self).engine_gen,
-                self.loss_count == old(self).loss_count,
                 self.outputs == old(self).outputs,
             decreases keep - idx,
         {
@@ -774,7 +672,6 @@ impl Requests {
             kept.push(tok);
             let ranks_copy = step.ranks_done.clone_set();
             self.records.entries[pos].1.origins.push(TokenOrigin {
-                engine_gen: step.engine_gen,
                 request,
                 ranks: ranks_copy,
             });
@@ -785,7 +682,6 @@ impl Requests {
             idx += 1;
         }
         self.records.entries[pos].1.named_outputs.extend_from_btree(&named_outputs);
-        let after_loss = self.loss_count > 0;
         let ghost old_r = old(self).records_spec()[request];
         proof {
             // The positions and the stop facts as the specification states them.
@@ -805,7 +701,6 @@ impl Requests {
                     request,
                     tokens,
                     pos: new_rec_pos,
-                    after_loss,
                 });
                 proof {
                     assert(toks_seq.subrange(0, toks_seq.len() as int) =~= toks_seq);
@@ -828,12 +723,10 @@ impl Requests {
                     request,
                     tokens: kept,
                     pos: stop_pos,
-                    after_loss,
                 });
                 self.emit(Output::Stopped {
                     request,
                     pos: stop_pos,
-                    after_loss,
                 });
                 proof {
                     RecordMap::lemma_update_at_preserves_map(&old(self).records, &self.records, pos as int);
@@ -913,10 +806,6 @@ impl Requests {
             final(self).inv(),
             spec_take(*old(self), *final(self), Input::RecordFinish { request, named_outputs }),
     {
-        if !self.engine_alive {
-            self.reject("engine not alive");
-            return;
-        }
         let (pos, found) = self.records.find_pos(request);
         if !found {
             self.reject("unknown request");
@@ -949,11 +838,9 @@ impl Requests {
         self.records.entries[pos].1.mounted = false;
         self.records.entries[pos].1.ctx_committed = 0;
         self.records.entries[pos].1.named_outputs.extend_from_btree(&named_outputs);
-        let after_loss = self.loss_count > 0;
         self.emit(Output::Finished {
             request,
             pos: new_rec_pos,
-            after_loss,
         });
         proof {
             RecordMap::lemma_update_at_preserves_map(&old(self).records, &self.records, pos as int);
@@ -1003,10 +890,6 @@ impl Requests {
             final(self).inv(),
             spec_take(*old(self), *final(self), Input::Preempt { request }),
     {
-        if !self.engine_alive {
-            self.reject("engine not alive");
-            return;
-        }
         let (pos, found) = self.records.find_pos(request);
         if !found {
             self.reject("unknown request");
@@ -1042,10 +925,6 @@ impl Requests {
             final(self).inv(),
             spec_take(*old(self), *final(self), Input::Lose { request }),
     {
-        if !self.engine_alive {
-            self.reject("engine not alive");
-            return;
-        }
         let (pos, found) = self.records.find_pos(request);
         if !found {
             self.reject("unknown request");
@@ -1061,9 +940,6 @@ impl Requests {
 
         // The steps in flight are dropped with the group that computed them; the record keeps
         // the positions it committed.
-        if self.loss_count < u64::MAX {
-            self.loss_count = self.loss_count + 1;
-        }
         self.records.entries[pos].1.mounted = false;
         self.records.entries[pos].1.ctx_committed = 0;
         self.records.entries[pos].1.steps = Vec::new();
@@ -1107,143 +983,6 @@ impl Requests {
                 assert(self.records.entries_spec()[i] == old(self).records.entries_spec()[oi]);
             };
             assert(self.wf());
-        }
-    }
-
-    pub(super) fn take_lose_engine(&mut self)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            spec_take(*old(self), *final(self), Input::LoseEngine),
-    {
-        if !self.engine_alive || self.loss_count == u64::MAX {
-            self.reject("engine already dead");
-            return;
-        }
-        self.engine_alive = false;
-        self.loss_count += 1;
-        let mut resumable = Vec::new();
-        let n = self.records.entries.len();
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                0 <= i <= n,
-                n == old(self).records.entries@.len(),
-                self.records.entries@.len() == n,
-                self.ranks == old(self).ranks,
-                self.max_in_flight == old(self).max_in_flight,
-                self.outputs == old(self).outputs,
-                !self.engine_alive,
-                self.loss_count == old(self).loss_count + 1,
-                self.engine_gen == old(self).engine_gen,
-                forall|k: int| 0 <= k < n ==>
-                    self.records.entries@[k].0 == old(self).records.entries@[k].0,
-                forall|k: int| i <= k < n ==>
-                    self.records.entries@[k] == old(self).records.entries@[k],
-                forall|k: int| 0 <= k < i ==> {
-                    let old_r = old(self).records.entries@[k].1;
-                    let new_r = (#[trigger] self.records.entries@[k]).1;
-                    &&& new_r.state == old_r.state
-                    &&& new_r.prompt@ == old_r.prompt@
-                    &&& new_r.seed == old_r.seed
-                    &&& new_r.stop == old_r.stop
-                    &&& new_r.generated@ == old_r.generated@
-                    &&& new_r.rec_pos == old_r.rec_pos
-                    &&& new_r.durable_pos == old_r.durable_pos
-                    &&& new_r.origins@ == old_r.origins@
-                    &&& new_r.named_outputs == old_r.named_outputs
-                    &&& !new_r.mounted
-                    &&& new_r.ctx_committed == 0
-                    &&& new_r.steps@.len() == 0
-                },
-            decreases n - i,
-        {
-            let id = self.records.entries[i].0;
-            self.records.entries[i].1.mounted = false;
-            self.records.entries[i].1.ctx_committed = 0;
-            self.records.entries[i].1.steps = Vec::new();
-            if matches!(self.records.entries[i].1.state, RecordState::Running) {
-                resumable.push(id);
-            }
-            i += 1;
-        }
-        self.emit(Output::EngineLost { resumable });
-        proof {
-            assert forall|a: int, b: int| 0 <= a < b < self.records.entries@.len() implies
-                (#[trigger] self.records.entries@[a]).0 < (#[trigger] self.records.entries@[b]).0
-            by {
-                assert(self.records.entries@[a].0 == old(self).records.entries@[a].0);
-                assert(self.records.entries@[b].0 == old(self).records.entries@[b].0);
-            };
-            assert(self.records.wf());
-            old(self).records.lemma_map_view_spec();
-            self.records.lemma_map_view_spec();
-            assert(self.records_spec().dom() =~= old(self).records_spec().dom()) by {
-                assert forall|q: RequestId|
-                    self.records_spec().dom().contains(q) <==> old(self).records_spec().dom().contains(q)
-                by {
-                    if self.records_spec().dom().contains(q) {
-                        let k = choose|k: int| 0 <= k < n && self.records.entries@[k].0 == q;
-                        assert(old(self).records.entries@[k].0 == q);
-                    }
-                    if old(self).records_spec().dom().contains(q) {
-                        let k = choose|k: int| 0 <= k < n && old(self).records.entries@[k].0 == q;
-                        assert(self.records.entries@[k].0 == q);
-                    }
-                };
-            };
-            assert forall|q: RequestId| old(self).records_spec().dom().contains(q) implies {
-                let old_r = old(self).records_spec()[q];
-                let new_r = self.records_spec()[q];
-                &&& new_r.state == old_r.state
-                &&& new_r.prompt@ == old_r.prompt@
-                &&& new_r.seed == old_r.seed
-                &&& new_r.stop == old_r.stop
-                &&& new_r.generated@ == old_r.generated@
-                &&& new_r.rec_pos == old_r.rec_pos
-                &&& new_r.durable_pos == old_r.durable_pos
-                &&& new_r.origins@ == old_r.origins@
-                &&& !new_r.mounted
-                &&& new_r.ctx_committed == 0
-                &&& new_r.steps@.len() == 0
-            } by {
-                let k = choose|k: int| 0 <= k < n && old(self).records.entries@[k].0 == q;
-                assert(self.records.entries@[k].0 == q);
-                assert(old(self).records_spec()[q] == old(self).records.entries@[k].1);
-                assert(self.records_spec()[q] == self.records.entries@[k].1);
-            };
-            assert(spec_lose_engine(*old(self), *self));
-            lemma_requests_next_preserves_inv(*old(self), *self);
-            assert(self.wf());
-            assert(self.outputs_spec().drop_last() =~= old(self).outputs_spec());
-        }
-    }
-
-    pub(super) fn take_restart_engine(&mut self)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            spec_take(*old(self), *final(self), Input::RestartEngine),
-    {
-        if self.engine_alive || self.engine_gen == u64::MAX {
-            self.reject("engine already alive");
-            return;
-        }
-        self.engine_alive = true;
-        self.engine_gen += 1;
-        let resumable = self.unmounted_running();
-        let engine_gen = self.engine_gen;
-        self.emit(Output::EngineRestarted {
-            engine_gen,
-            resumable,
-        });
-        proof {
-            assert(spec_restart_engine(*old(self), *self));
-            lemma_requests_next_preserves_inv(*old(self), *self);
-            assert(self.wf());
-            assert(self.outputs_spec().drop_last() =~= old(self).outputs_spec());
         }
     }
 }

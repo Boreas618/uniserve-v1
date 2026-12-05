@@ -41,7 +41,6 @@ def stop_rec(raw):
 def step_rec(raw):
     """One step in flight (`StepRecs`)."""
     return {
-        "gen": int(raw["gen"]),
         "bound": int(raw["bound"]),
         "ranks": frozenset(int(r) for r in raw["ranks"]),
         "ctxDone": bool(raw["ctx_done"]),
@@ -77,9 +76,6 @@ def format_view(reqs, st):
             )
             for q in reqs
         ),
-        "engineAlive": bool(st["engine_alive"]),
-        "engineGen": int(st["engine_gen"]),
-        "lossCount": int(st["loss_count"]),
         "mounted": Fn((req_id(q), bool(st["mounted"][str(q)])) for q in reqs),
         "ctxCommitted": Fn(
             (req_id(q), int(st["ctx_committed"][str(q)])) for q in reqs
@@ -134,8 +130,6 @@ def step_action(rec, view):
                 "toks": tuple(int(t) for t in args["tokens"]),
             }
         )
-    elif act in ("LoseEngine", "RestartEngine"):
-        pass
     elif act == "Same":
         base["act"] = "Same"
     else:
@@ -152,7 +146,6 @@ def build_module(cfg, lines):
     seeds = set()
     stops = set()
     max_bound = 1
-    max_losses = 0
     for rec in lines:
         st = rec["state"]
         for q in reqs:
@@ -160,7 +153,6 @@ def build_module(cfg, lines):
             tokens.update(st["rec_tokens"][str(q)])
             if st["seed"][str(q)] is not None:
                 seeds.add(seed_id(st["seed"][str(q)]))
-        max_losses = max(max_losses, int(st["loss_count"]))
         if rec["kind"] == "step":
             a = rec.get("args", {})
             tokens.update(a.get("prompt", []))
@@ -192,7 +184,7 @@ def build_module(cfg, lines):
         "TMaxGen": str(max([1] + [x["max"] for x in stop_choices])),
         "TMaxBound": str(max_bound),
         "TMaxInFlight": str(int(cfg["max_in_flight"])),
-        "TMaxLosses": str(max_losses + 1),
+        "TMaxLosses": str(sum(1 for rec in lines[1:] if rec.get("action") == "Lose")),
         "TMaxPreempts": str(sum(1 for rec in lines[1:] if rec.get("action") == "Preempt")),
         "TStopChoices": "{" + ", ".join(tla(x) for x in stop_choices) + "}",
         "THazards": "{}",

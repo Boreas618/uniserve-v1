@@ -1,7 +1,7 @@
 -------------------------- MODULE RequestsInductive -------------------------
 (***************************************************************************)
 (* Inductive invariant `IndInv` of Requests (Design: Hazards = {}).        *)
-(* Implies Q1, Q3, and Q4 directly; Q2 is proved as an action property on  *)
+(* Implies Q1, Q3 and Q5 directly; Q2 is proved as an action property on   *)
 (* every step of Next.                                                     *)
 (***************************************************************************)
 EXTENDS RequestsSafety
@@ -23,19 +23,18 @@ Sizes ==
     /\ NONE \notin Seeds
     /\ NONE \notin Tokens
 
-\* The steps in flight of a mounted request: at most `MaxInFlight`, launched by the live engine,
-\* their context commits a prefix of the queue, each committed one finished by every rank and
-\* naming 1 .. bound positions, and the context reaching the record's position plus every
-\* committed position the record has not consumed (`spec_step_inv`).
+\* The steps in flight of a mounted request: at most `MaxInFlight`, their context commits a prefix
+\* of the queue, each committed one finished by every rank and naming 1 .. bound positions, and
+\* the context reaching the record's position plus every committed position the record has not
+\* consumed (`spec_step_inv`).
 StepInv ==
     \A q \in Requests :
-        /\ (mounted[q] => engineAlive /\ rstate[q] = "running")
+        /\ (mounted[q] => rstate[q] = "running")
         /\ (~mounted[q] => steps[q] = <<>>)
         /\ Len(steps[q]) <= MaxInFlight
         /\ (mounted[q] => ctxCommitted[q] = recPos[q] + CommittedSum(steps[q]))
         /\ \A i, j \in 1..Len(steps[q]) : i < j /\ steps[q][j].ctxDone => steps[q][i].ctxDone
         /\ \A i \in 1..Len(steps[q]) :
-              /\ steps[q][i].gen = engineGen
               /\ steps[q][i].bound >= 1
               /\ IF steps[q][i].ctxDone
                  THEN /\ steps[q][i].ranks = Ranks
@@ -60,7 +59,6 @@ IndInv ==
     /\ TypeOK
     /\ Q1_TokenFromCompletedStep
     /\ Q3_PositionCommitted
-    /\ Q4_ResumableAfterLoss
     /\ Q5_RunningMeetsNoStop
     /\ StepInv
     /\ RecordInv

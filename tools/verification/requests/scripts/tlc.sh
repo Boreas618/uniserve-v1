@@ -5,6 +5,6 @@
 # LIVE=1 checks Q2 and the progress of `RequestsLiveness`.
 set -u
 source "$(dirname "$0")/../../scripts/env.sh"
-TLC_LIVE_PROPERTIES="Q2_TokensAppendOnly RequestsFinish EngineRecovers"
+TLC_LIVE_PROPERTIES="Q2_TokensAppendOnly RequestsFinish"
 TLC_LIVE_MODULE=RequestsLiveness
 tlc_run "$(cd "$(dirname "$0")/.." && pwd)" "$@"

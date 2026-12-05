@@ -2484,7 +2484,6 @@ impl RequestsDriver {
                             .iter()
                             .map(|s| {
                                 Json::obj(vec![
-                                    ("gen", Json::Uint(s.engine_gen)),
                                     ("bound", Json::usize(s.bound)),
                                     ("committed", Json::usize(s.committed)),
                                     (
@@ -2515,9 +2514,6 @@ impl RequestsDriver {
             ("rec_pos", Json::Obj(rec_pos)),
             ("durable_pos", Json::Obj(durable_pos)),
             ("token_origin", Json::Obj(token_origin)),
-            ("engine_alive", Json::Bool(self.machine.engine_alive())),
-            ("engine_gen", Json::Uint(self.machine.engine_gen())),
-            ("loss_count", Json::Uint(self.machine.loss_count())),
             ("mounted", Json::Obj(mounted)),
             ("ctx_committed", Json::Obj(ctx_committed)),
             ("steps", Json::Obj(steps)),
@@ -2597,8 +2593,6 @@ impl RequestsDriver {
             ReqInput::Forget { request } => {
                 ("Forget", Json::obj(vec![("q", Json::Uint(*request))]))
             }
-            ReqInput::LoseEngine => ("LoseEngine", Json::obj(vec![])),
-            ReqInput::RestartEngine => ("RestartEngine", Json::obj(vec![])),
         };
 
         self.machine.take(input);
@@ -2828,11 +2822,11 @@ fn export_requests_traces() {
         &prefill_decode_trace,
     );
 
-    // Positive 2: two engine losses across 2 concurrent requests, including loss mid-rank-barrier
-    // and loss RIGHT BETWEEN ContextCommit and RecordCommitTokens (durablePos > recPos).
+    // Positive 2: steps of 2 concurrent requests lost with their group, a step lost mid-rank-barrier
+    // and a step lost right between ContextCommit and RecordCommitTokens (durablePos > recPos).
     let loss_trace = {
         let mut drv = RequestsDriver::new(
-            "pos_engine_loss_two_phase",
+            "pos_step_loss_two_phase",
             vec![0, 1],
             BTreeMap::from([(1, 2), (2, 2)]),
         );
@@ -2874,7 +2868,8 @@ fn export_requests_traces() {
             named_outputs: BTreeMap::new(),
         });
 
-        // Req 1 launches and completes only rank 0 -> LoseEngine #1 discards partial step.
+        // Req 1 launches and completes only rank 0 -> its partial step is lost, as is req 2's
+        // mount with no step in flight.
         drv.apply(ReqInput::Launch {
             request: 1,
             bound: 2,
@@ -2883,19 +2878,19 @@ fn export_requests_traces() {
             request: 1,
             rank: 0,
         });
-        drv.apply(ReqInput::LoseEngine);
-        // Refusals while engine dead.
+        drv.apply(ReqInput::Lose { request: 1 });
+        drv.apply(ReqInput::Lose { request: 2 });
+        // Refusals while unmounted: a second loss, and a launch.
         assert!(matches!(
-            drv.apply(ReqInput::LoseEngine).as_slice(),
+            drv.apply(ReqInput::Lose { request: 1 }).as_slice(),
             [ReqOutput::Rejected { .. }]
         ));
         assert!(matches!(
-            drv.apply(ReqInput::Mount { request: 1 }).as_slice(),
-            [ReqOutput::Rejected { .. }]
-        ));
-        drv.apply(ReqInput::RestartEngine);
-        assert!(matches!(
-            drv.apply(ReqInput::RestartEngine).as_slice(),
+            drv.apply(ReqInput::Launch {
+                request: 1,
+                bound: 1
+            })
+            .as_slice(),
             [ReqOutput::Rejected { .. }]
         ));
 
@@ -2903,7 +2898,8 @@ fn export_requests_traces() {
         drv.apply(ReqInput::Mount { request: 1 });
         drv.apply(ReqInput::Mount { request: 2 });
 
-        // Req 1 reaches ContextCommit (durablePos=2, recPos=0) -> LoseEngine #2 BEFORE RecordCommit!
+        // Req 1 reaches ContextCommit (durablePos=2, recPos=0) -> its step is lost BEFORE
+        // RecordCommit!
         drv.apply(ReqInput::Launch {
             request: 1,
             bound: 2,
@@ -2920,12 +2916,11 @@ fn export_requests_traces() {
             request: 1,
             committed: 2,
         });
-        drv.apply(ReqInput::LoseEngine);
-        drv.apply(ReqInput::RestartEngine);
+        drv.apply(ReqInput::Lose { request: 1 });
 
-        // Remount both after loss #2 (req 1 has durablePos=2, recPos=0; req 2 has pos=2, gen=[10]).
+        // Remount req 1 after the loss (durablePos=2, recPos=0); req 2 (pos=2, gen=[10]) stays
+        // mounted.
         drv.apply(ReqInput::Mount { request: 1 });
-        drv.apply(ReqInput::Mount { request: 2 });
 
         // Finish req 2 (pos 3).
         drv.apply(ReqInput::Launch {
@@ -2993,9 +2988,9 @@ fn export_requests_traces() {
         });
         drv.lines
     };
-    write_jsonl("requests", "pos_engine_loss_two_phase", &loss_trace);
+    write_jsonl("requests", "pos_step_loss_two_phase", &loss_trace);
 
-    // Positive 3: 3 concurrent requests with interleaved steps and recovery.
+    // Positive 3: 3 concurrent requests with interleaved steps, each lost and mounted again.
     let multi_trace = {
         let mut drv = RequestsDriver::new(
             "pos_multi_req_isolation",
@@ -3066,8 +3061,9 @@ fn export_requests_traces() {
             named_outputs: BTreeMap::new(),
         });
 
-        drv.apply(ReqInput::LoseEngine);
-        drv.apply(ReqInput::RestartEngine);
+        for q in [1, 2, 3] {
+            drv.apply(ReqInput::Lose { request: q });
+        }
         for q in [1, 2, 3] {
             drv.apply(ReqInput::Mount { request: q });
         }
@@ -3400,10 +3396,10 @@ fn export_requests_traces() {
         ),
     );
 
-    // Negative 4: LoseEngine truncates committed generated tokens (violates Q2/Q4).
+    // Negative 4: a step loss truncates committed generated tokens (violates Q2).
     let mut neg4 = loss_trace;
     for rec in neg4.iter_mut().skip(1) {
-        if rec.is_step("LoseEngine", false) {
+        if rec.is_step("Lose", false) {
             if let Some(q2) = rec
                 .get_mut("state")
                 .and_then(|s| s.get_mut("rec_tokens"))
@@ -3420,7 +3416,7 @@ fn export_requests_traces() {
         &mark_negative(
             neg4,
             "neg_truncate_tokens_on_loss",
-            "LoseEngine truncated committed tokens of running request",
+            "Lose truncated committed tokens of running request",
         ),
     );
 

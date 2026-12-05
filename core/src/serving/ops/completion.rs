@@ -68,7 +68,6 @@ pub(crate) open spec fn spec_head_only(pre: Requests, post: Requests, q: Request
     &&& post.records_spec().dom() =~= pre.records_spec().dom()
     &&& crate::requests::other_records_unchanged(pre, post, q)
     &&& post.ranks_spec() =~= pre.ranks_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
     &&& b.state == a.state
     &&& b.prompt@ == a.prompt@
@@ -85,7 +84,6 @@ pub(crate) open spec fn spec_head_only(pre: Requests, post: Requests, q: Request
 pub(super) proof fn lemma_rank_finished(pre: Requests, post: Requests, q: RequestId)
     requires
         spec_take(pre, post, ReqInput::RankFinish { request: q, rank: 0 }),
-        pre.engine_alive_spec(),
         pre.ranks_spec() =~= Set::<u32>::empty().insert(0),
         pre.records_spec().dom().contains(q),
         pre.records_spec()[q].mounted,
@@ -262,7 +260,6 @@ pub(super) proof fn lemma_counted_out(
         post.scheduler.spec_requests_map() == taken.spec_requests_map(),
         post.requests.records_spec() == pre.requests.records_spec(),
         post.requests.ranks_spec() == pre.requests.ranks_spec(),
-        post.requests.engine_alive_spec() == pre.requests.engine_alive_spec(),
         post.contexts.reqs@ == pre.contexts.reqs@,
         post.entries@ == pre.entries@,
         post.ids.map_view() == pre.ids.map_view(),
@@ -899,7 +896,6 @@ impl Serving {
             spec_frame(pre, *old(self), slot, request),
             old(self).requests.records_spec().dom().contains(request),
             old(self).requests.records_spec()[request] == r0,
-            old(self).requests.engine_alive_spec(),
             old(self).requests.ranks_spec() =~= Set::<u32>::empty().insert(0),
             r0.state == RecordState::Running,
             r0.mounted,

@@ -1,5 +1,5 @@
 //! The 1-to-1 `Requests.tla` specification of the multi-in-flight machine: its actions, the
-//! properties Q1 to Q5 and the proofs that every action keeps them, and what `take` does
+//! properties Q1, Q2, Q3 and Q5 and the proofs that every action keeps them, and what `take` does
 //! with each input.
 
 // The machine's imports and types.
@@ -9,7 +9,6 @@ verus! {
 
 /// Compares two `ActiveStep` values on all modeled fields.
 pub open spec fn step_tla_eq(a: ActiveStep, b: ActiveStep) -> bool {
-    &&& a.engine_gen == b.engine_gen
     &&& a.bound == b.bound
     &&& a.ranks_done.set_view() =~= b.ranks_done.set_view()
     &&& a.context_committed == b.context_committed
@@ -27,8 +26,7 @@ pub open spec fn rec_tla_eq(a: RequestRecord, b: RequestRecord) -> bool {
     &&& a.durable_pos == b.durable_pos
     &&& a.origins@.len() == b.origins@.len()
     &&& (forall|i: int| 0 <= i < a.origins@.len() ==> (
-        a.origins@[i].engine_gen == b.origins@[i].engine_gen
-        && a.origins@[i].request == b.origins@[i].request
+        a.origins@[i].request == b.origins@[i].request
         && a.origins@[i].ranks.set_view() =~= b.origins@[i].ranks.set_view()
     ))
     &&& a.mounted == b.mounted
@@ -50,9 +48,6 @@ pub open spec fn other_records_unchanged(pre: Requests, post: Requests, q: Reque
 pub open spec fn spec_stutter(pre: Requests, post: Requests) -> bool {
     &&& post.ranks_spec() =~= pre.ranks_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec()
     &&& post.records_spec() =~= pre.records_spec()
 }
 
@@ -60,9 +55,6 @@ pub open spec fn spec_stutter(pre: Requests, post: Requests) -> bool {
 pub open spec fn spec_init(s: Requests) -> bool {
     &&& !s.ranks_spec().is_empty()
     &&& s.max_in_flight_spec() >= 1
-    &&& s.engine_alive_spec()
-    &&& s.engine_gen_spec() == 0
-    &&& s.loss_count_spec() == 0
     &&& s.records_spec() =~= Map::empty()
 }
 
@@ -80,9 +72,6 @@ pub open spec fn spec_admit(
     &&& p_seq.len() <= usize::MAX as nat
     &&& post.ranks_spec() =~= pre.ranks_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec()
     &&& post.records_spec().dom() =~= pre.records_spec().dom().insert(q)
     &&& other_records_unchanged(pre, post, q)
     &&& {
@@ -103,7 +92,6 @@ pub open spec fn spec_admit(
 
 /// `Mount(q)`.
 pub open spec fn spec_mount(pre: Requests, post: Requests, q: RequestId) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& {
         let old_r = pre.records_spec()[q];
@@ -127,14 +115,10 @@ pub open spec fn spec_mount(pre: Requests, post: Requests, q: RequestId) -> bool
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
 /// `Launch(q, bound)`: enqueues a new in-flight step with upper bound `bound` (`>= 1`).
 pub open spec fn spec_launch(pre: Requests, post: Requests, q: RequestId, bound: usize) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& bound >= 1
     &&& {
@@ -160,7 +144,6 @@ pub open spec fn spec_launch(pre: Requests, post: Requests, q: RequestId, bound:
         &&& (forall|i: int| 0 <= i < old_r.steps@.len() ==> new_r.steps@[i] == old_r.steps@[i])
         &&& {
             let s = new_r.steps@[old_r.steps@.len() as int];
-            &&& s.engine_gen == pre.engine_gen_spec()
             &&& s.bound == bound
             &&& s.ranks_done.set_view() =~= Set::empty()
             &&& !s.context_committed
@@ -169,14 +152,10 @@ pub open spec fn spec_launch(pre: Requests, post: Requests, q: RequestId, bound:
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
 /// `RankFinish(q, r)`: marks rank `r` complete on the earliest uncommitted step `idx` lacking `r`.
 pub open spec fn spec_rank_finish(pre: Requests, post: Requests, q: RequestId, r: RankId) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.ranks_spec().contains(r)
     &&& pre.records_spec().dom().contains(q)
     &&& {
@@ -207,7 +186,6 @@ pub open spec fn spec_rank_finish(pre: Requests, post: Requests, q: RequestId, r
             &&& {
                 let os = old_r.steps@[idx];
                 let ns = new_r.steps@[idx];
-                &&& ns.engine_gen == os.engine_gen
                 &&& ns.bound == os.bound
                 &&& ns.ranks_done.set_view() =~= os.ranks_done.set_view().insert(r)
                 &&& !ns.context_committed
@@ -217,9 +195,6 @@ pub open spec fn spec_rank_finish(pre: Requests, post: Requests, q: RequestId, r
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
 /// `ContextCommit(q, committed)`: commits `committed` (`1..=bound`) positions for the earliest
@@ -230,7 +205,6 @@ pub open spec fn spec_context_commit(
     q: RequestId,
     committed: usize,
 ) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& committed >= 1
     &&& {
@@ -269,7 +243,6 @@ pub open spec fn spec_context_commit(
                     new_r.steps@[j] == old_r.steps@[j])
                 &&& {
                     let ns = new_r.steps@[idx];
-                    &&& ns.engine_gen == os.engine_gen
                     &&& ns.bound == os.bound
                     &&& ns.ranks_done.set_view() =~= os.ranks_done.set_view()
                     &&& ns.context_committed
@@ -280,9 +253,6 @@ pub open spec fn spec_context_commit(
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
 /// `RecordCommitTokens(q, toks)`: consumes FIFO head step `steps[0]`, advances `rec_pos` by
@@ -294,7 +264,6 @@ pub open spec fn spec_record_commit_tokens(
     q: RequestId,
     toks: Seq<Token>,
 ) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& {
         let old_r = pre.records_spec()[q];
@@ -328,7 +297,6 @@ pub open spec fn spec_record_commit_tokens(
                 new_r.origins@[i] == old_r.origins@[i])
             &&& (forall|i: int| old_r.origins@.len() <= i < new_r.origins@.len() ==> {
                 let orig = #[trigger] new_r.origins@[i];
-                &&& orig.engine_gen == s0.engine_gen
                 &&& orig.request == q
                 &&& orig.ranks.set_view() =~= s0.ranks_done.set_view()
             })
@@ -339,14 +307,10 @@ pub open spec fn spec_record_commit_tokens(
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
 /// `RecordFinish(q)`: consumes final committed head step at `total_len` and ends `q`.
 pub open spec fn spec_record_finish(pre: Requests, post: Requests, q: RequestId) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& {
         let old_r = pre.records_spec()[q];
@@ -376,9 +340,6 @@ pub open spec fn spec_record_finish(pre: Requests, post: Requests, q: RequestId)
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
 /// Whether a token of `toks`, appended to `generated`, meets a stop fact of `stop`.
@@ -396,7 +357,6 @@ pub open spec fn spec_appended_stops(stop: Stop, generated: Seq<Token>, toks: Se
 /// first such one, with full rank provenance, and ends: it reached the position before that
 /// token, and its volatile mount and every step still in flight are dropped.
 pub open spec fn spec_record_stop(pre: Requests, post: Requests, q: RequestId, toks: Seq<Token>) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& {
         let old_r = pre.records_spec()[q];
@@ -427,7 +387,6 @@ pub open spec fn spec_record_stop(pre: Requests, post: Requests, q: RequestId, t
                 new_r.origins@[i] == old_r.origins@[i])
             &&& (forall|i: int| old_r.origins@.len() <= i < new_r.origins@.len() ==> {
                 let orig = #[trigger] new_r.origins@[i];
-                &&& orig.engine_gen == s0.engine_gen
                 &&& orig.request == q
                 &&& orig.ranks.set_view() =~= s0.ranks_done.set_view()
             })
@@ -445,16 +404,12 @@ pub open spec fn spec_record_stop(pre: Requests, post: Requests, q: RequestId, t
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
 /// `Mapped(q, prefix)`: the context layer found the record's first `prefix` positions cached; the
 /// record reaches them with no step. Nothing is in flight, and a position of the record is left
 /// for a step to compute, so the next token is still sampled.
 pub open spec fn spec_mapped(pre: Requests, post: Requests, q: RequestId, prefix: usize) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& {
         let old_r = pre.records_spec()[q];
@@ -480,9 +435,6 @@ pub open spec fn spec_mapped(pre: Requests, post: Requests, q: RequestId, prefix
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
 /// `Forget(q)`: an ended record leaves the machine, so its id may be admitted again.
@@ -492,9 +444,6 @@ pub open spec fn spec_forget(pre: Requests, post: Requests, q: RequestId) -> boo
     &&& post.records_spec() == pre.records_spec().remove(q)
     &&& post.ranks_spec() =~= pre.ranks_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
 /// `Discard(q)`: terminates running request `q`, dropping any volatile mount/in-flight steps while
@@ -521,16 +470,12 @@ pub open spec fn spec_discard(pre: Requests, post: Requests, q: RequestId) -> bo
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
 /// `Preempt(q)`: mounted running request `q`, with no step in flight, is unmounted and its
 /// record reaches no position: its contexts no longer hold any. Its prompt, seed, stop facts and
 /// committed tokens stay.
 pub open spec fn spec_preempt(pre: Requests, post: Requests, q: RequestId) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& {
         let old_r = pre.records_spec()[q];
@@ -554,17 +499,12 @@ pub open spec fn spec_preempt(pre: Requests, post: Requests, q: RequestId) -> bo
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
 /// `Lose(q)`: mounted running request `q` loses its steps in flight with the group computing
 /// them: they are dropped and it is unmounted; its record keeps its tokens, the positions it
-/// committed and their durable blocks. Counted with the engine's losses (the count saturates at
-/// `u64::MAX`, past which `Requests.tla` counts on).
+/// committed and their durable blocks.
 pub open spec fn spec_lose(pre: Requests, post: Requests, q: RequestId) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& {
         let old_r = pre.records_spec()[q];
@@ -587,52 +527,6 @@ pub open spec fn spec_lose(pre: Requests, post: Requests, q: RequestId) -> bool 
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
     &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == if pre.loss_count_spec() < u64::MAX {
-        (pre.loss_count_spec() + 1) as u64
-    } else {
-        pre.loss_count_spec()
-    }
-}
-
-/// `LoseEngine`.
-pub open spec fn spec_lose_engine(pre: Requests, post: Requests) -> bool {
-    &&& pre.engine_alive_spec()
-    &&& pre.loss_count_spec() < u64::MAX
-    &&& !post.engine_alive_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec() + 1
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.ranks_spec() =~= pre.ranks_spec()
-    &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.records_spec().dom() =~= pre.records_spec().dom()
-    &&& forall|q: RequestId| pre.records_spec().dom().contains(q) ==> {
-        let old_r = pre.records_spec()[q];
-        let new_r = post.records_spec()[q];
-        &&& new_r.state == old_r.state
-        &&& new_r.prompt@ == old_r.prompt@
-        &&& new_r.seed == old_r.seed
-        &&& new_r.stop == old_r.stop
-        &&& new_r.generated@ == old_r.generated@
-        &&& new_r.rec_pos == old_r.rec_pos
-        &&& new_r.durable_pos == old_r.durable_pos
-        &&& new_r.origins@ == old_r.origins@
-        &&& !new_r.mounted
-        &&& new_r.ctx_committed == 0
-        &&& new_r.steps@.len() == 0
-    }
-}
-
-/// `RestartEngine`.
-pub open spec fn spec_restart_engine(pre: Requests, post: Requests) -> bool {
-    &&& !pre.engine_alive_spec()
-    &&& pre.engine_gen_spec() < u64::MAX
-    &&& post.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec() + 1
-    &&& post.loss_count_spec() == pre.loss_count_spec()
-    &&& post.ranks_spec() =~= pre.ranks_spec()
-    &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
-    &&& post.records_spec() =~= pre.records_spec()
 }
 
 /// Disjunction of all thirteen `Requests` design actions.
@@ -650,8 +544,6 @@ pub open spec fn spec_next(pre: Requests, post: Requests) -> bool {
     ||| (exists|q: RequestId| spec_forget(pre, post, q))
     ||| (exists|q: RequestId| spec_preempt(pre, post, q))
     ||| (exists|q: RequestId| spec_lose(pre, post, q))
-    ||| spec_lose_engine(pre, post)
-    ||| spec_restart_engine(pre, post)
 }
 
 /// Q1 (`Q1_TokenFromCompletedStep`): every committed generated token originated from a step
@@ -684,7 +576,7 @@ pub open spec fn q2_tokens_append_only(pre: Requests, post: Requests) -> bool {
 }
 
 /// Q3 (`Q3_PositionCommitted`): the record's position is committed in its durable blocks and
-/// active engine context.
+/// engine context.
 pub open spec fn q3_position_committed(s: Requests) -> bool {
     forall|q: RequestId| s.records_spec().dom().contains(q) ==> {
         let rec = s.records_spec()[q];
@@ -699,26 +591,14 @@ pub open spec fn q3_position_committed(s: Requests) -> bool {
     }
 }
 
-/// Q4 (`Q4_ResumableAfterLoss`): every running request holds a complete continuation record and
-/// drops all volatile engine mount/step state while the engine is lost.
-pub open spec fn q4_resumable_after_loss(s: Requests) -> bool {
-    forall|q: RequestId| s.records_spec().dom().contains(q) ==> {
-        let rec = s.records_spec()[q];
-        &&& rec.prompt@.len() >= 1
-        &&& (rec.state == RecordState::Running ==> {
-            &&& (rec.rec_pos as nat) <= rec.total_len_spec()
-            &&& rec.rec_pos <= rec.durable_pos
-        })
-        &&& (!s.engine_alive_spec() ==> (!rec.mounted && rec.steps@.len() == 0 && rec.ctx_committed == 0))
-    }
-}
-
-/// Inductive step queue invariant (`StepInv`) + overflow bounds.
+/// Inductive step queue invariant (`StepInv`), the record's non-empty prompt (`RecordInv`) and
+/// overflow bounds.
 pub open spec fn spec_step_inv(s: Requests) -> bool {
     forall|q: RequestId| s.records_spec().dom().contains(q) ==> {
         let rec = s.records_spec()[q];
+        &&& rec.prompt@.len() >= 1
         &&& rec.total_len_spec() <= usize::MAX as nat
-        &&& (rec.mounted ==> s.engine_alive_spec() && rec.state == RecordState::Running)
+        &&& (rec.mounted ==> rec.state == RecordState::Running)
         &&& (!rec.mounted ==> rec.steps@.len() == 0)
         &&& rec.steps@.len() <= s.max_in_flight_spec()
         &&& rec.rec_pos as nat + spec_in_flight_sum(rec.steps@) <= usize::MAX as nat
@@ -729,10 +609,8 @@ pub open spec fn spec_step_inv(s: Requests) -> bool {
                 rec.steps@[i].context_committed
         &&& forall|i: int| 0 <= i < rec.steps@.len() ==> {
             let st = #[trigger] rec.steps@[i];
-            &&& s.engine_alive_spec()
             &&& rec.state == RecordState::Running
             &&& rec.mounted
-            &&& st.engine_gen == s.engine_gen_spec()
             &&& st.bound >= 1
             &&& st.ranks_done.set_view().subset_of(s.ranks_spec())
             &&& if st.context_committed {
@@ -770,7 +648,6 @@ pub open spec fn spec_inv(s: Requests) -> bool {
     &&& s.max_in_flight_spec() >= 1
     &&& q1_token_from_completed_step(s)
     &&& q3_position_committed(s)
-    &&& q4_resumable_after_loss(s)
     &&& q5_running_meets_no_stop(s)
     &&& spec_step_inv(s)
 }
@@ -784,14 +661,14 @@ pub proof fn lemma_requests_init_inv(s: Requests)
 {
 }
 
-/// Safety implication: `spec_inv ==> Q1 && Q3 && Q4`.
-pub proof fn lemma_requests_inv_implies_q1_q3_q4(s: Requests)
+/// Safety implication: `spec_inv ==> Q1 && Q3 && Q5`.
+pub proof fn lemma_requests_inv_implies_safety(s: Requests)
     requires
         spec_inv(s),
     ensures
         q1_token_from_completed_step(s),
         q3_position_committed(s),
-        q4_resumable_after_loss(s),
+        q5_running_meets_no_stop(s),
 {
 }
 
@@ -824,8 +701,6 @@ pub(super) proof fn lemma_other_records_preserve_inv(pre: Requests, post: Reques
         spec_inv(pre),
         post.ranks_spec() =~= pre.ranks_spec(),
         post.max_in_flight_spec() == pre.max_in_flight_spec(),
-        post.engine_alive_spec() == pre.engine_alive_spec(),
-        post.engine_gen_spec() == pre.engine_gen_spec(),
         other_records_unchanged(pre, post, q),
     ensures
         forall|r: RequestId| r != q && post.records_spec().dom().contains(r) ==> {
@@ -914,7 +789,6 @@ pub(super) proof fn lemma_rank_finish_preserves_inv(pre: Requests, post: Request
             (old_r.steps@[j].context_committed || old_r.steps@[j].ranks_done.set_view().contains(r)))
         && (forall|j: int| 0 <= j < old_r.steps@.len() && j != idx ==>
             new_r.steps@[j] == old_r.steps@[j])
-        && new_r.steps@[idx].engine_gen == old_r.steps@[idx].engine_gen
         && new_r.steps@[idx].bound == old_r.steps@[idx].bound
         && new_r.steps@[idx].ranks_done.set_view() =~= old_r.steps@[idx].ranks_done.set_view().insert(r)
         && !new_r.steps@[idx].context_committed
@@ -950,7 +824,6 @@ pub(super) proof fn lemma_context_commit_preserves_inv(
         && new_r.steps@.len() == old_r.steps@.len()
         && (forall|j: int| 0 <= j < old_r.steps@.len() && j != idx ==>
             new_r.steps@[j] == old_r.steps@[j])
-        && new_r.steps@[idx].engine_gen == old_r.steps@[idx].engine_gen
         && new_r.steps@[idx].bound == old_r.steps@[idx].bound
         && new_r.steps@[idx].ranks_done.set_view() =~= old_r.steps@[idx].ranks_done.set_view()
         && new_r.steps@[idx].context_committed
@@ -1150,28 +1023,6 @@ pub(super) proof fn lemma_lose_preserves_inv(pre: Requests, post: Requests, q: R
     lemma_other_records_preserve_inv(pre, post, q);
 }
 
-pub(super) proof fn lemma_lose_engine_preserves_inv(pre: Requests, post: Requests)
-    requires
-        spec_inv(pre),
-        spec_lose_engine(pre, post),
-    ensures
-        spec_inv(post),
-        q2_tokens_append_only(pre, post),
-        q5_ends_once(pre, post),
-{
-}
-
-pub(super) proof fn lemma_restart_engine_preserves_inv(pre: Requests, post: Requests)
-    requires
-        spec_inv(pre),
-        spec_restart_engine(pre, post),
-    ensures
-        spec_inv(post),
-        q2_tokens_append_only(pre, post),
-        q5_ends_once(pre, post),
-{
-}
-
 /// Inductive step + Q2 and Q5 action properties for `spec_next`.
 pub proof fn lemma_requests_next_preserves_inv(pre: Requests, post: Requests)
     requires
@@ -1221,14 +1072,9 @@ pub proof fn lemma_requests_next_preserves_inv(pre: Requests, post: Requests)
     } else if exists|q: RequestId| spec_preempt(pre, post, q) {
         let q = choose|q: RequestId| spec_preempt(pre, post, q);
         lemma_preempt_preserves_inv(pre, post, q);
-    } else if exists|q: RequestId| spec_lose(pre, post, q) {
+    } else {
         let q = choose|q: RequestId| spec_lose(pre, post, q);
         lemma_lose_preserves_inv(pre, post, q);
-    } else if spec_lose_engine(pre, post) {
-        lemma_lose_engine_preserves_inv(pre, post);
-    } else {
-        assert(spec_restart_engine(pre, post));
-        lemma_restart_engine_preserves_inv(pre, post);
     }
 }
 
@@ -1264,18 +1110,16 @@ pub open spec fn spec_is_tokens_committed(
     request: RequestId,
     toks: Seq<Token>,
     pos: usize,
-    after_loss: bool,
 ) -> bool {
     match o {
-        Output::TokensCommitted { request: r, tokens: t, pos: p, after_loss: a } =>
-            r == request && t@ == toks && p == pos && a == after_loss,
+        Output::TokensCommitted { request: r, tokens: t, pos: p } =>
+            r == request && t@ == toks && p == pos,
         _ => false,
     }
 }
 
 /// `Lose(q)` is enabled.
 pub open spec fn spec_lose_guard(pre: Requests, q: RequestId) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& pre.records_spec()[q].state == RecordState::Running
     &&& pre.records_spec()[q].mounted
@@ -1283,7 +1127,6 @@ pub open spec fn spec_lose_guard(pre: Requests, q: RequestId) -> bool {
 
 /// `Preempt(q)` is enabled.
 pub open spec fn spec_preempt_guard(pre: Requests, q: RequestId) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& pre.records_spec()[q].state == RecordState::Running
     &&& pre.records_spec()[q].mounted
@@ -1291,7 +1134,6 @@ pub open spec fn spec_preempt_guard(pre: Requests, q: RequestId) -> bool {
 }
 
 pub open spec fn spec_mount_guard(pre: Requests, q: RequestId) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& pre.records_spec()[q].state == RecordState::Running
     &&& !pre.records_spec()[q].mounted
@@ -1300,7 +1142,6 @@ pub open spec fn spec_mount_guard(pre: Requests, q: RequestId) -> bool {
 
 /// `Mapped(q, prefix)` is enabled.
 pub open spec fn spec_mapped_guard(pre: Requests, q: RequestId, prefix: usize) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& pre.records_spec()[q].state == RecordState::Running
     &&& pre.records_spec()[q].mounted
@@ -1311,7 +1152,6 @@ pub open spec fn spec_mapped_guard(pre: Requests, q: RequestId, prefix: usize) -
 
 /// `Launch(q, bound)` is enabled.
 pub open spec fn spec_launch_guard(pre: Requests, q: RequestId, bound: usize) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& pre.records_spec()[q].state == RecordState::Running
     &&& pre.records_spec()[q].mounted
@@ -1323,7 +1163,6 @@ pub open spec fn spec_launch_guard(pre: Requests, q: RequestId, bound: usize) ->
 
 /// `RankFinish(q, r)` is enabled: a step of `q` not yet committed awaits rank `r`.
 pub open spec fn spec_rank_finish_guard(pre: Requests, q: RequestId, r: RankId) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.ranks_spec().contains(r)
     &&& pre.records_spec().dom().contains(q)
     &&& pre.records_spec()[q].mounted
@@ -1335,7 +1174,6 @@ pub open spec fn spec_rank_finish_guard(pre: Requests, q: RequestId, r: RankId) 
 /// `ContextCommit(q, committed)` is enabled: every rank ended `q`'s oldest uncommitted step, whose
 /// bound covers `committed`.
 pub open spec fn spec_context_commit_guard(pre: Requests, q: RequestId, committed: usize) -> bool {
-    &&& pre.engine_alive_spec()
     &&& committed >= 1
     &&& pre.records_spec().dom().contains(q)
     &&& pre.records_spec()[q].state == RecordState::Running
@@ -1352,7 +1190,6 @@ pub open spec fn spec_context_commit_guard(pre: Requests, q: RequestId, committe
 /// `RecordCommitTokens(q, toks)` is enabled: `q`'s head step is committed in its context, and
 /// `toks` holds exactly the tokens its committed positions sampled.
 pub open spec fn spec_record_guard(pre: Requests, q: RequestId, toks: Seq<Token>) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& pre.records_spec()[q].state == RecordState::Running
     &&& pre.records_spec()[q].mounted
@@ -1372,7 +1209,6 @@ pub open spec fn spec_record_guard(pre: Requests, q: RequestId, toks: Seq<Token>
 
 /// `RecordFinish(q)` is enabled: `q`'s committed head step reached the record's end.
 pub open spec fn spec_record_finish_guard(pre: Requests, q: RequestId) -> bool {
-    &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
     &&& pre.records_spec()[q].state == RecordState::Running
     &&& pre.records_spec()[q].mounted
@@ -1400,7 +1236,6 @@ pub open spec fn spec_take(pre: Requests, post: Requests, input: Input) -> bool 
                 &&& spec_emits(pre, post, Output::Mounted {
                     request,
                     resume_pos: pre.records_spec()[request].rec_pos,
-                    after_loss: pre.loss_count_spec() > 0,
                 })
             } else {
                 spec_refused(pre, post)
@@ -1417,7 +1252,7 @@ pub open spec fn spec_take(pre: Requests, post: Requests, input: Input) -> bool 
         Input::Launch { request, bound } => {
             if spec_launch_guard(pre, request, bound) {
                 &&& spec_launch(pre, post, request, bound)
-                &&& spec_emits(pre, post, Output::Launched { request, engine_gen: pre.engine_gen_spec(), bound })
+                &&& spec_emits(pre, post, Output::Launched { request, bound })
             } else {
                 spec_refused(pre, post)
             }
@@ -1445,7 +1280,6 @@ pub open spec fn spec_take(pre: Requests, post: Requests, input: Input) -> bool 
             if spec_record_guard(pre, request, tokens@) {
                 let old_r = pre.records_spec()[request];
                 let new_r = post.records_spec()[request];
-                let after_loss = pre.loss_count_spec() > 0;
                 if tokens@.len() == 0 {
                     &&& spec_record_commit_tokens(pre, post, request, tokens@)
                     &&& spec_emits(pre, post, Output::PosCommitted { request, pos: new_r.rec_pos })
@@ -1453,7 +1287,7 @@ pub open spec fn spec_take(pre: Requests, post: Requests, input: Input) -> bool 
                     &&& spec_record_commit_tokens(pre, post, request, tokens@)
                     &&& post.outputs_spec().len() == pre.outputs_spec().len() + 1
                     &&& post.outputs_spec().drop_last() == pre.outputs_spec()
-                    &&& spec_is_tokens_committed(post.outputs_spec().last(), request, tokens@, new_r.rec_pos, after_loss)
+                    &&& spec_is_tokens_committed(post.outputs_spec().last(), request, tokens@, new_r.rec_pos)
                 } else {
                     let n = pre.outputs_spec().len() as int;
                     &&& spec_record_stop(pre, post, request, tokens@)
@@ -1464,9 +1298,8 @@ pub open spec fn spec_take(pre: Requests, post: Requests, input: Input) -> bool 
                         request,
                         new_r.generated@.subrange(old_r.generated@.len() as int, new_r.generated@.len() as int),
                         new_r.rec_pos,
-                        after_loss,
                     )
-                    &&& post.outputs_spec()[n + 1] == Output::Stopped { request, pos: new_r.rec_pos, after_loss }
+                    &&& post.outputs_spec()[n + 1] == Output::Stopped { request, pos: new_r.rec_pos }
                 }
             } else {
                 spec_refused(pre, post)
@@ -1478,7 +1311,6 @@ pub open spec fn spec_take(pre: Requests, post: Requests, input: Input) -> bool 
                 &&& spec_emits(pre, post, Output::Finished {
                     request,
                     pos: post.records_spec()[request].rec_pos,
-                    after_loss: pre.loss_count_spec() > 0,
                 })
             } else {
                 spec_refused(pre, post)
@@ -1516,29 +1348,6 @@ pub open spec fn spec_take(pre: Requests, post: Requests, input: Input) -> bool 
             {
                 &&& spec_forget(pre, post, request)
                 &&& spec_emits(pre, post, Output::Forgotten { request })
-            } else {
-                spec_refused(pre, post)
-            }
-        }
-        Input::LoseEngine => {
-            if pre.engine_alive_spec() && pre.loss_count_spec() < u64::MAX {
-                &&& spec_lose_engine(pre, post)
-                &&& post.outputs_spec().len() == pre.outputs_spec().len() + 1
-                &&& post.outputs_spec().drop_last() == pre.outputs_spec()
-                &&& post.outputs_spec().last() is EngineLost
-            } else {
-                spec_refused(pre, post)
-            }
-        }
-        Input::RestartEngine => {
-            if !pre.engine_alive_spec() && pre.engine_gen_spec() < u64::MAX {
-                &&& spec_restart_engine(pre, post)
-                &&& post.outputs_spec().len() == pre.outputs_spec().len() + 1
-                &&& post.outputs_spec().drop_last() == pre.outputs_spec()
-                &&& match post.outputs_spec().last() {
-                    Output::EngineRestarted { engine_gen, .. } => engine_gen == post.engine_gen_spec(),
-                    _ => false,
-                }
             } else {
                 spec_refused(pre, post)
             }

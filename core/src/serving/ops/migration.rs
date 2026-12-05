@@ -212,7 +212,6 @@ pub(super) proof fn lemma_forgotten(pre: Serving, post: Serving, slot: int, id: 
         post.ids.map_view() == pre.ids.map_view().remove(id),
         post.requests.records_spec() == pre.requests.records_spec().remove(id),
         post.requests.ranks_spec() == pre.requests.ranks_spec(),
-        post.requests.engine_alive_spec() == pre.requests.engine_alive_spec(),
         post.scheduler.spec_requests_map() == pre.scheduler.spec_requests_map(),
     ensures
         post.spec_linked(l),

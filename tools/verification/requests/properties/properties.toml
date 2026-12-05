@@ -22,7 +22,7 @@ kind = "safety"
 statement = """While a record exists, its prompt, seed and stop facts are immutable and its \
 committed tokens only ever grow by appending at the end."""
 formulas = ["Q2_TokensAppendOnly"]
-violated_by = ["OverwriteToken", "TruncateTokensOnLoss"]
+violated_by = ["OverwriteToken"]
 status = "proved"
 assumes = ["Design", "Sizes"]
 proof = "proof/RequestsStep.tla"
@@ -38,23 +38,8 @@ context and durable blocks: a mounted record reaches no further than its context
 reaches no further than the durable blocks, and the record reaches its context exactly unless \
 the context commit of its oldest step in flight awaits the record."""
 formulas = ["Q3_PositionCommitted"]
-violated_by = ["RecordBeforeContext", "DropBlocksOnLoss", "PreemptKeepsPos", "LoseDropsBlocks", "CommitOutOfOrder"]
+violated_by = ["RecordBeforeContext", "PreemptKeepsPos", "LoseDropsBlocks", "CommitOutOfOrder"]
 status = "proved"
-assumes = ["Design", "Sizes"]
-proof = "proof/RequestsStep.tla"
-configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq", "MC_Preempt"]
-
-[[property]]
-id = "Q4"
-file = "RequestsSafety.tla"
-name = "Resumable continuation record across engine loss"
-kind = "safety+liveness"
-statement = """After an engine is lost, every running request's record retains its prompt, \
-seed, committed tokens, and committed position with no volatile mount or step in flight, and under \
-fairness a replacement engine resumes and finishes every running request."""
-formulas = ["Q4_ResumableAfterLoss", "RequestsFinish", "EngineRecovers"]
-violated_by = ["DropSeedOnLoss", "DropBlocksOnLoss", "KeepStepOnLoss", "TruncateTokensOnLoss"]
-status = "proved_safety_checked_liveness"
 assumes = ["Design", "Sizes"]
 proof = "proof/RequestsStep.tla"
 configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq", "MC_Preempt"]
@@ -72,4 +57,16 @@ violated_by = ["IgnoreStop", "ForgetRunning"]
 status = "proved"
 assumes = ["Design", "Sizes"]
 proof = "proof/RequestsStep.tla"
+configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq", "MC_Preempt"]
+
+[[property]]
+id = "Liveness"
+file = "RequestsLiveness.tla"
+name = "Running requests finish"
+kind = "liveness"
+statement = """Under weak fairness of each request's mounting, step execution and commit \
+actions, every running request eventually ends, including after preemptions and step losses."""
+formulas = ["RequestsFinish"]
+violated_by = []
+status = "checked"
 configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq", "MC_Preempt"]
