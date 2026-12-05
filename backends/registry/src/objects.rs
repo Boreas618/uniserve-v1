@@ -401,7 +401,8 @@ pub fn module_extra_borrows(
     input: &[u8],
 ) -> std::result::Result<HandleBorrows, Fault> {
     // `launch` (0) and `start` (2) take `(grid, arguments)`, `launch_along` (1) and
-    // `start_along` (3) `(axis, grid, arguments)`.
+    // `start_along` (3) `(axis, grid, arguments)`, `plan` (4) `(arguments,)`: a plan resolves
+    // the tensors its call names as the launch it precedes does.
     let arguments: Vec<Argument> = match method {
         0 | 2 => {
             let (_grid, arguments): ([u64; 3], Vec<Argument>) =
@@ -410,6 +411,11 @@ pub fn module_extra_borrows(
         }
         1 | 3 => {
             let (_axis, _grid, arguments): (u32, [u64; 3], Vec<Argument>) =
+                hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+            arguments
+        }
+        4 => {
+            let (arguments,): (Vec<Argument>,) =
                 hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             arguments
         }

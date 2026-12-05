@@ -1,4 +1,4 @@
-//! `Graphs`: the single implementation of the profile run, the rehearsal, capture, replay and the
+//! `Graphs`: the single implementation of the profile run, the planning walk, capture, replay and the
 //! switch of generations, for every runner.
 //!
 //! A runner computes one forward per bucket ([`Forward::forward`]). `Graphs` runs it four ways,
@@ -13,17 +13,18 @@
 //!   divided by. A rank's start runs it once, over graphs that hold no device,
 //!   and the serving graphs and every forward instance beside them take its result
 //!   ([`Profiles`], [`Graphs::adopt_profiles`]).
-//! - **Rehearsal.** A kernel whose first use is host work a capture cannot record (a native
-//!   entry that builds its runner, allocates its workspace or tunes its tactics on first use) is
-//!   first used by a rehearsal ([`Graphs::rehearse`]), once per kernel on a device: a bucket is
-//!   rehearsed only when it launches a native kernel no earlier rehearsal of the device ran
-//!   ([`Graphs::first_uses`]). The forward runs eagerly over idle inputs, under a
-//!   rehearsal context ([`ops::Context::rehearsal`]), in device memory of its own, so it writes no
-//!   tensor a serving forward reads and meets no other rank. Its kernels are ordered on the
-//!   runner's stream, between the serving replays: a native library may keep scratch of its own
-//!   (the workspace of the MXFP8 block products, `mxfp8_gemm.cu`) that the graphs which call the
-//!   same library use as well, and a rehearsal running beside a replay on another stream writes
-//!   it while the replay reads it.
+//! - **Planning.** A native module's launch may do host work a capture cannot record: build a
+//!   cuBLASLt plan or a vendor runner for a shape, load a kernel library, raise a function
+//!   attribute. A planning walk ([`Graphs::plan`]) does that work before the bucket's capture:
+//!   the forward runs over idle inputs under a planning context ([`ops::Context::planning`]),
+//!   which launches nothing, issues no copy and meets no other rank, and hands each native call
+//!   to its module's plan entry ([`ops::plan`]). An entry runs a kernel only where the work it
+//!   does is done by running one (cuBLASLt's first `cublasLtMatmul` of an algorithm loads its
+//!   kernels), once per device and algorithm, writing the walk's own device memory. Those runs
+//!   are ordered on the runner's stream, between the serving replays: a native library may keep
+//!   scratch of its own (the workspace of the MXFP8 block products, `mxfp8_gemm.cu`) that the
+//!   graphs which call the same library use as well, and a run beside a replay on another
+//!   stream would write it while the replay reads it.
 //! - **Capture.** The forward is captured on a stream beside the serving one
 //!   ([`Graphs::capture`]), with its launch table, the fingerprint of each launch, its input
 //!   copies and its output tensors, in one forward of the bucket, and instantiated at its first
@@ -41,13 +42,13 @@
 //! stream. Its worker's capture thread holds two more over the runner's second forward instance
 //! (`Runner::capturer`): graphs **beside** the runner's ([`Graphs::beside`]), whose context
 //! launches on a capture stream with an allocator over the runner's region, so a capture records
-//! the addresses a capture of the runner would; and a **rehearsal**'s ([`Graphs::rehearsal`]),
-//! whose input tensors and allocator region are a device allocation sized for the forwards of
-//! the runner's captured buckets, the only ones a rehearsal runs ([`Graphs::rehearsal_peak`]),
-//! made once and shared by every rehearsal's graphs of the runner: the rehearsal region of the
-//! standing update room, so no generation that rehearses within it allocates or releases it
-//! beside the serving graphs. A generation whose captured buckets outgrow it states a region of
-//! its own in what it takes beside serving before it rehearses ([`Graphs::over`]).
+//! the addresses a capture of the runner would; and **planning** graphs ([`Graphs::planning`]),
+//! whose input tensors and allocator addresses lie in a device allocation sized for the
+//! forwards of the runner's captured buckets, the only ones a planning walk walks
+//! ([`Graphs::planning_peak`]), and whose plan entries' runs write in it: made once and shared
+//! by every planning graphs of the runner, the planning region of the standing update room, so
+//! no generation that plans within it allocates or releases it beside the serving graphs. A generation whose captured buckets outgrow it states a region of
+//! its own in what it takes beside serving before it plans ([`Graphs::over`]).
 //!
 //! ## Memory
 //!
@@ -87,7 +88,8 @@
 //!
 //! [`Graphs::meta`] holds no stream. It runs profile runs, and the whole generation state
 //! machine with every device step left out: a capture records the launch table and the input
-//! copies of a meta forward and no executable, a rehearsal runs nothing, and a replay is refused.
+//! copies of a meta forward and no executable, a planning walk plans nothing, and a replay is
+//! refused.
 //! A runner built over it makes its input tensors on the meta device.
 
 mod barrier;
@@ -141,7 +143,7 @@ type Copies = Vec<ops::InputCopy>;
 /// its buckets shared among instances of the runner ([`Graphs::profile_buckets`]); the serving
 /// graphs of its runners take its result ([`Graphs::adopt_profiles`]) instead of profiling
 /// again, and every forward instance beside them reads it ([`Graphs::beside`],
-/// [`Graphs::rehearsal`]).
+/// [`Graphs::planning`]).
 #[derive(Clone, Debug, Default)]
 pub struct Profiles {
     tables: std::collections::HashMap<Bucket, Table>,
@@ -156,10 +158,10 @@ pub struct Profiles {
     input_peak: u64,
 }
 
-/// The device's native kernels whose first use ran ([`Graphs::rehearse`]), keyed by the image's
-/// address: a native entry's first use on a device (such as creating its cuBLASLt handle, or
-/// building a trtllm-gen runner) is host work a capture cannot record, and
-/// happens once per native image on a device, whichever bucket launches it first. The weak
+/// The device's native kernels whose first use a planning walk planned ([`Graphs::plan`]), keyed
+/// by the image's address: a native entry's first use on a device (such as creating its cuBLASLt
+/// handle, or building a trtllm-gen runner) is host work a capture cannot record, which its plan
+/// entry does once per native image on a device, whichever bucket launches it first. The weak
 /// reference keeps the address of an image the process released from naming another, and states
 /// that it was released.
 pub type FirstUses = std::collections::HashMap<usize, std::sync::Weak<ops::Image>>;
@@ -169,10 +171,10 @@ pub type FirstUses = std::collections::HashMap<usize, std::sync::Weak<ops::Image
 type Axes = Vec<ops::Member>;
 
 /// What a runner computes, apart from how it serves: its buckets and the one forward that is run
-/// on the meta device, captured, rehearsed and run again before each replay, over its graphs.
+/// on the meta device, captured, planned and run again before each replay, over its graphs.
 ///
 /// A runner is one ([`Runner`]), and so is the second instance of its forward a runner makes for
-/// its worker's capture thread ([`Runner::capturer`]): the capture thread profiles, rehearses and
+/// its worker's capture thread ([`Runner::capturer`]): the capture thread profiles, plans and
 /// captures through this trait alone, and calls nothing else of a runner.
 pub trait Forward: Send {
     /// The buckets warm-up captures, largest first.
@@ -190,7 +192,7 @@ pub trait Forward: Send {
     }
 
     /// The forward of one bucket over the runner's input tensors: the one function that is run
-    /// on the meta device, rehearsed, captured, and run again by `prepare_inputs` before each
+    /// on the meta device, planned, captured, and run again by `prepare_inputs` before each
     /// replay.
     ///
     /// It computes under the context installed on the thread, reads the runner's input tensors
@@ -205,9 +207,8 @@ pub trait Forward: Send {
 
     /// Writes into `columns`, the bytes of the runner's input tensors in the layout of their
     /// device block, the inputs of an idle step of `bucket`: rows that address no slot, page,
-    /// token or request, so a forward over them reads and writes no request's state. A rehearsal
-    /// runs a bucket's forward over these, in memory of its own, before the bucket is captured
-    /// under kernels whose first use a capture cannot record ([`Graphs::rehearse`]).
+    /// token or request, so a forward over them reads and writes no request's state. A planning
+    /// walk walks a bucket's forward over these before the bucket is captured ([`Graphs::plan`]).
     ///
     /// # Errors
     ///
@@ -263,16 +264,14 @@ pub struct Costs {
     pub kernel_nodes: u64,
 }
 
-/// The host time of one rehearsal ([`Graphs::rehearse`]), in two parts: issuing its forward,
-/// which holds every first use of a kernel and every plan a native module builds for a shape
-/// (both host work), and the wait for the stream to run what was left of the forward once it was
-/// issued. Zero for graphs that hold no device.
+/// What one planning walk of a bucket cost ([`Graphs::plan`]): its host time and what its plan
+/// entries did. Zero for graphs that hold no device.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Rehearsed {
-    /// From the region's fill to the forward's last launch issued.
-    pub issued: Duration,
-    /// From the forward's last launch to the stream's end of it.
-    pub waited: Duration,
+pub struct PlanCost {
+    /// The host time of the walk, the plan entries' runs and the waits for them included.
+    pub walk: Duration,
+    /// The plan entries the walk called, the runs they enqueued and the time of those runs.
+    pub planned: ops::plan::Planned,
 }
 
 /// The captured graphs of one runner, the context its forwards compute under, and the
@@ -291,8 +290,8 @@ pub struct Graphs {
     /// The slots the input buffer starts with.
     slots: usize,
     /// The lease of the block of the runner's input tensors: the start of the runner's region,
-    /// and for a rehearsal's graphs the start of the rehearsal's memory while it rehearses;
-    /// `None` for graphs that hold no device, and for a rehearsal's before it rehearses.
+    /// and for a planning walk's graphs the start of the planning walk's memory while it plans;
+    /// `None` for graphs that hold no device, and for a planning walk's before it plans.
     input_block: RefCell<Option<Lease>>,
     /// Optional local-group spin barrier aligning TP ranks immediately before `cuGraphLaunch`.
     launch_barrier: RefCell<Option<Arc<LaunchBarrier>>>,
@@ -460,21 +459,21 @@ impl Graphs {
         Ok(graphs)
     }
 
-    /// Graphs of a rehearsal, for the rehearsal instance of the runner's forward
-    /// (`Runner::capturer`): their input tensors and allocator region are the runner's rehearsal
-    /// region, which the first rehearsal's graphs of these graphs make, sized for `captured`, the
-    /// buckets the runner captures and so rehearses ([`Graphs::rehearsal_peak`]), and every later
-    /// one shares, held for as long as any of them (the rehearsal region of the standing update
-    /// room, `docs/configuration.md`). Each rehearsal runs under a rehearsal context
-    /// ([`ops::Context::rehearsal`]) on the runner's stream, between its replays (module
-    /// documentation). Graphs that hold no device give graphs that hold none, whose rehearsals
-    /// run nothing.
+    /// Graphs of a planning walk, for the planning instance of the runner's forward
+    /// (`Runner::capturer`): their input tensors and allocator region are the runner's planning
+    /// region, which the first planning graphs of these graphs make, sized for `captured`, the
+    /// buckets the runner captures and so plans ([`Graphs::planning_peak`]), and every later
+    /// one shares, held for as long as any of them (the planning region of the standing update
+    /// room, `docs/configuration.md`). Each planning walk walks under a planning context
+    /// ([`ops::Context::planning`]) whose runs are ordered on the runner's stream, between its
+    /// replays (module documentation). Graphs that hold no device give graphs that hold none,
+    /// whose planning walks plan nothing.
     ///
     /// # Errors
     ///
-    /// When the stream, a group's side stream, the page-locked input buffer or the rehearsal's
+    /// When the stream, a group's side stream, the page-locked input buffer or the planning walk's
     /// device memory cannot be created.
-    pub fn rehearsal(&self, captured: &[Bucket]) -> Result<Self> {
+    pub fn planning(&self, captured: &[Bucket]) -> Result<Self> {
         let Some(cuda) = &self.device else {
             return self.beside();
         };
@@ -485,21 +484,21 @@ impl Graphs {
         let stream = cuda.stream.clone();
         let buffer = InputBuffer::pinned(cuda.stream.device(), self.inputs, values, 1)?;
 
-        let memory = self.rehearsal_region(captured)?;
-        let rehearsing = Self::build_cuda(
+        let memory = self.planning_region(captured)?;
+        let planning = Self::build_cuda(
             cuda.launching.beside(stream.clone())?,
             stream,
             cuda.replays_on.clone(),
             cuda.region.clone(),
         );
-        *rehearsing.rehearsal.borrow_mut() = Some(memory);
+        *planning.planning.borrow_mut() = Some(memory);
         let graphs = Self {
-            device: Some(rehearsing),
+            device: Some(planning),
             profile: Context::meta(None),
             preparing: Context::meta(None),
             inputs: self.inputs,
             slots: 1,
-            // No input tensor of a rehearsal's forward lies anywhere until it rehearses.
+            // No input tensor of a planning walk's forward lies anywhere until it plans.
             input_block: RefCell::new(None),
             launch_barrier: RefCell::new(None),
             eager_staging: RefCell::new(None),
@@ -507,35 +506,35 @@ impl Graphs {
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
         self.apply_splits(&graphs)?;
-        // A rehearsal's input values are bounded by the profiled forwards' ([`Graphs::input_peak`]).
+        // A planning walk's input values are bounded by the profiled forwards' ([`Graphs::input_peak`]).
         graphs.adopt_profiles(&self.profiles());
         Ok(graphs)
     }
 
-    /// The runner's rehearsal region (`update::RehearsalRegion`): made once, by the first
-    /// rehearsal's graphs of these graphs (the worker's, before its warm-up), as large as a
-    /// rehearsal of any bucket of `captured` needs ([`Graphs::rehearsal_peak`]), and shared by
-    /// every later one, so no generation that rehearses within it allocates or releases it beside
-    /// the serving graphs (the standing update room's rehearsal region,
+    /// The runner's planning region (`update::PlanningRegion`): made once, by the first
+    /// planning graphs of these graphs (the worker's, before its warm-up), as large as a
+    /// planning of any bucket of `captured` needs ([`Graphs::planning_peak`]), and shared by
+    /// every later one, so no generation that plans within it allocates or releases it beside
+    /// the serving graphs (the standing update room's planning region,
     /// `docs/configuration.md`). Graphs of a shape hold theirs from [`Graphs::over`] on.
     ///
-    /// The region holds what the rehearsals run, the captured buckets' forwards, and not the
+    /// The region holds what the planning walks walk, the captured buckets' forwards, and not the
     /// runner's region, which is sized for the widest step the deployment's options allow: a
     /// generation whose buckets outgrow it states a larger one in what it takes beside serving
-    /// before it rehearses (`Worker::measure`, `Worker::profile`).
+    /// before it plans (`Worker::measure`, `Worker::profile`).
     ///
     /// # Errors
     ///
     /// Graphs that hold no device, or memory that cannot be allocated.
-    fn rehearsal_region(&self, captured: &[Bucket]) -> Result<Arc<update::RehearsalRegion>> {
+    fn planning_region(&self, captured: &[Bucket]) -> Result<Arc<update::PlanningRegion>> {
         let cuda = self.cuda()?;
-        let mut held = cuda.rehearsal.borrow_mut();
+        let mut held = cuda.planning.borrow_mut();
         if let Some(region) = held.as_ref() {
             return Ok(Arc::clone(region));
         }
 
-        let bytes = self.rehearsal_peak(captured);
-        let region = Arc::new(update::RehearsalRegion::new(
+        let bytes = self.planning_peak(captured);
+        let region = Arc::new(update::PlanningRegion::new(
             cuda.stream.device(),
             usize::try_from(bytes)
                 .map_err(|_| Error::Invalid("a region past the address space".into()))?,
@@ -545,18 +544,18 @@ impl Graphs {
             bytes,
             region = cuda.region.bytes(),
             buckets = captured.len(),
-            "the runner's rehearsal region holds its captured buckets"
+            "the runner's planning region holds its captured buckets"
         );
         *held = Some(Arc::clone(&region));
         Ok(region)
     }
 
-    /// The bytes of rehearsal region a rehearsal of any bucket of `captured` computes in
-    /// ([`Graphs::rehearse`]): one alignment unit for an unaligned start, the input tensors, and
-    /// the furthest byte of the allocator's region the profiled forward of any of them reached.
+    /// The bytes of planning region a planning walk of any bucket of `captured` walks in
+    /// ([`Graphs::plan`]), whose addresses its forward takes and whose memory its runs write: one
+    /// alignment unit for an unaligned start, the input tensors, and the furthest byte of the allocator's region the profiled forward of any of them reached.
     /// A bucket these graphs hold no profile of counts as the furthest any profiled forward
     /// reached ([`Graphs::peak`]). Zero for no bucket.
-    pub fn rehearsal_peak(&self, captured: &[Bucket]) -> u64 {
+    pub fn planning_peak(&self, captured: &[Bucket]) -> u64 {
         if captured.is_empty() {
             return 0;
         }
@@ -573,26 +572,27 @@ impl Graphs {
         ALIGNMENT + self.inputs.next_multiple_of(ALIGNMENT) + reached
     }
 
-    /// The bytes of the rehearsal region these graphs hold ([`Graphs::rehearsal`]); zero while
+    /// The bytes of the planning region these graphs hold ([`Graphs::planning`]); zero while
     /// they hold none, and for graphs that hold no device.
-    pub(crate) fn rehearsal_bytes(&self) -> u64 {
+    pub(crate) fn planning_bytes(&self) -> u64 {
         self.device.as_ref().map_or(0, |cuda| {
-            cuda.rehearsal
+            cuda.planning
                 .borrow()
                 .as_ref()
                 .map_or(0, |held| held.memory.len() as u64)
         })
     }
 
-    /// Whether the rehearsal region these graphs hold holds a rehearsal of a forward that reached
-    /// `peak` bytes of the allocator's region ([`Graphs::forward_launches`]), after their input
-    /// tensors; every forward does for graphs that hold no device, whose rehearsals run nothing.
-    pub(crate) fn rehearses(&self, peak: u64) -> bool {
+    /// Whether the planning region these graphs hold holds a planning walk of a forward that
+    /// reached `peak` bytes of the allocator's region ([`Graphs::forward_launches`]), after their
+    /// input tensors; every forward does for graphs that hold no device, whose planning walks plan
+    /// nothing.
+    pub(crate) fn plans(&self, peak: u64) -> bool {
         if self.device.is_none() {
             return true;
         }
 
-        ALIGNMENT + self.inputs.next_multiple_of(ALIGNMENT) + peak <= self.rehearsal_bytes()
+        ALIGNMENT + self.inputs.next_multiple_of(ALIGNMENT) + peak <= self.planning_bytes()
     }
 
     /// Graphs of another shape of the runner, in these graphs' place (`Runner::reshape`): a
@@ -601,9 +601,9 @@ impl Graphs {
     /// the same stream, through the same groups, expert exchange and expert load, under
     /// `kernels`, the generation's; `inputs` is the bytes of the shape's input tensors, which lie
     /// at the start of `region`, the allocator's region following them, and `values` and the
-    /// input buffer are as [`Graphs::new`] takes them. `rehearsal` is the bytes of rehearsal
-    /// region the rehearsals of the shape's captured buckets compute in, as its measure stated
-    /// them ([`Graphs::rehearsal_peak`]); zero for graphs that rehearse nothing.
+    /// input buffer are as [`Graphs::new`] takes them. `planning` is the bytes of planning
+    /// region the planning walks of the shape's captured buckets walk in, as its measure stated
+    /// them ([`Graphs::planning_peak`]); zero for graphs that plan nothing.
     ///
     /// `region` is these graphs' own when it is `None`: the two shapes' graphs replay on one
     /// stream, in turn, so they address one region as two generations' graphs of a bucket do.
@@ -615,13 +615,13 @@ impl Graphs {
     /// # Errors
     ///
     /// When the region cannot hold the input tensors, or the page-locked input buffer or the
-    /// shape's own rehearsal region cannot be allocated.
+    /// shape's own planning region cannot be allocated.
     pub fn over(
         &self,
         kernels: Arc<Generation>,
         region: Option<Lease>,
         inputs: u64,
-        (values, rehearsal): (u64, u64),
+        (values, planning): (u64, u64),
     ) -> Result<Self> {
         let Some(cuda) = &self.device else {
             return self.measuring(kernels, inputs);
@@ -634,23 +634,23 @@ impl Graphs {
         let launching = cuda.launching.over(allocator)?;
         launching.set_kernels(Arc::clone(&kernels));
 
-        // The runner's rehearsal region, held from the worker's start, is the standing update
-        // room's: a shape whose rehearsals it holds rehearses in it, so it allocates no
-        // rehearsal memory beside serving. A shape whose captured buckets outgrow it takes a
-        // rehearsal region of its own, which its measure counted in what the generation takes
+        // The runner's planning region, held from the worker's start, is the standing update
+        // room's: a shape whose planning walks it holds plans in it, so it allocates no
+        // planning memory beside serving. A shape whose captured buckets outgrow it takes a
+        // planning region of its own, which its measure counted in what the generation takes
         // beside serving (`Worker::measure`), and which serves the generations after it once
         // the shape commits.
         let held = cuda
-            .rehearsal
+            .planning
             .borrow()
             .as_ref()
-            .filter(|held| held.memory.len() as u64 >= rehearsal)
+            .filter(|held| held.memory.len() as u64 >= planning)
             .map(Arc::clone);
         let standing = match held {
             Some(held) => Some(held),
-            None if rehearsal > 0 => Some(Arc::new(update::RehearsalRegion::new(
+            None if planning > 0 => Some(Arc::new(update::PlanningRegion::new(
                 cuda.stream.device(),
-                usize::try_from(rehearsal)
+                usize::try_from(planning)
                     .map_err(|_| Error::Invalid("a region past the address space".into()))?,
             )?)),
             None => None,
@@ -661,7 +661,7 @@ impl Graphs {
             cuda.replays_on.clone(),
             region,
         );
-        *device.rehearsal.borrow_mut() = standing;
+        *device.planning.borrow_mut() = standing;
 
         let graphs = Self {
             device: Some(device),
@@ -671,7 +671,7 @@ impl Graphs {
             slots: self.slots,
             input_block: RefCell::new(Some(block)),
             launch_barrier: RefCell::new(self.launch_barrier.borrow().clone()),
-            // A rehearsal's graphs stage through a buffer of their own, made when they first
+            // Graphs of a shape stage through a buffer of their own, made when they first
             // stage, rather than the serving graphs' buffer a serving call may be using.
             eager_staging: RefCell::new(None),
             arena: RefCell::new(None),
@@ -764,9 +764,9 @@ impl Graphs {
             })?;
         let lease = block.slice(offset, bytes)?;
 
-        // SAFETY: the lease lies in the input block at the start of the runner's region, or in a
-        // rehearsal's memory while it rehearses, which only the copies the runner's graphs issue
-        // write.
+        // SAFETY: the lease lies in the input block at the start of the runner's region, which
+        // only the copies the runner's graphs issue write, or in the input block of a planning
+        // region while a walk holds it, which nothing writes.
         Ok(unsafe { ops::external(&lease, shape, dtype, &self.device()) }?)
     }
 
@@ -1284,7 +1284,7 @@ impl Graphs {
             lease,
             region,
             done: Event::new(EventFlags::default()),
-            rehearsal: RefCell::new(None),
+            planning: RefCell::new(None),
             load: RefCell::new(None),
         }
     }
@@ -1374,12 +1374,11 @@ impl Graphs {
     }
 
     /// The native kernels `bucket`'s forward launches under `next` whose first use has not run on
-    /// the device (`used`, [`FirstUses`]): a rehearsal of the bucket ([`Graphs::rehearse`]) runs
+    /// the device (`used`, [`FirstUses`]): a planning walk of the bucket ([`Graphs::plan`]) plans
     /// them before its capture, and the caller records them in `used` once it did. Empty when
-    /// every kernel the bucket launches is a cubin or ran before, which a capture records as it
-    /// is: a native entry builds its runner, allocates its workspace and tunes its tactics at its
-    /// first use on a device, once per kernel, so a warm-up rehearses once per distinct native
-    /// kernel and not once per bucket. Checks that `next` holds every kernel the bucket launches.
+    /// every kernel the bucket launches is a cubin or was planned before, which a capture records
+    /// as it is: a native entry builds its runner, allocates its workspace and tunes its tactics
+    /// at its first use on a device, once per kernel. Checks that `next` holds every kernel the bucket launches.
     ///
     /// # Errors
     ///
@@ -1426,76 +1425,63 @@ impl Graphs {
         Ok(())
     }
 
-    /// Rehearses `bucket` under `kernels`: its forward runs eagerly once over idle inputs
-    /// ([`Forward::idle_inputs`]), on the runner's stream between its replays and in these
-    /// graphs' own device memory, under a rehearsal context that issues no collective and no
-    /// expert exchange. A kernel whose first use is host work a capture cannot record does that
-    /// work here. Returns once the stream ran the forward. Graphs that hold no device run
-    /// nothing.
-    ///
-    /// The memory is the allocation these graphs hold ([`Graphs::rehearsal`]), sized for the
-    /// captured buckets' forwards and apart from the runner's region, so a rehearsal writes no
-    /// tensor a replay reads. It is zeroed before each
-    /// rehearsal, so a value a collective would have written reads as zero, which every index a
-    /// kernel reads keeps within its bounds.
-    ///
-    /// Returns the host time of the rehearsal's issue and wait ([`Rehearsed`]).
+    /// Plans `bucket` under `kernels`: its forward is walked once over idle inputs
+    /// ([`Forward::idle_inputs`]) under a planning context ([`ops::Context::planning`]), which
+    /// hands each native call to its module's plan entry, so a later capture of the bucket finds
+    /// every piece of host work its launches would do on their first use of a shape done. The
+    /// walk launches nothing of the forward, issues no copy and meets no other rank; an entry's
+    /// runs are ordered on the runner's stream, between its replays, and write in the planning
+    /// region these graphs hold ([`Graphs::planning`]), which no replay reads. Returns once the
+    /// stream ran them. Graphs that hold no device plan nothing.
     ///
     /// # Errors
     ///
-    /// When the memory cannot be allocated, the forward fails, or the driver refuses a copy or
-    /// the wait.
-    pub fn rehearse(
+    /// When these graphs hold no planning region, the forward or a plan entry fails, or the
+    /// driver refuses a wait.
+    pub fn plan(
         &self,
         runner: &dyn Forward,
         bucket: &Bucket,
         kernels: &Arc<Generation>,
-    ) -> Result<Rehearsed> {
+    ) -> Result<PlanCost> {
         let Some(cuda) = &self.device else {
-            return Ok(Rehearsed::default());
+            return Ok(PlanCost::default());
         };
         let began = std::time::Instant::now();
 
-        let region = cuda.rehearsal.borrow().clone().ok_or(Error::State(
-            "the graphs are not a rehearsal's and hold no memory to rehearse in",
+        let region = cuda.planning.borrow().clone().ok_or(Error::State(
+            "the graphs are not planning graphs and hold no memory to plan in",
         ))?;
-        // The region is the rehearsal's until the device passed what it issued there, which
-        // the wait below covers.
+        // The region is this walk's until the device passed the runs it wrote there, which each
+        // entry that ran something waits for (`ops::plan::Planner`).
         let _turn = service::lock(&region.turn);
         let memory = region.memory.lease();
         let (block, allocator) = split_region(&memory, self.inputs)?;
-        *self.input_block.borrow_mut() = Some(block.clone());
+        *self.input_block.borrow_mut() = Some(block);
 
-        // The rehearsal's fill and copies hold the region until the device passed them.
-        let mut held = platform::fill_u8(&memory, 0, &cuda.stream)?;
-
+        // The forward computes its host values from the columns of an idle step, lent as a meta
+        // forward's are; the walk copies none of them to the device.
         let slot = self.fill_slot(|columns| runner.idle_inputs(bucket, columns))?;
-        held.join(self.with_buffer(|buffer| {
-            buffer.issue(slot, &cuda.stream, Some(&block), self.inputs, &[])
-        })?)?;
+        let planning = cuda.launching.planning(cuda.stream.clone(), allocator)?;
+        planning.set_kernels(Arc::clone(kernels));
+        let lent = self.lend_values(&planning, slot);
 
-        let rehearsal = cuda.launching.rehearsal(cuda.stream.clone(), allocator)?;
-        rehearsal.set_kernels(Arc::clone(kernels));
-        self.lend_values(&rehearsal, slot)?;
-
-        let rehearsed = computing(Some(&rehearsal), runner.packages(), || {
-            runner.forward(bucket)
+        let walked = lent.and_then(|()| {
+            computing(Some(&planning), runner.packages(), || {
+                runner.forward(bucket)
+            })
         });
-        let issued = began.elapsed();
-
-        // The forward's copies read the slot, and its kernels the memory: both are free once the
-        // stream ran what the forward issued, whether it ran to its end or not. Preserve any
-        // forward failure ahead of follow-on cleanup errors on a poisoned CUDA context.
         let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
-        let recorded = cuda.done.record(&cuda.stream);
-        let synced = cuda.done.synchronize();
-        rehearsed?;
+        walked?;
         released?;
-        recorded?;
-        synced?;
-        Ok(Rehearsed {
-            issued,
-            waited: began.elapsed().saturating_sub(issued),
+
+        let planned = planning
+            .planner()
+            .map(|planner| planner.planned())
+            .unwrap_or_default();
+        Ok(PlanCost {
+            walk: began.elapsed(),
+            planned,
         })
     }
 

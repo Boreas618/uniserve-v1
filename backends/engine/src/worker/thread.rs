@@ -11,7 +11,7 @@ use platform::cupti::blocking::{Calls, Watched};
 use platform::{DeviceId, Done, Pending};
 use storage::runtime::{Request, RequestId};
 
-use super::capture::{self, Capturer, Key, Readiness, Rehearser, Work};
+use super::capture::{self, Capturer, Key, PlanPart, Readiness, Work};
 use super::completion::{Status, Waker, add_stamp};
 use super::queue::{Entry, Queue};
 use super::{
@@ -512,8 +512,8 @@ impl Thread {
                 BatchOutput::default(),
                 self.stamp(requests)?,
             )))),
-            Job::Capture(rehearser) => {
-                self.capture(rehearser)?;
+            Job::Capture(plan_part) => {
+                self.capture(plan_part)?;
                 Ok(done)
             }
             Job::Prepare(next, change) => {
@@ -1145,10 +1145,10 @@ impl Thread {
     /// captures of the communicator's other graphs, which another thread ends meanwhile. So the
     /// capture thread captures such a runner's buckets alone, one after the other.
     ///
-    /// The capture thread rehearses every bucket as `rehearser` before it captures any
-    /// ([`super::capture::Rehearsals`]); a warm-up that fails before it hands them drops the
-    /// rehearser, which ends its part as failed.
-    fn capture(&mut self, rehearser: Rehearser) -> Result<()> {
+    /// The capture thread plans every bucket as `plan_part` before it captures any
+    /// ([`super::capture::Plans`]); a warm-up that fails before it hands them drops the
+    /// part, which ends it as failed.
+    fn capture(&mut self, plan_part: PlanPart) -> Result<()> {
         let kernels = self.serving()?;
         let number = kernels.number();
 
@@ -1198,7 +1198,7 @@ impl Thread {
             None,
             buckets,
             (capture::Instances::new(), extra_capturers, false),
-            Some(rehearser),
+            Some(plan_part),
         )
         .inspect_err(|error| self.readiness.fail(number, error.to_string()))
     }
@@ -1485,14 +1485,14 @@ impl Thread {
             .reshaped()
             .ok_or(Error::State("a runner that reshaped holds no shape"))?;
         let capture = runner.reshaped_capturer(graphs.beside()?)?;
-        // The shape's graphs hold the rehearsal region its measure sized (`Graphs::over`).
-        let rehearsal = runner.reshaped_capturer(graphs.rehearsal(&capture.buckets())?)?;
+        // The shape's graphs hold the planning region its measure sized (`Graphs::over`).
+        let planning = runner.reshaped_capturer(graphs.planning(&capture.buckets())?)?;
         let sent = capture
             .buckets()
             .into_iter()
             .map(|bucket| ((index, bucket), None, false))
             .collect();
-        Ok((sent, Some((capture, rehearsal))))
+        Ok((sent, Some((capture, planning))))
     }
 
     /// Hands `buckets` of generation `kernels` to the capture thread, beside `serving`, and
@@ -1514,16 +1514,16 @@ impl Thread {
     }
 
     /// [`Self::hand`] with the extra capture instances of a warm-up and its part in the
-    /// process's rehearsals (`None` beside serving).
+    /// process's planning walks (`None` beside serving).
     fn hand_with_extra(
         &mut self,
         kernels: Arc<Generation>,
         serving: Option<Arc<Generation>>,
         buckets: Vec<capture::Handed>,
         extra: CaptureExtras,
-        rehearser: Option<Rehearser>,
+        plan_part: Option<PlanPart>,
     ) -> Result<()> {
-        self.hand_with_retargets(kernels, serving, buckets, Vec::new(), extra, rehearser)
+        self.hand_with_retargets(kernels, serving, buckets, Vec::new(), extra, plan_part)
     }
 
     fn hand_with_retargets(
@@ -1533,7 +1533,7 @@ impl Thread {
         buckets: Vec<capture::Handed>,
         retargets: Vec<(Key, crate::runner::graphs::RetargetPlan)>,
         (instances, extra_capturers, recapture): CaptureExtras,
-        rehearser: Option<Rehearser>,
+        plan_part: Option<PlanPart>,
     ) -> Result<()> {
         let number = kernels.number();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1580,7 +1580,7 @@ impl Thread {
             recapture,
             resident,
             cancelled,
-            rehearser,
+            plan_part,
         })
     }
 
@@ -1731,7 +1731,7 @@ impl Thread {
         let graphs = runner.graphs();
         let instances = (
             runner.capturer(graphs.beside()?)?,
-            runner.capturer(super::rehearsal(runner.as_ref())?)?,
+            runner.capturer(super::planning(runner.as_ref())?)?,
         );
         self.capturer.renew(index, instances)?;
         Ok(())

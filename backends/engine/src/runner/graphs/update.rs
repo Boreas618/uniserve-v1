@@ -27,19 +27,20 @@ type ImagePairs = Vec<(Arc<ops::Image>, Arc<ops::Image>)>;
 /// A retarget's cloned graph templates, the images they launch, and the replaced images.
 type Templates = (Box<dyn Recording>, Vec<Arc<ops::Image>>, ImagePairs);
 
-/// The rehearsal region of a runner's standing update room (`docs/configuration.md`): device
+/// The planning region of a runner's standing update room (`docs/configuration.md`): device
 /// memory sized for the captured buckets of the generation it was made for
-/// ([`Graphs::rehearsal_peak`]), which a rehearsal of a bucket on the capture thread
-/// ([`Graphs::rehearse`]) computes in, its input tensors at its start and its allocations after
-/// them. A rehearsal takes the region's turn for its whole use and returns it only once the device
-/// passed what it issued there, so no two rehearsals compute in it at once.
-pub(crate) struct RehearsalRegion {
+/// ([`Graphs::planning_peak`]), which a planning walk of a bucket on the capture thread
+/// ([`Graphs::plan`]) walks in: its input tensors at its start, the addresses of its allocations
+/// after them, and the memory its plan entries' runs write. A planning walk takes the region's
+/// turn for its whole use and returns it only once the device passed the runs it wrote there, so
+/// no two planning walks use it at once.
+pub(crate) struct PlanningRegion {
     pub(super) memory: Arc<DeviceAllocation>,
-    /// Held by the rehearsal computing in the region, so no two do at once.
+    /// Held by the planning walk in the region, so no two use it at once.
     pub(super) turn: std::sync::Mutex<()>,
 }
 
-impl RehearsalRegion {
+impl PlanningRegion {
     /// A region of `bytes` bytes of `device`'s memory.
     pub(super) fn new(device: platform::DeviceId, bytes: usize) -> Result<Self> {
         Ok(Self {
@@ -55,8 +56,8 @@ pub(super) struct Cuda {
     /// The stream these graphs' captures are replayed on: their own, or for graphs beside a
     /// runner's, the runner's, whose step markers the captured range markers read.
     pub(super) replays_on: Stream,
-    /// The context that launches: a serving runner's eager forwards compute under it, and graphs beside them capture under it. A rehearsal's graphs derive each rehearsal's
-    /// context from it.
+    /// The context that launches: a serving runner's eager forwards compute under it, and graphs
+    /// beside them capture under it. Planning graphs derive each walk's planning context from it.
     pub(super) launching: Context,
     /// The lease of the runner's region: its input tensors, then its allocator's. Every input
     /// tensor, every tensor a forward allocates and every graph captured over them holds it.
@@ -64,13 +65,13 @@ pub(super) struct Cuda {
     /// Recorded on the stream behind each replay and eager forward: what a reader of the
     /// outputs waits on.
     pub(super) done: Event,
-    /// The device memory rehearsals of these graphs' buckets run in, sized for the captured
-    /// buckets of the generation it was made for ([`Graphs::rehearsal_peak`]): made by the first
-    /// [`Graphs::rehearsal`] of the graphs and shared by every graphs made from them so, and by
-    /// the graphs of a shape whose rehearsals it holds ([`Graphs::over`]). Held for as long as
-    /// any of them, so no generation that rehearses within it allocates or releases it beside
+    /// The device memory planning walks of these graphs' buckets walk in, sized for the captured
+    /// buckets of the generation it was made for ([`Graphs::planning_peak`]): made by the first
+    /// [`Graphs::planning`] of the graphs and shared by every graphs made from them so, and by
+    /// the graphs of a shape whose planning walks it holds ([`Graphs::over`]). Held for as long as
+    /// any of them, so no generation that plans within it allocates or releases it beside
     /// the serving graphs. `None` until the first such graphs are made.
-    pub(super) rehearsal: RefCell<Option<Arc<RehearsalRegion>>>,
+    pub(super) planning: RefCell<Option<Arc<PlanningRegion>>>,
     /// The runner's expert load, which the launching context lends its forwards, once it was
     /// given its routed layers ([`Graphs::set_expert_load`]).
     pub(super) load: RefCell<Option<Counters>>,
@@ -116,8 +117,8 @@ pub(super) struct State {
     /// offsets ([`input_bound`]).
     pub(super) inputs: HashMap<Bucket, u64>,
     /// The furthest byte of the allocator's region each profiled bucket's forward reached: what
-    /// a rehearsal of the bucket allocates in the rehearsal region after the input tensors
-    /// ([`Graphs::rehearsal_peak`]).
+    /// a planning walk of the bucket allocates in the planning region after the input tensors
+    /// ([`Graphs::planning_peak`]).
     pub(super) peaks: HashMap<Bucket, u64>,
     /// The furthest bytes of the allocator's region and of the input buffer the forwards of a
     /// profile pass these graphs adopted reached ([`Graphs::adopt_profiles`]).
@@ -127,7 +128,7 @@ pub(super) struct State {
     /// The replays of each bucket since the graphs were made: what orders a generation's
     /// captures, the most used bucket first ([`Graphs::prepare`]).
     pub(super) uses: HashMap<Bucket, u64>,
-    /// The input buffer: page-locked for graphs that serve or rehearse, and made at the first
+    /// The input buffer: page-locked for graphs that serve or plan, and made at the first
     /// use over ordinary host memory for graphs that hold no device or capture beside.
     pub(super) buffer: Option<InputBuffer>,
     /// The step prepared for a bucket, until the replay or the eager forward that issues it.
@@ -481,7 +482,7 @@ impl Graphs {
     /// device count nothing.
     ///
     /// Set it before graphs beside these are made ([`Graphs::beside`]): their context lends the
-    /// load as it stands, so the graphs they capture count into the same counters. A rehearsal
+    /// load as it stands, so the graphs they capture count into the same counters. A planning walk
     /// and a shadow probe step count nothing.
     ///
     /// # Errors
@@ -909,8 +910,8 @@ impl Graphs {
     /// The device bytes a generation that captures `buckets` again (every bucket when `None`)
     /// takes beside the serving graphs until its commit: the instantiations of their serving
     /// graphs, each captured again for it and instantiated beside serving. Each graph's figure is
-    /// what its instantiation measured ([`Costs::bytes`]). The rehearsals' memory is not counted:
-    /// it is held from the worker's start ([`Graphs::rehearsal`]). With `None`, the graphs part
+    /// what its instantiation measured ([`Costs::bytes`]). The planning walks' memory is not counted:
+    /// it is held from the worker's start ([`Graphs::planning`]). With `None`, the graphs part
     /// of the standing update room a rank reserves once its graphs are instantiated
     /// (`WeightBinding::reserve_serving`).
     pub(crate) fn update_bytes(&self, buckets: Option<&BTreeSet<Bucket>>) -> u64 {
@@ -958,7 +959,7 @@ impl Graphs {
     /// takes beside the serving graphs until its commit ([`Graphs::retargets`]): the
     /// instantiation of each graph it copies or captures again, each at what its serving
     /// graph's measured ([`Costs::bytes`]), as [`Graphs::update_bytes`] counts them. The buckets
-    /// it captures again rehearse in the runner's rehearsal region, which is held from the
+    /// it captures again plan in the runner's planning region, which is held from the
     /// worker's start and so is not counted.
     ///
     /// # Errors
@@ -1338,7 +1339,7 @@ impl Graphs {
     }
 
     /// The kernels the serving forwards of these graphs launched since they were made: every
-    /// kernel node of each replayed graph and every launch of each eager forward. Rehearsals and
+    /// kernel node of each replayed graph and every launch of each eager forward. Plans and
     /// captures are not serving forwards; graphs that hold no device launch none.
     pub(crate) fn launches(&self) -> u64 {
         self.state.borrow().launches
@@ -1355,7 +1356,7 @@ impl Graphs {
 
     /// The serving forwards of these graphs since they were made, by how they ran: the graphs
     /// [`Graphs::replay`] launched, then the forwards [`Graphs::eager`] ran to the end.
-    /// Rehearsals and captures are not serving forwards; graphs that hold no device run none.
+    /// Plans and captures are not serving forwards; graphs that hold no device run none.
     pub(crate) fn forwards(&self) -> (u64, u64) {
         let state = self.state.borrow();
         (state.replays, state.eager)
@@ -1455,8 +1456,8 @@ pub(super) fn needs_generation_capture(
 }
 
 /// The native kernels `profiled`, a bucket's launch table for `bucket`, launches under `next`
-/// whose first use for that bucket's shape on the device has not run (`used` holds the ones that
-/// ran, [`super::FirstUses`]), each once, in launch order: what a rehearsal of the bucket runs
+/// whose first use on the device was not planned (`used` holds the ones that were,
+/// [`super::FirstUses`]), each once, in launch order: what a planning walk of the bucket plans
 /// first, before it is captured. A cubin has no first use a capture cannot record.
 pub(super) fn first_uses(
     profiled: &Table,

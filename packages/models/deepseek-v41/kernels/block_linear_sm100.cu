@@ -48,6 +48,7 @@
 
 #include "lamport_rings.cuh"
 #include "hlse_pdl.h"
+#include "hlse_plan.h"
 
 typedef struct hlse_block_linear_call {
   const void* a_ptr;
@@ -3226,6 +3227,11 @@ int32_t fail(hlse_block_linear_call* call, const char* msg) {
   return 1;
 }
 
+// Raises the dynamic shared memory (past 40 KiB) and, where asked, the shared-memory carveout of
+// the kernel instance in slot `kid` on the state's device, once per device and slot. The plan
+// entry reaches it for the slot the call selects before any capture of a launch, so a launch
+// finds the slot raised; a launch without a plan before it raises it here with the thread's
+// capture mode relaxed, so a capture open elsewhere in the process does not refuse the call.
 template <typename KernelFn>
 cudaError_t ensure_smem(
     DeviceState& state, int kid, KernelFn kernel, size_t smem, bool max_shared = false) {
@@ -3308,7 +3314,11 @@ cudaError_t launch_pdl_cluster_z(
   return cudaLaunchKernelEx(&config, kernel, args...);
 }
 
-template <int BM, bool SWIZZLED_A_SC>
+// What the dispatch over the call's kernel instance does with the instance and slot it selects:
+// the plan entry's host work alone (`ensure_smem`), or that work and the launch.
+enum class Use { kPlan, kLaunch };
+
+template <Use U, int BM, bool SWIZZLED_A_SC>
 cudaError_t launch_c4_dsmem_variant(
     DeviceState& state,
     int kid,
@@ -3323,7 +3333,7 @@ cudaError_t launch_c4_dsmem_variant(
   // Every tile height takes the maximum shared-memory carveout, so the kernel does not force a
   // carveout change (and the drain it costs) against the MaxShared kernels around it.
   const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
-  if (attr_err != cudaSuccess) return attr_err;
+  if (attr_err != cudaSuccess || U == Use::kPlan) return attr_err;
   return launch_pdl_cluster_z<4>(
       kernel, dim3(n_tiles, tiles_m, 4u), 224, kSmem, stream, w_tmap, a_tmap,
       static_cast<const uint8_t*>(call->a_sc_ptr), static_cast<const uint8_t*>(call->w_sc_ptr),
@@ -3331,7 +3341,7 @@ cudaError_t launch_c4_dsmem_variant(
       call->out_pitch);
 }
 
-template <int BM>
+template <Use U, int BM>
 cudaError_t launch_c8_dsmem_bf16_variant(
     DeviceState& state,
     int kid,
@@ -3344,7 +3354,7 @@ cudaError_t launch_c8_dsmem_bf16_variant(
   constexpr size_t kSmem = bl_c4_dsmem_smem_bytes<BM, bl_dsmem_stages<8, BM, false>()>();
   auto kernel = block_linear_c8_dsmem_bf16_kernel<BM>;
   const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
-  if (attr_err != cudaSuccess) return attr_err;
+  if (attr_err != cudaSuccess || U == Use::kPlan) return attr_err;
   return launch_pdl_cluster_z<8>(
       kernel, dim3(n_tiles, tiles_m, 8u), 224, kSmem, stream, w_tmap, a_tmap,
       static_cast<const uint8_t*>(call->a_sc_ptr), static_cast<const uint8_t*>(call->w_sc_ptr),
@@ -3371,7 +3381,7 @@ bool encode_tmap_u8_2d(
              CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
-template <int BM, bool SPLIT_K, bool QUANT_OUT, bool SWIZZLE_SCALES, bool SWIZZLED_A_SC = false>
+template <Use U, int BM, bool SPLIT_K, bool QUANT_OUT, bool SWIZZLE_SCALES, bool SWIZZLED_A_SC = false>
 cudaError_t launch_mxfp8_variant(
     DeviceState& state,
     int kid,
@@ -3385,7 +3395,7 @@ cudaError_t launch_mxfp8_variant(
     static_assert(!SWIZZLED_A_SC, "SWIZZLED_A_SC requires BM >= 32");
     auto kernel = block_linear_mxfp8_small_kernel<BM, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES>;
     const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
-    if (attr_err != cudaSuccess) return attr_err;
+    if (attr_err != cudaSuccess || U == Use::kPlan) return attr_err;
     return launch_pdl(
         kernel, dim3(grid_blocks, 1, 1), 224, kSmem, stream, w_tmap,
         static_cast<const uint8_t*>(call->a_ptr), static_cast<const uint8_t*>(call->a_sc_ptr),
@@ -3401,7 +3411,7 @@ cudaError_t launch_mxfp8_variant(
     auto kernel =
         block_linear_mxfp8_tma_kernel<BM, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, SWIZZLED_A_SC>;
     const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
-    if (attr_err != cudaSuccess) return attr_err;
+    if (attr_err != cudaSuccess || U == Use::kPlan) return attr_err;
     return launch_pdl(
         kernel, dim3(grid_blocks, 1, 1), 224, kSmem, stream, w_tmap, *a_tmap,
         static_cast<const uint8_t*>(call->a_sc_ptr), static_cast<const uint8_t*>(call->w_sc_ptr),
@@ -3415,7 +3425,7 @@ cudaError_t launch_mxfp8_variant(
   }
 }
 
-template <bool SPLIT_K, bool QUANT_OUT, bool SWIZZLE_SCALES>
+template <Use U, bool SPLIT_K, bool QUANT_OUT, bool SWIZZLE_SCALES>
 cudaError_t dispatch_mxfp8_bm(
     DeviceState& state,
     int base_kid,
@@ -3426,26 +3436,26 @@ cudaError_t dispatch_mxfp8_bm(
     cudaStream_t stream) {
   switch (call->bm) {
     case 8:
-      return launch_mxfp8_variant<8, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
+      return launch_mxfp8_variant<U, 8, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
           state, base_kid + 0, call, w_tmap, a_tmap, grid_blocks, stream);
     case 16:
-      return launch_mxfp8_variant<16, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
+      return launch_mxfp8_variant<U, 16, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
           state, base_kid + 1, call, w_tmap, a_tmap, grid_blocks, stream);
     case 32:
-      return launch_mxfp8_variant<32, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
+      return launch_mxfp8_variant<U, 32, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
           state, base_kid + 2, call, w_tmap, a_tmap, grid_blocks, stream);
     case 64:
-      return launch_mxfp8_variant<64, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
+      return launch_mxfp8_variant<U, 64, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
           state, base_kid + 3, call, w_tmap, a_tmap, grid_blocks, stream);
     case 128:
-      return launch_mxfp8_variant<128, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
+      return launch_mxfp8_variant<U, 128, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
           state, base_kid + 4, call, w_tmap, a_tmap, grid_blocks, stream);
     default:
       return cudaErrorInvalidValue;
   }
 }
 
-template <bool SPLIT_K>
+template <Use U, bool SPLIT_K>
 cudaError_t dispatch_mxfp8_swizzled_bm(
     DeviceState& state,
     int base_kid,
@@ -3456,13 +3466,13 @@ cudaError_t dispatch_mxfp8_swizzled_bm(
     cudaStream_t stream) {
   switch (call->bm) {
     case 32:
-      return launch_mxfp8_variant<32, SPLIT_K, false, false, true>(
+      return launch_mxfp8_variant<U, 32, SPLIT_K, false, false, true>(
           state, base_kid + 0, call, w_tmap, a_tmap, grid_blocks, stream);
     case 64:
-      return launch_mxfp8_variant<64, SPLIT_K, false, false, true>(
+      return launch_mxfp8_variant<U, 64, SPLIT_K, false, false, true>(
           state, base_kid + 1, call, w_tmap, a_tmap, grid_blocks, stream);
     case 128:
-      return launch_mxfp8_variant<128, SPLIT_K, false, false, true>(
+      return launch_mxfp8_variant<U, 128, SPLIT_K, false, false, true>(
           state, base_kid + 2, call, w_tmap, a_tmap, grid_blocks, stream);
     default:
       return cudaErrorInvalidValue;
@@ -3470,6 +3480,7 @@ cudaError_t dispatch_mxfp8_swizzled_bm(
 }
 
 template <
+    Use U,
     int OUTPUT_TILE,
     int TOKEN_TILE,
     int K_TILE,
@@ -3495,7 +3506,7 @@ cudaError_t launch_wsk_variant(
   // carveout drain. The launch's values are unchanged.
   const cudaError_t attr_err =
       ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/kSmem > 40u * 1024u);
-  if (attr_err != cudaSuccess) return attr_err;
+  if (attr_err != cudaSuccess || U == Use::kPlan) return attr_err;
   const unsigned gx = static_cast<unsigned>(call->groups * (call->width / OUTPUT_TILE));
   const unsigned gy = static_cast<unsigned>((call->rows + TOKEN_TILE - 1) / TOKEN_TILE);
   return launch_pdl(
@@ -3512,7 +3523,7 @@ cudaError_t launch_wsk_variant(
       PUBLISH_MC ? call->splits : static_cast<int64_t>(1));
 }
 
-template <int TOKEN_TILE>
+template <Use U, int TOKEN_TILE>
 cudaError_t dispatch_wsk_dense(
     DeviceState& state,
     int base_kid,
@@ -3531,54 +3542,53 @@ cudaError_t dispatch_wsk_dense(
   // - Fallback (`K % 256 == 0`): 4-stage K_TILE=256 (or 1/2-stage if K <= 512).
   if (k == 512) {
     if ((n & 31) == 0 && n >= 4096) {
-      return launch_wsk_variant<32, TOKEN_TILE, 512, 1, B_WARPS_SHALLOW, false, false, false>(
+      return launch_wsk_variant<U, 32, TOKEN_TILE, 512, 1, B_WARPS_SHALLOW, false, false, false>(
           state, base_kid + 0, call, stream);
     }
-    return launch_wsk_variant<16, TOKEN_TILE, 512, 1, B_WARPS_SHALLOW, false, false, false>(
+    return launch_wsk_variant<U, 16, TOKEN_TILE, 512, 1, B_WARPS_SHALLOW, false, false, false>(
         state, base_kid + 1, call, stream);
   }
   if (k == 2048) {
     if ((n & 31) == 0 && n >= 3072) {
-      return launch_wsk_variant<32, TOKEN_TILE, 512, 4, B_WARPS_SHALLOW, false, false, false>(
+      return launch_wsk_variant<U, 32, TOKEN_TILE, 512, 4, B_WARPS_SHALLOW, false, false, false>(
           state, base_kid + 2, call, stream);
     }
-    return launch_wsk_variant<16, TOKEN_TILE, 512, 4, B_WARPS_SHALLOW, false, false, false>(
+    return launch_wsk_variant<U, 16, TOKEN_TILE, 512, 4, B_WARPS_SHALLOW, false, false, false>(
         state, base_kid + 3, call, stream);
   }
   if (k == 1280) {
     if ((n & 31) == 0 && n >= 4096) {
-      return launch_wsk_variant<32, TOKEN_TILE, 256, 5, B_WARPS_SHALLOW, false, false, false>(
+      return launch_wsk_variant<U, 32, TOKEN_TILE, 256, 5, B_WARPS_SHALLOW, false, false, false>(
           state, base_kid + 4, call, stream);
     }
-    return launch_wsk_variant<16, TOKEN_TILE, 256, 5, B_WARPS_SHALLOW, false, false, false>(
+    return launch_wsk_variant<U, 16, TOKEN_TILE, 256, 5, B_WARPS_SHALLOW, false, false, false>(
         state, base_kid + 5, call, stream);
   }
   if ((k & 511) == 0 && k >= 2560) {
     if ((n & 31) == 0 && n >= 4096) {
-      return launch_wsk_variant<32, TOKEN_TILE, 512, 4, B_WARPS_DEEP, true, false, false>(
+      return launch_wsk_variant<U, 32, TOKEN_TILE, 512, 4, B_WARPS_DEEP, true, false, false>(
           state, base_kid + 6, call, stream);
     }
-    return launch_wsk_variant<16, TOKEN_TILE, 512, 4, B_WARPS_DEEP, true, false, false>(
+    return launch_wsk_variant<U, 16, TOKEN_TILE, 512, 4, B_WARPS_DEEP, true, false, false>(
         state, base_kid + 7, call, stream);
   }
   if (k == 256) {
-    return launch_wsk_variant<16, TOKEN_TILE, 256, 1, B_WARPS_SHALLOW, false, false, false>(
+    return launch_wsk_variant<U, 16, TOKEN_TILE, 256, 1, B_WARPS_SHALLOW, false, false, false>(
         state, base_kid + 8, call, stream);
   }
   if (k == 1024) {
-    return launch_wsk_variant<16, TOKEN_TILE, 256, 4, B_WARPS_SHALLOW, false, false, false>(
+    return launch_wsk_variant<U, 16, TOKEN_TILE, 256, 4, B_WARPS_SHALLOW, false, false, false>(
         state, base_kid + 9, call, stream);
   }
-  return launch_wsk_variant<16, TOKEN_TILE, 256, 4, B_WARPS_DEEP, true, false, false>(
+  return launch_wsk_variant<U, 16, TOKEN_TILE, 256, 4, B_WARPS_DEEP, true, false, false>(
       state, base_kid + 10, call, stream);
 }
 
-}  // namespace
-
-extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
-  if (call == nullptr) {
-    return 1;
-  }
+// Checks the call and dispatches it to the kernel instance and slot its op and shape select,
+// which `U` plans or launches. A plan encodes no tensor map (a launch's own work on the call's
+// addresses) and launches nothing, neither the instance nor a split-K sum after it.
+template <Use U>
+int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
   call->error[0] = '\0';
   if (call->rows <= 0 || call->width <= 0) {
     return 0;
@@ -3614,13 +3624,13 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
       return fail(call, "block_linear_sm100: operand pointers must be 16-byte aligned for op=7");
     }
     CUtensorMap w_tmap{};
-    if (!encode_tmap_u8_2d(
+    if (U == Use::kLaunch && !encode_tmap_u8_2d(
             &w_tmap, call->w_ptr, static_cast<uint64_t>(call->depth),
             static_cast<uint64_t>(call->width), static_cast<uint64_t>(call->depth), 128u, 128u)) {
       return fail(call, "block_linear_sm100: cuTensorMapEncodeTiled failed for op=7 weight");
     }
     CUtensorMap a_tmap{};
-    if (!encode_tmap_u8_2d(
+    if (U == Use::kLaunch && !encode_tmap_u8_2d(
             &a_tmap, call->a_ptr, static_cast<uint64_t>(call->a_pitch),
             static_cast<uint64_t>(call->rows), static_cast<uint64_t>(call->a_pitch), 128u,
             static_cast<uint32_t>(call->bm))) {
@@ -3631,21 +3641,21 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
     cudaError_t err = cudaSuccess;
     if (call->bm == 32) {
       err = swizzled_a_sc
-                ? launch_c4_dsmem_variant<32, true>(
+                ? launch_c4_dsmem_variant<U, 32, true>(
                       state, 61, call, w_tmap, a_tmap, n_tiles, tiles_m, stream)
-                : launch_c4_dsmem_variant<32, false>(
+                : launch_c4_dsmem_variant<U, 32, false>(
                       state, 60, call, w_tmap, a_tmap, n_tiles, tiles_m, stream);
     } else if (call->bm == 64) {
       err = swizzled_a_sc
-                ? launch_c4_dsmem_variant<64, true>(
+                ? launch_c4_dsmem_variant<U, 64, true>(
                       state, 57, call, w_tmap, a_tmap, n_tiles, tiles_m, stream)
-                : launch_c4_dsmem_variant<64, false>(
+                : launch_c4_dsmem_variant<U, 64, false>(
                       state, 56, call, w_tmap, a_tmap, n_tiles, tiles_m, stream);
     } else {
       err = swizzled_a_sc
-                ? launch_c4_dsmem_variant<128, true>(
+                ? launch_c4_dsmem_variant<U, 128, true>(
                       state, 59, call, w_tmap, a_tmap, n_tiles, tiles_m, stream)
-                : launch_c4_dsmem_variant<128, false>(
+                : launch_c4_dsmem_variant<U, 128, false>(
                       state, 58, call, w_tmap, a_tmap, n_tiles, tiles_m, stream);
     }
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
@@ -3670,7 +3680,7 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
       return fail(call, "block_linear_sm100: unaligned operand pointer for op=14");
     }
     const cudaError_t err =
-        launch_wsk_variant<32, 8, 256, 5, 1, false, false, false, false, true>(
+        launch_wsk_variant<U, 32, 8, 256, 5, 1, false, false, false, false, true>(
             state, 66, call, stream);
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
   }
@@ -3691,13 +3701,13 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
       return fail(call, "block_linear_sm100: operand pointers must be 16-byte aligned for op=13");
     }
     CUtensorMap w_tmap{};
-    if (!encode_tmap_u8_2d(
+    if (U == Use::kLaunch && !encode_tmap_u8_2d(
             &w_tmap, call->w_ptr, static_cast<uint64_t>(call->depth),
             static_cast<uint64_t>(call->width), static_cast<uint64_t>(call->depth), 128u, 128u)) {
       return fail(call, "block_linear_sm100: cuTensorMapEncodeTiled failed for op=13 weight");
     }
     CUtensorMap a_tmap{};
-    if (!encode_tmap_u8_2d(
+    if (U == Use::kLaunch && !encode_tmap_u8_2d(
             &a_tmap, call->a_ptr, static_cast<uint64_t>(call->a_pitch),
             static_cast<uint64_t>(call->rows), static_cast<uint64_t>(call->a_pitch), 128u,
             static_cast<uint32_t>(call->bm))) {
@@ -3706,9 +3716,9 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
     const unsigned n_tiles = static_cast<unsigned>(call->width >> 7);
     const unsigned tiles_m = static_cast<unsigned>((call->rows + call->bm - 1) / call->bm);
     const cudaError_t err = (call->bm == 8)
-                                ? launch_c8_dsmem_bf16_variant<8>(
+                                ? launch_c8_dsmem_bf16_variant<U, 8>(
                                       state, 64, call, w_tmap, a_tmap, n_tiles, tiles_m, stream)
-                                : launch_c8_dsmem_bf16_variant<16>(
+                                : launch_c8_dsmem_bf16_variant<U, 16>(
                                       state, 65, call, w_tmap, a_tmap, n_tiles, tiles_m, stream);
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
   }
@@ -3739,13 +3749,13 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
       return fail(call, "block_linear_sm100: unaligned operand pointer for op=8");
     }
     CUtensorMap w_tmap{};
-    if (!encode_tmap_u8_2d(
+    if (U == Use::kLaunch && !encode_tmap_u8_2d(
             &w_tmap, call->w_ptr, static_cast<uint64_t>(call->depth),
             static_cast<uint64_t>(call->width), static_cast<uint64_t>(call->depth), 128u, 128u)) {
       return fail(call, "block_linear_sm100: cuTensorMapEncodeTiled failed for op=8 weight");
     }
     CUtensorMap a_tmap{};
-    if (!encode_tmap_u8_2d(
+    if (U == Use::kLaunch && !encode_tmap_u8_2d(
             &a_tmap, call->a_ptr, static_cast<uint64_t>(call->a_pitch),
             static_cast<uint64_t>(call->rows), static_cast<uint64_t>(call->a_pitch), 128u,
             static_cast<uint32_t>(tile_bm))) {
@@ -3761,7 +3771,7 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
       constexpr size_t kSmem = bl_smem_bytes<32>();
       auto kernel = block_linear_mxfp8_tma_publish_kernel<32>;
       err = ensure_smem(state, 62, kernel, kSmem);
-      if (err == cudaSuccess) {
+      if (err == cudaSuccess && U == Use::kLaunch) {
         err = launch_pdl(
             kernel, dim3(grid_blocks, 1, 1), 224, kSmem, stream, w_tmap, a_tmap,
             static_cast<const uint8_t*>(call->a_sc_ptr),
@@ -3774,7 +3784,7 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
       constexpr size_t kSmem = bl_smem_bytes<64>();
       auto kernel = block_linear_mxfp8_tma_publish_kernel<64>;
       err = ensure_smem(state, 63, kernel, kSmem);
-      if (err == cudaSuccess) {
+      if (err == cudaSuccess && U == Use::kLaunch) {
         err = launch_pdl(
             kernel, dim3(grid_blocks, 1, 1), 224, kSmem, stream, w_tmap, a_tmap,
             static_cast<const uint8_t*>(call->a_sc_ptr),
@@ -3805,6 +3815,10 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
     if ((reinterpret_cast<uintptr_t>(call->a_ptr) & 15u) != 0 ||
         (reinterpret_cast<uintptr_t>(call->out_ptr) & 15u) != 0) {
       return fail(call, "block_linear_sm100: unaligned operand pointer for op=10");
+    }
+    // The sum launches a kernel that takes no attribute: nothing to plan.
+    if (U == Use::kPlan) {
+      return 0;
     }
     const int64_t count = call->rows * call->out_pitch;
     const int64_t count_u4 = count >> 3;
@@ -3846,9 +3860,9 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
     }
     const cudaError_t err =
         (call->rows <= 8)
-            ? launch_wsk_variant<32, 8, 512, 4, 1, false, false, false, true>(
+            ? launch_wsk_variant<U, 32, 8, 512, 4, 1, false, false, false, true>(
                   state, 54, call, stream)
-            : launch_wsk_variant<32, 16, 512, 4, 2, false, false, false, true>(
+            : launch_wsk_variant<U, 32, 16, 512, 4, 2, false, false, false, true>(
                   state, 55, call, stream);
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
   }
@@ -3878,17 +3892,17 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
       cudaError_t err = cudaSuccess;
       if (call->depth == 512) {
         if (call->rows <= 8) {
-          err = launch_wsk_variant<32, 8, 512, 1, 1, false, true, true>(state, 50, call, stream);
+          err = launch_wsk_variant<U, 32, 8, 512, 1, 1, false, true, true>(state, 50, call, stream);
         } else {
-          err = launch_wsk_variant<32, 16, 512, 1, 2, false, true, true>(state, 51, call, stream);
+          err = launch_wsk_variant<U, 32, 16, 512, 1, 2, false, true, true>(state, 51, call, stream);
         }
       } else {
         // Grouped `wo_a` (`groups=2, width=1024, depth=4096`): 4-stage K_TILE=512 (8 tiles,
         // 64 CTAs, 0 partials, 0 `linear_sum_quant_sm100`).
         if (call->rows <= 8) {
-          err = launch_wsk_variant<32, 8, 512, 4, 2, true, true, true>(state, 52, call, stream);
+          err = launch_wsk_variant<U, 32, 8, 512, 4, 2, true, true, true>(state, 52, call, stream);
         } else {
-          err = launch_wsk_variant<32, 16, 512, 4, 2, true, true, true>(state, 53, call, stream);
+          err = launch_wsk_variant<U, 32, 16, 512, 4, 2, true, true, true>(state, 53, call, stream);
         }
       }
       return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
@@ -3897,8 +3911,8 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
       return fail(call, "block_linear_sm100: op=3 requires groups==1 and width%16==0");
     }
     const cudaError_t err = (call->rows <= 8)
-                                ? dispatch_wsk_dense<8>(state, 26, call, stream)
-                                : dispatch_wsk_dense<16>(state, 38, call, stream);
+                                ? dispatch_wsk_dense<U, 8>(state, 26, call, stream)
+                                : dispatch_wsk_dense<U, 16>(state, 38, call, stream);
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
   }
 
@@ -3953,7 +3967,7 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
   const unsigned grid_blocks = static_cast<unsigned>(clamped_blocks);
 
   CUtensorMap w_tmap{};
-  if (!encode_tmap_u8_2d(
+  if (U == Use::kLaunch && !encode_tmap_u8_2d(
           &w_tmap, call->w_ptr, static_cast<uint64_t>(call->depth),
           static_cast<uint64_t>(call->width * call->groups), static_cast<uint64_t>(call->depth),
           128u, 128u)) {
@@ -3962,7 +3976,7 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
   CUtensorMap a_tmap{};
   const CUtensorMap* a_tmap_ptr = nullptr;
   if (call->bm >= 32) {
-    if (!encode_tmap_u8_2d(
+    if (U == Use::kLaunch && !encode_tmap_u8_2d(
             &a_tmap, call->a_ptr, static_cast<uint64_t>(call->a_pitch),
             static_cast<uint64_t>(call->rows), static_cast<uint64_t>(call->a_pitch), 128u,
             static_cast<uint32_t>(call->bm))) {
@@ -3974,30 +3988,30 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
   cudaError_t err = cudaSuccess;
   if (swizzled_a_sc) {
     if (is_split) {
-      err = dispatch_mxfp8_swizzled_bm<true>(
+      err = dispatch_mxfp8_swizzled_bm<U, true>(
           state, 23, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
     } else {
-      err = dispatch_mxfp8_swizzled_bm<false>(
+      err = dispatch_mxfp8_swizzled_bm<U, false>(
           state, 20, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
     }
   } else if (is_split) {
-    err = dispatch_mxfp8_bm<true, false, false>(
+    err = dispatch_mxfp8_bm<U, true, false, false>(
         state, 5, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
   } else if (swizzle_scales) {
-    err = dispatch_mxfp8_bm<false, true, true>(
+    err = dispatch_mxfp8_bm<U, false, true, true>(
         state, 15, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
   } else if (quant_out) {
-    err = dispatch_mxfp8_bm<false, true, false>(
+    err = dispatch_mxfp8_bm<U, false, true, false>(
         state, 10, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
   } else {
-    err = dispatch_mxfp8_bm<false, false, false>(
+    err = dispatch_mxfp8_bm<U, false, false, false>(
         state, 0, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
   }
   if (err != cudaSuccess) {
     return fail(call, cudaGetErrorString(err));
   }
 
-  if (is_split && !skip_split_sum) {
+  if (U == Use::kLaunch && is_split && !skip_split_sum) {
     const int64_t count = call->rows * call->out_pitch;
     if (quant_out) {
       const unsigned blocks = static_cast<unsigned>(((count >> 5) + 15) / 16);
@@ -4029,4 +4043,29 @@ extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
     }
   }
   return 0;
+}
+
+}  // namespace
+
+extern "C" int32_t hlse_launch(hlse_block_linear_call* call, void* raw_stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  return use_block_linear<Use::kLaunch>(call, raw_stream);
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch of the call does first on the
+/// current device, done before any capture of a launch. It raises the shared memory of the kernel
+/// instance the call's op and shape select, in that instance's per-device slot (`ensure_smem`),
+/// refusing the calls the launch refuses. The publishing ops (6, 8, 10) are issued as collectives
+/// of the tensor axis, and no op's state needs a kernel run: the entry runs nothing on the device
+/// for any call (`plan->runs` stays 0).
+extern "C" int32_t hlse_plan(const hlse_block_linear_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_block_linear_call*>(call);
+  return use_block_linear<Use::kPlan>(reported, raw_stream);
 }

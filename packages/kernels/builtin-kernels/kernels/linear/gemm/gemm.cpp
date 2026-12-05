@@ -27,18 +27,25 @@
 // Algorithm choice is agreed, not drawn: the module's selection table
 // (`hlse_selections.h`, `ops::selection`), which the loader hands the module
 // before any launch, keeps one algorithm per problem for every rank, thread,
-// process and epoch of this module. A shape's first launch on a device asks
-// the table; only when nothing is recorded does it measure cuBLASLt's valid
-// top heuristic candidates on the launch stream (outside a capture: a
-// rehearsal or an eager forward; a capture proposes the top candidate) and
-// propose the fastest. The table answers with the first proposal recorded for
-// the problem, which every other rank of the group then reads instead of its
-// own measurement, so the ranks of one group run the same algorithm and a
-// later capture or epoch the same one as the first. The chosen matmul (the
-// layouts and the algorithm) is then reused, read-only, by every subsequent
-// launch and captured graph of that shape. The operation descriptor, which
-// carries a launch's bias and scale pointers, is each launch's own
-// (`describe`).
+// process and epoch of this module. A shape's first plan or launch on a device
+// asks the table; only when nothing is recorded does it measure cuBLASLt's
+// valid top heuristic candidates on its stream (a plan entry on its scratch, an
+// eager launch on the call's own operands; a capture proposes the top
+// candidate) and propose the fastest. The table answers with the first
+// proposal recorded for the problem, which every other rank of the group then
+// reads instead of its own measurement, so the ranks of one group run the same
+// algorithm and a later capture or epoch the same one as the first. The chosen
+// matmul (the layouts and the algorithm) is then reused, read-only, by every
+// subsequent launch and captured graph of that shape. The operation
+// descriptor, which carries a launch's bias and scale pointers, is each
+// launch's own (`describe`).
+//
+// The plan entry (`hlse_plan`, `hlse_planning.h`) builds a shape's matmul
+// before any capture of it and runs the chosen algorithm once on each device
+// whose cuBLASLt has not yet loaded that algorithm's kernels, which cuBLASLt
+// does at an algorithm's first `cublasLtMatmul`, behind locks of the whole
+// process that an open capture can deadlock against. The run reads the weight
+// where it lies and writes only the plan's scratch.
 //
 // The workspace is the caller's: every call carries device scratch of
 // `workspace_bytes` bytes, which the heuristic may use up to, taken from the
@@ -51,6 +58,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdarg>
 #include <cstdint>
@@ -62,6 +70,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "hlse_planning.h"
 #include "hlse_selections.h"
 #include "gemm.h"
 
@@ -210,7 +219,7 @@ struct Matmul {
 };
 
 /// One cuBLASLt handle per device, created when the device is first used, outside a capture:
-/// creating it is host work a capture cannot record (the base's rehearsal makes the first use).
+/// creating it is host work a capture cannot record (the plan entry makes the first use).
 class Handles {
  public:
   cublasLtHandle_t of(int device, bool capturing, std::string* error) {
@@ -241,6 +250,61 @@ class Handles {
 
 Handles& handles() {
   static Handles instance;
+  return instance;
+}
+
+/// The bytes of one element of a cuBLASLt data type.
+size_t dtype_bytes(cudaDataType_t type) {
+  switch (type) {
+    case CUDA_R_8F_E4M3:
+    case CUDA_R_8F_E5M2:
+    case CUDA_R_8I:
+    case CUDA_R_8U:
+      return 1;
+    case CUDA_R_16F:
+    case CUDA_R_16BF:
+      return 2;
+    case CUDA_R_32F:
+    case CUDA_R_32I:
+    case CUDA_R_32U:
+      return 4;
+    default:
+      return 4;
+  }
+}
+
+/// The operands the measurement of a shape's candidates runs on: the weight it reads, the input
+/// it reads, the output and the workspace its candidates write (with `beta = 0`), and the
+/// operation over the call's bias and scales. A launch passes its own operands when they may be
+/// overwritten (`MatmulCache::output_disjoint`); a plan entry passes its scratch with the call's
+/// weight. Without one (`operation` null) a shape is not measured and the proposal is cuBLASLt's
+/// top candidate.
+struct Sample {
+  const void* weight = nullptr;
+  const void* input = nullptr;
+  void* out = nullptr;
+  void* workspace = nullptr;
+  const float* alpha = nullptr;
+  cublasLtMatmulDesc_t operation = nullptr;
+};
+
+/// A cuBLASLt algorithm as a planning record's key: its serialized description, which names the
+/// kernel cuBLASLt loads for it.
+using AlgorithmKey = std::array<uint64_t, sizeof(cublasLtMatmulAlgo_t) / sizeof(uint64_t)>;
+static_assert(sizeof(AlgorithmKey) == sizeof(cublasLtMatmulAlgo_t),
+              "an algorithm's key holds its whole description");
+
+AlgorithmKey algorithm_key(const cublasLtMatmulAlgo_t& algorithm) {
+  AlgorithmKey key{};
+  std::memcpy(key.data(), &algorithm, sizeof(algorithm));
+  return key;
+}
+
+/// The algorithms whose kernels a run of this module loaded on each device. The module's element
+/// types, weight order and epilogue are its constants, so an algorithm's description names one
+/// kernel of the module.
+hlse::DeviceSet<AlgorithmKey>& loaded() {
+  static hlse::DeviceSet<AlgorithmKey> instance;
   return instance;
 }
 
@@ -315,10 +379,10 @@ struct MatmulKeyHash {
 /// leave with its one choice; the first matmul inserted is kept.
 class MatmulCache {
  public:
-  /// The matmul for one shape, built when it is first asked for.
-  Matmul* of(const MatmulKey& key, cublasLtHandle_t handle, const HlseGemmCall* call,
-             cublasLtMatmulDesc_t live_operation, cudaStream_t stream, bool capturing,
-             std::string* error) {
+  /// The matmul for one shape, built when it is first asked for; a build that timed candidates
+  /// on `sample` adds their count to `timed`.
+  Matmul* of(const MatmulKey& key, cublasLtHandle_t handle, const Sample& sample,
+             cudaStream_t stream, int* timed, std::string* error) {
     {
       std::lock_guard<std::mutex> guard(mutex_);
       auto found = matmuls_.find(key);
@@ -327,49 +391,12 @@ class MatmulCache {
       }
     }
     auto matmul = std::make_unique<Matmul>();
-    if (!build(key, handle, call, live_operation, stream, capturing, matmul.get(), error)) {
+    if (!build(key, handle, sample, stream, matmul.get(), timed, error)) {
       return nullptr;
     }
     std::lock_guard<std::mutex> guard(mutex_);
     auto [it, inserted] = matmuls_.emplace(key, std::move(matmul));
     return it->second.get();
-  }
-
- private:
-  static constexpr int kMaxHeuristics = 8;
-  /// Timed samples of each candidate; its time is their minimum, which work
-  /// beside the measurement (another epoch's replays on the same GPU) can only
-  /// raise.
-  static constexpr int kSamples = 5;
-
-  static size_t dtype_bytes(cudaDataType_t type) {
-    switch (type) {
-      case CUDA_R_8F_E4M3:
-      case CUDA_R_8F_E5M2:
-      case CUDA_R_8I:
-      case CUDA_R_8U:
-        return 1;
-      case CUDA_R_16F:
-      case CUDA_R_16BF:
-        return 2;
-      case CUDA_R_32F:
-      case CUDA_R_32I:
-      case CUDA_R_32U:
-        return 4;
-      default:
-        return 4;
-    }
-  }
-
-  static bool ranges_overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
-    if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) {
-      return false;
-    }
-    const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
-    const uintptr_t b0 = reinterpret_cast<uintptr_t>(b);
-    const uintptr_t a1 = a0 + a_bytes;
-    const uintptr_t b1 = b0 + b_bytes;
-    return a0 < b1 && b0 < a1;
   }
 
   /// True when `call->out` is disjoint from every read operand and workspace, so
@@ -406,13 +433,31 @@ class MatmulCache {
            !ranges_overlap(call->out, out_bytes, call->input_scale, sizeof(float));
   }
 
+ private:
+  static constexpr int kMaxHeuristics = 8;
+  /// Timed samples of each candidate; its time is their minimum, which work
+  /// beside the measurement (another epoch's replays on the same GPU) can only
+  /// raise.
+  static constexpr int kSamples = 5;
+
+  static bool ranges_overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
+    if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) {
+      return false;
+    }
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t b0 = reinterpret_cast<uintptr_t>(b);
+    const uintptr_t a1 = a0 + a_bytes;
+    const uintptr_t b1 = b0 + b_bytes;
+    return a0 < b1 && b0 < a1;
+  }
+
   /// Measures each valid heuristic candidate on `stream` (outside a capture) and
   /// returns the index of the fastest: the smallest of each candidate's
   /// `kSamples` timed samples, the lower index on an exact tie. A candidate
   /// cuBLASLt refuses to run is never the fastest. The candidates write
-  /// `call->out` with `beta = 0`, which the launch then computes again.
-  static int fastest(cublasLtHandle_t handle, const Matmul* matmul, const HlseGemmCall* call,
-                     cublasLtMatmulDesc_t live_operation,
+  /// `sample.out` with `beta = 0`: a launch's own output, which it then computes
+  /// again, or a plan's scratch.
+  static int fastest(cublasLtHandle_t handle, const Matmul* matmul, const Sample& sample,
                      const cublasLtMatmulHeuristicResult_t* candidates, int count,
                      cudaStream_t stream) {
     cudaEvent_t start = nullptr;
@@ -426,9 +471,9 @@ class MatmulCache {
     const float beta = 0.0f;
     constexpr float kRefused = std::numeric_limits<float>::infinity();
     auto enqueue = [&](const cublasLtMatmulHeuristicResult_t& candidate) {
-      void* workspace = candidate.workspaceSize > 0 ? call->workspace : nullptr;
-      return cublasLtMatmul(handle, live_operation, &call->alpha, call->weight, matmul->a,
-                            call->input, matmul->b, &beta, call->out, matmul->c, call->out,
+      void* workspace = candidate.workspaceSize > 0 ? sample.workspace : nullptr;
+      return cublasLtMatmul(handle, sample.operation, sample.alpha, sample.weight, matmul->a,
+                            sample.input, matmul->b, &beta, sample.out, matmul->c, sample.out,
                             matmul->d, &candidate.algo, workspace, candidate.workspaceSize,
                             stream) == CUBLAS_STATUS_SUCCESS;
     };
@@ -536,9 +581,8 @@ class MatmulCache {
 
   /// Builds one matmul: the four layouts and the chosen heuristic algorithm with
   /// the workspace it asks for.
-  static bool build(const MatmulKey& key, cublasLtHandle_t handle, const HlseGemmCall* call,
-                    cublasLtMatmulDesc_t live_operation, cudaStream_t stream,
-                    bool capturing, Matmul* matmul, std::string* error) {
+  static bool build(const MatmulKey& key, cublasLtHandle_t handle, const Sample& sample,
+                    cudaStream_t stream, Matmul* matmul, int* timed, std::string* error) {
     const bool kxn = HLSE_KXN;
     // cuBLASLt's view: A is [n, k] (kxn, transposed by the layout) or [k, n]
     // (nxk, transposed by the operation), B is [k, m] and C, D are [n, m].
@@ -613,10 +657,10 @@ class MatmulCache {
     }
 
     // The algorithm is the one the selection table records for the problem.
-    // Only a problem it records nothing for is measured here, and only outside
-    // a capture with an output the candidates may write; otherwise the
-    // proposal is cuBLASLt's top candidate. Either way the table answers with
-    // the first proposal recorded, which may be another rank's.
+    // Only a problem it records nothing for is measured here, and only on a
+    // sample whose output the candidates may write (never inside a capture);
+    // otherwise the proposal is cuBLASLt's top candidate. Either way the table
+    // answers with the first proposal recorded, which may be another rank's.
     const hlse_selection_table* table = selection_table.load(std::memory_order_acquire);
     if (table == nullptr) {
       *error = "no selection table is bound to the module (`hlse_selections`), which its "
@@ -643,8 +687,9 @@ class MatmulCache {
     }
     if (found == 0) {
       int proposed = 0;
-      if (!capturing && valid_count > 1 && live_operation != nullptr && output_disjoint(call)) {
-        proposed = fastest(handle, matmul, call, live_operation, valid, valid_count, stream);
+      if (valid_count > 1 && sample.operation != nullptr) {
+        proposed = fastest(handle, matmul, sample, valid, valid_count, stream);
+        *timed = valid_count;
       }
       algorithm = valid[proposed].algo;
       if (table->agree(table->handle, problem_bytes, sizeof(problem),
@@ -680,6 +725,32 @@ MatmulCache& matmuls() {
   return instance;
 }
 
+/// The refusal of a call whose shape or workspace holds no product, else 0.
+int check(HlseGemmCall* call) {
+  if (call->m <= 0 || call->n <= 0 || call->k <= 0) {
+    return fail(call, "the product is [%lld, %lld] over %lld, a shape with no work",
+                static_cast<long long>(call->m), static_cast<long long>(call->n),
+                static_cast<long long>(call->k));
+  }
+  if (call->workspace_bytes < 0 || (call->workspace_bytes > 0 && call->workspace == nullptr)) {
+    return fail(call, "the call offers %lld bytes of workspace at %p, which hold none",
+                static_cast<long long>(call->workspace_bytes), call->workspace);
+  }
+  return 0;
+}
+
+/// The matmul key of a call on `device`.
+MatmulKey key_of(const HlseGemmCall* call, int device) {
+  return MatmulKey{device,
+                   call->m,
+                   call->n,
+                   call->k,
+                   call->input_row_stride,
+                   call->weight_row_stride,
+                   call->out_row_stride,
+                   call->workspace_bytes};
+}
+
 }  // namespace
 
 /// One dense product. Returns 0 when the product ran, 1 with this entry's
@@ -692,14 +763,8 @@ int run(HlseGemmCall* call, void* stream) {
     return 1;
   }
   call->error[0] = '\0';
-  if (call->m <= 0 || call->n <= 0 || call->k <= 0) {
-    return fail(call, "the product is [%lld, %lld] over %lld, a shape with no work",
-                static_cast<long long>(call->m), static_cast<long long>(call->n),
-                static_cast<long long>(call->k));
-  }
-  if (call->workspace_bytes < 0 || (call->workspace_bytes > 0 && call->workspace == nullptr)) {
-    return fail(call, "the call offers %lld bytes of workspace at %p, which hold none",
-                static_cast<long long>(call->workspace_bytes), call->workspace);
+  if (const int refused = check(call); refused != 0) {
+    return refused;
   }
 
   int device = 0;
@@ -718,15 +783,6 @@ int run(HlseGemmCall* call, void* stream) {
     return fail(call, "%s", error.c_str());
   }
 
-  MatmulKey key{device,
-                call->m,
-                call->n,
-                call->k,
-                call->input_row_stride,
-                call->weight_row_stride,
-                call->out_row_stride,
-                call->workspace_bytes};
-
   // This launch's own operation, over its bias and scales (`describe`).
   cublasLtMatmulDescOpaque_t operation;
   cublasStatus_t status =
@@ -737,9 +793,17 @@ int run(HlseGemmCall* call, void* stream) {
 
   // Building a new matmul descriptor, querying cuBLASLt's heuristic and asking the selection
   // table are host work a capture allows; outside a capture the first launch of a shape whose
-  // problem the table records nothing for measures the candidates on `stream` (`MatmulCache`).
+  // problem the table records nothing for, and whose output the candidates may write, measures
+  // the candidates on `stream` over its own operands (`MatmulCache`). A planned shape finds its
+  // matmul built.
   cudaStream_t cuda_stream = reinterpret_cast<cudaStream_t>(stream);
-  Matmul* matmul = matmuls().of(key, handle, call, &operation, cuda_stream, capturing, &error);
+  Sample sample{};
+  if (!capturing && MatmulCache::output_disjoint(call)) {
+    sample = Sample{call->weight, call->input, call->out, call->workspace, &call->alpha,
+                    &operation};
+  }
+  int timed = 0;
+  Matmul* matmul = matmuls().of(key_of(call, device), handle, sample, cuda_stream, &timed, &error);
   if (matmul == nullptr) {
     return fail(call, "%s", error.c_str());
   }
@@ -765,6 +829,95 @@ int run(HlseGemmCall* call, void* stream) {
   return 0;
 }
 
+/// Plans one dense product (`hlse_planning.h`): the device's handle, the shape's matmul (its
+/// layouts, the selection table's algorithm, and the measurement of the candidates when the table
+/// records none), and one run of the chosen algorithm on a device that has not loaded its kernels.
+///
+/// The measurement and the run read the call's weight, bias and scales where they lie and run on
+/// the plan's scratch, carved as the input (`m * input_row_stride` elements, zeroed), the output
+/// (`m * out_row_stride` elements) and the workspace (`workspace_bytes`), each 256-byte aligned.
+/// Each timed candidate and the run count as a run in `plan->runs`.
+int plan(HlseGemmCall* call, hlse_plan* plan, void* stream) {
+  if (call == nullptr || plan == nullptr) {
+    return 1;
+  }
+  call->error[0] = '\0';
+  if (const int refused = check(call); refused != 0) {
+    return refused;
+  }
+
+  int device = 0;
+  cudaError_t current = cudaGetDevice(&device);
+  if (current != cudaSuccess) {
+    return fail(call, "reading the current device: %s", cudaGetErrorString(current));
+  }
+  std::string error;
+  cublasLtHandle_t handle = handles().of(device, /*capturing=*/false, &error);
+  if (handle == nullptr) {
+    return fail(call, "%s", error.c_str());
+  }
+
+  cublasLtMatmulDescOpaque_t operation;
+  cublasStatus_t status =
+      describe(&operation, call->bias, call->weight_scale, call->input_scale, &error);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    return fail(call, "%s", error.c_str());
+  }
+
+  hlse::Scratch scratch(*plan);
+  const uint64_t input_bytes = static_cast<uint64_t>(call->m) *
+                               static_cast<uint64_t>(call->input_row_stride) *
+                               dtype_bytes(HLSE_INPUT_TYPE);
+  void* input = scratch.take(input_bytes);
+  void* out = scratch.take(static_cast<uint64_t>(call->m) *
+                           static_cast<uint64_t>(call->out_row_stride) *
+                           dtype_bytes(HLSE_OUTPUT_TYPE));
+  void* workspace = scratch.take(static_cast<uint64_t>(call->workspace_bytes));
+  if (!scratch.fits()) {
+    return fail(call,
+                "planning [%lld, %lld] over %lld needs %llu bytes of scratch and the plan holds "
+                "%llu",
+                static_cast<long long>(call->m), static_cast<long long>(call->n),
+                static_cast<long long>(call->k),
+                static_cast<unsigned long long>(scratch.needed()),
+                static_cast<unsigned long long>(scratch.held()));
+  }
+
+  // The products read the input's values, so they read zeros rather than whatever the scratch
+  // held; the output and the workspace are only written.
+  cudaStream_t cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+  current = cudaMemsetAsync(input, 0, input_bytes, cuda_stream);
+  if (current != cudaSuccess) {
+    return fail(call, "zeroing the planned input: %s", cudaGetErrorString(current));
+  }
+
+  const Sample sample{call->weight, input, out, workspace, &call->alpha, &operation};
+  int timed = 0;
+  Matmul* matmul = matmuls().of(key_of(call, device), handle, sample, cuda_stream, &timed, &error);
+  plan->runs += timed;
+  if (matmul == nullptr) {
+    return fail(call, "%s", error.c_str());
+  }
+
+  const AlgorithmKey algorithm = algorithm_key(matmul->algorithm);
+  if (loaded().contains(device, algorithm)) {
+    return 0;
+  }
+  const float beta = 0.0f;
+  status = cublasLtMatmul(handle, &operation, &call->alpha, call->weight, matmul->a, input,
+                          matmul->b, &beta, out, matmul->c, out, matmul->d, &matmul->algorithm,
+                          matmul->workspace_bytes > 0 ? workspace : nullptr,
+                          matmul->workspace_bytes, cuda_stream);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    return fail(call, "running the planned [%lld, %lld] over %lld: %s",
+                static_cast<long long>(call->m), static_cast<long long>(call->n),
+                static_cast<long long>(call->k), cublas_status(status));
+  }
+  plan->runs += 1;
+  loaded().insert(device, algorithm);
+  return 0;
+}
+
 }  // namespace hlse_gemm
 
 // The loader hands the module its selection table once per load, before any
@@ -782,5 +935,9 @@ extern "C" int32_t hlse_selections(const hlse_selection_table* table, void* stre
 #ifndef HLSE_GEMM_EMBEDDED
 extern "C" int hlse_launch(HlseGemmCall* call, void* stream) {
   return hlse_gemm::run(call, stream);
+}
+
+extern "C" int32_t hlse_plan(HlseGemmCall* call, struct hlse_plan* plan, void* stream) {
+  return hlse_gemm::plan(call, plan, stream);
 }
 #endif

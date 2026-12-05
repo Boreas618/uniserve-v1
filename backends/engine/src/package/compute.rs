@@ -159,20 +159,52 @@ pub(crate) enum Reach {
 ///
 /// A kernel of [`Reach::Rank`] takes no operand in a symmetric buffer
 /// ([`platform::Lease::symmetric`]): the other ranks read and write that memory, so a kernel
-/// that takes it meets them and is issued as a collective of their axis, which a rehearsal skips
-/// and an eager forward meets them on the host for. A skipped launch leaves the forward's
-/// temporaries it would have been the first to write zero-filled, so the kernels after it read
-/// defined values, and lent memory untouched ([`ops::collective::issue`]). Issued as a rank's
-/// own work, it would run where no other rank meets it (a rehearsal, whose ranks are not in step)
-/// and wait on its device for ranks that never arrive. The refusal comes before anything is issued, at the first launch
+/// that takes it meets them and is issued as a collective of their axis, which an eager forward
+/// meets them on the host for and a planning walk hands to the module's plan entry without
+/// running it ([`ops::collective::issue`]). Issued as a rank's own work, it would run where no
+/// other rank meets it and wait on its device for ranks that never arrive. The refusal comes before anything is issued, at the first launch
 /// on a device that takes such an operand (a meta operand carries no lease).
 pub(crate) fn launch(
     module: &Module,
     grid: [u64; 3],
     arguments: &[Argument],
     (issue, reach): (Issue, Reach),
-    mut tensor: impl FnMut(u32, bool) -> Result<Tensor, String>,
+    tensor: impl FnMut(u32, bool) -> Result<Tensor, String>,
 ) -> Result<usize, String> {
+    let grid = LaunchGrid::new(grid).map_err(|error| error.to_string())?;
+    with_arguments(arguments, Some(reach), tensor, |launched| {
+        match issue {
+            Issue::Launch => ops::compute::launch(module, grid, launched).map(|()| 0),
+            Issue::Start => ops::compute::start(module, grid, launched),
+        }
+        .map_err(|error| error.to_string())
+    })
+}
+
+/// The bytes of device workspace a launch of the native `module` over `arguments` takes, which
+/// the module's plan entry states for the call's shape (`compute::plan`), each tensor handle
+/// resolved by `tensor` as [`launch`] resolves it. Runs nothing on the device.
+pub(crate) fn plan(
+    module: &Module,
+    arguments: &[Argument],
+    tensor: impl FnMut(u32, bool) -> Result<Tensor, String>,
+) -> Result<u64, String> {
+    // A plan meets no rank, so it takes a symmetric buffer as readily as the collective launch
+    // it precedes does.
+    with_arguments(arguments, None, tensor, |launched| {
+        ops::compute::workspace(module, launched).map_err(|error| error.to_string())
+    })
+}
+
+/// Runs `body` over `arguments` as a launch takes them, each tensor handle resolved by `tensor`
+/// (its handle and whether the kernel writes it). A launch of `Some(Reach::Rank)` is refused an
+/// operand in a symmetric buffer, as [`launch`] states.
+fn with_arguments<T>(
+    arguments: &[Argument],
+    reach: Option<Reach>,
+    mut tensor: impl FnMut(u32, bool) -> Result<Tensor, String>,
+    body: impl FnOnce(&mut [Arg<'_>]) -> Result<T, String>,
+) -> Result<T, String> {
     let mut operands = Vec::with_capacity(arguments.len());
     for argument in arguments {
         operands.push(match argument {
@@ -187,7 +219,7 @@ pub(crate) fn launch(
         .into_iter()
         .map(|operand| operand.transpose().map_err(|error| error.to_string()))
         .collect::<Result<Vec<_>, String>>()?;
-    if reach == Reach::Rank
+    if reach == Some(Reach::Rank)
         && let Some(position) = operands.iter().position(|operand| {
             operand
                 .as_ref()
@@ -220,13 +252,7 @@ pub(crate) fn launch(
             (other, _) => return Err(format!("a launch takes no argument {other:?}")),
         });
     }
-
-    let grid = LaunchGrid::new(grid).map_err(|error| error.to_string())?;
-    match issue {
-        Issue::Launch => ops::compute::launch(module, grid, &mut launched).map(|()| 0),
-        Issue::Start => ops::compute::start(module, grid, &mut launched),
-    }
-    .map_err(|error| error.to_string())
+    body(&mut launched)
 }
 
 #[cfg(test)]

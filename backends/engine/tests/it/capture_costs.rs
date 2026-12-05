@@ -1,5 +1,5 @@
 //! What a generation's background capture costs on a device, over a layered model of the shape
-//! of a 48-layer dense decoder: each bucket's examination, rehearsal and capture on a thread
+//! of a 48-layer dense decoder: each bucket's examination, planning and capture on a thread
 //! beside the one that serves, and the time of the serving steps while the capture runs beside
 //! them against their time without it (a graph is instantiated at its first replay, on the
 //! serving thread).
@@ -34,7 +34,7 @@ use tensor::{DType, Tensor};
 
 use device::{DEVICE, Kernels, TestResult};
 
-/// Whether a bucket is captured (`Graphs::examine`), and whether a rehearsal precedes its capture
+/// Whether a bucket is captured (`Graphs::examine`), and whether a planning walk precedes its capture
 /// (`Graphs::first_uses`).
 type Examination = (bool, bool);
 
@@ -49,7 +49,7 @@ const BUCKETS: [u32; 9] = [256, 128, 64, 32, 16, 8, 4, 2, 1];
 /// The rows of the steps the measurement serves.
 const SERVED_ROWS: u32 = 8;
 
-/// How many times the capture thread rehearses and captures every bucket of the update while
+/// How many times the capture thread plans and captures every bucket of the update while
 /// the steps run beside it: enough steps fall beside the captures to read their time.
 const ROUNDS: usize = 20;
 
@@ -250,9 +250,9 @@ fn summary(times: &mut [Duration]) -> (f64, f64, f64) {
 }
 
 /// What the capture thread does for one bucket of generation `kernels` beside `serving`, timed:
-/// whether it was captured and rehearsed, the examination's and the rehearsal's time, and its graph with what its capture cost.
+/// whether it was captured and planned, the examination's and the planning walk's time, and its graph with what its capture cost.
 fn capture_bucket(
-    (capture, rehearsal): (&dyn Forward, &dyn Forward),
+    (capture, planning): (&dyn Forward, &dyn Forward),
     bucket: &Bucket,
     held: Option<&engine::runner::graphs::Launches>,
     serving: Option<&Generation>,
@@ -264,27 +264,25 @@ fn capture_bucket(
         .examine(capture, bucket, held, serving, kernels)?;
     let examined = began.elapsed();
 
-    // The measurement rehearses every captured bucket whose launches include a native kernel,
-    // as if the device had run none of their first uses: the rehearsal's cost is what it reads.
+    // The measurement plans every captured bucket whose launches include a native kernel,
+    // as if the device had run none of their first uses: the planning walk's cost is what it reads.
     let began = Instant::now();
-    let rehearse = captured
+    let plan = captured
         && !capture
             .graphs()
             .first_uses(bucket, serving, kernels, &FirstUses::new())?
             .is_empty();
-    if rehearse {
-        rehearsal
-            .graphs()
-            .rehearse(rehearsal, bucket, kernels)?;
+    if plan {
+        planning.graphs().plan(planning, bucket, kernels)?;
     }
-    let rehearsed = began.elapsed();
+    let planned = began.elapsed();
 
     let graph = if captured {
         Some(capture.graphs().capture(capture, bucket, kernels)?)
     } else {
         None
     };
-    Ok(((captured, rehearse), examined, rehearsed, graph))
+    Ok(((captured, plan), examined, planned, graph))
 }
 
 /// One JSON line of a bucket's capture. Its instantiation is its first replay's
@@ -295,15 +293,15 @@ fn print_capture(
     timed: (Examination, Duration, Duration),
     costs: Costs,
 ) {
-    let ((_, rehearse), examined, rehearsed) = timed;
+    let ((_, plan), examined, planned) = timed;
     let ms = |time: Duration| time.as_secs_f64() * 1e3;
     println!(
-        "{{\"phase\":\"{phase}\",\"rows\":{},\"rehearsed\":{},\"examine_ms\":{:.3},\
-         \"rehearse_ms\":{:.3},\"capture_ms\":{:.3},\"segments\":{},\"kernel_nodes\":{}}}",
+        "{{\"phase\":\"{phase}\",\"rows\":{},\"planned\":{},\"examine_ms\":{:.3},\
+         \"plan_ms\":{:.3},\"capture_ms\":{:.3},\"segments\":{},\"kernel_nodes\":{}}}",
         bucket.rows,
-        rehearse,
+        plan,
         ms(examined),
-        ms(rehearsed),
+        ms(planned),
         ms(costs.capture),
         costs.segments,
         costs.kernel_nodes,
@@ -345,15 +343,15 @@ fn capture_costs_beside_serving_steps() -> TestResult {
 
     // The warm-up, as the capture thread runs it.
     let capture = runner.capturer(runner.graphs.beside()?)?;
-    let rehearsal = runner.capturer(runner.graphs.rehearsal(&runner.buckets())?)?;
+    let planning = runner.capturer(runner.graphs.planning(&runner.buckets())?)?;
     for bucket in runner.buckets() {
-        let (examination, examined, rehearsed, graph) =
-            capture_bucket((&*capture, &*rehearsal), &bucket, None, None, &serving)?;
+        let (examination, examined, planned, graph) =
+            capture_bucket((&*capture, &*planning), &bucket, None, None, &serving)?;
         let graph = graph.expect("a warm-up captures every bucket");
         print_capture(
             "warm-up",
             &bucket,
-            (examination, examined, rehearsed),
+            (examination, examined, planned),
             graph.costs(),
         );
         runner.graphs.install(&bucket, 1, Some(graph))?;
@@ -367,15 +365,15 @@ fn capture_costs_beside_serving_steps() -> TestResult {
     }
 
     // The same modules loaded again are other kernels under every key: every bucket is
-    // rehearsed (the products are cuBLASLt's native entries) and captured again on a thread
+    // planned (the products are cuBLASLt's native entries) and captured again on a thread
     // beside the steps.
     let reloaded = kernels.generation(2, &keys)?;
-    let instances = (capture, rehearsal);
+    let instances = (capture, planning);
     let (mut beside, instances) = update_beside(&mut runner, instances, &reloaded, &served)?;
     print_steps("native", &mut alone, &mut beside);
 
     // Every kernel but the products' loaded again: every bucket is captured again, and none is
-    // rehearsed, which is a generation of compiled kernels.
+    // planned, which is a generation of compiled kernels.
     let compiled: std::collections::BTreeSet<_> = keys
         .iter()
         .filter(|(operator, _)| *operator != "gemm")
@@ -392,7 +390,7 @@ fn capture_costs_beside_serving_steps() -> TestResult {
     Ok(())
 }
 
-/// Prepares `next` on `runner` and has a thread rehearse and capture each of its buckets
+/// Prepares `next` on `runner` and has a thread plan and capture each of its buckets
 /// [`ROUNDS`] times while this one serves steps of [`SERVED_ROWS`] rows, each of which computes
 /// `served`; then switches to it and commits it. Returns the steps' times and the instances,
 /// which the thread takes and gives back, and prints each bucket's capture of the first round and
@@ -417,8 +415,8 @@ fn update_beside(
     let (captured, instances) =
         std::thread::scope(|scope| -> TestResult<(Vec<Graph>, Instances)> {
             let thread = scope.spawn(move || -> Result<(Vec<Graph>, Instances)> {
-                let (capture, rehearsal) = &instances;
-                let (capture, rehearsal) = (&**capture, &**rehearsal);
+                let (capture, planning) = &instances;
+                let (capture, planning) = (&**capture, &**planning);
                 let context = platform::PrimaryContext::retain(DEVICE)?;
                 let _current = context.enter()?;
 
@@ -426,8 +424,8 @@ fn update_beside(
                 for round in 0..ROUNDS {
                     graphs.clear();
                     for (bucket, held) in buckets_ref.iter().zip(held_ref) {
-                        let (examination, examined, rehearsed, graph) = capture_bucket(
-                            (capture, rehearsal),
+                        let (examination, examined, planned, graph) = capture_bucket(
+                            (capture, planning),
                             bucket,
                             held.as_ref(),
                             Some(serving_ref),
@@ -439,7 +437,7 @@ fn update_beside(
                             print_capture(
                                 &phase,
                                 bucket,
-                                (examination, examined, rehearsed),
+                                (examination, examined, planned),
                                 graph.costs(),
                             );
                         }
@@ -474,7 +472,7 @@ fn update_beside(
     Ok((beside, instances))
 }
 
-/// A runner's capture and rehearsal instances of its forward, as its capture thread holds them.
+/// A runner's capture and planning instances of its forward, as its capture thread holds them.
 type Instances = (Box<dyn Forward>, Box<dyn Forward>);
 
 /// One JSON line of the steps' times alone and beside the captures of `phase`.
@@ -494,13 +492,13 @@ fn print_steps(phase: &str, alone: &mut [Duration], beside: &mut [Duration]) {
     );
 }
 
-/// A runner's rehearsals run in one region sized for its captured buckets' forwards, made with
-/// the first rehearsal's graphs and shared by every later one: neither a rehearsal nor the
-/// rehearsal's graphs a later generation makes allocate device memory beside the serving graphs
-/// (the rehearsal region of the standing update room).
+/// A runner's planning walks walk in one region sized for its captured buckets' forwards, made with
+/// the first planning graphs and shared by every later one: neither a planning walk nor the
+/// planning graphs a later generation makes allocate device memory beside the serving graphs
+/// (the planning region of the standing update room).
 #[test]
 #[ignore = "requires a GPU"]
-fn a_runner_s_rehearsals_share_one_region_made_with_the_first() -> TestResult {
+fn a_runner_s_planning_walks_share_one_region_made_with_the_first() -> TestResult {
     let mut kernels = Kernels::open()?;
     let profiled = LayeredRunner {
         model: Arc::new(Layered::meta()),
@@ -528,34 +526,34 @@ fn a_runner_s_rehearsals_share_one_region_made_with_the_first() -> TestResult {
     runner.graphs.profile_run(&runner)?;
     let captured = runner.buckets();
     let bucket = captured[0].clone();
-    let rehearsed = runner.graphs.rehearsal_peak(&captured);
+    let planned = runner.graphs.planning_peak(&captured);
     let free = || stream.device().memory_info().map(|memory| memory.free);
 
-    // The first rehearsal's graphs make the region, and a rehearsal runs in it.
+    // The first planning graphs make the region, and a planning walk walks in it.
     let before = free()?;
-    let first = runner.capturer(runner.graphs.rehearsal(&captured)?)?;
+    let first = runner.capturer(runner.graphs.planning(&captured)?)?;
     let made = before.saturating_sub(free()?);
-    first.graphs().rehearse(&*first, &bucket, &serving)?;
+    first.graphs().plan(&*first, &bucket, &serving)?;
 
-    // A later generation's rehearsal graphs take what graphs beside the runner's take (their
+    // A later generation's planning graphs take what graphs beside the runner's take (their
     // launching context and stream), and no region of their own.
     let before = free()?;
     let _beside = runner.capturer(runner.graphs.beside()?)?;
     let context = before.saturating_sub(free()?);
     let before = free()?;
-    let later = runner.capturer(runner.graphs.rehearsal(&captured)?)?;
-    later.graphs().rehearse(&*later, &bucket, &serving)?;
+    let later = runner.capturer(runner.graphs.planning(&captured)?)?;
+    later.graphs().plan(&*later, &bucket, &serving)?;
     let shared = before.saturating_sub(free()?);
 
     assert!(
-        made >= shared + rehearsed,
-        "the first rehearsal's graphs took {made} bytes, a later one's {shared}, for a \
-         {rehearsed}-byte region"
+        made >= shared + planned,
+        "the first planning graphs took {made} bytes, a later one's {shared}, for a \
+         {planned}-byte region"
     );
     assert!(
-        shared < context + rehearsed,
-        "a later rehearsal's graphs took {shared} bytes beside {context} for graphs beside the \
-         runner's and a {rehearsed}-byte region"
+        shared < context + planned,
+        "a later planning graphs took {shared} bytes beside {context} for graphs beside the \
+         runner's and a {planned}-byte region"
     );
     Ok(())
 }

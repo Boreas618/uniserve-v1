@@ -1048,6 +1048,9 @@ pub enum Image {
         library: NativeLibrary,
         /// The entry the package declares.
         entry: NativeEntry,
+        /// The module's plan entry ([`crate::plan::PLAN_ENTRY`]), for a module that does host
+        /// work on a launch; `None` for one that only enqueues its kernels.
+        plan: Option<crate::plan::Entry>,
         /// Optional signature metadata enabling unified positional `launch`.
         metadata: Option<NativeMetadata>,
     },
@@ -1131,11 +1134,24 @@ impl Image {
         metadata: Option<NativeMetadata>,
     ) -> Result<Self> {
         let entry = NativeEntry::resolve(&library, entry)?;
+        // SAFETY: probing for the plan entry reads the library's symbol table and calls nothing;
+        // a module that exports it declares it with `plan::Entry`'s signature (`hlse_plan.h`).
+        let plan = unsafe { library.entry::<crate::plan::Entry>(crate::plan::PLAN_ENTRY) }.ok();
         Ok(Self::Native {
             library,
             entry,
+            plan,
             metadata,
         })
+    }
+
+    /// The plan entry of this native module ([`crate::plan`]); `None` for a cubin and for a
+    /// module that exports none.
+    pub(crate) fn plan_entry(&self) -> Option<crate::plan::Entry> {
+        match self {
+            Self::Native { plan, .. } => *plan,
+            Self::Cubin { .. } => None,
+        }
     }
 
     /// Hand this native kernel's module the directory of its files through its load entry.
@@ -1376,6 +1392,86 @@ impl Image {
             status,
             message,
         })
+    }
+}
+
+impl Image {
+    /// Hands this native module's call in `arguments` to its plan entry under `planner`
+    /// ([`crate::plan`]). A cubin and a module that exports no plan entry plan nothing.
+    pub(crate) fn plan(
+        &self,
+        planner: &crate::plan::Planner,
+        arguments: &mut [crate::compute::Arg<'_>],
+    ) -> Result<()> {
+        // SAFETY: `with_call` passes the call structure the module's entries declare, valid for
+        // the closure.
+        self.with_call(arguments, |call, message| unsafe {
+            planner.plan(self, call, message)
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    /// The bytes of device workspace a launch of this native module's call in `arguments`
+    /// takes, which its plan entry states for the shape ([`crate::plan::workspace`]), on
+    /// `stream`'s device; zero for a cubin and a module that exports no plan entry.
+    pub(crate) fn workspace(
+        &self,
+        arguments: &mut [crate::compute::Arg<'_>],
+        stream: &platform::Stream,
+    ) -> Result<u64> {
+        // SAFETY: as in `plan`.
+        self.with_call(arguments, |call, message| unsafe {
+            crate::plan::workspace(self, call, message, stream)
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    /// Runs `body` over this native module's call structure for `arguments`, when the module
+    /// exports a plan entry: the structure itself, or the positional values packed into it as
+    /// [`Image::native_positional`] packs them, with what reads the error text an entry wrote
+    /// into it. `None` for a cubin and a module that exports no plan entry.
+    fn with_call<T>(
+        &self,
+        arguments: &mut [crate::compute::Arg<'_>],
+        body: impl FnOnce(*mut c_void, &dyn Fn() -> Option<String>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let Self::Native {
+            plan: Some(_),
+            metadata,
+            entry,
+            ..
+        } = self
+        else {
+            return Ok(None);
+        };
+        match arguments {
+            [crate::compute::Arg::Native(call)] => {
+                let pointer = std::ptr::from_mut::<dyn NativeCall>(&mut **call).cast::<c_void>();
+                let message = || call.message().map(str::to_owned);
+                body(pointer, &message).map(Some)
+            }
+            positional => {
+                let meta = metadata.as_ref().ok_or_else(|| {
+                    Error::Metadata(format!(
+                        "native module `{}` lacks metadata.json required for positional launch",
+                        entry.name()
+                    ))
+                })?;
+                let (mut buffer, error_span) = meta.pack_positional(positional)?;
+                let pointer = buffer.as_mut_ptr().cast::<c_void>();
+                let message = || {
+                    let (offset, len) = error_span?;
+                    // SAFETY: the entry returned before this reads the buffer it wrote, which
+                    // `pack_positional` sized past the error span.
+                    let bytes =
+                        unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), offset + len) };
+                    let slice = bytes.get(offset..)?;
+                    let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                    (nul > 0).then(|| String::from_utf8_lossy(&slice[..nul]).into_owned())
+                };
+                body(pointer, &message).map(Some)
+            }
+        }
     }
 }
 

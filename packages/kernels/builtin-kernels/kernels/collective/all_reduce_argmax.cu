@@ -46,6 +46,7 @@
 #include <exception>
 
 #include "all_reduce_argmax.h"
+#include "hlse_plan.h"
 #include "lamport.cuh"
 
 namespace {
@@ -965,23 +966,25 @@ int refuse(hlse_all_reduce_argmax_call* call, const char* message) {
   return 1;
 }
 
-// The device's multiprocessor count, read once; `0` when it cannot be read, which the launch
-// refuses: the grid is sized to keep every CTA co-resident, which only the device's own count
-// guarantees.
+// The current device's multiprocessor count, read once per device; `0` when it cannot be read,
+// which the launch refuses: the grid is sized to keep every CTA co-resident, which only the
+// device's own count guarantees. The plan entry fills it before any capture of a launch.
 int cached_sm_count() {
-  static std::atomic<int> cached{0};
-  int count = cached.load(std::memory_order_relaxed);
+  static std::atomic<int> counts[64]{};
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+    return 0;
+  }
+  int count = counts[device].load(std::memory_order_relaxed);
   if (count > 0) {
     return count;
   }
-  int dev = 0;
-  if (cudaGetDevice(&dev) == cudaSuccess &&
-      cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-      count > 0) {
-    cached.store(count, std::memory_order_relaxed);
-    return count;
+  if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+      count <= 0) {
+    return 0;
   }
-  return 0;
+  counts[device].store(count, std::memory_order_relaxed);
+  return count;
 }
 
 template <typename T>
@@ -1220,4 +1223,23 @@ extern "C" int hlse_launch(hlse_all_reduce_argmax_call* call, void* stream) {
   } catch (...) {
     return refuse(call, "all_reduce_argmax threw an unknown exception");
   }
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch does first on the current
+/// device, done before any capture of a launch. The module is issued as a collective, so the
+/// entry runs nothing on the device (`plan->runs` stays 0); it reads the multiprocessor count the
+/// launch sizes its grid by into its per-device cache, whatever the call's shape.
+extern "C" int hlse_plan(
+    const hlse_all_reduce_argmax_call* call, struct hlse_plan* plan, void* stream) {
+  (void)plan;
+  (void)stream;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_all_reduce_argmax_call*>(call);
+  if (cached_sm_count() <= 0) {
+    return refuse(reported, "all_reduce_argmax cannot read the device's multiprocessor count");
+  }
+  return 0;
 }

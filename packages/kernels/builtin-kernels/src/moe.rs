@@ -1127,7 +1127,7 @@ fn choose(a: &Scores<'_>, (tokens, top): (usize, usize)) -> Result<(Tensor, Tens
 /// that adds the shared expert ([`tiles_combine_shared`]); otherwise [`chosen_shared`].
 ///
 /// The routes are read as data: the sort and the per-route products bound every slot by the
-/// held slots, so routes of any value, such as those of a router a rehearsal skips, address
+/// held slots, so routes of any value, such as those naming slots another rank holds, address
 /// nothing outside the step's tensors.
 struct RoutedExpertsKernel;
 

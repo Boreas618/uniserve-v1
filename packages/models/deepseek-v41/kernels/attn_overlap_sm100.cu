@@ -25,11 +25,13 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
 #include "overlap_launch.cuh"
 #include "hlse_pdl.h"
+#include "hlse_plan.h"
 
 typedef struct hlse_attn_overlap_call {
   const void* p0;
@@ -2170,6 +2172,29 @@ __global__ void __launch_bounds__(kFtThreads, 1) select_topk_full_cluster_sm100(
   ATTN_OVL_PDL_RELEASE();
 }
 
+/// Raises the dynamic shared memory of `indexer_weights_proj_sm100` (op 0) on the current device,
+/// once per device (`hlse_overlap::once_per_device`).
+cudaError_t raise_projection_attributes() {
+  static std::atomic<bool> done[hlse_overlap::kMaxDevices]{};
+  return hlse_overlap::once_per_device(done, [] {
+    return cudaFuncSetAttribute(indexer_weights_proj_sm100, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                static_cast<int>(kProjSmemBytes));
+  });
+}
+
+/// Raises the dynamic shared memory of `select_topk_full_cluster_sm100` (op 2 at up to
+/// `kFtMaxRows` rows) and allows its 16-CTA clusters on the current device, once per device.
+cudaError_t raise_select_cluster_attributes() {
+  static std::atomic<bool> done[hlse_overlap::kMaxDevices]{};
+  return hlse_overlap::once_per_device(done, [] {
+    auto kernel = select_topk_full_cluster_sm100;
+    cudaError_t status =
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(FtSmem)));
+    if (status == cudaSuccess) status = cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+    return status;
+  });
+}
+
 /// Launches `select_topk_full_cluster_sm100`: grid (16, rows) of 16-CTA clusters with
 /// programmatic dependent launch.
 cudaError_t launch_select_topk_full_cluster(cudaStream_t stream, const uint32_t* scores, const int32_t* slots,
@@ -2177,9 +2202,7 @@ cudaError_t launch_select_topk_full_cluster(cudaStream_t stream, const uint32_t*
                                             int64_t q_offset, int64_t out_offset, int64_t capacity,
                                             int32_t ratio) {
   auto kernel = select_topk_full_cluster_sm100;
-  cudaError_t status =
-      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(FtSmem)));
-  if (status == cudaSuccess) status = cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+  const cudaError_t status = raise_select_cluster_attributes();
   if (status != cudaSuccess) return status;
   cudaLaunchConfig_t config = {};
   config.gridDim = dim3(kFtCluster, static_cast<unsigned>(rows), 1);
@@ -2232,9 +2255,7 @@ extern "C" int32_t hlse_launch(hlse_attn_overlap_call* call, void* raw_stream) {
     } else {
       const dim3 grid(static_cast<unsigned>(cols >> 3),
                       static_cast<unsigned>((rows + 15) >> 4), 1);
-      status = cudaFuncSetAttribute(indexer_weights_proj_sm100,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    static_cast<int>(kProjSmemBytes));
+      status = raise_projection_attributes();
       if (status == cudaSuccess) {
         status = hlse_overlap::launch_pdl(
             indexer_weights_proj_sm100, grid, kProjThreads, kProjSmemBytes, target_stream,
@@ -2393,6 +2414,31 @@ extern "C" int32_t hlse_launch(hlse_attn_overlap_call* call, void* raw_stream) {
 
   if (status != cudaSuccess) {
     return hlse_overlap::fail(call->error, sizeof(call->error), cudaGetErrorString(status));
+  }
+  return 0;
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch of the call does first on the
+/// current device, done before any capture of a launch. The function attributes of the two kernels
+/// that take them, raised once per device: the projection's (op 0) and the clustered selection's
+/// (op 2 at up to `kFtMaxRows` rows). The entry runs nothing on the device (`plan->runs` stays 0);
+/// a call the launch refuses is refused by the launch.
+extern "C" int32_t hlse_plan(const hlse_attn_overlap_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  (void)raw_stream;
+  if (call == nullptr) {
+    return 1;
+  }
+  cudaError_t status = cudaSuccess;
+  if (call->op == 0 && call->i0 > 0 && call->i1 > 0) {
+    status = raise_projection_attributes();
+  } else if (call->op == 2 && call->i0 > 0 && call->i0 <= static_cast<int64_t>(kFtMaxRows)) {
+    status = raise_select_cluster_attributes();
+  }
+  if (status != cudaSuccess) {
+    // The call structure is the caller's writable one; only its message is written.
+    auto* reported = const_cast<hlse_attn_overlap_call*>(call);
+    return hlse_overlap::fail(reported->error, sizeof(reported->error), cudaGetErrorString(status));
   }
   return 0;
 }

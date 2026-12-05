@@ -36,6 +36,9 @@
 #include <cstdint>
 #endif
 #include "hlse_pdl.h"
+#ifdef HLSE_MOE_NATIVE
+#include "hlse_plan.h"
+#endif
 
 namespace {
 
@@ -73,8 +76,9 @@ cudaError_t ensure_smem(
   if (state.smem_ready[kid].load(std::memory_order_relaxed)) {
     return cudaSuccess;
   }
-  // `cudaFuncSetAttribute` can be invoked on the first captured graph replay; exchange capture
-  // mode to `Relaxed` and unconditionally restore before returning.
+  // The plan entry raises the attributes before any capture of a launch. A launch no plan
+  // preceded raises them itself, possibly while a capture is open: exchange the thread's capture
+  // mode to `Relaxed` and unconditionally restore it before returning.
   cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
   const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
   cudaError_t err = cudaFuncSetAttribute(
@@ -98,6 +102,11 @@ cudaError_t ensure_smem(
   }
   return err;
 }
+
+// What a module's dispatch over the call's kernel instances does with the instances it selects:
+// the plan entry's host work alone (raising their attributes, reading device properties), or that
+// work and the launches.
+enum class Use { kPlan, kLaunch };
 
 template <typename... Args>
 cudaError_t launch_pdl(
@@ -2430,7 +2439,7 @@ constexpr size_t expert_up_smem_bytes() {
   return (raw + 127u) & ~static_cast<size_t>(127u);
 }
 
-template <int STAGES, int MIN_CTAS, int SPLIT_K, bool PACKED>
+template <Use U, int STAGES, int MIN_CTAS, int SPLIT_K, bool PACKED>
 cudaError_t launch_direct_sk_pair(
     DeviceState& state,
     int kid,
@@ -2445,7 +2454,7 @@ cudaError_t launch_direct_sk_pair(
   constexpr size_t kSmem = expert_up_smem_bytes<STAGES, 16>();
   auto k_gemm = expert_up_direct_kernel<HLSE_TOP, 16, STAGES, MIN_CTAS, SPLIT_K, PACKED>;
   const cudaError_t attr_err = ensure_smem(state, kid, k_gemm, kSmem);
-  if (attr_err != cudaSuccess) {
+  if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
   const cudaError_t err = launch_pdl(
@@ -2490,7 +2499,7 @@ cudaError_t launch_direct_sk_pair(
       call->capacity);
 }
 
-template <int BLOCK_M, int STAGES, int MIN_CTAS, bool PACKED>
+template <Use U, int BLOCK_M, int STAGES, int MIN_CTAS, bool PACKED>
 cudaError_t launch_gather_up_pair(
     DeviceState& state,
     int kid,
@@ -2502,6 +2511,11 @@ cudaError_t launch_gather_up_pair(
     unsigned up_grid,
     float limit,
     cudaStream_t stream) {
+  constexpr size_t kSmem = expert_up_smem_bytes<STAGES, BLOCK_M>();
+  auto k_up = expert_up_kernel<HLSE_TOP, BLOCK_M, STAGES, MIN_CTAS, PACKED>;
+  if constexpr (U == Use::kPlan) {
+    return ensure_smem(state, kid, k_up, kSmem);
+  }
   const cudaError_t err = launch_pdl(
       gather_a_kernel<HLSE_TOP, BLOCK_M>,
       dim3(static_cast<unsigned>(call->num_tiles), 1, 1),
@@ -2519,8 +2533,6 @@ cudaError_t launch_gather_up_pair(
   if (err != cudaSuccess) {
     return err;
   }
-  constexpr size_t kSmem = expert_up_smem_bytes<STAGES, BLOCK_M>();
-  auto k_up = expert_up_kernel<HLSE_TOP, BLOCK_M, STAGES, MIN_CTAS, PACKED>;
   const cudaError_t attr_err = ensure_smem(state, kid, k_up, kSmem);
   if (attr_err != cudaSuccess) {
     return attr_err;
@@ -3097,6 +3109,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_up_n64_dyn_kernel(
 // The fused `N_TILE = 64` kernel without a depth split (mode 0): each tile's SwiGLU and E4M3
 // quantization run in its own epilogue. When `call->scratch1_ptr` holds the caller's pre-zeroed
 // `counters` temporary (`[64] U32`), runs with `DYN = true` over `counters[32]` (slot `kid + 4`).
+template <Use U>
 cudaError_t launch_n64_direct(
     DeviceState& state,
     int kid,
@@ -3110,7 +3123,7 @@ cudaError_t launch_n64_direct(
     constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, 1, true>();
     auto k_n64 = expert_up_n64_dyn_kernel<HLSE_TOP, 3, 2, 3, 1, true>;
     const cudaError_t err = ensure_smem(state, kid + 4, k_n64, kSmem, /*max_shared=*/true);
-    if (err != cudaSuccess) {
+    if (err != cudaSuccess || U == Use::kPlan) {
       return err;
     }
     return launch_pdl(
@@ -3139,7 +3152,7 @@ cudaError_t launch_n64_direct(
   constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, 1, false>();
   auto k_n64 = expert_up_n64_dyn_kernel<HLSE_TOP, 3, 2, 3, 1, false>;
   const cudaError_t err = ensure_smem(state, kid, k_n64, kSmem, /*max_shared=*/true);
-  if (err != cudaSuccess) {
+  if (err != cudaSuccess || U == Use::kPlan) {
     return err;
   }
   return launch_pdl(
@@ -3166,7 +3179,7 @@ cudaError_t launch_n64_direct(
       call->num_tiles);
 }
 
-template <int SPLIT_K>
+template <Use U, int SPLIT_K>
 cudaError_t launch_n64_sk_pair(
     DeviceState& state,
     int kid,
@@ -3182,7 +3195,7 @@ cudaError_t launch_n64_sk_pair(
     constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, SPLIT_K, true>();
     auto k_sk = expert_up_n64_dyn_kernel<HLSE_TOP, 3, 2, 3, SPLIT_K, true>;
     err = ensure_smem(state, kid + 4, k_sk, kSmem, /*max_shared=*/true);
-    if (err != cudaSuccess) {
+    if (err != cudaSuccess || U == Use::kPlan) {
       return err;
     }
     err = launch_pdl(
@@ -3211,7 +3224,7 @@ cudaError_t launch_n64_sk_pair(
     constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, SPLIT_K, false>();
     auto k_sk = expert_up_n64_dyn_kernel<HLSE_TOP, 3, 2, 3, SPLIT_K, false>;
     err = ensure_smem(state, kid, k_sk, kSmem, /*max_shared=*/true);
-    if (err != cudaSuccess) {
+    if (err != cudaSuccess || U == Use::kPlan) {
       return err;
     }
     err = launch_pdl(
@@ -3258,12 +3271,11 @@ cudaError_t launch_n64_sk_pair(
       call->capacity);
 }
 
-}  // namespace
-
-extern "C" int32_t hlse_launch(hlse_expert_up_call* call, void* raw_stream) {
-  if (call == nullptr) {
-    return 1;
-  }
+// Checks the call and dispatches it to the kernel instances (and their per-device slots) its mode,
+// block rows, split and scale layout select, which `U` plans or launches. A call of no tiles does
+// nothing.
+template <Use U>
+int32_t use_expert_up(hlse_expert_up_call* call, void* raw_stream) {
   call->error[0] = '\0';
   if (call->num_tiles <= 0 || call->capacity <= 0) {
     return 0;
@@ -3288,17 +3300,19 @@ extern "C" int32_t hlse_launch(hlse_expert_up_call* call, void* raw_stream) {
     return fail_up(call, "expert_up_native: invalid shape or grid");
   }
 
+  // The tensor maps are a launch's own work on the call's addresses; a plan encodes none.
+  constexpr bool encoding = U == Use::kLaunch;
   const uint64_t total_w_rows = static_cast<uint64_t>(call->held * (2 * call->inter));
   const uint64_t w_stride = static_cast<uint64_t>(call->depth >> 1);
   CUtensorMap w128_tmap{};
-  if (!encode_tmap_u4_2d(
-          &w128_tmap,
-          call->w_ptr,
-          static_cast<uint64_t>(call->depth),
-          total_w_rows,
-          w_stride,
-          128u,
-          128u)) {
+  if (encoding && !encode_tmap_u4_2d(
+                      &w128_tmap,
+                      call->w_ptr,
+                      static_cast<uint64_t>(call->depth),
+                      total_w_rows,
+                      w_stride,
+                      128u,
+                      128u)) {
     return fail_up(call, "expert_up_native: cuTensorMapEncodeTiled failed for w128");
   }
   // The 64-row box map. Every kernel that reads it expects 64 rows (4096 bytes) per load. The
@@ -3307,14 +3321,14 @@ extern "C" int32_t hlse_launch(hlse_expert_up_call* call, void* raw_stream) {
   // as two 64-row boxes. So it is encoded for every width. A 128-row box in its place delivers
   // twice the bytes the stage's `expect_tx` counts, and the full barrier never completes.
   CUtensorMap w64_tmap{};
-  if (!encode_tmap_u4_2d(
-          &w64_tmap,
-          call->w_ptr,
-          static_cast<uint64_t>(call->depth),
-          total_w_rows,
-          w_stride,
-          128u,
-          64u)) {
+  if (encoding && !encode_tmap_u4_2d(
+                      &w64_tmap,
+                      call->w_ptr,
+                      static_cast<uint64_t>(call->depth),
+                      total_w_rows,
+                      w_stride,
+                      128u,
+                      64u)) {
     return fail_up(call, "expert_up_native: cuTensorMapEncodeTiled failed for w64");
   }
 
@@ -3348,20 +3362,20 @@ extern "C" int32_t hlse_launch(hlse_expert_up_call* call, void* raw_stream) {
   if constexpr (packed) {
     if ((call->mode == 0 || call->mode == 1) && call->block_m == 16) {
       CUtensorMap w64_tmap_256{};
-      if (!encode_tmap_u4_2d(
-              &w64_tmap_256,
-              call->w_ptr,
-              static_cast<uint64_t>(call->depth),
-              total_w_rows,
-              w_stride,
-              128u,
-              64u,
-              CU_TENSOR_MAP_L2_PROMOTION_L2_256B)) {
+      if (encoding && !encode_tmap_u4_2d(
+                          &w64_tmap_256,
+                          call->w_ptr,
+                          static_cast<uint64_t>(call->depth),
+                          total_w_rows,
+                          w_stride,
+                          128u,
+                          64u,
+                          CU_TENSOR_MAP_L2_PROMOTION_L2_256B)) {
         return fail_up(call, "expert_up_native: cuTensorMapEncodeTiled failed for w64_256");
       }
       const unsigned grid = static_cast<unsigned>(call->grid_blocks);
       if (call->mode == 0) {
-        err = launch_n64_direct(state, 12, call, w64_tmap_256, ws_ptr, grid, limit, stream);
+        err = launch_n64_direct<U>(state, 12, call, w64_tmap_256, ws_ptr, grid, limit, stream);
       } else {
         if (call->scratch0_ptr == nullptr) {
           return fail_up(call, "expert_up_native: split-K mode requires a part buffer");
@@ -3374,15 +3388,15 @@ extern "C" int32_t hlse_launch(hlse_expert_up_call* call, void* raw_stream) {
             static_cast<unsigned>((call->capacity < red_cap) ? call->capacity : red_cap);
         switch (call->split_k) {
           case 2:
-            err = launch_n64_sk_pair<2>(
+            err = launch_n64_sk_pair<U, 2>(
                 state, 13, call, w64_tmap_256, ws_ptr, grid, red_grid, limit, stream);
             break;
           case 4:
-            err = launch_n64_sk_pair<4>(
+            err = launch_n64_sk_pair<U, 4>(
                 state, 14, call, w64_tmap_256, ws_ptr, grid, red_grid, limit, stream);
             break;
           case 8:
-            err = launch_n64_sk_pair<8>(
+            err = launch_n64_sk_pair<U, 8>(
                 state, 15, call, w64_tmap_256, ws_ptr, grid, red_grid, limit, stream);
             break;
           default:
@@ -3406,7 +3420,7 @@ extern "C" int32_t hlse_launch(hlse_expert_up_call* call, void* raw_stream) {
     constexpr size_t kSmem = expert_up_smem_bytes<kStages, 16>();
     auto k_dir = expert_up_direct_kernel<HLSE_TOP, 16, kStages, kMinCtas, 1, false>;
     err = ensure_smem(state, 0, k_dir, kSmem);
-    if (err == cudaSuccess) {
+    if (err == cudaSuccess && U == Use::kLaunch) {
       err = launch_pdl(
           k_dir,
           dim3(gemm_grid_16, 1, 1),
@@ -3444,17 +3458,17 @@ extern "C" int32_t hlse_launch(hlse_expert_up_call* call, void* raw_stream) {
     constexpr int kMinCtas = 2;
     switch (call->split_k) {
       case 2:
-        err = launch_direct_sk_pair<kStages, kMinCtas, 2, false>(
+        err = launch_direct_sk_pair<U, kStages, kMinCtas, 2, false>(
             state, 1, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid,
             limit, stream);
         break;
       case 4:
-        err = launch_direct_sk_pair<kStages, kMinCtas, 4, false>(
+        err = launch_direct_sk_pair<U, kStages, kMinCtas, 4, false>(
             state, 2, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid,
             limit, stream);
         break;
       case 8:
-        err = launch_direct_sk_pair<kStages, kMinCtas, 8, false>(
+        err = launch_direct_sk_pair<U, kStages, kMinCtas, 8, false>(
             state, 3, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid,
             limit, stream);
         break;
@@ -3472,14 +3486,14 @@ extern "C" int32_t hlse_launch(hlse_expert_up_call* call, void* raw_stream) {
       return fail_up(call, "expert_up_native: gather mode requires block_m in {16, 32}");
     }
     CUtensorMap a_tmap{};
-    if (!encode_tmap_u8_2d(
-            &a_tmap,
-            call->scratch0_ptr,
-            static_cast<uint64_t>(call->depth),
-            static_cast<uint64_t>(call->capacity),
-            static_cast<uint64_t>(call->depth),
-            128u,
-            static_cast<uint32_t>(call->block_m))) {
+    if (encoding && !encode_tmap_u8_2d(
+                        &a_tmap,
+                        call->scratch0_ptr,
+                        static_cast<uint64_t>(call->depth),
+                        static_cast<uint64_t>(call->capacity),
+                        static_cast<uint64_t>(call->depth),
+                        128u,
+                        static_cast<uint32_t>(call->block_m))) {
       return fail_up(call, "expert_up_native: cuTensorMapEncodeTiled failed for g_codes");
     }
     if (call->block_m == 16) {
@@ -3487,12 +3501,12 @@ extern "C" int32_t hlse_launch(hlse_expert_up_call* call, void* raw_stream) {
       // 2 CTAs/SM (`gemm_grid_16` caps the raw grid at two CTAs per SM).
       constexpr int kStages = packed ? 2 : 3;
       constexpr int kMinCtas = packed ? 3 : 2;
-      err = launch_gather_up_pair<16, kStages, kMinCtas, packed>(
+      err = launch_gather_up_pair<U, 16, kStages, kMinCtas, packed>(
           state, packed ? 10 : 4, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, gemm_grid_16, limit,
           stream);
     } else {
       const unsigned up_grid_32 = static_cast<unsigned>(call->grid_blocks);
-      err = launch_gather_up_pair<32, 4, 1, packed>(
+      err = launch_gather_up_pair<U, 32, 4, 1, packed>(
           state, packed ? 11 : 5, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, up_grid_32, limit,
           stream);
     }
@@ -3503,6 +3517,30 @@ extern "C" int32_t hlse_launch(hlse_expert_up_call* call, void* raw_stream) {
     return fail_up(call, cudaGetErrorString(err));
   }
   return 0;
+}
+
+}  // namespace
+
+extern "C" int32_t hlse_launch(hlse_expert_up_call* call, void* raw_stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  return use_expert_up<Use::kLaunch>(call, raw_stream);
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch of the call does first on the
+/// current device, done before any capture of a launch. It reads the device's multiprocessor
+/// count into its per-device cache and raises the dynamic shared memory (and carveout) of the
+/// kernel instances the call selects (once per device and instance); it runs nothing on the
+/// device (`plan->runs` stays 0) and refuses the calls the launch refuses.
+extern "C" int32_t hlse_plan(const hlse_expert_up_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_expert_up_call*>(call);
+  return use_expert_up<Use::kPlan>(reported, raw_stream);
 }
 #endif  // HLSE_NATIVE_EXPERT_UP
 
@@ -4581,7 +4619,7 @@ constexpr size_t expert_dn_accum_v3_smem_bytes() {
   return (raw + 127u) & ~static_cast<size_t>(127u);
 }
 
-template <int BLOCK_M, int STAGES, int MIN_CTAS>
+template <Use U, int BLOCK_M, int STAGES, int MIN_CTAS>
 cudaError_t launch_dn_variant(
     DeviceState& state,
     int kid,
@@ -4593,7 +4631,7 @@ cudaError_t launch_dn_variant(
   constexpr size_t kSmem = expert_dn_smem_bytes<STAGES, BLOCK_M>();
   auto kernel = expert_dn_kernel<BLOCK_M, STAGES, MIN_CTAS>;
   const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
-  if (attr_err != cudaSuccess) {
+  if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
   return launch_pdl(
@@ -4617,7 +4655,7 @@ cudaError_t launch_dn_variant(
       call->num_tiles);
 }
 
-template <int TOP>
+template <Use U, int TOP>
 cudaError_t launch_dn_accum_v3(
     DeviceState& state,
     int sms,
@@ -4630,7 +4668,7 @@ cudaError_t launch_dn_accum_v3(
   constexpr size_t kSmem = expert_dn_accum_v3_smem_bytes<5>();
   auto kernel = expert_dn_accum_v3_kernel<TOP, 5, 2>;
   const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
-  if (attr_err != cudaSuccess) {
+  if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
   const cudaError_t err = launch_pdl(
@@ -4670,12 +4708,10 @@ cudaError_t launch_dn_accum_v3(
       n_elems);
 }
 
-}  // namespace
-
-extern "C" int32_t hlse_launch(hlse_expert_dn_call* call, void* raw_stream) {
-  if (call == nullptr) {
-    return 1;
-  }
+// Checks the call and dispatches it to the kernel instance (and its per-device slot) its mode,
+// block rows and `top` select, which `U` plans or launches. A call of no tiles does nothing.
+template <Use U>
+int32_t use_expert_dn(hlse_expert_dn_call* call, void* raw_stream) {
   call->error[0] = '\0';
   if (call->num_tiles <= 0 || call->capacity <= 0) {
     return 0;
@@ -4726,19 +4762,21 @@ extern "C" int32_t hlse_launch(hlse_expert_dn_call* call, void* raw_stream) {
   const uint64_t full_k_slabs = static_cast<uint64_t>(call->depth >> 7);
   const bool has_tail_k = ((call->depth >> 6) & 1) != 0;
 
+  // The tensor maps are a launch's own work on the call's addresses; a plan encodes none.
+  constexpr bool encoding = U == Use::kLaunch;
   CUtensorMap w_tmap{};
-  if (!encode_tmap_u4_2d(
-          &w_tmap,
-          call->w_ptr,
-          full_k_slabs * 128u,
-          total_w_rows,
-          w_stride,
-          128u,
-          128u)) {
+  if (encoding && !encode_tmap_u4_2d(
+                      &w_tmap,
+                      call->w_ptr,
+                      full_k_slabs * 128u,
+                      total_w_rows,
+                      w_stride,
+                      128u,
+                      128u)) {
     return fail_dn(call, "expert_dn_native: cuTensorMapEncodeTiled failed for w_tmap");
   }
   CUtensorMap w_tail_tmap = w_tmap;
-  if (has_tail_k) {
+  if (encoding && has_tail_k) {
     const uint8_t* tail_base =
         static_cast<const uint8_t*>(call->w_ptr) + static_cast<size_t>(full_k_slabs * 64u);
     if (!encode_tmap_u4_2d(
@@ -4753,22 +4791,22 @@ extern "C" int32_t hlse_launch(hlse_expert_dn_call* call, void* raw_stream) {
     }
   }
   CUtensorMap a_tmap{};
-  if (!encode_tmap_u8_2d(
-          &a_tmap,
-          call->h_codes_ptr,
-          static_cast<uint64_t>(call->depth),
-          static_cast<uint64_t>(call->capacity),
-          static_cast<uint64_t>(call->depth),
-          128u,
-          static_cast<uint32_t>(call->block_m))) {
+  if (encoding && !encode_tmap_u8_2d(
+                      &a_tmap,
+                      call->h_codes_ptr,
+                      static_cast<uint64_t>(call->depth),
+                      static_cast<uint64_t>(call->capacity),
+                      static_cast<uint64_t>(call->depth),
+                      128u,
+                      static_cast<uint32_t>(call->block_m))) {
     return fail_dn(call, "expert_dn_native: cuTensorMapEncodeTiled failed for a_tmap");
   }
 
   cudaError_t err = cudaSuccess;
   if (call->mode == 0) {
     err = (call->block_m == 16)
-              ? launch_dn_variant<16, 3, 2>(state, 0, call, w_tmap, w_tail_tmap, a_tmap, stream)
-              : launch_dn_variant<32, 4, 1>(state, 1, call, w_tmap, w_tail_tmap, a_tmap, stream);
+              ? launch_dn_variant<U, 16, 3, 2>(state, 0, call, w_tmap, w_tail_tmap, a_tmap, stream)
+              : launch_dn_variant<U, 32, 4, 1>(state, 1, call, w_tmap, w_tail_tmap, a_tmap, stream);
   } else {
     // The accumulating modes cast the FP32 sums back on a grid of 8 CTAs per multiprocessor.
     const int sms = dn_device_sms(device);
@@ -4776,13 +4814,37 @@ extern "C" int32_t hlse_launch(hlse_expert_dn_call* call, void* raw_stream) {
       return fail_dn(call, "expert_dn_native: cannot read the device's multiprocessor count");
     }
     err = (call->top == 6)
-              ? launch_dn_accum_v3<6>(state, sms, 2, call, w_tmap, w_tail_tmap, a_tmap, stream)
-              : launch_dn_accum_v3<3>(state, sms, 3, call, w_tmap, w_tail_tmap, a_tmap, stream);
+              ? launch_dn_accum_v3<U, 6>(state, sms, 2, call, w_tmap, w_tail_tmap, a_tmap, stream)
+              : launch_dn_accum_v3<U, 3>(state, sms, 3, call, w_tmap, w_tail_tmap, a_tmap, stream);
   }
   if (err != cudaSuccess) {
     return fail_dn(call, cudaGetErrorString(err));
   }
   return 0;
+}
+
+}  // namespace
+
+extern "C" int32_t hlse_launch(hlse_expert_dn_call* call, void* raw_stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  return use_expert_dn<Use::kLaunch>(call, raw_stream);
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch of the call does first on the
+/// current device, done before any capture of a launch. It raises the dynamic shared memory of
+/// the kernel instance the call selects (once per device and instance) and, for the accumulating
+/// modes, reads the device's multiprocessor count into its per-device cache; it runs nothing on
+/// the device (`plan->runs` stays 0) and refuses the calls the launch refuses.
+extern "C" int32_t hlse_plan(const hlse_expert_dn_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_expert_dn_call*>(call);
+  return use_expert_dn<Use::kPlan>(reported, raw_stream);
 }
 #endif  // HLSE_NATIVE_EXPERT_DN
 
@@ -5275,7 +5337,7 @@ int32_t fail_sh_up(hlse_shared_up_call* call, const char* msg) {
   return 1;
 }
 
-template <int BM, bool SPLIT_K>
+template <Use U, int BM, bool SPLIT_K>
 cudaError_t launch_shared_up_variant(
     DeviceState& state,
     int kid,
@@ -5291,7 +5353,7 @@ cudaError_t launch_shared_up_variant(
   if constexpr (BM <= 16) {
     auto kernel = shared_up_small_kernel<BM, STAGES, SPLIT_K>;
     const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
-    if (attr_err != cudaSuccess) {
+    if (attr_err != cudaSuccess || U == Use::kPlan) {
       return attr_err;
     }
     return launch_pdl(
@@ -5316,7 +5378,7 @@ cudaError_t launch_shared_up_variant(
   } else {
     auto kernel = shared_up_tma_kernel<BM, STAGES, SPLIT_K>;
     const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
-    if (attr_err != cudaSuccess) {
+    if (attr_err != cudaSuccess || U == Use::kPlan) {
       return attr_err;
     }
     return launch_pdl(
@@ -5341,7 +5403,7 @@ cudaError_t launch_shared_up_variant(
   }
 }
 
-template <bool SPLIT_K>
+template <Use U, bool SPLIT_K>
 cudaError_t dispatch_shared_up_bm(
     DeviceState& state,
     int base_kid,
@@ -5352,28 +5414,26 @@ cudaError_t dispatch_shared_up_bm(
     cudaStream_t stream) {
   switch (call->bm) {
     case 8:
-      return launch_shared_up_variant<8, SPLIT_K>(
+      return launch_shared_up_variant<U, 8, SPLIT_K>(
           state, base_kid + 0, call, w_tmap, a_tmap, limit, stream);
     case 16:
-      return launch_shared_up_variant<16, SPLIT_K>(
+      return launch_shared_up_variant<U, 16, SPLIT_K>(
           state, base_kid + 1, call, w_tmap, a_tmap, limit, stream);
     case 32:
-      return launch_shared_up_variant<32, SPLIT_K>(
+      return launch_shared_up_variant<U, 32, SPLIT_K>(
           state, base_kid + 2, call, w_tmap, a_tmap, limit, stream);
     case 64:
-      return launch_shared_up_variant<64, SPLIT_K>(
+      return launch_shared_up_variant<U, 64, SPLIT_K>(
           state, base_kid + 3, call, w_tmap, a_tmap, limit, stream);
     default:
       return cudaErrorInvalidValue;
   }
 }
 
-}  // namespace
-
-extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
-  if (call == nullptr) {
-    return 1;
-  }
+// Checks the call and dispatches it to the kernel instance (and its per-device slot) its block
+// rows and split select, which `U` plans or launches. A call of no rows does nothing.
+template <Use U>
+int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
   call->error[0] = '\0';
   if (call->rows <= 0) {
     return 0;
@@ -5402,28 +5462,30 @@ extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
     return fail_sh_up(call, "shared_up_native: split-K requires non-null part_ptr");
   }
 
+  // The tensor maps are a launch's own work on the call's addresses; a plan encodes none.
+  constexpr bool encoding = U == Use::kLaunch;
   CUtensorMap w_tmap{};
-  if (!encode_tmap_u8_2d(
-          &w_tmap,
-          call->w_ptr,
-          static_cast<uint64_t>(call->depth),
-          static_cast<uint64_t>(2 * call->inter),
-          static_cast<uint64_t>(call->depth),
-          128u,
-          64u)) {
+  if (encoding && !encode_tmap_u8_2d(
+                      &w_tmap,
+                      call->w_ptr,
+                      static_cast<uint64_t>(call->depth),
+                      static_cast<uint64_t>(2 * call->inter),
+                      static_cast<uint64_t>(call->depth),
+                      128u,
+                      64u)) {
     return fail_sh_up(call, "shared_up_native: cuTensorMapEncodeTiled failed for w_tmap");
   }
   CUtensorMap a_tmap{};
   const CUtensorMap* a_tmap_ptr = nullptr;
   if (call->bm >= 32) {
-    if (!encode_tmap_u8_2d(
-            &a_tmap,
-            call->a_ptr,
-            static_cast<uint64_t>(call->depth),
-            static_cast<uint64_t>(call->rows),
-            static_cast<uint64_t>(call->depth),
-            128u,
-            static_cast<uint32_t>(call->bm))) {
+    if (encoding && !encode_tmap_u8_2d(
+                        &a_tmap,
+                        call->a_ptr,
+                        static_cast<uint64_t>(call->depth),
+                        static_cast<uint64_t>(call->rows),
+                        static_cast<uint64_t>(call->depth),
+                        128u,
+                        static_cast<uint32_t>(call->bm))) {
       return fail_sh_up(call, "shared_up_native: cuTensorMapEncodeTiled failed for a_tmap");
     }
     a_tmap_ptr = &a_tmap;
@@ -5432,12 +5494,12 @@ extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
   const float limit = bits_to_f32(call->limit_bits);
   const bool is_split = call->splits > 1;
   cudaError_t err =
-      is_split ? dispatch_shared_up_bm<true>(state, 4, call, w_tmap, a_tmap_ptr, limit, stream)
-               : dispatch_shared_up_bm<false>(state, 0, call, w_tmap, a_tmap_ptr, limit, stream);
+      is_split ? dispatch_shared_up_bm<U, true>(state, 4, call, w_tmap, a_tmap_ptr, limit, stream)
+               : dispatch_shared_up_bm<U, false>(state, 0, call, w_tmap, a_tmap_ptr, limit, stream);
   if (err != cudaSuccess) {
     return fail_sh_up(call, cudaGetErrorString(err));
   }
-  if (is_split) {
+  if (is_split && U == Use::kLaunch) {
     err = launch_pdl(
         shared_swiglu_quant_reduce_kernel,
         dim3(static_cast<unsigned>(call->rows), 1, 1),
@@ -5456,6 +5518,29 @@ extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
     }
   }
   return 0;
+}
+
+}  // namespace
+
+extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  return use_shared_up<Use::kLaunch>(call, raw_stream);
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch of the call does first on the
+/// current device, done before any capture of a launch. It raises the dynamic shared memory of
+/// the kernel instance the call selects (once per device and instance), runs nothing on the
+/// device (`plan->runs` stays 0) and refuses the calls the launch refuses.
+extern "C" int32_t hlse_plan(const hlse_shared_up_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_shared_up_call*>(call);
+  return use_shared_up<Use::kPlan>(reported, raw_stream);
 }
 #endif  // HLSE_NATIVE_SHARED_UP
 
@@ -5862,7 +5947,7 @@ int32_t fail_sh_dn(hlse_shared_dn_call* call, const char* msg) {
   return 1;
 }
 
-template <int BM>
+template <Use U, int BM>
 cudaError_t launch_shared_dn_variant(
     DeviceState& state,
     int kid,
@@ -5877,7 +5962,7 @@ cudaError_t launch_shared_dn_variant(
   if constexpr (BM <= 16) {
     auto kernel = shared_dn_small_kernel<BM, STAGES, HLSE_TOP>;
     const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
-    if (attr_err != cudaSuccess) {
+    if (attr_err != cudaSuccess || U == Use::kPlan) {
       return attr_err;
     }
     return launch_pdl(
@@ -5898,7 +5983,7 @@ cudaError_t launch_shared_dn_variant(
   } else {
     auto kernel = shared_dn_tma_kernel<BM, STAGES, HLSE_TOP>;
     const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
-    if (attr_err != cudaSuccess) {
+    if (attr_err != cudaSuccess || U == Use::kPlan) {
       return attr_err;
     }
     return launch_pdl(
@@ -5919,12 +6004,10 @@ cudaError_t launch_shared_dn_variant(
   }
 }
 
-}  // namespace
-
-extern "C" int32_t hlse_launch(hlse_shared_dn_call* call, void* raw_stream) {
-  if (call == nullptr) {
-    return 1;
-  }
+// Checks the call and dispatches it to the kernel instance (and its per-device slot) its block
+// rows select, which `U` plans or launches. A call of no rows does nothing.
+template <Use U>
+int32_t use_shared_dn(hlse_shared_dn_call* call, void* raw_stream) {
   call->error[0] = '\0';
   if (call->rows <= 0) {
     return 0;
@@ -5949,21 +6032,23 @@ extern "C" int32_t hlse_launch(hlse_shared_dn_call* call, void* raw_stream) {
     return fail_sh_dn(call, "shared_dn_native: invalid shape or grid");
   }
 
+  // The tensor maps are a launch's own work on the call's addresses; a plan encodes none.
+  constexpr bool encoding = U == Use::kLaunch;
   CUtensorMap w_tmap{};
-  if (!encode_tmap_u8_2d(
-          &w_tmap,
-          call->w_ptr,
-          static_cast<uint64_t>(call->depth),
-          static_cast<uint64_t>(call->width),
-          static_cast<uint64_t>(call->depth),
-          128u,
-          128u)) {
+  if (encoding && !encode_tmap_u8_2d(
+                      &w_tmap,
+                      call->w_ptr,
+                      static_cast<uint64_t>(call->depth),
+                      static_cast<uint64_t>(call->width),
+                      static_cast<uint64_t>(call->depth),
+                      128u,
+                      128u)) {
     return fail_sh_dn(call, "shared_dn_native: cuTensorMapEncodeTiled failed for w_tmap");
   }
   CUtensorMap a_tmap{};
   const CUtensorMap* a_tmap_ptr = nullptr;
   if (call->bm >= 32) {
-    if (!encode_tmap_u8_2d(
+    if (encoding && !encode_tmap_u8_2d(
             &a_tmap,
             call->a_ptr,
             static_cast<uint64_t>(call->depth),
@@ -5979,16 +6064,16 @@ extern "C" int32_t hlse_launch(hlse_shared_dn_call* call, void* raw_stream) {
   cudaError_t err = cudaSuccess;
   switch (call->bm) {
     case 8:
-      err = launch_shared_dn_variant<8>(state, 0, call, w_tmap, a_tmap_ptr, stream);
+      err = launch_shared_dn_variant<U, 8>(state, 0, call, w_tmap, a_tmap_ptr, stream);
       break;
     case 16:
-      err = launch_shared_dn_variant<16>(state, 1, call, w_tmap, a_tmap_ptr, stream);
+      err = launch_shared_dn_variant<U, 16>(state, 1, call, w_tmap, a_tmap_ptr, stream);
       break;
     case 32:
-      err = launch_shared_dn_variant<32>(state, 2, call, w_tmap, a_tmap_ptr, stream);
+      err = launch_shared_dn_variant<U, 32>(state, 2, call, w_tmap, a_tmap_ptr, stream);
       break;
     case 64:
-      err = launch_shared_dn_variant<64>(state, 3, call, w_tmap, a_tmap_ptr, stream);
+      err = launch_shared_dn_variant<U, 64>(state, 3, call, w_tmap, a_tmap_ptr, stream);
       break;
     default:
       return fail_sh_dn(call, "shared_dn_native: bm must be 8, 16, 32, or 64");
@@ -5997,5 +6082,28 @@ extern "C" int32_t hlse_launch(hlse_shared_dn_call* call, void* raw_stream) {
     return fail_sh_dn(call, cudaGetErrorString(err));
   }
   return 0;
+}
+
+}  // namespace
+
+extern "C" int32_t hlse_launch(hlse_shared_dn_call* call, void* raw_stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  return use_shared_dn<Use::kLaunch>(call, raw_stream);
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch of the call does first on the
+/// current device, done before any capture of a launch. It raises the dynamic shared memory of
+/// the kernel instance the call selects (once per device and instance), runs nothing on the
+/// device (`plan->runs` stays 0) and refuses the calls the launch refuses.
+extern "C" int32_t hlse_plan(const hlse_shared_dn_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_shared_dn_call*>(call);
+  return use_shared_dn<Use::kPlan>(reported, raw_stream);
 }
 #endif  // HLSE_NATIVE_SHARED_DN

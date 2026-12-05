@@ -59,6 +59,7 @@
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -70,6 +71,7 @@
 #include <unordered_map>
 
 #include "dense_attention.h"
+#include "hlse_planning.h"
 
 // The two compiled-in values, which the build module defines (`build.py`):
 //
@@ -480,18 +482,36 @@ __global__ void mask_softmax_kernel(float* tile, int64_t columns, int64_t head_s
   }
 }
 
-}  // namespace
+/// The two products of one tile: the scores and the weighted values.
+struct Products {
+  Matmul* score;
+  Matmul* value;
+};
 
-/// One dense attention call. Returns 0 when the attention ran, and 1 with this
-/// entry's message in `call->error` otherwise: a module reports through the call
-/// structure it was given.
-extern "C" int32_t hlse_launch(hlse_dense_attention_call* call, void* stream) {
-  if (call == nullptr) {
-    return 1;
+/// A checked call's schedule: the device's handle, the products' batching over the heads, the
+/// tiles of the call's query rows, and the matmuls of a whole and of the last tile.
+struct Schedule {
+  int device = 0;
+  cublasLtHandle_t handle = nullptr;
+  int64_t group = 0;
+  int64_t heads = 0;
+  int64_t passes = 0;
+  int64_t key_batch_stride = 0;
+  int64_t tiles = 0;
+  int64_t tile_rows = 0;
+  int64_t last_rows = 0;
+  Products whole{};
+  Products last{};
+  size_t workspace_bytes = 0;
+
+  std::array<const Matmul*, 4> matmuls() const {
+    return {whole.score, whole.value, last.score, last.value};
   }
-  call->error[0] = '\0';
-  const cudaStream_t queue = reinterpret_cast<cudaStream_t>(stream);
+};
 
+/// Checks the call against the module's compiled constants and the operator's contract.
+/// Returns 0, or 1 with the entry's message in `call->error`.
+int32_t check(hlse_dense_attention_call* call) {
   if (call->out == nullptr || call->query == nullptr || call->key == nullptr ||
       call->value == nullptr) {
     return fail(call, "the call leaves one of its buffers null");
@@ -573,7 +593,14 @@ extern "C" int32_t hlse_launch(hlse_dense_attention_call* call, void* stream) {
                 static_cast<long long>(call->window_left));
   }
 
-  int device = 0;
+  return 0;
+}
+
+/// Builds the call's schedule into `into`: the cuBLASLt handle of the current device and the
+/// matmuls of its products, which are the host work a first launch of the call's shape does.
+/// Returns 0, or 1 with the entry's message in `call->error`.
+int32_t schedule(hlse_dense_attention_call* call, Schedule* into) {
+  int& device = into->device;
   cudaError_t current = cudaGetDevice(&device);
   if (current != cudaSuccess) {
     return fail(call, "reading the current device: %s", cudaGetErrorString(current));
@@ -583,6 +610,7 @@ extern "C" int32_t hlse_launch(hlse_dense_attention_call* call, void* stream) {
   if (handle == nullptr || status != CUBLAS_STATUS_SUCCESS) {
     return fail(call, "creating the cuBLASLt handle: %s", cublas_status(status));
   }
+  into->handle = handle;
 
   // A product covers every head that reads its own keys, as one batch. Heads that share keys
   // are a batch per key head instead, whose key stride is zero.
@@ -609,12 +637,8 @@ extern "C" int32_t hlse_launch(hlse_dense_attention_call* call, void* stream) {
   //                                          B = Q tile stored [head_dim, rows]
   //   product: D = out^T = [head_dim, rows]  A = V stored [head_dim, keys]
   //                                          B = weights stored [keys, rows]
-  struct Products {
-    Matmul* score;
-    Matmul* value;
-  };
   std::string error;
-  auto products_of = [&](int64_t rows, Products* into) -> int32_t {
+  auto products_of = [&](int64_t rows, Products* products) -> int32_t {
     const Matrix keys_or_values{call->head_dim, call->kv_tokens, call->kv_stride_tokens,
                                 heads, key_batch_stride};
     const Matrix queries_of{call->head_dim, rows, call->q_stride_tokens, heads,
@@ -623,29 +647,90 @@ extern "C" int32_t hlse_launch(hlse_dense_attention_call* call, void* stream) {
                             rows * call->kv_tokens};
     const Matrix out_of{call->head_dim, rows, call->o_stride_tokens, heads,
                         call->o_stride_heads};
-    into->score = matmuls().of(
+    products->score = matmuls().of(
         MatmulKey{device, 1, call->head_dim, keys_or_values, queries_of, weights_of}, handle,
         &error);
-    if (into->score == nullptr) {
+    if (products->score == nullptr) {
       return fail(call, "the score product: %s", error.c_str());
     }
-    into->value = matmuls().of(
+    products->value = matmuls().of(
         MatmulKey{device, 0, call->kv_tokens, keys_or_values, weights_of, out_of}, handle,
         &error);
-    if (into->value == nullptr) {
+    if (products->value == nullptr) {
       return fail(call, "the value product: %s", error.c_str());
     }
     return 0;
   };
   const int64_t last_rows = call->q_tokens - (tiles - 1) * tile_rows;
-  Products whole{};
-  Products last{};
-  if (const int32_t refused = products_of(tile_rows, &whole); refused != 0) {
+  if (const int32_t refused = products_of(tile_rows, &into->whole); refused != 0) {
     return refused;
   }
-  if (const int32_t refused = products_of(last_rows, &last); refused != 0) {
+  if (const int32_t refused = products_of(last_rows, &into->last); refused != 0) {
     return refused;
   }
+  into->group = group;
+  into->heads = heads;
+  into->passes = passes;
+  into->key_batch_stride = key_batch_stride;
+  into->tiles = tiles;
+  into->tile_rows = tile_rows;
+  into->last_rows = last_rows;
+
+  // The workspace every product of the call shares: the largest any of them asks for.
+  into->workspace_bytes = 0;
+  for (const Matmul* matmul : into->matmuls()) {
+    if (matmul->workspace_bytes > into->workspace_bytes) {
+      into->workspace_bytes = matmul->workspace_bytes;
+    }
+  }
+  return 0;
+}
+
+/// The algorithms whose kernels a plan's run loaded, on each device.
+using AlgorithmKey = std::array<uint64_t, 8>;
+static_assert(sizeof(AlgorithmKey) == sizeof(cublasLtMatmulAlgo_t),
+              "an algorithm key holds one cublasLtMatmulAlgo_t");
+
+AlgorithmKey algorithm_key(const cublasLtMatmulAlgo_t& algorithm) {
+  AlgorithmKey key{};
+  std::memcpy(key.data(), &algorithm, sizeof(key));
+  return key;
+}
+
+hlse::DeviceSet<AlgorithmKey>& loaded() {
+  static hlse::DeviceSet<AlgorithmKey> set;
+  return set;
+}
+
+}  // namespace
+
+/// One dense attention call. Returns 0 when the attention ran, and 1 with this
+/// entry's message in `call->error` otherwise: a module reports through the call
+/// structure it was given.
+extern "C" int32_t hlse_launch(hlse_dense_attention_call* call, void* stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  call->error[0] = '\0';
+  const cudaStream_t queue = reinterpret_cast<cudaStream_t>(stream);
+  if (const int32_t refused = check(call); refused != 0) {
+    return refused;
+  }
+  Schedule scheduled;
+  if (const int32_t refused = schedule(call, &scheduled); refused != 0) {
+    return refused;
+  }
+  const cublasLtHandle_t handle = scheduled.handle;
+  const int64_t group = scheduled.group;
+  const int64_t heads = scheduled.heads;
+  const int64_t passes = scheduled.passes;
+  const int64_t tiles = scheduled.tiles;
+  const int64_t tile_rows = scheduled.tile_rows;
+  const int64_t last_rows = scheduled.last_rows;
+  const Products& whole = scheduled.whole;
+  const Products& last = scheduled.last;
+  const size_t workspace_bytes = scheduled.workspace_bytes;
+  cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
 
   // The scratch of one tile: the weights every product reads and writes, stream-ordered, so
   // tiles reused in enqueue order cannot overlap, and two calls on different streams own their
@@ -661,11 +746,6 @@ extern "C" int32_t hlse_launch(hlse_dense_attention_call* call, void* stream) {
   auto* scratch = static_cast<float*>(raw);
   float* weights = scratch;
 
-  size_t workspace_bytes = 0;
-  for (const Matmul* matmul : {whole.score, whole.value, last.score, last.value}) {
-    workspace_bytes = matmul->workspace_bytes > workspace_bytes ? matmul->workspace_bytes
-                                                                : workspace_bytes;
-  }
   void* workspace = nullptr;
   if (workspace_bytes > 0) {
     allocated = cudaMallocAsync(&workspace, workspace_bytes, queue);
@@ -737,9 +817,111 @@ extern "C" int32_t hlse_launch(hlse_dense_attention_call* call, void* stream) {
   if (workspace != nullptr) {
     cudaFreeAsync(workspace, queue);
   }
-  current = cudaGetLastError();
+  const cudaError_t current = cudaGetLastError();
   if (current != cudaSuccess) {
     return fail(call, "the attention's kernels: %s", cudaGetErrorString(current));
+  }
+  return 0;
+}
+
+/// Plans one dense attention call: the launch's checks, the device's cuBLASLt handle and the
+/// matmuls of the call's products (`schedule`), then one run of each of their algorithms whose
+/// kernels this module has not loaded on the device, since cuBLASLt loads an algorithm's kernels
+/// at its first `cublasLtMatmul`.
+///
+/// A run is the product of the first query tile and head pass. It reads the call's queries, keys
+/// and values where they lie, and writes only the plan's scratch, laid out front to back:
+///   weights    `heads * tile_rows * kv_tokens` floats, zeroed, which the score product writes
+///              and the value product reads;
+///   output     `(heads - 1) * o_stride_heads + (tile_rows - 1) * o_stride_tokens + head_dim`
+///              floats, which the value product writes through the call's strides;
+///   workspace  the largest workspace the call's matmuls ask for.
+/// The weights are as tall as a launch's tile, whose scores `kScoreBytes` bounds.
+extern "C" int32_t hlse_plan(hlse_dense_attention_call* call, struct hlse_plan* plan,
+                             void* stream) {
+  if (call == nullptr || plan == nullptr) {
+    return 1;
+  }
+  call->error[0] = '\0';
+  const cudaStream_t queue = reinterpret_cast<cudaStream_t>(stream);
+  if (const int32_t refused = check(call); refused != 0) {
+    return refused;
+  }
+  Schedule scheduled;
+  if (const int32_t refused = schedule(call, &scheduled); refused != 0) {
+    return refused;
+  }
+
+  // The products whose algorithm still needs a run on this device, each algorithm once.
+  struct Run {
+    const Matmul* matmul;
+    bool score;
+    AlgorithmKey key;
+  };
+  std::array<Run, 4> runs{};
+  int pending = 0;
+  const std::array<Run, 4> products{{
+      {scheduled.whole.score, true, {}},
+      {scheduled.whole.value, false, {}},
+      {scheduled.last.score, true, {}},
+      {scheduled.last.value, false, {}},
+  }};
+  for (Run run : products) {
+    run.key = algorithm_key(run.matmul->algorithm);
+    bool listed = loaded().contains(scheduled.device, run.key);
+    for (int at = 0; at < pending; ++at) {
+      listed = listed || runs[at].key == run.key;
+    }
+    if (!listed) {
+      runs[pending++] = run;
+    }
+  }
+  if (pending == 0) {
+    return 0;
+  }
+
+  const uint64_t weights_bytes = static_cast<uint64_t>(scheduled.heads) *
+                                 static_cast<uint64_t>(scheduled.tile_rows) *
+                                 static_cast<uint64_t>(call->kv_tokens) * sizeof(float);
+  const uint64_t output_bytes =
+      static_cast<uint64_t>((scheduled.heads - 1) * call->o_stride_heads +
+                            (scheduled.tile_rows - 1) * call->o_stride_tokens + call->head_dim) *
+      sizeof(float);
+  hlse::Scratch scratch(*plan);
+  auto* weights = static_cast<float*>(scratch.take(weights_bytes));
+  auto* target = static_cast<float*>(scratch.take(output_bytes));
+  void* workspace =
+      scheduled.workspace_bytes > 0 ? scratch.take(scheduled.workspace_bytes) : nullptr;
+  if (!scratch.fits()) {
+    return fail(call, "planning the attention needs %llu bytes of scratch and the plan holds %llu",
+                static_cast<unsigned long long>(scratch.needed()),
+                static_cast<unsigned long long>(scratch.held()));
+  }
+  const cudaError_t cleared = cudaMemsetAsync(weights, 0, weights_bytes, queue);
+  if (cleared != cudaSuccess) {
+    return fail(call, "clearing the planning scratch: %s", cudaGetErrorString(cleared));
+  }
+
+  const float scale = static_cast<float>(call->scale);
+  const float one = 1.0f;
+  const float zero = 0.0f;
+  for (int at = 0; at < pending; ++at) {
+    const Matmul* matmul = runs[at].matmul;
+    const cublasStatus_t status =
+        runs[at].score
+            ? cublasLtMatmul(scheduled.handle, matmul->operation, &scale, call->key, matmul->a,
+                             call->query, matmul->b, &zero, weights, matmul->c, weights,
+                             matmul->d, &matmul->algorithm, workspace, scheduled.workspace_bytes,
+                             queue)
+            : cublasLtMatmul(scheduled.handle, matmul->operation, &one, call->value, matmul->a,
+                             weights, matmul->b, &zero, target, matmul->c, target, matmul->d,
+                             &matmul->algorithm, workspace, scheduled.workspace_bytes, queue);
+    if (status != CUBLAS_STATUS_SUCCESS) {
+      return fail(call, "planning the %s product: %s", runs[at].score ? "score" : "value",
+                  cublas_status(status));
+    }
+    plan->runs += 1;
+    loaded().insert(scheduled.device, runs[at].key);
   }
   return 0;
 }

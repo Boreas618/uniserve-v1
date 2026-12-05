@@ -1347,33 +1347,61 @@ impl TensorHost {
             return Ok(0);
         }
 
-        let active_device = match ops::compute::device() {
-            Ok(Some(id)) => Some(ops::cuda(id.0 as usize)),
-            Ok(None) => Some(ops::meta()),
-            Err(_) => None,
-        };
+        let active_device = active_device();
         super::super::compute::launch(&held, grid, arguments, (issue, reach), |handle, written| {
-            let tensor = if written {
-                self.storage(handles, handle)?
-            } else {
-                self.resolve_tensor(handles, handle)?
-            };
-            if matches!(tensor.device(), Device::Cpu) {
-                // A kernel reads a host tensor from a device copy of it; what it wrote into
-                // such a copy would be lost, so a host tensor is no written argument.
-                if written {
-                    return Err(format!(
-                        "tensor {handle} is on the host, which a kernel cannot write in place"
-                    ));
-                }
-                if let Some(device) = &active_device {
-                    return tensor.to_device(device).map_err(|error| {
-                        format!("moving host operand {handle} to device: {error}")
-                    });
-                }
-            }
-            Ok(tensor)
+            self.operand(handles, (handle, written), active_device.as_ref())
         })
+    }
+
+    /// The bytes of device workspace a launch of `module` over `arguments` takes, which the
+    /// module's plan entry states (`compute::plan`): each tensor handle resolved as a launch
+    /// resolves it, and nothing run on the device.
+    pub(super) fn plan_module(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        module: u32,
+        arguments: &[Argument],
+    ) -> Result<u64, String> {
+        let held = handles
+            .check(module, Objects::MODULE_INTERFACE, Access::Read)
+            .map_err(|fault| fault.to_string())?
+            .downcast_ref::<ops::compute::Module>()
+            .cloned()
+            .ok_or_else(|| format!("no module is named {module}"))?;
+        let active_device = active_device();
+        super::super::compute::plan(&held, arguments, |handle, written| {
+            self.operand(handles, (handle, written), active_device.as_ref())
+        })
+    }
+
+    /// The tensor a kernel takes for `handle`, which it writes when `written`: a host tensor is
+    /// read from a copy on `device`, the device the installed context launches on.
+    fn operand(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        (handle, written): (u32, bool),
+        device: Option<&Device>,
+    ) -> Result<Tensor, String> {
+        let tensor = if written {
+            self.storage(handles, handle)?
+        } else {
+            self.resolve_tensor(handles, handle)?
+        };
+        if matches!(tensor.device(), Device::Cpu) {
+            // A kernel reads a host tensor from a device copy of it; what it wrote into such a
+            // copy would be lost, so a host tensor is no written argument.
+            if written {
+                return Err(format!(
+                    "tensor {handle} is on the host, which a kernel cannot write in place"
+                ));
+            }
+            if let Some(device) = device {
+                return tensor
+                    .to_device(device)
+                    .map_err(|error| format!("moving host operand {handle} to device: {error}"));
+            }
+        }
+        Ok(tensor)
     }
 
     /// Launches `module` as a collective of the ranks of axis `axis` (`collective::launch`):
@@ -1391,8 +1419,8 @@ impl TensorHost {
 
     /// Starts `module` beside the forward as a collective of the ranks of axis `axis`
     /// (`collective::start`): issued as the axis's collectives are ([`ops::collective::issue`]),
-    /// so a rehearsal skips it and the value it returns then names no launch, which
-    /// [`TensorHost::finish`] passes at once.
+    /// so a meta or planning forward issues nothing and the value it returns then names no
+    /// launch, which [`TensorHost::finish`] passes at once.
     pub(super) fn start_along(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -1416,25 +1444,10 @@ impl TensorHost {
     ) -> Result<usize, String> {
         let axis = axis_of(axis)?;
         let position = self.position(axis)?;
-        // Materialize declared outputs before `ops::collective::issue` so a rehearsal (which
-        // skips collective launches) still binds every written tensor before subsequent kernels
-        // read it. The outputs this launch first gives storage to are the forward's temporaries
-        // declared for it, which a skipped launch leaves zero-filled; a written tensor that
-        // already has storage (lent memory, or one updated in place) keeps what it holds.
-        let mut declared = Vec::new();
-        for argument in arguments {
-            if let Argument::Write(handle) | Argument::Clobber(handle) = argument {
-                let fresh = matches!(slot_ref(handles, *handle), Some(Slot::Declared { .. }));
-                let tensor = self.storage(handles, *handle)?;
-                if fresh {
-                    declared.push(ops::operand(&tensor).map_err(|error| error.to_string())?);
-                }
-            }
-        }
         let mut issued_value = 0;
         let mut failed = None;
         let mut collective = || {
-            ops::collective::issue(&declared, || {
+            ops::collective::issue(|| {
                 match self.issue_module(handles, module, grid, arguments, (issue, Reach::Axis)) {
                     Ok(value) => issued_value = value,
                     Err(error) => failed = Some(error),
@@ -1531,5 +1544,15 @@ impl TensorHost {
             .map(|tensor| lend_slot(handles, Slot::Bound(tensor), Access::Write))
             .collect();
         Ok(Some((lent, rank, ranks)))
+    }
+}
+
+/// The device the installed context launches on, a meta device under a meta context; `None`
+/// when no context is installed.
+fn active_device() -> Option<Device> {
+    match ops::compute::device() {
+        Ok(Some(id)) => Some(ops::cuda(id.0 as usize)),
+        Ok(None) => Some(ops::meta()),
+        Err(_) => None,
     }
 }

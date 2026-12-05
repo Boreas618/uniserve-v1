@@ -181,6 +181,10 @@ pub trait ModuleObject: Send {
     /// (`collective::start`): issued where the base issues the axis's collectives, and not at all
     /// where it issues none. Returns what `Device::finish` is given, as `start` does.
     fn start_along(&self, axis: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<u32>;
+    /// The bytes of device workspace a launch of the module's native call over `arguments`
+    /// takes, which its plan entry states for the call's shape (`compute::plan`); zero for a
+    /// module that exports none. Runs nothing on the device.
+    fn plan(&self, arguments: &[Argument]) -> Result<u64>;
 }
 
 /// The runner backend: capturing prepared shapes into graphs, executing steps, and exposing

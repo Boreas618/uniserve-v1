@@ -1725,7 +1725,9 @@ fn profile_media(
     profilers: usize,
 ) -> Result<(crate::modules::kernels::Keys, crate::runner::media::Measured)> {
     let planned = MediaRunner::whole_plans(records);
-    let count = profilers.clamp(1, MEDIA_PROFILERS).min(planned.len().max(1));
+    let count = profilers
+        .clamp(1, MEDIA_PROFILERS)
+        .min(planned.len().max(1));
     // The whole plans first, the costliest, dealt in turn, then the rest.
     let mut ordered: Vec<&(Arc<hlse::request::Media>, bool)> = planned.iter().collect();
     ordered.sort_by_key(|(_, whole)| !*whole);

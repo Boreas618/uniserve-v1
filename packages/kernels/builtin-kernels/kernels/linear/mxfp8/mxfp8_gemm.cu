@@ -34,9 +34,12 @@
 // A plan is built outside any capture: building it runs cuBLASLt's first matmuls of its
 // algorithms, which load the kernels they run and set their attributes, and those wait for the
 // device under a lock of the whole process, where other ranks' threads of the process would
-// queue behind it. The engine rehearses every bucket before it captures any (the warm-up's turns,
-// `worker/capture.rs`), so a capture finds every plan of its shapes built. A capture that meets a
-// shape with no plan fails, naming the shape, rather than build one there.
+// queue behind it. The engine's planning walk hands every call of a bucket to the module's plan
+// entry (`hlse_plan`, `hlse_planning.h`) before it captures any, and the entry builds the shape's
+// plan and runs its algorithm once on a device whose cuBLASLt has not loaded that algorithm's
+// kernels, on the plan's scratch, so a capture finds every plan of its shapes built and its
+// kernels loaded. A capture that meets a shape with no plan fails, naming the shape, rather than
+// build one there.
 //
 // A plan is immutable once built and shared by every thread that launches its shape on its
 // device; the operation descriptor, which carries the call's scale pointers, is each call's own
@@ -46,6 +49,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdarg>
 #include <cstdint>
@@ -57,6 +61,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "hlse_planning.h"
 #include "hlse_selections.h"
 #include "mxfp8_gemm.h"
 
@@ -360,15 +365,16 @@ constexpr int kMaxHeur = 8;
 constexpr int kSamples = 5;
 constexpr int kReps = 3;
 
-/// Measures each candidate of `heur` that fits the workspace on the call's own operands and
-/// returns the index of the fastest: the smallest of its samples, the lower index on an exact
-/// tie; `first`, the first candidate that fits, when none could be timed; -1 with `error` set
-/// when the device fails. The candidates write the call's output with `beta = 0`, which the
-/// launch then computes again.
+/// Measures each candidate of `heur` that fits the workspace on the sample operands (a call's
+/// own, or a plan entry's scratch) and returns the index of the fastest: the smallest of its
+/// samples, the lower index on an exact tie; `first`, the first candidate that fits, when none
+/// could be timed; -1 with `error` set when the device fails. The candidates write the sample's
+/// output with `beta = 0`, which a launch then computes again. Each candidate timed adds one to
+/// `timed`.
 int fastest(cublasLtHandle_t handle, const Plan* plan, cublasLtMatmulDesc_t operation,
             const cublasLtMatmulHeuristicResult_t* heur, int returned, int first,
             Workspace workspace, const void* sample_w, const void* sample_a, void* sample_out,
-            cudaStream_t stream, std::string* error) {
+            cudaStream_t stream, int* timed, std::string* error) {
   const float alpha = 1.0f;
   const float beta = 0.0f;
   auto enqueue = [&](const cublasLtMatmulHeuristicResult_t& candidate) {
@@ -393,6 +399,7 @@ int fastest(cublasLtHandle_t handle, const Plan* plan, cublasLtMatmulDesc_t oper
     }
     // The first run outside the samples finishes cuBLASLt's lazy loading of the kernel.
     if (!enqueue(heur[h])) continue;
+    *timed += 1;
     float candidate_ms = 1e30f;
     for (int sample = 0; sample < kSamples; ++sample) {
       cudaEventRecord(e0, stream);
@@ -426,15 +433,16 @@ int fastest(cublasLtHandle_t handle, const Plan* plan, cublasLtMatmulDesc_t oper
 /// Builds the plan of the shape `key` on the calling thread's device, outside any capture: its
 /// operand layouts, strided-batched when cuBLASLt has an algorithm for them, and the algorithm the
 /// selection table records for the problem, checked to run it. When the table records none, this
-/// call measures the candidates cuBLASLt's heuristic offers on `stream` over its own operands
-/// (`sample_*`), whose output it overwrites, and proposes the fastest; the table answers with the
-/// first proposal recorded, which may be another rank's.
+/// call measures the candidates cuBLASLt's heuristic offers on `stream` over the sample operands
+/// (`sample_*`: a plan entry's scratch, or an eager launch's own operands), whose output it
+/// overwrites, and proposes the fastest, adding the candidates it timed to `timed`; the table
+/// answers with the first proposal recorded, which may be another rank's.
 ///
 /// It takes no lock, so no other thread, of this device or another, waits for its device work.
-/// The timing waits only for the work on `stream` before it. Outside a capture the engine's
-/// first launch of a module is a rehearsal's, on a stream of its own that issues no collective
-/// (`Graphs::rehearse`), so the wait meets no other rank. Returns null with `error` set when
-/// cuBLASLt offers no algorithm for the shape, the timing fails, or the table fails.
+/// The timing waits only for the work on `stream` before it: a plan entry's stream, which the
+/// planning walk orders behind nothing else and on which it issues no collective, so the wait
+/// meets no other rank. Returns null with `error` set when cuBLASLt offers no algorithm for the
+/// shape, the timing fails, or the table fails.
 std::unique_ptr<Plan> build_plan(
     const PlanKey& key,
     cublasLtHandle_t handle,
@@ -445,6 +453,7 @@ std::unique_ptr<Plan> build_plan(
     const void* sample_wsf,
     const void* sample_asf,
     cudaStream_t stream,
+    int* timed,
     std::string* error) {
   auto plan = std::make_unique<Plan>();
   // The building call's own operation, over its sample scales, for the heuristic and the timing.
@@ -578,7 +587,7 @@ std::unique_ptr<Plan> build_plan(
     int proposed = first;
     if (returned > 1 && sample_w != nullptr && sample_a != nullptr && sample_out != nullptr) {
       proposed = fastest(handle, plan.get(), &operation, heur, returned, first, workspace,
-                         sample_w, sample_a, sample_out, stream, error);
+                         sample_w, sample_a, sample_out, stream, timed, error);
       if (proposed < 0) {
         return nullptr;
       }
@@ -622,7 +631,7 @@ std::unique_ptr<Plan> build_plan(
 class DeviceState {
  public:
   /// The device's handle, created by its first use, outside a capture: creating it is host
-  /// work a capture cannot record (the base's rehearsal makes the first use).
+  /// work a capture cannot record (the plan entry makes the first use).
   cublasLtHandle_t handle(bool capturing, std::string* error) {
     {
       std::lock_guard<std::mutex> guard(mutex_);
@@ -700,6 +709,45 @@ DeviceState* device_state(int device) {
   return states[device].get();
 }
 
+/// A cuBLASLt algorithm as a planning record's key: its serialized description, which names the
+/// kernel cuBLASLt loads for it (the module's output type is its constant).
+using AlgorithmKey = std::array<uint64_t, sizeof(cublasLtMatmulAlgo_t) / sizeof(uint64_t)>;
+static_assert(sizeof(AlgorithmKey) == sizeof(cublasLtMatmulAlgo_t),
+              "an algorithm's key holds its whole description");
+
+/// The algorithms whose kernels a run of this module loaded on each device.
+hlse::DeviceSet<AlgorithmKey>& loaded() {
+  static hlse::DeviceSet<AlgorithmKey> instance;
+  return instance;
+}
+
+/// The refusal of a call whose shape holds no product or whose scratch is missing, else 0.
+int check(HlseMxfp8GemmCall* call) {
+  if (call->m <= 0 || call->n <= 0 || call->k <= 0 || call->groups <= 0) {
+    return fail(call, "invalid mxfp8_gemm dimensions m=%lld n=%lld k=%lld groups=%lld",
+                static_cast<long long>(call->m), static_cast<long long>(call->n),
+                static_cast<long long>(call->k), static_cast<long long>(call->groups));
+  }
+  // `a_scale_stride == 0`: the activation scales arrive in cuBLASLt's layout (`mxfp8_gemm.h`);
+  // `w_scale_block_n == 0`: the weight scales arrive in that layout too, arranged at load.
+  const bool pre_swizzled = (call->a_scale_stride == 0);
+  const bool w_arranged = (call->w_scale_block_n == 0);
+  if ((!pre_swizzled && call->swizzled_a_scale == nullptr) ||
+      (!w_arranged && call->swizzled_w_scale == nullptr) ||
+      call->workspace_bytes < 0 || (call->workspace_bytes > 0 && call->workspace == nullptr)) {
+    return fail(call, "the call lends no swizzled scales or a workspace of %lld bytes at %p",
+                static_cast<long long>(call->workspace_bytes), call->workspace);
+  }
+  return 0;
+}
+
+/// The bytes of one group's scales in cuBLASLt's 128x4 layout over `rows` rows: the rows padded
+/// to tiles of 128 and the `k / 32` scale columns to groups of 4.
+size_t swizzled_bytes(int64_t rows, int64_t k) {
+  const int64_t k_sf_pad = ((k / 32 + 3) / 4) * 4;
+  return static_cast<size_t>((rows + 127) / 128 * 128) * static_cast<size_t>(k_sf_pad);
+}
+
 }  // namespace
 
 // The loader hands the module its selection table once per load, before any launch
@@ -716,10 +764,8 @@ extern "C" int32_t hlse_selections(const hlse_selection_table* table, void* stre
 extern "C" int hlse_launch(HlseMxfp8GemmCall* call, void* stream_ptr) {
   if (call == nullptr) return 1;
   call->error[0] = '\0';
-  if (call->m <= 0 || call->n <= 0 || call->k <= 0 || call->groups <= 0) {
-    return fail(call, "invalid mxfp8_gemm dimensions m=%lld n=%lld k=%lld groups=%lld",
-                static_cast<long long>(call->m), static_cast<long long>(call->n),
-                static_cast<long long>(call->k), static_cast<long long>(call->groups));
+  if (const int refused = check(call); refused != 0) {
+    return refused;
   }
 
   int device = 0;
@@ -736,12 +782,6 @@ extern "C" int hlse_launch(HlseMxfp8GemmCall* call, void* stream_ptr) {
   const bool pre_swizzled = (call->a_scale_stride == 0);
   // `w_scale_block_n == 0`: the weight scales arrive in that layout too, arranged at load.
   const bool w_arranged = (call->w_scale_block_n == 0);
-  if ((!pre_swizzled && call->swizzled_a_scale == nullptr) ||
-      (!w_arranged && call->swizzled_w_scale == nullptr) ||
-      call->workspace_bytes < 0 || (call->workspace_bytes > 0 && call->workspace == nullptr)) {
-    return fail(call, "the call lends no swizzled scales or a workspace of %lld bytes at %p",
-                static_cast<long long>(call->workspace_bytes), call->workspace);
-  }
 
   // The swizzled layouts pad rows to tiles of 128 and scale columns to groups of 4; the caller's
   // `swizzled_a_scale` holds `groups * m_pad * k_sf_pad` bytes and `swizzled_w_scale`
@@ -861,8 +901,10 @@ extern "C" int hlse_launch(HlseMxfp8GemmCall* call, void* stream_ptr) {
                 static_cast<long long>(call->workspace_bytes), device);
   }
   if (plan == nullptr) {
+    int timed = 0;
     std::unique_ptr<Plan> built = build_plan(pkey, handle, workspace, call->weight, call->codes,
-                                             call->out, w_scale_swz, a_scale_swz, stream, &error);
+                                             call->out, w_scale_swz, a_scale_swz, stream, &timed,
+                                             &error);
     if (built != nullptr) {
       plan = state->publish(pkey, std::move(built));
     }
@@ -917,5 +959,123 @@ extern "C" int hlse_launch(HlseMxfp8GemmCall* call, void* stream_ptr) {
                   cublas_status(status));
     }
   }
+  return 0;
+}
+
+/// Plans one call (`hlse_planning.h`): the device's handle, the shape's plan (its layouts, the
+/// selection table's algorithm, and the measurement of the candidates when the table records
+/// none), and one run of the plan's algorithm on a device that has not loaded its kernels.
+///
+/// The measurement and the run read the call's weight, and its weight scales when the load
+/// arranged them, where they lie, and run on the plan's scratch, carved 256-byte aligned as the
+/// activation codes (`m * a_row_stride` bytes), the activation scales in cuBLASLt's layout
+/// (`groups * ceil128(m) * ceil4(k / 32)` bytes), the weight scales in that layout unless arranged
+/// at load (`groups * ceil128(n) * ceil4(k / 32)` bytes), the output (`m * out_row_stride`
+/// elements) and the workspace (`workspace_bytes`). The codes and both scale tables are zeroed:
+/// the products read them. A grouped shape without a strided-batched plan runs group 0, whose
+/// algorithm every group shares. Each timed candidate and the run count as a run in
+/// `plan->runs`.
+extern "C" int32_t hlse_plan(HlseMxfp8GemmCall* call, struct hlse_plan* plan, void* stream_ptr) {
+  if (call == nullptr || plan == nullptr) return 1;
+  call->error[0] = '\0';
+  if (const int refused = check(call); refused != 0) {
+    return refused;
+  }
+
+  int device = 0;
+  cudaError_t err = cudaGetDevice(&device);
+  if (err != cudaSuccess) {
+    return fail(call, "reading current device: %s", cudaGetErrorString(err));
+  }
+  DeviceState* state = device_state(device);
+  if (state == nullptr) {
+    return fail(call, "device %d is not one of the process's devices", device);
+  }
+  std::string error;
+  cublasLtHandle_t handle = state->handle(/*capturing=*/false, &error);
+  if (handle == nullptr) {
+    return fail(call, "%s", error.c_str());
+  }
+
+  const bool w_arranged = (call->w_scale_block_n == 0);
+  const size_t codes_bytes =
+      static_cast<size_t>(call->m) * static_cast<size_t>(call->a_row_stride);
+  const size_t a_scale_bytes =
+      static_cast<size_t>(call->groups) * swizzled_bytes(call->m, call->k);
+  const size_t w_scale_bytes =
+      w_arranged ? 0 : static_cast<size_t>(call->groups) * swizzled_bytes(call->n, call->k);
+  hlse::Scratch scratch(*plan);
+  void* codes = scratch.take(codes_bytes);
+  void* a_scale = scratch.take(a_scale_bytes);
+  void* w_scale = w_arranged ? const_cast<void*>(call->w_scale) : scratch.take(w_scale_bytes);
+  void* out = scratch.take(static_cast<uint64_t>(call->m) *
+                           static_cast<uint64_t>(call->out_row_stride) * HLSE_OUTPUT_BYTES);
+  void* workspace_ptr = scratch.take(static_cast<uint64_t>(call->workspace_bytes));
+  if (!scratch.fits()) {
+    return fail(call,
+                "planning the MXFP8 GEMM m=%lld n=%lld k=%lld groups=%lld needs %llu bytes of "
+                "scratch and the plan holds %llu",
+                static_cast<long long>(call->m), static_cast<long long>(call->n),
+                static_cast<long long>(call->k), static_cast<long long>(call->groups),
+                static_cast<unsigned long long>(scratch.needed()),
+                static_cast<unsigned long long>(scratch.held()));
+  }
+
+  // The products read the codes and the scales as values, so they read zeros rather than
+  // whatever the scratch held.
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  for (const auto& [zeroed, bytes] : {std::make_pair(codes, codes_bytes),
+                                      std::make_pair(a_scale, a_scale_bytes),
+                                      std::make_pair(w_arranged ? nullptr : w_scale,
+                                                     w_scale_bytes)}) {
+    if (zeroed == nullptr || bytes == 0) {
+      continue;
+    }
+    err = cudaMemsetAsync(zeroed, 0, bytes, stream);
+    if (err != cudaSuccess) {
+      return fail(call, "zeroing the planned operands: %s", cudaGetErrorString(err));
+    }
+  }
+
+  const Workspace workspace{workspace_ptr, static_cast<size_t>(call->workspace_bytes)};
+  const PlanKey pkey{call->groups,         call->m,          call->n,
+                     call->k,              call->a_row_stride, call->out_row_stride,
+                     call->workspace_bytes};
+  Plan* matmul = state->find(pkey);
+  if (matmul == nullptr) {
+    int timed = 0;
+    std::unique_ptr<Plan> built = build_plan(pkey, handle, workspace, call->weight, codes, out,
+                                             w_scale, a_scale, stream, &timed, &error);
+    plan->runs += timed;
+    if (built == nullptr) {
+      return fail(call, "%s", error.c_str());
+    }
+    matmul = state->publish(pkey, std::move(built));
+  }
+
+  AlgorithmKey algorithm{};
+  std::memcpy(algorithm.data(), &matmul->algo, sizeof(matmul->algo));
+  if (loaded().contains(device, algorithm)) {
+    return 0;
+  }
+  // One product of the plan's algorithm: the whole batch of a strided-batched plan, group 0 of a
+  // per-group one, whose operands start at the bases.
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  cublasLtMatmulDescOpaque_t operation;
+  cublasStatus_t status = describe(&operation, w_scale, a_scale);
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    status = cublasLtMatmul(handle, &operation, &alpha, call->weight, matmul->la, codes,
+                            matmul->lb, &beta, out, matmul->ld, out, matmul->ld, &matmul->algo,
+                            workspace.ptr, matmul->workspace_bytes, stream);
+  }
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    return fail(call, "running the planned MXFP8 GEMM m=%lld n=%lld k=%lld groups=%lld: %s",
+                static_cast<long long>(call->m), static_cast<long long>(call->n),
+                static_cast<long long>(call->k), static_cast<long long>(call->groups),
+                cublas_status(status));
+  }
+  plan->runs += 1;
+  loaded().insert(device, algorithm);
   return 0;
 }

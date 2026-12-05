@@ -23,6 +23,7 @@ use crate::base::{
     ExpertLoad, HostWork, Meet, Profiler,
 };
 use crate::kernel::Image;
+use crate::plan::Planner;
 use crate::{Error, Result};
 
 // ---------------------------------------------------------------------------
@@ -44,9 +45,9 @@ pub struct Context {
     /// What changes between and during forwards. Shared with the handle a thread holds while the
     /// context is installed on it ([`Context::enter`]).
     state: Arc<Mutex<State>>,
-    /// Whether this is a rehearsal ([`Context::rehearsal`]): it launches, and its collectives and
-    /// expert exchanges issue nothing.
-    rehearsal: bool,
+    /// The device side of a planning context ([`Context::planning`]): a meta context that hands
+    /// each native call to its module's plan entry. `None` for every other context.
+    planner: Option<Arc<Planner>>,
     /// Whether a launch table is being recorded ([`Context::record_launches`]): read outside the
     /// state's lock by what folds into a call's fingerprint ([`fold_installed`]), which runs for
     /// every kernel operand.
@@ -158,7 +159,7 @@ pub(crate) type Axis = (
 /// rank's index and the axis's ranks, and the heap of symmetric buffers the group's communicator
 /// has, which the kernels that meet the ranks through memory reserve their buffers in
 /// ([`crate::collective::symmetric`]). The heap is the communicator's capability, decided when it
-/// was created: a meta context and a rehearsal keep it beside the rank's place, so every context
+/// was created: a meta context and a planning one keep it beside the rank's place, so every context
 /// of a forward answers alike.
 #[derive(Clone)]
 pub struct Member {
@@ -214,7 +215,7 @@ impl Context {
             device: Some((ordinal, stream)),
             allocator: Arc::new(Allocator::leased(region)),
             state: Arc::new(Mutex::new(State::new(Some(kernels)))),
-            rehearsal: false,
+            planner: None,
             recording: Arc::default(),
             branch: Arc::default(),
         }
@@ -234,15 +235,15 @@ impl Context {
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`] for a meta context or a rehearsal; [`Error::Platform`] when a group's
-    /// side stream cannot be created.
+    /// [`Error::Unsupported`] for a meta context; [`Error::Platform`] when a group's side stream
+    /// cannot be created.
     pub fn beside(&self, stream: Stream) -> Result<Self> {
         let ordinal = match &self.device {
-            Some((ordinal, _)) if !self.rehearsal => *ordinal,
-            _ => {
+            Some((ordinal, _)) => *ordinal,
+            None => {
                 return Err(Error::Unsupported {
                     operation: "a context beside another",
-                    reason: "only a launching context that is no rehearsal has one".to_owned(),
+                    reason: "only a launching context has one".to_owned(),
                 });
             }
         };
@@ -272,7 +273,7 @@ impl Context {
             device: Some((ordinal, stream)),
             allocator: Arc::new(self.allocator.alike()),
             state: Arc::new(Mutex::new(state)),
-            rehearsal: false,
+            planner: None,
             recording: Arc::default(),
             branch: Arc::default(),
         })
@@ -291,14 +292,14 @@ impl Context {
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`] for a meta context or a rehearsal.
+    /// [`Error::Unsupported`] for a meta context.
     pub fn over(&self, region: Lease) -> Result<Self> {
         let device = match &self.device {
-            Some(device) if !self.rehearsal => device.clone(),
-            _ => {
+            Some(device) => device.clone(),
+            None => {
                 return Err(Error::Unsupported {
                     operation: "a context over another region",
-                    reason: "only a launching context that is no rehearsal has one".to_owned(),
+                    reason: "only a launching context has one".to_owned(),
                 });
             }
         };
@@ -320,43 +321,30 @@ impl Context {
             device: Some(device),
             allocator: Arc::new(Allocator::leased(region)),
             state: Arc::new(Mutex::new(state)),
-            rehearsal: false,
+            planner: None,
             recording: Arc::default(),
             branch: Arc::clone(&self.branch),
         })
     }
 
-    /// A rehearsal of this launching context: the same GPU, kernels and splits, launching on
-    /// `stream` and allocating in `region`, with no group, no expert exchange and no expert load,
-    /// so its idle forwards count no expert route. Its collectives check their buffers against the split
-    /// and issue nothing, as a meta context's do, and so does its expert exchange: a forward run
-    /// under it computes this rank's share of each launch alone, so the first use of a kernel
-    /// happens there, on a stream no serving forward uses, without any rank's device waiting for
-    /// another.
-    ///
-    /// A rehearsal is where a native module first meets each of its shapes, so it is where a
-    /// module loads its kernel libraries (cuBLASLt's `cuLibraryLoadData` inside a first
-    /// `cublasLtMatmul`). It holds one invariant for that: no kernel library is loaded while an
-    /// earlier kernel of the rehearsal is still in flight, so every native launch under it waits
-    /// for the stream first. A load can serialize the kernels of its context, which can deadlock
-    /// a kernel that is in flight (CUDA Programming Guide, Lazy Loading, "Concurrent
-    /// Execution"). On the devices of a tensor group spanning two GB200 trays, such a load was
-    /// observed to spin without end whenever its stream still had kernels in flight, and to finish
-    /// on an idle stream. Which in-flight condition it waits on is not established. A capture and
-    /// a replay load nothing, because the warm-up rehearses every bucket before it captures any.
-    ///
-    /// The rehearsal's tensors hold `region`'s lease.
+    /// A planning context of this launching context ([`crate::plan`]): a meta context of the
+    /// same kernels and splits, whose allocations take addresses in `region`, which hands each
+    /// native call of a forward run under it to its module's plan entry. The entries' runs are
+    /// ordered on `stream` and write in `region`, whose bytes nothing else reads. Like any meta
+    /// context it launches no kernel, issues no copy and meets no other rank: a forward under
+    /// it walks the calls a capture of it would record and puts nothing on the device but the
+    /// runs a module needs once.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] for a meta context.
-    pub fn rehearsal(&self, stream: Stream, region: Lease) -> Result<Self> {
-        let Some((ordinal, _)) = &self.device else {
+    pub fn planning(&self, stream: Stream, region: Lease) -> Result<Self> {
+        if self.device.is_none() {
             return Err(Error::Unsupported {
-                operation: "a rehearsal",
-                reason: "a meta context launches nothing to rehearse".to_owned(),
+                operation: "a planning context",
+                reason: "a meta context holds no device to plan for".to_owned(),
             });
-        };
+        }
 
         let state = {
             let held = self.state();
@@ -375,10 +363,10 @@ impl Context {
         };
 
         Ok(Self {
-            device: Some((*ordinal, stream)),
-            allocator: Arc::new(Allocator::leased(region)),
+            device: None,
+            allocator: Arc::new(addresses(region.range())),
             state: Arc::new(Mutex::new(state)),
-            rehearsal: true,
+            planner: Some(Planner::new(stream, region)),
             recording: Arc::default(),
             branch: Arc::default(),
         })
@@ -395,7 +383,7 @@ impl Context {
             device: None,
             allocator: Arc::new(region.map_or_else(Allocator::counting, addresses)),
             state: Arc::new(Mutex::new(State::new(Some(Arc::new(Generation::new(0)))))),
-            rehearsal: false,
+            planner: None,
             recording: Arc::default(),
             branch: Arc::default(),
         }
@@ -410,7 +398,7 @@ impl Context {
             device: self.device.clone(),
             allocator: Arc::clone(&self.allocator),
             state: Arc::clone(&self.state),
-            rehearsal: self.rehearsal,
+            planner: self.planner.clone(),
             recording: Arc::clone(&self.recording),
             branch: Arc::clone(&self.branch),
         });
@@ -660,7 +648,7 @@ impl Context {
                     )));
                 }
             }
-            None if !self.is_meta() && !self.rehearsal => {
+            None if !self.is_meta() => {
                 return Err(refused(
                     "a context that launches issues its collectives through a communicator, \
                      and none was given"
@@ -761,18 +749,9 @@ impl Context {
         self.device.as_ref().map(|(_, stream)| stream)
     }
 
-    /// Whether this is a rehearsal ([`Context::rehearsal`]).
-    pub(crate) const fn is_rehearsal(&self) -> bool {
-        self.rehearsal
-    }
-
-    /// The stream a collective is issued on: the launching stream, and `None` under a meta
-    /// context or a rehearsal, whose collectives issue nothing.
-    pub(crate) fn collective_stream(&self) -> Option<&Stream> {
-        if self.rehearsal {
-            return None;
-        }
-        self.stream()
+    /// The planner of a planning context ([`Context::planning`]); `None` for every other.
+    pub fn planner(&self) -> Option<&Arc<Planner>> {
+        self.planner.as_ref()
     }
 
     /// The branch the context's started launches run on, made on its first use; `None` under a

@@ -242,7 +242,7 @@ impl StepRunner {
     /// cache, communicators and expert union, computing under `kernels` in `region` (this
     /// runner's region for `None`) with input slots of `values` bytes, its graphs adopting
     /// `profiles` ([`StepRunner::profile_shadow_model`]); its probe steps run eagerly, so its
-    /// graphs rehearse nothing and take no rehearsal region. It owns the slot state's device writes,
+    /// graphs plan nothing and take no planning region. It owns the slot state's device writes,
     /// as this runner does, so it starts its own probe slots and may replace this runner once
     /// the candidate commits.
     ///

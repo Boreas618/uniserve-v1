@@ -26,8 +26,13 @@
 // The kernel writes the base-2 logarithm of the softmax normalizer; the operator's call
 // promises the natural one, so when the call asks for it a second, tiny kernel converts it
 // in place.
+//
+// The one piece of host work beyond encoding tensor maps is the kernel's dynamic shared memory
+// limit, a function attribute set once per device. The plan entry (`hlse_plan`) sets it before
+// any capture; a launch sets it only on a device no plan or earlier launch has set it on.
 
 #include <block_sparse_kernel_blackwell.cuh>
+#include <hlse_planning.h>
 #include "sparse_attention.h"
 
 #include <cmath>
@@ -88,6 +93,57 @@ __global__ void to_natural_log(float* lse, int64_t count, double ln2) {
   }
 }
 
+// The dynamic shared memory of the kernel's carve-up: two Q tiles, the K/V ring, two BF16 O
+// buffer tiles, the K/V ring mbarriers plus 22 pipeline mbarriers, the CLC barriers and
+// responses with 16 bytes of response alignment, the TMEM address slot, the softmax
+// statistics and 256 spare bytes, as FastVideo's launch sizes it.
+size_t shared_bytes() {
+  return static_cast<size_t>(2) * vsa::Q_TILE_BYTES +
+         vsa::NUM_KV_STAGES * vsa::KV_RING_SLOT_BYTES +
+         static_cast<size_t>(2) * vsa::M_TILE * vsa::HEAD_DIM * kElementBytes +
+         (2 * vsa::NUM_KV_STAGES + 22) * 8 +
+         static_cast<size_t>(vsa::CLC_STAGES) * (2 * 8 + 16) + 16 + 8 +
+         static_cast<size_t>(2) * vsa::STAT_REGIONS * vsa::STATS * sizeof(float) + 256;
+}
+
+// FastVideo's configuration of the kernel: scores loaded 32 TMEM columns at a time, the
+// softmax-to-correction signals on mbarriers, emulated exp2 for a share of the scores, P
+// published in two parts, no throttling of the correction warps, cluster-launch-control
+// scheduling, query-tile-major rasterization, a rescale threshold of 8 in scaled log2
+// units, and tensor maps addressed by head and row (BHSD).
+auto attention_kernel() {
+  return &vsa::fmha_context_bf16_gen_kernel<
+      /*S_LD_COLS=*/32, /*FULL_NAMED_BAR=*/false, /*EX2_EMU=*/true, /*SPLIT_P=*/true,
+      /*SOFTMAX_THROTTLE=*/false, /*USE_CLC=*/true, /*Q_RASTER=*/true, /*MHA=*/true,
+      /*RESCALE_THRESHOLD=*/8, /*BHSD=*/true>;
+}
+
+// The devices the kernel's shared memory limit is raised on. The limit is one value for every
+// call (`shared_bytes`), so a device needs it set once.
+hlse::DeviceSet<int>& raised() {
+  static hlse::DeviceSet<int> set;
+  return set;
+}
+
+// Raises the kernel's dynamic shared memory limit on the current device, unless it is raised
+// there already.
+cudaError_t raise_shared_limit() {
+  int device = 0;
+  if (const cudaError_t current = cudaGetDevice(&device); current != cudaSuccess) {
+    return current;
+  }
+  if (raised().contains(device, 0)) {
+    return cudaSuccess;
+  }
+  const cudaError_t limited = cudaFuncSetAttribute(
+      attention_kernel(), cudaFuncAttributeMaxDynamicSharedMemorySize,
+      static_cast<int>(shared_bytes()));
+  if (limited == cudaSuccess) {
+    raised().insert(device, 0);
+  }
+  return limited;
+}
+
 // Launches the kernel over the call's one sequence: `heads` heads of `query_tiles` query tiles
 // against `key_rows` key rows, each tile attending the `selected` key blocks its row of the
 // selection names. The caller has checked the shape, the strides and the pointers; a
@@ -139,30 +195,9 @@ cudaError_t launch(const hlse_sparse_attention_call* call, int heads, int query_
     }
   }
 
-  // The dynamic shared memory of the kernel's carve-up: two Q tiles, the K/V ring, two BF16 O
-  // buffer tiles, the K/V ring mbarriers plus 22 pipeline mbarriers, the CLC barriers and
-  // responses with 16 bytes of response alignment, the TMEM address slot, the softmax
-  // statistics and 256 spare bytes, as FastVideo's launch sizes it.
-  const size_t shared = static_cast<size_t>(2) * vsa::Q_TILE_BYTES +
-                        vsa::NUM_KV_STAGES * vsa::KV_RING_SLOT_BYTES +
-                        static_cast<size_t>(2) * vsa::M_TILE * vsa::HEAD_DIM * kElementBytes +
-                        (2 * vsa::NUM_KV_STAGES + 22) * 8 +
-                        static_cast<size_t>(vsa::CLC_STAGES) * (2 * 8 + 16) + 16 + 8 +
-                        static_cast<size_t>(2) * vsa::STAT_REGIONS * vsa::STATS * sizeof(float) +
-                        256;
-
-  // FastVideo's configuration of the kernel: scores loaded 32 TMEM columns at a time, the
-  // softmax-to-correction signals on mbarriers, emulated exp2 for a share of the scores, P
-  // published in two parts, no throttling of the correction warps, cluster-launch-control
-  // scheduling, query-tile-major rasterization, a rescale threshold of 8 in scaled log2
-  // units, and tensor maps addressed by head and row (BHSD).
-  const auto kernel = &vsa::fmha_context_bf16_gen_kernel<
-      /*S_LD_COLS=*/32, /*FULL_NAMED_BAR=*/false, /*EX2_EMU=*/true, /*SPLIT_P=*/true,
-      /*SOFTMAX_THROTTLE=*/false, /*USE_CLC=*/true, /*Q_RASTER=*/true, /*MHA=*/true,
-      /*RESCALE_THRESHOLD=*/8, /*BHSD=*/true>;
-  const cudaError_t limited = cudaFuncSetAttribute(
-      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shared));
-  if (limited != cudaSuccess) {
+  const auto kernel = attention_kernel();
+  const size_t shared = shared_bytes();
+  if (const cudaError_t limited = raise_shared_limit(); limited != cudaSuccess) {
     return limited;
   }
 
@@ -197,12 +232,9 @@ cudaError_t launch(const hlse_sparse_attention_call* call, int heads, int query_
                             static_cast<const int*>(call->valid), static_cast<float*>(call->lse));
 }
 
-}  // namespace
-
-extern "C" int32_t hlse_launch(const hlse_sparse_attention_call* call, void* stream) {
-  if (call == nullptr) {
-    return 1;
-  }
+// Checks the call against the kernel's compilation and the tensor maps' requirements; returns
+// 0, or 1 with the call's message set.
+int32_t check(const hlse_sparse_attention_call* call) {
   if (call->dtype != HLSE_DTYPE_BF16 || call->output_dtype != HLSE_DTYPE_BF16) {
     return refuse(call, "the tcgen05 module serves bf16 queries, keys, values and output");
   }
@@ -251,6 +283,20 @@ extern "C" int32_t hlse_launch(const hlse_sparse_attention_call* call, void* str
                         "does not fit");
   }
 
+  return 0;
+}
+
+}  // namespace
+
+extern "C" int32_t hlse_launch(const hlse_sparse_attention_call* call, void* stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  if (const int32_t refused = check(call); refused != 0) {
+    return refused;
+  }
+  const int64_t query_tiles = call->query_rows / kBlock;
+
   const cudaStream_t queue = reinterpret_cast<cudaStream_t>(stream);
   const cudaError_t status =
       launch(call, static_cast<int>(call->heads), static_cast<int>(query_tiles),
@@ -272,6 +318,26 @@ extern "C" int32_t hlse_launch(const hlse_sparse_attention_call* call, void* str
                     "the normalizer conversion failed: %s", cudaGetErrorString(converted));
       return 1;
     }
+  }
+  return 0;
+}
+
+// Plans a call: the launch's checks, then the kernel's shared memory limit on the current device,
+// which is all the host work a launch does beyond encoding its tensor maps. It runs nothing.
+extern "C" int32_t hlse_plan(const hlse_sparse_attention_call* call, struct hlse_plan* plan,
+                             void* stream) {
+  (void)stream;
+  if (call == nullptr || plan == nullptr) {
+    return 1;
+  }
+  if (const int32_t refused = check(call); refused != 0) {
+    return refused;
+  }
+  if (const cudaError_t limited = raise_shared_limit(); limited != cudaSuccess) {
+    std::snprintf(const_cast<hlse_sparse_attention_call*>(call)->error, sizeof(call->error),
+                  "raising the VSA kernel's shared memory limit failed: %s",
+                  cudaGetErrorString(limited));
+    return 1;
   }
   return 0;
 }

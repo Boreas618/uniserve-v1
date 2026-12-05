@@ -11,12 +11,15 @@
 // (`[tokens, heads, head_dim]`), which the two offset arrays divide into sequences.
 //
 // The pass reads no cross-CTA counter and no workspace: FA4's scheduler is its own.
+//
+// The plan entry loads the exported module before any capture (`cute_dsl_plan`).
 
 #include "flash_attn_dense.h"
 
 #include "dense_attention.h"
 
 #include <hlse_cute_dsl.h>
+#include <hlse_plan.h>
 
 extern "C" int32_t hlse_launch(const hlse_dense_attention_call* call, void* stream) {
   if (call == nullptr) {
@@ -99,4 +102,12 @@ extern "C" int32_t hlse_launch(const hlse_dense_attention_call* call, void* stre
     return cute_dsl_refuse(call, "FlashAttention 4's launch reported an error");
   }
   return 0;
+}
+
+extern "C" int32_t hlse_plan(const hlse_dense_attention_call* call, struct hlse_plan* plan,
+                             void* stream) {
+  (void)call;
+  (void)plan;
+  (void)stream;
+  return cute_dsl_plan<flash_attn_dense_Kernel_Module_t, flash_attn_dense_Kernel_Module_Load>();
 }

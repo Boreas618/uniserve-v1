@@ -41,7 +41,7 @@
 //!
 //! Every worker starts a capture thread beside its own ([`capture`]), over a second instance of
 //! each runner's forward (`Runner::capturer`). Warm-up and a generation's preparation hand it
-//! their buckets, the most replayed first: it examines, rehearses and captures each on streams
+//! their buckets, the most replayed first: it examines, plans and captures each on streams
 //! of its own while the worker serves, and hands each graph back as a job, which the worker
 //! installs between two batches. What is installed is ready ([`Worker::ready`]): a bucket
 //! switches to a prepared generation once every rank of the groups that hold it is ready for
@@ -202,7 +202,7 @@ use crate::runner::graphs::{Graph, Launches};
 use crate::runner::{GraphOptions, Runner};
 
 use self::capture::{Capturer, Key, Readiness};
-pub(crate) use self::capture::{Rehearsals, Rehearser};
+pub(crate) use self::capture::{PlanPart, Plans};
 
 /// The copies one batch started: the request of each, in the order they were queued, with
 /// whether it was issued; and the runners, by index, that were passed copies, whose copies the
@@ -225,8 +225,8 @@ pub(super) const COUNT_PERIOD: std::time::Duration = std::time::Duration::from_s
 /// What a kernel generation of other graph options prepares of a worker's runners
 /// ([`Worker::prepare`], [`Runner::reshape`]): the options, and for each runner, by its index
 /// among the worker's, the region its shape's graphs take (`None` for the runner's own), the
-/// bytes of the input values of one replay of the shape, and the bytes of the rehearsal region
-/// its captured buckets rehearse in ([`Measured`]). A runner whose
+/// bytes of the input values of one replay of the shape, and the bytes of the planning region
+/// its captured buckets plan in ([`Measured`]). A runner whose
 /// computation no option shapes takes the generation in its graphs.
 pub(crate) struct Reshape {
     pub(crate) options: GraphOptions,
@@ -299,7 +299,7 @@ fn keyed(
 /// One runner's serving shape computing with a generation's model, profiled over the runner's
 /// region ([`Worker::profile`]): what decides which of its buckets are captured again.
 pub(crate) struct Profiled {
-    /// The capture and rehearsal instances computing with the model, whose meta forwards stated
+    /// The capture and planning instances computing with the model, whose meta forwards stated
     /// the launches: the capture thread captures the changed buckets over them.
     pub(crate) instances: capture::Pair,
     /// The buckets whose launches differ from those of the graph each serves from (or that have
@@ -310,8 +310,8 @@ pub(crate) struct Profiled {
     /// launch, as `(operator, entry)`: the modules a generation loads before its captures.
     pub(crate) keys: BTreeSet<(Cow<'static, str>, String)>,
     /// Whether every forward of the model fits the runner's region, the host values of a
-    /// replay fit a slot of its input buffer, and the rehearsal of every captured bucket fits the
-    /// runner's standing rehearsal region: a model that does not computes in a shape of its own
+    /// replay fit a slot of its input buffer, and the planning walk of every captured bucket fits the
+    /// runner's standing planning region: a model that does not computes in a shape of its own
     /// ([`Change::Shapes`]).
     pub(crate) fits: bool,
 }
@@ -345,9 +345,9 @@ pub(crate) struct Measured {
     pub(crate) peak: u64,
     /// The bytes of host values one replay of the shape copies (`Graphs::input_peak`).
     pub(crate) values: u64,
-    /// The bytes of rehearsal region the rehearsals of the shape's captured buckets compute in
-    /// (`Graphs::rehearsal_peak`).
-    pub(crate) rehearsal: u64,
+    /// The bytes of planning region the planning walks of the shape's captured buckets compute in
+    /// (`Graphs::planning_peak`).
+    pub(crate) planning: u64,
     /// The bytes of the runner's region now: a shape whose peak it holds computes in it.
     pub(crate) region: u64,
     /// The base device address of the runner's region now, identifying its entry in the rank's
@@ -355,8 +355,8 @@ pub(crate) struct Measured {
     pub(crate) region_base: u64,
     /// The device bytes the shape takes beside what serves until its generation commits: its
     /// graphs' instantiations at the serving graphs' mean, the storage it does not share, its own
-    /// region when the runner's region does not hold its peak, and its own rehearsal region when
-    /// the runner's standing one does not hold its rehearsals.
+    /// region when the runner's region does not hold its peak, and its own planning region when
+    /// the runner's standing one does not hold its planning walks.
     pub(crate) extra: u64,
 }
 
@@ -466,9 +466,9 @@ pub(crate) enum Job {
     /// stamped with the number of the last job the rank launched.
     Stamp(Vec<Request>),
     /// Hand every bucket the runners state and have no graph of to the capture thread, under
-    /// the serving generation, which rehearses them beside the process's other workers and
-    /// captures them once every worker rehearsed: the warm-up.
-    Capture(Rehearser),
+    /// the serving generation, which plans them beside the process's other workers and
+    /// captures them once every worker planned: the warm-up.
+    Capture(PlanPart),
     /// Begin preparing a generation beside the serving one on every runner and hand its buckets
     /// to the capture thread, the most replayed first; with a reshape, a generation of other
     /// graph options, whose runners capture every bucket of their shapes under them; with a
@@ -604,23 +604,21 @@ impl std::fmt::Display for Job {
     }
 }
 
-/// The graphs `runner`'s rehearsal instance runs over: a rehearsal's, whose region of its own,
-/// sized for the buckets the runner captures, its captures' first uses run in
-/// (`Graphs::rehearsal`), for a runner that captures buckets; graphs
+/// The graphs `runner`'s planning instance walks over: planning graphs, whose region of its own,
+/// sized for the buckets the runner captures, its planning walks take their addresses and write
+/// their runs in (`Graphs::planning`), for a runner that captures buckets; graphs
 /// beside the runner's, which hold no memory of their own, for one that captures none (a media
-/// runner, whose calls run eagerly), which rehearses nothing.
+/// runner, whose calls run eagerly), which plans nothing.
 ///
 /// # Errors
 ///
-/// As [`Graphs::rehearsal`](crate::runner::graphs::Graphs::rehearsal) and
+/// As [`Graphs::planning`](crate::runner::graphs::Graphs::planning) and
 /// [`Graphs::beside`](crate::runner::graphs::Graphs::beside).
-pub(crate) fn rehearsal(
-    runner: &dyn Runner,
-) -> crate::error::Result<crate::runner::graphs::Graphs> {
+pub(crate) fn planning(runner: &dyn Runner) -> crate::error::Result<crate::runner::graphs::Graphs> {
     let captured = runner.buckets();
     match captured.is_empty() {
         true => runner.graphs().beside(),
-        false => runner.graphs().rehearsal(&captured),
+        false => runner.graphs().planning(&captured),
     }
 }
 
@@ -757,7 +755,8 @@ impl Worker {
         let queue = Queue::new(functions);
 
         // Each runner's forward is instanced twice for the capture thread: over graphs beside
-        // the runner's, which capture, and over a rehearsal's, which run kernels' first uses.
+        // the runner's, which capture, and over planning graphs, which plan the first uses of
+        // the native calls a capture records.
         let mut instances = capture::Instances::new();
         for (index, runner) in runners.iter().enumerate() {
             let graphs = runner.graphs();
@@ -765,7 +764,7 @@ impl Worker {
                 index,
                 (
                     runner.capturer(graphs.beside()?)?,
-                    runner.capturer(rehearsal(runner.as_ref())?)?,
+                    runner.capturer(planning(runner.as_ref())?)?,
                 ),
             );
         }
@@ -967,16 +966,16 @@ impl Worker {
     }
 
     /// Warms the runners up: hands every bucket they state to the capture thread under the
-    /// serving generation ([`Job::Capture`]), which rehearses them as `rehearser`, the worker's
-    /// part in the process's rehearsals ([`Rehearsals`]), beside the other workers, and captures
-    /// them once every worker of the process rehearsed. The submission completes once every
-    /// bucket's graph is installed, and fails with the first rehearsal or capture that failed.
+    /// serving generation ([`Job::Capture`]), which plans them as `plan_part`, the worker's
+    /// part in the process's planning walks ([`Plans`]), beside the other workers, and captures
+    /// them once every worker of the process planned. The submission completes once every
+    /// bucket's graph is installed, and fails with the first planning or capture that failed.
     ///
     /// # Errors
     ///
     /// Once the queue is closed.
-    pub(crate) fn warm_up(&self, rehearser: Rehearser) -> Result<Submission> {
-        let capture = self.queue.submit(Job::Capture(rehearser))?;
+    pub(crate) fn warm_up(&self, plan_part: PlanPart) -> Result<Submission> {
+        let capture = self.queue.submit(Job::Capture(plan_part))?;
         Ok(self.readiness.wait(self.first, None).joined(vec![capture]))
     }
 
@@ -1091,7 +1090,7 @@ impl Worker {
                             (
                                 measure,
                                 (graphs.region_bytes(), graphs.region_base()),
-                                graphs.rehearsal_bytes(),
+                                graphs.planning_bytes(),
                                 graphs.graph_bytes(),
                             )
                         }))
@@ -1111,24 +1110,24 @@ impl Worker {
 
                 let peak = graphs.peak();
                 let captured = instance.buckets();
-                let rehearsal = graphs.rehearsal_peak(&captured);
+                let planning = graphs.planning_peak(&captured);
                 // The shape's graphs sit beside what serves. A shape the runner's region holds
-                // computes in it, and one whose captured buckets' rehearsals the runner's
-                // standing rehearsal region holds rehearses there (`Graphs::over`); a shape that
+                // computes in it, and one whose captured buckets' planning walks the runner's
+                // standing planning region holds plans there (`Graphs::over`); a shape that
                 // outgrows either takes a region of its own for it beside what serves.
                 let own_region = if peak > region { peak } else { 0 };
-                let own_rehearsal = if rehearsal > standing { rehearsal } else { 0 };
+                let own_planning = if planning > standing { planning } else { 0 };
                 let extra = graph
                     .saturating_mul(captured.len() as u64)
                     .saturating_add(own_region)
-                    .saturating_add(own_rehearsal)
+                    .saturating_add(own_planning)
                     .saturating_add(measure.storage);
 
                 Ok(Some(Measured {
                     keys: graphs.keys(),
                     peak,
                     values: graphs.input_peak(),
-                    rehearsal,
+                    planning,
                     region,
                     region_base,
                     extra,
@@ -1454,7 +1453,7 @@ fn profiled(
     (region, values): (u64, u64),
     (kernels, moved): (&Arc<Generation>, bool),
 ) -> Result<Profiled> {
-    let (capture, rehearsal) = &instances;
+    let (capture, planning) = &instances;
     let graphs = capture.graphs();
     let captured = capture.buckets();
     let eager = capture.eager_buckets();
@@ -1473,10 +1472,10 @@ fn profiled(
         }
 
         fits &= crate::runner::graphs::input_bound(&launches.copies) <= values;
-        // A captured bucket is rehearsed in the runner's standing rehearsal region, which was
+        // A captured bucket is planned in the runner's standing planning region, which was
         // sized for the serving buckets: a model whose bucket outgrows it computes in a shape of
-        // its own, whose measure states the larger rehearsal region (`Worker::measure`).
-        fits &= rehearsal.graphs().rehearses(peak);
+        // its own, whose measure states the larger planning region (`Worker::measure`).
+        fits &= planning.graphs().plans(peak);
         let kept = held.get(bucket);
         if moved || kept != Some(&launches) {
             changed.push((bucket.clone(), kept.cloned()));

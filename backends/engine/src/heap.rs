@@ -12,7 +12,7 @@
 //! doing that work or waiting for it.
 //!
 //! The capture side therefore allocates in an arena of its own, the capture arena: every thread
-//! that captures, rehearses, retargets or instantiates graphs is bound to it ([`bind`],
+//! that captures, plans, retargets or instantiates graphs is bound to it ([`bind`],
 //! [`on_capture_side`]), and no other thread ever is, since jemalloc assigns a thread only its
 //! automatic arenas. A serving thread allocates and frees in its own arenas, under their locks
 //! only. The capture arena never purges on its own (its decay is disabled, which also keeps a
@@ -20,7 +20,7 @@
 //! system at two points, each on a capture-side thread and under the capture arena's locks alone:
 //!
 //! - when a capture thread ends a piece of work ([`purge`]), which returns what the capture and
-//!   its rehearsals freed;
+//!   its planning walks freed;
 //! - after a generation boundary flushed the releases of the graphs it replaced ([`release`],
 //!   on a thread of its own), which returns the replaced generation's graphs.
 //!
@@ -104,7 +104,7 @@ pub(crate) fn start() {
 }
 
 /// Binds the calling thread to the capture arena for the rest of its life: every C allocation it
-/// makes from here on comes from the arena. Call it first on a thread that captures, rehearses,
+/// makes from here on comes from the arena. Call it first on a thread that captures, plans,
 /// retargets or instantiates graphs, and never on a thread that serves steps.
 pub(crate) fn bind() {
     let Some(arena) = arena() else {

@@ -877,7 +877,7 @@ impl StepRunner {
             self.buckets.iter(),
         )?));
         // A union's members meet in each step's agreement; a capture runs no exchange, and a
-        // rehearsal issues none, so no forward meets the members on its own.
+        // planning walk issues none, so no forward meets the members on its own.
         self.graphs.set_exchange(member.transport(), None);
         self.regions = Some(member.regions());
         self.union = Some(member);

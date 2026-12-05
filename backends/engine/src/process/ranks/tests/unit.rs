@@ -181,7 +181,7 @@ mod widest_unit {
     /// allow, so every bucket a kernel generation within those options captures (other decode
     /// and prefill ladders, at the epoch's speculative width) is no wider, in rows or tokens,
     /// than a widest bucket of its function: its forward's peak fits the region the start
-    /// profiled, and the generation rehearses and captures in it rather than asking for room.
+    /// profiled, and the generation plans and captures in it rather than asking for room.
     #[test]
     fn every_bucket_a_generation_within_the_options_captures_fits_the_widest() {
         let drafts = 2;

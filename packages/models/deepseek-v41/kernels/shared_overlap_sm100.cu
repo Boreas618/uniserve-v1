@@ -42,6 +42,7 @@
 #include <cstdio>
 #include <mutex>
 #include "hlse_pdl.h"
+#include "hlse_plan.h"
 
 // Call ABI matching `shared_overlap_build.py` `metadata.json`.
 typedef struct hlse_shared_overlap_call {
@@ -97,28 +98,36 @@ namespace {
 #define SHARED_PDL_RELEASE()
 #endif
 
+// `attribute` of `device`, read once per device into `cache` (the plan entry reads it before any
+// capture of a launch); `0` when it cannot be read.
+int cached_attribute(std::atomic<int> (&cache)[64], cudaDeviceAttr attribute, int device) {
+  const bool cacheable = device >= 0 && device < 64;
+  int value = cacheable ? cache[device].load(std::memory_order_relaxed) : 0;
+  if (value > 0) {
+    return value;
+  }
+  if (cudaDeviceGetAttribute(&value, attribute, device) != cudaSuccess || value <= 0) {
+    return 0;
+  }
+  if (cacheable) {
+    cache[device].store(value, std::memory_order_relaxed);
+  }
+  return value;
+}
+
 // The shared memory one CTA of `device` may opt in to, which the streamed shared expert of
 // `rows <= kStreamRows` fills (`launch_shared_stream`); `0` when it cannot be read, which the
 // launch refuses.
 int device_smem_optin(int device) {
-  int bytes = 0;
-  if (cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) !=
-          cudaSuccess ||
-      bytes <= 0) {
-    return 0;
-  }
-  return bytes;
+  static std::atomic<int> cache[64]{};
+  return cached_attribute(cache, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
 }
 
 // The multiprocessors of `device`, which bound the few-SM `tcgen05` grids; `0` when they cannot
 // be read, which the launch refuses.
 int device_sms(int device) {
-  int sms = 0;
-  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-      sms <= 0) {
-    return 0;
-  }
-  return sms;
+  static std::atomic<int> cache[64]{};
+  return cached_attribute(cache, cudaDevAttrMultiProcessorCount, device);
 }
 
 int32_t fail(char* error, size_t bytes, const char* message) {
@@ -2326,7 +2335,8 @@ extern "C" __global__ void __launch_bounds__(128, 1) shared_down_f32_stream_sm10
 // Without this, static-SMEM (`<= 32 KiB`) kernels default to a `32 KiB` SMEM / `196 KiB` L1
 // carveout that hardware cannot co-schedule with `75..89 KiB` `ExpertUp` or `82 KiB` `Router`
 // CTAs on the same SM without draining the SM first.
-// Uses `cudaStreamCaptureModeRelaxed` so first-time setup is safe even during CUDA graph capture.
+// The plan entry configures them before any capture of a launch; a launch no plan preceded
+// configures them itself, possibly while a capture is open, under `cudaStreamCaptureModeRelaxed`.
 cudaError_t ensure_max_shared_carveout(int device) {
   static std::atomic<uint32_t> configured_mask{0u};
   static std::mutex carveout_mu;
@@ -2697,4 +2707,40 @@ extern "C" int32_t hlse_launch(hlse_shared_overlap_call* call, void* raw_stream)
   }
 
   return fail(call->error, sizeof(call->error), "shared_overlap_sm100 takes phase 0, 2 or 3");
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch of the call does first on the
+/// current device, done before any capture of a launch. For the shared expert's phases (0 and 3)
+/// it configures the kernels' carveout and dynamic shared memory (`ensure_max_shared_carveout`)
+/// and reads the device's multiprocessor count and opt-in shared memory into their per-device
+/// caches; the combine (phase 2) does no host work. It runs nothing on the device
+/// (`plan->runs` stays 0).
+extern "C" int32_t hlse_plan(
+    const hlse_shared_overlap_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  (void)raw_stream;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_shared_overlap_call*>(call);
+  reported->error[0] = '\0';
+  if (call->tokens <= 0 || (call->phase != 0 && call->phase != 3)) {
+    return 0;
+  }
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    return fail(reported->error, sizeof(reported->error),
+                "shared_overlap_sm100 cannot read CUDA device");
+  }
+  const cudaError_t carve_err = ensure_max_shared_carveout(device);
+  if (carve_err != cudaSuccess) {
+    return fail(reported->error, sizeof(reported->error), cudaGetErrorString(carve_err));
+  }
+  if (device_sms(device) <= 0 || device_smem_optin(device) <= 0) {
+    return fail(reported->error, sizeof(reported->error),
+                "shared_overlap_sm100 cannot read the device's multiprocessor count or opt-in "
+                "shared memory");
+  }
+  return 0;
 }

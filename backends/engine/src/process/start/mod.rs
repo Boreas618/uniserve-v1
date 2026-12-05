@@ -1185,11 +1185,11 @@ fn start_peer(
 }
 
 /// Captures every bucket of every worker's runners, each worker's on its capture thread, and
-/// waits for each. The workers first rehearse every bucket, all at once, each on its device, and
-/// capture only once every worker rehearsed ([`crate::worker::Rehearsals`]): a first use of a
+/// waits for each. The workers first plan every bucket, all at once, each on its device, and
+/// capture only once every worker planned ([`crate::worker::Plans`]): a first use of a
 /// kernel, and a plan a native module builds for a shape, waits for its device under a lock of
-/// the whole process, so each happens while no capture of the process is open. A rehearsal meets
-/// no other rank, so no worker's rehearsals wait for another's.
+/// the whole process, so each happens while no capture of the process is open. A planning walk meets
+/// no other rank, so no worker's planning walks wait for another's.
 ///
 /// The start creates only the fewest segments of each KV region before the warm-up
 /// (`ModelRunner::divide`), so what the warm-up and the graphs' instantiation add to a process
@@ -1213,13 +1213,13 @@ fn warm_up(workers: &[Arc<Worker>]) -> Result<()> {
         })
         .collect();
     let began = std::time::Instant::now();
-    // Every worker rehearses every bucket at once with the others, and captures once every
-    // worker of the process rehearsed (`crate::worker::Rehearsals`).
-    let rehearsals = crate::worker::Rehearsals::new(workers.len());
+    // Every worker plans every bucket at once with the others, and captures once every
+    // worker of the process planned (`crate::worker::Plans`).
+    let plans = crate::worker::Plans::new(workers.len());
     let submissions: Vec<_> = workers
         .iter()
         .enumerate()
-        .map(|(index, worker)| worker.warm_up(rehearsals.rehearser(index)))
+        .map(|(index, worker)| worker.warm_up(plans.part(index)))
         .collect();
 
     for (index, submission) in submissions.into_iter().enumerate() {

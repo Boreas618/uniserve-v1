@@ -33,6 +33,8 @@
 #include <cstring>
 #include <mutex>
 
+#include "hlse_plan.h"
+
 typedef struct hlse_routed_experts_call {
   const void* codes_ptr;
   const void* scales_ptr;
@@ -111,7 +113,8 @@ int cta_words(int ctas) { return (ctas + 3) / 4 * 4; }
 int device_sms[kMaxDevices];
 
 // The two GEMMs' dynamic shared memory opt-in and the device's multiprocessor count, once per
-// device; switched to relaxed capture mode so a first call under CUDA-graph capture may set it.
+// device. The plan entry sets them before any capture of a launch; a launch no plan preceded sets
+// them itself, possibly while a capture is open, so the thread's capture mode is relaxed meanwhile.
 cudaError_t ensure_smem(int device) {
   static std::atomic<bool> ready[kMaxDevices];
   static std::mutex lock;
@@ -323,4 +326,26 @@ extern "C" int32_t hlse_launch(hlse_routed_experts_call* call, void* raw_stream)
     return fail(call, cudaGetErrorString(err));
   }
   return 0;
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch does first on the current
+/// device, done before any capture of a launch. It raises the two GEMMs' dynamic shared memory and
+/// reads the device's multiprocessor count (`ensure_smem`), which every call shape shares, and
+/// runs nothing on the device (`plan->runs` stays 0).
+extern "C" int32_t hlse_plan(
+    const hlse_routed_experts_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  (void)raw_stream;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_routed_experts_call*>(call);
+  reported->error[0] = '\0';
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+    return fail(reported, "invalid CUDA device");
+  }
+  const cudaError_t err = ensure_smem(device);
+  return err == cudaSuccess ? 0 : fail(reported, cudaGetErrorString(err));
 }

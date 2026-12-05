@@ -8,7 +8,7 @@
 //! There is one implementation per capability. Everything the implementations share (the
 //! profile run, capture, replay, the input buffer and generations) is [`Graphs`]'s, which
 //! reaches a runner through [`Forward`] alone: [`Forward::buckets`] states what warm-up captures
-//! and [`Forward::forward`] is the one function that is run on the meta device, rehearsed,
+//! and [`Forward::forward`] is the one function that is run on the meta device, planned,
 //! captured, and run again before each replay. A runner's worker captures on a thread of its own,
 //! over a second instance of the runner's forward ([`Runner::capturer`]).
 //!
@@ -168,7 +168,7 @@ impl CopyWait {
 }
 
 /// A runner's two forward instances on its worker's capture thread: the capture instance over
-/// graphs beside the runner's and the rehearsal instance over a rehearsal's graphs
+/// graphs beside the runner's and the planning instance over a planning walk's graphs
 /// ([`Runner::capturer`], [`Runner::instances`]).
 pub type Pair = (Box<dyn Forward>, Box<dyn Forward>);
 
@@ -278,8 +278,9 @@ pub trait Runner: Forward {
     /// fixed address beside its input tensors (slot state, cache planes, kept outputs), and takes
     /// its input tensors and allocator region from `graphs`. The worker makes two when it starts:
     /// one over graphs beside the runner's ([`Graphs::beside`]), whose captures address what the
-    /// runner's graphs address and replay on the runner's stream, and one over a rehearsal's
-    /// graphs ([`Graphs::rehearsal`]), whose forwards run over idle inputs in memory of their own.
+    /// runner's graphs address and replay on the runner's stream, and one over a planning walk's
+    /// graphs ([`Graphs::planning`]), whose forwards are walked over idle inputs, their plan
+    /// entries' runs writing memory of their own.
     ///
     /// Over idle inputs ([`Forward::idle_inputs`]) the instance's forward writes, outside its
     /// graphs' region, only what idle inputs address: padding rows and pages no request holds.
@@ -351,8 +352,8 @@ pub trait Runner: Forward {
 
     /// Prepares the runner's shape under `options` for kernel generation `number`, whose
     /// kernels are `kernels`, beside the serving shape: its graphs over the given region (the
-    /// runner's own for `None`) with input slots of the given value bytes, rehearsing in a
-    /// rehearsal region of the given bytes ([`Graphs::over`]), and what else of it differs,
+    /// runner's own for `None`) with input slots of the given value bytes, planning in a
+    /// planning region of the given bytes ([`Graphs::over`]), and what else of it differs,
     /// allocated. Every bucket of the shape is
     /// then captured for its graphs ([`Runner::reshaped`], [`Runner::reshaped_capturer`]).
     /// Returns whether the runner prepared a shape: `false` for one whose computation no option
@@ -387,7 +388,7 @@ pub trait Runner: Forward {
     }
 
     /// A forward instance of the prepared shape over `graphs`, as [`Runner::capturer`] makes the
-    /// serving shape's: over graphs beside the shape's ([`Graphs::beside`]) or a rehearsal's.
+    /// serving shape's: over graphs beside the shape's ([`Graphs::beside`]) or a planning walk's.
     ///
     /// # Errors
     ///
@@ -401,7 +402,7 @@ pub trait Runner: Forward {
     /// generation of other modules loaded over the serving weights, as [`Runner::capturer`] makes
     /// the serving model's: one over graphs beside the runner's, whose meta forwards state what
     /// each bucket launches over the runner's region (`Graphs::forward_launches`) and whose captures the
-    /// runner's graphs replay, and one over a rehearsal's graphs. `None` for a runner whose
+    /// runner's graphs replay, and one over a planning walk's graphs. `None` for a runner whose
     /// computation no model of a text rank concerns: it takes the generation's kernels in its
     /// graphs as they are.
     ///

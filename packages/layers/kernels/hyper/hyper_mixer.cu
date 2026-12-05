@@ -33,6 +33,7 @@
 
 #include "hyper_mixer.h"
 #include "hlse_pdl.h"
+#include "hlse_plan.h"
 
 namespace {
 
@@ -685,6 +686,8 @@ int refuse(hlse_hyper_mixer_call* call, const char* message) {
   return 1;
 }
 
+// Raises the large kernel's dynamic shared memory to `kLargeSmemBytes` on the current device, once
+// per device; the plan entry raises it before any capture of a launch.
 bool ensure_large_smem() {
   static std::atomic<uint64_t> configured{0ULL};
   int dev = 0;
@@ -708,21 +711,47 @@ bool ensure_large_smem() {
   return true;
 }
 
+// Whether a cooperative launch of `kernel` over `grid` CTAs of `block` threads and `smem_bytes`
+// of dynamic shared memory fits the current device: whether the device holds that many resident
+// at once (its multiprocessors times the kernel's occupancy). The resident CTAs are a pure
+// function of the kernel and the device, read once per device into `resident`, the kernel's own
+// cache, which the plan entry fills before any capture of a launch; a device whose count or
+// occupancy cannot be read fits no grid.
 template <typename KernelFn>
-bool fits_cooperative_grid(KernelFn kernel, int grid, int block, int smem_bytes) {
+bool fits_cooperative_grid(
+    std::atomic<int> (&resident)[64], KernelFn kernel, int grid, int block, int smem_bytes) {
   int dev = 0;
-  int sms = 0;
-  int bpsm = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess ||
-      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-      cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, kernel, block, smem_bytes) !=
-          cudaSuccess) {
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
     return false;
   }
-  return sms * bpsm >= grid;
+  int ctas = resident[dev].load(std::memory_order_relaxed);
+  if (ctas == 0) {
+    int sms = 0;
+    int bpsm = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, kernel, block, smem_bytes) !=
+            cudaSuccess) {
+      return false;
+    }
+    ctas = sms * bpsm;
+    resident[dev].store(ctas, std::memory_order_relaxed);
+  }
+  return ctas >= grid;
 }
 
-int launch_impl(hlse_hyper_mixer_call* call, void* stream) {
+// The resident-CTA caches of the module's three kernels (`fits_cooperative_grid`).
+std::atomic<int> small_one_resident[64]{};
+std::atomic<int> small_four_resident[64]{};
+std::atomic<int> large_resident[64]{};
+
+// What `use_impl` does with the kernel the call selects: the plan entry's host work alone
+// (the attribute and the occupancy reads the selection makes), or that work and the launch.
+enum class Use { kPlan, kLaunch };
+
+// Checks the call and selects its kernel by its tokens and the device's occupancy, which `U`
+// plans or launches.
+template <Use U>
+int use_impl(hlse_hyper_mixer_call* call, void* stream) {
   call->error[0] = '\0';
   if (call->tokens <= 0) {
     return 0;
@@ -761,7 +790,11 @@ int launch_impl(hlse_hyper_mixer_call* call, void* stream) {
   const int32_t tokens = static_cast<int32_t>(call->tokens);
 
   if (tokens == 1 &&
-      fits_cooperative_grid(hlse_hyper_mixer_small_kernel<1>, kSmallGrid, 128, 0)) {
+      fits_cooperative_grid(
+          small_one_resident, hlse_hyper_mixer_small_kernel<1>, kSmallGrid, 128, 0)) {
+    if (U == Use::kPlan) {
+      return 0;
+    }
     config.gridDim = dim3(kSmallGrid);
     config.blockDim = dim3(128);
     config.dynamicSmemBytes = 0;
@@ -779,7 +812,11 @@ int launch_impl(hlse_hyper_mixer_call* call, void* stream) {
         call->eps);
   } else if (
       tokens <= 4 &&
-      fits_cooperative_grid(hlse_hyper_mixer_small_kernel<4>, kSmallGrid, 128, 0)) {
+      fits_cooperative_grid(
+          small_four_resident, hlse_hyper_mixer_small_kernel<4>, kSmallGrid, 128, 0)) {
+    if (U == Use::kPlan) {
+      return 0;
+    }
     config.gridDim = dim3(kSmallGrid);
     config.blockDim = dim3(128);
     config.dynamicSmemBytes = 0;
@@ -801,8 +838,11 @@ int launch_impl(hlse_hyper_mixer_call* call, void* stream) {
     }
     if (!ensure_large_smem() ||
         !fits_cooperative_grid(
-            hlse_hyper_mixer_large_kernel, kLargeGrid, 256, kLargeSmemBytes)) {
+            large_resident, hlse_hyper_mixer_large_kernel, kLargeGrid, 256, kLargeSmemBytes)) {
       return refuse(call, "hyper_mixer cooperative large grid exceeds device occupancy");
+    }
+    if (U == Use::kPlan) {
+      return 0;
     }
     config.gridDim = dim3(kLargeGrid);
     config.blockDim = dim3(256);
@@ -835,10 +875,31 @@ extern "C" int hlse_launch(hlse_hyper_mixer_call* call, void* stream) {
     return 1;
   }
   try {
-    return launch_impl(call, stream);
+    return use_impl<Use::kLaunch>(call, stream);
   } catch (const std::exception& e) {
     return refuse(call, e.what());
   } catch (...) {
     return refuse(call, "hyper_mixer threw an unknown exception");
+  }
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch of the call does first on the
+/// current device, done before any capture of a launch. It makes the selection the launch makes
+/// (raising the large kernel's shared memory where the call takes it) and so reads the selected
+/// kernels' resident CTAs into their per-device caches, refusing the calls the launch refuses.
+/// It runs nothing on the device (`plan->runs` stays 0).
+extern "C" int hlse_plan(const hlse_hyper_mixer_call* call, struct hlse_plan* plan, void* stream) {
+  (void)plan;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_hyper_mixer_call*>(call);
+  try {
+    return use_impl<Use::kPlan>(reported, stream);
+  } catch (const std::exception& e) {
+    return refuse(reported, e.what());
+  } catch (...) {
+    return refuse(reported, "hyper_mixer's plan threw an unknown exception");
   }
 }

@@ -11,14 +11,22 @@
 // ActivationSiluKernel.cu. The module compiles without fast math, as PyTorch does,
 // so the composition is bit for bit PyTorch's.
 //
-// The module's entry, `hlse_launch`, launches the kernel on the call's stream.
+// The module's entry, `hlse_launch`, launches the kernel on the call's stream. Its plan entry,
+// `hlse_plan`, does before any capture the host work a launch of the call's shape needs: it reads
+// the device's default shared memory limit and, for a channel count whose parameters exceed it,
+// raises the kernel's dynamic shared memory limit. A launch repeats neither for a device and
+// size planned or launched before.
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <utility>
 
+#include "hlse_plan.h"
 #include "norm_pad.h"
 
 namespace {
@@ -216,12 +224,8 @@ int32_t refuse(const hlse_frame_norm_pad_call* call, const char* message) {
   return 1;
 }
 
-}  // namespace
-
-extern "C" int32_t hlse_launch(const hlse_frame_norm_pad_call* call, void* stream) {
-  if (call == nullptr) {
-    return 1;
-  }
+// Checks the call's operands and extents; returns 0, or 1 with the call's message set.
+int32_t check(const hlse_frame_norm_pad_call* call) {
   if (call->values == 0 || call->mean == 0 || call->rstd == 0 || call->out == 0) {
     return refuse(call, "frame_norm_pad needs the values, both statistics and the output");
   }
@@ -244,12 +248,100 @@ extern "C" int32_t hlse_launch(const hlse_frame_norm_pad_call* call, void* strea
       return refuse(call, "frame_norm_pad addresses frames, rows and columns with 32-bit indices");
     }
   }
-  // The storage's flag is the module's constant, and the operator's strides are its consequence:
-  // channels-last stores the columns fastest, so a channel's stride is the column count, and
-  // channel-first stores the columns of one channel contiguously, so the channel stride is the
-  // frame's whole extent.
-  const bool channels_last = call->out_channel == call->out_columns &&
-                             call->out_height == call->channels * call->out_columns;
+  return 0;
+}
+
+// Whether the call writes channels-last storage. The storage's flag is the module's constant, and
+// the operator's strides are its consequence: channels-last stores the columns fastest, so a
+// channel's stride is the column count, and channel-first stores the columns of one channel
+// contiguously, so the channel stride is the frame's whole extent.
+bool channels_last_of(const hlse_frame_norm_pad_call* call) {
+  return call->out_channel == call->out_columns &&
+         call->out_height == call->channels * call->out_columns;
+}
+
+// The dynamic shared memory a block of the call takes: its channels' two parameters.
+size_t parameter_bytes_of(const hlse_frame_norm_pad_call* call) {
+  return 2 * static_cast<size_t>(call->channels) * sizeof(float);
+}
+
+// The shared memory limits the module has read and raised. A block takes more dynamic shared
+// memory than the device's default per-block limit only once its kernel opts in to the larger
+// size, an attribute of the kernel on each device. The limit a kernel holds only grows, so a
+// block of a size admitted once is admitted thereafter.
+class SharedLimits {
+ public:
+  // Makes the kernel variant's limit on the current device admit `bytes`: reads the device's
+  // default limit the first time, and raises the kernel's limit when `bytes` exceeds both it and
+  // the largest limit raised before. Plans and launches of different devices' threads call it
+  // at once; the lock is held for the attribute calls, which take only host time.
+  cudaError_t admit(bool channels_last, size_t bytes) {
+    int device = 0;
+    if (const cudaError_t current = cudaGetDevice(&device); current != cudaSuccess) {
+      return current;
+    }
+    std::lock_guard<std::mutex> held(mutex_);
+    auto found = defaults_.find(device);
+    if (found == defaults_.end()) {
+      int limit = 0;
+      const cudaError_t read =
+          cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlock, device);
+      if (read != cudaSuccess) {
+        return read;
+      }
+      found = defaults_.emplace(device, static_cast<size_t>(limit)).first;
+    }
+    if (bytes <= found->second) {
+      return cudaSuccess;
+    }
+    size_t& raised = raised_[std::make_pair(device, channels_last)];
+    if (bytes <= raised) {
+      return cudaSuccess;
+    }
+    const cudaError_t attribute =
+        channels_last ? cudaFuncSetAttribute(frame_norm_pad_kernel<true>,
+                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             static_cast<int>(bytes))
+                      : cudaFuncSetAttribute(frame_norm_pad_kernel<false>,
+                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             static_cast<int>(bytes));
+    if (attribute == cudaSuccess) {
+      raised = bytes;
+    }
+    return attribute;
+  }
+
+ private:
+  std::mutex mutex_;
+  // The default per-block limit of each device, in bytes.
+  std::map<int, size_t> defaults_;
+  // The largest limit raised for each (device, channels-last variant), in bytes.
+  std::map<std::pair<int, bool>, size_t> raised_;
+};
+
+SharedLimits& shared_limits() {
+  static SharedLimits limits;
+  return limits;
+}
+
+// The refusal of a call whose parameters the device's shared memory limit cannot admit.
+int32_t refuse_limit(const hlse_frame_norm_pad_call* call, cudaError_t status) {
+  std::snprintf(const_cast<hlse_frame_norm_pad_call*>(call)->error, sizeof(call->error),
+                "frame_norm_pad cannot admit %zu bytes of parameters to a block: %s",
+                parameter_bytes_of(call), cudaGetErrorString(status));
+  return 1;
+}
+
+}  // namespace
+
+extern "C" int32_t hlse_launch(const hlse_frame_norm_pad_call* call, void* stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  if (const int32_t refused = check(call); refused != 0) {
+    return refused;
+  }
+  const bool channels_last = channels_last_of(call);
   // The call structure carries no sample count, so the grid covers one sample's rows.
   // The operator's caller runs one video sample per call; a call that batched several
   // would need the count in the structure.
@@ -259,15 +351,10 @@ extern "C" int32_t hlse_launch(const hlse_frame_norm_pad_call* call, void* strea
   if (grid.x == 0 || grid.y == 0) {
     return 0;
   }
-  const size_t parameter_bytes = 2 * static_cast<size_t>(call->channels) * sizeof(float);
-  // A block takes more dynamic shared memory than the device's default per-block limit only
-  // once its kernel opts in to the larger size.
-  int device = 0;
-  int default_limit = 0;
-  if (cudaGetDevice(&device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&default_limit, cudaDevAttrMaxSharedMemoryPerBlock, device) !=
-          cudaSuccess) {
-    return refuse(call, "frame_norm_pad cannot read the device's shared memory per block");
+  const size_t parameter_bytes = parameter_bytes_of(call);
+  if (const cudaError_t admitted = shared_limits().admit(channels_last, parameter_bytes);
+      admitted != cudaSuccess) {
+    return refuse_limit(call, admitted);
   }
   const auto values = reinterpret_cast<const float*>(call->values);
   const auto mean = reinterpret_cast<const float*>(call->mean);
@@ -276,13 +363,6 @@ extern "C" int32_t hlse_launch(const hlse_frame_norm_pad_call* call, void* strea
   const auto bias = call->bias == 0 ? nullptr : reinterpret_cast<const float*>(call->bias);
   auto out = reinterpret_cast<float*>(call->out);
   auto launch = [&](auto kernel) {
-    if (parameter_bytes > static_cast<size_t>(default_limit)) {
-      const cudaError_t attribute = cudaFuncSetAttribute(
-          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(parameter_bytes));
-      if (attribute != cudaSuccess) {
-        return attribute;
-      }
-    }
     kernel<<<grid, block, parameter_bytes, reinterpret_cast<cudaStream_t>(stream)>>>(
         values, call->values_batch, call->values_channel, call->values_frame, mean, rstd, weight,
         bias, out, call->out_batch, call->out_channel, call->out_frame, call->out_height,
@@ -298,6 +378,25 @@ extern "C" int32_t hlse_launch(const hlse_frame_norm_pad_call* call, void* strea
                                            : launch(frame_norm_pad_kernel<false>);
   if (status != cudaSuccess) {
     return refuse(call, cudaGetErrorString(status));
+  }
+  return 0;
+}
+
+// Plans a call: the launch's checks, then the shared memory limit its blocks need on the current
+// device (`SharedLimits`). It runs nothing.
+extern "C" int32_t hlse_plan(const hlse_frame_norm_pad_call* call, struct hlse_plan* plan,
+                             void* stream) {
+  (void)stream;
+  if (call == nullptr || plan == nullptr) {
+    return 1;
+  }
+  if (const int32_t refused = check(call); refused != 0) {
+    return refused;
+  }
+  if (const cudaError_t admitted =
+          shared_limits().admit(channels_last_of(call), parameter_bytes_of(call));
+      admitted != cudaSuccess) {
+    return refuse_limit(call, admitted);
   }
   return 0;
 }

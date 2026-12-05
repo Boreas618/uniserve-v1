@@ -87,7 +87,7 @@ Threads exchange messages only (`backends/engine/src/process/mod.rs`).
 | Scheduler | DP rank | Request state, scheduling decisions, batches and the buffer pool's queue pair |
 | Executor waiters | worker group, two | Wait in order for the group's batches and maps, and for its stamps, and post completions to the scheduler |
 | Worker | device | The only issuer of work on its device's streams, in job order (`backends/engine/src/worker/`) |
-| Capture | device | Profiles, rehearses and captures graphs beside the worker ([CUDA graphs](#cuda-graphs)) |
+| Capture | device | Profiles, plans and captures graphs beside the worker ([CUDA graphs](#cuda-graphs)) |
 
 A worker posts a job's completion once it has issued the work; storage a job used is reused only behind a stream event or fence. A runner is called only on its device's worker thread, one job at a time, so its job methods take `&mut self` and carry no synchronization (`backends/engine/src/runner/mod.rs`).
 
@@ -146,7 +146,7 @@ A batch is plain data (`engine::batch::Batch`, `backends/engine/src/batch/`): on
 
 A runner's region is its input tensors at fixed addresses followed by its allocator region, emptied at the start of every forward, so a bucket's forward receives the same addresses at capture and at every replay.
 
-- **Capture.** Each worker captures on a capture thread beside it (`backends/engine/src/worker/capture.rs`) over graphs sharing the runner's addresses (`Graphs::beside`). A bucket that first uses a native kernel is rehearsed once on idle inputs, issuing no collective (`Graphs::rehearsal`). Warm-up captures every bucket, largest first, and instantiates every graph before the rank serves. A rehearsal runs in the rank's rehearsal region, sized from the forwards of the buckets the runner captures.
+- **Capture.** Each worker captures on a capture thread beside it (`backends/engine/src/worker/capture.rs`) over graphs sharing the runner's addresses (`Graphs::beside`). Before a bucket is captured, a planning walk of its forward hands each native call to its module's plan entry, which does the host work the call's first launch of its shape would do; the walk launches nothing of the forward, issues no copy and meets no other rank, and an entry runs a kernel only where that work is done by running one, once per device, in the rank's planning region, sized from the forwards of the buckets the runner captures (`Graphs::plan`, `backends/ops/src/plan.rs`). Warm-up captures every bucket, largest first, and instantiates every graph before the rank serves.
 - **Replay.** `Graphs::prepare_inputs` writes the inputs and any host values the model computes into the input buffer; the replay copies them in one batch and launches the graph. No host callback is placed on a stream or in a graph.
 - **Generations.** Buckets whose launches did not change keep their graphs; the others are captured again while the worker serves, and every rank switches a bucket between the same two batches. Replaced graphs stay until the commit for a rollback. The engine reports `Committed` only once the commit's job released the kept generation on every worker; a `Prepare` that arrives before then waits for that end and is taken after it. A generation's captures live in the rank's standing update room, which the KV cache never grows into.
 

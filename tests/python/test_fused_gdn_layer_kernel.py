@@ -20,6 +20,12 @@ streams 2%, the combine logits 8%, the block output 20% (the routed experts
 compute in NVFP4, and near-ties can pick another tenth expert), each written
 state 5%, and any one row at most five times its bound. Every byte of an
 arena outside the pages a step names is left as it was.
+
+The chain's plan entry (``hlse_plan``, ``hlse_plan.h``) does the host work a
+launch does first, the kernels' function attributes, before any capture of a
+launch: a launch of a planned device captured in the global capture mode sets
+no attribute, as the CUDA profiling interface (CUPTI) reports the runtime and
+driver calls it makes.
 """
 
 from __future__ import annotations
@@ -27,7 +33,9 @@ from __future__ import annotations
 import ctypes
 import importlib.util
 import random
+import shutil
 import sys
+import threading
 import types
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1423,3 +1431,173 @@ def test_mixed_order_of_shapes(layer):
     ]
     for index, (span, requests) in enumerate(order):
         run_case(layer, Case(span, _plain(requests), seed=400 + index), True)
+
+
+# ---- The plan entry ----
+
+
+class PlanCall(ctypes.Structure):
+    """`hlse_plan` (`hlse_plan.h`): its scratch and the runs it enqueued."""
+
+    _fields_ = [
+        ("scratch", ctypes.c_uint64),
+        ("scratch_bytes", ctypes.c_int64),
+        ("runs", ctypes.c_int32),
+    ]
+
+
+#: The CUDA runtime and driver calls that change a kernel's function
+#: attributes, by the name prefix CUPTI reports (runtime names carry a version
+#: suffix, such as `cudaFuncSetAttribute_v9000`).
+ATTRIBUTE_CALLS = (
+    "cudaFuncSetAttribute",
+    "cudaFuncSetCacheConfig",
+    "cudaFuncSetSharedMemConfig",
+    "cuFuncSetAttribute",
+    "cuFuncSetCacheConfig",
+    "cuFuncSetSharedMemConfig",
+    "cuKernelSetAttribute",
+    "cuKernelSetCacheConfig",
+)
+
+#: CUPTI's driver and runtime API callback domains, and the call-entry site.
+CUPTI_DOMAINS = (1, 2)
+CUPTI_API_ENTER = 0
+
+
+class _CallbackData(ctypes.Structure):
+    """`CUpti_CallbackData` (`cupti_callbacks.h`), as far as it is read."""
+
+    _fields_ = [
+        ("callbackSite", ctypes.c_int),
+        ("functionName", ctypes.c_char_p),
+        ("functionParams", ctypes.c_void_p),
+        ("functionReturnValue", ctypes.c_void_p),
+        ("symbolName", ctypes.c_char_p),
+        ("context", ctypes.c_void_p),
+        ("contextUid", ctypes.c_uint32),
+        ("correlationData", ctypes.c_void_p),
+        ("correlationId", ctypes.c_uint32),
+    ]
+
+
+_CALLBACK = ctypes.CFUNCTYPE(
+    None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p
+)
+
+
+def _cupti():
+    """CUPTI of the CUDA libraries torch runs with (the `nvidia` wheels)."""
+    import nvidia
+
+    for root in nvidia.__path__:
+        for library in sorted(Path(root).glob("*/lib/libcupti.so*")):
+            return ctypes.CDLL(str(library))
+    return ctypes.CDLL("libcupti.so")
+
+
+class ApiCalls:
+    """The CUDA runtime and driver calls this thread makes while recording.
+
+    CUPTI reports each call on entry through one subscriber of the process;
+    the names of the calls made on the recording thread inside a `record`
+    block are its `names`.
+    """
+
+    def __init__(self):
+        self._cupti = _cupti()
+        self._thread = threading.get_ident()
+        self._recording = False
+        self.names: list[str] = []
+        # Held for the subscription's life: CUPTI calls it from C.
+        self._callback = _CALLBACK(self._entered)
+        self._subscriber = ctypes.c_void_p()
+        status = self._cupti.cuptiSubscribe(
+            ctypes.byref(self._subscriber), self._callback, None
+        )
+        assert status == 0, f"cuptiSubscribe: CUPTI error {status}"
+        for domain in CUPTI_DOMAINS:
+            status = self._cupti.cuptiEnableDomain(
+                1, self._subscriber, ctypes.c_uint32(domain)
+            )
+            assert status == 0, f"cuptiEnableDomain: CUPTI error {status}"
+
+    def _entered(self, userdata, domain, cbid, data):
+        if not self._recording or threading.get_ident() != self._thread:
+            return
+        call = ctypes.cast(data, ctypes.POINTER(_CallbackData)).contents
+        if call.callbackSite == CUPTI_API_ENTER and call.functionName:
+            self.names.append(call.functionName.decode())
+
+    def record(self, work):
+        """The names of the calls `work()` makes, and what it returned."""
+        self.names = []
+        self._recording = True
+        try:
+            result = work()
+        finally:
+            self._recording = False
+        return list(self.names), result
+
+    def close(self):
+        self._cupti.cuptiUnsubscribe(self._subscriber)
+
+
+def _attribute_calls(names: list[str]) -> list[str]:
+    return [name for name in names if name.startswith(ATTRIBUTE_CALLS)]
+
+
+def test_plan_sets_the_attributes_a_captured_launch_needs(layer, tmp_path):
+    """A planned rank's launch, captured in the global mode, sets nothing.
+
+    Under the tensor split the chain is issued as a collective, whose plan
+    runs nothing on the device: its plan entry sets the kernels' function
+    attributes on the rank's device, and the whole chain's launch, captured
+    in the global capture mode as a forward's graph is, then succeeds and
+    changes no attribute. The module is a fresh load of the chain (a copy of
+    its library), whose kernels hold the device's default attributes, which
+    the chain's kernels cannot launch with; the graph is never replayed, so
+    no rank waits for the others.
+    """
+    fresh_path = tmp_path / "chain.so"
+    shutil.copyfile(layer.chain._name, fresh_path)
+    chain = ctypes.CDLL(str(fresh_path))
+    chain.hlse_plan.argtypes = [ctypes.c_void_p] * 3
+    chain.hlse_plan.restype = ctypes.c_int32
+    chain.hlse_launch.argtypes = [ctypes.c_void_p] * 2
+    chain.hlse_launch.restype = ctypes.c_int32
+
+    staged = stage(layer, Case(1, _plain(4), seed=500))
+    call = staged.calls[0]
+    call.part = 0
+    torch.cuda.set_device(0)
+    stream = torch.cuda.Stream(device=0)
+    handle = ctypes.c_void_p(stream.cuda_stream)
+
+    calls = ApiCalls()
+    try:
+        plan = PlanCall(0, 0, 0)
+        planned, status = calls.record(
+            lambda: chain.hlse_plan(
+                ctypes.byref(call), ctypes.byref(plan), handle
+            )
+        )
+        assert status == 0, call.error.decode()
+        assert plan.runs == 0, "a collective's plan runs nothing"
+        assert _attribute_calls(planned), "the plan sets the attributes"
+
+        cu = _driver()
+        _check(cu.cuStreamBeginCapture_v2(handle, 0), "cuStreamBeginCapture")
+        launched, status = calls.record(
+            lambda: chain.hlse_launch(ctypes.byref(call), handle)
+        )
+        graph = ctypes.c_void_p()
+        ended = cu.cuStreamEndCapture(handle, ctypes.byref(graph))
+        if graph.value:
+            cu.cuGraphDestroy(graph)
+    finally:
+        calls.close()
+
+    assert status == 0, call.error.decode()
+    _check(ended, "cuStreamEndCapture")
+    assert not _attribute_calls(launched), _attribute_calls(launched)

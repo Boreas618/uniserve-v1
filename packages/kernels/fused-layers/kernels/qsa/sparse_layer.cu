@@ -32,6 +32,7 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +42,7 @@
 #include "vendor/vllm/topk_histogram_4096.cuh"
 #include "vendor/vllm/topk_histogram_4096_overflow.cuh"
 #include "hlse_pdl.h"
+#include "hlse_plan.h"
 
 #include "common.cuh"
 #include "lamport.cuh"
@@ -118,11 +120,11 @@ struct Attributes {
 /// Sets every attribute this unit's kernels launch with, where the device's function does not
 /// already hold it, and has the NVFP4 units set theirs. Setting an attribute waits for the
 /// device to drain, and the first set of a kernel's attribute takes a lock of the whole process
-/// (`ops::collective::wait_unless_captured`), so it must never run behind a kernel this module
-/// already launched: a forward stage calls this before launching anything, the first stage a
-/// device runs sets them all (in the warm-up's rehearsal, whose native launches find their stream
-/// idle), and every later call only reads them (`chain.cu`'s `set_attributes` holds the same
-/// rule).
+/// (`ops::collective::wait_unless_captured`), which a stream capture open meanwhile can deadlock
+/// against, so it must never run behind a kernel this module already launched nor inside a
+/// capture: the plan entry sets them all once per device before any capture of a stage
+/// (`attributes_on_device`), and a forward stage launched after it sets and reads none
+/// (`chain.cu`'s `set_attributes` holds the same rule).
 cudaError_t set_attributes() {
     constexpr int HC_DOWN_32 = int(sizeof(o_proj_fused::Shared<64, 32, 3>));
     constexpr int HC_DOWN_64 = int(sizeof(o_proj_fused::Shared<64, 64, 3>));
@@ -177,6 +179,21 @@ cudaError_t set_attributes() {
     }
     if (cudaError_t status = qsa_first_split_attributes()) return status;
     return qsa_expert_fused_attributes();
+}
+
+/// Sets the unit's attributes on the current device once (`set_attributes`). They are constants
+/// of the kernels, which nothing else in the process changes, so a device whose attributes are
+/// set keeps them. The record is atomic per device: plan entries for different devices run on
+/// different threads at once.
+cudaError_t attributes_on_device() {
+    static std::atomic<bool> set[64]{};
+    int device = 0;
+    if (cudaError_t status = cudaGetDevice(&device)) return status;
+    if (device < 0 || device >= 64) return cudaErrorInvalidDevice;
+    if (set[device].load(std::memory_order_acquire)) return cudaSuccess;
+    if (cudaError_t status = set_attributes()) return status;
+    set[device].store(true, std::memory_order_release);
+    return cudaSuccess;
 }
 
 template<typename T> T* as(void* pointer) { return static_cast<T*>(pointer); }
@@ -727,8 +744,9 @@ int run(Call* call, cudaStream_t stream) {
         return refuse(call, "a step of %lld tokens in %d rows: 1 to 256 tokens, padded to four rows",
             static_cast<long long>(call->tokens), rows);
 
-    // Before this call launches anything, so no attribute is set behind a kernel of its own.
-    CHECKED(set_attributes());
+    // Set by the plan entry before any capture; a stage launched without one sets them here,
+    // before it launches anything, so no attribute is set behind a kernel of its own.
+    CHECKED(attributes_on_device());
 
     switch (call->stage) {
     case HLSE_SPARSE_HYPER_NORM:
@@ -769,4 +787,22 @@ int run(Call* call, cudaStream_t stream) {
 extern "C" int32_t hlse_launch(hlse_sparse_layer_call* call, void* stream) {
     if (call == nullptr) return 1;
     return run(call, static_cast<cudaStream_t>(stream));
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a forward stage's launch does first on
+/// the current device, done before any capture of a launch. It sets the function attributes
+/// every forward stage shares (`attributes_on_device`) and runs nothing on the device
+/// (`plan->runs` stays 0): the all-reduced stages are issued as collectives. A weight repack is
+/// no forward stage and plans nothing.
+extern "C" int32_t hlse_plan(const hlse_sparse_layer_call* call, struct hlse_plan* plan, void* stream) {
+    (void)plan;
+    (void)stream;
+    if (call == nullptr) return 1;
+    if (call->stage < HLSE_SPARSE_HYPER_NORM) return 0;
+
+    // The call structure is the caller's writable one; only its message is written.
+    Call* reported = const_cast<Call*>(call);
+    if (cudaError_t status = attributes_on_device())
+        return refuse(reported, "setting the kernels' attributes: %s", cudaGetErrorString(status));
+    return 0;
 }

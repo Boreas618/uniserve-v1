@@ -36,6 +36,7 @@
 #include <mutex>
 #include <type_traits>
 #include "hlse_pdl.h"
+#include "hlse_plan.h"
 
 #ifdef HLSE_ENGRAM_HASH
 #include "engram_hash.cuh"
@@ -1226,6 +1227,11 @@ int32_t fail(hlse_engram_overlap_call* call, const char* msg) {
   return 1;
 }
 
+// Raises the dynamic shared memory (past 40 KiB) of the kernel instance in slot `kid` on the
+// state's device, once per device and slot. The plan entry reaches it for the slot the call
+// selects before any capture of a launch, so a launch finds the slot raised; a launch without a
+// plan before it raises it here with the thread's capture mode relaxed, so a capture open
+// elsewhere in the process does not refuse the call.
 template <typename KernelFn>
 cudaError_t ensure_smem(DeviceState& state, int kid, KernelFn kernel, size_t smem) {
   if (smem <= 40u * 1024u || state.ready[kid].load(std::memory_order_acquire)) {
@@ -1248,6 +1254,23 @@ cudaError_t ensure_smem(DeviceState& state, int kid, KernelFn kernel, size_t sme
     state.ready[kid].store(true, std::memory_order_release);
   }
   return err;
+}
+
+// Calls `use` with the tile height (`std::integral_constant<int, BM>`) and the per-device slot of
+// the WKV publish instance (op 1) a step of `tokens` rows takes: the one choice the plan entry and
+// the launch share.
+template <typename Visit>
+cudaError_t with_wkv_instance(int64_t tokens, Visit use) {
+  if (tokens <= 8) {
+    return use(std::integral_constant<int, 8>{}, 0);
+  }
+  if (tokens <= 16) {
+    return use(std::integral_constant<int, 16>{}, 1);
+  }
+  if (tokens <= 32) {
+    return use(std::integral_constant<int, 32>{}, 2);
+  }
+  return use(std::integral_constant<int, 64>{}, 3);
 }
 
 template <typename... Args>
@@ -1418,15 +1441,7 @@ extern "C" int32_t hlse_launch(hlse_engram_overlap_call* call, void* raw_stream)
           call->local_ptr, call->region_bytes, call->tokens, start_col, wkv_out, depth, max_rows,
           layer_slot, call->ranks);
     };
-    if (call->tokens <= 8) {
-      err = launch_tc(std::integral_constant<int, 8>{}, 0);
-    } else if (call->tokens <= 16) {
-      err = launch_tc(std::integral_constant<int, 16>{}, 1);
-    } else if (call->tokens <= 32) {
-      err = launch_tc(std::integral_constant<int, 32>{}, 2);
-    } else {
-      err = launch_tc(std::integral_constant<int, 64>{}, 3);
-    }
+    err = with_wkv_instance(call->tokens, launch_tc);
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
   }
 
@@ -1491,4 +1506,32 @@ extern "C" int32_t hlse_launch(hlse_engram_overlap_call* call, void* raw_stream)
   }
 
   return fail(call, "engram_overlap_sm100: op must be 0, 1, 2, or 3");
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch of the call does first on the
+/// current device, done before any capture of a launch. Only the WKV publish (op 1) has such work:
+/// the dynamic shared memory of the instance a step of the call's rows takes, raised once per
+/// device (`with_wkv_instance`, `ensure_smem`). The publishes are issued as collectives of the
+/// tensor axis, so the entry runs nothing on the device (`plan->runs` stays 0).
+extern "C" int32_t hlse_plan(const hlse_engram_overlap_call* call, struct hlse_plan* plan, void* raw_stream) {
+  (void)plan;
+  (void)raw_stream;
+  if (call == nullptr) {
+    return 1;
+  }
+  if (call->op != 1 || call->tokens <= 0) {
+    return 0;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_engram_overlap_call*>(call);
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+    return fail(reported, "engram_overlap_sm100: invalid CUDA device");
+  }
+  DeviceState& state = device_state(device);
+  const cudaError_t err = with_wkv_instance(call->tokens, [&](auto bm_tag, int kid) {
+    constexpr int BM = decltype(bm_tag)::value;
+    return ensure_smem(state, kid, engram_wkv_publish_tcgen05_sm100<BM>, tcgen05_wkv_smem_bytes<BM>());
+  });
+  return (err == cudaSuccess) ? 0 : fail(reported, cudaGetErrorString(err));
 }

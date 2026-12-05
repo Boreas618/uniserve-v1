@@ -42,7 +42,7 @@ pub(crate) struct ModelRunner {
     /// slots whatever its buckets hold (`Capacity::holds`).
     pub(super) buckets: Buckets,
     /// The widest buckets the deployment's options allow ([`widest_buckets`]): what the runner's
-    /// region and its standing rehearsal region are sized for at the start, so that a generation
+    /// region and its standing planning region are sized for at the start, so that a generation
     /// of other buckets within those options computes in the region it serves in.
     pub(super) widest: Buckets,
     /// This rank's ordinal among the deployment's ranks (every worker group's, in the order the

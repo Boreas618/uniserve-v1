@@ -237,8 +237,8 @@ fn pack_wkv_publish_args<'a>(a: EngramWkvPublishArgs<'a>) -> Vec<Arg<'a>> {
 /// The publish writes this rank's quarter, tagged with this rank's mailbox epoch, into every
 /// rank's mailbox, where their [`launch_engram_collect_gate`] waits for it: it is started as a
 /// collective of the tensor axis ([`collective::start`]), so it runs exactly where the collect
-/// runs. A rehearsal skips both; a publish it ran would leave its quarter under a tag a later
-/// collect of the same epoch accepts.
+/// runs: in forwards every rank runs. A publish run where the collect is not would leave its
+/// quarter under a tag a later collect of the same epoch accepts.
 pub fn start_engram_wkv_publish<'a>(a: EngramWkvPublishArgs<'a>) -> Result<Started<'a>> {
     let module = compute::module(ENGRAM_OVERLAP_SM100, &[])?;
     let args = pack_wkv_publish_args(a);
@@ -314,9 +314,9 @@ pub fn launch_engram_publish_bf16(
 ///
 /// The collect waits on its device for every rank's publish of the same epoch, so it is launched
 /// as a collective of the tensor axis ([`collective::launch`]): an eager forward meets the other
-/// ranks on the host before it and waits for it after, and a rehearsal, whose ranks are not in
-/// step and meet no other rank, skips it (its output then reads as the rehearsal memory's zeros).
-/// The epoch it advances therefore moves only in forwards every rank runs.
+/// ranks on the host before it and waits for it after, and a meta or planning forward, which
+/// meets no other rank, issues it nothing. The epoch it advances therefore moves only in
+/// forwards every rank runs.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_engram_collect_gate(
     h: &Tensor,

@@ -1559,7 +1559,7 @@ pub const BRANCH_STREAMS: usize = 4;
 /// where it is finished, through an empty node ([`platform::join`]) so that the kernel the stream
 /// captures next keeps its programmatic dependent launch on the stream's own predecessor; outside
 /// one they order the streams on the device. The branch is the context's alone: a context beside
-/// it or a rehearsal of it makes its own, so two forwards computing at once never share one.
+/// it makes its own, so two forwards computing at once never share one.
 pub(crate) struct Branch {
     sides: Vec<Stream>,
     fork: Event,

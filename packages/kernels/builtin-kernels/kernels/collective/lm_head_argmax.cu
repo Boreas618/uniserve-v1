@@ -36,6 +36,7 @@
 #include <exception>
 
 #include "lm_head_argmax.h"
+#include "hlse_plan.h"
 #include "hlse_pdl.h"
 
 namespace {
@@ -628,45 +629,68 @@ int refuse(hlse_lm_head_argmax_call* call, const char* message) {
   return 1;
 }
 
-// The device's multiprocessor count, read once; `0` when it cannot be read, which the launch
-// refuses: the grid is sized to keep every CTA co-resident, which only the device's own count
-// guarantees.
+// The current device's multiprocessor count, read once per device; `0` when it cannot be read,
+// which the launch refuses: the grid is sized to keep every CTA co-resident, which only the
+// device's own count guarantees. The plan entry fills it before any capture of a launch.
 int cached_sm_count() {
-  static std::atomic<int> cached{0};
-  int count = cached.load(std::memory_order_relaxed);
+  static std::atomic<int> counts[64]{};
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+    return 0;
+  }
+  int count = counts[device].load(std::memory_order_relaxed);
   if (count > 0) {
     return count;
   }
-  int dev = 0;
-  if (cudaGetDevice(&dev) == cudaSuccess &&
-      cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-      count > 0) {
-    cached.store(count, std::memory_order_relaxed);
-    return count;
+  if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+      count <= 0) {
+    return 0;
   }
-  return 0;
+  counts[device].store(count, std::memory_order_relaxed);
+  return count;
 }
 
-// The grid of a cooperative launch of `kernel` over `valid_cols` columns: as many CTAs as its
-// tiles need, at most as many as the device holds resident at once (its multiprocessors times
-// the kernel's occupancy), which a cooperative launch requires. `0` when the multiprocessor
-// count or the occupancy cannot be read, which the caller refuses.
-template <typename KernelFn>
-int cooperative_local_grid(KernelFn kernel, int valid_cols) {
+// The CTAs of the single-rank kernel the current device holds resident at once: its
+// multiprocessors times the kernel's occupancy at `kLocalThreads` threads, at most
+// `kMaxLocalCtas`, which bounds a cooperative launch. A pure function of the kernel and the
+// device, read once per device (the plan entry reads it before any capture of a launch); `0`
+// when the multiprocessor count or the occupancy cannot be read, which the caller refuses.
+int resident_local_ctas() {
+  static std::atomic<int> counts[64]{};
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+    return 0;
+  }
+  int cached = counts[device].load(std::memory_order_relaxed);
+  if (cached > 0) {
+    return cached;
+  }
   const int sms = cached_sm_count();
   int blocks_per_sm = 0;
   if (sms <= 0 ||
-      cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, kLocalThreads, 0) !=
-          cudaSuccess ||
+      cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+          &blocks_per_sm, hlse_lm_head_argmax_local_kernel, kLocalThreads, 0) != cudaSuccess ||
       blocks_per_sm < 1) {
+    return 0;
+  }
+  cached = sms * blocks_per_sm;
+  if (cached > kMaxLocalCtas) {
+    cached = kMaxLocalCtas;
+  }
+  counts[device].store(cached, std::memory_order_relaxed);
+  return cached;
+}
+
+// The grid of the cooperative single-rank launch over `valid_cols` columns: as many CTAs as its
+// tiles need, at most as many as the device holds resident at once (`resident_local_ctas`), which
+// a cooperative launch requires. `0` when the resident CTAs cannot be read.
+int cooperative_local_grid(int valid_cols) {
+  const int cap = resident_local_ctas();
+  if (cap <= 0) {
     return 0;
   }
   const int total_tiles = (valid_cols + 15) >> 4;
   const int needed = (total_tiles + kLocalWarps - 1) / kLocalWarps;
-  int cap = sms * blocks_per_sm;
-  if (cap > kMaxLocalCtas) {
-    cap = kMaxLocalCtas;
-  }
   const int grid = (needed < cap) ? needed : cap;
   return (grid > 0) ? grid : 1;
 }
@@ -777,8 +801,7 @@ int launch_impl(hlse_lm_head_argmax_call* call, void* stream) {
     if (call->cta_keys == nullptr) {
       return refuse(call, "lm_head_argmax requires cta_keys for single-rank launch");
     }
-    const int grid = cooperative_local_grid(
-        hlse_lm_head_argmax_local_kernel, static_cast<int>(call->valid_cols));
+    const int grid = cooperative_local_grid(static_cast<int>(call->valid_cols));
     if (grid <= 0) {
       return refuse(call,
                     "lm_head_argmax cannot read the device's multiprocessor count or the local "
@@ -829,4 +852,26 @@ extern "C" int hlse_launch(hlse_lm_head_argmax_call* call, void* stream) {
   } catch (...) {
     return refuse(call, "lm_head_argmax threw an unknown exception");
   }
+}
+
+/// The module's plan entry (`hlse_plan.h`): the host work a launch does first on the current
+/// device, done before any capture of a launch. A single-rank call's launch sizes its cooperative
+/// grid by the device's resident CTAs of the local kernel, which the entry reads into their
+/// per-device cache. A multi-rank call is issued as a collective and its launch does no host work
+/// of its own. The entry runs nothing on the device either way (`plan->runs` stays 0).
+extern "C" int hlse_plan(
+    const hlse_lm_head_argmax_call* call, struct hlse_plan* plan, void* stream) {
+  (void)plan;
+  (void)stream;
+  if (call == nullptr) {
+    return 1;
+  }
+  // The call structure is the caller's writable one; only its message is written.
+  auto* reported = const_cast<hlse_lm_head_argmax_call*>(call);
+  if (call->ranks == 1 && resident_local_ctas() <= 0) {
+    return refuse(reported,
+                  "lm_head_argmax cannot read the device's multiprocessor count or the local "
+                  "kernel's occupancy");
+  }
+  return 0;
 }

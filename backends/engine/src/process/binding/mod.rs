@@ -265,8 +265,8 @@ pub(crate) struct Rank {
     /// instantiates every graph a second time and releases the copies, whose memory the driver
     /// keeps for later instantiations (`Graphs::instantiate`): the measurement of the process
     /// counts it, so the KV cache never grows into it and an update finds it without giving
-    /// back a segment ([`WeightBinding::update_rooms`]). The room's other part, the rehearsal region, is
-    /// device memory the process holds from the worker's start (`Graphs::rehearsal`), which the
+    /// back a segment ([`WeightBinding::update_rooms`]). The room's other part, the planning region, is
+    /// device memory the process holds from the worker's start (`Graphs::planning`), which the
     /// measurement counts too.
     pub update_reserve: u64,
     /// The growth part of the rank's standing update room: the device bytes a generation
@@ -1158,7 +1158,7 @@ impl WeightBinding {
             .collect();
         for (rank, reservation) in self.ranks.iter().zip(&reservations) {
             let rank = lock(rank);
-            // The process's figure counts the rank's standing update room: its rehearsal region
+            // The process's figure counts the rank's standing update room: its planning region
             // as device memory the process holds, its graphs part as `update_reserve`, which the
             // driver holds, and its growth part, which the reservation adds.
             tracing::info!(

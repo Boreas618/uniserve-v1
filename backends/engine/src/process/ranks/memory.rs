@@ -34,9 +34,7 @@ use crate::memory::client::{StorageClient, quota_limit};
 use crate::memory::context::ContextLayout;
 use crate::memory::division;
 use crate::memory::pool::segments::{self, PlaneSegment};
-use crate::memory::pool::{
-    ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig, StepCounts,
-};
+use crate::memory::pool::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig, StepCounts};
 use crate::memory::room;
 use crate::parallel::HostGroup;
 use crate::runner::step::{StepConfig, StepRunner};
