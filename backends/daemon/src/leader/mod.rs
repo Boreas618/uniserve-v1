@@ -46,7 +46,7 @@ use proto::request::Request;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use self::migration::RequestEvents;
+use self::migration::{Continuity, RequestEvents};
 use self::prepare::{Checkpoints, epoch_hosts, epoch_launches, installed_media, prepare_engine};
 use self::replicas::Replicas;
 use crate::config::{Config, ModelKind, Stated};
@@ -713,13 +713,15 @@ impl Leader {
         self.submit_routed(request, None, None).await
     }
 
-    /// Takes over an in-flight engine request stream adopted across a daemon `exec` on `replica`.
+    /// Takes over an in-flight engine request stream adopted across a daemon `exec` on `replica`,
+    /// with what the request's events carried across it (`continuity`).
     pub(crate) fn take_over(
         &self,
         replica: usize,
         engine_request: proto::request::RequestId,
         consumed: u64,
         record: Option<Request>,
+        continuity: &Continuity,
     ) -> Result<RequestEvents, SubmitError> {
         let replicas = self.replicas();
         let target = replicas
@@ -728,7 +730,7 @@ impl Leader {
             .ok_or_else(|| {
                 SubmitError::Unavailable("no replica available for takeover".to_owned())
             })?;
-        target.take_over(engine_request, consumed, record)
+        target.take_over(engine_request, consumed, record, continuity)
     }
 
     /// The spans every process of the deployment keeps in its rings within `span_window`.

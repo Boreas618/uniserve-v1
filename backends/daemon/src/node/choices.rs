@@ -15,7 +15,7 @@ use std::task::{Context, Poll};
 use proto::request::Event;
 use serde::{Deserialize, Serialize};
 
-use crate::leader::migration::{RequestEvents, Step};
+use crate::leader::migration::{Continuity, RequestEvents, Step};
 use crate::observation::record;
 
 /// The engine streams of one response, in choice order.
@@ -45,6 +45,9 @@ pub(crate) struct ChoiceHandoff {
     pub(crate) consumed: u64,
     pub(crate) record: Option<Vec<u8>>,
     pub(crate) ended: bool,
+    /// What the choice's events carry across the exec beside its stream and record.
+    #[serde(default)]
+    pub(crate) continuity: Continuity,
 }
 
 impl Choices {
@@ -69,7 +72,8 @@ impl Choices {
     /// The next event of any open choice, with the choice's index; `None` once every choice
     /// ended. A choice whose event is terminal ends with it.
     ///
-    /// Waiting is cancel-safe but for a migration in progress, as `RequestEvents::recv` is.
+    /// Waiting is cancel-safe, as `RequestEvents::recv` is: a migration in progress stays pending
+    /// and the next call carries it out.
     pub(crate) async fn recv(&mut self) -> Option<(u32, Event)> {
         loop {
             let (index, step) = std::future::poll_fn(|cx| self.poll_step(cx)).await?;
@@ -126,14 +130,7 @@ impl Choices {
             .choices
             .iter_mut()
             .map(|choice| {
-                let Some(events) = choice.events.as_mut() else {
-                    return ChoiceHandoff {
-                        replica: choice.replica,
-                        ended: true,
-                        ..ChoiceHandoff::default()
-                    };
-                };
-                let Some(engine_request) = events.engine_request_id() else {
+                let Some(handed) = choice.events.as_mut().and_then(RequestEvents::hand_over) else {
                     return ChoiceHandoff {
                         replica: choice.replica,
                         ended: true,
@@ -144,16 +141,14 @@ impl Choices {
                 if let Some(request) = &mut choice.request {
                     request.hand_over();
                 }
-                let (consumed, _) = events.progress();
-                let handoff = ChoiceHandoff {
+                ChoiceHandoff {
                     replica: choice.replica,
-                    engine_request: engine_request.0,
-                    consumed,
-                    record: events.record(),
+                    engine_request: handed.engine_request.map_or(0, |id| id.0),
+                    consumed: handed.consumed,
+                    record: handed.record,
                     ended: false,
-                };
-                events.hand_over();
-                handoff
+                    continuity: handed.continuity,
+                }
             })
             .collect();
         open.then_some(handoffs)

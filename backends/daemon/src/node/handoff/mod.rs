@@ -139,6 +139,10 @@ pub(crate) struct StreamHandoff {
     pub(crate) engine_request: u64,
     pub(crate) consumed: u64,
     pub(crate) record: Option<Vec<u8>>,
+    /// What the stream's events carry across the exec beside the stream and the record, for a
+    /// response of one choice.
+    #[serde(default)]
+    pub(crate) continuity: crate::leader::migration::Continuity,
     pub(crate) session: Vec<u8>,
     pub(crate) streamed: bool,
     pub(crate) return_logprobs: bool,

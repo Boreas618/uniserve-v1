@@ -17,7 +17,7 @@ use proto::request::{Request, wire};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
-use super::migration::{Migrator, Next, RequestEvents, Router};
+use super::migration::{Continuity, Migrator, Next, RequestEvents, Router};
 use super::prepare::stats_sink;
 use super::standby::{Action, MainProcess, StandbyOptions, StandbyRoom, Standbys, Storage, rooms};
 use crate::config::Config;
@@ -553,18 +553,27 @@ impl Replica {
         self.migrator.submit(request, scheduler, handoff).await
     }
 
-    /// Takes over an in-flight engine request stream adopted across a daemon `exec`.
+    /// Takes over an in-flight engine request stream adopted across a daemon `exec`, or, for a
+    /// request handed over with its migration pending (`continuity`), no stream: the engine
+    /// ended that request, and its continuation is submitted from the record.
     pub(super) fn take_over(
         &self,
         engine_request: proto::request::RequestId,
         consumed: u64,
         record: Option<Request>,
+        continuity: &Continuity,
     ) -> Result<RequestEvents, SubmitError> {
-        let client = self.hold.client().ok_or_else(|| {
-            SubmitError::Unavailable("adopted replica has no engine client".to_owned())
-        })?;
-        let stream = client.take_over(engine_request, consumed)?;
-        Ok(self.migrator.take_over(stream, consumed, record))
+        let stream = match continuity.migratable {
+            Some(_) => None,
+            None => {
+                let client = self.hold.client().ok_or_else(|| {
+                    SubmitError::Unavailable("adopted replica has no engine client".to_owned())
+                })?;
+                Some(client.take_over(engine_request, consumed)?)
+            }
+        };
+        self.migrator
+            .take_over(stream, consumed, record, continuity)
     }
 
     /// Collects scheduler routing slots `(scheduler_index, slot)` from this replica.
