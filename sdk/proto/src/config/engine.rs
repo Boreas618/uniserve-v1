@@ -982,7 +982,11 @@ pub struct EngineArgs {
 #[serde(deny_unknown_fields)]
 pub struct Describing {
     pub launch: EngineArgs,
-    pub socket: String,
+    /// The socket of the deployment's Storage Server on the host; none when no Storage Server
+    /// serves there. A node's server starts at its first claim, so a host none of whose engines
+    /// claimed (one the target joins) retains no weights, and every placement of its ranks finds
+    /// none on its GPUs.
+    pub socket: Option<String>,
 }
 
 /// What the `engine` command's describe mode writes on its standard output: what placing each of
