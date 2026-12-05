@@ -13,8 +13,9 @@ parts=${*:-design hazards witnesses liveness verus trace bidirectional rust-haza
 mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
-safety="R1 R2 R3 R4"
-
+# Each hazard: configuration, hazard switched on, its target properties (one of which TLC must
+# report violated). The run checks those properties alone, invariants and action properties alike,
+# so another property failing first neither hides nor stands in for the target.
 hazards="
 MC_Handles NoEndCallClean R1
 MC_Handles DeriveOwned R1
@@ -43,7 +44,7 @@ for part in $parts; do
             wait ;;
         hazards)
             while read -r config hazard expected; do
-                [ -n "$config" ] && TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard ONLY="$safety" \
+                [ -n "$config" ] && TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard ONLY="${expected//|/ }" \
                     tlc_expect "$results" "$config $hazard" "$config" "$expected" &
             done <<< "$hazards"
             wait ;;
