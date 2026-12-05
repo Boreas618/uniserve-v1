@@ -383,7 +383,8 @@ pub enum Stats {
     /// refused since its previous report.
     RoutingRefusals(u64),
     /// What each checker of the device interface the main process runs checked and refused
-    /// since its previous report (`worker_config.device_check`).
+    /// since the process started: the region permission map always, the device ledger with
+    /// `worker_config.device_check`.
     Conformance {
         /// The epoch the engine serves.
         epoch: u64,

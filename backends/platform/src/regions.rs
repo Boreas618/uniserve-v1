@@ -8,7 +8,7 @@
 //! the device ran was observed, [`Quiet`]). An owner calls the driver only after a grant; a
 //! refused operation leaves the region as it is, mapped, so a refusal leaks memory and never
 //! releases it early. Each refusal is counted and its first ones kept: the process reports them
-//! as the `permission_map` checker of its device interface ([`take_conformance`]), and a live gate
+//! as the `permission_map` checker of its device interface ([`conformance`]), and a live gate
 //! fails on any.
 //!
 //! The map is always on: it takes one step per mapping, retirement, unmap and remap, and none per
@@ -34,8 +34,6 @@ struct Permissions {
     refusals: u64,
     /// The first refused operations, each as `(operation, rule, input)`.
     kept: Vec<(&'static str, String, String)>,
-    /// What [`take_conformance`] stated last: inputs, refusals, kept refusals.
-    taken: (u64, u64, usize),
 }
 
 static PERMISSIONS: Mutex<Option<Permissions>> = Mutex::new(None);
@@ -242,26 +240,18 @@ impl Region {
     }
 }
 
-/// What the permission maps took and refused since the previous call, as the `permission_map`
+/// What the permission maps took and refused since the process started, as the `permission_map`
 /// checker of the process's device interface: the operations taken, those refused, and the
-/// refused ones kept that were not stated before, each as `(operation, rule, input)`.
-pub(crate) fn take_conformance() -> (u64, u64, Vec<(&'static str, String, String)>) {
-    let mut held = lock(&PERMISSIONS);
-    let permissions = held.get_or_insert_with(Permissions::default);
-    let (inputs, refusals, kept) = permissions.taken;
-
-    let refused = permissions.kept.get(kept..).unwrap_or_default().to_vec();
-    let stated = (
-        permissions.inputs.saturating_sub(inputs),
-        permissions.refusals.saturating_sub(refusals),
-        refused,
-    );
-    permissions.taken = (
-        permissions.inputs,
-        permissions.refusals,
-        permissions.kept.len(),
-    );
-    stated
+/// refused ones kept, each as `(operation, rule, input)`.
+pub(crate) fn conformance() -> (u64, u64, Vec<(&'static str, String, String)>) {
+    let held = lock(&PERMISSIONS);
+    held.as_ref().map_or((0, 0, Vec::new()), |permissions| {
+        (
+            permissions.inputs,
+            permissions.refusals,
+            permissions.kept.clone(),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -294,7 +284,7 @@ mod tests {
             .release_owned()
             .unwrap();
 
-        let (inputs, refusals, refused) = take_conformance();
+        let (inputs, refusals, refused) = conformance();
         assert!(inputs >= 8);
         assert!(refusals >= 2);
         assert!(

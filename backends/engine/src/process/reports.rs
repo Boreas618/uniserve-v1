@@ -141,10 +141,10 @@ impl MainProcess {
     /// `hlse_weights_checkpoint_bytes` and `hlse_weights_derived_bytes`; and the routing
     /// answers of the deployment's schedule the interface refused since the previous metrics,
     /// which the daemon counts into `hlse_schedule_refusals_total`; and what each checker of the
-    /// device interface the process runs (`worker_config.device_check`) checked and refused since
-    /// the previous metrics (`platform::trace::take_conformance`), which the daemon records as
-    /// `hlse_conformance_inputs_total`, `hlse_conformance_refusals_total` and a `conformance` log
-    /// event per refused operation kept.
+    /// device interface the process runs checked and refused since it started
+    /// (`platform::trace::conformance`), which the daemon records per epoch as
+    /// `hlse_conformance_inputs`, `hlse_conformance_refusals` and a `conformance` log event per
+    /// refused operation kept.
     pub(super) fn metrics(&mut self) {
         let Some(engine) = self.engine.as_ref() else {
             return;
@@ -160,7 +160,7 @@ impl MainProcess {
         self.metrics.memory = engine.binding.memory();
         self.metrics.weights = engine.binding.weights();
         self.metrics.schedule_refusals = service::lock(&self.router).take_refusals();
-        self.metrics.conformance = platform::trace::take_conformance()
+        self.metrics.conformance = platform::trace::conformance()
             .into_iter()
             .map(|checked| wire::Conformance {
                 checker: checked.checker.to_owned(),

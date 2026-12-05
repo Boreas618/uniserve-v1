@@ -34,6 +34,9 @@ struct Reported {
     names: std::collections::BTreeSet<String>,
     replicas: std::collections::BTreeSet<String>,
     last: Option<SystemTime>,
+    /// How many of each checker's kept refusals this target appended as events, by epoch and
+    /// checker: an engine states every kept refusal in each report ([`Recorder::conformance`]).
+    stated: std::collections::BTreeMap<(u64, String), usize>,
 }
 
 struct Shared {
@@ -638,12 +641,19 @@ impl Recorder {
     }
 
     /// Records what each checker of the device interface engine `replica`'s main process runs
-    /// (`worker_config.device_check`) found in an interval: the operations it checked into
-    /// `hlse_conformance_inputs_total` and those it refused into
-    /// `hlse_conformance_refusals_total`, labelled by replica, epoch and checker (both written
-    /// every interval, so an active checker's refusal series stands at zero), and each refused
-    /// operation it kept as a `log` event of source `conformance` naming the operation, the rule
-    /// it broke and the operation's fields.
+    /// found since the process started, the epoch's record of it: the operations it checked as
+    /// the gauge `hlse_conformance_inputs` and those it refused as `hlse_conformance_refusals`,
+    /// labelled by replica, epoch and checker, and each refused operation it kept as a `log`
+    /// event of source `conformance` naming the operation, the rule it broke and the operation's
+    /// fields.
+    ///
+    /// An engine states its checkers' whole record in every report, once a `report_period`, so
+    /// both gauges are written in every report, at zero as well, and stand at the record's totals
+    /// while the engine serves: a gate reads the newest reading, whatever the store kept before
+    /// it, and a daemon's next image, whose store starts empty, holds the record again after the
+    /// engine's next report. Each kept refusal is appended once per target: this target notes how
+    /// many of a checker's it appended, and a target of the next image appends them again into its
+    /// own store.
     ///
     /// The `epoch` label tells an update's target engines apart from the engines they replace,
     /// which report under the same replica and, until the update commits, the same revision.
@@ -656,19 +666,32 @@ impl Recorder {
                 ("checker".to_owned(), checker.checker.clone()),
             ]
             .into();
-            self.add(
-                "hlse_conformance_inputs_total",
+            self.set(
+                "hlse_conformance_inputs",
                 &labels,
                 revision,
                 checker.inputs as f64,
             );
-            self.add(
-                "hlse_conformance_refusals_total",
+            self.set(
+                "hlse_conformance_refusals",
                 &labels,
                 revision,
                 checker.refusals as f64,
             );
-            for refused in &checker.refused {
+
+            // The refusals kept that this target has not appended yet; the deployment's own
+            // writer, which no engine reports through, notes none.
+            let stated = self.reported.as_ref().map_or(0, |reported| {
+                let mut reported = service::lock(reported);
+                let stated = reported
+                    .stated
+                    .entry((epoch, checker.checker.clone()))
+                    .or_default();
+                let before = *stated;
+                *stated = checker.refused.len().max(before);
+                before
+            });
+            for refused in checker.refused.iter().skip(stated) {
                 let mut labels = labels.clone();
                 labels.insert("source".to_owned(), "conformance".to_owned());
                 let fields: Fields = [
@@ -1151,49 +1174,78 @@ mod tests {
         assert_eq!(moved, None);
     }
 
-    /// A checker's reports become counters of the operations it checked and refused, labelled
-    /// by replica, epoch and checker, and each refusal it kept becomes a `log` event of source
-    /// `conformance` that names the operation, the rule and the operation's fields.
+    /// A checker's reports, each stating its record since the engine process started, become
+    /// gauges of the operations it checked and refused, labelled by replica, epoch and checker,
+    /// written at zero as well; each refusal it kept becomes one `log` event of source
+    /// `conformance` naming the operation, the rule and the operation's fields, however many
+    /// reports state it; and a target of a daemon's next image, whose store starts empty, holds
+    /// the whole record after the engine's next report.
     #[test]
-    fn conformance_reports_become_counters_and_refusal_events() {
+    fn conformance_reports_become_the_epochs_record_and_refusal_events() {
         use proto::request::wire::ConformanceRefusal;
 
-        let recorder = recorder();
         let report = |inputs, refused: Vec<ConformanceRefusal>| Conformance {
             checker: "device_model".to_owned(),
             inputs,
             refusals: refused.len() as u64,
             refused,
         };
-        recorder.conformance(1, 4, &[report(40, Vec::new())]);
         let unmap = ConformanceRefusal {
             operation: "unmap".to_owned(),
             rule: "Leased".to_owned(),
             input: "unmap range=addr:0x60000000".to_owned(),
         };
-        recorder.conformance(1, 4, &[report(2, vec![unmap])]);
-
-        let stats = recorder.store().stats();
-        let span = Duration::from_secs(60);
-        let total = |name| {
-            stats
+        let reading = |recorder: &Recorder, name| {
+            recorder
+                .store()
+                .stats()
                 .series(name)
                 .label("replica", "1")
                 .label("epoch", "4")
                 .label("checker", "device_model")
                 .revision(7)
-                .window(span)
-                .sum()
+                .window(Duration::from_secs(60))
+                .max()
         };
-        assert_eq!(total("hlse_conformance_inputs_total"), Some(42.0));
-        assert_eq!(total("hlse_conformance_refusals_total"), Some(1.0));
+        let refusals = |recorder: &Recorder| {
+            recorder
+                .store()
+                .events()
+                .kind(Kind::Log)
+                .window(Duration::from_secs(60))
+                .into_iter()
+                .filter(|event| {
+                    event
+                        .labels
+                        .get("source")
+                        .is_some_and(|source| source == "conformance")
+                })
+                .collect::<Vec<_>>()
+        };
 
-        let events = recorder.store().events().kind(Kind::Log);
-        let refusal = events.last().unwrap();
-        assert_eq!(refusal.labels["source"], "conformance");
-        assert_eq!(refusal.labels["epoch"], "4");
-        assert_eq!(refusal.fields["rule"], "Leased");
-        assert_eq!(refusal.fields["input"], "unmap range=addr:0x60000000");
+        // A checker that refused nothing stands at zero refusals.
+        let target = recorder().target();
+        target.conformance(1, 4, &[report(40, Vec::new())]);
+        assert_eq!(reading(&target, "hlse_conformance_inputs"), Some(40.0));
+        assert_eq!(reading(&target, "hlse_conformance_refusals"), Some(0.0));
+
+        // Two reports state the same kept refusal; it is one event.
+        target.conformance(1, 4, &[report(42, vec![unmap.clone()])]);
+        target.conformance(1, 4, &[report(45, vec![unmap.clone()])]);
+        assert_eq!(reading(&target, "hlse_conformance_inputs"), Some(45.0));
+        assert_eq!(reading(&target, "hlse_conformance_refusals"), Some(1.0));
+        let events = refusals(&target);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].labels["epoch"], "4");
+        assert_eq!(events[0].fields["rule"], "Leased");
+        assert_eq!(events[0].fields["input"], "unmap range=addr:0x60000000");
+
+        // The next image's store starts empty; the engine's next report restores the record.
+        let next = recorder().target();
+        next.conformance(1, 4, &[report(47, vec![unmap])]);
+        assert_eq!(reading(&next, "hlse_conformance_inputs"), Some(47.0));
+        assert_eq!(reading(&next, "hlse_conformance_refusals"), Some(1.0));
+        assert_eq!(refusals(&next).len(), 1);
     }
 
     /// vLLM's queue gauges read the scheduler as its last report states it: a report of an idle
