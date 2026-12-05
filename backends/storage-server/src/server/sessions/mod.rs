@@ -140,6 +140,8 @@ pub(crate) struct Calibration<'a> {
     pub(crate) links: &'a [storage::protocol::LinkBandwidth],
     pub(crate) ends: &'a [storage::protocol::EndBandwidth],
     pub(crate) reads: &'a [storage::protocol::ReadBandwidth],
+    pub(crate) pools: &'a [storage::protocol::PoolBandwidth],
+    pub(crate) rows: &'a [storage::protocol::RowBandwidth],
     pub(crate) task_ns: u64,
 }
 

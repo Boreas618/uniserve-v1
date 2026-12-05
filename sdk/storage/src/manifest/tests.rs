@@ -3391,6 +3391,8 @@ fn kv_request(from: (u64, u64, bool), to: (u64, u64, bool)) -> Request {
         links: links(gpus),
         task_ns: 0,
         ends: Vec::new(),
+        pools: Vec::new(),
+        rows: Vec::new(),
     }
 }
 
@@ -3638,7 +3640,7 @@ fn paged_copies_bind_to_each_page_s_address() {
             memory.contains_key(key).then_some(*key)
         };
         for span in manifest.bind(&request, &request.source).spans() {
-            let span = span.unwrap();
+            let (_, span) = span.unwrap();
             for row in 0..span.rows {
                 let from = (span.source_offset + row * span.source_pitch) as usize;
                 let into = (span.destination_offset + row * span.destination_pitch) as usize;

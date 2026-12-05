@@ -1196,13 +1196,25 @@ impl Arena {
         }
     }
 
-    /// The view of the region's memory alone, without the step pages after it: what an appended
-    /// class's blocks are lent ([`super::Blocks`]). A page table names pages of the region only,
-    /// so its page indices, and the per-page state indexed by them, end with the region, whose
-    /// size every epoch that maps the region shares.
+    /// The byte span an appended class's page tables and per-page state address:
+    /// `[0, step_va_start())` in `"off"` (single region) and `"always"` (immutable + guard +
+    /// mutable regions), excluding step pages so epochs with different step widths share one
+    /// per-page shape; in `"trial"` mode, through the reserved evacuation spare (`bytes()`) so
+    /// static CUDA graphs need no recapture during evacuation.
+    pub(crate) fn appended_bytes(&self) -> u64 {
+        if self.trial_spare_reserved > 0 {
+            self.bytes()
+        } else {
+            self.step_va_start()
+        }
+    }
+
+    /// The view of the byte span an appended class's page tables address
+    /// ([`Self::appended_bytes`]), which each appended class's blocks are lent
+    /// ([`super::Blocks`]).
     pub(crate) fn region_view(&self) -> View {
         View {
-            bytes: self.region_bytes(),
+            bytes: self.appended_bytes(),
             ..self.view()
         }
     }
