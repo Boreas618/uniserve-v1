@@ -56,24 +56,6 @@ LEMMA MaxNatProp ==
     BY <1>3, <1>4
   <1> QED BY <1>5 DEF Max
 
-LEMMA SmallestBatchProp ==
-  ASSUME NEW B \in Nat, NEW S, S # {},
-         \A b \in S : b.n \in 1..B
-  PROVE  LET b == CHOOSE x \in S : \A y \in S : x.n <= y.n
-         IN  b \in S /\ \A y \in S : b.n <= y.n
-  <1> DEFINE N == {x.n : x \in S}
-  <1>1. N \subseteq Nat /\ N # {}
-    BY S # {}
-  <1>2. Min(N) \in N /\ \A k \in N : Min(N) <= k
-    BY <1>1, MinNatProp
-  <1>3. PICK b0 \in S : b0.n = Min(N)
-    BY <1>2
-  <1>4. \A y \in S : b0.n <= y.n
-    BY <1>2, <1>3
-  <1>5. \E x \in S : \A y \in S : x.n <= y.n
-    BY <1>3, <1>4
-  <1> QED BY <1>5
-
 -----------------------------------------------------------------------------
 (* Initiation and Safety from ExecIndInv.                                  *)
 
@@ -1190,44 +1172,46 @@ LEMMA StepRank ==
     <2> QED BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6 DEF ExecIndInv
   <1> QED BY <1>1, <1>2, <1>3, <1>0 DEF AllJobs
 
+(* A batch that ends in any order keeps the order: the rank states d at or *)
+(* above what it stated before and below every batch still open.          *)
 LEMMA StepDeviceEnd ==
-  ASSUME ExecIndInv, NEW r \in Ranks, DeviceEnd(r)
+  ASSUME ExecIndInv, NEW r \in Ranks, NEW b \in running[r], NEW d \in 0..MaxBatch,
+         DeviceEnd(r, b, d)
   PROVE  ExecIndInv'
-  <1> USE ExecAssumptions DEF Design, Sizes, DeviceEnd
-  <1> DEFINE b == CHOOSE x \in running[r] : \A y \in running[r] : x.n <= y.n
+  <1> USE ExecAssumptions DEF Design, Sizes
   <1>0. /\ DOMAIN running = Ranks /\ running = [rx \in Ranks |-> running[rx]]
         /\ done \in [Ranks -> 0..nbatch] /\ launched \in [Ranks -> 0..nbatch]
         /\ ended \in [Ranks -> 0..nbatch] /\ nbatch \in Nat
-        /\ \A bx \in running[r] : bx.n \in 1..nbatch
     BY DEF ExecIndInv, ExecTypeInv
-  <1>a. b \in running[r] /\ \A y \in running[r] : b.n <= y.n
-    BY <1>0, SmallestBatchProp
-  <1>b. b.n \in 1..launched[r] /\ b.n \in 0..nbatch /\ b.n > done[r]
-    BY <1>a, <1>0 DEF ExecIndInv, ExecTypeInv, BatchOrderInv
   <1>c. /\ running' = [running EXCEPT ![r] = running[r] \ {b}]
-        /\ done' = [done EXCEPT ![r] = b.n]
-    BY <1>0
+        /\ done' = [done EXCEPT ![r] = d]
+        /\ d \in done[r]..launched[r]
+        /\ \A y \in running'[r] : y.n > d
+        /\ UNCHANGED <<free, owner, pending, jobs, nbatch, at, tbl, launched, ended, stamps,
+                       releasing, sent, word>>
+    BY DEF DeviceEnd
   <1>d. /\ DOMAIN running' = Ranks /\ running' = [rx \in Ranks |-> running'[rx]]
         /\ \A rx \in Ranks : running'[rx] = IF rx = r THEN running[r] \ {b} ELSE running[rx]
-        /\ \A rx \in Ranks : done'[rx] = IF rx = r THEN b.n ELSE done[rx]
+        /\ \A rx \in Ranks : done'[rx] = IF rx = r THEN d ELSE done[rx]
     BY <1>0, <1>c
+  <1>b. /\ d \in Nat /\ done[r] <= d /\ d <= launched[r] /\ d \in 0..nbatch
+        /\ \A y \in running[r] \ {b} : y.n > d
+    BY <1>0, <1>c, <1>d
   <1>1. ExecTypeInv'
-    BY <1>0, <1>a, <1>b, <1>d DEF ExecIndInv, ExecTypeInv
+    BY <1>0, <1>b, <1>c, <1>d DEF ExecIndInv, ExecTypeInv
   <1>2. PoolInv' /\ StampIdInv' /\ PendingInv' /\ Isolated'
-    BY <1>d DEF ExecIndInv, PoolInv, StampIdInv, PendingInv, Isolated
+    BY <1>c, <1>d DEF ExecIndInv, PoolInv, StampIdInv, PendingInv, Isolated
   <1>3. BatchOrderInv'
     <2>1. \A y \in running'[r] : y.n > done'[r] /\ y.n <= launched'[r]
-      <3> SUFFICES ASSUME NEW y \in running[r] \ {b} PROVE y.n > b.n /\ y.n <= launched[r]
-        BY <1>d
-      <3>1. y.n >= b.n /\ y.n # b.n
-        BY <1>a DEF ExecIndInv, BatchOrderInv
-      <3>2. y.n \in 1..launched[r] BY DEF ExecIndInv, ExecTypeInv
-      <3> QED BY <3>1, <3>2, <1>b
-    <2>2. ended[r] <= b.n
+      <3> SUFFICES ASSUME NEW y \in running[r] \ {b} PROVE y.n > d /\ y.n <= launched[r]
+        BY <1>c, <1>d
+      <3>1. y.n > d BY <1>b
+      <3>2. y.n <= launched[r] BY DEF ExecIndInv, BatchOrderInv
+      <3> QED BY <3>1, <3>2
+    <2>2. ended[r] <= d
       <3>1. ended[r] <= done[r] BY DEF ExecIndInv, BatchOrderInv
-      <3>2. ended[r] \in Nat /\ done[r] \in Nat /\ b.n \in Nat BY <1>0, <1>b
-      <3>3. HIDE DEF b
-      <3> QED BY ONLY <3>1, <3>2, <1>b
+      <3>2. ended[r] \in Nat /\ done[r] \in Nat BY <1>0
+      <3> QED BY <3>1, <3>2, <1>b
     <2>3. \A rx \in Ranks :
             /\ \A i \in 1..at'[rx] : jobs'[i].k = "batch" => jobs'[i].n <= launched'[rx]
             /\ \A i \in (at'[rx] + 1)..Len(jobs') : jobs'[i].k = "batch" => jobs'[i].n > launched'[rx]
@@ -1244,28 +1228,28 @@ LEMMA StepDeviceEnd ==
             /\ done'[rx] <= launched[rx]
             /\ ended[rx] <= done'[rx]
             /\ word <= ended[rx]
-        OBVIOUS
+        BY <1>c
       <3>1. CASE rx = r
-        <4>1. done'[r] = b.n /\ running'[r] = running[r] \ {b} BY <1>d
+        <4>1. done'[r] = d /\ running'[r] = running[r] \ {b} BY <1>d
         <4>2. \A b1, b2 \in running'[r] : b1.n = b2.n => b1 = b2
           BY <4>1 DEF ExecIndInv, BatchOrderInv
         <4>3. done'[r] <= launched[r] /\ ended[r] <= done'[r]
           BY <4>1, <1>b, <2>2
-        <4> QED BY <3>1, <2>1, <4>2, <4>3 DEF ExecIndInv, BatchOrderInv
+        <4> QED BY <3>1, <2>1, <4>2, <4>3, <1>c DEF ExecIndInv, BatchOrderInv
       <3>2. CASE rx # r
         BY <3>2, <1>d DEF ExecIndInv, BatchOrderInv
       <3> QED BY <3>1, <3>2
-    <2> QED BY <2>3 DEF ExecIndInv, BatchOrderInv
+    <2> QED BY <2>3, <1>c DEF ExecIndInv, BatchOrderInv
   <1>4. TableInv'
     <2> SUFFICES ASSUME NEW px \in Positions
                  PROVE  /\ (owner[px] = None => PosFree(px)')
                         /\ (owner[px] # None /\ px \notin releasing => PosHeld(px)')
                         /\ (px \in releasing => PosReleasing(px)')
-      BY DEF TableInv
+      BY <1>c DEF TableInv
     <2>1. owner[px] = None => PosFree(px)'
-      BY DEF ExecIndInv, TableInv, PosFree
+      BY <1>c DEF ExecIndInv, TableInv, PosFree
     <2>2. owner[px] # None /\ px \notin releasing => PosHeld(px)'
-      BY DEF ExecIndInv, TableInv, PosHeld
+      BY <1>c DEF ExecIndInv, TableInv, PosHeld
     <2>3. px \in releasing => PosReleasing(px)'
       <3> SUFFICES ASSUME px \in releasing PROVE PosReleasing(px)' OBVIOUS
       <3>1. PICK i \in 1..Len(jobs) :
@@ -1282,7 +1266,7 @@ LEMMA StepDeviceEnd ==
                           /\ \A bx \in running[rx] : <<px, owner[px]>> \in bx.reads => bx.n <= stamps[jobs[i].id][rx]
         BY DEF ExecIndInv, TableInv, PosReleasing
       <3>2. \A rx \in Ranks : running'[rx] \subseteq running[rx] BY <1>d
-      <3> QED BY <3>1, <3>2 DEF PosReleasing
+      <3> QED BY <3>1, <3>2, <1>c DEF PosReleasing
     <2> QED BY <2>1, <2>2, <2>3
   <1> QED BY <1>1, <1>2, <1>3, <1>4 DEF ExecIndInv
 
@@ -1332,8 +1316,20 @@ THEOREM ExecStep == ExecIndInv /\ [Next]_vars => ExecIndInv'
     BY <1>4, StepSubmit
   <1>5. CASE \E q \in pending : Take(q)
     BY <1>5, StepTake
-  <1>6. CASE \E r \in Ranks : Step(r) \/ DeviceEnd(r) \/ Report(r)
-    BY <1>6, StepRank, StepDeviceEnd, StepReport
+  <1>6. CASE \E r \in Ranks :
+                \/ Step(r)
+                \/ Report(r)
+                \/ \E b \in running[r], d \in 0 .. MaxBatch : DeviceEnd(r, b, d)
+    <2>1. PICK r \in Ranks :
+                \/ Step(r)
+                \/ Report(r)
+                \/ \E b \in running[r], d \in 0 .. MaxBatch : DeviceEnd(r, b, d)
+      BY <1>6
+    <2>2. CASE Step(r) BY <2>2, StepRank
+    <2>3. CASE Report(r) BY <2>3, StepReport
+    <2>4. CASE \E b \in running[r], d \in 0 .. MaxBatch : DeviceEnd(r, b, d)
+      BY <2>4, StepDeviceEnd
+    <2> QED BY <2>1, <2>2, <2>3, <2>4
   <1>7. CASE UNCHANGED vars
     BY <1>7, ExecStutter
   <1> QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF Next
@@ -1366,7 +1362,9 @@ LEMMA ExecWordRises == ExecIndInv /\ [Next]_vars => [WordRises]_vars
     BY <1>4, <1>0 DEF Submit
   <1>5. CASE \E q \in pending : Take(q)
     BY <1>5, <1>0 DEF Take
-  <1>6. CASE \E r \in Ranks : Step(r) \/ DeviceEnd(r)
+  <1>6. CASE \E r \in Ranks :
+                \/ Step(r)
+                \/ \E b \in running[r], d \in 0 .. MaxBatch : DeviceEnd(r, b, d)
     BY <1>6, <1>0 DEF Step, DeviceEnd
   <1>7. CASE \E r \in Ranks : Report(r)
     <2>1. PICK r \in Ranks : Report(r) BY <1>7

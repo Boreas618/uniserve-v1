@@ -1,5 +1,5 @@
 #!/bin/bash
-# Verifies the shipped `Scheduler` and `Executor` state machines in place
+# Verifies the shipped `Scheduler` and the executor's parties in place
 # (`core/src/scheduler.rs`, `core/src/scheduler/`),
 # its log in $VERUS_LOGS (default artifacts/verification/scheduler).
 #   verus.sh [VERUS_ARGUMENT...]
@@ -14,6 +14,8 @@ verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/scheduler}/verus-sc
     --verify-module scheduler::proposal \
     --verify-module scheduler::safety \
     --verify-module scheduler::executor \
-    --verify-module scheduler::executor::table \
+    --verify-module scheduler::executor::rank \
+    --verify-module scheduler::executor::word \
+    --verify-module scheduler::executor::group \
     --verify-module scheduler::executor::safety \
     "$@"

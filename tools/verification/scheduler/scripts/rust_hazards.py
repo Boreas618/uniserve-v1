@@ -14,8 +14,15 @@ unmutated source it must report none.
   full group, a request at its window's depth), `AnyFinish`, `KeepPending`, `NoWatchdog`,
   `NoCheck` (no `Pinned` judgment), `PastEnd` (no `BeyondPending` judgment) and `Twice`
   (`accepts` admits work of a request the step names).
-- The executor (`model/KvExecutor.tla`): `LargestWord`, `LaunchReport`, `EndedStamp` and
-  `Unstamped`, checked on the executor's own scenarios.
+- The executor (`model/KvExecutor.tla`), whose parties (`Sequencer`, `Rank`,
+  `merge`, `Word` of `core/src/scheduler/executor.rs` and its `rank.rs` and
+  `word.rs`) the harness runs as the engine does, with batches that end out
+  of order, and checks X2 `Stamped`, X3 `Completed` and `Rising`, and
+  `KvScheduler`'s S4 `Stamps` of: `LargestWord` (the word is the largest
+  reported number), `LaunchReport` (a rank states its last launched batch
+  ended while a batch is still open), `EndedStamp` (a release is stamped
+  with what the rank stated ended, not its last launched batch) and
+  `Unstamped` (a release's stamps merge to no stamp).
 - The serving/KV view and host tier, whose executable guards live in
   `backends/engine/src/scheduler/serving/` and whose laws S3 and S5 are Verus lemmas of
   `core/src/scheduler/safety.rs`: `NoResync` and `StoreLoop` mutate the lemma's statement and Verus must
@@ -56,6 +63,8 @@ HANDLERS_RS = "core/src/scheduler/handlers.rs"
 PROPOSAL_RS = "core/src/scheduler/proposal.rs"
 SAFETY_RS = "core/src/scheduler/safety.rs"
 EXECUTOR_RS = "core/src/scheduler/executor.rs"
+RANK_RS = "core/src/scheduler/executor/rank.rs"
+WORD_RS = "core/src/scheduler/executor/word.rs"
 
 # Engine guards of the hazards whose code lives in the engine, checked verbatim so that a change
 # of them is seen here.
@@ -177,30 +186,39 @@ MODEL = shared_hazards.ModelSpec(
             "if !self.is_ready(request) {",
             PROPOSAL_RS,
         ),
-        # The executor (`KvExecutor.tla`'s hazards, and `KvScheduler`'s `Unstamped` at its stamp).
+        # The executor's parties (`KvExecutor.tla`'s hazards, and
+        # `KvScheduler`'s `Unstamped` at the merge of a release's stamps).
         guard(
             "LargestWord",
             "Completed",
-            "if e < level {",
-            "if e > level {",
-            EXECUTOR_RS,
+            "        if ended[k] < acc {",
+            "        if ended[k] > acc {",
+            WORD_RS,
         ),
         guard(
             "LaunchReport",
             "Completed",
-            "let done_val = self.ranks[r_idx].done;",
-            "let done_val = self.ranks[r_idx].launched;",
-            EXECUTOR_RS,
+            "        } else {\n            self.open[0] - 1\n        };",
+            "        } else {\n            self.launched\n        };",
+            RANK_RS,
         ),
         guard(
             "EndedStamp",
             "Stamped",
-            "let launched = rk.launched;",
-            "let launched = rk.done;",
-            EXECUTOR_RS,
+            "            res == self.launched_view(),\n"
+            "    {\n        self.launched\n    }",
+            "            res == self.launched_view(),\n"
+            "    {\n        self.ended\n    }",
+            RANK_RS,
         ),
         guard(
-            "Unstamped", "Stamps", "stamp: max_s,", "stamp: 0,", EXECUTOR_RS
+            "Unstamped",
+            "Stamps",
+            "        res == spec_merge(stamp, other),\n{\n"
+            "    if stamp >= other {\n        stamp\n"
+            "    } else {\n        other\n    }\n}",
+            "        res == spec_merge(stamp, other),\n{\n    0\n}",
+            EXECUTOR_RS,
         ),
     ),
 )

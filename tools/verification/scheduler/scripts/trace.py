@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Rust -> TLC: the shipped `Scheduler` and `Executor`, run and checked against their models.
+"""Rust -> TLC: the shipped scheduler and executor, checked against models.
 
-Both machines are those of `core/src/scheduler.rs` and `core/src/scheduler/`.
+Both are those of `core/src/scheduler.rs` and `core/src/scheduler/`.
 
 - `Scheduler`: the shared workloads (`core_rs.workloads`) run on the shipped scheduler, and each
   run's inputs become a behaviour of `model/Scheduler.tla`: every input is the action it takes
@@ -10,8 +10,13 @@ Both machines are those of `core/src/scheduler.rs` and `core/src/scheduler/`.
   (`TraceRun.tla`, written per run) with every property of `properties/SchedulerCore.tla` as an
   invariant; a run is accepted when TLC reaches its last state with no violation. One run with a
   launch that keeps its statement must be rejected.
-- `Executor`: one scripted execution exported and checked against `model/KvExecutor.tla` and
-  `properties/ExecutorSafety.tla`.
+- The executor's parties (`Sequencer`, `Rank`, `merge`, `Word` of
+  `core/src/scheduler/executor.rs`): one scripted run, with batches that end
+  out of order, exported as a behaviour of `model/KvExecutor.tla` whose every
+  state states the parties' values (`nbatch`, `launched`, `done`, `ended`,
+  `word`, and each submitted release's merged stamp), and checked by TLC
+  against `KvExecutor!Next` with `properties/ExecutorSafety.tla`'s invariants
+  and `Rising`.
 
 Usage:
     trace.py [--work DIR] [--deps-dir DIR]
@@ -270,35 +275,72 @@ def keeps_statement(run):
     raise ValueError(f"run {run['name']} launches nothing")
 
 
+RANKS = ("r1", "r2")
+
+
+def tla_ranks(values: list[int]) -> str:
+    """A function of the trace's ranks, `("r1" :> v1 @@ "r2" :> v2)`."""
+    pairs = zip(RANKS, values, strict=True)
+    return tla_fn([(f'"{r}"', str(v)) for r, v in pairs])
+
+
+def executor_action(ev: dict) -> str:
+    """The `KvExecutor` action an exported event takes, with its parameters."""
+    act = ev["action"]
+    if act == "Allocate":
+        return f'Allocate("{ev["p"]}", "{ev["u"]}")'
+    if act == "Release":
+        return f'Release("{ev["p"]}")'
+    if act == "Batch":
+        return "Batch"
+    if act == "Step":
+        return f'Step("{ev["r"]}")'
+    if act == "Submit":
+        # The release `Submit` puts in `pending` carries the stamp the ranks'
+        # stamps merged to.
+        release = f'[p |-> "{ev["p"]}", u |-> "{ev["u"]}", s |-> {ev["s"]}]'
+        return f"Submit({ev['job']}) /\\ {release} \\in pending'"
+    if act == "DeviceEnd":
+        # The batch that ends is the rank's running batch of that number; `d`
+        # is what the rank stated ended.
+        rank = f'"{ev["r"]}"'
+        return (
+            f"\\E b \\in running[{rank}] : "
+            f"b.n = {ev['n']} /\\ DeviceEnd({rank}, b, {ev['d']})"
+        )
+    if act == "Report":
+        return f'Report("{ev["r"]}")'
+    if act == "Take":
+        return f'Take([p |-> "{ev["p"]}", u |-> "{ev["u"]}", s |-> {ev["s"]}])'
+    if act == "Unchanged":
+        # A report that raises no reporter's number changes nothing.
+        return "UNCHANGED vars"
+    raise ValueError(f"unknown executor trace action {act}")
+
+
 def check_executor_trace_tlc(
     work: Path, events: list[dict]
 ) -> tuple[bool, str]:
-    """Generate a TLA+ trace-replay module extending `ExecutorSafety` and check it with TLC."""
+    """TLC walks the exported run as a behaviour of `KvExecutor`.
+
+    Every step is the action the event names, and its state is the parties'
+    values after it; the run is accepted when TLC reaches its last state with
+    no violation of `ExecutorSafety`.
+    """
     branches: list[str] = []
     for idx, ev in enumerate(events):
-        act = ev["action"]
-        if act == "Allocate":
-            act_expr = f'Allocate("{ev["p"]}", "{ev["u"]}")'
-        elif act == "Release":
-            act_expr = f'Release("{ev["p"]}")'
-        elif act == "Batch":
-            act_expr = "Batch"
-        elif act == "Step":
-            act_expr = f'Step("{ev["r"]}")'
-        elif act == "Submit":
-            act_expr = f"Submit({ev['job_idx']})"
-        elif act == "DeviceEnd":
-            act_expr = f'DeviceEnd("{ev["r"]}")'
-        elif act == "Report":
-            act_expr = f'Report("{ev["r"]}")'
-        elif act == "Take":
-            act_expr = (
-                f'Take([p |-> "{ev["p"]}", u |-> "{ev["u"]}", s |-> {ev["s"]}])'
-            )
-        else:
-            raise ValueError(f"unknown executor trace action {act}")
+        values = " /\\ ".join(
+            [
+                f"nbatch' = {ev['nbatch']}",
+                f"launched' = {tla_ranks(ev['launched'])}",
+                f"done' = {tla_ranks(ev['done'])}",
+                f"ended' = {tla_ranks(ev['ended'])}",
+                f"word' = {ev['word']}",
+            ]
+        )
+        action = executor_action(ev)
         branches.append(
-            f"    \\/ (step = {idx} /\\ {act_expr} /\\ word' = {ev['word']} /\\ nbatch' = {ev['nbatch']})"
+            f"    \\/ (step = {idx} /\\ ({action}) /\\ {values})"
         )
 
     module = "MC_ExecTrace"
@@ -319,7 +361,7 @@ def check_executor_trace_tlc(
     cfg_src = (
         "SPECIFICATION TraceSpec\n"
         "CONSTANTS\n"
-        '    Ranks = {"r1", "r2"}\n'
+        f"    Ranks = {tla_set(chr(34) + r + chr(34) for r in RANKS)}\n"
         '    Positions = {"p1", "p2"}\n'
         '    Units = {"u1", "u2"}\n'
         "    MaxBatch = 3\n"
@@ -369,7 +411,9 @@ def check_executor_trace_tlc(
     ):
         return (
             True,
-            f"ok    rust->tlc executor: {len(events)} steps matched KvExecutor!Next & ExecutorSafety ({distinct} states)",
+            f"ok    rust->tlc executor: accepted, {len(events)} steps of the "
+            f"parties matched KvExecutor!Next with ExecutorSafety "
+            f"({distinct} states)",
         )
     return (
         False,
@@ -379,7 +423,10 @@ def check_executor_trace_tlc(
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Export the shipped Scheduler and Executor runs and check them with TLC."
+        description=(
+            "Export runs of the shipped scheduler and executor and check them "
+            "with TLC."
+        )
     )
     ap.add_argument("--work", type=Path, default=None)
     ap.add_argument("--deps-dir", type=Path, default=None)

@@ -177,10 +177,12 @@
 //! requests the scheduler holds; the step itself still reaches the scheduler only through
 //! [`Scheduler::dispatch`].
 //!
-//! [`Executor`] (`scheduler/executor.rs`) implements the group job/stamp/completed-word protocol
-//! of `KvExecutor.tla` (guarantees A1–A4 / X1–X4 to the buffer pool).
+//! The executor (`scheduler/executor.rs`) runs the group job/stamp/completed-word protocol of
+//! `KvExecutor.tla` (guarantees A1–A4 / X1–X4 to the buffer pool) as its parties: [`Sequencer`],
+//! one [`Rank`] per rank, [`merge`] and the [`Word`], each where it runs on the serving path, and
+//! their ghost composition [`Group`].
 //!
-//! Both [`Scheduler`] and [`Executor`] are verified in place by Verus against 1-to-1 TLA+ action
+//! [`Scheduler`] and the executor are verified in place by Verus against 1-to-1 TLA+ action
 //! specifications (`Scheduler.tla` and `KvExecutor.tla` in `tools/verification/scheduler/model/`)
 //! with zero `assume`, `admit`, or `external_body`. A decision's answer reaches the verified step
 //! only through [`Scheduler::dispatch`], and its form (`spec_batches_formed`) is the precondition

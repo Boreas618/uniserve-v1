@@ -1,4 +1,4 @@
-use hlse_core::scheduler::{BatchSeq, Executor, ExecutorInput, ExecutorOutput, Position, Unit};
+use hlse_core::scheduler::{BatchSeq, Position, Rank, Sequencer, Unit, Word, merge};
 
 fn fail(prop: &str, msg: &str) -> ! {
     println!("VIOLATED:{prop}: {msg}");
@@ -155,146 +155,152 @@ fn replay_probing(run: &Run, max_tokens: u32) {
     }
 }
 
-fn executor_checks() {
-    // =========================================================================
-    // S4 (`Stamps`) — `Unstamped`: stamped release submitted after batch 1
-    //    (even after batch 1 finished!) must carry `stamp >= min_launched`
-    // =========================================================================
-    {
-        let mut exec = Executor::new(2);
-        exec.take(ExecutorInput::Map { position: 0, unit: 1 });
-        exec.take(ExecutorInput::HandBatch); // batch 1 launched
-        for rank in 0..2 {
-            exec.take(ExecutorInput::RankStep { rank }); // Map
-            exec.take(ExecutorInput::RankStep { rank }); // Batch 1
-            exec.take(ExecutorInput::DeviceEnd { rank }); // done = 1, launched = 1
-        }
-        let _ = drain(&mut exec);
+/// The executor's parties as the engine runs them for one group (`KvExecutor.tla`): the route's
+/// `Sequencer`, each rank's `Rank` beside its device table and the entries each of its open
+/// batches read, the stamps of a release folded through `merge`, and the `Word` each rank
+/// reports its ended number to. The tables and reads exist only in the model; they are kept here
+/// to state X2 and X3 of the parties' values.
+struct Group {
+    sequencer: Sequencer,
+    ranks: Vec<Rank>,
+    tables: Vec<BTreeMap<Position, Unit>>,
+    running: Vec<BTreeMap<BatchSeq, Vec<(Position, Unit)>>>,
+    word: Word,
+}
 
-        // Hand a release after batch 1 (`min_launched = 1`).
-        let min_launched: BatchSeq = exec.last_batch();
-        assert_eq!(min_launched, 1);
-        exec.take(ExecutorInput::Release { position: 0, unit: 1 });
-        exec.take(ExecutorInput::RankStep { rank: 0 });
-        let _ = drain(&mut exec);
-        exec.take(ExecutorInput::RankStep { rank: 1 });
-        let outs = drain(&mut exec);
-        match outs.as_slice() {
-            [ExecutorOutput::SubmitStamped { stamp, .. }] => {
-                if *stamp < min_launched {
-                    fail(
-                        "Stamps",
-                        &format!("submitted stamp {stamp} < min_launched {min_launched} (Unstamped)"),
-                    );
+impl Group {
+    fn new(ranks: usize) -> Self {
+        Self {
+            sequencer: Sequencer::new(),
+            ranks: (0..ranks).map(|_| Rank::new()).collect(),
+            tables: vec![BTreeMap::new(); ranks],
+            running: vec![BTreeMap::new(); ranks],
+            word: Word::new(ranks),
+        }
+    }
+
+    /// Every rank maps `unit` at `position`.
+    fn map(&mut self, position: Position, unit: Unit) {
+        for table in &mut self.tables {
+            table.insert(position, unit);
+        }
+    }
+
+    /// The group's next batch, launched on every rank with the entries of its table.
+    fn batch(&mut self) -> BatchSeq {
+        let seq = self.sequencer.hand().expect("batch numbers spent");
+        for r in 0..self.ranks.len() {
+            if !self.ranks[r].launch(seq) {
+                fail("Completed", &format!("rank {r} refused the launch of batch {seq}"));
+            }
+            let reads = self.tables[r].iter().map(|(&p, &u)| (p, u)).collect();
+            self.running[r].insert(seq, reads);
+        }
+        seq
+    }
+
+    /// Every rank applies the release of `position`: the entry leaves its table and the release
+    /// takes the last batch the rank launched; the stamps fold through `merge`.
+    fn release(&mut self, position: Position) -> BatchSeq {
+        let mut stamp: Option<BatchSeq> = None;
+        for r in 0..self.ranks.len() {
+            self.tables[r].remove(&position);
+            let launched = self.ranks[r].launched();
+            stamp = Some(stamp.map_or(launched, |s| merge(s, launched)));
+        }
+        stamp.unwrap()
+    }
+
+    /// Rank `r`'s batch `seq` ends, and the rank reports the number it states ended.
+    fn end(&mut self, r: usize, seq: BatchSeq) {
+        let Some(through) = self.ranks[r].end(seq) else {
+            fail("Completed", &format!("rank {r} did not count batch {seq} open"));
+        };
+        self.running[r].remove(&seq);
+        let before = self.word.word();
+        self.word.report(r, through);
+        if self.word.word() < before {
+            fail("Rising", &format!("the word fell from {before} to {}", self.word.word()));
+        }
+        self.completed(&format!("rank {r} ended batch {seq} and reported {through}"));
+    }
+
+    /// X3 `Completed`: the word lies below every batch still running on any rank.
+    fn completed(&self, ctx: &str) {
+        for (r, running) in self.running.iter().enumerate() {
+            if let Some(&seq) = running.keys().find(|&&seq| seq <= self.word.word()) {
+                fail("Completed", &format!("{ctx}: word {} while batch {seq} still runs on rank {r}", self.word.word()));
+            }
+        }
+    }
+
+    /// X2 `Stamped`: a release of `(position, unit)` stamped `stamp` lies at or above every batch
+    /// still running on any rank that reads its entry.
+    fn stamped(&self, position: Position, unit: Unit, stamp: BatchSeq) {
+        for (r, running) in self.running.iter().enumerate() {
+            for (&seq, reads) in running {
+                if reads.contains(&(position, unit)) && seq > stamp {
+                    fail("Stamped", &format!("batch {seq} on rank {r} reads ({position},{unit}), release stamped {stamp}"));
                 }
             }
-            other => fail("Stamps", &format!("expected SubmitStamped, got {other:?}")),
+        }
+    }
+}
+
+fn executor_checks() {
+    // S4 `Stamps` (`KvScheduler`): a release handed after batch 1, every batch of which already
+    // ended, is stamped no earlier than the last batch handed before it.
+    {
+        let mut g = Group::new(2);
+        g.map(0, 1);
+        let seq = g.batch();
+        g.end(0, seq);
+        g.end(1, seq);
+
+        let handed = g.sequencer.last();
+        let stamp = g.release(0);
+        if stamp < handed {
+            fail("Stamps", &format!("release stamped {stamp} after batch {handed} was handed"));
         }
     }
 
-    // =========================================================================
-    // X2 (`Stamped`) + X4 (`Isolated`) — `EndedStamp`: stamp taken while
-    //    batch 1 is still in flight on device must be >= 1 (launched, not done=0)
-    // =========================================================================
+    // X2 `Stamped`, X4 `Isolated`: a release applied while batch 1, which reads its entry, still
+    // runs on both ranks is stamped at least 1, and the pool cannot free its unit before batch 1
+    // ended everywhere.
     {
-        let mut exec = Executor::new(2);
-        let mut pool_free = vec![1u32, 2u32];
-        let mut pool_owner: BTreeMap<Position, Unit> = BTreeMap::new();
-
-        // Allocate (0, 1)
-        pool_free.retain(|&u| u != 1);
-        pool_owner.insert(0, 1);
-        exec.take(ExecutorInput::Map { position: 0, unit: 1 });
-        exec.take(ExecutorInput::HandBatch); // batch 1 reads (0, 1)
-        for rank in 0..2 {
-            exec.take(ExecutorInput::RankStep { rank }); // Map(0, 1)
-            exec.take(ExecutorInput::RankStep { rank }); // Batch 1 now running on stream (done=0)
-        }
-        let _ = drain(&mut exec);
-
-        // Release (0, 1) while batch 1 is STILL running on both ranks (`done=0`, `launched=1`).
-        exec.take(ExecutorInput::Release { position: 0, unit: 1 });
-        exec.take(ExecutorInput::RankStep { rank: 0 });
-        let _ = drain(&mut exec);
-        exec.take(ExecutorInput::RankStep { rank: 1 });
-        let outs = drain(&mut exec);
-        let stamp = match outs.as_slice() {
-            [ExecutorOutput::SubmitStamped { stamp, .. }] => *stamp,
-            other => fail("Stamped", &format!("expected SubmitStamped, got {other:?}")),
-        };
-        // X2 (`Stamped`): batch 1 is running and reads `(0, 1)` -> `stamp >= 1`.
-        if stamp < 1 {
-            fail(
-                "Stamped",
-                &format!("in-flight batch 1 reads (0,1) but release stamp was {stamp} (EndedStamp)"),
-            );
-        }
-        // Check X4 (`Isolated`): pool cannot free unit 1 because `completed_word (0) < stamp (1)`.
-        if exec.completed_word() >= stamp {
-            pool_owner.remove(&0);
-            pool_free.push(1);
-            fail("Isolated", "pool freed unit 1 while batch 1 still running");
+        let mut g = Group::new(2);
+        g.map(0, 1);
+        g.batch();
+        let stamp = g.release(0);
+        g.stamped(0, 1, stamp);
+        if g.word.word() >= stamp {
+            fail("Isolated", &format!("the pool may free unit 1 (word {}, stamp {stamp}) while batch 1 runs", g.word.word()));
         }
     }
 
-    // =========================================================================
-    // X3 (`Completed` & `Rising`) + X1 (`Mapped`) + X4 (`Isolated`) —
-    //    `LaunchReport` (reporting launched before DeviceEnd) &
-    //    `LargestWord` (advancing word by max across ranks instead of min)
-    // =========================================================================
+    // X3 `Completed` and `Rising`, with batches that end out of order: every rank launches
+    // batches 1 to 3, and a batch of several turns ends after batches launched behind it.
     {
-        let mut exec = Executor::new(2);
-        exec.take(ExecutorInput::Map { position: 0, unit: 1 });
-        exec.take(ExecutorInput::HandBatch); // batch 1
-        for rank in 0..2 {
-            exec.take(ExecutorInput::RankStep { rank }); // Map
-            exec.take(ExecutorInput::RankStep { rank }); // Batch 1 running on stream
-        }
-        let _ = drain(&mut exec);
-
-        // 8a. Neither rank has awaited batch 1 (`DeviceEnd` NOT called yet).
-        // Calling `ReportEnded` must leave `word == 0` (guards `LaunchReport`).
-        let w0 = exec.completed_word();
-        exec.take(ExecutorInput::ReportEnded { rank: 0 });
-        exec.take(ExecutorInput::ReportEnded { rank: 1 });
-        let outs_pre = drain(&mut exec);
-        if exec.completed_word() > 0 || !outs_pre.is_empty() || exec.check().is_err() {
-            fail(
-                "Completed",
-                &format!(
-                    "completed word rose to {} while batch 1 was still running on both ranks (LaunchReport)",
-                    exec.completed_word()
-                ),
-            );
-        }
-        if exec.completed_word() < w0 {
-            fail("Rising", "completed word decreased");
+        let mut g = Group::new(2);
+        g.map(0, 1);
+        for _ in 0..3 {
+            g.batch();
         }
 
-        // 8b. Only rank 0 finishes & reports batch 1; rank 1 STILL runs batch 1.
-        // Group word MUST remain 0 (min across ranks; guards `LargestWord`).
-        exec.take(ExecutorInput::DeviceEnd { rank: 0 });
-        exec.take(ExecutorInput::ReportEnded { rank: 0 });
-        let outs_r0 = drain(&mut exec);
-        if exec.completed_word() > 0 || !outs_r0.is_empty() || exec.check().is_err() {
-            fail(
-                "Completed",
-                &format!(
-                    "completed word rose to {} while rank 1 still ran batch 1 (LargestWord)",
-                    exec.completed_word()
-                ),
-            );
+        // Batch 2 ends first on both ranks: nothing below batch 1 ended, so the word stays 0.
+        g.end(0, 2);
+        g.end(1, 2);
+        // Rank 0 ends batch 1: it states 2 ended, but rank 1 still runs batch 1.
+        g.end(0, 1);
+        // Rank 1 ends batch 3, then 1: it states 0, then 3, and the word rises to rank 0's 2.
+        g.end(1, 3);
+        g.end(1, 1);
+        if g.word.word() != 2 {
+            fail("Completed", &format!("word {} once batches 1 and 2 ended on both ranks, expected 2", g.word.word()));
         }
-
-        // 8c. Rank 1 finishes & reports batch 1 -> word rises monotonically to 1.
-        exec.take(ExecutorInput::DeviceEnd { rank: 1 });
-        exec.take(ExecutorInput::ReportEnded { rank: 1 });
-        let outs_r1 = drain(&mut exec);
-        if outs_r1 != vec![ExecutorOutput::WordAdvanced { word: 1 }]
-            || exec.completed_word() != 1
-            || exec.check().is_err()
-        {
-            fail("Completed", "word failed to advance cleanly once all ranks ended batch 1");
+        g.end(0, 3);
+        if g.word.word() != 3 {
+            fail("Completed", &format!("word {} once every batch ended on both ranks, expected 3", g.word.word()));
         }
     }
 }

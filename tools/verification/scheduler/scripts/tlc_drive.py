@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TLC -> Rust: behaviours of the models drive the shipped `Scheduler` and `Executor`.
+"""TLC -> Rust: model behaviours drive the scheduler and the executor's parties.
 
 - `model/Scheduler.tla` (`MC_Core`, `MC_Window`) against `hlse_core::scheduler::Scheduler`:
   each step of a TLC behaviour (`tlc_sim.simulate`) is read as the input it takes (`as_inputs`:
@@ -8,7 +8,15 @@
   (`known`, `pending`, `group`, `inflight`, `idle`, `queue`, `step`, `refused`, and `Ready`),
   item for item with its outputs; in every state reached, `Scheduler::accepts` is compared with
   the decision's judgment of the whole step (R4, `core_rs.incremental`).
-- `model/KvExecutor.tla` (`MC_Executor`) against `hlse_core::scheduler::Executor`.
+- `model/KvExecutor.tla` (`MC_Executor`) against the executor's parties
+  (`hlse_core::scheduler::{Sequencer, Rank, merge, Word}`), run as the engine
+  runs them; the job log, each rank's device table, each running batch's
+  reads and each release's stamps per rank, which exist only in the model,
+  are kept by the driver, and after every step the parties' values are
+  compared with the model's state (`executor_driver.rs`). A behaviour may
+  state less ended than `Rank::end` does, which states the largest number the
+  model allows, so the driver checks the model's `done` at or below the
+  rank's and reports the model's `done` to the `Word`.
 
 Usage:
     tlc_drive.py [--seed S] [--deps-dir DIR] [scheduler|executor|all]
@@ -311,7 +319,7 @@ def as_inputs(
 SCHEDULER_DRIVER_RS = shared_tlc_drive.RUST_JSON_PARSER + core_rs.COMMON_RS + (HERE / "scheduler_driver.rs").read_text()
 
 # ---------------------------------------------------------------------------
-# `KvExecutor.tla` behaviours against `Executor`
+# `KvExecutor.tla` behaviours against the executor's parties
 # ---------------------------------------------------------------------------
 
 EXECUTOR_DRIVER_RS = shared_tlc_drive.RUST_JSON_PARSER + (HERE / "executor_driver.rs").read_text()
@@ -375,7 +383,10 @@ def run_replay(
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Drive the shipped Scheduler and Executor from TLC behaviours."
+        description=(
+            "Drive the shipped scheduler and the executor's parties from TLC "
+            "behaviours."
+        )
     )
     ap.add_argument(
         "target",
