@@ -502,6 +502,32 @@ impl WeightKey {
     /// Two weights whose regions of a tensor have one fingerprint hold the same values at the
     /// same logical indices, whatever layout and parallel configuration each holds them in.
     pub fn fingerprint(&self, tensor: &str) -> [u8; 32] {
+        self.digest(tensor, self.tensors.iter().position(|name| name == tensor))
+    }
+
+    /// The fingerprint ([`Self::fingerprint`]) of every logical tensor the weight's regions
+    /// hold, each computed once. A stack of experts holds a region of each of a thousand
+    /// tensors, so each tensor's place among [`Self::tensors`] is found in one map of them
+    /// rather than by a search of them per region.
+    pub fn fingerprints(&self) -> HashMap<&str, [u8; 32]> {
+        let mut positions = HashMap::with_capacity(self.tensors.len());
+        for (index, name) in self.tensors.iter().enumerate() {
+            positions.entry(name.as_str()).or_insert(index);
+        }
+
+        let mut fingerprints = HashMap::with_capacity(self.regions.len());
+        for region in &self.regions {
+            let tensor = region.tensor.as_str();
+            fingerprints
+                .entry(tensor)
+                .or_insert_with(|| self.digest(tensor, positions.get(tensor).copied()));
+        }
+        fingerprints
+    }
+
+    /// [`Self::fingerprint`] of `tensor`, whose place among [`Self::tensors`] is `position`
+    /// (`None` for a tensor the key does not name).
+    fn digest(&self, tensor: &str, position: Option<usize>) -> [u8; 32] {
         let mut digest = Sha256::new();
         let mut text = |text: &str| {
             digest.update((text.len() as u64).to_le_bytes());
@@ -512,7 +538,7 @@ impl WeightKey {
         text(ops::abi::name(self.precision()));
 
         let read = self.provenance.is_none() && self.files.len() == self.tensors.len();
-        match self.tensors.iter().position(|name| name == tensor) {
+        match position {
             Some(index) if read => text(self.files[index].as_str()),
             _ => {
                 for file in &self.files {
