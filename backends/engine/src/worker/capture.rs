@@ -719,13 +719,24 @@ fn rehearse_warm_up(
             .graphs()
             .first_uses(bucket, None, &work.kernels, used)
             .and_then(|first| {
-                rehearsal
+                let cost = rehearsal
                     .graphs()
                     .rehearse(&**rehearsal, bucket, &work.kernels)?;
-                Ok(first)
+                Ok((first, cost))
             });
         match rehearsed_bucket {
-            Ok(first) => {
+            Ok((first, cost)) => {
+                // Issue time holds the bucket's first uses and the plans its shapes build, both
+                // host work; wait time is what the device ran past the forward's last launch.
+                tracing::info!(
+                    device = ?device,
+                    runner,
+                    %bucket,
+                    first_uses = first.len(),
+                    issue_ms = cost.issued.as_secs_f64() * 1e3,
+                    wait_ms = cost.waited.as_secs_f64() * 1e3,
+                    "the warm-up rehearsed a bucket"
+                );
                 for kernel in &first {
                     used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
                 }
