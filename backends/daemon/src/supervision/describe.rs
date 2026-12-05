@@ -7,17 +7,28 @@
 //! A description runs on a thread of its own, which waits for its process, so the node's service
 //! goes on serving meanwhile. The thread leaves its reply and wakes the service through a socket
 //! the service polls ([`Descriptions::descriptor`]); the service then delivers the reply to its
-//! asker ([`Descriptions::ended`]). The leader bounds how long it waits for the reply.
+//! asker ([`Descriptions::ended`]). A process that has not ended within [`BOUND`] is killed and
+//! its description fails, so no description outlives the leader's wait for it, which is longer.
 
 use std::io::{Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, RawFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use proto::process::{Described, Reply, reply};
 
 use super::supervisor::Asker;
+
+/// How long a description's process may run: opening the target's model on the meta device for
+/// each of the host's ranks and reading the host's weights manifests, without any device memory
+/// or checkpoint read. The leader waits a little longer for the reply, so a description that
+/// overruns fails here, with its own reason, and its process ends with it.
+pub(crate) const BOUND: Duration = Duration::from_secs(600);
+
+/// How often a description's thread looks whether its process ended.
+const POLL: Duration = Duration::from_millis(50);
 
 /// The descriptions running on this node and the replies of those that ended.
 #[derive(Default)]
@@ -69,7 +80,7 @@ impl Descriptions {
         std::thread::Builder::new()
             .name("describe".to_owned())
             .spawn(move || {
-                let kind = run(command, &input)
+                let kind = run(command, &input, BOUND)
                     .map(|description| reply::Kind::Described(Described { description }));
                 let reply = match kind {
                     Ok(kind) => Reply {
@@ -108,24 +119,94 @@ impl Descriptions {
 }
 
 /// Runs the description `command` starts over `input` and returns what it wrote: the
-/// description's JSON (`proto::config::Description`).
-fn run(mut command: Command, input: &[u8]) -> Result<Vec<u8>, String> {
+/// description's JSON (`proto::config::Description`). A process still running after `bound` is
+/// killed and reaped, and the description fails.
+fn run(mut command: Command, input: &[u8], bound: Duration) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now() + bound;
     let mut child = command
         .spawn()
         .map_err(|error| format!("starting the description: {error}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(input)
-            .map_err(|error| format!("passing the description its input: {error}"))?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("awaiting the description: {error}"))?;
-    if !output.status.success() {
+    // The output is read beside the wait, so a description larger than the pipe's buffer does
+    // not block its process before it ends.
+    let reading = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut written = Vec::new();
+            stdout.read_to_end(&mut written).map(|_| written)
+        })
+    });
+    let passed = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut stdin| stdin.write_all(input));
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
+            Ok(None) => {
+                // Killing a process that ended meanwhile fails harmlessly; the wait reaps it.
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!(
+                    "the description did not end within {} s and was killed",
+                    bound.as_secs()
+                ));
+            }
+            Err(error) => break Err(format!("awaiting the description: {error}")),
+        }
+    }?;
+    passed.map_err(|error| format!("passing the description its input: {error}"))?;
+    if !status.success() {
         return Err(format!(
-            "the description ended with {}; this node's log states why",
-            output.status
+            "the description ended with {status}; this node's log states why"
         ));
     }
-    Ok(output.stdout)
+    match reading.map(std::thread::JoinHandle::join) {
+        Some(Ok(Ok(written))) => Ok(written),
+        Some(Ok(Err(error))) => Err(format!("reading the description: {error}")),
+        Some(Err(_)) | None => Err("reading the description: no output".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A description that ends returns what its process wrote; one that outruns its bound fails
+    /// naming the bound, and its process is ended and reaped, so nothing of it stays on the node.
+    #[test]
+    fn a_description_past_its_bound_is_killed_and_fails() {
+        let mut echo = Command::new("cat");
+        echo.stdin(Stdio::piped()).stdout(Stdio::piped());
+        assert_eq!(
+            run(echo, b"{}", Duration::from_secs(10)).as_deref(),
+            Ok(&b"{}"[..])
+        );
+
+        let pid_file = tempfile::NamedTempFile::new().unwrap();
+        let mut stuck = Command::new("sh");
+        stuck
+            .arg("-c")
+            .arg(format!(
+                "echo $$ > {}; exec sleep 600",
+                pid_file.path().display()
+            ))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let began = Instant::now();
+        let failed = run(stuck, b"", Duration::from_millis(500));
+        assert!(
+            failed
+                .as_ref()
+                .is_err_and(|reason| reason.contains("did not end within")),
+            "{failed:?}"
+        );
+        assert!(began.elapsed() < Duration::from_secs(60));
+        let pid = std::fs::read_to_string(pid_file.path()).unwrap();
+        assert!(
+            !std::path::Path::new(&format!("/proc/{}", pid.trim())).exists(),
+            "the killed description's process {} was reaped",
+            pid.trim()
+        );
+    }
 }
