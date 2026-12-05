@@ -1061,8 +1061,9 @@ impl TransferServer {
             // quotas reserve while it is held; the session closes once the
             // last hold ends, whatever creating handle this process keeps.
             let allocated = held.and_then(|(hold, device)| {
-                hold.session()?;
-                device_storage(device, bytes)
+                hold.session()
+                    .and_then(|_session| device_storage(device, bytes))
+                    .map_err(|error| format!("on GPU {}: {error}", platform::DeviceUuid(gpu)))
             });
             Some(Done::Allocated { request, allocated })
         });
