@@ -600,6 +600,39 @@ impl ModelRunner {
         experts: &ExpertOrder,
         drafts: u32,
     ) -> Result<Arc<crate::package::PackageModel>> {
+        self.opening(weights, experts, drafts, crate::package::load_with_format)
+    }
+
+    /// This rank's model opened over `weights` as [`ModelRunner::load_text`] opens it, without
+    /// the probe of its shapes ([`crate::package::open_with_format`]): `weights` is asked for
+    /// each weight the load asks for, in its order, at the cost of the model's open alone. What
+    /// a plan of the rank's weights reads.
+    pub(crate) fn open_text(
+        &self,
+        weights: &dyn nn::RetainedWeights,
+        experts: &ExpertOrder,
+    ) -> Result<crate::package::Opened> {
+        let drafts = self.engine_config().speculative.num_draft_tokens;
+        self.opening(weights, experts, drafts, crate::package::open_with_format)
+    }
+
+    /// Calls `open` (a load or an open of the model) with this rank's modules, architecture,
+    /// place, weight loader and speculation, as the rank's configuration states them.
+    fn opening<T>(
+        &self,
+        weights: &dyn nn::RetainedWeights,
+        experts: &ExpertOrder,
+        drafts: u32,
+        open: impl FnOnce(
+            (&registry::Module, Option<&registry::Module>),
+            &str,
+            crate::package::Placement<'_>,
+            &nn::WeightLoader<'_>,
+            &[String],
+            &str,
+            (u32, &hlse::progress::Acceptance),
+        ) -> nn::Result<T>,
+    ) -> Result<T> {
         let load_format = self.engine_config().load.format.as_str();
         let opened = Arc::new(self.checkpoint_read()?);
 
@@ -646,7 +679,7 @@ impl ModelRunner {
             ..self.engine_config().speculative.clone()
         };
         let acceptance = crate::package::acceptance(&speculative);
-        Ok(crate::package::load_with_format(
+        Ok(open(
             (&built, module.as_ref()),
             &architecture,
             (&opened, mesh, (&self.member.blocks, &unread), experts),
