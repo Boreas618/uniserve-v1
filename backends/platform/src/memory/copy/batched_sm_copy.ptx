@@ -1,0 +1,102 @@
+.version 7.0
+.target sm_80
+.address_size 64
+
+// Stream-ordered batched intra-GPU device-to-device SM copy kernel.
+//
+// Each descriptor in `param_descs` is 24 bytes (8-byte aligned):
+//   offset  0: u64 dst   (destination device address)
+//   offset  8: u64 src   (source device address)
+//   offset 16: u64 bytes (byte count)
+//
+// Grid: [param_count * param_blocks_per_desc, 1, 1], Block: [256, 1, 1].
+// Fast path: 16-byte vectorized ld.global.v4.u32 / st.global.v4.u32 when both
+// dst and src are 16-byte aligned, with byte-wise handling for any <16-byte
+// tail or unaligned range.
+.visible .entry batched_sm_copy(
+    .param .u64 param_descs,
+    .param .u32 param_count,
+    .param .u32 param_blocks_per_desc
+)
+{
+    .reg .pred %p<6>;
+    .reg .b32  %r<12>;
+    .reg .b64  %rd<16>;
+
+    mov.u32        %r0, %ctaid.x;
+    ld.param.u32   %r1, [param_blocks_per_desc];
+    setp.eq.u32    %p0, %r1, 0;
+    @%p0 bra       DONE;
+
+    div.u32        %r2, %r0, %r1;       // desc_idx
+    rem.u32        %r3, %r0, %r1;       // sub_block
+    ld.param.u32   %r4, [param_count];
+    setp.ge.u32    %p0, %r2, %r4;
+    @%p0 bra       DONE;
+
+    ld.param.u64   %rd0, [param_descs];
+    mul.wide.u32   %rd1, %r2, 24;
+    add.u64        %rd2, %rd0, %rd1;
+
+    ld.global.u64  %rd3, [%rd2];        // dst
+    ld.global.u64  %rd4, [%rd2+8];      // src
+    ld.global.u64  %rd5, [%rd2+16];     // bytes
+    setp.eq.u64    %p1, %rd5, 0;
+    @%p1 bra       DONE;
+
+    mov.u32        %r5, %ntid.x;
+    mov.u32        %r6, %tid.x;
+    mad.lo.u32     %r7, %r3, %r5, %r6;  // idx = sub_block * blockDim.x + tid.x
+    mul.lo.u32     %r8, %r1, %r5;       // stride = blocks_per_desc * blockDim.x
+    cvt.u64.u32    %rd6, %r7;           // idx (u64)
+    cvt.u64.u32    %rd7, %r8;           // stride (u64)
+
+    // Fast path requires both pointers to be 16-byte aligned for v4.u32 access.
+    or.b64         %rd8, %rd3, %rd4;
+    and.b64        %rd9, %rd8, 15;
+    setp.ne.u64    %p2, %rd9, 0;
+    @%p2 bra       BYTE_FALLBACK;
+
+    // 16-byte vectorized grid-stride copy loop.
+    shr.u64        %rd10, %rd5, 4;      // vec_count = bytes / 16
+    mov.u64        %rd11, %rd6;         // i = idx
+VEC_LOOP:
+    setp.ge.u64    %p3, %rd11, %rd10;
+    @%p3 bra       VEC_TAIL;
+    shl.b64        %rd12, %rd11, 4;     // byte_off = i * 16
+    add.u64        %rd13, %rd4, %rd12;
+    add.u64        %rd14, %rd3, %rd12;
+    ld.global.v4.u32 {%r8, %r9, %r10, %r11}, [%rd13];
+    st.global.v4.u32 [%rd14], {%r8, %r9, %r10, %r11};
+    add.u64        %rd11, %rd11, %rd7;
+    bra            VEC_LOOP;
+
+VEC_TAIL:
+    // Copy the remaining bytes in [vec_count * 16, bytes). Since tail_len < 16
+    // and blockDim.x >= 16, threads with idx < tail_len cover the entire tail.
+    shl.b64        %rd12, %rd10, 4;     // tail_base
+    sub.u64        %rd13, %rd5, %rd12;  // tail_len
+    setp.ge.u64    %p4, %rd6, %rd13;
+    @%p4 bra       DONE;
+    add.u64        %rd14, %rd12, %rd6;  // byte_off = tail_base + idx
+    add.u64        %rd15, %rd4, %rd14;
+    ld.global.u8   %r9, [%rd15];
+    add.u64        %rd15, %rd3, %rd14;
+    st.global.u8   [%rd15], %r9;
+    bra            DONE;
+
+BYTE_FALLBACK:
+    mov.u64        %rd11, %rd6;         // i = idx
+BYTE_LOOP:
+    setp.ge.u64    %p5, %rd11, %rd5;
+    @%p5 bra       DONE;
+    add.u64        %rd13, %rd4, %rd11;
+    add.u64        %rd14, %rd3, %rd11;
+    ld.global.u8   %r9, [%rd13];
+    st.global.u8   [%rd14], %r9;
+    add.u64        %rd11, %rd11, %rd7;
+    bra            BYTE_LOOP;
+
+DONE:
+    ret;
+}
