@@ -915,6 +915,54 @@ fn a_ledger_stays_while_a_session_that_maps_its_arena_is_open() {
     assert_eq!(placed(fixture.response(id)), [1]);
 }
 
+/// A session that closes while the lessee's allocator is asked for its step's pages holds none of
+/// them once the answer arrives: no table of any open session names them, so they return to the
+/// allocator at once, and the next step is placed in them.
+#[test]
+fn a_step_answered_after_its_session_closed_leaves_no_page_held() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let standby = (2, 0);
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.submit(standby, attach);
+
+    // The standby's step asks the lessee's allocator, which answers only after the standby's
+    // session closed.
+    fixture.number += 1;
+    fixture.pool.take(
+        standby,
+        RequestId(fixture.number),
+        grow_of(&fixture, 2, 1, 1),
+    );
+    let Some(Output::Allocate(question)) = fixture.pool.next_asked() else {
+        panic!("the standby's step asks the lessee's allocator")
+    };
+    assert_eq!(question.owner(), QUEUE);
+    fixture.pool.close(2);
+    let free = fixture.free_pages.get_mut(&u32::from(UNITS)).unwrap();
+    assert!(free.remove(&(2 * PAGE)));
+    crate::machine::Machine::take(&mut fixture.pool, question.answer(vec![Some(2 * PAGE)]));
+
+    // The page placed for the closed session returns to the lessee's allocator.
+    assert!(
+        matches!(fixture.pool.next_asked(), Some(Output::Freed { queue, pages }) if queue == QUEUE && pages == [page(2)])
+    );
+    assert!(
+        fixture
+            .free_pages
+            .get_mut(&u32::from(UNITS))
+            .unwrap()
+            .insert(2 * PAGE)
+    );
+    fixture.checked();
+    assert_eq!(fixture.allocate(1, 1, 1), [2]);
+}
+
 /// A move the serving queue pair's allocator named before the lease passed is carried out by the
 /// serving workers, whose tables name the page: a pool resumed from its image (a Storage Server
 /// passing itself on) holds the move's token for them, not for the new lessee, and their end of

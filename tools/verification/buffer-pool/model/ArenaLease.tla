@@ -184,7 +184,7 @@ Lease(p) ==
 (* Its names go, and so do those of each block released. A question its   *)
 (* step asked stays open to the lessee's allocator, but the pool waits for *)
 (* its pages no more: they are no session's (a principal that opens again *)
-(* is a new session).                                                      *)
+(* is a new session), and the answer's pages return to the allocator.     *)
 Close(p) ==
     /\ p \in opened
     /\ opened' = opened \ {p}
@@ -241,9 +241,11 @@ LStep(p) ==
 (* it, while that principal's session is open. Its offsets are checked     *)
 (* against the arena's ledger, which holds every principal's ranges; with *)
 (* "SecondLedger", the asker's own ledger holds its own ranges alone. The  *)
-(* placed block is the asker's, whose tables name the new pages; the pages *)
-(* of a question whose asker closed are named by no table (the pool waits *)
-(* for no such page set).                                                  *)
+(* placed block is the asker's, whose tables name the new pages. The pool *)
+(* waits for no page set of a question whose asker closed, and no table   *)
+(* names its pages: the pool releases them as they are placed, with no    *)
+(* reader, so they return to the allocator at once, as an undone answer's *)
+(* do.                                                                     *)
 LAnswer ==
     /\ question.kind = "allocate"
     /\ answerer \in opened
@@ -255,13 +257,14 @@ LAnswer ==
              whole == Cardinality(acc) = Len(question.pages)
              b == question.block
              places == {Place(x[1], x[2].off, x[2].len) : x \in acc}
-         IN /\ held' = IF whole
+             kept == whole /\ asker \in opened
+         IN /\ held' = IF kept
                        THEN [a \in Arenas |-> held[a] \cup
                                {Range(x[2].off, x[2].len, Live(b)) : x \in {y \in acc : y[1] = a}}]
                        ELSE held
-            /\ freed' = IF whole THEN {} ELSE places
-            /\ ownerOf' = IF whole /\ asker \in opened THEN [ownerOf EXCEPT ![b] = asker] ELSE ownerOf
-            /\ named' = IF whole /\ asker \in opened
+            /\ freed' = IF kept THEN {} ELSE places
+            /\ ownerOf' = IF kept THEN [ownerOf EXCEPT ![b] = asker] ELSE ownerOf
+            /\ named' = IF kept
                         THEN [named EXCEPT ![asker] = @ \cup {<<b, pl>> : pl \in places}]
                         ELSE named
             /\ IF whole \/ question.second
@@ -457,13 +460,10 @@ OneTable ==
     \A p, q \in Principals : \A x \in named[p] :
         p # q => \A y \in named[q] : x[1] # y[1]
 
-(* A move of a live page that a principal's tables name is carried by a   *)
-(* principal whose tables name its source: only that principal's workers  *)
-(* repoint them at its end.                                                *)
+(* A move of a live page is carried by the principal whose tables name    *)
+(* its source: only that principal's workers repoint them at its end.     *)
 MovedByTables ==
-    \A f \in flights :
-        f.released = Unreleased /\ (\E p \in Principals : <<f.block, f.from>> \in Tables(p))
-            => <<f.block, f.from>> \in Tables(f.by)
+    \A f \in flights : f.released = Unreleased => <<f.block, f.from>> \in Tables(f.by)
 
 (* Every move in flight is carried by a principal whose session is open:  *)
 (* its end can reach the ledger, and its destination is released or       *)
