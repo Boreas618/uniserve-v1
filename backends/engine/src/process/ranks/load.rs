@@ -1555,12 +1555,18 @@ fn load_rank(
     let asked = store
         .ask_room(&loads, available)
         .context("making room for the epoch's weights")?;
+    // The device's and the ledger's statement of the GPU once the room was made, before the
+    // derivation: what the load takes beside the ledger shows as `outside` growing.
+    let (free, ledger, outside) = device_memory(&client, device)?;
     if asked > 0 {
         tracing::info!(
             rank = model_runner.rank(),
             device = %device,
             asked,
             available,
+            free,
+            ledger,
+            outside,
             "the serving epoch made room for the weights the rank's load adds"
         );
     }
@@ -1575,6 +1581,7 @@ fn load_rank(
     )
     .context("deriving the rank's weights from another epoch's copies")?;
     if derived.mapped + derived.derived > 0 {
+        let (free_after, ledger_after, outside_after) = device_memory(&client, device)?;
         tracing::info!(
             rank = model_runner.rank(),
             device = %device,
@@ -1582,15 +1589,25 @@ fn load_rank(
             derived = derived.derived,
             derived_bytes = derived.bytes,
             loaded = derived.loaded,
+            free_before = free,
+            ledger_before = ledger,
+            outside_before = outside,
+            free_after,
+            ledger_after,
+            outside_after,
             "the rank's weights from another epoch's copies"
         );
     }
     let (model, _) =
         load_model_weights(&model_runner, store.as_ref(), &experts, (device, &kernels))?;
+    let (free, ledger, outside) = device_memory(&client, device)?;
     tracing::info!(
         rank = model_runner.rank(),
         device = %device,
         checkpoint_bytes = store.checkpoint_bytes(),
+        free,
+        ledger,
+        outside,
         "the rank's load published the weights it read from the checkpoint"
     );
     let weights = store.finish().context(
@@ -2484,4 +2501,22 @@ fn process_token() -> [u8; 16] {
         out[8..].copy_from_slice(&hi);
         out
     })
+}
+
+/// The GPU of `device` as the device and the Storage Server's ledger state it: the bytes the
+/// device has free, the bytes the ledger counts on it (every reservation of every quota of the
+/// GPU, [`StorageClient::gpu_ledger`]), and the bytes in use on the device beyond what the
+/// ledger counts (in use: the device's total less its free bytes). A positive `outside` is
+/// device memory no quota counts; a negative one is what the ledger reserves that the device
+/// has not allocated yet.
+///
+/// # Errors
+///
+/// When the device's memory or the ledger cannot be read.
+fn device_memory(client: &StorageClient, device: DeviceId) -> Result<(u64, u64, i64)> {
+    let memory = device.memory_info()?;
+    let ledger = client.gpu_ledger(device)?;
+    let used = i128::from(memory.total.saturating_sub(memory.free));
+    let outside = (used - i128::from(ledger)).clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+    Ok((memory.free, ledger, outside as i64))
 }
