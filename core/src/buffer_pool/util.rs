@@ -8,7 +8,7 @@ use vstd::prelude::*;
 
 use crate::key::Key;
 use crate::storage::{
-    BlockState, Class, GroupId, Groups, Lender, Medium, Segment, Segments, Stamps,
+    BlockState, Class, GroupId, Groups, Lender, Medium, Segment, Segments, Stamps, VERSIONS,
 };
 
 verus! {
@@ -1210,14 +1210,17 @@ pub(crate) fn take_units(
     taken
 }
 
-/// Checks whether a session's `Open` version window agrees with `VERSIONS` (`16`).
+/// Checks whether a session's `Open` version window shares a version with [`VERSIONS`], the
+/// window of the buffer pool's interface this build speaks; returns the newest version both
+/// speak, or the refusal naming both windows.
 pub(crate) fn versions_agree(oldest: u32, newest: Option<u32>) -> (res: Result<u32, String>) {
     let hi = match newest {
         Some(0) | None => oldest,
         Some(v) => v,
     };
-    if oldest > 0 && oldest <= hi && oldest <= 16 && 16 <= hi {
-        return Ok(16);
+    let (pool_oldest, pool_newest) = (VERSIONS.oldest(), VERSIONS.newest());
+    if oldest > 0 && oldest <= hi && oldest <= pool_newest && pool_oldest <= hi {
+        return Ok(if hi < pool_newest { hi } else { pool_newest });
     }
     let mut msg = "the engine speaks versions ".to_owned();
     push_u64(&mut msg, oldest as u64);
@@ -1233,7 +1236,13 @@ pub(crate) fn versions_agree(oldest: u32, newest: Option<u32>) -> (res: Result<u
             push_u64(&mut msg, shown as u64);
         }
     }
-    msg.push_str(" of the buffer pool's interface and the buffer pool 16, which share none");
+    msg.push_str(" of the buffer pool's interface and the buffer pool ");
+    push_u64(&mut msg, pool_oldest as u64);
+    if pool_oldest != pool_newest {
+        msg.push_str(" to ");
+        push_u64(&mut msg, pool_newest as u64);
+    }
+    msg.push_str(", which share none");
     Err(msg)
 }
 

@@ -351,18 +351,24 @@ impl Versions {
     }
 }
 
-/// The versions of the buffer-pool runtime interface this build speaks.
+/// The versions of the buffer-pool runtime interface this build speaks: 16, and 17, whose
+/// completions include [`Completion::Fixed`] ([`FIXED_SINCE`]).
 pub exec const VERSIONS: Versions
     ensures
         VERSIONS.wf(),
         VERSIONS.spec_oldest() == 16,
-        VERSIONS.spec_newest() == 16,
+        VERSIONS.spec_newest() == 17,
 {
     Versions {
         oldest: 16,
-        newest: 16,
+        newest: 17,
     }
 }
+
+/// The first version of the buffer-pool runtime interface whose completions include
+/// [`Completion::Fixed`]. A session agreed on an older version is never written one: its
+/// engine's decoder refuses the variant, and its allocator has no way to be told fixity.
+pub const FIXED_SINCE: u32 = 17;
 
 /// Error decoding a queue-pair wire record.
 #[derive(Clone, Debug, PartialEq, Eq)]

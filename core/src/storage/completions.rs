@@ -821,7 +821,7 @@ impl Completion {
             return Err(wire_err_u8(
                 "completion variant ",
                 tag,
-                " is of no version this build speaks (16)",
+                " is of no version this build speaks (16 to 17)",
             ));
         };
         reader.end()?;
