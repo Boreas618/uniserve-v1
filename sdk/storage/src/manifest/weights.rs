@@ -46,6 +46,9 @@ pub struct RetainedStorage {
     pub storage: Storage,
 }
 
+/// The GPUs of a host that hold each retained chunk, by the chunk's key.
+type Held = HashMap<Key, BTreeSet<Gpu>>;
+
 /// What a reader takes from a manifest's text: its version, fingerprints
 /// and storages.
 #[derive(Deserialize)]
@@ -105,34 +108,69 @@ pub fn sources<E>(
     fingerprints: &BTreeMap<String, String>,
     read: impl FnMut(Key) -> Result<Option<String>, E>,
 ) -> Result<Option<Sources>, E> {
-    let (links, ends, task_ns) = listing
-        .transfer
-        .as_ref()
-        .map(|transfer| {
-            (
-                transfer.links.clone(),
-                transfer.ends.clone(),
-                transfer.task_ns.unwrap_or(0),
-            )
+    Ok(Retained::read(listing, deployment, epochs, read)?.sources(fingerprints))
+}
+
+/// The weights manifests the selected epochs of a deployment retain on a host, read and parsed,
+/// and the GPUs holding each retained chunk: what [`sources`] selects a model's storages from by
+/// the model's fingerprints. Reading and parsing need nothing of the model, so a reader can do
+/// them while it opens the model, and select once it has the fingerprints
+/// ([`Retained::sources`]).
+pub struct Retained {
+    held: Held,
+    /// The manifests of a version this reader reads, in the order of their keys.
+    manifests: Vec<Read>,
+    links: Vec<LinkBandwidth>,
+    ends: Vec<EndBandwidth>,
+    task_ns: u64,
+}
+
+impl Retained {
+    /// Reads the manifests the selected `epochs` of `deployment` retain on the host `listing`
+    /// lists, through `read` as [`sources`] takes it. A manifest that is no longer retained, is
+    /// not JSON of a manifest or states another version names no storage.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `read` fails.
+    pub fn read<E>(
+        listing: &Listing,
+        deployment: &str,
+        epochs: Option<&[u64]>,
+        read: impl FnMut(Key) -> Result<Option<String>, E>,
+    ) -> Result<Self, E> {
+        let (links, ends, task_ns) = listing
+            .transfer
+            .as_ref()
+            .map(|transfer| {
+                (
+                    transfer.links.clone(),
+                    transfer.ends.clone(),
+                    transfer.task_ns.unwrap_or(0),
+                )
+            })
+            .unwrap_or_default();
+        let (held, manifests) = parse(&listing.tensors, deployment, epochs, read)?;
+        Ok(Self {
+            held,
+            manifests,
+            links,
+            ends,
+            task_ns,
         })
-        .unwrap_or_default();
-    let ranks = ranks_from_tensors(
-        &listing.tensors,
-        deployment,
-        epochs,
-        fingerprints,
-        read,
-        None,
-    )?;
-    if ranks.is_empty() {
-        return Ok(None);
     }
-    Ok(Some(Sources {
-        epoch: Epoch { ranks },
-        links,
-        ends,
-        task_ns,
-    }))
+
+    /// The source epoch of a model whose tensors have the digests `fingerprints`, as
+    /// [`sources`] states it; `None` when no manifest names a storage of it.
+    pub fn sources(&self, fingerprints: &BTreeMap<String, String>) -> Option<Sources> {
+        let ranks = select(&self.held, &self.manifests, fingerprints, None);
+        (!ranks.is_empty()).then(|| Sources {
+            epoch: Epoch { ranks },
+            links: self.links.clone(),
+            ends: self.ends.clone(),
+            task_ns: self.task_ns,
+        })
+    }
 }
 
 /// The weights the selected `epochs` of `deployment` retain on the peer host at `endpoint`, as
@@ -155,18 +193,12 @@ pub fn peer_sources(
         .iter()
         .map(|manifest| (manifest.key, manifest.text.as_str()))
         .collect();
-    let Ok(ranks) = ranks_from_tensors(
-        &weights.tensors,
-        deployment,
-        epochs,
-        fingerprints,
-        |key| {
-            Ok::<Option<String>, std::convert::Infallible>(
-                manifests.get(&key).map(|text| (*text).to_owned()),
-            )
-        },
-        Some(endpoint),
-    );
+    let Ok((held, parsed)) = parse(&weights.tensors, deployment, epochs, |key| {
+        Ok::<Option<String>, std::convert::Infallible>(
+            manifests.get(&key).map(|text| (*text).to_owned()),
+        )
+    });
+    let ranks = select(&held, &parsed, fingerprints, Some(endpoint));
     (!ranks.is_empty()).then_some(Epoch { ranks })
 }
 
@@ -319,20 +351,18 @@ fn retained(tensor: &TensorListing, deployment: &str, epochs: Option<&[u64]>) ->
         })
 }
 
-/// Extracts source ranks per GPU from `tensors` and their manifest texts (`read`). When
-/// `remote_endpoint` is `Some(endpoint)`, every chunk of each storage on GPU `gpu` is bound as
-/// [`Binding::Remote`] at `endpoint` and `Location::Device { gpu }`.
-fn ranks_from_tensors<E>(
+/// The GPUs holding each chunk the selected `epochs` of `deployment` retain among `tensors`,
+/// and the manifests they retain, read through `read` in the order of their keys and parsed
+/// each on a thread of its own: a manifest states every storage of a rank, and parsing the
+/// host's manifests one after another would add their times.
+fn parse<E>(
     tensors: &[TensorListing],
     deployment: &str,
     epochs: Option<&[u64]>,
-    fingerprints: &BTreeMap<String, String>,
     mut read: impl FnMut(Key) -> Result<Option<String>, E>,
-    remote_endpoint: Option<&str>,
-) -> Result<Vec<Rank>, E> {
-    // The GPUs holding each chunk, and the manifests.
-    let mut held: HashMap<Key, BTreeSet<Gpu>> = HashMap::new();
-    let mut manifests = BTreeSet::new();
+) -> Result<(Held, Vec<Read>), E> {
+    let mut held = Held::new();
+    let mut keys = BTreeSet::new();
     for tensor in tensors
         .iter()
         .filter(|tensor| retained(tensor, deployment, epochs))
@@ -342,79 +372,135 @@ fn ranks_from_tensors<E>(
                 held.entry(tensor.key).or_default().insert(gpu);
             }
             Location::Host { .. } if tensor.name == NAME => {
-                manifests.insert(tensor.key);
+                keys.insert(tensor.key);
             }
             Location::Host { .. } => {}
         }
     }
 
-    // Each source storage once per GPU, whatever manifests name it.
-    let mut by_gpu: BTreeMap<Gpu, BTreeMap<Vec<u8>, Storage>> = BTreeMap::new();
-    for key in manifests {
-        let Some(text) = read(key)? else {
-            continue;
-        };
-        // A manifest of another version or format names no source.
-        let Ok(manifest) = serde_json::from_str::<Read>(&text) else {
-            continue;
-        };
-        if manifest.version != VERSION {
-            continue;
-        }
-        for storage in &manifest.storages {
-            if storage.device.is_none() {
-                continue;
-            }
-            // Packed storage can hold independently keyed tensors. Keep
-            // each matching field available to the manifest's computation; the
-            // chunks still name the original backing bytes.
-            let mut source = storage.storage.clone();
-            source.layout.fields.retain(|field| {
-                field.tensor.rsplit_once('/').is_some_and(|(tensor, _)| {
-                    fingerprints
-                        .get(tensor)
-                        .is_some_and(|wanted| manifest.fingerprints.get(tensor) == Some(wanted))
-                })
-            });
-            if source.layout.fields.is_empty() {
-                continue;
-            }
-            let mut gpus: Option<BTreeSet<Gpu>> = None;
-            for chunk in &storage.storage.chunks {
-                let on = held.get(&chunk.key).cloned().unwrap_or_default();
-                gpus = Some(match gpus {
-                    None => on,
-                    Some(gpus) => gpus.intersection(&on).copied().collect(),
-                });
-            }
-            // Serializing a storage of strings and numbers cannot fail.
-            #[expect(
-                clippy::expect_used,
-                reason = "storage contains only JSON-compatible values"
-            )]
-            let identity = serde_json::to_vec(&source).expect("storage contains JSON values");
-            for gpu in gpus.unwrap_or_default() {
-                let mut bound = source.clone();
-                if let Some(endpoint) = remote_endpoint {
-                    for chunk in &mut bound.chunks {
-                        chunk.binding = Binding::Remote {
-                            endpoint: endpoint.to_owned(),
-                            at: Location::Device { gpu },
-                        };
-                    }
-                }
-                by_gpu
-                    .entry(gpu)
-                    .or_default()
-                    .insert(identity.clone(), bound);
-            }
+    let mut texts = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(text) = read(key)? {
+            texts.push(text);
         }
     }
-    Ok(by_gpu
+    let manifests = std::thread::scope(|scope| {
+        let parsing: Vec<_> = texts
+            .iter()
+            .map(|text| {
+                // A manifest of another version or format names no source.
+                scope.spawn(move || {
+                    serde_json::from_str::<Read>(text)
+                        .ok()
+                        .filter(|manifest| manifest.version == VERSION)
+                })
+            })
+            .collect();
+        parsing
+            .into_iter()
+            .filter_map(|parsed| parsed.join().ok().flatten())
+            .collect()
+    });
+    Ok((held, manifests))
+}
+
+/// The source ranks, one per GPU, of the storages of `manifests` whose fields hold tensors of
+/// the digests `fingerprints` and whose chunks the GPU holds all of (`held`). When
+/// `remote_endpoint` is `Some(endpoint)`, every chunk of each storage on GPU `gpu` is bound as
+/// [`Binding::Remote`] at `endpoint` and `Location::Device { gpu }`. Each manifest's storages
+/// are selected on a thread of its own and merged in the manifests' order; a storage several
+/// manifests name is one source per GPU either way.
+fn select(
+    held: &Held,
+    manifests: &[Read],
+    fingerprints: &BTreeMap<String, String>,
+    remote_endpoint: Option<&str>,
+) -> Vec<Rank> {
+    let selected: Vec<Vec<(Gpu, Vec<u8>, Storage)>> = std::thread::scope(|scope| {
+        let selecting: Vec<_> = manifests
+            .iter()
+            .map(|manifest| {
+                scope.spawn(move || select_one(held, manifest, fingerprints, remote_endpoint))
+            })
+            .collect();
+        selecting
+            .into_iter()
+            .map(|selecting| selecting.join().unwrap_or_default())
+            .collect()
+    });
+
+    // Each source storage once per GPU, whatever manifests name it, in the order of its
+    // serialized form.
+    let mut by_gpu: BTreeMap<Gpu, BTreeMap<Vec<u8>, Storage>> = BTreeMap::new();
+    for (gpu, identity, storage) in selected.into_iter().flatten() {
+        by_gpu.entry(gpu).or_default().insert(identity, storage);
+    }
+    by_gpu
         .into_iter()
         .map(|(gpu, storages)| Rank {
             gpu: Some(gpu),
             storages: storages.into_values().collect(),
         })
-        .collect())
+        .collect()
+}
+
+/// The storages of one manifest [`select`] keeps, each with the GPU it is a source on and its
+/// serialized form.
+fn select_one(
+    held: &Held,
+    manifest: &Read,
+    fingerprints: &BTreeMap<String, String>,
+    remote_endpoint: Option<&str>,
+) -> Vec<(Gpu, Vec<u8>, Storage)> {
+    let mut selected = Vec::new();
+    for storage in &manifest.storages {
+        if storage.device.is_none() {
+            continue;
+        }
+        let mut gpus: Option<BTreeSet<Gpu>> = None;
+        for chunk in &storage.storage.chunks {
+            let on = held.get(&chunk.key).cloned().unwrap_or_default();
+            gpus = Some(match gpus {
+                None => on,
+                Some(gpus) => gpus.intersection(&on).copied().collect(),
+            });
+        }
+        let gpus = gpus.unwrap_or_default();
+        if gpus.is_empty() {
+            continue;
+        }
+        // Packed storage can hold independently keyed tensors. Keep each matching field
+        // available to the manifest's computation; the chunks still name the original backing
+        // bytes.
+        let mut source = storage.storage.clone();
+        source.layout.fields.retain(|field| {
+            field.tensor.rsplit_once('/').is_some_and(|(tensor, _)| {
+                fingerprints
+                    .get(tensor)
+                    .is_some_and(|wanted| manifest.fingerprints.get(tensor) == Some(wanted))
+            })
+        });
+        if source.layout.fields.is_empty() {
+            continue;
+        }
+        // Serializing a storage of strings and numbers cannot fail.
+        #[expect(
+            clippy::expect_used,
+            reason = "storage contains only JSON-compatible values"
+        )]
+        let identity = serde_json::to_vec(&source).expect("storage contains JSON values");
+        for gpu in gpus {
+            let mut bound = source.clone();
+            if let Some(endpoint) = remote_endpoint {
+                for chunk in &mut bound.chunks {
+                    chunk.binding = Binding::Remote {
+                        endpoint: endpoint.to_owned(),
+                        at: Location::Device { gpu },
+                    };
+                }
+            }
+            selected.push((gpu, identity.clone(), bound));
+        }
+    }
+    selected
 }

@@ -62,6 +62,20 @@ pub(crate) fn tensor_id(key: &WeightKey, region: &Region) -> String {
     )
 }
 
+/// Every field's tensor of `storage`, a weight's storage ([`storage()`]), with its fingerprint, as
+/// [`fingerprints`] states them for the weight: a field names its tensor by [`tensor_id`]
+/// followed by `/data`, and a tensor id ends in the fingerprint after its last `#`, so the
+/// fingerprints are read from the names without hashing the weight again.
+pub(crate) fn stated_fingerprints(
+    storage: &Storage,
+) -> impl Iterator<Item = (String, String)> + '_ {
+    storage.layout.fields.iter().filter_map(|field| {
+        let id = field.tensor.strip_suffix("/data")?;
+        let (_, fingerprint) = id.rsplit_once('#')?;
+        Some((id.to_owned(), fingerprint.to_owned()))
+    })
+}
+
 /// `bytes` in lowercase hexadecimal.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -697,6 +711,23 @@ mod tests {
         let manifest = Manifest::compute(&uncalibrated).unwrap();
         assert_eq!(manifest.mappings.len(), 6);
         assert!(manifest.copies.is_empty() && manifest.missing.is_empty());
+    }
+
+    /// The fingerprints a rank's storages state are those its weights' keys hash to, so a
+    /// reader of the storages selects the same retained sources as one that hashes the keys.
+    #[test]
+    fn storages_state_the_fingerprints_of_their_weights() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint = checkpoint(directory.path());
+        let keys: Vec<WeightKey> = (0..4)
+            .flat_map(|rank| rank_keys(&checkpoint, 4, rank))
+            .collect();
+        let stated: BTreeMap<String, String> = keys
+            .iter()
+            .map(|key| storage(key, storage_key(key)).unwrap())
+            .flat_map(|storage| stated_fingerprints(&storage).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(stated, fingerprints(&keys));
     }
 
     #[test]
