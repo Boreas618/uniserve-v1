@@ -26,7 +26,11 @@
 //!
 //! A function whose calls follow each other in a request's plan (a diffusion's denoising steps)
 //! is served from CUDA graphs ([`Captures`]): one per request shape the deployment admits
-//! ([`media_bucket`]), captured when the worker warms the runner up (`Runner::warm`). In place of
+//! ([`media_bucket`]), captured when the worker warms the runner up (`Runner::warm`). The rank's
+//! load walks every call the rank computes and every bucket once under a planning context before
+//! the division of the GPU's quota ([`MediaRunner::plan_load`]): the native kernels do their
+//! first-use host work there, outside any capture, and the workspaces their plan entries state
+//! join the media region the division sizes, so the warm-up only captures. In place of
 //! the request's contexts, such a call is lent fixed tensors of the runner's at the start of the
 //! media region (the captured state), so a graph reads and writes the same addresses for every
 //! request; a replay copies the slot's contexts into them before the launch and back after it,
@@ -136,6 +140,94 @@ struct Progress {
     delivered: HashSet<String>,
     /// The calls the rank computed ahead of their turn, which it passes when they come.
     ahead: BTreeSet<u32>,
+}
+
+/// What a media rank's load planning pass did on its device ([`MediaRunner::plan_load`]).
+#[derive(Debug, Default)]
+pub(crate) struct MediaPlan {
+    /// The furthest byte any walked call's forward reached from an empty region, the workspaces
+    /// its plan entries state included: one call's activations, as [`Measured::peak`] counts
+    /// them without those workspaces.
+    pub(crate) peak: u64,
+    /// The native kernels whose first use the captured buckets' walks planned.
+    pub(crate) used: FirstUses,
+    /// The candidate capture buckets whose call cannot run over captured state alone, left eager.
+    pub(crate) refused: BTreeSet<Bucket>,
+    /// The eager calls walked.
+    pub(crate) calls: usize,
+    /// The captured buckets walked.
+    pub(crate) buckets: usize,
+    /// What the plan entries did over every walk.
+    pub(crate) planned: ops::plan::Planned,
+    /// The bytes of the planning region the runs wrote in, released with the pass.
+    pub(crate) region: u64,
+    /// The host time of the pass.
+    pub(crate) walk: std::time::Duration,
+}
+
+impl MediaPlan {
+    /// Adds one walk's cost: its reach to the peak and its plan entries' work to the totals.
+    fn add(&mut self, cost: super::graphs::PlanCost) {
+        self.peak = self.peak.max(cost.reached);
+        self.planned.calls += cost.planned.calls;
+        self.planned.runs += cost.planned.runs;
+        self.planned.run_time += cost.planned.run_time;
+    }
+}
+
+/// The forward of a media rank's load planning walks ([`MediaRunner::plan_load`]): the call it
+/// is handed, computed by the rank's model.
+struct MediaWalk {
+    model: Arc<PackageModel>,
+    graphs: Graphs,
+    /// The call the next walk computes.
+    call: RefCell<Option<MediaCall>>,
+}
+
+impl MediaWalk {
+    /// Walks `call` once under a planning context of these graphs, labelled `bucket`
+    /// ([`Graphs::plan`]).
+    fn plan(
+        &self,
+        bucket: &Bucket,
+        call: MediaCall,
+        kernels: &Arc<ops::Generation>,
+    ) -> Result<super::graphs::PlanCost> {
+        *self.call.borrow_mut() = Some(call);
+        let cost = self.graphs.plan(self, bucket, kernels);
+        *self.call.borrow_mut() = None;
+        cost
+    }
+}
+
+impl Forward for MediaWalk {
+    fn buckets(&self) -> Vec<Bucket> {
+        Vec::new()
+    }
+
+    fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
+        let call = self.call.borrow();
+        let call = call.as_ref().ok_or_else(|| {
+            Error::Invariant(format!(
+                "the walk of bucket {bucket} was handed no media call"
+            ))
+        })?;
+        self.model.call_media(call)?;
+        Ok(Vec::new())
+    }
+
+    /// Nothing: a media call's bucket has no input tensors.
+    fn idle_inputs(&self, _bucket: &Bucket, _columns: &mut [u8]) -> Result<()> {
+        Ok(())
+    }
+
+    fn graphs(&self) -> &Graphs {
+        &self.graphs
+    }
+
+    fn packages(&self) -> Arc<dyn ops::Packages> {
+        self.model.packages()
+    }
 }
 
 /// A buffer's move between two ranks of the group before a call that reads it.
@@ -441,6 +533,169 @@ impl MediaRunner {
             .bytes(),
         };
         Ok((keys, measured))
+    }
+
+    /// Plans the rank's media calls on its device at its load, before the division of the GPU's
+    /// quota and with no capture of the process open (module documentation, "Captured calls"):
+    /// every call the profile computes ([`MediaRunner::profile`], `records` as
+    /// [`MediaRunner::whole_plans`] marks them) and every bucket of `captures`, each walked once
+    /// under a planning context of `model`, the loaded model, along `partitionings`
+    /// ([`Graphs::plan`]). A call is lent what it is lent when served: an eager call the request's
+    /// buffers and pages, a captured call the captured state, all as tensors of a meta context,
+    /// whose addresses no plan entry reads. The walks run on `stream` under `kernels`, with
+    /// `values` bytes of host values a call stages.
+    ///
+    /// Each plan entry the walks meet does the host work a first launch of its shape would do
+    /// (a cuDNN execution plan, a cuBLASLt algorithm's kernels) and states the workspace its
+    /// launch takes, which the walk allocates as the launch does: the furthest byte any walk
+    /// reached is one call's activations with those workspaces, which the meta profile does
+    /// not count. The memory the entries' runs write is a planning region of the pass, released
+    /// when it returns: a media runner plans nothing once it serves.
+    ///
+    /// # Errors
+    ///
+    /// The model's refusal of a call, a plan entry's refusal, or device memory the region cannot
+    /// grow by.
+    pub(crate) fn plan_load(
+        model: &Arc<PackageModel>,
+        (functions, captures): (&[String], &Captures),
+        partitionings: &BTreeMap<String, Partitioning>,
+        records: &[(Arc<Media>, bool)],
+        (stream, kernels, values): (Stream, &Arc<ops::Generation>, u64),
+    ) -> Result<MediaPlan> {
+        let began = std::time::Instant::now();
+        let graphs = Graphs::load_planning(
+            stream,
+            Arc::clone(kernels),
+            0,
+            &super::graphs::Profiles::of_values(values),
+            None,
+        )?;
+        let walk = MediaWalk {
+            model: Arc::clone(model),
+            graphs,
+            call: RefCell::new(None),
+        };
+        let bind = |function: &str| -> Result<()> {
+            match partitionings.get(function) {
+                Some(partitioning) => {
+                    walk.graphs
+                        .set_axes(partitioning.members.clone())
+                        .map_err(|error| {
+                            Error::Invariant(format!("binding {function}'s axes: {error}"))
+                        })?;
+                    model.partition(Some(partitioning.axes.clone()));
+                }
+                None => model.partition(None),
+            }
+            Ok(())
+        };
+        let mut plan = MediaPlan::default();
+
+        // The request's buffers, the pages and the captured state are a meta context's: a walk
+        // reads none of their memory, and serving allocates them apart from a call's activations.
+        // Their addresses start one alignment unit up, so no plan entry's argument check takes one
+        // for a null pointer.
+        let contexts = model.contexts();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a meta context's address space is a value no launch reads"
+        )]
+        let meta = ops::Context::meta(Some(platform::DeviceRange::new(
+            platform::DevicePtr::from_address(ops::allocator::ALIGNMENT),
+            (u64::MAX / 4) as usize,
+        )));
+        let (pages, state) = {
+            let _guard = meta.enter();
+            (meta_pages(&contexts)?, captures.allocate_state(None)?)
+        };
+
+        // Every eager call the profile computes, in its order.
+        for (media, whole) in records {
+            let held = {
+                let _guard = meta.enter();
+                allocate(model, media, None)?
+            };
+            let mut seen: Vec<String> = Vec::new();
+            for (index, function) in model_plan(model, media)?.into_iter().enumerate() {
+                if !functions.contains(&function) || (!*whole && seen.contains(&function)) {
+                    continue;
+                }
+                bind(&function)?;
+                let index = u32::try_from(index).unwrap_or(u32::MAX);
+                let call = lent(&contexts, &pages, &held, media, (&function, index));
+                plan.add(walk.plan(&media_bucket(&function, media), call, kernels)?);
+                plan.calls += 1;
+                seen.push(function);
+            }
+        }
+
+        // Every captured bucket, over the captured state: the kernels its launch table holds are
+        // the ones its capture launches, whose first use the walk planned. A repeated function
+        // that reads a request buffer or prompt ids refuses a captured call, which lends contexts
+        // alone: its eager call was already planned above, so its bucket stays eager.
+        for (bucket, media, index) in captures.planned() {
+            bind(&bucket.function)?;
+            let call = || {
+                captured(
+                    model,
+                    (&contexts, &state),
+                    &bucket.function,
+                    (Arc::clone(&media), index),
+                )
+            };
+            let profiled = call().and_then(|media_call| {
+                *walk.call.borrow_mut() = Some(media_call);
+                let result = walk
+                    .graphs
+                    .profile_buckets(&walk, std::slice::from_ref(&bucket));
+                *walk.call.borrow_mut() = None;
+                result
+            });
+            if let Err(error) = profiled {
+                tracing::warn!(
+                    %bucket,
+                    %error,
+                    "a media call's bucket cannot run over captured state alone; leaving it eager"
+                );
+                plan.refused.insert(bucket);
+                continue;
+            }
+            let first = walk.graphs.first_uses(&bucket, None, kernels, &plan.used)?;
+            let cost = walk.plan(&bucket, call()?, kernels)?;
+            plan.add(cost);
+            let reached = cost.reached;
+            tracing::info!(
+                %bucket,
+                first_uses = first.len(),
+                reached,
+                "the media rank's load planned a captured bucket"
+            );
+            for kernel in &first {
+                plan.used
+                    .insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
+            }
+            plan.buckets += 1;
+        }
+
+        plan.region = walk
+            .graphs
+            .planning_held()
+            .map_or(0, |region| region.bytes());
+        // Drop the walk and flush deferred CUDA frees so the media planning region is actually
+        // released before the division measures this process's device memory.
+        drop(walk);
+        platform::reclaim::flush()?;
+        plan.walk = began.elapsed();
+        Ok(plan)
+    }
+
+    /// Makes what the rank's load planning pass found ([`MediaRunner::plan_load`]) the runner's:
+    /// the native kernels whose first use it planned, so warm-up captures without an eager
+    /// forward, and the buckets that cannot run over captured state alone, left eager.
+    pub(crate) fn hold_planned(&mut self, plan: MediaPlan) {
+        self.used.extend(plan.used);
+        self.refused.extend(plan.refused);
     }
 
     /// Which of `records` the profile computes whole: the first of each plan, normalized to its
@@ -1053,6 +1308,9 @@ impl MediaRunner {
     /// eagerly.
     fn warm_buckets(&mut self) -> Result<()> {
         for (bucket, media, index) in self.captures.planned() {
+            if self.refused.contains(&bucket) {
+                continue;
+            }
             if let Err(error) = self.capture(&bucket, (&media, index), false) {
                 tracing::warn!(%bucket, %error, "a media call's bucket was not captured");
                 self.refused.insert(bucket);
@@ -1062,13 +1320,15 @@ impl MediaRunner {
     }
 
     /// Captures `bucket`'s forward under the serving generation, computing the call at `index`
-    /// of `media` over the captured state, and installs its graph. The native kernels whose
-    /// first use has not run on the device first run in an eager forward of the call, unless
-    /// `warmed` states that an eager call of the bucket just ran them under that generation.
+    /// of `media` over the captured state, and installs its graph. Every native kernel the
+    /// bucket launches had its first use planned at the rank's load (`MediaRunner::plan_load`),
+    /// or, when `warmed` states it, run by an eager call of the bucket under that generation just
+    /// before.
     ///
     /// # Errors
     ///
-    /// What the forward, the eager run, the capture or the install refuses.
+    /// A native kernel of the bucket whose first use neither happened, or what the forward, the
+    /// capture or the install refuses.
     fn capture(
         &mut self,
         bucket: &Bucket,
@@ -1091,16 +1351,17 @@ impl MediaRunner {
         self.graphs
             .profile_buckets(&*self, std::slice::from_ref(bucket))?;
 
+        // The rank's load planned the first use of every native kernel a bucket of the deployment
+        // launches (`MediaRunner::plan_load`); a recapture under a later generation follows an
+        // eager call of the bucket under that generation, which ran its first uses.
         let first = self.graphs.first_uses(bucket, None, &kernels, &self.used)?;
         if !first.is_empty() && !warmed {
-            // Every rank of the group runs this forward at the same point (its warm-up, before
-            // any request), so its eager collectives meet.
-            let call = self.computed(bucket)?;
-            self.graphs
-                .run_eager(self.model.packages(), self.staging, || {
-                    self.model.call_media(&call)
-                })?;
-            self.synchronize()?;
+            return Err(Error::Invariant(format!(
+                "{} native kernels bucket {bucket} launches under generation {} were neither \
+                 planned at the rank's load nor run by an eager call of it",
+                first.len(),
+                kernels.number()
+            )));
         }
         for kernel in &first {
             self.used
@@ -1218,46 +1479,12 @@ impl MediaRunner {
             Some(current) => current,
             None => self.captures.record_of(bucket)?,
         };
-        let workspace = self.model.workspace(&media)?;
-
-        let contexts = self
-            .contexts
-            .iter()
-            .zip(&self.state)
-            .map(|(context, state)| {
-                let halves = match (state, context.is_overwrite(), context.is_content()) {
-                    (Some(state), true, _) => (None, Some(state.clone())),
-                    (Some(state), false, true) => {
-                        let buffer = workspace
-                            .iter()
-                            .find(|buffer| buffer.name == context.name)
-                            .ok_or_else(|| {
-                                Error::Invalid(format!(
-                                    "the model states no buffer of the context `{}` of a captured call",
-                                    context.name
-                                ))
-                            })?;
-                        let elements = buffer.extents.iter().product::<usize>();
-                        let rows = state
-                            .narrow(0, 0, elements)
-                            .and_then(|rows| rows.reshape(buffer.extents.clone()))
-                            .map_err(|error| Error::Invalid(error.to_string()))?;
-                        (Some(rows.clone()), Some(rows))
-                    }
-                    _ => (None, None),
-                };
-                Ok((context.name.clone(), halves.0, halves.1))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(MediaCall {
-            function: bucket.function.to_string(),
-            media: Some(media),
-            index,
-            ids: None,
-            offsets: None,
-            contexts,
-            workspace: Vec::new(),
-        })
+        captured(
+            &self.model,
+            (&self.contexts, &self.state),
+            &bucket.function,
+            (media, index),
+        )
     }
 
     /// The container of `row`'s request, whose last call ran on the ranks `computing`: its
@@ -1657,6 +1884,60 @@ fn allocate(model: &PackageModel, media: &Arc<Media>, stream: Option<&Stream>) -
     })
 }
 
+/// The call of `function` at `index` of `media` as a captured bucket computes it (module
+/// documentation, "Captured calls"): lent the captured state `state` of `contexts` in place of the
+/// request's contexts, and no other buffer of the request's and no prompt ids.
+///
+/// # Errors
+///
+/// The model's refusal of the record's workspace, or a content context it states no buffer of.
+fn captured(
+    model: &PackageModel,
+    (contexts, state): (&[ContextLayout], &[Option<Tensor>]),
+    function: &str,
+    (media, index): (Arc<Media>, u32),
+) -> Result<MediaCall> {
+    let workspace = model.workspace(&media)?;
+
+    let contexts = contexts
+        .iter()
+        .zip(state)
+        .map(|(context, state)| {
+            let halves = match (state, context.is_overwrite(), context.is_content()) {
+                (Some(state), true, _) => (None, Some(state.clone())),
+                (Some(state), false, true) => {
+                    let buffer = workspace
+                        .iter()
+                        .find(|buffer| buffer.name == context.name)
+                        .ok_or_else(|| {
+                            Error::Invalid(format!(
+                                "the model states no buffer of the context `{}` of a captured call",
+                                context.name
+                            ))
+                        })?;
+                    let elements = buffer.extents.iter().product::<usize>();
+                    let rows = state
+                        .narrow(0, 0, elements)
+                        .and_then(|rows| rows.reshape(buffer.extents.clone()))
+                        .map_err(|error| Error::Invalid(error.to_string()))?;
+                    (Some(rows.clone()), Some(rows))
+                }
+                _ => (None, None),
+            };
+            Ok((context.name.clone(), halves.0, halves.1))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(MediaCall {
+        function: function.to_owned(),
+        media: Some(media),
+        index,
+        ids: None,
+        offsets: None,
+        contexts,
+        workspace: Vec::new(),
+    })
+}
+
 /// What a call of `function` at `index` of `media` is lent (module documentation): each
 /// overwritten context's page of `pages`, each context keyed by content its rows among `held`'s
 /// buffers, and `held`'s buffers and prompt.
@@ -1700,9 +1981,9 @@ fn lent(
 }
 
 impl Forward for MediaRunner {
-    /// None: the runner captures its buckets itself, at its warm-up (`Runner::warm`), after an
-    /// eager forward that runs its first uses with its group's ranks, which the capture thread's
-    /// planning walk, meeting no other rank, does not.
+    /// None: the runner captures its buckets itself, at its warm-up (`Runner::warm`), every rank
+    /// of its group at the same point, the first uses of their native kernels planned at the
+    /// rank's load (`MediaRunner::plan_load`).
     fn buckets(&self) -> Vec<Bucket> {
         Vec::new()
     }

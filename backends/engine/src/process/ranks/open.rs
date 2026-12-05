@@ -309,13 +309,18 @@ fn open_rank(rank: &mut LoadedRank, region: Option<(u32, &Segments)>) -> Result<
             rank.peaks.inputs,
             2,
         )?;
-        let runner = media_runner(
+        let mut runner = media_runner(
             model_runner,
             rank,
             (graphs, Some(buffers)),
             Some(stream.clone()),
             &cache,
         )?;
+        // The first uses and uncapturable buckets the rank's load found are the runner's, so its
+        // warm-up only captures the buckets that run over captured state.
+        if let Some(plan) = rank.media_planned.take() {
+            runner.hold_planned(plan);
+        }
         streams.push(("device", stream));
         tracing::info!(
             rank = model_runner.rank(),

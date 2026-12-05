@@ -281,6 +281,18 @@ pub(crate) fn media_peaks(measured: crate::runner::media::Measured) -> super::me
     }
 }
 
+/// What the division sizes a media rank's runner by once its load planning pass walked every
+/// call it computes (`MediaRunner::plan_load`): `peaks` with one call's activations the furthest
+/// byte any walk reached, `reached`, in place of the meta profile's, the captured state beside
+/// them. A walk allocates what a launch allocates, the device workspaces its plan entries state
+/// included, which a meta forward does not size.
+pub(crate) fn planned_peaks(peaks: super::memory::Peaks, reached: u64) -> super::memory::Peaks {
+    super::memory::Peaks {
+        graph: reached.saturating_add(peaks.state),
+        ..peaks
+    }
+}
+
 /// The bytes of a media runner's region for `slots` request slots: what its profile states
 /// (`peaks.graph`, the captured state and one call's activations) and every slot's buffers,
 /// which lie at the region's start.
@@ -294,7 +306,7 @@ pub(crate) fn media_region(peaks: &super::memory::Peaks, slots: u32) -> u64 {
 mod tests {
     use hlse::request::Media;
 
-    use super::{Placement, capacity_records, media_peaks, media_region};
+    use super::{Placement, capacity_records, media_peaks, media_region, planned_peaks};
     use crate::memory::division;
     use crate::runner::media::Measured;
 
@@ -336,6 +348,37 @@ mod tests {
 
         let refused = slots(3 * GB + peaks.buffers / 2).unwrap_err().to_string();
         assert!(refused.contains("holds no request slot"), "{refused}");
+    }
+
+    /// A media rank's region is sized by its load planning walks: one call's activations are
+    /// the furthest byte a walk reached, a convolution's workspace its plan entry states
+    /// included, in place of the meta profile's, which does not count it, and a walk that
+    /// reached less than the profile sizes the region by what it reached. The captured state
+    /// stays beside the activations, and each slot's buffers are still counted per slot.
+    #[test]
+    fn a_media_rank_s_region_is_sized_by_its_planning_walks() {
+        let profiled = media_peaks(Measured {
+            peak: 2 * GB,
+            buffers: GB,
+            inputs: 22 << 20,
+            state: GB / 2,
+        });
+
+        // The walk of a call met a convolution whose engine takes 300 MiB of workspace.
+        let workspace = 300 << 20;
+        let planned = planned_peaks(profiled, 2 * GB + workspace);
+        assert_eq!(planned.graph, 2 * GB + workspace + GB / 2);
+        assert_eq!(
+            media_region(&planned, 3),
+            media_region(&profiled, 3) + workspace
+        );
+        assert_eq!(
+            (planned.inputs, planned.buffers, planned.state),
+            (profiled.inputs, profiled.buffers, profiled.state)
+        );
+
+        let smaller = planned_peaks(profiled, GB);
+        assert_eq!(smaller.graph, GB + GB / 2);
     }
 
     /// A largest request is profiled in every prompt capacity that holds its prompt, its prompt

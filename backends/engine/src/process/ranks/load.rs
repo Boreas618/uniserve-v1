@@ -376,6 +376,10 @@ pub(crate) struct TextRank {
     /// ([`plan_load`]), which its serving runner's graphs hold from the rank's opening so its
     /// warm-up captures without planning; `None` for any other rank.
     pub(crate) planning: Option<LoadPlan>,
+    /// What a served media rank's load planning pass found (`MediaRunner::plan_load`), which its
+    /// media runner holds from the rank's opening so its warm-up captures without an eager
+    /// forward and leaves uncapturable buckets eager; `None` for any other rank.
+    pub(crate) media_planned: Option<crate::runner::media::MediaPlan>,
     /// The communicator of the rank's worker group, over the group's one parallel axis (its
     /// tensor, pipeline or sequence ranks); `None` for a group of one and on the meta device.
     pub(crate) group: Option<Arc<ops::Group>>,
@@ -1432,6 +1436,7 @@ fn load_rank(
                     has_content,
                     profiles,
                     planning: None,
+                    media_planned: None,
                     group,
                     block_axes,
                     config: meta_config,
@@ -1469,6 +1474,7 @@ fn load_rank(
                     has_content,
                     profiles,
                     planning: None,
+                    media_planned: None,
                     group,
                     block_axes,
                     config: meta_config,
@@ -1620,6 +1626,50 @@ fn load_rank(
     } else {
         None
     };
+    // A media rank plans its calls and its captured buckets alike (`MediaRunner::plan_load`): the
+    // furthest byte a walked call reached, its plan entries' workspaces included, replaces the
+    // meta profile's peak in the media region, and the kernels whose first use the walks planned
+    // are its runner's, whose warm-up then only captures. The pass's planning region is released
+    // before the division: a media runner plans nothing once it serves.
+    let media_planned = if computes_tokens {
+        None
+    } else {
+        let (functions, computes) = model_runner.media_functions()?;
+        let (processors, modules) = model_runner.processors();
+        let records = model_runner
+            .media_records(&processors, &modules)
+            .context("lowering the deployment's largest requests for the rank's planning pass")?;
+        let captures = crate::runner::media::Captures::of(model.as_ref(), &computes, &records)
+            .context("stating the media calls the rank captures")?;
+        let stream = Stream::new(device)
+            .with_context(|| format!("creating device {}'s stream", device.0))?;
+        let plan = MediaRunner::plan_load(
+            &model,
+            (&functions, &captures),
+            &partitionings,
+            &MediaRunner::whole_plans(&records),
+            (stream, &kernels, peaks.inputs),
+        )
+        .context("planning the rank's media calls at its load")?;
+        let profiled = peaks.graph;
+        peaks = super::media::planned_peaks(peaks, plan.peak);
+        tracing::info!(
+            rank = model_runner.rank(),
+            device = %device,
+            elapsed_ms = elapsed_ms(),
+            calls = plan.calls,
+            buckets = plan.buckets,
+            walk_ms = plan.walk.as_millis() as u64,
+            plan_calls = plan.planned.calls,
+            runs = plan.planned.runs,
+            run_ms = plan.planned.run_time.as_millis() as u64,
+            profiled,
+            planned = peaks.graph,
+            planning_region = plan.region,
+            "the media rank planned its calls: its region is their planning peak"
+        );
+        Some(plan)
+    };
 
     // Steps 11-15: the division of the GPU's quota into the pools, the expert transport of a union
     // member as its package states it, the request slots and the cache's units; on a rank that
@@ -1734,6 +1784,7 @@ fn load_rank(
             has_content,
             profiles,
             planning,
+            media_planned,
             group,
             block_axes,
             config: meta_config,
