@@ -424,6 +424,10 @@ pub(crate) struct Passed {
 /// now on: it joins nodes at its join listener, serves its process socket on its address, the
 /// connections that already waited at the previous one becoming its connections, and its node is
 /// reached at that address. Every connection, process and claim it held goes on as it was.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resuming the service thread receives handoff state, descriptors, network sockets, and retained previous image"
+)]
 pub(crate) fn resume(
     host: String,
     handoff: ServiceHandoff,
@@ -431,6 +435,7 @@ pub(crate) fn resume(
     updater: Updater,
     network: Option<super::super::Network>,
     adopted_launches: Vec<proto::config::EngineArgs>,
+    previous: Option<super::super::PreviousImage>,
     stop: &mut Stop,
 ) -> anyhow::Result<Ended> {
     let mut descriptors = descriptors.into_iter();
@@ -503,7 +508,7 @@ pub(crate) fn resume(
             // The storage server's state is restored before the service goes on, however long
             // that takes: the members' leases are renewed meanwhile.
             let mut local = renewal::renewing(&mut adopted_members, || {
-                Local::adopt(host.clone(), *local, &mut rest, &adopted_launches)
+                Local::adopt(host.clone(), *local, &mut rest, &adopted_launches, previous)
             })?;
             let deployment = local.claims.deployment().to_owned();
             if let Some(joins) = &mut joins {
@@ -626,7 +631,7 @@ pub(crate) fn resume(
             // The storage server's state is restored before the service goes on, however long
             // that takes: the lease is held on meanwhile.
             let local = renewal::beating(&mut leader, &mut lease, || {
-                Local::adopt(host, *local, &mut rest, &adopted_launches)
+                Local::adopt(host, *local, &mut rest, &adopted_launches, previous)
             })?;
             tracing::info!("the service goes on from the previous daemon");
             serve_member(local, leader, version, lease, stop)

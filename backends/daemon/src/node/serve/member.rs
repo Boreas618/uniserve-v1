@@ -131,7 +131,8 @@ async fn member_loop(
                 let _ = command_task.await;
                 return Ok(());
             }
-            MemberEnded::ExecCommit(state) => {
+            MemberEnded::ExecCommit(mut state) => {
+                state.local.supervisor.clear_previous();
                 if previous.take().is_some() {
                     info!(
                         host = %identity.host,
@@ -223,8 +224,8 @@ async fn member_loop(
                 }
                 // The image is read from the file system, however long its servers take, while
                 // the member's lease goes on: its service loop has ended for the exec.
-                let prepared = state.beating(
-                    || -> Result<(OwnedFd, (OwnedFd, Option<compile::sysroot::Named>))> {
+                let prepared =
+                    state.beating(|| -> Result<(OwnedFd, crate::supervision::PreviousImage)> {
                         // The image is made resident before this member stops for the exec
                         // ([`service::image::resident`]), and the bytes checked are the copy's,
                         // which are the ones executed.
@@ -273,12 +274,11 @@ async fn member_loop(
                                 let own = service::image::resident_running().context(
                                     "copying this member daemon's own image into memory",
                                 )?;
-                                (own, None)
+                                crate::supervision::PreviousImage::current(own)
                             }
                         };
                         Ok((new_image, backup))
-                    },
-                );
+                    });
                 let (new_image, backup) = match prepared {
                     Ok(pair) => pair,
                     Err(error) => {

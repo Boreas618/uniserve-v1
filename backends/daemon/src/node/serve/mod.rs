@@ -181,7 +181,7 @@ struct Submission {
     held: CancellationToken,
     connection: Option<OwnedFd>,
     executed: bool,
-    previous: Option<(OwnedFd, Option<compile::sysroot::Named>)>,
+    previous: Option<crate::supervision::PreviousImage>,
 }
 
 /// Whether this daemon's image locates another sysroot in an environment that states `named`

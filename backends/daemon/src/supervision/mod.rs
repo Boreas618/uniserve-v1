@@ -25,6 +25,7 @@ pub(crate) mod processes;
 mod service;
 
 mod supervisor;
+pub(crate) use supervisor::PreviousImage;
 pub use supervisor::Reaped;
 
 pub(crate) use service::{
@@ -658,6 +659,10 @@ impl Daemon {
     /// # Errors
     ///
     /// Fails when the service thread cannot start.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resuming the daemon service threads handoff state, network sockets, and retained previous image"
+    )]
     pub(crate) fn resume(
         host: String,
         address: Option<String>,
@@ -666,6 +671,7 @@ impl Daemon {
         node_lease: Duration,
         network: Option<Network>,
         adopted_launches: Vec<proto::config::EngineArgs>,
+        previous: Option<PreviousImage>,
     ) -> anyhow::Result<Self> {
         if let ServiceHandoff::Leader {
             node_lease: granted,
@@ -698,6 +704,7 @@ impl Daemon {
                     ends,
                     network,
                     adopted_launches,
+                    previous,
                     &mut stop,
                 );
                 (served, stop)
@@ -794,6 +801,7 @@ impl Daemon {
                     updater,
                     None,
                     Vec::new(),
+                    None,
                     &mut stop,
                 );
                 (served, stop)
