@@ -282,11 +282,19 @@ impl Phases {
 
     /// Logs the model path's phases, `read`'s (the retained weights' path) and the whole time
     /// since `began`.
+    /// The host clock's instant at the end (`logged_unix_ms`) states, against the instants the
+    /// node logs the process's start and end at, what the process's start and exit took.
     fn log(&self, began: Instant, read: &Self) {
+        let total = began.elapsed();
+        let logged_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |since| since.as_secs_f64() * 1e3);
         tracing::info!(
             phases_ms = ?self.took,
             read_ms = ?read.took,
-            total_ms = began.elapsed().as_secs_f64() * 1e3,
+            total_ms = total.as_secs_f64() * 1e3,
+            began_unix_ms = logged_unix_ms - total.as_secs_f64() * 1e3,
+            logged_unix_ms,
             "the description's phases"
         );
     }

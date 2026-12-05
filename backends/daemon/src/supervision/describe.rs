@@ -27,8 +27,8 @@ use super::supervisor::Asker;
 /// overruns fails here, with its own reason, and its process ends with it.
 pub(crate) const BOUND: Duration = Duration::from_secs(600);
 
-/// How often a description's thread looks whether its process ended.
-const POLL: Duration = Duration::from_millis(50);
+/// How often a description's thread looks whether its process ended once its output ended.
+const POLL: Duration = Duration::from_millis(1);
 
 /// The descriptions running on this node and the replies of those that ended.
 #[derive(Default)]
@@ -80,12 +80,16 @@ impl Descriptions {
         std::thread::Builder::new()
             .name("describe".to_owned())
             .spawn(move || {
-                // The process's whole time, from its start to its end: what it states of its own
-                // phases subtracted, the rest is its start and exit.
+                // The process's whole time, from its start to its end, and both instants on the
+                // host's clock: against the instants the process logs its phases at, the rest is
+                // its start and its exit.
                 let began = Instant::now();
+                let spawned_unix_ms = unix_ms();
                 let ran = run(command, &input, BOUND);
                 tracing::info!(
                     ms = began.elapsed().as_secs_f64() * 1e3,
+                    spawned_unix_ms,
+                    ended_unix_ms = unix_ms(),
                     ended = ran.is_ok(),
                     "the description's process ended"
                 );
@@ -129,17 +133,25 @@ impl Descriptions {
 /// Runs the description `command` starts over `input` and returns what it wrote: the
 /// description's JSON (`proto::config::Description`). A process still running after `bound` is
 /// killed and reaped, and the description fails.
+///
+/// The wait follows the process's output: a description writes its result whole and ends, so
+/// the end of its output is its end, and the reply goes as soon as it ends, without a polling
+/// interval's delay on every update's path.
 fn run(mut command: Command, input: &[u8], bound: Duration) -> Result<Vec<u8>, String> {
     let deadline = Instant::now() + bound;
     let mut child = command
         .spawn()
         .map_err(|error| format!("starting the description: {error}"))?;
-    // The output is read beside the wait, so a description larger than the pipe's buffer does
-    // not block its process before it ends.
+    // The output is read beside the input's write, so a description larger than the pipe's
+    // buffer does not block its process before it ends.
+    let (output_ended, output_end) = std::sync::mpsc::channel();
     let reading = child.stdout.take().map(|mut stdout| {
         std::thread::spawn(move || {
             let mut written = Vec::new();
-            stdout.read_to_end(&mut written).map(|_| written)
+            let read = stdout.read_to_end(&mut written).map(|_| written);
+            // The waiter may have stopped waiting; the output is joined either way.
+            let _ = output_ended.send(());
+            read
         })
     });
     let passed = child
@@ -147,20 +159,32 @@ fn run(mut command: Command, input: &[u8], bound: Duration) -> Result<Vec<u8>, S
         .take()
         .map_or(Ok(()), |mut stdin| stdin.write_all(input));
 
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
-            Ok(None) => {
-                // Killing a process that ended meanwhile fails harmlessly; the wait reaps it.
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(format!(
-                    "the description did not end within {} s and was killed",
-                    bound.as_secs()
-                ));
+    let overran = || {
+        format!(
+            "the description did not end within {} s and was killed",
+            bound.as_secs()
+        )
+    };
+    let waited = output_end.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    let status = match waited {
+        // The output ended, or no output was taken: the process ends now, or within its bound.
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
+                Ok(None) => {
+                    // Killing a process that ended meanwhile fails harmlessly; the wait reaps it.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(overran());
+                }
+                Err(error) => break Err(format!("awaiting the description: {error}")),
             }
-            Err(error) => break Err(format!("awaiting the description: {error}")),
+        },
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(overran())
         }
     }?;
     passed.map_err(|error| format!("passing the description its input: {error}"))?;
@@ -174,6 +198,13 @@ fn run(mut command: Command, input: &[u8], bound: Duration) -> Result<Vec<u8>, S
         Some(Ok(Err(error))) => Err(format!("reading the description: {error}")),
         Some(Err(_)) | None => Err("reading the description: no output".to_owned()),
     }
+}
+
+/// The host clock's instant now, in milliseconds since the Unix epoch.
+fn unix_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |since| since.as_secs_f64() * 1e3)
 }
 
 #[cfg(test)]
