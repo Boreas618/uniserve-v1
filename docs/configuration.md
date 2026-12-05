@@ -446,7 +446,7 @@ Places ranks without a deployment layout: each option is refused beside `worker_
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `device` | `"cuda"` | Device kind of every rank: `cuda`, `cpu`, or `meta` (shapes without storage) |
-| `devices` | `[]` | Each rank's CUDA device index on its host, in rank order; empty numbers each host's ranks from zero |
+| `devices` | `[]` | Each rank's CUDA device index on its host, in rank order. Empty, a deployment's start numbers each host's ranks from zero, and an epoch update or a recovery whose target states none of `devices`, `device` and `worker_groups` places each host's ranks among the GPUs the numbering gives that host so that they find the most of their weights already on their GPUs, then the least link time ([Copy manifests](architecture.md#the-storage-server)); a host that retains none of the target's weights keeps the numbered order, ranks never move to another host, and a change in place keeps the devices the engines run on. A host that cannot describe the target refuses the change |
 | `worker_hosts` | `[]` | Hosts after this one the ranks spread across, in equal blocks |
 | `queue_depth` | `2` | Batches in flight per rank |
 

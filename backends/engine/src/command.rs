@@ -12,6 +12,10 @@
 //! The engine names no concrete model and holds no hardcoded family list:
 //! checkpoints resolve dynamically from `hlse-builtins` and the deployment module.
 //!
+//! A node's daemon describes an epoch update's target on its host from the same image, as
+//! `hlse engine --describe`, its input on standard input and its result on standard output
+//! (`crate::describe`).
+//!
 //! An engine starts its resident shadow sandbox from the same image, as
 //! `hlse engine --shadow-worker FD --shadow-ipc FD --lifeline FD` (`crate::process::shadow`):
 //! the spec descriptor holds the sandbox's launch, the IPC descriptor is its end of a socket pair
@@ -25,8 +29,18 @@ use service::{exit_reason, logging};
 pub struct Args {
     /// The descriptor of the launch the daemon passed (`proto::LAUNCH_OPTION`): a sealed file
     /// that holds this process's `proto::config::EngineArgs`.
-    #[arg(long, value_name = "FD", required_unless_present = "shadow_worker")]
+    #[arg(
+        long,
+        value_name = "FD",
+        required_unless_present_any = ["shadow_worker", "describe"]
+    )]
     pub launch: Option<i32>,
+    /// Describe an epoch update's target on this host instead of serving it: read the
+    /// description's input (`proto::config::Describing`, JSON) on standard input, write what
+    /// placing the host's ranks on its GPUs costs (`proto::config::Description`, JSON) on
+    /// standard output, and end (`process::Describe`).
+    #[arg(long, hide = true, conflicts_with_all = ["launch", "shadow_worker"])]
+    pub describe: bool,
     /// The descriptor of the lifeline the supervising daemon passed (`proto::LIFELINE_OPTION`):
     /// the read end of a pipe whose write end the daemon holds. The process ends once the pipe
     /// does.
@@ -62,6 +76,9 @@ pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
         service::shared_memory::take();
         return shadow(spec, ipc, args.lifeline, levels);
     }
+    if args.describe {
+        return describe(levels);
+    }
     exit_reason::take();
     service::shared_memory::take();
     let ended = serve(args, levels);
@@ -89,6 +106,24 @@ fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
     // Once the log is up, to report a failure: it starts the C allocator's threads.
     crate::heap::start();
     crate::run(launch)
+}
+
+/// The description of an epoch update's target on this host (`crate::describe`): its input read
+/// whole from standard input, its result written to standard output, the log on standard error.
+/// Its daemon reads its exit status and output; it holds no lifeline, since it ends with its
+/// work.
+///
+/// # Errors
+///
+/// When the input cannot be read, the description fails, or its result cannot be written.
+fn describe(levels: &logging::Levels) -> Result<()> {
+    logging::init("Describe", levels, logging::Output::Stderr);
+    let describing: proto::config::Describing = serde_json::from_reader(std::io::stdin().lock())
+        .context("reading the description's input")?;
+    let description = crate::describe(&describing)?;
+    serde_json::to_writer(std::io::stdout().lock(), &description)
+        .context("writing the description")?;
+    Ok(())
 }
 
 /// The resident shadow sandbox an engine started (`crate::process::shadow`), over the

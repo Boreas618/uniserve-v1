@@ -477,22 +477,6 @@ fn serving_nodes_of(replicas: &[Arc<Replica>]) -> Result<Vec<Node>, UpdateError>
     Ok(nodes)
 }
 
-/// Keeps an existing replica's assigned devices when an update changes its
-/// execution options without requesting a different set of ranks.
-fn retain_devices(served: &EngineConfig, target: &mut EngineConfig) {
-    for group in &mut target.parallel.worker_groups {
-        if let Some(before) = served
-            .parallel
-            .worker_groups
-            .iter()
-            .find(|before| before.id == group.id)
-            && before.ranks.len() == group.ranks.len()
-        {
-            group.ranks.clone_from(&before.ranks);
-        }
-    }
-}
-
 /// The engine the hold of an epoch's replica `index` serves while `clients` serve the deployment.
 fn routed_client(clients: &[Option<Arc<EngineClient>>], index: usize) -> Option<Arc<EngineClient>> {
     let spread = index.checked_rem(clients.len())?;
@@ -830,10 +814,6 @@ impl Leader {
                 launches.len()
             )));
         }
-        let explicit_devices = target.worker_groups.is_some()
-            || (stated.contains("device_config.device")
-                && target.device_config.device != proto::config::DeviceKind::Cuda)
-            || !target.device_config.devices.is_empty();
         // The closed epochs whose storage the recovery's starts may take room from: those whose
         // engines the retention proved ended, or why there are none.
         let mut retired: Result<Vec<u64>, String> =
@@ -872,6 +852,20 @@ impl Leader {
             }
         }
 
+        // The closed replicas' ranks start on the GPUs holding the weights their hosts retain
+        // ([`placement`]), unless the target states their devices.
+        let placed = if placement::states_devices(target) {
+            placement::Placement::default()
+        } else {
+            let closed: Vec<_> = replicas
+                .iter()
+                .zip(&launches)
+                .filter(|(replica, _)| replica.client().is_none())
+                .map(|(_, args)| args.clone())
+                .collect();
+            placement::place(&control, &closed).await?
+        };
+
         // Each closed replica with the arguments its engine starts from at the recovery's epoch.
         let mut starts = BTreeMap::new();
         for (replica, mut args) in replicas.iter().zip(launches) {
@@ -882,16 +876,7 @@ impl Leader {
             if replica.client().is_some() {
                 continue;
             }
-            if !explicit_devices
-                && target.tensor_parallel_size == current.tensor_parallel_size
-                && target.data_parallel_size == current.data_parallel_size
-                && target.device_config.worker_hosts == current.device_config.worker_hosts
-                && let Some(served) = replica.served()
-                && args.engine_config.parallel.engine_host
-                    == served.engine_config.parallel.engine_host
-            {
-                retain_devices(&served.engine_config, &mut args.engine_config);
-            }
+            placed.apply(&mut args.engine_config);
             let ordinal = u64::try_from(replica.ordinal()).unwrap_or(u64::MAX);
             starts.insert(ordinal, (Arc::clone(replica), args));
         }
@@ -899,7 +884,8 @@ impl Leader {
             return Ok(false);
         }
         let closed = starts.len();
-        let next = deployment(target)?;
+        let mut next = deployment(target)?;
+        placed.apply(&mut next.engine);
         let recovery = Recovery {
             epoch: target_epoch,
             record: crate::epoch::EpochRecord {
@@ -1115,7 +1101,7 @@ impl Leader {
         &self,
         number: u64,
         (target, checkpoints): (&Config, &Checkpoints),
-        next: Epoch,
+        mut next: Epoch,
         serving: crate::epoch::EpochId,
         options: &crate::config::UpdateConfig,
         revision: u64,
@@ -1159,13 +1145,22 @@ impl Leader {
 
         let target_epoch = self.epochs.allocate_epoch(serving.number());
 
-        let engine = prepare_engine(
+        let mut engine = prepare_engine(
             target,
             &Stated::from_paths(Vec::new()),
             checkpoints,
             installed_media,
         )
         .map_err(refused)?;
+        // The target's ranks run on the GPUs already holding their weights ([`placement`]),
+        // unless the target states their devices: the launches, the epoch's record and the
+        // update's target all carry the placed devices.
+        if !placement::states_devices(target) {
+            let numbered = epoch_launches(&engine, target_epoch, revision).map_err(refused)?;
+            let placed = placement::place(&control, &numbered).await?;
+            placed.apply(&mut engine);
+            placed.apply(&mut next.engine);
+        }
         let served = replicas[0].served();
         let processes_otherwise = served
             .as_ref()
@@ -1849,5 +1844,6 @@ impl RecoveryRoom {
 }
 
 mod follow;
+mod placement;
 #[cfg(test)]
 mod tests;

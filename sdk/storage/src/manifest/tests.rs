@@ -2573,3 +2573,113 @@ fn rounding_opens_no_link_for_less_than_a_row() {
         manifest.makespan
     );
 }
+
+/// What tensor-parallel rank `t` of `tp` holds of a dense layer: the rows of a column-parallel
+/// projection and the columns of a row-parallel one, each split evenly.
+fn dense_rank(tp: u64, t: u64) -> Vec<Storage> {
+    let (rows, columns) = (64, 16);
+    let share = rows / tp;
+    vec![
+        storage(vec![field(
+            "up",
+            0,
+            &[rows, columns],
+            vec![part(t * share, share), whole(columns)],
+            vec![1, 1],
+        )]),
+        storage(vec![field(
+            "down",
+            0,
+            &[columns, rows],
+            vec![whole(columns), part(t * share, share)],
+            vec![1, 1],
+        )]),
+    ]
+}
+
+/// Every placement of `ranks` ranks on as many GPUs, as each rank's index of its GPU.
+fn permutations(ranks: usize) -> Vec<Vec<usize>> {
+    if ranks == 0 {
+        return vec![Vec::new()];
+    }
+    let mut all = Vec::new();
+    for shorter in permutations(ranks - 1) {
+        for position in 0..ranks {
+            let mut longer = shorter.clone();
+            longer.insert(position, ranks - 1);
+            all.push(longer);
+        }
+    }
+    all
+}
+
+/// The bytes of one dense rank's regions at tensor degree `tp`.
+fn dense_bytes(tp: u64) -> u64 {
+    dense_rank(tp, 0)
+        .iter()
+        .flat_map(|storage| &storage.layout.fields)
+        .map(|field| field.shape.iter().product::<u64>() * field.element)
+        .sum()
+}
+
+/// A change of tensor degree in both directions on one host's four GPUs, the serving ranks on
+/// them in an order that puts no target rank on what it reads when the ranks take the GPUs in
+/// order: the placement holds the most bytes any placement holds (every permutation counted).
+/// From four ranks to eight, the host's four target ranks each find their regions on the GPU of
+/// the serving rank whose rows they split, two of them at most; from eight to four, each of the
+/// host's two first target ranks finds half of its regions on either GPU of the two serving
+/// ranks it joins, the other host's serving ranks lying on GPUs no target rank here takes.
+#[test]
+fn a_change_of_tensor_degree_places_the_ranks_on_the_gpus_holding_their_rows() {
+    let host: Vec<Gpu> = (0..4).map(gpu).collect();
+    let on = |shuffled: [usize; 4], rank: usize| if rank < 4 { shuffled[rank] } else { rank };
+
+    let change = |from: u64, to: u64, shuffled: [usize; 4]| Request {
+        task_ns: 0,
+        ends: Vec::new(),
+        source: epoch(
+            (0..from as usize)
+                .map(|rank| (Some(gpu(on(shuffled, rank))), dense_rank(from, rank as u64)))
+                .collect(),
+        ),
+        target: epoch((0..4).map(|rank| (None, dense_rank(to, rank))).collect()),
+        gpus: host.clone(),
+        links: links(from.max(4) as usize),
+    };
+
+    // Four serving ranks on this host to the first four of eight; eight serving ranks, the
+    // first four on this host and the others on another host's GPUs, to four on this host.
+    for request in [change(4, 8, [2, 0, 3, 1]), change(8, 4, [1, 2, 0, 3])] {
+        let costs = Manifest::costs(&request).unwrap();
+        let placement = place(&costs).unwrap();
+        let best = permutations(4)
+            .iter()
+            .map(|placement| costs.local_bytes(placement))
+            .max()
+            .unwrap();
+        assert_eq!(costs.local_bytes(&placement), best);
+        assert_eq!(best, 2 * dense_bytes(8));
+        assert_eq!(costs.local_bytes(&[0, 1, 2, 3]), 0);
+
+        // The manifest takes the same placement.
+        let manifest = Manifest::compute(&request).unwrap();
+        let taken: Vec<Gpu> = placement.iter().map(|index| host[*index]).collect();
+        assert_eq!(manifest.gpus, taken);
+        assert_fields_equal(&request, &apply(&request, &manifest));
+    }
+}
+
+/// Costs that are no entry per rank and GPU, or that leave a rank no GPU, place nothing.
+#[test]
+fn a_placement_needs_a_gpu_for_each_rank() {
+    let costs = Costs {
+        local: vec![vec![1, 0], vec![0, 1], vec![1, 1]],
+        seconds: vec![vec![0.0, 0.0]; 3],
+    };
+    assert!(place(&costs).is_err());
+    let ragged = Costs {
+        local: vec![vec![1, 0], vec![0]],
+        seconds: vec![vec![0.0, 0.0]; 2],
+    };
+    assert!(place(&ragged).is_err());
+}

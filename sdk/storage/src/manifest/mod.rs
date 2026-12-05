@@ -355,6 +355,53 @@ impl Request {
     }
 }
 
+/// What placing each target rank on each GPU of a [`Request`] costs, the two criteria of the GPU
+/// assignment (module documentation, step 1): row `rank`, column `gpu` in the request's order of
+/// `gpus`. A placement of the target's ranks is chosen from these alone ([`place`]), so the
+/// process that states a target's ranks can hand them to the one that places them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Costs {
+    /// The bytes of the rank's regions that sources on the GPU already hold.
+    pub local: Vec<Vec<u64>>,
+    /// The seconds the busiest link into the GPU takes to carry the rest of the rank's regions
+    /// that sources hold elsewhere, at the measured bandwidths.
+    pub seconds: Vec<Vec<f64>>,
+}
+
+impl Costs {
+    /// The bytes the ranks find on their GPUs under `placement` (each rank's index of its GPU).
+    pub fn local_bytes(&self, placement: &[usize]) -> u64 {
+        self.local
+            .iter()
+            .zip(placement)
+            .filter_map(|(row, gpu)| row.get(*gpu))
+            .sum()
+    }
+
+    /// The link seconds the ranks spend under `placement`, summed over the ranks as the GPU
+    /// assignment weighs them.
+    pub fn seconds(&self, placement: &[usize]) -> f64 {
+        self.seconds
+            .iter()
+            .zip(placement)
+            .filter_map(|(row, gpu)| row.get(*gpu))
+            .sum()
+    }
+}
+
+/// The GPU assignment of the most bytes the ranks find on their GPUs, and among those of the
+/// least link time: for each rank of `costs`, the index of its GPU, every rank on a GPU of its
+/// own. The exact optimum of one Hungarian solve, the assignment [`Manifest::compute`] makes of a
+/// target whose ranks name no GPU.
+///
+/// # Errors
+///
+/// Fails when the costs are not one entry per rank and GPU, name fewer GPUs than ranks, or exceed
+/// 128-bit arithmetic.
+pub fn place(costs: &Costs) -> Result<Vec<usize>> {
+    compute::place(costs)
+}
+
 /// A target chunk mapped read-only from the source chunk of the same key
 /// on the same GPU.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -520,6 +567,16 @@ impl Manifest {
     /// Compute the manifest of `request`.
     pub fn compute(request: &Request) -> Result<Self> {
         compute::compute(request)
+    }
+
+    /// What placing each rank of `request`'s target on each of its GPUs costs, whatever GPUs the
+    /// target's ranks name: what [`place`] chooses a placement from.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the request's layouts are inconsistent.
+    pub fn costs(request: &Request) -> Result<Costs> {
+        compute::costs(request)
     }
 
     /// The digest of everything the manifest directs.

@@ -886,6 +886,12 @@ impl Server {
                 Self::peer_of(&role, deployment)?;
                 self.retained_weights(deployment)
             }
+            // A process of this host that places an epoch's ranks on its GPUs before any of them
+            // starts (`engine --describe`) reads what the host retains as an operator: it holds
+            // no claim, and the read retains nothing.
+            (Request::Weights { deployment }, Role::Operator) if local => {
+                self.retained_weights(deployment)
+            }
             (Request::Status, _) => match &self.readiness {
                 Some(readiness) => Ok(Handling::ok(Response::Status(Box::new(readiness.clone())))),
                 None => Err(resource(io::Error::other("the server does not serve yet"))),

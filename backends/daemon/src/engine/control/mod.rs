@@ -1036,20 +1036,44 @@ impl EngineControl {
         Ok(launches.into_iter().zip(inherit).collect())
     }
 
-    /// Has the daemon of `launch`'s host start the engine `launch` describes, inheriting the
-    /// sockets of `inherit`; returns the control connection the process lives under.
-    fn spawn(&self, launch: &EngineArgs, inherit: Vec<u64>) -> anyhow::Result<Connection> {
-        let engine = launch.engine;
+    /// The launch of each host of the world of `args` as a description of the target reads it
+    /// ([`Self::describe`]): each host's place and devices, as [`place_world`] states them, with
+    /// no engine number and no world, since nothing starts and nothing meets.
+    ///
+    /// # Errors
+    ///
+    /// As [`place_world`].
+    pub(crate) fn host_launches(&self, args: &EngineArgs) -> anyhow::Result<Vec<EngineArgs>> {
+        let processes = self.processes.endpoint.to_string();
+        let interfaces = Interfaces {
+            deployment: &self.processes.deployment,
+            requests: &self.request_address,
+            processes: &processes,
+        };
+        let hosts = world_hosts(&args.engine_config)?.len();
+        place_world(args.clone(), &vec![0; hosts], &interfaces)
+    }
+
+    /// A connection to the daemon's process socket over which `launch`'s host holds the source
+    /// of the deployment's module, and `launch` with the module keys the deployment's revision
+    /// records: what a process of the launch on that host needs before it opens the
+    /// deployment's model.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the daemon cannot be reached, a remote host is named without the deployment's
+    /// network control address, the copy is refused, or the revision cannot be read.
+    fn copied(&self, launch: &EngineArgs) -> anyhow::Result<(Connection, EngineArgs)> {
         let host = launch.host.as_str();
         // A host of the deployment that has not joined yet is waited for by the leader's service,
-        // which holds the copy and the spawn below until it joins or refuses them naming it.
+        // which holds the copy and what follows it until it joins or refuses them naming it.
         let (mut control, _) = self.processes.connect()?;
         anyhow::ensure!(
             host == self.host || matches!(self.processes.endpoint, service::Endpoint::Tcp { .. }),
             "a remote engine needs the deployment's network control address"
         );
 
-        // The engine builds the deployment's module from its node's copy of the source, and
+        // The process builds the deployment's module from its node's copy of the source, and
         // compiles the kernel sources its node keeps by their digests.
         control.deliver(&process::Upstream {
             kind: Some(upstream::Kind::Request(process::Request {
@@ -1069,11 +1093,54 @@ impl EngineControl {
             reply.error
         );
 
-        // The engine finds the modules the deployment's revision records by their keys: a
-        // relaunch, a standby and a restarted node compile none of them.
+        // The process finds the modules the deployment's revision records by their keys: a
+        // relaunch, a standby, a restarted node and a description compile none of them.
         let mut launch = launch.clone();
         launch.module_keys =
             crate::package::revision::recorded_module_keys(&self.processes.deployment)?;
+        Ok((control, launch))
+    }
+
+    /// What placing each rank `launch` places on its host on each GPU the launch gives them
+    /// costs, as that host's node describes the target from its model opened on the meta device
+    /// and the weights the host retains (`process::Describe`). Nothing starts.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the daemon cannot be reached, the source cannot be copied, the node refuses or
+    /// fails the description, or its result cannot be read; the error names the host.
+    pub(crate) fn describe(
+        &self,
+        launch: &EngineArgs,
+    ) -> anyhow::Result<proto::config::Description> {
+        let host = launch.host.clone();
+        let described = || -> anyhow::Result<proto::config::Description> {
+            let (mut control, launch) = self.copied(launch)?;
+            control.deliver(&process::Upstream {
+                kind: Some(upstream::Kind::Request(process::Request {
+                    id: 1,
+                    kind: Some(request::Kind::Describe(process::Describe {
+                        host: launch.host.clone(),
+                        launch: serde_json::to_vec(&launch).context("encoding the launch")?,
+                    })),
+                })),
+            })?;
+            let reply = await_reply(&mut control, 1).context("awaiting the description")?;
+            anyhow::ensure!(reply.error.is_empty(), "{}", reply.error);
+            let Some(reply::Kind::Described(described)) = reply.kind else {
+                anyhow::bail!("the node replied without a description");
+            };
+            serde_json::from_slice(&described.description).context("reading the description")
+        };
+        described().with_context(|| format!("describing the target on {host}"))
+    }
+
+    /// Has the daemon of `launch`'s host start the engine `launch` describes, inheriting the
+    /// sockets of `inherit`; returns the control connection the process lives under.
+    fn spawn(&self, launch: &EngineArgs, inherit: Vec<u64>) -> anyhow::Result<Connection> {
+        let engine = launch.engine;
+        let host = launch.host.as_str();
+        let (mut control, launch) = self.copied(launch)?;
         control.deliver(&process::Upstream {
             kind: Some(upstream::Kind::Request(process::Request {
                 id: 1,

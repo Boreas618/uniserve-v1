@@ -855,3 +855,205 @@ fn an_epoch_update_refuses_a_previous_epoch_that_never_exits() {
     let part = beside_refusal(&options).unwrap();
     assert!(part.contains("update_config.share = 0.5"), "{part}");
 }
+
+/// The bytes of one copy of the weights of the test's model, which its tensor-parallel ranks
+/// divide into equal row slices.
+const MODEL_BYTES: u64 = 16 << 30;
+
+/// The bandwidth of the link that carries a target rank's bytes no GPU of its host holds.
+const LINK_BYTES_PER_SECOND: f64 = 100e9;
+
+/// What a host describes of a target of `target` tensor ranks on the GPUs `devices` while it
+/// retains a serving epoch of `held.len()` tensor ranks, serving rank `q` on GPU `held[q]`:
+/// each target rank finds on a GPU the rows of its slice that the serving rank there holds, and
+/// reads the rest over the link.
+fn retained_description(target: u64, held: &[u32], devices: &[u32]) -> proto::config::Description {
+    let serving = held.len() as u64;
+    // Row slices in units of 1 / (target * serving) of the model: target rank `r` holds
+    // `[r * serving, (r + 1) * serving)`, serving rank `q` holds `[q * target, (q + 1) * target)`.
+    let unit = MODEL_BYTES / (target * serving);
+    let overlap = |rank: u64, q: u64| {
+        let (start, end) = (rank * serving, (rank + 1) * serving);
+        let (from, to) = (q * target, (q + 1) * target);
+        end.min(to).saturating_sub(start.max(from)) * unit
+    };
+    let local: Vec<Vec<u64>> = (0..target)
+        .map(|rank| {
+            devices
+                .iter()
+                .map(|gpu| {
+                    held.iter()
+                        .zip(0..)
+                        .filter(|(on, _)| *on == gpu)
+                        .map(|(_, q)| overlap(rank, q))
+                        .sum()
+                })
+                .collect()
+        })
+        .collect();
+    let seconds = local
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|bytes| (MODEL_BYTES / target - bytes) as f64 / LINK_BYTES_PER_SECOND)
+                .collect()
+        })
+        .collect();
+    proto::config::Description {
+        devices: devices.to_vec(),
+        local,
+        seconds,
+    }
+}
+
+/// Every ordering of `0..n`.
+fn permutations(n: usize) -> Vec<Vec<usize>> {
+    if n == 0 {
+        return vec![Vec::new()];
+    }
+    let mut all = Vec::new();
+    for shorter in permutations(n - 1) {
+        for at in 0..n {
+            let mut longer = shorter.clone();
+            longer.insert(at, n - 1);
+            all.push(longer);
+        }
+    }
+    all
+}
+
+/// The bytes the ranks of `description` find on their GPUs when rank `r` runs on GPU
+/// `devices[r]`.
+fn found_bytes(description: &proto::config::Description, devices: &[u32]) -> u64 {
+    devices
+        .iter()
+        .zip(&description.local)
+        .map(|(gpu, row)| {
+            let column = description.devices.iter().position(|on| on == gpu).unwrap();
+            row[column]
+        })
+        .sum()
+}
+
+/// The GPU each rank of `config` runs on, in rank order.
+fn rank_devices(config: &EngineConfig) -> Vec<u32> {
+    config
+        .parallel
+        .worker_groups
+        .iter()
+        .flat_map(|group| group.ranks.iter())
+        .map(|rank| rank.device.cuda_ordinal().unwrap())
+        .collect()
+}
+
+/// An engine control over `supervision`'s process socket, on `config`'s leader host.
+fn supervised_control(
+    supervision: &crate::test_support::Supervision,
+    directory: &std::path::Path,
+    config: &Config,
+) -> Arc<EngineControl> {
+    Arc::new(
+        EngineControl::new(
+            &directory.join("requests.sock"),
+            supervision.endpoint.to_string(),
+            crate::config::leader_host(config),
+            "deployment".to_owned(),
+        )
+        .unwrap(),
+    )
+}
+
+/// A change of the tensor-parallel degree whose target states no devices runs each target rank
+/// on the GPU of its host that the host's description shows holding most of its rows: from a
+/// serving epoch of four ranks to one of eight, and from eight to four, each serving epoch's
+/// ranks on GPUs out of their rank order. The placement takes the most bytes any assignment of
+/// the host's GPUs finds, where the numbered order finds none, and every rank keeps a GPU of
+/// its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tensor_degree_change_places_each_rank_on_the_gpu_holding_its_rows() {
+    let wider = [2, 0, 3, 1];
+    let narrower = [1, 2, 0, 3, 7, 5, 6, 4];
+    // Four ranks to eight: each serving rank's GPU holds the whole slice of one of the two
+    // target ranks its rows split into. Eight to four on the first four GPUs: those hold one
+    // eighth of the model each for the first two target ranks, and nothing of the last two.
+    for (target, held, expected) in [
+        (8_u64, &wider[..], MODEL_BYTES / 2),
+        (4, &narrower[..], MODEL_BYTES / 4),
+    ] {
+        let config = Config {
+            model: Some("/models/dense".to_owned()),
+            tensor_parallel_size: std::num::NonZeroUsize::new(target as usize).unwrap(),
+            ..Config::default()
+        };
+        let mut engine = crate::config::engine_config(&config).unwrap();
+        let numbered = rank_devices(&engine);
+        let description = retained_description(target, held, &numbered);
+        let described = description.clone();
+        let supervision = crate::test_support::Supervision::describing(
+            |_| Ok(()),
+            Box::new(move |_| Ok(described.clone())),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let control = supervised_control(&supervision, directory.path(), &config);
+
+        let launches = epoch_launches(&engine, 2, 2).unwrap();
+        let placed = placement::place(&control, &launches).await.unwrap();
+        placed.apply(&mut engine);
+
+        let devices = rank_devices(&engine);
+        let mut sorted = devices.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, numbered, "a permutation of the launch's GPUs");
+        let best = permutations(numbered.len())
+            .into_iter()
+            .map(|order| {
+                let order: Vec<u32> = order.into_iter().map(|index| numbered[index]).collect();
+                found_bytes(&description, &order)
+            })
+            .max()
+            .unwrap();
+        assert_eq!(found_bytes(&description, &devices), best, "{devices:?}");
+        assert_eq!(
+            best, expected,
+            "the most bytes any order of the host's GPUs finds"
+        );
+        assert_eq!(
+            found_bytes(&description, &numbered),
+            0,
+            "the numbered order finds none"
+        );
+
+        // The launch of the placed target serves its ranks' GPUs in rank order.
+        let placed_launches = epoch_launches(&engine, 2, 2).unwrap();
+        let hosts = control.host_launches(&placed_launches[0]).unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].devices, devices);
+    }
+}
+
+/// A host whose description of the target fails refuses the whole change, naming the host and
+/// why: no rank is placed in another order instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_description_refuses_the_change_naming_its_host() {
+    let config = Config {
+        model: Some("/models/dense".to_owned()),
+        tensor_parallel_size: std::num::NonZeroUsize::new(8).unwrap(),
+        ..Config::default()
+    };
+    let engine = crate::config::engine_config(&config).unwrap();
+    let supervision = crate::test_support::Supervision::describing(
+        |_| Ok(()),
+        Box::new(|_| Err("the model does not open on the meta device".to_owned())),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let control = supervised_control(&supervision, directory.path(), &config);
+
+    let launches = epoch_launches(&engine, 2, 2).unwrap();
+    let refused = placement::place(&control, &launches).await;
+    let host = crate::config::leader_host(&config);
+    assert!(
+        matches!(&refused, Err(UpdateError::Refused(reason))
+            if reason.contains(&host) && reason.contains("meta device")),
+        "{refused:?}"
+    );
+}

@@ -17,6 +17,7 @@
 //! its sockets, connections, processes and claims.
 
 mod claims;
+mod describe;
 pub(crate) mod gpus;
 pub mod lease;
 

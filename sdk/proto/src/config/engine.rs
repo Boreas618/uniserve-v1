@@ -975,6 +975,32 @@ pub struct EngineArgs {
     pub weight_peers: Vec<String>,
 }
 
+/// What the `engine` command's describe mode reads on its standard input (`process::Describe`):
+/// the launch of an epoch update's target on one host, which no process has started, and the
+/// Unix socket of that host's Storage Server, whose retained weights it reads as an operator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Describing {
+    pub launch: EngineArgs,
+    pub socket: String,
+}
+
+/// What the `engine` command's describe mode writes on its standard output: what placing each of
+/// the launch's ranks on each GPU of its host costs, from which the leader places them
+/// (`storage::manifest::place`). Rows are the launch's ranks in rank order; columns are
+/// `devices`, the CUDA ordinals the launch gives those ranks, in the same order, which a
+/// placement permutes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Description {
+    pub devices: Vec<u32>,
+    /// The bytes of each rank's weights that the host's epochs already retain on each GPU.
+    pub local: Vec<Vec<u64>>,
+    /// The seconds the busiest link into each GPU takes to carry the rest of each rank's
+    /// weights that the host's epochs retain on other GPUs.
+    pub seconds: Vec<Vec<f64>>,
+}
+
 /// Where the main processes of one epoch meet when its worker group has ranks on several hosts
 /// (`docs/architecture.md`, The channel).
 ///

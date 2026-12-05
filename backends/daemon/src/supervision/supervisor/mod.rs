@@ -341,6 +341,12 @@ impl Supervisor {
     }
 
     /// This node's name in the deployment, which every exit names.
+    /// The executable image every engine of this node runs as its `engine` command, which runs
+    /// the descriptions of epoch updates' targets too (`super::describe`).
+    pub(crate) fn image(&self) -> &std::path::Path {
+        &self.image
+    }
+
     pub(crate) fn host(&self) -> &str {
         &self.host
     }
