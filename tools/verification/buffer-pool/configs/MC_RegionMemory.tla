@@ -24,6 +24,9 @@ AllRules == {"R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11"}
 
 (* Witnesses, each false in some reachable state: an owner of gb pins a    *)
 (* block of `one`, valid in ga's memory alone; a batch of gb reads it.      *)
+(* The pin needs a second owner, attached to ga, to cache the block first:  *)
+(* `NeverPinnedAcross` is false with `Owners = {o1, o2}`, while the suite's *)
+(* configuration has one owner, whose search completes.                    *)
 NeverPinnedAcross ==
     ~\E o \in Owners, p \in Positions :
         /\ ostate[o] = "live" /\ ogroup[o] = gb
