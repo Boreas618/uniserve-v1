@@ -796,7 +796,7 @@ LEMMA RecordR ==
 LEMMA SetRecR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW e, NEW f, NEW v
   PROVE  WorldR(SetRec(w, e, f, v), b) /\ U(SetRec(w, e, f, v)) = U(w) /\ SetRec(w, e, f, v).d.active = w.d.active
-         /\ SetRec(w, e, f, v).d.cont = w.d.cont
+         /\ SetRec(w, e, f, v).d.cont = w.d.cont /\ SetRec(w, e, f, v).out = w.out
   BY RecordR DEF SetRec
 
 (* The record operators are `Record` or nothing: `Record` stays opaque so   *)
@@ -804,12 +804,15 @@ LEMMA SetRecR ==
 LEMMA RecordOpsR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW e
   PROVE  /\ WorldR(Switched(w, e), b) /\ WorldR(CommittedRec(w, e), b) /\ WorldR(RolledBackRec(w, e), b)
+         /\ WorldR(ReleasedRec(w, e), b)
          /\ U(Switched(w, e)) = U(w) /\ U(CommittedRec(w, e)) = U(w) /\ U(RolledBackRec(w, e)) = U(w)
+         /\ U(ReleasedRec(w, e)) = U(w)
          /\ Switched(w, e).d.active = w.d.active /\ CommittedRec(w, e).d.active = w.d.active
-         /\ RolledBackRec(w, e).d.active = w.d.active
+         /\ RolledBackRec(w, e).d.active = w.d.active /\ ReleasedRec(w, e).d.active = w.d.active
          /\ Switched(w, e).d.cont = w.d.cont /\ CommittedRec(w, e).d.cont = w.d.cont
-         /\ RolledBackRec(w, e).d.cont = w.d.cont
+         /\ RolledBackRec(w, e).d.cont = w.d.cont /\ ReleasedRec(w, e).d.cont = w.d.cont
          /\ Switched(w, e).out = w.out /\ CommittedRec(w, e).out = w.out /\ RolledBackRec(w, e).out = w.out
+         /\ ReleasedRec(w, e).out = w.out
   <1>1. /\ WorldR(Switched(w, e), b) /\ U(Switched(w, e)) = U(w) /\ Switched(w, e).d.active = w.d.active
         /\ Switched(w, e).d.cont = w.d.cont /\ Switched(w, e).out = w.out
     BY RecordR DEF Switched
@@ -821,17 +824,22 @@ LEMMA RecordOpsR ==
         /\ RolledBackRec(w, e).d.active = w.d.active /\ RolledBackRec(w, e).d.cont = w.d.cont
         /\ RolledBackRec(w, e).out = w.out
     BY RecordR DEF RolledBackRec
+  <1>4. /\ WorldR(ReleasedRec(w, e), b) /\ U(ReleasedRec(w, e)) = U(w)
+        /\ ReleasedRec(w, e).d.active = w.d.active /\ ReleasedRec(w, e).d.cont = w.d.cont
+        /\ ReleasedRec(w, e).out = w.out
+    BY SetRecR DEF ReleasedRec
   <1> QED
-    BY <1>1, <1>2, <1>3
+    BY <1>1, <1>2, <1>3, <1>4
 
 LEMMA OnRecordsR ==
-  ASSUME NEW b, NEW w, WorldR(w, b), NEW es, IsSeq(es), NEW op \in {"switched", "committed", "rolled_back"}
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW es, IsSeq(es), NEW op \in {"switched", "committed", "rolled_back", "released"}
   PROVE  WorldR(OnRecords(w, es, op), b) /\ U(OnRecords(w, es, op)) = U(w)
          /\ OnRecords(w, es, op).d.active = w.d.active /\ OnRecords(w, es, op).d.cont = w.d.cont
          /\ OnRecords(w, es, op).out = w.out
   <1> DEFINE Op(x, e) == CASE op = "switched" -> Switched(x, e)
                            [] op = "committed" -> CommittedRec(x, e)
                            [] op = "rolled_back" -> RolledBackRec(x, e)
+                           [] op = "released" -> ReleasedRec(x, e)
              FoldP(x) == WorldR(x, b) /\ U(x) = U(w) /\ x.d.active = w.d.active /\ x.d.cont = w.d.cont
                      /\ x.out = w.out
   <1>1. \A acc : \A i \in 1..Len(es) : FoldP(acc) => FoldP(Op(acc, es[i]))

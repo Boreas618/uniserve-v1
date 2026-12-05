@@ -644,15 +644,18 @@ LEMMA SetRecS ==
 LEMMA RecordOpsS ==
   ASSUME NEW w, WorldS(w), NEW e
   PROVE  /\ WorldS(Switched(w, e)) /\ WorldS(CommittedRec(w, e)) /\ WorldS(RolledBackRec(w, e))
+         /\ WorldS(ReleasedRec(w, e))
          /\ U(Switched(w, e)) = U(w) /\ U(CommittedRec(w, e)) = U(w) /\ U(RolledBackRec(w, e)) = U(w)
-  BY RecordS DEF Switched, CommittedRec, RolledBackRec
+         /\ U(ReleasedRec(w, e)) = U(w)
+  BY RecordS, SetRecS DEF Switched, CommittedRec, RolledBackRec, ReleasedRec
 
 LEMMA OnRecordsS ==
-  ASSUME NEW w, WorldS(w), NEW es, IsSeq(es), NEW op \in {"switched", "committed", "rolled_back"}
+  ASSUME NEW w, WorldS(w), NEW es, IsSeq(es), NEW op \in {"switched", "committed", "rolled_back", "released"}
   PROVE  WorldS(OnRecords(w, es, op)) /\ U(OnRecords(w, es, op)) = U(w)
   <1> DEFINE Op(x, e) == CASE op = "switched" -> Switched(x, e)
                            [] op = "committed" -> CommittedRec(x, e)
                            [] op = "rolled_back" -> RolledBackRec(x, e)
+                           [] op = "released" -> ReleasedRec(x, e)
              FoldP(x) == WorldS(x) /\ U(x) = U(w)
   <1>1. \A acc : \A i \in 1..Len(es) : FoldP(acc) => FoldP(Op(acc, es[i]))
     BY RecordOpsS DEF FoldP
@@ -1028,18 +1031,27 @@ LEMMA CommittedS ==
     BY PreviousRecordsSeqS
   <1>4. WorldS(Settle(CommitEach(Enter(OnRecords(w, PreviousRecords(w), "committed"), "committed"), u.nodes)))
     BY <1>1, <1>3, OnRecordsS, EnterS, CommitEachS, SettleS
-  <1> DEFINE w1 == Enter(SetRec(w, u.te, "status", "serving"), "committed")
+  <1> DEFINE retired == {e \in PreviousEpochs(u) : BystandersOf(u, e) = << >>}
+             w0 == OnRecords(SetRec(w, u.te, "status", "serving"), Sorted(retired \ {u.te}), "released")
+             w1 == Enter(w0, "committed")
              w2 == StopAll(PublishHosts(w1, hosts, u.te), u.nodes)
              f == [NoFinish EXCEPT !.k = "commit", !.growHosts = NodeHosts(u.nodes), !.engines = u.targets]
   <1>5. WorldS(w2)
-    BY <1>1, <1>2, SetRecS, EnterS, PublishHostsS, StopAllS
+    <2>1. IsFiniteSet(retired \ {u.te})
+      BY <1>1, PreviousEpochsFinite, FS_Subset
+    <2>2. IsSeq(Sorted(retired \ {u.te}))
+      BY <2>1, SortedSeq
+    <2>3. WorldS(w0)
+      BY <2>2, SetRecS, OnRecordsS
+    <2> QED
+      BY <1>1, <1>2, <2>3, EnterS, PublishHostsS, StopAllS
   <1>6. FinishOK(f) /\ f.k \in FinishKinds
     BY <1>1, NoFinishOK DEF FinishOK, FFields, FinishKinds
   <1>7. \A steps, stopped : WorldS(StartClaims(w2, steps, f, stopped))
     BY <1>5, <1>6, StartClaimsS
   <1> HIDE DEF w2, f
   <1> QED
-    BY <1>4, <1>7 DEF Committed, w2, f, w1, hosts, u
+    BY <1>4, <1>7 DEF Committed, w2, f, w1, w0, retired, hosts, u
 
 LEMMA DrainNodesS ==
   ASSUME NEW w, WorldS(w)

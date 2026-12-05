@@ -171,14 +171,16 @@ RolledBackRec(w, e) ==
     ELSE LET r == w.d.recs[e]
          IN Record(w, e, [r EXCEPT !.mods = IF r.prev # "none" THEN r.prev ELSE r.mods,
                                    !.prev = "none", !.status = "serving"])
+ReleasedRec(w, e) == SetRec(w, e, "status", "released")
 
-\* `op` ("switched", "committed" or "rolled_back") applied to the record of each epoch of `es`
-\* in turn.
+\* `op` ("switched", "committed", "rolled_back" or "released") applied to the record of each epoch
+\* of `es` in turn.
 OnRecords(w, es, op) ==
     Fold(es, w, LAMBDA x, e :
            CASE op = "switched" -> Switched(x, e)
              [] op = "committed" -> CommittedRec(x, e)
-             [] op = "rolled_back" -> RolledBackRec(x, e))
+             [] op = "rolled_back" -> RolledBackRec(x, e)
+             [] op = "released" -> ReleasedRec(x, e))
 
 \* The epochs the update's serving engines execute, each once, ascending.
 PreviousEpochs(u) == {u.nodes[i].epoch : i \in DOMAIN u.nodes}
@@ -434,10 +436,11 @@ Committed(w) ==
     IN IF u.form # "epoch"
        THEN Settle(CommitEach(Enter(OnRecords(w, PreviousRecords(w), "committed"), "committed"), u.nodes))
        ELSE LET hosts == Sorted(Hosts(u))
-                w1 == Enter(SetRec(w, u.te, "status", "serving"), "committed")
-                w2 == StopAll(PublishHosts(w1, hosts, u.te), u.nodes)
                 retired == {e \in PreviousEpochs(u) : BystandersOf(u, e) = << >>}
                 shared == Sorted(PreviousEpochs(u) \ retired)
+                w0 == OnRecords(SetRec(w, u.te, "status", "serving"), Sorted(retired \ {u.te}), "released")
+                w1 == Enter(w0, "committed")
+                w2 == StopAll(PublishHosts(w1, hosts, u.te), u.nodes)
                 steps == FoldRange(Len(shared), ClaimSteps(hosts, u.te, u.targets, retired, << >>, 0),
                                    LAMBDA acc, s :
                                      acc \o ClaimSteps(hosts, shared[s], BystandersOf(u, shared[s]), {},
