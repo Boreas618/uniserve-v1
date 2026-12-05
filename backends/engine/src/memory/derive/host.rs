@@ -35,8 +35,8 @@
 //!
 //! Once a rank's part ended, its scope alone retains its records, whatever the other ranks and
 //! the lender still do: the rank's own end of a record's retention (a conversion's staging once
-//! its weight is written) releases the record, and its storage leaves its GPU's quota then, which
-//! the load's peak of device storage assumes (`super::peak`). A record its rank did not take (the
+//! its weight is written) releases the record, and its storage leaves its GPU's quota then so
+//! the next conversion's allocation finds it free. A record its rank did not take (the
 //! rank failed, or the lender failed after it derived and before the handoff) has the lender as
 //! its only retainer, so the end of that rank's part releases it. The release does not depend on
 //! the lender's thread: the meeting holds the lender's client.

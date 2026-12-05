@@ -81,11 +81,14 @@ pub(crate) fn stated_fingerprints(storage: &Storage) -> impl Iterator<Item = (&s
     })
 }
 
-/// `fingerprints`, the fingerprints of a model's tensors by their identifiers ([`fingerprints`]),
-/// as the view a selection of retained sources borrows (`storage::manifest::weights::sources`).
-pub(crate) fn view(fingerprints: &BTreeMap<String, String>) -> Fingerprints<'_> {
+/// The fingerprints of one or more ranks' tensors by their identifiers ([`fingerprints`]), as
+/// the borrowed view a selection of retained sources reads (`storage::manifest::weights::sources`).
+pub(crate) fn view<'a>(
+    fingerprints: impl IntoIterator<Item = &'a BTreeMap<String, String>>,
+) -> Fingerprints<'a> {
     fingerprints
-        .iter()
+        .into_iter()
+        .flatten()
         .map(|(tensor, fingerprint)| (tensor.as_str(), fingerprint.as_str()))
         .collect()
 }
@@ -623,7 +626,7 @@ mod tests {
             .collect();
 
         let read = |key: Key| Ok::<_, ()>(manifests.get(&key).cloned());
-        weights::sources(&listing, "model", Some(&[1]), &view(&fingerprints), read)
+        weights::sources(&listing, "model", Some(&[1]), &view([&fingerprints]), read)
             .unwrap()
             .unwrap()
             .epoch
