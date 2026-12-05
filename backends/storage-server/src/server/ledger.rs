@@ -251,6 +251,7 @@ pub(super) fn item_id(item: Item) -> Option<ItemId> {
         Item::Staging => Some(2),
         Item::TransferContext => Some(3),
         Item::Shadow => Some(4),
+        Item::Private => Some(5),
         Item::Weights | Item::CacheSegment | Item::Exclusive => None,
     }
 }
@@ -263,6 +264,7 @@ pub(super) fn item_of(id: ItemId) -> Option<Item> {
         2 => Some(Item::Staging),
         3 => Some(Item::TransferContext),
         4 => Some(Item::Shadow),
+        5 => Some(Item::Private),
         _ => None,
     }
 }

@@ -1884,3 +1884,121 @@ fn from_image_rejects_an_image_with_an_unheld_block() {
         "expected unheld-block rejection, got: {err}"
     );
 }
+
+/// Attaching a temporary host region to a session opened without a host tier enables `Store` and
+/// `Load`, shares cached host copies with a second same-layout session that attaches the same
+/// region, keeps the region alive when the first session detaches, and retires it once the last
+/// naming session detaches.
+#[test]
+fn attach_and_detach_host_region_shares_copies_across_sessions_and_retires_on_last_detach() {
+    let mut layout_a = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    // Strip the steady-state host tier (`host_tier = false`): host region is index 5 (last).
+    layout_a.regions.pop();
+    layout_a.classes[0].host = None;
+    layout_a.groups[0].parts.clear();
+    let mut layout_b = layout_a.clone();
+    layout_b.epoch = 2;
+    layout_b.trial = true;
+
+    let mut pool = BufferPool::new((1_000, 1_000));
+    let _ = pool.admit(SERVING, &layout_a).expect("admit session 1");
+    let _ = pool.admit(2, &layout_b).expect("admit session 2");
+    let mut fixture = Fixture {
+        pool,
+        number: 0,
+        pending: Vec::new(),
+        free_pages: [(u32::from(UNITS), (1..=4).map(|page| page * PAGE).collect())].into(),
+        groups: BTreeMap::new(),
+    };
+    fixture.cached(1, 42);
+
+    // Store stores nothing before a host region is attached.
+    let store_before = fixture.ask(Request::Store {
+        group: PREFILL,
+        keys: vec![key(42)],
+        tier: Medium::Host,
+    });
+    assert_eq!(store_before, Some(Completion::Stored { keys: Vec::new() }));
+
+    // Attach temporary switch host region to session 1.
+    let attach = crate::storage::HostAttachment {
+        region: crate::storage::Region {
+            name: "host kv switch 0".to_owned(),
+            tier: Medium::Host,
+            space: "host kv switch 0".to_owned(),
+            unit_bytes: 64,
+            part_bytes: 64,
+            reserved: 0,
+            units: 16,
+            limit: 16,
+            segments: Vec::new(),
+            memory: String::new(),
+        },
+        bindings: vec![(KV, 1)],
+        parts: vec![(PREFILL, vec![(KV, vec![("host-0".to_owned(), 0)])])],
+    };
+    let (host_reg, host_units) = fixture
+        .pool
+        .attach_host(SERVING, &attach)
+        .expect("attach host to session 1");
+    assert_eq!(host_units, 16);
+
+    // Store succeeds now that the host region is attached.
+    let copy_req = fixture.submit(
+        QUEUE,
+        Request::Store {
+            group: PREFILL,
+            keys: vec![key(42)],
+            tier: Medium::Host,
+        },
+    );
+    fixture.finish(copy_req, true);
+    assert_eq!(host_keys(&fixture.pool), 1);
+
+    // Session 2 (same layout) attaches the same switch host region and gets the same number.
+    let (host_reg_2, _) = fixture
+        .pool
+        .attach_host(2, &attach)
+        .expect("attach host to session 2");
+    assert_eq!(host_reg_2, host_reg);
+
+    // Detaching session 1 keeps the region alive while session 2 still names it.
+    assert_eq!(fixture.pool.detach_host(SERVING, host_reg), (false, false));
+    assert!(!fixture.pool.retired(host_reg));
+    assert_eq!(host_keys(&fixture.pool), 1);
+
+    // Detaching session 2 makes the region unnamed and retires it immediately.
+    assert_eq!(fixture.pool.detach_host(2, host_reg), (true, true));
+    assert!(fixture.pool.retired(host_reg));
+    assert_eq!(host_keys(&fixture.pool), 0);
+}
+
+/// Attaching a host region must never overwrite a steady-state host tier already bound on a class.
+#[test]
+fn attach_host_refuses_to_overwrite_existing_steady_state_host_tier() {
+    let mut fixture = Fixture::new();
+    let other = crate::storage::HostAttachment {
+        region: crate::storage::Region {
+            name: "host kv temporary".to_owned(),
+            tier: Medium::Host,
+            space: "host kv temporary".to_owned(),
+            unit_bytes: 64,
+            part_bytes: 64,
+            reserved: 0,
+            units: 8,
+            limit: 8,
+            segments: Vec::new(),
+            memory: String::new(),
+        },
+        bindings: vec![(KV, 1)],
+        parts: vec![(PREFILL, vec![(KV, vec![("host-0".to_owned(), 0)])])],
+    };
+    let err = fixture
+        .pool
+        .attach_host(SERVING, &other)
+        .expect_err("steady-state host tier must not be overwritten");
+    assert!(
+        err.contains("already names another host region"),
+        "unexpected error: {err}"
+    );
+}

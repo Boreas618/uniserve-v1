@@ -10,6 +10,7 @@ mod ledger;
 mod moves;
 mod peers;
 mod quota;
+mod reclaim;
 mod serve;
 mod sessions;
 mod shoot;
@@ -153,6 +154,8 @@ pub struct Server {
     allocating: BTreeMap<StorageId, tensors::Pending>,
     /// Each GPU's total storage, as the last process that reserved on it stated it.
     totals: BTreeMap<[u8; 16], u64>,
+    /// Non-blocking per-GPU reclaim queue, FIFO pending admissions, and serial device windows.
+    reclaim: reclaim::Coordinator,
     shootdowns: ShootDowns,
     /// What the server serves with, which it goes on serving with across an exec unless the
     /// exec names other settings.
@@ -220,6 +223,7 @@ impl Server {
             peers: HashMap::new(),
             allocating: BTreeMap::new(),
             totals: BTreeMap::new(),
+            reclaim: reclaim::Coordinator::new()?,
             shootdowns: ShootDowns::new(settings.server.shoot_down())?,
             kv_storage: KvStorage::new(connector),
             transfers: transfers::Transfers::new(transfer),
@@ -404,6 +408,10 @@ impl Server {
         if let Some(timer) = self.shootdowns.timer() {
             fds.push(PollFd::from_borrowed_fd(timer, PollFlags::IN));
         }
+        // Pending admission/reclaim deadline timer.
+        if let Some(timer) = self.reclaim.timer() {
+            fds.push(PollFd::from_borrowed_fd(timer, PollFlags::IN));
+        }
         // The directory's period and the master's events.
         for descriptor in self.directory.descriptors() {
             fds.push(PollFd::from_borrowed_fd(descriptor, PollFlags::IN));
@@ -439,7 +447,9 @@ impl Server {
         if !ended.is_empty() {
             self.settle_shootdowns(ended);
             self.prune();
+            self.on_any_gpu_space_freed();
         }
+        self.step_reclaim_timer();
         self.kv_storage.reap();
         // The Transfer Server's tasks its lost connection left end once its process exited.
         let running = self.transfers.process.pid();
@@ -456,8 +466,10 @@ impl Server {
         self.take_notices();
         self.drain_pending_pool_transfers();
         self.settle_lost();
+        self.drain_freed_gpus();
         self.send_events();
         self.serve_queues();
+        self.drain_freed_gpus();
         self.flush_and_reap();
         Ok(())
     }
@@ -750,14 +762,20 @@ impl Server {
                     token: Some(ledger::token(*claim)),
                 });
                 self.report(Input::ConnectProc { proc_id: id });
+                self.reclaim_proc_connected(id, identity.deployment, *epoch, false);
             }
-            Role::Head { deployment, .. } => {
+            Role::Head {
+                deployment, epoch, ..
+            } => {
                 self.peers.insert(id, (pid, pidfd));
-                let deployment = self.names.deployment_id(deployment);
+                let dep_id = self.names.deployment_id(deployment);
                 self.report(Input::HeadConnect {
                     head: id,
-                    deployment,
+                    deployment: dep_id,
                 });
+                if *epoch > 0 {
+                    self.reclaim_proc_connected(id, dep_id, *epoch, true);
+                }
             }
             Role::Connector | Role::Transfer | Role::Peer { .. } | Role::Operator => {}
         }
@@ -1046,6 +1064,58 @@ impl Server {
                     .withdraw(id, (&deployment, epoch), region, *segment)
             }
             (
+                Request::AttachHost(attach),
+                Role::Head {
+                    deployment,
+                    epoch,
+                    claim,
+                    ..
+                },
+            ) => {
+                if !local {
+                    return Err(invalid("a session's host region is attached on its host"));
+                }
+                self.session_claim(&deployment, epoch, claim)?;
+                self.sessions.attach_host(id, (&deployment, epoch), attach)
+            }
+            (
+                Request::DetachHost { region },
+                Role::Head {
+                    deployment, epoch, ..
+                },
+            ) => {
+                if !local {
+                    return Err(invalid("a session's host region is detached on its host"));
+                }
+                let (retired, released) =
+                    self.sessions
+                        .detach_host(id, (&deployment, epoch), region)?;
+                self.release_host_parts(released);
+                Ok(Handling::ok(Response::HostDetached { retired }))
+            }
+            (Request::Reclaimed { gpu, exhausted }, Role::Head { epoch, .. }) => {
+                if !local || epoch == 0 {
+                    return Err(invalid(
+                        "reclaimed must be reported by a local engine head (epoch > 0)",
+                    ));
+                }
+                self.reclaimed(id, *gpu, *exhausted)
+            }
+            (
+                Request::ExpirePending { deployment, epoch },
+                Role::Head {
+                    deployment: caller_deployment,
+                    ..
+                },
+            ) => {
+                if !local || deployment != &caller_deployment {
+                    return Err(invalid(
+                        "expire_pending must name the caller's own deployment on this host",
+                    ));
+                }
+                self.expire_pending_for(deployment, *epoch)
+            }
+            (
                 Request::Borrow {
                     deployment,
                     session,
@@ -1095,6 +1165,11 @@ impl Server {
                 // storage: what they left in the pool's tables leaves with it.
                 if !matches!(handling, Handling::Wait) {
                     self.reclaim_segments(&deployment);
+                    let dep_id = self.names.deployment_id(&deployment);
+                    for &old in retire {
+                        self.reclaim_epoch_retired(dep_id, old);
+                    }
+                    self.on_any_gpu_space_freed();
                 }
                 for old in rolled_back {
                     self.sessions.roll_back(&deployment, old);
@@ -1135,6 +1210,7 @@ impl Server {
             }
             (Request::Released { storages }, Role::Transfer) => {
                 self.released(storages);
+                self.on_any_gpu_space_freed();
                 Ok(Handling::Response(Response::Noted, Vec::new()))
             }
             (Request::Usage { gpus }, role) => {
@@ -1163,7 +1239,7 @@ impl Server {
                 },
                 Role::Worker { scope, .. },
             ) => self.reserve(
-                id,
+                (id, request_id),
                 tensors::Reserver::Worker {
                     deployment: scope.deployment,
                 },
@@ -1180,11 +1256,70 @@ impl Server {
                 },
                 Role::Transfer,
             ) => self.reserve(
-                id,
+                (id, request_id),
                 tensors::Reserver::Transfer,
                 *gpu,
                 (*total, None),
                 reservations,
+            ),
+            (Request::WindowBegin { gpu }, Role::Worker { .. }) if local => self.window_begin(
+                (id, request_id),
+                hlse_core::device_storage::WindowOwner::Proc(id),
+                *gpu,
+            ),
+            (Request::WindowBegin { gpu }, Role::Transfer) => self.window_begin(
+                (id, request_id),
+                hlse_core::device_storage::WindowOwner::TransferServer,
+                *gpu,
+            ),
+            (
+                Request::WindowEnd {
+                    gpu,
+                    total,
+                    item,
+                    bytes,
+                },
+                Role::Worker { .. },
+            ) if local => self.window_end(
+                id,
+                hlse_core::device_storage::WindowOwner::Proc(id),
+                *gpu,
+                *total,
+                *item,
+                *bytes,
+            ),
+            (
+                Request::WindowEnd {
+                    gpu,
+                    total,
+                    item,
+                    bytes,
+                },
+                Role::Transfer,
+            ) => self.window_end(
+                id,
+                hlse_core::device_storage::WindowOwner::TransferServer,
+                *gpu,
+                *total,
+                *item,
+                *bytes,
+            ),
+            (Request::RequestReclaim { gpu, bytes }, Role::Worker { .. }) if local => {
+                let caller = self.proc_dep_epoch(id);
+                self.request_reclaim(
+                    (id, request_id),
+                    hlse_core::device_storage::WindowOwner::Proc(id),
+                    caller,
+                    *gpu,
+                    *bytes,
+                )
+            }
+            (Request::RequestReclaim { gpu, bytes }, Role::Transfer) => self.request_reclaim(
+                (id, request_id),
+                hlse_core::device_storage::WindowOwner::TransferServer,
+                None,
+                *gpu,
+                *bytes,
             ),
             (Request::Program { program }, Role::Head { .. }) => match program {
                 None => Ok(Handling::ok(Response::Programmed { start: None })),
@@ -1588,6 +1723,11 @@ impl Server {
     fn release_storages(&mut self, storages: &[StorageId]) {
         for storage in storages {
             if let Some(backing) = self.storages.remove(storage) {
+                if let Location::Device { gpu } = backing.record.location
+                    && let Some(loc) = self.names.find_gpu(&gpu)
+                {
+                    self.reclaim.note_freed_gpu(loc);
+                }
                 self.allocation_released(Allocation::Storage { storage: *storage });
                 if backing.record.fabric.is_some() {
                     self.storage_released(*storage);
@@ -1841,18 +1981,19 @@ impl Server {
         }
         self.transfer_client_gone(id);
         match &client.role {
-            // The worker's reservations stay for its relaunch where its epoch serves, and the
-            // allocations it was granted and did not put are freed; its access stays recorded
-            // until it is released or its process fenced, since the process may still map the
-            // storage.
             Some(Role::Worker { .. }) if client.pidfd.is_some() => {
+                self.reclaim_client_gone(id);
                 self.report(Input::DisconnectProc { proc_id: id });
+                self.on_any_gpu_space_freed();
             }
-            // The deployment's head is gone, and every session the connection opened closes
-            // once the engine's processes are out.
             Some(Role::Head { deployment, .. }) if client.pidfd.is_some() => {
                 tracing::info!(deployment, "a head of the deployment disconnected");
+                self.reclaim_client_gone(id);
                 self.report(Input::HeadDisconnect { head: id });
+            }
+            Some(Role::Transfer) => {
+                self.reclaim_transfer_server_gone();
+                self.on_any_gpu_space_freed();
             }
             _ => {}
         }

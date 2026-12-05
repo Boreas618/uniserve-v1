@@ -38,6 +38,10 @@ pub enum Item {
     /// GPU's calibrated whole-device room, never against its deployment's quota limit. Reserved
     /// by the worker.
     Shadow,
+    /// Device storage a worker holds in its private VMM region (temporary buffers, slot rows,
+    /// metadata tables, communicator buffers, CUDA graph descriptors, and workspaces). Booked
+    /// before `cuMemCreate` and lowered when the segment unmaps. Reserved by the worker.
+    Private,
 }
 
 impl Item {
@@ -47,7 +51,12 @@ impl Item {
     pub fn of_process(self) -> bool {
         matches!(
             self,
-            Self::GraphPool | Self::Process | Self::Staging | Self::TransferContext | Self::Shadow
+            Self::GraphPool
+                | Self::Process
+                | Self::Staging
+                | Self::TransferContext
+                | Self::Shadow
+                | Self::Private
         )
     }
 
@@ -68,6 +77,7 @@ impl Item {
             Self::Staging => "staging",
             Self::TransferContext => "transfer_context",
             Self::Shadow => "shadow",
+            Self::Private => "private",
         }
     }
 }

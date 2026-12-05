@@ -90,22 +90,41 @@ pub(super) struct GpuContext {
     pub(super) device: DeviceId,
     pub(super) uuid: [u8; 16],
     pub(super) total: u64,
-    pub(super) context: u64,
     pub(super) read_only_registration: bool,
 }
 
-/// A change of a GPU's reservation the main thread places in the server's
-/// quotas ([`Request::Quota`](::storage::protocol::Request::Quota)): of the
-/// context ([`Item::TransferContext`]) or of the peers' stagings ([`Item::Staging`]).
-pub(super) struct Reservation {
-    pub(super) gpu: [u8; 16],
-    pub(super) total: u64,
-    pub(super) item: Item,
-    /// The item's bytes on the GPU in all; 0 ends the reservation.
-    pub(super) bytes: u64,
-    /// Where the server's response goes: a refusal's message, or nothing when
-    /// it reserved. `None` for an ending, which is never refused.
-    pub(super) response: Option<mpsc::SyncSender<Result<(), String>>>,
+/// A ledger or device-window operation the Transfer Server's worker threads ask its main thread
+/// to submit to the Storage Server.
+pub(super) enum Reservation {
+    /// Direct quota reservation (`Item::Staging` exact pre-booked chunks).
+    Quota {
+        gpu: [u8; 16],
+        total: u64,
+        item: Item,
+        bytes: u64,
+        response: Option<mpsc::SyncSender<Result<(), String>>>,
+    },
+    /// Enter the exclusive per-GPU device measurement window (`Request::WindowBegin`).
+    WindowBegin {
+        gpu: [u8; 16],
+        response: mpsc::SyncSender<Result<(), String>>,
+    },
+    /// Exit the per-GPU device measurement window and settle `item` to its measured physical
+    /// `bytes` (`Request::WindowEnd`).
+    WindowEnd {
+        gpu: [u8; 16],
+        total: u64,
+        item: Item,
+        bytes: u64,
+        response: Option<mpsc::SyncSender<Result<(), String>>>,
+    },
+    /// After a CUDA OOM while retaining a context, request reclaiming at least `bytes` on `gpu`
+    /// before retrying (`Request::RequestReclaim`).
+    RequestReclaim {
+        gpu: [u8; 16],
+        bytes: u64,
+        response: mpsc::SyncSender<Result<(), String>>,
+    },
 }
 
 /// The way to the main thread for reservations: their queue and its wake pipe.
@@ -429,69 +448,139 @@ impl Slot {
         started
     }
 
-    /// The moment the Transfer Server starts to hold the GPU's context: it
-    /// reserves the context's bytes in every quota of the GPU, and once
-    /// the server reserved them, retains the context. Its storage counts in the
-    /// quotas from here until [`Slot::release`].
+    /// The moment the Transfer Server starts to hold the GPU's context: it enters the GPU's
+    /// exclusive device measurement window, flushes deferred driver calls, measures this
+    /// process's exact NVML device storage before and after retaining the primary context, and
+    /// settles `Item::TransferContext` to that exact measured delta. On CUDA OOM, it exits the
+    /// window, requests doubling-segment reclaim on the GPU, and retries.
     fn retain(&self) -> Result<Arc<Session>, String> {
-        let (response, responded) = mpsc::sync_channel(1);
-        self.reservations.send(Reservation {
-            gpu: self.gpu.uuid,
-            total: self.gpu.total,
-            item: Item::TransferContext,
-            bytes: self.gpu.context,
-            response: Some(response),
-        })?;
-        responded
-            .recv()
-            .map_err(|_| "the Transfer Server stops".to_owned())?
-            .map_err(|refusal| {
-                format!(
-                    "the quotas of {} have no room for the Transfer Server's CUDA \
-                     context: {refusal}",
-                    self.name()
-                )
-            })?;
+        const INITIAL_RECLAIM_BYTES: u64 = 256 << 20;
+        const MAX_OOM_ATTEMPTS: usize = 6;
 
+        let nvml = platform::Nvml::init().map_err(|error| {
+            format!(
+                "opening NVML to measure transfer context on {}: {error}",
+                self.name()
+            )
+        })?;
         let started = Instant::now();
-        let context = match PrimaryContext::retain(self.gpu.device) {
-            Ok(context) => context,
-            Err(error) => {
-                self.release_reservation();
-                return Err(format!(
-                    "retaining the CUDA context of {}: {error}",
-                    self.name()
-                ));
+        let mut reclaim_step = INITIAL_RECLAIM_BYTES;
+
+        for attempt in 0..=MAX_OOM_ATTEMPTS {
+            let (win_tx, win_rx) = mpsc::sync_channel(1);
+            self.reservations.send(Reservation::WindowBegin {
+                gpu: self.gpu.uuid,
+                response: win_tx,
+            })?;
+            win_rx
+                .recv()
+                .map_err(|_| "the Transfer Server stops".to_owned())?
+                .map_err(|refusal| {
+                    format!(
+                        "entering device measurement window on {}: {refusal}",
+                        self.name()
+                    )
+                })?;
+
+            let _ = platform::reclaim::flush();
+            let before = nvml.process_storage(self.gpu.device).unwrap_or(0);
+            match PrimaryContext::retain(self.gpu.device) {
+                Ok(context) => {
+                    // Enter the context once to ensure driver initialization completes before
+                    // measuring the process's exact NVML storage delta.
+                    if let Err(error) = context.enter() {
+                        drop(context);
+                        let _ = platform::reclaim::flush();
+                        self.end_window_with(0);
+                        return Err(format!("entering CUDA context of {}: {error}", self.name()));
+                    }
+                    let _ = platform::reclaim::flush();
+                    let after = nvml.process_storage(self.gpu.device).unwrap_or(before);
+                    let measured = after.saturating_sub(before);
+                    let (end_tx, end_rx) = mpsc::sync_channel(1);
+                    self.reservations.send(Reservation::WindowEnd {
+                        gpu: self.gpu.uuid,
+                        total: self.gpu.total,
+                        item: Item::TransferContext,
+                        bytes: measured,
+                        response: Some(end_tx),
+                    })?;
+                    let _ = end_rx.recv();
+                    tracing::info!(
+                        gpu = %self.name(),
+                        measured_bytes = measured,
+                        milliseconds = started.elapsed().as_secs_f64() * 1e3,
+                        "retained and measured the GPU's CUDA context for transfers"
+                    );
+                    return Ok(Arc::new(Session {
+                        device: self.gpu.device,
+                        read_only_registration: self.gpu.read_only_registration,
+                        live: Mutex::new(Some(Live {
+                            remote: PerTransport::default(),
+                            host: HashMap::new(),
+                            mappings: HashMap::new(),
+                            _context: context,
+                        })),
+                    }));
+                }
+                Err(error) => {
+                    let _ = platform::reclaim::flush();
+                    self.end_window_with(0);
+                    let is_oom = matches!(error, platform::Error::Driver { code: 2, .. });
+                    if is_oom && attempt < MAX_OOM_ATTEMPTS {
+                        tracing::warn!(
+                            gpu = %self.name(),
+                            attempt,
+                            reclaim_bytes = reclaim_step,
+                            "retaining Transfer Server CUDA context hit OOM; requesting reclaim"
+                        );
+                        let (rec_tx, rec_rx) = mpsc::sync_channel(1);
+                        self.reservations.send(Reservation::RequestReclaim {
+                            gpu: self.gpu.uuid,
+                            bytes: reclaim_step,
+                            response: rec_tx,
+                        })?;
+                        let _ = rec_rx.recv();
+                        reclaim_step = reclaim_step.saturating_mul(2);
+                        continue;
+                    }
+                    return Err(format!(
+                        "retaining the CUDA context of {}: {error}",
+                        self.name()
+                    ));
+                }
             }
-        };
-        tracing::info!(
-            gpu = %self.name(),
-            milliseconds = started.elapsed().as_secs_f64() * 1e3,
-            "retained the GPU's CUDA context for transfers"
-        );
-        Ok(Arc::new(Session {
-            device: self.gpu.device,
-            read_only_registration: self.gpu.read_only_registration,
-            live: Mutex::new(Some(Live {
-                remote: PerTransport::default(),
-                host: HashMap::new(),
-                mappings: HashMap::new(),
-                _context: context,
-            })),
-        }))
+        }
+        Err(format!(
+            "retaining the CUDA context of {} exhausted OOM reclaim retries",
+            self.name()
+        ))
     }
 
-    /// The moment the Transfer Server stops holding the GPU's context: the
-    /// session's registrations, mappings and context are released, the
-    /// driver calls they deferred have run, so the context's device storage
-    /// is free, and then its reservation ends.
+    /// The moment the Transfer Server stops holding the GPU's context: inside the GPU's exclusive
+    /// device window, closes registrations, mappings, and the context, flushes deferred driver
+    /// calls so physical HBM is free, and exits the window settling `Item::TransferContext` to 0.
     fn release(&self, session: &Session) {
         let started = Instant::now();
+        let (win_tx, win_rx) = mpsc::sync_channel(1);
+        let entered = self
+            .reservations
+            .send(Reservation::WindowBegin {
+                gpu: self.gpu.uuid,
+                response: win_tx,
+            })
+            .is_ok()
+            && win_rx.recv().is_ok_and(|res| res.is_ok());
+
         session.close();
         if let Err(error) = platform::reclaim::flush() {
             tracing::warn!(%error, gpu = %self.name(), "releasing a GPU's mappings failed");
         }
-        self.release_reservation();
+        if entered {
+            self.end_window_with(0);
+        } else {
+            self.release_reservation();
+        }
         tracing::info!(
             gpu = %self.name(),
             milliseconds = started.elapsed().as_secs_f64() * 1e3,
@@ -499,9 +588,19 @@ impl Slot {
         );
     }
 
-    /// End the context's reservation; the main thread places it without waiting.
+    fn end_window_with(&self, bytes: u64) {
+        let _ = self.reservations.send(Reservation::WindowEnd {
+            gpu: self.gpu.uuid,
+            total: self.gpu.total,
+            item: Item::TransferContext,
+            bytes,
+            response: None,
+        });
+    }
+
+    /// End the context's reservation directly when no window could be entered.
     fn release_reservation(&self) {
-        let _ = self.reservations.send(Reservation {
+        let _ = self.reservations.send(Reservation::Quota {
             gpu: self.gpu.uuid,
             total: self.gpu.total,
             item: Item::TransferContext,
@@ -602,7 +701,7 @@ impl Hold {
         let mut reserved = ::service::lock(&slot.staging);
         let total = *reserved + bytes;
         let (response, responded) = mpsc::sync_channel(1);
-        slot.reservations.send(Reservation {
+        slot.reservations.send(Reservation::Quota {
             gpu: slot.gpu.uuid,
             total: slot.gpu.total,
             item: Item::Staging,
@@ -643,7 +742,7 @@ impl Drop for StagingReservation {
         let mut reserved = ::service::lock(&self.slot.staging);
         *reserved = reserved.saturating_sub(self.bytes);
         // An ending is never refused: the main thread places it without a response.
-        let _ = self.slot.reservations.send(Reservation {
+        let _ = self.slot.reservations.send(Reservation::Quota {
             gpu: self.slot.gpu.uuid,
             total: self.slot.gpu.total,
             item: Item::Staging,

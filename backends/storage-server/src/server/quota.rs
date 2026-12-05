@@ -1,10 +1,7 @@
 //! The GPUs' quotas ([`Quota`]) as the server's ledger counts them: one per GPU for each
 //! deployment that uses it, which the server states in its responses ([`Request::Usage`],
-//! [`Request::Quota`], its listing). The ledger decides what a quota admits, with one rule
-//! beside it that this module holds: a quota grows, by an allocation or a worker's raised
-//! reservation, only while it leaves room for the Transfer Server's CUDA context on the GPU,
-//! which the ledger counts only once the server holds it
-//! ([`Server::check_transfer_context_quota`], [`Server::check_reservation_raise`]).
+//! [`Request::Quota`], its listing). No headroom, unheld context prediction, or staging formula is
+//! added; every byte counted is an exact allocation or a measured process/context reservation.
 //!
 //! A quota's usage has three parts:
 //!
@@ -41,7 +38,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use ::storage::protocol::{ErrorKind, Item, Quota, Reservation, STAGING_BYTES, Scope, Segment};
+use ::storage::protocol::{ErrorKind, Item, Quota, Reservation, Scope, Segment};
 use hlse_core::device_storage::{
     DeploymentId, ItemId, LocationId, ProcId, Refusal, ScopeId, StorageHolder, StorageId,
     StorageState, TensorAccess,
@@ -49,7 +46,7 @@ use hlse_core::device_storage::{
 
 use super::Server;
 use super::holders::SegmentIndex;
-use super::ledger::{item_id, item_of, refused};
+use super::ledger::{item_of, refused};
 use crate::ClientId;
 
 /// One entry of a quota's storages: its item, the scope that alone holds it (`None` when several
@@ -250,24 +247,14 @@ impl Server {
         self.quotas_for(None, gpus, deployment)
     }
 
-    /// [`Self::quotas_of`] as the client `id` reads them: a connection of a version before 40
-    /// is sent no staging room ([`Quota::transfer_staging`]), which that version does not have.
+    /// [`Self::quotas_of`] as the client `id` reads them.
     pub(super) fn quotas_for(
         &self,
-        id: Option<ClientId>,
+        _id: Option<ClientId>,
         gpus: &[[u8; 16]],
         deployment: Option<&str>,
     ) -> Vec<Quota> {
-        let staging = id
-            .and_then(|id| self.clients.get(&id))
-            .is_none_or(|client| client.version >= 40);
-        let mut quotas = self.quotas(gpus, deployment);
-        if !staging {
-            for quota in &mut quotas {
-                quota.transfer_staging = 0;
-            }
-        }
-        quotas
+        self.quotas(gpus, deployment)
     }
 
     /// The quotas [`Self::quotas_of`] states.
@@ -376,19 +363,58 @@ impl Server {
             }
         }
 
-        let contexts = self.transfer_contexts();
-        // The stagings the Transfer Server may keep for the deployment's other hosts, one of
-        // `STAGING_BYTES` at most for each on every GPU their exposures reach.
-        let stagings = STAGING_BYTES.saturating_mul(u64::from(self.settings.server.peer_hosts));
+        // Add exact physical driver-measured overrun bytes (when a driver op succeeded past soft
+        // quota limit or startup room and awaits reclaim) so the reported ledger matches NVML.
+        for (&(owner, location, item), &bytes) in self.reclaim.overruns() {
+            if bytes == 0 || selected_gpu(location).is_none() {
+                continue;
+            }
+            let Some(item) = item_of(item) else {
+                continue;
+            };
+            match owner {
+                Some(proc_id) => {
+                    let Some(process) = self.ledger.list_procs().find(|(id, _)| *id == proc_id)
+                    else {
+                        continue;
+                    };
+                    let identity = process.1.identity;
+                    if !selected_deployment(identity.deployment) {
+                        continue;
+                    }
+                    let Some(scope) = self.names.scope(identity.scope) else {
+                        continue;
+                    };
+                    *usage
+                        .entry((Some(identity.deployment), location))
+                        .or_default()
+                        .entry((item, Some(scope.clone()), vec![process.1.epoch], None))
+                        .or_default() += bytes;
+                }
+                None => {
+                    let mut holders: Vec<Option<DeploymentId>> = usage
+                        .keys()
+                        .filter(|(_, of)| *of == location)
+                        .map(|(holder, _)| *holder)
+                        .collect();
+                    if holders.is_empty() && deployment.is_none() {
+                        holders.push(None);
+                    }
+                    for holder in holders {
+                        *usage
+                            .entry((holder, location))
+                            .or_default()
+                            .entry((item, None, Vec::new(), None))
+                            .or_default() += bytes;
+                    }
+                }
+            }
+        }
+
         usage
             .into_iter()
             .filter_map(|((holder, location), entries)| {
                 let gpu = self.names.gpu(location)?;
-                let staged: u64 = entries
-                    .iter()
-                    .filter(|((item, scope, ..), _)| *item == Item::Staging && scope.is_none())
-                    .map(|(_, bytes)| *bytes)
-                    .sum();
                 Some(Quota {
                     gpu,
                     deployment: holder.map(|id| self.names.deployment(id).to_owned()),
@@ -405,114 +431,11 @@ impl Server {
                         })
                         .collect(),
                     host_link_bytes_per_second: self.host_link(gpu),
-                    transfer_context: contexts
-                        .iter()
-                        .find(|(of, _)| *of == gpu)
-                        .map_or(0, |&(_, bytes)| bytes),
-                    transfer_staging: stagings.saturating_sub(staged),
+                    transfer_context: 0,
+                    transfer_staging: 0,
                 })
             })
             .collect()
-    }
-
-    /// Checks that an unheld Transfer Server CUDA context on `gpu` fits within every quota of
-    /// `gpu` after the caller's own allocation was admitted by the ledger. When the Transfer
-    /// Server does not currently hold its context on `gpu` and retaining it would take any quota
-    /// past its limit, returns [`ErrorKind::Quota`] so engine weight loads can ask the serving
-    /// engine to make room from KV cache and retry instead of failing with [`ErrorKind::Resource`].
-    ///
-    /// Runs in O(deployments with limits on `gpu`) via the ledger's maintained totals
-    /// (`Ledger::quota`) and short-circuits in O(GPUs) when the Transfer Server already holds its
-    /// context, avoiding full storage-table scans on the per-segment allocation hot path.
-    pub(super) fn check_transfer_context_quota(
-        &self,
-        id: ClientId,
-        gpu: [u8; 16],
-        location: LocationId,
-    ) -> Result<(), (ErrorKind, String)> {
-        let context = self.unheld_context(gpu, location);
-        if context == 0 {
-            return Ok(());
-        }
-        let mut checked: Vec<DeploymentId> = Vec::new();
-        for ((deployment, of, _), _) in self.ledger.list_limits() {
-            if *of != location || checked.contains(deployment) {
-                continue;
-            }
-            checked.push(*deployment);
-            if leaves_no_context_room(&self.ledger.quota(*deployment, location), context) {
-                let caller = self.deployment_of_proc(id);
-                return Err(self.quota_refusal(
-                    &caller,
-                    location,
-                    "reserving the Transfer Server's CUDA context",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Refuses a worker's reservation `items` on `gpu` (stating `limit`) that raises its
-    /// deployment's quota there into the room of the Transfer Server's unheld CUDA context: the
-    /// rule [`Self::check_transfer_context_quota`] holds an allocation to, applied to the quota
-    /// as the reservation would leave it ([`DeviceStorage::reserve_quota`]), before the ledger
-    /// takes it. A reservation that does not raise the quota's usage is left to the ledger,
-    /// which admits it within the limit: a process that gives quota back is never refused for
-    /// room it did not take.
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorKind::Quota`], naming every reservation of the quota, so the engine makes room
-    /// from its KV cache and asks again.
-    ///
-    /// [`DeviceStorage::reserve_quota`]: hlse_core::device_storage::DeviceStorage::reserve_quota
-    pub(super) fn check_reservation_raise(
-        &self,
-        id: ClientId,
-        (gpu, location): ([u8; 16], LocationId),
-        limit: Option<u64>,
-        items: &[(ItemId, u64)],
-        what: &str,
-    ) -> Result<(), (ErrorKind, String)> {
-        let context = self.unheld_context(gpu, location);
-        if context == 0 {
-            return Ok(());
-        }
-        // A reservation the machine refuses before it weighs the quota is refused by its take.
-        let Some((deployment, after)) =
-            self.ledger
-                .reserve_quota(id, location, limit, &items.to_vec())
-        else {
-            return Ok(());
-        };
-        let before = self.ledger.quota(deployment, location).usage();
-        let raises = match (before, after.usage()) {
-            (Some(before), Some(after)) => after > before,
-            // Past `u64::MAX` the ledger refuses the reservation itself.
-            _ => false,
-        };
-        if raises && leaves_no_context_room(&after, context) {
-            let name = self.names.deployment(deployment).to_owned();
-            return Err(self.quota_refusal(&name, location, what));
-        }
-        Ok(())
-    }
-
-    /// The bytes of the Transfer Server's CUDA context on `gpu` (numbered `location`) that every
-    /// quota of the GPU keeps room for: zero while the server holds the context, which its
-    /// `Item::TransferContext` reservation counts then, or states no context there.
-    fn unheld_context(&self, gpu: [u8; 16], location: LocationId) -> u64 {
-        let held = item_id(Item::TransferContext).is_some_and(|context_item| {
-            self.ledger
-                .transfer_reservations()
-                .iter()
-                .any(|((of, item), bytes)| *of == location && *item == context_item && *bytes > 0)
-        });
-        if held {
-            0
-        } else {
-            self.transfer_context_bytes(gpu)
-        }
     }
 
     /// The refusal of a request doing `what` that would take the quota of `deployment` on `gpu`
@@ -571,16 +494,4 @@ impl Server {
             ),
         )
     }
-}
-
-/// Whether `quota` leaves less than `context` bytes beside its usage within its limit: the room
-/// the Transfer Server's unheld CUDA context needs in every quota of its GPU. A quota of no limit
-/// always leaves it; a usage past `u64::MAX` never does.
-fn leaves_no_context_room(quota: &hlse_core::device_storage::Quota, context: u64) -> bool {
-    quota.limit.is_some_and(|limit| {
-        quota
-            .usage()
-            .and_then(|usage| usage.checked_add(context))
-            .is_none_or(|total| total > limit)
-    })
 }

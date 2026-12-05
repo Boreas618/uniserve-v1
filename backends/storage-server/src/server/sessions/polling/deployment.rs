@@ -1446,6 +1446,59 @@ impl Deployment {
         retired
     }
 
+    /// Attaches a temporary switch host region to open session `client`
+    /// ([`BufferPool::attach_host`]).
+    pub(super) fn attach_host(
+        &mut self,
+        deployment: &str,
+        client: ClientId,
+        attach: &storage::runtime::HostAttachment,
+    ) -> Result<(u8, u32), String> {
+        let attached = self.pool.attach_host(client, attach)?;
+        self.retiring.remove(&attach.region.name);
+        self.deliver(deployment);
+        tracing::info!(
+            deployment,
+            session = client,
+            region = attach.region.name,
+            number = attached.0,
+            units = attached.1,
+            "attached a temporary host region to an open session"
+        );
+        Ok(attached)
+    }
+
+    /// Detaches host region `region` from open session `client` ([`BufferPool::detach_host`]).
+    /// Returns `(retired, unnamed)`.
+    pub(super) fn detach_host(
+        &mut self,
+        deployment: &str,
+        client: ClientId,
+        region: &str,
+    ) -> (bool, bool) {
+        let Some(number) = self.pool.region_number(region) else {
+            return (true, true);
+        };
+        let (retired, unnamed) = self.pool.detach_host(client, number);
+        self.deliver(deployment);
+        if unnamed {
+            if retired {
+                self.retiring.remove(region);
+            } else {
+                self.retiring.insert(region.to_owned());
+            }
+        }
+        tracing::info!(
+            deployment,
+            session = client,
+            region,
+            retired,
+            unnamed,
+            "detached a host region from an open session"
+        );
+        (retired, unnamed)
+    }
+
     /// Collects [`Notice::HostRegionRetired`] notices for each retiring host region that is now
     /// retired and removes it from the retiring set.
     pub(super) fn take_retired(&mut self, deployment: &str) -> Vec<Notice> {

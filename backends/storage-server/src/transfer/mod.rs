@@ -360,7 +360,6 @@ fn reserved(gpus: &Gpus, calibration: &Calibration) -> Result<Vec<GpuContext>, E
                 device: gpu.device,
                 uuid: gpu.uuid,
                 total: nvml.memory_info(gpu.device)?.total,
-                context: context.bytes,
                 read_only_registration: gpu.read_only_registration,
             })
         })
@@ -555,19 +554,50 @@ impl TransferServer {
         Ok(())
     }
 
-    /// Place `reservation` in the server's quotas: a GPU's context, reserved at
-    /// its bytes before a thread retains it, or ended once it was released; or
-    /// the peers' stagings on a GPU, reserved before a chunk is created and
-    /// reduced once one is released.
+    /// Submits a quota, device-window, or OOM-reclaim request to the Storage Server.
     fn reserve(&mut self, client: &mut Client, reservation: Reservation) -> Result<(), Error> {
-        let request = Request::Quota {
-            gpu: reservation.gpu,
-            total: reservation.total,
-            limit: None,
-            reservations: vec![(reservation.item, reservation.bytes)],
+        let (request, response) = match reservation {
+            Reservation::Quota {
+                gpu,
+                total,
+                item,
+                bytes,
+                response,
+            } => (
+                Request::Quota {
+                    gpu,
+                    total,
+                    limit: None,
+                    reservations: vec![(item, bytes)],
+                },
+                response,
+            ),
+            Reservation::WindowBegin { gpu, response } => {
+                (Request::WindowBegin { gpu }, Some(response))
+            }
+            Reservation::WindowEnd {
+                gpu,
+                total,
+                item,
+                bytes,
+                response,
+            } => (
+                Request::WindowEnd {
+                    gpu,
+                    total,
+                    item,
+                    bytes,
+                },
+                response,
+            ),
+            Reservation::RequestReclaim {
+                gpu,
+                bytes,
+                response,
+            } => (Request::RequestReclaim { gpu, bytes }, Some(response)),
         };
         let id = client.submit(&request, &[])?;
-        match reservation.response {
+        match response {
             Some(sender) => {
                 self.responses.insert(id, sender);
             }
@@ -729,7 +759,9 @@ impl TransferServer {
             | Event::PoolReleased { .. }
             | Event::Upload { .. }
             | Event::Download { .. }
-            | Event::PagesMoved { .. } => {}
+            | Event::PagesMoved { .. }
+            | Event::Reclaim { .. }
+            | Event::LiftReclaim { .. } => {}
         }
     }
 

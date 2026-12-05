@@ -141,6 +141,9 @@ pub(super) type Session = (String, u64);
 /// standby's, a lost engine's beside its relaunch's.
 pub(super) type Engine = (String, u64, u64);
 
+/// Result of detaching a host region: whether it is now retired, and any host parts released.
+pub(super) type DetachedHost = (bool, Vec<(StorageId, u64)>);
+
 /// The pages of a part of a host region a connector task moves, with the
 /// copy of the pool's task each page is of.
 type Pages = (Vec<(Key, u32)>, Vec<usize>);
@@ -904,6 +907,77 @@ impl Sessions {
             "a segment left a memory space"
         );
         Ok(Handling::Response(Response::Withdrawn, Vec::new()))
+    }
+
+    /// See [`Request::AttachHost`], from the local head `id` of `epoch` of `deployment`.
+    pub(super) fn attach_host(
+        &mut self,
+        id: ClientId,
+        (deployment, epoch): (&str, u64),
+        attach: &::storage::runtime::HostAttachment,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let engine = self.session_head(id, deployment, epoch)?;
+        let Some(&(_, pool)) = self.open.get(&engine) else {
+            return Err(invalid("the engine holds no open session"));
+        };
+        let (named, payload) = (deployment.to_owned(), attach.clone());
+        let (region, units) = self
+            .thread
+            .call(move |pools| pools.attach_host(&named, pool, &payload))
+            .map_err(resource)?
+            .map_err(|refusal| invalid(&refusal))?;
+        let key = (deployment.to_owned(), attach.region.name.clone());
+        self.hosts.entry(key.clone()).or_insert((
+            attach.region.limit,
+            attach.region.unit_bytes,
+            attach.region.part_bytes,
+        ));
+        self.part_bytes
+            .insert(key.clone(), attach.region.part_bytes);
+        self.unnamed.retain(|held| *held != key);
+        self.retiring.remove(&key);
+        let names = self.host_names.entry(engine).or_default();
+        if !names.contains(&attach.region.name) {
+            names.push(attach.region.name.clone());
+        }
+        Ok(Handling::Response(
+            Response::HostAttached { region, units },
+            Vec::new(),
+        ))
+    }
+
+    /// See [`Request::DetachHost`], from the local head `id` of `epoch` of `deployment`.
+    /// Returns `(retired, released_parts)` so the main loop releases retired host memfds at once.
+    pub(super) fn detach_host(
+        &mut self,
+        id: ClientId,
+        (deployment, epoch): (&str, u64),
+        region: &str,
+    ) -> Result<DetachedHost, (ErrorKind, String)> {
+        let engine = self.session_head(id, deployment, epoch)?;
+        let Some(&(_, pool)) = self.open.get(&engine) else {
+            return Err(invalid("the engine holds no open session"));
+        };
+        let (named, reg_name) = (deployment.to_owned(), region.to_owned());
+        let (retired, unnamed) = self
+            .thread
+            .call(move |pools| pools.detach_host(&named, pool, &reg_name))
+            .map_err(resource)?;
+        if let Some(names) = self.host_names.get_mut(&engine) {
+            names.retain(|name| name != region);
+        }
+        let released = if unnamed {
+            if retired {
+                self.release_region(deployment, region)
+            } else {
+                self.retiring
+                    .insert((deployment.to_owned(), region.to_owned()));
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        Ok((retired, released))
     }
 
     /// Closes the session of `engine` in its buffer pool, open or waiting for its engine's

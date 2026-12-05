@@ -2032,3 +2032,90 @@ fn a_pool_s_holders_kept_as_storages_change_decide_its_tables_as_a_count_afresh(
     );
     assert_eq!(kept, tables_through_changes(true));
 }
+
+/// A session opened without a host tier can attach a temporary switch host region via
+/// `Request::AttachHost`, materialize its memfd via `Request::HostPart`, share the region with a
+/// second same-layout session, and release the memfd immediately when the last session detaches.
+#[test]
+fn attach_host_part_and_detach_releases_switch_host_memory() {
+    let server = Running::with_children(None);
+    let (_daemon, claim) = claimed(&server.socket, &[1, 2]);
+    let mut head1 = engine_head(&server.socket, 1, claim);
+    let mut head2 = engine_head(&server.socket, 2, claim);
+    let mut worker1 = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: ::storage::protocol::Scope {
+                deployment: "model".to_owned(),
+                group: "text".to_owned(),
+                rank: 0,
+            },
+            generation: 1,
+            claim,
+            epoch: 1,
+        },
+    )
+    .unwrap();
+
+    // Open both sessions with no steady-state host tier (`host_tier = false`).
+    let strip_host = |epoch: u64| {
+        let mut l = layout(epoch);
+        l.regions.remove(HOST);
+        for class in &mut l.classes {
+            class.host = None;
+        }
+        for group in &mut l.groups {
+            for regs in &mut group.regions {
+                for r in regs {
+                    if usize::from(*r) > HOST {
+                        *r -= 1;
+                    }
+                }
+            }
+            group.parts.clear();
+        }
+        l
+    };
+    let _ = head1.open_pool(strip_host(1)).unwrap();
+    let _ = head2.open_pool(strip_host(2)).unwrap();
+
+    let switch_name = "host kv switch 0".to_owned();
+    let attachment = ::storage::runtime::HostAttachment {
+        region: Region {
+            name: switch_name.clone(),
+            tier: Medium::Host,
+            space: switch_name.clone(),
+            unit_bytes: 4096,
+            part_bytes: 4096,
+            reserved: 0,
+            units: 4,
+            limit: 4,
+            segments: Vec::new(),
+            memory: String::new(),
+        },
+        bindings: vec![(0, 1)],
+        parts: vec![(GroupId(0), vec![(0, vec![("node-0".to_owned(), 0)])])],
+    };
+
+    // Attach to session 1, materialize host part via `Request::HostPart`.
+    let (reg1, units1) = head1.attach_host(attachment.clone()).unwrap();
+    assert_eq!(units1, 4);
+    let (part_units, _fd) = worker1
+        .host_part(switch_name.clone(), 0, 4096, None)
+        .unwrap();
+    assert_eq!(part_units, 4);
+
+    // Attach same switch region to session 2: gets the exact same region number.
+    let (reg2, units2) = head2.attach_host(attachment).unwrap();
+    assert_eq!((reg2, units2), (reg1, 4));
+
+    // Detaching session 1 keeps the region alive while session 2 still names it.
+    assert!(!head1.detach_host(switch_name.clone()).unwrap());
+
+    // Detaching session 2 retires the region immediately and frees its host part.
+    assert!(head2.detach_host(switch_name.clone()).unwrap());
+    assert_eq!(
+        server_error(worker1.host_part(switch_name, 0, 4096, None)),
+        ErrorKind::Invalid
+    );
+}

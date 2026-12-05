@@ -230,8 +230,13 @@ use crate::runtime::{Open, Opened};
 /// [`TensorListing::private`]), so a worker counts as retained only what its own epoch maps.
 /// In version 49 a grant states a run of consecutive segments, which the server grants together
 /// or refuses whole ([`Request::Grant`]'s `following`).
+/// In version 51 the server adds temporary switch host regions ([`Request::AttachHost`],
+/// [`Request::DetachHost`]), per-GPU serial device measurement windows ([`Request::WindowBegin`],
+/// [`Request::WindowEnd`]), non-blocking reclaim coordination ([`Event::Reclaim`],
+/// [`Event::LiftReclaim`], [`Request::Reclaimed`], [`Request::RequestReclaim`],
+/// [`Request::ExpirePending`]), and [`Item::Private`].
 /// Version 39 is the oldest spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 49);
+pub const VERSIONS: service::Versions = service::Versions::new(39, 51);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
@@ -802,6 +807,41 @@ pub enum Request {
     /// no directory (one that reports to another) knows its own node alone. Responded with
     /// [`Response::Hits`], one entry per chain in order.
     Hits { chains: Vec<Vec<Key>> },
+    /// From the connection that opened its engine's session (version 51): attach a temporary host
+    /// region to the open session for switch-time KV offload, binding the stated classes and
+    /// per-group host parts. Responded with [`Response::HostAttached`].
+    AttachHost(crate::runtime::HostAttachment),
+    /// From the connection that opened its engine's session (version 51): detach host region
+    /// `region` from the open session. Once no open session names `region`, the pool retires it
+    /// and the server releases its host parts. Responded with [`Response::HostDetached`].
+    DetachHost { region: String },
+    /// From a worker or the Transfer Server (version 51): enter the exclusive per-GPU device
+    /// measurement window on `gpu`. At most one process holds a GPU's window at a time; concurrent
+    /// callers queue FIFO without blocking the server loop. Responded with
+    /// [`Response::WindowEntered`].
+    WindowBegin { gpu: [u8; 16] },
+    /// From a worker or the Transfer Server (version 51): exit the exclusive per-GPU device
+    /// measurement window on `gpu`, unconditionally recording the exact driver-measured `bytes`
+    /// for `item` (`Item::Process` or `Item::TransferContext`). Responded with
+    /// [`Response::WindowSettled`].
+    WindowEnd {
+        gpu: [u8; 16],
+        total: u64,
+        item: Item,
+        bytes: u64,
+    },
+    /// From an engine head (version 51): report progress or exhaustion while servicing an
+    /// [`Event::Reclaim`] demand on `gpu`. When `exhausted` is true, the engine has no further
+    /// reclaimable blocks on `gpu` right now. Responded with [`Response::ReclaimNoted`].
+    Reclaimed { gpu: [u8; 16], exhausted: bool },
+    /// From a worker or the Transfer Server (version 51): after a driver OOM inside a device
+    /// operation, request reclaiming at least `bytes` on `gpu` before retrying. Responded with
+    /// [`Response::ReclaimSettled`].
+    RequestReclaim { gpu: [u8; 16], bytes: u64 },
+    /// From a head (version 51): expire all pending queued admission or reclaim requests of
+    /// `(deployment, epoch)` on update deadline or rollback, lifting any reclaim demands they
+    /// alone held. Responded with [`Response::PendingExpired`].
+    ExpirePending { deployment: String, epoch: u64 },
 }
 
 /// The pages one tier of a node holds, as a node reports them to the cluster directory
@@ -1023,6 +1063,30 @@ pub enum Response {
     Hits {
         hits: Vec<Hits>,
     },
+    /// A [`Request::AttachHost`] attached the host region under `region` with `units` units.
+    HostAttached {
+        region: u8,
+        units: u32,
+    },
+    /// A [`Request::DetachHost`] detached the host region; `retired` is true when no open session
+    /// names it and no live block holds a unit of it, so its host parts are already released.
+    HostDetached {
+        retired: bool,
+    },
+    /// The caller now holds the exclusive per-GPU device measurement window ([`Request::WindowBegin`]).
+    WindowEntered,
+    /// The per-GPU device measurement window exited and settled the measured bytes ([`Request::WindowEnd`]).
+    WindowSettled(Usage),
+    /// A [`Request::Reclaimed`] report was recorded.
+    ReclaimNoted,
+    /// A [`Request::RequestReclaim`] settled after `freed` bytes left the GPU.
+    ReclaimSettled {
+        freed: u64,
+    },
+    /// A [`Request::ExpirePending`] expired `expired` queued requests.
+    PendingExpired {
+        expired: u64,
+    },
     Error {
         kind: ErrorKind,
         message: String,
@@ -1161,6 +1225,13 @@ pub enum Event {
     /// result is false did not move. From then on the connector touches
     /// none of the task's units.
     PagesMoved { task: u64, results: Vec<bool> },
+    /// To an engine head (version 51): pending admission or OOM recovery on `gpu` needs at least
+    /// `bytes` reclaimed from the engine's reclaimable device memory (offloading unheld cached KV
+    /// blocks to a temporary host region and withdrawing freed tail segments).
+    Reclaim { gpu: [u8; 16], bytes: u64 },
+    /// To an engine head (version 51): no pending demand remains on `gpu`; lift any temporary
+    /// allocator bound and detach any temporary switch host region.
+    LiftReclaim { gpu: [u8; 16] },
 }
 
 /// A message from a client.
