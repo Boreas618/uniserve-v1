@@ -102,9 +102,7 @@ impl Phases {
                 drained: Set::empty(),
                 targets_draining: false,
                 target_left: Set::empty(),
-                previous_stopped: false,
                 previous_exited: Set::empty(),
-                weights_kept: Set::empty(),
                 relaunch_due: Set::empty(),
                 claimed: false,
                 recovery: false,
@@ -132,9 +130,7 @@ impl Phases {
                 drained: Set::empty(),
                 targets_draining: false,
                 target_left: Set::empty(),
-                previous_stopped: false,
                 previous_exited: Set::empty(),
-                weights_kept: Set::empty(),
                 relaunch_due: Set::empty(),
                 claimed: false,
                 recovery: true,
@@ -162,9 +158,7 @@ impl Phases {
                 drained: t.drained@.to_set(),
                 targets_draining: t.targets_draining,
                 target_left: t.target_left@.to_set(),
-                previous_stopped: t.previous_stopped,
                 previous_exited: t.previous_exited@.to_set(),
-                weights_kept: t.weights_kept@.to_set(),
                 relaunch_due: t.relaunch_due@.to_set(),
                 claimed: t.claimed,
                 recovery: false,
@@ -240,7 +234,6 @@ impl Phases {
                         &&& idx_set_wf(t.target_left@, t.targets@.len())
                         &&& idx_set_wf(t.drained@, u.nodes@.len())
                         &&& idx_set_wf(t.previous_exited@, u.nodes@.len())
-                        &&& idx_set_wf(t.weights_kept@, u.nodes@.len())
                         &&& idx_set_wf(t.relaunch_due@, u.nodes@.len())
                         &&& records_dom(self.records@).contains(t.plan.epoch)
                         &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> t.targets@.len() > 0)
@@ -316,10 +309,6 @@ impl Phases {
                 assert forall|x: usize| #[trigger] t.previous_exited@.to_set().contains(x) implies x < u.nodes@.len() by {
                     let i = choose|i: int| 0 <= i < t.previous_exited@.len() && t.previous_exited@[i] == x;
                     assert(t.previous_exited@[i] < u.nodes@.len());
-                };
-                assert forall|x: usize| #[trigger] t.weights_kept@.to_set().contains(x) implies x < u.nodes@.len() by {
-                    let i = choose|i: int| 0 <= i < t.weights_kept@.len() && t.weights_kept@[i] == x;
-                    assert(t.weights_kept@[i] < u.nodes@.len());
                 };
                 assert forall|x: usize| #[trigger] t.relaunch_due@.to_set().contains(x) implies x < u.nodes@.len() by {
                     let i = choose|i: int| 0 <= i < t.relaunch_due@.len() && t.relaunch_due@[i] == x;
@@ -972,7 +961,6 @@ impl Phases {
                             &&& idx_set_wf(t.target_left@, t.targets@.len())
                             &&& idx_set_wf(t.drained@, u.nodes@.len())
                             &&& idx_set_wf(t.previous_exited@, u.nodes@.len())
-                            &&& idx_set_wf(t.weights_kept@, u.nodes@.len())
                             &&& idx_set_wf(t.relaunch_due@, u.nodes@.len())
                             &&& records_dom(old(self).records@).contains(t.plan.epoch)
                             &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> t.targets@.len() > 0)

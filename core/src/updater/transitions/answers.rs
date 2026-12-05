@@ -621,26 +621,15 @@ impl Phases {
                 proof { self.lemma_wf_implies_spec_inv(); }
             }
             Some((index, false)) => {
-                let trial_stop = match &self.active {
-                    Some(u) => stage_eq(u.stage, Stage::Trial) && match &u.form {
-                        ActiveForm::Epoch(t) => t.previous_stopped,
-                        ActiveForm::Generation | ActiveForm::Recovery(_) => false,
-                    },
-                    None => false,
-                };
-                if trial_stop {
-                    self.keep_weights(index);
-                } else {
-                    if let Some(mut u) = self.active.take() {
-                        if let ActiveForm::Epoch(mut t) = u.form {
-                            let ghost nlen = u.nodes@.len();
-                            let _ = idx_set_insert(&mut t.previous_exited, index, Ghost(nlen));
-                            u.form = ActiveForm::Epoch(t);
-                        }
-                        self.active = Some(u);
+                if let Some(mut u) = self.active.take() {
+                    if let ActiveForm::Epoch(mut t) = u.form {
+                        let ghost nlen = u.nodes@.len();
+                        let _ = idx_set_insert(&mut t.previous_exited, index, Ghost(nlen));
+                        u.form = ActiveForm::Epoch(t);
                     }
-                    proof { self.lemma_wf_implies_spec_inv(); }
+                    self.active = Some(u);
                 }
+                proof { self.lemma_wf_implies_spec_inv(); }
             }
             None => {}
         }

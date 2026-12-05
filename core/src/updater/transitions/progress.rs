@@ -265,7 +265,6 @@ impl Phases {
         let mut target_trial_record: Option<(u64, Option<u64>, Option<String>)> = None;
         let mut switched_epochs: Vec<(u64, String)> = Vec::new();
         let mut rollback_asked: Option<Failure> = None;
-        let mut stop_previous: Vec<(String, u64)> = Vec::new();
         let mut commit_asked = false;
 
         if let Some(mut u) = self.active.take() {
@@ -274,7 +273,7 @@ impl Phases {
                 None => None,
             };
             u.trial_began_ns = Some(now_ns);
-            match u.form {
+            match &u.form {
                 ActiveForm::Generation | ActiveForm::Recovery(_) => {
                     let mut ri: usize = 0;
                     while ri < prev_recs.len()
@@ -286,23 +285,11 @@ impl Phases {
                         ri = ri + 1;
                     }
                 }
-                ActiveForm::Epoch(mut t) => {
+                ActiveForm::Epoch(t) => {
+                    // The previous epoch stays parked through the trial, drained or serving its
+                    // part of the new requests: a rollback promotes it at the targets' next step
+                    // boundary, and the commit stops it.
                     target_trial_record = Some((t.plan.epoch, t.generation, clone_opt_string(&t.build)));
-                    // The previous epoch is stopped for the trial unless it serves a part of the
-                    // new requests.
-                    if u.rollback_asked.is_none() && t.plan.share == WHOLE {
-                        t.previous_stopped = true;
-                        let mut ni: usize = 0;
-                        while ni < u.nodes.len()
-                            invariant
-                                0 <= ni <= u.nodes@.len(),
-                            decreases u.nodes@.len() - ni,
-                        {
-                            stop_previous.push((clone_string(&u.group), u.nodes[ni].launch));
-                            ni = ni + 1;
-                        }
-                    }
-                    u.form = ActiveForm::Epoch(t);
                 }
             }
             rollback_asked = u.rollback_asked.take();
@@ -369,33 +356,6 @@ impl Phases {
             self.roll_back(failure, None, now_ns);
             proof { self.lemma_wf_implies_spec_inv(); }
             return;
-        }
-        let mut spi: usize = 0;
-        while spi < stop_previous.len()
-            invariant
-                0 <= spi <= stop_previous@.len(),
-                self.wf(),
-                self.continuation.is_none(),
-                self.active.is_some(),
-                self.active.unwrap().number == old(self).active.unwrap().number,
-                self.active.unwrap().stage == Stage::Trial,
-                !self.active.unwrap().back,
-                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
-                    (ActiveForm::Generation, ActiveForm::Generation) => true,
-                    (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
-                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                    _ => false,
-                },
-                self.ended@ == old(self).ended@,
-            decreases stop_previous@.len() - spi,
-        {
-            let ticket = self.issue();
-            self.emit(Output::Stop(Stop {
-                ticket,
-                group: clone_string(&stop_previous[spi].0),
-                launch: stop_previous[spi].1,
-            }));
-            spi = spi + 1;
         }
         if commit_asked {
             self.commit_trial(now_ns);
@@ -475,8 +435,8 @@ impl Phases {
     }
 
     /// The trial of an epoch update moves on (`Updater.tla` `ProgressTrial`): the previous epoch
-    /// drains once the share is whole and is stopped once drained, and a commit asked meanwhile
-    /// is made once it drained and no lost target is being started again.
+    /// drains once the share is whole and stays parked, and a commit asked meanwhile is made once
+    /// it drained and no lost target is being started again.
     pub(super) fn progress_trial(&mut self, now_ns: u64)
         requires
             old(self).wf(),
@@ -490,7 +450,6 @@ impl Phases {
             Self::trial_moved(old(self), final(self)),
     {
         let mut drain_cmds: Vec<(String, u64, u64, bool, bool, bool)> = Vec::new();
-        let mut stop_previous: Vec<(String, u64)> = Vec::new();
         let mut commit = false;
         if let Some(mut u) = self.active.take() {
             if let ActiveForm::Epoch(mut t) = u.form {
@@ -521,19 +480,8 @@ impl Phases {
                         index = index + 1;
                     }
                 }
+                // A drained previous epoch stays parked until the commit stops it.
                 let drained = t.draining && t.drained.len() == u.nodes.len();
-                if drained && !t.previous_stopped {
-                    t.previous_stopped = true;
-                    let mut ni: usize = 0;
-                    while ni < u.nodes.len()
-                        invariant
-                            0 <= ni <= u.nodes@.len(),
-                        decreases u.nodes@.len() - ni,
-                    {
-                        stop_previous.push((clone_string(&u.group), u.nodes[ni].launch));
-                        ni = ni + 1;
-                    }
-                }
                 commit = drained && u.commit_asked && t.relaunching.len() == 0;
                 if commit {
                     u.commit_asked = false;
@@ -573,33 +521,6 @@ impl Phases {
                 },
             }));
             di = di + 1;
-        }
-        let mut spi: usize = 0;
-        while spi < stop_previous.len()
-            invariant
-                0 <= spi <= stop_previous@.len(),
-                self.wf(),
-                self.continuation.is_none(),
-                self.active.is_some(),
-                self.active.unwrap().number == old(self).active.unwrap().number,
-                self.active.unwrap().stage == Stage::Trial,
-                !self.active.unwrap().back,
-                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
-                    (ActiveForm::Generation, ActiveForm::Generation) => true,
-                    (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
-                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                    _ => false,
-                },
-                self.ended@ == old(self).ended@,
-            decreases stop_previous@.len() - spi,
-        {
-            let ticket = self.issue();
-            self.emit(Output::Stop(Stop {
-                ticket,
-                group: clone_string(&stop_previous[spi].0),
-                launch: stop_previous[spi].1,
-            }));
-            spi = spi + 1;
         }
         if commit {
             self.committed(now_ns);

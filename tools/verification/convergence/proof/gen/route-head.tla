@@ -730,12 +730,12 @@ LEMMA RevisionFrameS ==
 (* The flags a trial begins with: they change no field the route facts     *)
 (* read.                                                                    *)
 LEMMA TrialFlagsS ==
-  ASSUME NEW w, WorldS(w), NEW stops, NEW asked
-  PROVE  LET x == [w EXCEPT !.d.u.trialBegan = TRUE, !.d.u.prevStopped = @ \/ stops,
+  ASSUME NEW w, WorldS(w), NEW asked
+  PROVE  LET x == [w EXCEPT !.d.u.trialBegan = TRUE,
                             !.d.u.rollbackAsked = FALSE,
                             !.d.u.commitAsked = IF asked THEN @ ELSE FALSE]
          IN  WorldS(x) /\ U(x).form = U(w).form /\ U(x).tserving = U(w).tserving
-  <1> DEFINE x == [w EXCEPT !.d.u.trialBegan = TRUE, !.d.u.prevStopped = @ \/ stops,
+  <1> DEFINE x == [w EXCEPT !.d.u.trialBegan = TRUE,
                             !.d.u.rollbackAsked = FALSE,
                             !.d.u.commitAsked = IF asked THEN @ ELSE FALSE]
   <1>0. WorldOK(w) /\ DOMAIN w = {"d", "out"} /\ DOMAIN w.d = DFields /\ DOMAIN U(w) = UFields
@@ -743,7 +743,7 @@ LEMMA TrialFlagsS ==
   <1>1. WorldOK(x)
     BY <1>0 DEF WorldOK, DaemonOK, UpdateOK, DFields, UFields
   <1>2. /\ x.out = w.out /\ x.d.cont = w.d.cont /\ x.d.active = w.d.active
-        /\ U(x) = [U(w) EXCEPT !.trialBegan = TRUE, !.prevStopped = @ \/ stops, !.rollbackAsked = FALSE,
+        /\ U(x) = [U(w) EXCEPT !.trialBegan = TRUE, !.rollbackAsked = FALSE,
                                 !.commitAsked = IF asked THEN @ ELSE FALSE]
     BY <1>0 DEF DFields, U
   <1>3. {"nodes", "targets", "launches", "started", "te", "form", "tserving", "phase", "back", "draining",

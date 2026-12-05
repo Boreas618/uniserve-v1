@@ -825,7 +825,7 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
     let unset = json!({
         "te": 0, "launches": [], "targets": [], "build": "", "parked": [], "tserving": [],
         "draining": false, "drained": [], "tdraining": false, "tleft": [], "texited": [],
-        "prevStopped": false, "prevExited": [], "weightsKept": [], "relaunchDue": [],
+        "prevExited": [], "relaunchDue": [],
         "claimed": false, "keeps": "weights", "recompute": false, "complete": false,
         "share": core::WHOLE, "relaunch": false, "tlost": [], "trelaunchDue": [],
         "tlayouts": [], "retire": [], "bystanders": [],
@@ -881,9 +881,7 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
             ("tdraining", json!(ep.targets_draining)),
             ("tleft", json!(indices_json(&ep.target_left))),
             ("texited", json!(sorted(&ep.targets_exited))),
-            ("prevStopped", json!(ep.previous_stopped)),
             ("prevExited", json!(indices_json(&ep.previous_exited))),
-            ("weightsKept", json!(indices_json(&ep.weights_kept))),
             ("relaunchDue", json!(indices_json(&ep.relaunch_due))),
             ("claimed", json!(ep.claimed)),
             ("keeps", json!(ep.keeps.name())),

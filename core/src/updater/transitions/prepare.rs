@@ -91,9 +91,7 @@ impl Phases {
                     drained: Vec::new(),
                     targets_draining: false,
                     target_left: Vec::new(),
-                    previous_stopped: false,
                     previous_exited: Vec::new(),
-                    weights_kept: Vec::new(),
                     relaunch_due: Vec::new(),
                     claimed: false,
                     targets_exited: Vec::new(),
@@ -595,7 +593,6 @@ impl Phases {
                     &&& idx_set_wf(t.target_left@, t.targets@.len())
                     &&& idx_set_wf(t.drained@, old(self).active.unwrap().nodes@.len())
                     &&& idx_set_wf(t.previous_exited@, old(self).active.unwrap().nodes@.len())
-                    &&& idx_set_wf(t.weights_kept@, old(self).active.unwrap().nodes@.len())
                     &&& idx_set_wf(t.relaunch_due@, old(self).active.unwrap().nodes@.len())
                     &&& records_dom(old(self).records@).contains(t.plan.epoch)
                 }

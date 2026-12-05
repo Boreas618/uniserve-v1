@@ -69,9 +69,7 @@ pub ghost struct SpecActiveUpdate {
     pub drained: Set<usize>,
     pub targets_draining: bool,
     pub target_left: Set<usize>,
-    pub previous_stopped: bool,
     pub previous_exited: Set<usize>,
-    pub weights_kept: Set<usize>,
     pub relaunch_due: Set<usize>,
     pub claimed: bool,
     /// Whether the update is a recovery ([`UpdateForm::Recovery`]), whose epoch is
@@ -144,7 +142,6 @@ pub open spec fn spec_updater_inv(d: SpecUpdater) -> bool {
                 &&& forall|x: usize| #[trigger] u.target_left.contains(x) ==> x < u.targets_len
                 &&& forall|x: usize| #[trigger] u.drained.contains(x) ==> x < u.nodes_len
                 &&& forall|x: usize| #[trigger] u.previous_exited.contains(x) ==> x < u.nodes_len
-                &&& forall|x: usize| #[trigger] u.weights_kept.contains(x) ==> x < u.nodes_len
                 &&& forall|x: usize| #[trigger] u.relaunch_due.contains(x) ==> x < u.nodes_len
                 &&& d.records.contains_key(u.target_epoch)
                 &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> u.targets_len > 0)
