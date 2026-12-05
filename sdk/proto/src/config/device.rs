@@ -608,6 +608,14 @@ pub struct WorkerConfig {
     /// ([`DEFAULT_HOST_QUEUE_DEPTH`] unless stated).
     #[reload(epoch)]
     pub host_queue_depth: NonZeroUsize,
+    /// Check every device operation of the engine processes against the device interface's
+    /// model as it is made (`platform::trace::check_device_interface`): the live ledger over the
+    /// Verus `DeviceModel`, in the mode that reports. A refused operation goes on; the process
+    /// counts it and keeps its first ones, which its metrics state and the gate
+    /// `tools/verification/device/scripts/live_gate.py` reads. A process starts its ledger before
+    /// its first device operation, so a change starts a new epoch.
+    #[reload(epoch)]
+    pub device_check: bool,
 }
 
 impl Default for WorkerConfig {
@@ -623,6 +631,7 @@ impl Default for WorkerConfig {
             copy_budget: DEFAULT_COPY_BUDGET,
             host_threads: None,
             host_queue_depth: positive(DEFAULT_HOST_QUEUE_DEPTH),
+            device_check: false,
         }
     }
 }

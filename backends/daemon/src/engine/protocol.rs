@@ -382,6 +382,14 @@ pub enum Stats {
     /// The routing answers of the deployment's schedule the main process
     /// refused since its previous report.
     RoutingRefusals(u64),
+    /// What each checker of the device interface the main process runs checked and refused
+    /// since its previous report (`worker_config.device_check`).
+    Conformance {
+        /// The epoch the engine serves.
+        epoch: u64,
+        /// One entry per checker the process runs.
+        checked: Vec<wire::Conformance>,
+    },
     /// The engine's request link ended, and every request it carried was answered: the engine
     /// reports nothing more, and what it reported no longer stands. The last report a sink
     /// receives.

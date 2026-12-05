@@ -145,6 +145,60 @@ SELECT time, fields['phase'] AS phase, fields['failure'] AS failure FROM events
 WHERE kind = 'log' AND labels['source'] = 'update' AND labels['update'] = '42' ORDER BY time;
 ```
 
+## Checking the device interface
+
+The engines' device operations (the uses each batch issues over device ranges, the points recorded on streams and their observations, waits, each rank's reports of ended batches, leases of graph regions, maps and unmaps of the graph pool and its segments, and device-table writes) follow a set of rules that the device model `hlse_core::device::DeviceModel` states and Verus proves its implementation of ([`tools/verification/device`](../tools/verification/device/README.md)). A deployment can check every operation of its serving engines against that model while it serves, and an operator can gate a change on the result.
+
+**Turning it on.** Set `device_check = true` in the package's `worker_config` table and run `hlse serve <package>` ([`worker_config`](configuration.md#worker_config)). The option takes the `epoch` effect: the update starts new engines, and each engine process runs the device ledger (`platform::ledger::DeviceLedger`) from its first device operation on, so no operation of the epoch goes unchecked. The ledger only reports: an operation the model refuses is counted and its first sixteen are kept with their fields, and the process goes on serving. Turning the option off takes another epoch update, after which the engines run no checker.
+
+**What it records.** Each engine's main process reports every `report_period`, per checker, the operations it checked and refused since its previous report; the leader writes them as counters, labelled `replica`, `epoch` (the epoch the engine serves, which tells an update's target from the engines it replaces) and `checker`, and each kept refusal as an event:
+
+| Row | Labels | Value or fields |
+| --- | --- | --- |
+| `hlse_conformance_inputs_total` | `replica`, `epoch`, `checker` | Device operations the checker took |
+| `hlse_conformance_refusals_total` | `replica`, `epoch`, `checker` | Operations it refused (written every report, `0` while none) |
+| `log` event, `source` `conformance` | `replica`, `epoch`, `checker` | `operation`, `rule`, `input` (the refused operation's fields), `message` |
+
+The checker is `device_model`. Another checker of the device interface reports under its own name in the same rows.
+
+**The gate.** Once the update converged, the gate command reads these rows through the admin socket and judges the epoch every replica serves now:
+
+```bash
+hlse serve ./qwen3 --ready-fd 3 3>ready.jsonl
+admin=$(jq -r 'select(.state == "serving") | .endpoints.admin | ltrimstr("unix:")' ready.jsonl)
+python3 -I tools/verification/device/scripts/live_gate.py --admin "$admin" --revision 12
+```
+
+`--revision` is the revision the update wrote ([Packages](#packages)): a replica that still serves an earlier one makes the verdict inconclusive. `--checker NAME` (repeatable, default `device_model`) names the checkers every serving replica must have reported; any other checker a replica reported is judged as well. The command prints the rules it checked, then one line per serving replica and checker with the operations checked and refused, and exits with one of three statuses:
+
+| Status | Verdict | Meaning |
+| --- | --- | --- |
+| `0` | `ok` | Every required checker reported operations for every serving replica, and none was refused |
+| `1` | `FAIL` | A checker refused at least one operation of a serving epoch; the first refusals are printed |
+| `2` | `INCONCLUSIVE` | A required checker reported nothing for a serving replica (the option is off for the epoch, or its engines have not reported yet), a replica serves a revision before `--revision`, or the store could not be read |
+
+The rules, each enforced by the model's refusal rules named in parentheses:
+
+| Rule | Statement |
+| --- | --- |
+| completion | A rank reports batches ended only once every use of them was observed (`Completion`) |
+| order | A use of a range that a use on another stream touches, one of the two writing, is issued only once that use ended, a wait of the issuing stream covers it, or its rank reported its batch ended (`Order`, `Wait`) |
+| lease | A use of a directly addressed range holds a live lease of the range's mapping; a lease returns only once every use that held it ended; an owner grants and releases only a range it holds mapped, and unmaps it only once given up with no live lease (`Lease`, `Return`, `Owner`, `Leased`) |
+| truth | Nothing but an observed point ends a use, and a point is observed only once the device passed it; a lost stream passes nothing (`Passed`, `Lost`) |
+| address | A range is mapped again only once it was unmapped (`Address`) |
+| contents | A use reads a range only after a write that fills every byte of it was issued since the range was mapped or placed for a new holder (`Unwritten`, `Access`, `Page`) |
+| tables | A device-table entry names only a held arena unit; a unit is given back or grown only once no entry names it and every table-reading step issued while one did ended (`Unit`, `Table`, `Stamp`) |
+
+An operation that names a stream, rank, range, point or lease the ledger does not hold (`Unknown`), a batch out of a rank's order (`Batch`) or a count past what the model counts (`Capacity`) is refused as not well formed.
+
+**Reading a failure.** Each printed refusal names the replica and epoch, the operation (`issue`, `record`, `wait`, `pass`, `observe`, `report`, `grant`, `return`, `map`, `release`, `unmap`, `place`, `entry`, `giveback`, `grow`; `stream`, `rank`, `range` or `unit` for a new identity past the model's count), the model rule it broke with the interface rule that rule enforces, and the operation's fields in the memory trace's terms: `s` the stream, `rank` and `batch`, `range` as `addr:` a mapped address or `page:` a KV page, `w` a write, `fill` a write of every byte, `move` a page move, `lease` and `tables`. For example, `unmap refused by Leased` with `unmap range=addr:0x60000000` is a range unmapped while a runner's graphs still held a lease of it. The refusal points at the owner of the operation; the ledger refuses the operation and keeps its state, so the refusals after the first can follow from it. The events are kept for an hour and the counters as long as the store keeps the series. To see the operations that led to a refusal, run the same workload in a process started with `HLSE_MEMORY_TRACE` and replay its trace with `device-verify check` and `trace.py` ([The memory trace and its check](../tools/verification/device/README.md#the-memory-trace-and-its-check)).
+
+```sql
+-- the refusals of epoch 7, oldest first
+SELECT time, labels['replica'] AS replica, fields['operation'] AS operation, fields['rule'] AS rule, fields['input'] AS input
+FROM events WHERE kind = 'log' AND labels['source'] = 'conformance' AND labels['epoch'] = '7' ORDER BY time
+```
+
 ## Updates
 
 An update moves a deployment to another package while it serves, as a trial that commits by itself or rolls back. The daemon compares the applied package with what the serving epoch runs, and the change takes the heaviest effect among the options it changes ([`docs/configuration.md`](configuration.md)):

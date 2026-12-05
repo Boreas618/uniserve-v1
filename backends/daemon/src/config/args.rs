@@ -231,6 +231,28 @@ mod tests {
         );
     }
 
+    /// The device-interface check is off unless the package switches it on; the switch reaches
+    /// every engine, and a change of it starts the engines again, since a process checks its
+    /// device operations from its first one on.
+    #[test]
+    fn the_device_check_reaches_the_engines_and_takes_an_epoch() {
+        let (off, engine) = lowered(&package("")).unwrap();
+        assert!(!off.worker_config.device_check);
+        assert!(!engine.worker.device_check);
+
+        let (on, engine) = lowered(&package("[worker_config]\ndevice_check = true\n")).unwrap();
+        assert!(on.worker_config.device_check);
+        assert!(engine.worker.device_check);
+        let changes = proto::reload::changes(Some(&off), &on);
+        assert_eq!(
+            changes,
+            [proto::reload::Change::new(
+                "worker_config.device_check".to_owned(),
+                proto::reload::Effect::Epoch
+            )]
+        );
+    }
+
     /// The CUPTI counters are on unless the package switches them off; the switch reaches every
     /// engine, a change of it starts the engines again, and kernel records, which only CUPTI
     /// writes, are refused while the counters are off.

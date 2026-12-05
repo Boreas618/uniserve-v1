@@ -138,6 +138,7 @@ pub(crate) fn stats_sink(observer: Arc<Observer>, recorder: Recorder, replica: u
         Stats::Memory(devices) => recorder.memory(replica, &devices),
         Stats::Weights(ranks) => recorder.weights(replica, &ranks),
         Stats::RoutingRefusals(refusals) => recorder.routing_refusals(replica, refusals),
+        Stats::Conformance { epoch, checked } => recorder.conformance(replica, epoch, &checked),
         Stats::Ended => recorder.retire(),
     })
 }

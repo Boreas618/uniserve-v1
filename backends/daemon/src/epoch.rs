@@ -553,6 +553,10 @@ mod tests {
             ("profiling_config.counters", |config: &mut Config| {
                 config.profiling_config.counters = false
             }),
+            // A process checks its device interface from its first device operation on.
+            ("worker_config.device_check", |config: &mut Config| {
+                config.worker_config.device_check = true
+            }),
             // The processor's options size the requests an engine profiles at its start.
             ("mm_processor_kwargs", |config: &mut Config| {
                 config.mm_processor_kwargs.insert(

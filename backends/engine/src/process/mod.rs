@@ -587,6 +587,12 @@ pub fn describe(describing: &proto::config::Describing) -> Result<proto::config:
 /// claim. A process whose epoch fails or loses a peer exits with status 1 without its orderly
 /// close: a device or a collective may hold every rank.
 pub fn run(launch: EngineArgs) -> Result<()> {
+    // A deployment that checks its device interface checks every device operation of the
+    // process, so the ledger starts before the first one.
+    if launch.engine_config.worker.device_check {
+        platform::trace::check_device_interface()
+            .context("checking the device interface (`worker_config.device_check`)")?;
+    }
     // Every media probe of the process holds to the deployment's bound, whichever request asks.
     crate::package::media::configure_probes(&launch.engine_config.media);
 

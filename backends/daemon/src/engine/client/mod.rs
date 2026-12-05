@@ -1104,7 +1104,8 @@ pub(super) fn unexpected(command: &str, reports: Response) -> String {
 enum Report {
     /// One scheduler's statistics of the last interval.
     Scheduler(Box<wire::Stats>),
-    /// The main process's allocators, weights and refused routing answers.
+    /// The main process's allocators, weights, refused routing answers and device-interface
+    /// conformance.
     Process(wire::Metrics),
 }
 
@@ -1120,6 +1121,12 @@ fn record_reports(reports: &std::sync::mpsc::Receiver<Report>, stats: &StatsSink
                 stats(Stats::Weights(metrics.weights));
                 if metrics.schedule_refusals > 0 {
                     stats(Stats::RoutingRefusals(metrics.schedule_refusals));
+                }
+                if !metrics.conformance.is_empty() {
+                    stats(Stats::Conformance {
+                        epoch,
+                        checked: metrics.conformance,
+                    });
                 }
             }
         }

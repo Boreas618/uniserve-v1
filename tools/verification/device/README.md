@@ -69,6 +69,8 @@ The tools and the options of `tlc.sh` and `verus.sh` are those of [Running the c
 
 A process that starts with `HLSE_MEMORY_TRACE` naming a directory writes its device operations there, one line each (`memory-<pid>-<start>.trace`, `platform::trace`): the uses each batch of each rank issues (forwards over a runner's region, holding the lease its graphs took of it; page moves, state restores and host-tier copies over pages), every point recorded on a stream and every observation of one (an event's record, synchronize and query, a stream's synchronize), waits of a stream on another's point, each rank's reports (`Sequences::ended`), leases granted and returned (a runner's graphs over their region), and maps, releases and unmaps (the graph pool's allocator and the VMM segments). An untraced process pays one load of a cached flag per hooked operation. Traced runs are GPU suites, end-to-end and live-matrix runs; serving does not trace.
 
+A serving deployment checks its device operations live instead: with `worker_config.device_check` each engine process runs the ledger alone (no trace file) from its first device operation on, counts and keeps the operations the model refuses without failing them, and reports both through the observation store, where `scripts/live_gate.py` judges the serving epoch ([`docs/admin.md`](../../../docs/admin.md#checking-the-device-interface)). `HLSE_DEVICE_LEDGER=1` runs the same ledger in a process and fails the refused operation, as the GPU suites do.
+
 ```bash
 cargo build --release -p storage-server --features verification --bin device-verify
 target/release/device-verify check TRACES --steps STEPS [--pool BUFFER_POOL_TRACES]
