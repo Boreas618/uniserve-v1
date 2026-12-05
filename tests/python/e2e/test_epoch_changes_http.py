@@ -755,11 +755,19 @@ def test_a_target_continues_a_request_from_its_predecessors_device_blocks(
     """A target of the same layout reads the streaming request's blocks
     where the serving epoch left them: with no host tier, every token the
     request computed is a device hit of its admission on the target, and the
-    stream is the count alone.
+    stream is the count alone. A prompt the serving epoch cached before the
+    change is found as deep on the committed target, which learned the
+    pool's catalogue before it served.
     """  # noqa: D205
     with _serve(
         deployments, {"kv_cache_config": {"host_tier": False}}, SHORT_TRIAL
     ) as server:
+        response = _chat(server, CACHED_PROMPT)
+        cached_response, before = _found(
+            server, lambda: _chat(server, CACHED_PROMPT)
+        )
+        assert cached_response == response and before["hits"] > 0, before
+
         change = updates.epoch_change(1)
         streaming = Streaming(server)
         streaming.wait_for(EARLY_TOKENS)
@@ -777,12 +785,46 @@ def test_a_target_continues_a_request_from_its_predecessors_device_blocks(
         assert host_hits == counters["host_hits"], (host_hits, counters)
         streaming.join()
         reference, reference_usage = _ask(server)
+        cached_response, after = _found(
+            server, lambda: _chat(server, CACHED_PROMPT)
+        )
 
     assert len(streaming.tokens) > streaming.marked, (
         "the stream ended before the target served"
     )
     assert streaming.tokens == reference
     assert streaming.usage == reference_usage
+    assert cached_response == response
+    assert after["hits"] == before["hits"], (after, before)
+
+
+def test_a_change_of_the_engine_alone_finds_device_blocks_without_a_host_tier(
+    deployments: Deployments,
+):
+    """With no host tier and no request in flight across the change, the
+    committed target finds a prompt the serving epoch cached as deep on the
+    device as the serving epoch did, and responds to it as before: the two
+    epochs share their regions, and the target learned the pool's catalogue
+    before it served.
+    """  # noqa: D205
+    with _serve(
+        deployments, {"kv_cache_config": {"host_tier": False}}, SHORT_TRIAL
+    ) as server:
+        response = _chat(server, CACHED_PROMPT)
+        cached_response, before = _found(
+            server, lambda: _chat(server, CACHED_PROMPT)
+        )
+        assert cached_response == response and before["hits"] > 0, before
+
+        change = updates.epoch_change(1)
+        with _on_trial(server, change) as trial:
+            _committed(trial)
+
+        cached_response, after = _found(
+            server, lambda: _chat(server, CACHED_PROMPT)
+        )
+        assert cached_response == response
+        assert after["hits"] == before["hits"], (after, before)
 
 
 # Distinct prompts whose blocks together outgrow the device KV cache (32768

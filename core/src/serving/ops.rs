@@ -649,6 +649,7 @@ impl Machine for Serving {
         match input {
             Input::Arrived(arrival) => self.arrive(arrival),
             Input::Listed(listed) => self.listed(listed),
+            Input::Catalogued(catalogue) => self.catalogued(catalogue),
             Input::Lend { request } => self.lend(request),
             Input::Lent(lent) => self.lent(lent),
             Input::Imported(imported) => self.imported(imported),

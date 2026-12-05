@@ -327,6 +327,19 @@ impl Pair {
         self.queue.arm(interest, seen)
     }
 
+    /// Blocks until the pool publishes a completion after `seen`, or `timeout` passes: the
+    /// wait of a scheduler that is not running its loop yet. True when a completion was
+    /// published, false when the time passed first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] when the doorbell cannot be polled.
+    pub(super) fn wait(&self, seen: Signals, timeout: Duration) -> Result<bool, Error> {
+        self.queue
+            .wait(Interest::RECORDS, seen, Some(timeout))
+            .map_err(storage_error)
+    }
+
     /// Disarms the queue pair's doorbell after waking.
     pub(super) fn disarm(&self) {
         self.queue.disarm();

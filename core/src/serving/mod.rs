@@ -16,13 +16,19 @@
 //!   the deepest cached prefix every context reaches ([`Map`]); `Requests` admits and mounts its
 //!   record, which reaches the cached prefix with no step. The backend learns the request is
 //!   admitted ([`Admit`]), and the model is asked what the request computes next ([`Next`]).
+//! - **The catalogue** ([`Catalogue`]): a group's catalogue knows the blocks its own commits
+//!   published and those the pool lists to it. Before a scheduler admits a request it learns
+//!   what the pool holds in each of its groups, with no request waiting: the blocks another
+//!   engine published in the regions it shares (a predecessor of the same layout) and the blocks
+//!   the host tier holds, so the first request that reaches them maps them.
 //! - **A continuation** ([`Arrival::continues`]): a request that continues a record another
 //!   engine computed (a migrated request) may find its blocks in the pool though its group's
-//!   catalogue never learned them: it waits, holding no position, while the pool lists the
-//!   shared blocks it holds in the group and the blocks its host tier holds ([`List`]);
-//!   `Contexts` learns each ([`List::listed`]), and the request is admitted then, mapping the
-//!   deepest prefix they reach, a tail its predecessor kept included, or first waits for the
-//!   tier's blocks that let it start deeper ([`Load`]).
+//!   catalogue never learned them, since that engine published them after the catalogue was
+//!   learned: it waits, holding no position, while the pool lists the shared blocks it holds in
+//!   the group and the blocks its host tier holds ([`List`]); `Contexts` learns each
+//!   ([`List::listed`]), and the request is admitted then, mapping the deepest prefix they
+//!   reach, a tail its predecessor kept included, or first waits for the tier's blocks that let
+//!   it start deeper ([`Load`]).
 //! - **Inputs** ([`Arrival::inputs`]): an input of the prompt (an image) takes rows of the
 //!   record, one position each ([`Placeholder`]); the record's tokens there are the placeholder
 //!   its text stands at them. The keys of the blocks holding its rows cover its digest and the
@@ -199,9 +205,11 @@ pub struct Arrival {
     pub no_write: bool,
     /// The request continues a record another engine computed: its prompt holds the tokens a
     /// migrated request generated there (a drain, the loss of its engine). The blocks that
-    /// engine published in the pool are ones the group's catalogue may not know, so the pool is
-    /// asked for the blocks it holds in the group ([`List`]) and the request is admitted once
-    /// they are known ([`List::listed`]), at the deepest prefix they reach.
+    /// engine published in the pool after the group's catalogue was learned ([`Catalogue`]) are
+    /// ones the catalogue does not know, so the pool is asked for the blocks it holds in the
+    /// group ([`List`]) and the request is admitted once they are known ([`List::listed`]), at
+    /// the deepest prefix they reach. A backend also sets it for a request that arrives while the
+    /// catalogue may be stale (another session may have evicted blocks it knows).
     pub continues: bool,
     /// P/D disaggregation: another host (a prefill host) computed the prompt's positions
     /// `[0, through)` (`through` at most the prompt's length) and lends them ([`Lend`]). The
@@ -469,6 +477,7 @@ pub enum Input {
     Lent(Lent),
     Imported(Imported),
     Listed(Listed),
+    Catalogued(Catalogue),
 }
 
 /// A request's admission: it holds its record from here on, waiting or running.
@@ -592,6 +601,27 @@ pub struct Listed {
     group: GroupId,
     blocks: Vec<(usize, Key, usize, KeyForm)>,
     tiered: Vec<(Key, usize, KeyForm)>,
+}
+
+/// The shared blocks the pool holds in a group and the blocks its host tier can load into it,
+/// listed with no request waiting, in the forms a [`Listed`] states them: what a scheduler
+/// learns before it admits a request, so that the blocks another engine published in the regions
+/// it shares (a predecessor of the same layout, or an engine before it on the host tier) are
+/// mapped by the first request that reaches them. Only [`Catalogue::learned`] constructs one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Catalogue {
+    group: GroupId,
+    blocks: Vec<(usize, Key, usize, KeyForm)>,
+    tiered: Vec<(Key, usize, KeyForm)>,
+}
+
+impl Catalogue {
+    /// The pool holds the shared blocks `blocks` in `group`, `(identity, digest, context, form)`
+    /// each, and its host tier the blocks `tiered`, `(digest, context, form)` each, never a tail:
+    /// the group's catalogue learns them as a [`List::listed`] answer's, and no request waits.
+    pub fn learned(group: GroupId, blocks: Vec<(usize, Key, usize, KeyForm)>, tiered: Vec<(Key, usize, KeyForm)>) -> Input {
+        Input::Catalogued(Catalogue { group, blocks, tiered })
+    }
 }
 
 /// Load the host tier's blocks under `digests` into `group`, with no request waiting for them.

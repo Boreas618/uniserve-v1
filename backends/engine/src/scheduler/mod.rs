@@ -188,6 +188,12 @@ pub enum Message {
 /// `max_record()` bytes of record holds that many more.
 const LENGTH_WORD: usize = 8;
 
+/// How long a starting scheduler waits for the buffer pool's catalogue
+/// ([`Scheduler::learn_catalogue`]): the pool answers a `List` from its tables as it takes it, so
+/// a pool silent this long has lost the session, and the start fails rather than serve without
+/// the blocks it shares.
+const CATALOGUE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// How long the loop sleeps at most while a drain is under way, so that the machine's tick reaches
 /// the drain's deadline in time.
 const DRAIN_TICK: std::time::Duration = std::time::Duration::from_millis(5);
@@ -247,6 +253,10 @@ enum Listing {
     /// A bound's, after a shrink that may have evicted cached blocks the machine knows: its
     /// answer has the machine forget the blocks the pool no longer holds ([`Scheduler::listed`]).
     Shrunk,
+    /// The scheduler's own, asked at `asked` with no request waiting: every group's machine
+    /// learns the blocks the pool holds there (`Catalogue`), having first forgotten, with
+    /// `forget`, those it knows that the pool no longer holds ([`Scheduler::listed`]).
+    Catalogue { forget: bool, asked: Instant },
 }
 
 /// The scheduler state for one data-parallel rank.
@@ -456,9 +466,6 @@ pub struct Scheduler {
     /// The owner and position each host-tier load's copy fills, by the number of its `Load`:
     /// the copy's `Finish` names that number.
     load_copies: HashMap<u64, (OwnerId, u8, u32)>,
-    /// Whether the scheduler learned the pool's catalogue once (a `List` answered): until then
-    /// every arrival may find blocks an engine before this one left in the pool.
-    listed_once: bool,
     /// Whether the scheduler drained since it last learned the pool's catalogue: while another
     /// epoch served, a session sharing the pool may have evicted blocks the machine still knows,
     /// so the first arrival after the scheduler serves again lists the catalogue, and the
@@ -818,7 +825,6 @@ impl Scheduler {
             loads_waiting: VecDeque::new(),
             loading: Vec::new(),
             load_copies: HashMap::new(),
-            listed_once: false,
             relist: false,
             demoting: None,
             issuing: None,
@@ -903,6 +909,42 @@ impl Scheduler {
 
 /// The step loop and the messages it applies.
 impl Scheduler {
+    /// Learns the buffer pool's catalogue before the scheduler serves: every group's machine
+    /// knows the blocks the pool holds there, those another engine published in the regions the
+    /// scheduler shares (a predecessor of the same layout) and those the host tier holds, so the
+    /// first request that reaches them maps them and no arrival waits for a listing. Called once,
+    /// on the starting thread, before [`Scheduler::run`]; the scheduler holds no request yet.
+    ///
+    /// # Errors
+    ///
+    /// The queue pair's failure, or a pool that does not answer within [`CATALOGUE_WAIT`].
+    pub(crate) fn learn_catalogue(&mut self) -> Result<(), Error> {
+        let asking = |listing: &Listing| matches!(listing, Listing::Catalogue { .. });
+        let deadline = Instant::now() + CATALOGUE_WAIT;
+        self.list_catalogue(false);
+        loop {
+            let seen = self.pair.signals();
+            self.pair.post()?;
+            while let Some((number, request, completion)) =
+                self.pair.next_completion(self.executor.as_ref())?
+            {
+                self.copied(number, request.as_ref(), &completion);
+                self.responded(request, completion);
+            }
+            if !self.listing.iter().any(asking) {
+                return Ok(());
+            }
+
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || !self.pair.wait(seen, left)? {
+                return Err(Error::Storage(format!(
+                    "the buffer pool did not list its catalogue to scheduler {} within {:?}",
+                    self.index, CATALOGUE_WAIT
+                )));
+            }
+        }
+    }
+
     /// Runs the scheduler on the calling thread until it stops: at `Shutdown`, at a fault, which
     /// it reports as `Output::Failed`, or once no sender of `inbox` is left.
     ///
@@ -1385,6 +1427,12 @@ impl Scheduler {
     /// `Resume`: the scheduler forms batches again and admits again; the placements it was given
     /// while paused launch their answer now.
     fn resume(&mut self) {
+        // A held scheduler's predecessor published into the regions they share until it ended:
+        // the catalogue learned at the start lacks what it published since, and may name blocks
+        // its evictions took, so it is learned again (no arrival waits for it).
+        if self.held {
+            self.list_catalogue(true);
+        }
         self.paused = false;
         self.held = false;
         self.draining = None;
@@ -1959,7 +2007,7 @@ impl Scheduler {
             Input::Nexted(_) => cost::Operation::Answer,
             Input::Grown(_) | Input::Defer { .. } => cost::Operation::Grown,
             Input::Finished(_) => cost::Operation::Finish,
-            Input::Learned(_) | Input::Listed(_) => cost::Operation::Learn,
+            Input::Learned(_) | Input::Listed(_) | Input::Catalogued(_) => cost::Operation::Learn,
             Input::Preempt { .. } => cost::Operation::Preempt,
             Input::Resume { .. } => cost::Operation::Resume,
             Input::Drain { .. } | Input::Uncordon | Input::Withdraw | Input::Invalidate => {

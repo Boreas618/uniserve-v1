@@ -332,6 +332,12 @@ impl Engine {
                     .serve_model(Arc::clone(model))
                     .with_context(|| format!("opening scheduler {index}'s model"))?;
             }
+            // The scheduler learns what the pool holds in its groups before the engine serves:
+            // the blocks a predecessor of the same layout published in the regions it maps, and
+            // those the host tier holds, which the first request that reaches them maps.
+            scheduler.learn_catalogue().with_context(|| {
+                format!("scheduler {index} learning the buffer pool's catalogue")
+            })?;
             features |= scheduler.limits().features;
             max_running_requests = max_running_requests.min(scheduler.max_running_requests());
 

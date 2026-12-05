@@ -193,12 +193,9 @@ impl Serving {
     }
 
     /// The pool listed the shared blocks it holds in a group for a continuation waiting for
-    /// them ([`List`]): `Contexts` learns each block its catalogue does not know, under the
-    /// stated digest, context and form of the declaration version in effect (`Learned`; a block
-    /// it knows, or an identity it knows, changes nothing), then each block the pool's host tier
-    /// holds that its tier does not (`TierLearned`, under the same version; one it holds changes
-    /// nothing), and the request is admitted then (or waits for the host tier's blocks that
-    /// would let it start deeper, [`Load`]).
+    /// them ([`List`]): the group's catalogue learns them ([`Self::learn`]), and the request is
+    /// admitted then (or waits for the host tier's blocks that would let it start deeper,
+    /// [`Load`]).
     pub(super) fn listed(&mut self, listed: Listed)
         requires
             old(self).spec_inv(),
@@ -206,6 +203,34 @@ impl Serving {
             final(self).spec_inv(),
     {
         let Listed { request, group, blocks, tiered } = listed;
+        self.learn(group, blocks, tiered);
+        self.resume(request);
+    }
+
+    /// The pool listed the shared blocks it holds in a group with no request waiting
+    /// ([`Catalogue`]): the group's catalogue learns them ([`Self::learn`]), and nothing else
+    /// changes.
+    pub(super) fn catalogued(&mut self, catalogue: Catalogue)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let Catalogue { group, blocks, tiered } = catalogue;
+        self.learn(group, blocks, tiered);
+    }
+
+    /// `Contexts` learns each block of `blocks` its catalogue does not know in `group`, under the
+    /// stated digest, context and form of the declaration version in effect (`Learned`; a block
+    /// it knows, or an identity it knows, changes nothing), then each block of `tiered`, which
+    /// the pool's host tier holds, that its tier does not (`TierLearned`, under the same version;
+    /// one it holds changes nothing).
+    fn learn(&mut self, group: GroupId, blocks: Vec<(usize, Key, usize, KeyForm)>, tiered: Vec<(Key, usize, KeyForm)>)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
         let mut blocks = blocks;
         while blocks.len() > 0
             invariant
@@ -246,7 +271,6 @@ impl Serving {
                 lemma_same_links(before, *self, Set::empty());
             }
         }
-        self.resume(request);
     }
 
     pub(super) fn reclaim(&mut self, block: usize)
