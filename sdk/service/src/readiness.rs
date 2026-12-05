@@ -66,7 +66,8 @@ pub struct Readiness<S = ()> {
 }
 
 impl<S> Readiness<S> {
-    /// A record of this process in `state`.
+    /// A record of this process in `state`, by the id the operator knows it by: its supervisor
+    /// shell's when it runs under one ([`crate::shell::process_id`]).
     pub fn of_process(
         state: State,
         instance: Option<PathBuf>,
@@ -75,7 +76,7 @@ impl<S> Readiness<S> {
     ) -> Self {
         Self {
             state,
-            pid: std::process::id(),
+            pid: crate::shell::process_id(),
             instance,
             endpoints,
             settings,

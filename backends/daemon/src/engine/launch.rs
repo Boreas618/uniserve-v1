@@ -13,7 +13,8 @@
 
 use std::io;
 use std::os::fd::{AsRawFd as _, OwnedFd};
-use std::process::Command;
+
+use ::service::ProcessCommand;
 
 use proto::config::EngineArgs;
 
@@ -35,12 +36,12 @@ pub(crate) fn memfd(launch: &EngineArgs) -> io::Result<OwnedFd> {
 /// The command owns `launch` from here on and closes it when the command is dropped, so the
 /// memfd stays open until the spawn has duplicated it. Close-on-exec is cleared only in the
 /// forked child: no other process this daemon starts meanwhile inherits the launch.
-pub(crate) fn inherit(command: &mut Command, launch: OwnedFd) {
-    let descriptor = launch.as_raw_fd();
+pub(crate) fn inherit(command: &mut impl ProcessCommand, launch: OwnedFd) {
+    let descriptor = launch.as_raw_fd().to_string();
     command
-        .arg(proto::LAUNCH_OPTION)
-        .arg(descriptor.to_string());
-    ::service::inherit_owned(command, launch);
+        .arg(proto::LAUNCH_OPTION.as_ref())
+        .arg(descriptor.as_ref())
+        .inherit_owned(launch);
 }
 
 #[cfg(test)]

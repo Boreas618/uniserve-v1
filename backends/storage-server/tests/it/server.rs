@@ -22,6 +22,7 @@ use storage_server::{Children, Control, Handoff, Program, Server};
 /// The helper executable a test's server runs its children from, logging warnings and errors
 /// alone beside the test's output.
 pub(crate) fn helper() -> Program {
+    crate::shell();
     let path = Path::new(env!("CARGO_BIN_EXE_storage-server-helper"));
     Program::open(
         path,
@@ -476,6 +477,7 @@ pub(crate) fn stand_in_transfer() -> Children {
 /// The helper executable as the program a test's server runs the stand-in Transfer Server of
 /// the tests' helper from ([`stand_in_transfer`]).
 pub(crate) fn stand_in_program() -> Program {
+    crate::shell();
     let path = Path::new(env!("CARGO_BIN_EXE_storage-server-helper"));
     Program::open(
         path,

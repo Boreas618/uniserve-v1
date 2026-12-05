@@ -230,25 +230,13 @@ fn the_next_image_runs_with_the_sysroot_the_exec_states() {
 }
 
 #[test]
-fn a_kept_descriptor_crosses_the_exec_at_its_number() {
-    use std::os::fd::AsFd as _;
-
-    let file = OwnedFd::from(tempfile::tempfile().expect("a file"));
-    let number = file.as_raw_fd();
-    inherit(&file).expect("the descriptor is kept");
-    let flags = rustix::io::fcntl_getfd(&file).expect("getfd");
-    assert!(!flags.contains(rustix::io::FdFlags::CLOEXEC));
-    assert_eq!(file.as_fd().as_raw_fd(), number);
-}
-
-#[test]
 fn cloexec_guard_restores_cloexec_on_failed_exec() {
     let first = OwnedFd::from(tempfile::tempfile().expect("first file"));
     let second = OwnedFd::from(tempfile::tempfile().expect("second file"));
     {
         let mut guard = CloexecGuard::new();
-        guard.inherit(&first).expect("clear first");
-        guard.inherit(&second).expect("clear second");
+        guard.inherit(first.as_fd()).expect("clear first");
+        guard.inherit(second.as_fd()).expect("clear second");
         assert!(
             !rustix::io::fcntl_getfd(&first)
                 .expect("getfd")

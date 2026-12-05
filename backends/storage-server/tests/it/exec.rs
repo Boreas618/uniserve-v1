@@ -152,6 +152,7 @@ fn an_exec_under_load_hands_everything_over() {
 /// executable) avoids `fexecve` closing a `CLOEXEC` `#!` script descriptor before the interpreter
 /// reads it.
 fn shell_program(command: &str) -> storage_server::Program {
+    crate::shell();
     storage_server::Program::open(
         std::path::Path::new("/bin/sh"),
         vec!["-c".into(), command.into(), "sh".into()],

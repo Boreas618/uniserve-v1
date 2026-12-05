@@ -59,9 +59,9 @@ impl Deployment {
         // member's once it joined, so they start together.
         let leader_daemon = std::thread::spawn({
             let options = options(0, "leader", [127, 0, 0, 1]);
-            move || Daemon::start(options, Some(join)).unwrap()
+            move || crate::start(options, Some(join)).unwrap()
         });
-        let member_daemon = Daemon::start(options(1, "member", [127, 0, 0, 2]), None).unwrap();
+        let member_daemon = crate::start(options(1, "member", [127, 0, 0, 2]), None).unwrap();
         let leader_daemon = leader_daemon.join().unwrap();
         assert_eq!(
             member_daemon.address(),
@@ -240,7 +240,7 @@ impl Led {
                 storage: storage::Settings::default(),
                 image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
             };
-            move || Daemon::start(options, None).unwrap()
+            move || crate::start(options, None).unwrap()
         });
         let mut connection = loop {
             if let Some(connection) = leader.try_accept().unwrap() {
@@ -495,15 +495,15 @@ fn a_node_joins_a_running_deployment_and_the_next_engine_runs_processes_there() 
     };
 
     // A leader of one node that names its address serves at once.
-    let leader = Daemon::start(options(1, 0, "leader"), Some(join)).unwrap();
+    let leader = crate::start(options(1, 0, "leader"), Some(join)).unwrap();
     let address = leader.address().unwrap().to_owned();
     let (mut serving, welcome) = Engine::hello(&address, proto::ENGINE_INTERFACE);
     assert_eq!(welcome.nodes.len(), 1);
 
     // A node joins while an engine is served; a second node of the same
     // rank is refused.
-    let member = Daemon::start(options(2, 1, "member"), None).unwrap();
-    let error = Daemon::start(options(2, 1, "again"), None).err().unwrap();
+    let member = crate::start(options(2, 1, "member"), None).unwrap();
+    let error = crate::start(options(2, 1, "again"), None).err().unwrap();
     assert!(
         format!("{error:#}").contains("node rank 1 is taken"),
         "{error:#}"

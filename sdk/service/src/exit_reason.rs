@@ -19,7 +19,6 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt as _;
-use std::process::Command;
 use std::sync::OnceLock;
 
 /// The environment variable that names the descriptor of a process's exit reason file.
@@ -50,9 +49,11 @@ pub fn create() -> io::Result<OwnedFd> {
 /// The caller keeps `file` open until the spawn returned, and goes on holding it to [`read`] the
 /// process's reason. Close-on-exec is cleared only in the forked child: no other process this
 /// one starts meanwhile inherits the file.
-pub fn inherit(command: &mut Command, file: &OwnedFd) {
-    command.env(VARIABLE, file.as_raw_fd().to_string());
-    crate::inherit(command, [file.as_fd()]);
+pub fn inherit(command: &mut impl crate::ProcessCommand, file: &OwnedFd) {
+    let number = file.as_raw_fd().to_string();
+    command
+        .env(VARIABLE.as_ref(), number.as_ref())
+        .inherit(file.as_fd());
 }
 
 /// What the process that inherited `file` stated of its end: at most [`LIMIT`] bytes of its last

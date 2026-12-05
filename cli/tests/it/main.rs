@@ -10,3 +10,15 @@ mod media;
 mod nodes;
 mod readiness;
 mod sysroot;
+
+/// The body of this test binary's supervisor shell (`service::shell::testing`), which starts
+/// every child a test's server runs, as a node's shell does.
+#[test]
+fn supervisor_shell() {
+    service::shell::testing::entry();
+}
+
+/// Runs this test process under its supervisor shell.
+pub(crate) fn shell() {
+    service::shell::testing::install("supervisor_shell");
+}

@@ -1,7 +1,8 @@
 //! A node's daemon in a process of its own, for the daemon's tests of what ends with a daemon
 //! that is killed, and of what a node holds at the storage server its daemon serves.
 //!
-//! `daemon-host --socket PATH` starts the daemon of a single node `node` of the deployment
+//! `daemon-host --socket PATH` starts, under a supervisor shell (`service::shell`), the daemon of
+//! a single node `node` of the deployment
 //! `deployment`, whose process socket is `PATH` and whose storage server the daemon serves in the
 //! process's runtime directory, writes the line
 //! `serving` to its standard output once the daemon serves, and serves until the process is
@@ -58,6 +59,15 @@ fn main() -> anyhow::Result<()> {
             <storage_server::command::Args as clap::Parser>::parse_from(&arguments[1..]),
             &service::logging::Levels::new(Some(tracing::level_filters::LevelFilter::WARN)),
         );
+    }
+    // The daemon runs under a supervisor shell, as `hlse serve` runs it: started alone, this
+    // process is the shell, which starts this image again as the serving process and ends the way
+    // it ended; the serving process takes the shell its variable names.
+    if service::shell::inherit()?.is_none() {
+        return match service::shell::run(std::env::args_os().collect(), Vec::new())? {
+            service::shell::Ended::Serving(status) => service::shell::end_like(status),
+            service::shell::Ended::Closed => Ok(()),
+        };
     }
     let host = option(&arguments, "--host")?.unwrap_or_else(|| "node".to_owned());
     let nnodes: u32 = option(&arguments, "--nnodes")?.map_or(Ok(1), |nnodes| nnodes.parse())?;
