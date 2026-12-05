@@ -686,6 +686,7 @@ fn two_epochs_of_one_region_address_the_same_pages() {
         segments,
         workspace_bytes: 1 << 20,
         step: Default::default(),
+        queue_depth: 2,
     };
 
     // The serving epoch's rank creates the region's memory; the target's maps it from the
@@ -786,6 +787,7 @@ fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
         segments: segments::own(EPOCH, units, granularity, granularity),
         workspace_bytes: 1 << 20,
         step: Default::default(),
+        queue_depth: 2,
     };
     let mut cache = KvCacheMemory::open(config, (device, &[], EPOCH), &*client, &stream).unwrap();
 
@@ -869,6 +871,7 @@ fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
         segments: segments::own(EPOCH, units, granularity, granularity),
         workspace_bytes: 1 << 20,
         step: Default::default(),
+        queue_depth: 2,
     };
     let mut cache = KvCacheMemory::open(config, (device, &[], EPOCH), &*client, &stream).unwrap();
 

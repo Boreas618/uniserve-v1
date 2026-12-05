@@ -40,6 +40,9 @@ pub struct Blocks {
     /// `[indices]` F32 of each field stored in E4M3, by page index, in the fields' order: each
     /// page's scale, which its entries were divided by; `None` for every other field.
     pub scales: Vec<Option<Tensor>>,
+    /// Whether kernel write access to `written` and `scales` (`pool_scales`) is removed because
+    /// the class uses [`super::per_page::PerPageStrategy::Compact`] (`table_ro`).
+    pub written_read_only: bool,
     /// `[bytes]` U8: the paged-attention kernel's transient workspace, which the base reserves at
     /// the size the loaded kernel needs. Its head holds the decode's arrival counters, which a
     /// forward clears once before its first layer.
@@ -62,7 +65,7 @@ impl Blocks {
         (layout, positions): (Arc<Appended>, u32),
         arena: Vec<View>,
         (tables, writable): (Tensor, Tensor),
-        (written, scales): (Tensor, Vec<Option<Tensor>>),
+        (written, scales, written_read_only): (Tensor, Vec<Option<Tensor>>, bool),
         workspace: Tensor,
     ) -> Self {
         Self {
@@ -73,6 +76,7 @@ impl Blocks {
             arena,
             written,
             scales,
+            written_read_only,
             workspace,
             slots: None,
             entries: Vec::new(),
