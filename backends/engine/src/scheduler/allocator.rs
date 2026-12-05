@@ -13,6 +13,15 @@
 //! `deallocate` too: the allocator would otherwise hold those bytes for as long as it serves, and
 //! a cache that runs full keeps shrinking under it.
 //!
+//! The pool refuses to move a page whose block another queue pair's tables name, and states such
+//! pages fixed (`Completion::Fixed`) before any question that follows. The host keeps the fixed
+//! places of the queue pair's arenas and tells the allocator (`fix`), so that it neither chooses a
+//! move the pool refuses nor counts as room what such a move would free; a fixed place the pool
+//! frees is fixed no longer. Every new instance (a fall-back, a statement that changes the places
+//! held) is told every fixed place before it answers, since it learns nothing of an instance
+//! before it. Learning fixity from refused moves instead would let every first move of a fixed
+//! page be refused, and count its room until then.
+//!
 //! The allocator is the deployment's when its module registers one, and the built-in packages'
 //! (`slab`) otherwise. The host serves an allocator's base objects (`allocator::arenas`,
 //! `allocator::held`) from what it learned of the queue pair's arenas: the arenas of the session
@@ -228,6 +237,10 @@ pub(super) struct Allocator {
     /// Whether the last `room` answered a size short of room now that the allocator's own moves
     /// make ([`hlse::allocator::Fit`]): the next empty periodic `migrate` asks for them.
     compacting: bool,
+    /// The places of the queue pair's arenas the pool refuses to move (`Completion::Fixed`), by
+    /// arena and offset, with their bytes: from the `Fixed` that fixes one until the `Fixed` that
+    /// releases it or the `Freed` that frees it. The serving instance has been told each.
+    fixed: BTreeMap<(u32, u64), u64>,
 }
 
 impl Allocator {
@@ -269,6 +282,7 @@ impl Allocator {
             unstarted: BTreeMap::new(),
             unplaced: Vec::new(),
             compacting: false,
+            fixed: BTreeMap::new(),
         })
     }
 
@@ -400,6 +414,10 @@ impl Allocator {
                 .iter()
                 .map(|page| ((page.arena, page.offset), page.bytes))
                 .collect();
+            // A place no longer held is fixed no longer: its `Freed` went to the queue pair that
+            // held the lease when the pool freed it.
+            self.fixed
+                .retain(|place, bytes| stated.get(place) == Some(bytes));
             let changed = {
                 let mut places = lock(&self.host.0);
                 let changed = places.held != stated;
@@ -420,6 +438,7 @@ impl Allocator {
                 self.called = false;
                 self.indexed.clear();
                 self.unstarted.clear();
+                answers.extend(self.tell_fixed()?);
             }
         }
         // An empty periodic `migrate(&[])` the built-in `slab` allocator moves nothing on is
@@ -531,9 +550,85 @@ impl Allocator {
             for page in &pages {
                 places.remove_held(page.arena, page.offset);
                 places.owners.remove(&(page.arena, page.offset));
+                // A fixed place freed is fixed no longer; the instance's `deallocate` ends it
+                // there too.
+                self.fixed.remove(&(page.arena, page.offset));
             }
         }
         self.deallocate(pages)
+    }
+
+    /// Places the pool fixed (`fixed`) or released (`Completion::Fixed`): the host records them,
+    /// and the serving instance is told before the question that follows. A fault of the
+    /// deployment's allocator makes the built-in one answer from now on, which is told every
+    /// place fixed ([`Self::fall_back`]), and returns `Instance`.
+    ///
+    /// # Errors
+    ///
+    /// The built-in allocator's fault.
+    pub(super) fn fixed(
+        &mut self,
+        pages: &[runtime::Page],
+        fixed: bool,
+    ) -> Result<Vec<runtime::Request>, Fault> {
+        let pages: Vec<Page> = pages.iter().map(page_of).collect();
+        for page in &pages {
+            if fixed {
+                self.fixed.insert((page.arena, page.offset), page.bytes);
+            } else {
+                self.fixed.remove(&(page.arena, page.offset));
+            }
+        }
+        self.fix(pages, fixed)
+    }
+
+    /// Tells a new serving instance every place fixed: it learned nothing of the instance before
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// The built-in allocator's fault.
+    fn tell_fixed(&mut self) -> Result<Vec<runtime::Request>, Fault> {
+        if self.fixed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pages: Vec<Page> = self
+            .fixed
+            .iter()
+            .map(|(&(arena, offset), &bytes)| Page {
+                arena,
+                offset,
+                bytes,
+            })
+            .collect();
+        self.fix(pages, true)
+    }
+
+    /// Tells the serving instance that `pages` are fixed, or movable again; a fault of the
+    /// deployment's allocator makes the built-in one answer from now on, which is told every
+    /// place fixed, and returns `Instance`.
+    fn fix(&mut self, pages: Vec<Page>, fixed: bool) -> Result<Vec<runtime::Request>, Fault> {
+        let items = pages.len();
+        let named: BTreeSet<u32> = pages.iter().map(|page| page.arena).collect();
+        let builtin = self.uses_builtin();
+        let told = self.call::<_, ()>(
+            hlse::abi::allocator::FIX,
+            &(pages, fixed),
+            items,
+            (&named, false),
+        );
+        match told {
+            Ok(()) => Ok(Vec::new()),
+            Err(fault) if !builtin => {
+                tracing::warn!(%fault, method = "fix", items, "the deployment's allocator faulted: the built-in one answers");
+                self.fall_back()?;
+                Ok(vec![runtime::Request::Instance])
+            }
+            Err(fault) => {
+                tracing::warn!(%fault, method = "fix", items, "the built-in allocator faulted");
+                Err(fault)
+            }
+        }
     }
 
     /// The destinations of the moves the pool did not start ([`Self::unstarted`]): the pool
@@ -808,13 +903,21 @@ impl Allocator {
     }
 
     /// The built-in allocator answers from now on: a fresh instance of the built-in packages'
-    /// module alone, which reads the places held from the host.
+    /// module alone, which reads the places held from the host and is told every place fixed.
+    ///
+    /// # Errors
+    ///
+    /// A module that no longer instantiates; the built-in allocator's fault, which nothing
+    /// answers in its place.
     fn fall_back(&mut self) -> Result<(), Fault> {
         self.registry = instance((&self.builtins, None), &self.host, &self.records, self.fuel)?;
         self.module = None;
         self.called = false;
         self.indexed.clear();
         self.unstarted.clear();
+        // The built-in instance has nothing below it, so its fault is the error, never another
+        // `Instance`.
+        self.tell_fixed()?;
         Ok(())
     }
 }
@@ -1371,6 +1474,86 @@ mod tests {
             !placed.contains(&Some(to.offset)),
             "no page lands on the destination: {placed:?}"
         );
+    }
+
+    /// The moves `answers` give, which hold one answer and nothing else.
+    fn moves(answers: Vec<runtime::Request>) -> Vec<(runtime::Page, runtime::Location)> {
+        match answers.as_slice() {
+            [runtime::Request::Reply { offsets, moves, .. }] if offsets.is_empty() => moves.clone(),
+            other => panic!("one answer of moves, and no new instance: {other:?}"),
+        }
+    }
+
+    /// One GPU's arena of four slabs, each holding a page of 1 MiB at its start beside a vacant
+    /// slot, which a page of 2 MiB finds no free slab among: the pool states the pages held with
+    /// the first question, and the allocator places the 2 MiB page nowhere. Returns the host and
+    /// the four pages.
+    fn four_half_slabs() -> (Allocator, Vec<runtime::Page>) {
+        const SLAB: u64 = 2 * MIB;
+
+        let mut allocator = built_in(4 * SLAB);
+        let held: Vec<runtime::Page> = (0..4).map(|slab| page(slab * SLAB, MIB)).collect();
+        let first = allocator
+            .answer((1, false), &[demand(SLAB)], Some(held.clone()), |_| None)
+            .expect("the built-in allocator answers");
+        assert_eq!(offsets(first), [None]);
+
+        (allocator, held)
+    }
+
+    /// The pool fixes every page of the four slabs: the migration it then asks to make room for
+    /// the 2 MiB page moves none of them, where it would move one unfixed. After the pool states
+    /// places that changed (another queue pair placed a second page in the first slab while it
+    /// held the lease), a new instance answers, which is told the same pages fixed, and moves
+    /// none of them either. Released, the page of the second slab moves again.
+    #[test]
+    fn fixed_places_reach_the_allocator_and_every_instance_after_it() {
+        const SLAB: u64 = 2 * MIB;
+
+        let (mut allocator, held) = four_half_slabs();
+        let told = allocator.fixed(&held, true).expect("the allocator is told");
+        assert!(told.is_empty(), "no new instance: {told:?}");
+
+        let asked = allocator
+            .answer((2, true), &[demand(SLAB)], None, |_| None)
+            .expect("the built-in allocator answers");
+        assert_eq!(moves(asked), [], "no fixed page moves");
+
+        let mut stated = held.clone();
+        stated.push(page(MIB, MIB));
+        let asked = allocator
+            .answer((3, true), &[demand(SLAB)], Some(stated), |_| None)
+            .expect("the new instance answers");
+        assert_eq!(moves(asked), [], "the new instance moves no fixed page");
+
+        allocator
+            .fixed(&held[1..2], false)
+            .expect("the allocator is told");
+        let asked = allocator
+            .answer((4, true), &[demand(SLAB)], None, |_| None)
+            .expect("the built-in allocator answers");
+        let moved: Vec<runtime::Page> = moves(asked).into_iter().map(|(page, _)| page).collect();
+        assert_eq!(moved, held[1..2], "the released page moves");
+    }
+
+    /// A fixed page the pool frees is fixed no longer: when the pool later states a page of the
+    /// same bytes at the same place (another queue pair placed it while it held the lease), the
+    /// new instance that answers may move it, while the pages still fixed stay where they are.
+    #[test]
+    fn a_fixed_place_freed_holds_a_movable_page_when_placed_again() {
+        const SLAB: u64 = 2 * MIB;
+
+        let (mut allocator, held) = four_half_slabs();
+        allocator.fixed(&held, true).expect("the allocator is told");
+        let told = allocator.freed(&held[1..2]).expect("the allocator is told");
+        assert!(told.is_empty(), "no new instance: {told:?}");
+
+        // The statement differs from what the host knew, so a new instance answers.
+        let asked = allocator
+            .answer((2, true), &[demand(SLAB)], Some(held.clone()), |_| None)
+            .expect("the new instance answers");
+        let moved: Vec<runtime::Page> = moves(asked).into_iter().map(|(page, _)| page).collect();
+        assert_eq!(moved, held[1..2], "only the page placed again moves");
     }
 
     /// An empty periodic `migrate(&[])` on the built-in `slab` allocator returns no moves without

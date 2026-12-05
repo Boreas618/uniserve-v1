@@ -913,8 +913,8 @@ pub enum Request {
 
 /// The result a completion on the buffer pool's completion queue carries.
 ///
-/// `Upcall`, `Move`, `Freed` and `Returned` respond to no request: they are written under request
-/// number 0, which no request takes.
+/// `Upcall`, `Move`, `Freed`, `Fixed` and `Returned` respond to no request: they are written under
+/// request number 0, which no request takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Completion {
     Done,
@@ -1004,6 +1004,17 @@ pub enum Completion {
     /// the queue pair whose `Lend` took effect is told.
     Returned {
         owner: OwnerId,
+    },
+    /// Places in the queue pair's arenas whose blocks another queue pair's tables name (a lease
+    /// passed while they were live, another session pins them, a step of a queue pair that does
+    /// not hold the lease placed them), which the pool refuses to move: with `fixed`, from now on
+    /// the allocator neither moves them nor counts as room what moving them would free; without
+    /// it, they may move again. A fixed place that is freed arrives as `Freed` and is fixed no
+    /// longer. The pool states it before any question that follows it, so the allocator answers
+    /// that question knowing it.
+    Fixed {
+        pages: Vec<Page>,
+        fixed: bool,
     },
 }
 

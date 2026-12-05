@@ -516,6 +516,9 @@ pub open spec fn spec_encode_completion(id: RequestId, comp: Completion) -> Seq<
         Completion::Freed { pages } => seq![25u8] + spec_encode_pages(pages@),
         Completion::Shortage { owner } => seq![26u8] + spec_encode_opt_owner(owner),
         Completion::Returned { owner } => seq![27u8] + spec_u64_to_le_bytes(owner.0),
+        Completion::Fixed { pages, fixed } => {
+            seq![30u8] + spec_encode_pages(pages@) + seq![if fixed { 1u8 } else { 0u8 }]
+        }
     }
 }
 
