@@ -23,8 +23,7 @@ use hlse_core::ledger::Term;
 use hlse_core::registry::{Binding, Registry};
 use hlse_core::requests::{Input as ReqInput, Requests, Stop};
 use hlse_core::scheduler::{
-    Budget, Executor, ExecutorInput, ExecutorOutput, Input as SchedInput, Output as SchedOutput,
-    Scheduler,
+    Budget, Input as SchedInput, Output as SchedOutput, Rank, Scheduler, Sequencer, Word, merge,
 };
 use hlse_core::serving::{
     Arrival, End, Event, Input as ServInput, Launch as ServLaunch, Output as ServOutput,
@@ -390,40 +389,24 @@ fn fault_injection_preserves_contexts_requests_connections_and_executor() {
     assert!(matches!(conns.next(), Some(ConnOutput::Fault(_))));
     assert!(conns.invariants_hold());
 
-    // 4. Executor stamps releases with max rank stamp and advances completed word by min rank.
-    let mut exec = Executor::new(2);
-    exec.take(ExecutorInput::Map {
-        position: 0,
-        unit: 5,
-    });
-    exec.take(ExecutorInput::HandBatch);
-    exec.take(ExecutorInput::Release {
-        position: 0,
-        unit: 5,
-    });
-    // Rank 0 runs Map, Batch(1), Stamp(0 -> stamp 1); Rank 1 runs Map, Batch(1), Stamp(0 -> stamp 1).
-    for rank in 0..2 {
-        exec.take(ExecutorInput::RankStep { rank });
-        exec.take(ExecutorInput::RankStep { rank });
-        exec.take(ExecutorInput::RankStep { rank });
+    // 4. The executor's parties: two ranks stamp a release with the last batch each launched, the
+    // stamps merge to the largest, and the word reaches it only once both ranks ended the batch.
+    let mut sequencer = Sequencer::new();
+    let first = sequencer.hand().unwrap();
+    let mut ranks = [Rank::new(), Rank::new()];
+    let mut word = Word::new(2);
+    for rank in &mut ranks {
+        assert!(rank.launch(first));
     }
-    assert_eq!(
-        exec.next(),
-        Some(ExecutorOutput::SubmitStamped {
-            id: 1,
-            position: 0,
-            unit: 5,
-            stamp: 1,
-        })
-    );
-    exec.take(ExecutorInput::DeviceEnd { rank: 0 });
-    exec.take(ExecutorInput::ReportEnded { rank: 0 });
-    // Rank 1 hasn't finished yet, so completed word must stay 0!
-    assert_eq!(exec.next(), None);
-    exec.take(ExecutorInput::DeviceEnd { rank: 1 });
-    exec.take(ExecutorInput::ReportEnded { rank: 1 });
-    assert_eq!(exec.next(), Some(ExecutorOutput::WordAdvanced { word: 1 }));
-    exec.check().unwrap();
+    let stamp = merge(ranks[0].launched(), ranks[1].launched());
+    assert_eq!(stamp, first);
+
+    let through = ranks[0].end(first).unwrap();
+    assert_eq!(word.report(0, through), (true, None));
+    // Rank 1 has not ended the batch, so the word stays below the stamp.
+    assert_eq!(word.word(), 0);
+    let through = ranks[1].end(first).unwrap();
+    assert_eq!(word.report(1, through), (true, Some(stamp)));
 
     // 5. DeviceStorage refuses stale claims, reads of exclusive tensors, and quota overruns.
     let mut ds = DeviceStorage::new(vec![0]);

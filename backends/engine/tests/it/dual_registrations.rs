@@ -25,7 +25,7 @@ use hlse_core::device_storage::{
 use hlse_core::registry::Registry as CoreRegistry;
 use hlse_core::requests::{Input as ReqInput, Requests, Stop};
 use hlse_core::scheduler::{
-    Budget, Executor, ExecutorInput, Input as SchedInput, Output as SchedOutput, Scheduler,
+    Budget, Input as SchedInput, Output as SchedOutput, Scheduler, Sequencer,
 };
 use registry::{Budget as WasmBudget, Objects, Registry as WasmRegistry};
 use tensor::{DType, Tensor};
@@ -360,9 +360,8 @@ fn os_independent_core_machines_compose_without_platform_handles() {
         2,
     );
     assert!(sched.check_invariants().is_ok());
-    let mut exec = Executor::new(2);
-    exec.take(ExecutorInput::HandBatch);
-    assert!(exec.check().is_ok());
+    let mut sequencer = Sequencer::new();
+    assert_eq!(sequencer.hand(), Some(1));
 
     let mut ds = DeviceStorage::new(vec![0]);
     ds.take(DsInput::HeadConnect {

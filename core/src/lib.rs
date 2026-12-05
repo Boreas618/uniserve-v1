@@ -52,7 +52,7 @@ pub use ledger::Term;
 pub use machine::{Backend, Machine};
 pub use registry::{Binding, Registry};
 pub use requests::Requests;
-pub use scheduler::{Executor, Scheduler};
+pub use scheduler::Scheduler;
 pub use serving::Serving;
 pub use storage::Sharing;
 pub use updater::Updater;

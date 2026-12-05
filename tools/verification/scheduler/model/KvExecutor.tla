@@ -2,27 +2,34 @@
 (***************************************************************************)
 (* The executor of one worker group, as the buffer pool model takes it:    *)
 (* the group's ranks, the jobs the scheduler hands them, and the group's   *)
-(* `completed` word (backends/engine/src/executor/route.rs,                *)
-(* backends/engine/src/worker/sequences.rs). Its guarantees are the buffer *)
-(* pool model's assumptions A1 to A4 (../buffer-pool/README.md).           *)
+(* `completed` word. It is run by the parties of                           *)
+(* core/src/scheduler/executor.rs, which the engine's route, worker thread *)
+(* and `Sequences` run: the `Sequencer` (the group's batch numbers,        *)
+(* `nbatch`), one `Rank` per rank (the last job it launched, `launched`,   *)
+(* the jobs still open and the number up to which they ended, `done`),     *)
+(* `merge` (a release's stamp over the ranks) and the `Word` (each         *)
+(* reporter's ended number, `ended`, and the group's word). Its guarantees *)
+(* are the buffer pool model's assumptions A1 to A4                        *)
+(* (../buffer-pool/README.md).                                             *)
 (*                                                                         *)
 (* Every job goes to every rank, in one order (`Route`'s lock): a batch,   *)
 (* numbered from 1 in the order handed; a completion to map, which writes  *)
 (* a position's entry into the rank's device block table; a request to     *)
 (* stamp, which removes the entry and is stamped with the number of the    *)
 (* last batch the rank had launched. A rank takes its jobs in that order;  *)
-(* a batch reads the entries of its rank's table when it is launched and   *)
-(* runs on the rank's stream, so a rank's batches end in their order; once *)
-(* the rank has awaited a batch's end it reports the number ended. The     *)
-(* group's word is the smallest ended number over its ranks, written under *)
-(* a lock so that it only rises. A request is submitted with the largest   *)
-(* stamp over the ranks, once every rank applied it.                       *)
+(* a batch reads the entries of its rank's table when it is launched. A    *)
+(* job of several turns ends after jobs launched behind it, so a rank's    *)
+(* batches end in any order; once a batch ended, the rank states a number  *)
+(* below every batch still open, and reports it. The group's word is the   *)
+(* smallest ended number over its ranks, written under a lock so that it   *)
+(* only rises. A request is submitted with the largest stamp over the      *)
+(* ranks, once every rank applied it.                                      *)
 (*                                                                         *)
 (* Its neighbours: a scheduler that allocates a position's block, releases *)
 (* it, and hands batches in any order (A1's half of the scheduler, a       *)
 (* completion handed before any request naming its entry, is the order in *)
 (* which the scheduler hands them, which `KvScheduler`'s S1 checks), and a *)
-(* buffer pool that frees a released block once the word reaches its     *)
+(* buffer pool that frees a released block once the word reaches its      *)
 (* stamp (R3) and allocates a free unit to a position. Each hazard of a    *)
 (* way the workers could be built is switched on by its name in `Hazards`. *)
 (***************************************************************************)
@@ -49,8 +56,8 @@ VARIABLES
     tbl,        \* [Ranks -> [Positions -> Units \cup {None}]]: each rank's device block table
     launched,   \* [Ranks -> Nat]: the last batch each rank launched
     running,    \* [Ranks -> SUBSET [n, reads]]: the batches on each rank's stream
-    done,       \* [Ranks -> Nat]: the last batch each rank awaited the end of
-    ended,      \* [Ranks -> Nat]: the last batch each rank reported ended
+    done,       \* [Ranks -> Nat]: the number up to which every batch each rank launched ended
+    ended,      \* [Ranks -> Nat]: the number each rank last reported to the word
     stamps,     \* [Nat -> [Ranks -> Nat \cup {-1}]]: each stamp job's stamp per rank, -1 before
     releasing,  \* the positions whose release is handed and not yet taken by the pool
     sent,       \* the stamp jobs whose request was submitted to the pool
@@ -155,25 +162,30 @@ Step(r) ==
               [] j.k = "stamp" ->
                    \* The entry leaves the table, and the request takes the
                    \* number of the last batch the rank launched. Hazard
-                   \* `EndedStamp`: it takes the last the rank awaited.
+                   \* `EndedStamp`: it takes what the rank stated ended.
                    /\ tbl' = [tbl EXCEPT ![r][j.p] = None]
                    /\ stamps' = [stamps EXCEPT ![j.id][r] =
                                    IF On("EndedStamp") THEN done[r] ELSE launched[r]]
                    /\ UNCHANGED <<running, launched>>
     /\ UNCHANGED <<free, owner, pending, jobs, nbatch, done, ended, releasing, sent, word>>
 
-(* The rank's stream ends its earliest batch, and the rank awaits it.      *)
-DeviceEnd(r) ==
-    /\ running[r] # {}
-    /\ LET b == CHOOSE x \in running[r] : \A y \in running[r] : x.n <= y.n IN
-         /\ running' = [running EXCEPT ![r] = @ \ {b}]
-         /\ done' = [done EXCEPT ![r] = b.n]
+(* Rank r's batch b ends, in any order, and the rank states every batch    *)
+(* up to d ended: d is at or above what it stated before, at or below the  *)
+(* last batch it launched, and below every batch still open. `Rank::end`   *)
+(* states the largest such d: one below the smallest batch still open, or  *)
+(* the last launched when none is.                                         *)
+DeviceEnd(r, b, d) ==
+    /\ b \in running[r]
+    /\ running' = [running EXCEPT ![r] = @ \ {b}]
+    /\ d \in done[r] .. launched[r]
+    /\ \A y \in running'[r] : y.n > d
+    /\ done' = [done EXCEPT ![r] = d]
     /\ UNCHANGED <<free, owner, pending, jobs, nbatch, at, tbl, launched, ended, stamps, releasing, sent, word>>
 
-(* The rank reports what it awaited (`Sequences::ended`), and the word     *)
-(* rises to the smallest over the ranks. Hazard `LaunchReport`: a rank     *)
-(* reports what it launched; `LargestWord`: the word is the largest over   *)
-(* the ranks.                                                              *)
+(* The rank reports what it stated ended (`Sequences::ended`, which runs  *)
+(* `Word::report`), and the word rises to the smallest over the ranks.     *)
+(* Hazard `LaunchReport`: a rank reports what it launched; `LargestWord`:  *)
+(* the word is the largest over the ranks.                                 *)
 Report(r) ==
     /\ LET now == IF On("LaunchReport") THEN launched[r] ELSE done[r]
            e == [ended EXCEPT ![r] = IF now > @ THEN now ELSE @]
@@ -189,7 +201,10 @@ Next ==
     \/ Batch
     \/ \E i \in 1 .. Len(jobs) : Submit(i)
     \/ \E q \in pending : Take(q)
-    \/ \E r \in Ranks : Step(r) \/ DeviceEnd(r) \/ Report(r)
+    \/ \E r \in Ranks :
+          \/ Step(r)
+          \/ Report(r)
+          \/ \E b \in running[r], d \in 0 .. MaxBatch : DeviceEnd(r, b, d)
 
 Spec == Init /\ [][Next]_vars
 

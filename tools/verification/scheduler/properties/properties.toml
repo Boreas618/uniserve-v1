@@ -151,8 +151,8 @@ id = "X3"
 file = "ExecutorSafety.tla"
 name = "Completed (the buffer pool's A3)"
 kind = "safety"
-statement = """The group's `completed` word is below every batch still on a rank's stream, and only \
-rises: a batch numbered at or below it has ended on every rank."""
+statement = """The group's `completed` word is below every batch a rank still runs, whichever order \
+a rank's batches end in, and only rises: a batch numbered at or below it has ended on every rank."""
 formulas = ["Completed", "Rising"]
 assumptions = []
 violated_by = ["LargestWord", "LaunchReport"]
