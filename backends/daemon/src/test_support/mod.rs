@@ -1539,3 +1539,84 @@ pub(crate) fn unique_deployment() -> String {
     let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("sim-{}-{next}", std::process::id())
 }
+
+/// A daemon's TCP link to an engine through a relay on this host, whose engine-to-daemon
+/// direction a test can hold: the network delaying what the engine sends while the engine's
+/// writes complete. The daemon-to-engine direction always passes.
+pub(crate) struct DelayedLink {
+    /// Whether the engine's bytes are held, and the relay's wake when that changes.
+    held: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl DelayedLink {
+    /// Opens a link over loopback: returns the daemon's end, the engine's end and the link's
+    /// hold.
+    pub(crate) fn open() -> (Connection, Connection, Self) {
+        use std::net::{TcpListener, TcpStream};
+
+        // Each end is one connection to the relay, which copies between its two sides.
+        let pair = || {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+            let end = TcpStream::connect(listener.local_addr().expect("its address"))
+                .expect("a connection to the relay");
+            let (side, _) = listener.accept().expect("the relay's side");
+            (end, side)
+        };
+        let (daemon, daemon_side) = pair();
+        let (engine, engine_side) = pair();
+
+        let held = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let (to_engine, from_daemon) = (
+            engine_side.try_clone().expect("the relay's engine side"),
+            daemon_side.try_clone().expect("the relay's daemon side"),
+        );
+        std::thread::spawn(move || relay(from_daemon, to_engine, None));
+        let gate = Arc::clone(&held);
+        std::thread::spawn(move || relay(engine_side, daemon_side, Some(&gate)));
+
+        let daemon = Connection::new(daemon).expect("the daemon's end");
+        let engine = Connection::new(engine).expect("the engine's end");
+        (daemon, engine, Self { held })
+    }
+
+    /// Holds every byte the engine sends from now on in the relay.
+    pub(crate) fn hold(&self) {
+        *service::lock(&self.held.0) = true;
+    }
+
+    /// Passes the bytes held, and every later one, on to the daemon.
+    pub(crate) fn release(&self) {
+        *service::lock(&self.held.0) = false;
+        self.held.1.notify_all();
+    }
+}
+
+/// Copies what `from` reads to `to` until either end closes, waiting before each write while
+/// `gate` holds; closes `to`'s write side at the end, as the peer's close passes on.
+fn relay(
+    mut from: std::net::TcpStream,
+    mut to: std::net::TcpStream,
+    gate: Option<&(std::sync::Mutex<bool>, std::sync::Condvar)>,
+) {
+    use std::io::{Read as _, Write as _};
+
+    let mut buffer = vec![0_u8; 64 << 10];
+    loop {
+        let read = match from.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        if let Some((held, changed)) = gate {
+            let mut holding = service::lock(held);
+            while *holding {
+                holding = changed
+                    .wait(holding)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        if to.write_all(&buffer[..read]).is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(std::net::Shutdown::Write);
+}

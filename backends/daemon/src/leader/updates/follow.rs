@@ -879,8 +879,63 @@ impl Replicas {
                 replica.leave_update(false);
             }
         }
-        for replica in active {
+        for replica in &active {
             replica.leave_update(true);
         }
+
+        // Every engine client the update held, the previous epoch's and the targets', is let go
+        // of: at once when a serving replica's hold routes to it, since the hold keeps it and
+        // this is not its last reference; once nothing is in flight on it otherwise
+        // ([`release_drained`]).
+        let (serving, retired): (Vec<Arc<EngineClient>>, Vec<Arc<EngineClient>>) = before
+            .into_iter()
+            .filter_map(|(client, _)| client)
+            .chain(serving_again.into_iter().flatten())
+            .chain(clients)
+            .partition(|client| {
+                active.iter().any(|replica| {
+                    replica
+                        .client()
+                        .is_some_and(|routed| Arc::ptr_eq(&routed, client))
+                })
+            });
+        drop(serving);
+        release_drained(retired);
     }
+}
+
+/// Holds `clients`, the engine clients an epoch update retired (the previous epoch's after a
+/// commit, the targets' after a rollback, an engine a relaunch replaced), until no request is in
+/// flight on any of them, then releases them.
+///
+/// An engine reports `Drained` on its process link once each request it ran ended migratable
+/// and those ends were written to its request link; the two are separate connections, and over
+/// TCP the report can reach this daemon, and the update commit, before the ends do. A retired
+/// client's last reference is the update's, and the last reference to the client of an engine
+/// whose process another connection supervises (every update's target, and so every previous
+/// epoch after the first update) lets go of its link ([`EngineClient::detach`]); the link's end
+/// then answers each request still in flight with an error instead of the migration its engine
+/// sent. So each client is kept until [`EngineClient::drained`] resolves.
+///
+/// The wait ends: a request in flight ends by its terminal event, which its engine wrote before
+/// it reported `Drained`, or by the end of its engine's link, which drains every request left
+/// ([`EngineClient::drained`] resolves on it). A committed update stopped every engine of the
+/// previous epoch as its switch ended (the updater's `Stop`), a rollback stops or revokes the
+/// targets, and an engine a relaunch replaced was stopped or lost before it; the link of a
+/// stopped engine closes with its end proven (the engine's report that it stopped, or the stop's
+/// answer), and its close migrates every request still in flight as lost, which leaves the
+/// client nothing in flight. A client that serves on is not held here: under steady load it
+/// might never be idle, and its hold owns its release.
+fn release_drained(clients: Vec<Arc<EngineClient>>) {
+    if clients.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        for client in &clients {
+            client.drained().await;
+        }
+        // The last reference to a client lets go of its link, which joins the link's reader
+        // thread: off the runtime's workers.
+        let _ = tokio::task::spawn_blocking(move || drop(clients)).await;
+    });
 }
