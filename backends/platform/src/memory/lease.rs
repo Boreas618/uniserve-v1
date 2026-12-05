@@ -626,6 +626,31 @@ impl Default for Lender {
     }
 }
 
+/// The completion that no lease of an owner's memory is held: every lease it lent was dropped
+/// and returned, the reclaimer having returned those parked behind points the device had not
+/// passed. Only a lender ([`Lender::drained`]) and the drop of an owner whose every lease holds a
+/// share of it make one, so code outside this crate cannot state that memory is unleased without
+/// asking its lender:
+///
+/// ```compile_fail,E0423
+/// let drained = platform::Drained(());
+/// ```
+#[derive(Debug)]
+pub struct Drained(());
+
+impl Drained {
+    /// The completion of an owner whose last share was dropped: every lease of its memory holds a
+    /// share of it ([`Lender::keeping`]), so none is held once it drops.
+    pub(crate) fn of_dropped_owner() -> Self {
+        Self(())
+    }
+
+    /// The completion of memory its owner mapped and never lent: no lease of it was made.
+    pub(crate) fn of_unlent() -> Self {
+        Self(())
+    }
+}
+
 impl Lender {
     /// A lender of no lease yet.
     pub fn new() -> Self {
@@ -710,6 +735,17 @@ impl Lender {
     pub fn idle(&self) -> Result<bool> {
         crate::reclaim::flush()?;
         Ok(self.leases() == 0)
+    }
+
+    /// The completion that no lease of this lender is held, once every lease dropped so far was
+    /// returned (as [`Lender::idle`]): what an owner gives the region permission map to unmap the
+    /// memory it lends ([`Drained`]). `None` while a lease is held.
+    ///
+    /// # Errors
+    ///
+    /// As [`Lender::idle`].
+    pub fn drained(&self) -> Result<Option<Drained>> {
+        Ok(self.idle()?.then_some(Drained(())))
     }
 
     /// As [`Lender::idle`], as the precondition of the release of `what`.

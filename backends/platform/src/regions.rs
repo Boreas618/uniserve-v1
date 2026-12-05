@@ -1,0 +1,364 @@
+//! The process's region permissions: every directly addressed region an owner of this process
+//! maps (a block of a graph pool, a mapping of a retained weight) is asked of the verified
+//! [`PermissionMap`] of its device before the driver maps, unmaps or remaps it.
+//!
+//! The map grants a mapping only over addresses no held region covers, an unmap only once the
+//! owner retired the region and drained it (no lease of it is held, [`Drained`]), and a
+//! replacement of the backing at unchanged addresses only while the device is quiet (every use
+//! the device ran was observed, [`Quiet`]). An owner calls the driver only after a grant; a
+//! refused operation leaves the region as it is, mapped, so a refusal leaks memory and never
+//! releases it early. Each refusal is counted and its first ones kept: the process reports them
+//! as the `permission_map` checker of its device interface ([`take_conformance`]), and a live gate
+//! fails on any.
+//!
+//! The map is always on: it takes one step per mapping, retirement, unmap and remap, and none per
+//! launch.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use hlse_core::machine::Machine;
+use hlse_core::regions::{PermissionMap, RegionInput, RegionOutput, RegionState};
+
+use crate::{DeviceId, Drained, Error, Quiet, Result, lock};
+
+/// The refusals kept for the report over the process's life; the count goes on beyond them.
+const KEPT: usize = 16;
+
+/// The device's permission maps and what they refused.
+#[derive(Default)]
+struct Permissions {
+    maps: HashMap<DeviceId, PermissionMap>,
+    /// Operations taken and refused since the process started.
+    inputs: u64,
+    refusals: u64,
+    /// The first refused operations, each as `(operation, rule, input)`.
+    kept: Vec<(&'static str, String, String)>,
+    /// What [`take_conformance`] stated last: inputs, refusals, kept refusals.
+    taken: (u64, u64, usize),
+}
+
+static PERMISSIONS: Mutex<Option<Permissions>> = Mutex::new(None);
+
+impl Permissions {
+    /// Counts a refused operation, keeps it while fewer than [`KEPT`] are, and returns the error
+    /// the owner gets.
+    fn refuse(&mut self, operation: &'static str, rule: String, input: String) -> Error {
+        self.refusals += 1;
+        if self.kept.len() < KEPT {
+            self.kept.push((operation, rule.clone(), input));
+        }
+        Error::Refused { operation, rule }
+    }
+}
+
+/// Takes `input` on `device`'s map and returns the region it names when granted.
+///
+/// # Errors
+///
+/// [`Error::Refused`] naming the operation and the rule it broke.
+fn take(device: DeviceId, input: RegionInput) -> Result<u64> {
+    let mut held = lock(&PERMISSIONS);
+    let permissions = held.get_or_insert_with(Permissions::default);
+    let map = permissions.maps.entry(device).or_default();
+
+    map.take(input);
+    let output = map.next();
+    permissions.inputs += 1;
+    let rule = match output {
+        Some(RegionOutput::Granted { region }) => return Ok(region),
+        Some(RegionOutput::Refused { rule }) => format!("{rule:?}"),
+        // Every input is answered once; an unanswered one is refused all the same.
+        None => "Unanswered".to_owned(),
+    };
+    Err(permissions.refuse(describe(input), rule, format!("{input:?}")))
+}
+
+/// The operation's name, as reports state it.
+fn describe(input: RegionInput) -> &'static str {
+    match input {
+        RegionInput::Map { .. } => "map",
+        RegionInput::Quiesce { .. } => "quiesce",
+        RegionInput::Resume { .. } => "resume",
+        RegionInput::Suspend { .. } => "suspend",
+        RegionInput::Restore { .. } => "restore",
+        RegionInput::Rebind { .. } => "rebind",
+        RegionInput::Retire { .. } => "retire",
+        RegionInput::Drain { .. } => "drain",
+        RegionInput::Unmap { .. } => "unmap",
+    }
+}
+
+/// One region of the process's device, as the permission map numbers it. The owner that mapped
+/// it holds it, and asks through it for every later operation.
+#[derive(Debug)]
+pub(crate) struct Region {
+    device: DeviceId,
+    id: u64,
+}
+
+impl Region {
+    /// Asks to map `bytes` at `start` on `device`, before the driver maps it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Refused`] when a held region covers any of the addresses, or the range is empty.
+    pub(crate) fn map(device: DeviceId, start: u64, bytes: usize) -> Result<Self> {
+        let bytes = u64::try_from(bytes).map_err(|_| Error::invalid("a region past u64 bytes"))?;
+        let id = take(device, RegionInput::Map { start, bytes })?;
+        Ok(Self { device, id })
+    }
+
+    /// The owner gives the region up: it lends no further lease of it, and unmaps it once it
+    /// drained ([`Region::unmap`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Refused`] for a region retired already.
+    pub(crate) fn retire(&self) -> Result<()> {
+        take(self.device, RegionInput::Retire { region: self.id }).map(drop)
+    }
+
+    /// Asks to unmap the retired region, of which `drained` states no lease is held, before the
+    /// driver unmaps it. A refused region stays held, and its owner keeps it mapped.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Refused`] for a region not retired; the region is returned with the error.
+    pub(crate) fn unmap(self, drained: Drained) -> std::result::Result<(), (Self, Error)> {
+        let _ = drained;
+        let granted = take(self.device, RegionInput::Drain { region: self.id })
+            .and_then(|_| take(self.device, RegionInput::Unmap { region: self.id }));
+        match granted {
+            Ok(_) => Ok(()),
+            Err(error) => Err((self, error)),
+        }
+    }
+
+    /// Retires and unmaps the region whose owner's last share was dropped: every lease of a
+    /// region holds a share of its owner, so its drop is the evidence that no lease is held.
+    ///
+    /// # Errors
+    ///
+    /// As [`Region::retire`] and [`Region::unmap`].
+    pub(crate) fn release_owned(self) -> std::result::Result<(), (Self, Error)> {
+        // A region its owner retired already only drains and unmaps.
+        let retired = lock(&PERMISSIONS)
+            .as_ref()
+            .and_then(|held| held.maps.get(&self.device))
+            .and_then(|map| map.region(self.id))
+            .is_some_and(|region| region.state == RegionState::Retiring);
+        if !retired && let Err(error) = self.retire() {
+            return Err((self, error));
+        }
+        self.unmap(Drained::of_dropped_owner())
+    }
+
+    /// Asks to replace the region's backing at its addresses with another allocation (a weight
+    /// rebind), while `quiet` states the device ran every use it was given; the region is
+    /// resumed once the driver replaced it, whatever the driver reported, by `replace`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Refused`] for a quiet of another device or a region that is not mapped; what
+    /// `replace` fails with.
+    pub(crate) fn rebind(&self, quiet: &Quiet, replace: impl FnOnce() -> Result<()>) -> Result<()> {
+        Self::rebind_many(&[self], quiet, replace)
+    }
+
+    /// Asks to replace the backing or access protection of every region in `regions` at
+    /// unchanged addresses under one `quiet` observation, then runs `replace` once all are
+    /// authorized and resumes every quiesced region afterward.
+    ///
+    /// If any region refuses `Quiesce` or `Rebind`, `replace` is not called and every region
+    /// already quiesced is resumed before returning the error.
+    pub(crate) fn rebind_many(
+        regions: &[&Self],
+        quiet: &Quiet,
+        replace: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        for region in regions {
+            region.quiet_of(quiet)?;
+        }
+        let mut quiesced: Vec<&Self> = Vec::with_capacity(regions.len());
+        let mut authorized = Ok(());
+        for &region in regions {
+            if let Err(error) = take(region.device, RegionInput::Quiesce { region: region.id }) {
+                authorized = Err(error);
+                break;
+            }
+            quiesced.push(region);
+            if let Err(error) = take(region.device, RegionInput::Rebind { region: region.id }) {
+                authorized = Err(error);
+                break;
+            }
+        }
+        let replaced = authorized.and_then(|_| replace());
+        let mut resumed = Ok(());
+        for region in quiesced {
+            resumed = resumed
+                .and(take(region.device, RegionInput::Resume { region: region.id }).map(drop));
+        }
+        replaced.and(resumed)
+    }
+
+    /// Asks to give the region's backing back at its unchanged addresses, while `quiet` states the
+    /// device ran every use it was given; nothing addresses it until it is restored.
+    ///
+    /// # Errors
+    ///
+    /// As [`Region::rebind`], before anything was given back.
+    pub(crate) fn suspend(&self, quiet: &Quiet) -> Result<()> {
+        self.quiet_of(quiet)?;
+        take(self.device, RegionInput::Quiesce { region: self.id })?;
+        take(self.device, RegionInput::Suspend { region: self.id }).map(drop)
+    }
+
+    /// The suspended region was mapped again at its addresses with its bytes: work may address it
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Refused`] for a region that is not suspended.
+    pub(crate) fn restore(&self) -> Result<()> {
+        take(self.device, RegionInput::Restore { region: self.id })?;
+        take(self.device, RegionInput::Resume { region: self.id }).map(drop)
+    }
+
+    /// Refuses, as rule `Device`, a quiet observed on another device than the region's.
+    fn quiet_of(&self, quiet: &Quiet) -> Result<()> {
+        if quiet.device() == self.device {
+            return Ok(());
+        }
+        let mut held = lock(&PERMISSIONS);
+        let permissions = held.get_or_insert_with(Permissions::default);
+        permissions.inputs += 1;
+        let input = format!(
+            "Quiesce {{ region: {}, quiet of: {} }}",
+            self.id,
+            quiet.device()
+        );
+        Err(permissions.refuse("quiesce", "Device".to_owned(), input))
+    }
+}
+
+/// What the permission maps took and refused since the previous call, as the `permission_map`
+/// checker of the process's device interface: the operations taken, those refused, and the
+/// refused ones kept that were not stated before, each as `(operation, rule, input)`.
+pub(crate) fn take_conformance() -> (u64, u64, Vec<(&'static str, String, String)>) {
+    let mut held = lock(&PERMISSIONS);
+    let permissions = held.get_or_insert_with(Permissions::default);
+    let (inputs, refusals, kept) = permissions.taken;
+
+    let refused = permissions.kept.get(kept..).unwrap_or_default().to_vec();
+    let stated = (
+        permissions.inputs.saturating_sub(inputs),
+        permissions.refusals.saturating_sub(refusals),
+        refused,
+    );
+    permissions.taken = (
+        permissions.inputs,
+        permissions.refusals,
+        permissions.kept.len(),
+    );
+    stated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A device no other test of the process maps on, so the process-wide maps stay apart.
+    const DEVICE: DeviceId = DeviceId(97);
+
+    #[test]
+    fn an_unmap_needs_a_retirement_and_a_drain_and_a_refusal_is_counted() {
+        let region = Region::map(DEVICE, 0x10_0000, 0x1000).unwrap();
+        // Addresses a held region covers are refused.
+        assert!(Region::map(DEVICE, 0x10_0800, 0x1000).is_err());
+
+        let (region, error) = region.unmap(Drained::of_dropped_owner()).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Refused {
+                operation: "drain",
+                ..
+            }
+        ));
+
+        region.retire().unwrap();
+        region.unmap(Drained::of_dropped_owner()).unwrap();
+        // The addresses are free once the region was unmapped.
+        Region::map(DEVICE, 0x10_0800, 0x1000)
+            .unwrap()
+            .release_owned()
+            .unwrap();
+
+        let (inputs, refusals, refused) = take_conformance();
+        assert!(inputs >= 8);
+        assert!(refusals >= 2);
+        assert!(
+            refused
+                .iter()
+                .any(|(operation, _, _)| *operation == "drain")
+        );
+    }
+
+    #[test]
+    fn rebind_many_authorizes_all_and_resumes_after_partial_refusal() {
+        let device = DeviceId(98);
+        let other = DeviceId(99);
+        let a = Region::map(device, 0x20_0000, 0x20_0000).unwrap();
+        let b = Region::map(device, 0x40_0000, 0x20_0000).unwrap();
+
+        let quiet = crate::quiesce(device).unwrap();
+        let wrong_quiet = crate::quiesce(other).unwrap();
+
+        // Wrong-device quiet is refused before the replacement closure runs.
+        let mut called = false;
+        let err = Region::rebind_many(&[&a, &b], &wrong_quiet, || {
+            called = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!called);
+        assert!(matches!(
+            err,
+            Error::Refused {
+                operation: "quiesce",
+                ..
+            }
+        ));
+
+        // Multi-region rebind authorizes both and resumes them to Mapped.
+        Region::rebind_many(&[&a, &b], &quiet, || {
+            called = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(called);
+
+        // If the second region cannot quiesce (already retired), `replace` does not run and the
+        // first region is resumed back to Mapped rather than stranded in Quiet.
+        b.retire().unwrap();
+        called = false;
+        let err = Region::rebind_many(&[&a, &b], &quiet, || {
+            called = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!called);
+        assert!(matches!(
+            err,
+            Error::Refused {
+                operation: "quiesce",
+                ..
+            }
+        ));
+
+        // `a` was resumed to Mapped, so a subsequent rebind and release succeed.
+        Region::rebind_many(&[&a], &quiet, || Ok(())).unwrap();
+        a.release_owned().unwrap();
+        b.unmap(Drained::of_dropped_owner()).unwrap();
+    }
+}

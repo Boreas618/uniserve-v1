@@ -58,6 +58,7 @@ mod memory;
 pub mod nccl;
 mod nvml;
 pub mod reclaim;
+mod regions;
 mod stream;
 mod sys;
 pub mod trace;
@@ -80,7 +81,9 @@ pub use memory::copy::{
     SmCopyDesc, copy, copy_from_host, copy_to_host, fill_rows_u8, fill_rows_u32, fill_u8, fill_u32,
     write_copy, write_copy_from_host, write_fill_u8, write_fill_u32,
 };
-pub use memory::lease::{Behind, Issued, Keeper, Lease, Lender, Memory, WeakLease, WriteLease};
+pub use memory::lease::{
+    Behind, Drained, Issued, Keeper, Lease, Lender, Memory, WeakLease, WriteLease,
+};
 pub use memory::pool::{Budget, PoolKind, VirtualPool};
 pub use memory::private;
 pub use memory::vmm::{
@@ -90,8 +93,8 @@ pub use memory::vmm::{
 pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory, Traffic, UtilizationSample};
 pub use stream::{
-    CaptureStatus, Device, Done, Event, EventFlags, Observed, Pending, Point, Stream, WaitValue,
-    Watch,
+    CaptureStatus, Device, Done, Event, EventFlags, Observed, Pending, Point, Quiet, Stream,
+    WaitValue, Watch, quiesce,
 };
 
 /// Lock `mutex`.

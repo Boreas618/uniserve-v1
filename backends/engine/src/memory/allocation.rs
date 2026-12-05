@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use platform::{
     DeviceAllocation, DeviceId, DeviceRange, DualMapping, HostRegistration, Lease, PeerMapping,
-    Protection, SegmentKind, SegmentedMapping, WriteLease,
+    Protection, Quiet, SegmentKind, SegmentedMapping, WriteLease,
 };
 use tensor::{DType, Shape, Tensor};
 
@@ -314,10 +314,17 @@ impl Storage {
 
     /// Changes the kernel-facing access protection of mapped `ReadWrite` segments `indices` in
     /// place (`cuMemSetAccess`), coalesced across contiguous runs for `"trial"` mode freeze/thaw.
-    pub(crate) fn protect_segments(&self, indices: &[usize], protection: Protection) -> Result<()> {
+    /// `quiet` states that the device ran every use it was given (`platform::quiesce`), which the
+    /// region permission map checks before changing segment access in place.
+    pub(crate) fn protect_segments(
+        &self,
+        indices: &[usize],
+        protection: Protection,
+        quiet: &Quiet,
+    ) -> Result<()> {
         match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
-                Ok(lock(mapping).protect_segments(indices, protection)?)
+                Ok(lock(mapping).protect_segments(indices, protection, quiet)?)
             }
             _ => Err(Error::Invariant(
                 "in-place segment protection requires a dual-segmented storage".into(),
@@ -397,15 +404,17 @@ impl Storage {
     /// captured graph's and a weight tensor's among them, stays what it is. `source` keeps its
     /// own mapping until its owner drops it.
     ///
-    /// The caller has retired every device read of this storage. A failure after the driver
-    /// unmapped the allocation this storage held leaves the address unusable, and the caller
-    /// retires the rank.
+    /// `quiet` states that the device ran every use it was given, which the region permission
+    /// map requires before it grants the replacement. A failure after the driver unmapped the
+    /// allocation this storage held leaves the address unusable, and the caller retires the
+    /// rank.
     ///
     /// # Errors
     ///
     /// [`Error::State`] unless both storages are mappings of retained device allocations, and
-    /// two different ones; the driver's refusal.
-    pub(crate) fn rebind(&self, source: &Self) -> Result<()> {
+    /// two different ones; the permission map's refusal, before anything changed; the driver's
+    /// refusal.
+    pub(crate) fn rebind(&self, source: &Self, quiet: &Quiet) -> Result<()> {
         let (Kind::Mapped(target), Kind::Mapped(replacement)) = (&self.kind, &source.kind) else {
             return Err(Error::State(
                 "only a retained device mapping takes another retained allocation",
@@ -417,7 +426,7 @@ impl Storage {
             ));
         }
 
-        lock(target).remap_from(&lock(replacement), Protection::ReadOnly)?;
+        lock(target).remap_from(&lock(replacement), Protection::ReadOnly, quiet)?;
         Ok(())
     }
 

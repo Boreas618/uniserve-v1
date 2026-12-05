@@ -164,11 +164,11 @@ fn a_suspended_pool_is_restored_at_the_same_addresses_with_its_bytes() {
         .wait()
         .unwrap();
 
-    pool.suspend().unwrap();
+    pool.suspend(&platform::quiesce(device).unwrap()).unwrap();
     assert_eq!(pool.mapped(), 0);
     assert_eq!(reserved(&client, device), 0);
 
-    pool.restore().unwrap();
+    pool.restore(&platform::quiesce(device).unwrap()).unwrap();
     assert_eq!(pool.region(RunnerId(0)).unwrap().range(), region.range());
     assert_eq!(pool.mapped(), mapped);
     assert_eq!(reserved(&client, device), mapped);

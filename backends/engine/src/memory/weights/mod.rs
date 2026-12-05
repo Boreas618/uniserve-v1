@@ -88,7 +88,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nn::{RetainedWeights, Shape, Tensor, WeightKey};
-use platform::{DeviceId, HandleType, Protection, Stream};
+use platform::{DeviceId, HandleType, Protection, Quiet, Stream};
 use storage::protocol::Sharing;
 use storage::{Key, Location, Mode, StorageRecord, TensorRecord};
 
@@ -971,16 +971,17 @@ impl WeightStore {
     /// without this rank saying anything, and the mapping stays read-only throughout: no
     /// process writes a published weight.
     ///
-    /// The caller has retired every device read of the weights replaced. Returns how many
-    /// weights moved.
+    /// `quiet` states that the device ran every use it was given (`platform::quiesce`), which
+    /// the region permission map requires before it grants each replacement; the caller issues
+    /// no read of the weights until this returns. Returns how many weights moved.
     ///
     /// # Errors
     ///
     /// When the rank maps no weight under a key of a pair, or a replacement does not lie as
-    /// the weight it replaces does: nothing moved, and the rank serves on. A driver failure
-    /// while the weights move leaves the rank with weights of two orders, and the caller
-    /// retires the rank.
-    pub fn rebind(&self, pairs: &[(WeightKey, WeightKey)]) -> Result<usize> {
+    /// the weight it replaces does: nothing moved, and the rank serves on. A refusal of the
+    /// permission map or the driver while the weights move leaves the rank with weights of two
+    /// orders, and the caller retires the rank.
+    pub fn rebind(&self, pairs: &[(WeightKey, WeightKey)], quiet: &Quiet) -> Result<usize> {
         let mut state = lock(&self.state);
 
         // Every pair is checked before any mapping changes, so a refusal changes nothing.
@@ -1029,7 +1030,7 @@ impl WeightStore {
                      it moved"
                 )));
             };
-            target.storage.rebind(&source.storage)?;
+            target.storage.rebind(&source.storage, quiet)?;
 
             // The mapping the replacement was published through ends with `source`: its
             // address is one nothing reads, and the allocation lives on behind the serving

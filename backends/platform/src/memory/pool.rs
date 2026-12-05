@@ -32,8 +32,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::vmm::{HandleType, OwnedAllocationHandle, Protection, ShareableHandle};
 use crate::driver::{in_context, reserve_addresses};
+use crate::regions::Region;
 use crate::sys::cuda as sys;
-use crate::{DeviceId, Error, PinnedBuffer, PrimaryContext, Result, Stream, reclaim};
+use crate::{
+    DeviceId, Drained, Error, PinnedBuffer, PrimaryContext, Quiet, Result, Stream, reclaim,
+};
 
 pub(super) const POOLS: usize = 3;
 
@@ -208,6 +211,12 @@ struct Chunk {
     /// the next holder.
     protection: Protection,
     free: bool,
+    /// Whether its holder gave it back ([`VirtualPool::retire`]): it is unmapped once no lease
+    /// of it is held, and a suspension leaves it mapped, since a lease of it may still be held.
+    retired: bool,
+    /// The chunk's region in the process's permission map, asked before every unmap and remap
+    /// of its addresses (`crate::regions`).
+    region: Region,
 }
 
 /// The pool's kind and the budget every new mapping is reserved against before
@@ -353,14 +362,22 @@ impl VirtualPool {
             .sum()
     }
 
-    /// Reserves the pool's current total, after its storage changed. The storage
-    /// exists or is gone already, so a refusal cannot undo the change; the
-    /// caller reports the failure of the operation that made it.
-    fn reserve_total(&self) {
-        if let Some(quota) = &self.quota {
-            let _ = quota
-                .budget
-                .reserve(self.device, quota.kind, self.mapped_bytes() as u64);
+    /// Restates the pool's current total to its budget, after its storage was unmapped. The
+    /// storage is gone already, so a refusal cannot undo the unmap; the budget then keeps
+    /// counting more than the pool maps, and the caller reports the refusal as the failure of
+    /// the operation.
+    ///
+    /// # Errors
+    ///
+    /// The budget's refusal.
+    fn reserve_total(&self) -> Result<()> {
+        match &self.quota {
+            Some(quota) => {
+                quota
+                    .budget
+                    .reserve(self.device, quota.kind, self.mapped_bytes() as u64)
+            }
+            None => Ok(()),
         }
     }
 
@@ -401,7 +418,15 @@ impl VirtualPool {
             )));
         }
         let offset = self.used as u64;
-        let handle = self.map_chunk(offset, bytes)?.commit();
+        let region = Region::map(self.device, self.address + offset, bytes)?;
+        let handle = match self.map_chunk(offset, bytes) {
+            Ok(mapped) => mapped.commit(),
+            Err(error) => {
+                // Nothing was mapped there and nothing leased it: the region goes at once.
+                let _ = region.release_owned();
+                return Err(error);
+            }
+        };
         self.used += bytes;
         let block = Arc::new(Block::new(
             handle,
@@ -416,6 +441,8 @@ impl VirtualPool {
             saved: None,
             protection: Protection::ReadWrite,
             free: false,
+            retired: false,
+            region,
         });
         Ok((self.address + offset, block))
     }
@@ -474,12 +501,26 @@ impl VirtualPool {
         let mut given = Vec::with_capacity(parts);
         for _ in 0..parts {
             let offset = self.used as u64;
-            let mapped = self.map_chunk(offset, bytes).map(MappedChunk::commit);
-            let handle = match mapped {
-                Ok(handle) => handle,
+            let mapped =
+                Region::map(self.device, self.address + offset, bytes).and_then(|region| {
+                    match self.map_chunk(offset, bytes) {
+                        Ok(mapped) => Ok((region, mapped.commit())),
+                        Err(error) => {
+                            // Nothing was mapped there and nothing leased it.
+                            let _ = region.release_owned();
+                            Err(error)
+                        }
+                    }
+                });
+            let (region, handle) = match mapped {
+                Ok(mapped) => mapped,
                 Err(error) => {
+                    // The parts mapped before were never given out, so none is leased; a part
+                    // the map or the driver refuses to unmap stays mapped and held by the pool.
                     for (address, _) in given {
-                        let _ = self.release(address);
+                        let _ = self
+                            .retire(address)
+                            .and_then(|()| self.release(address, Drained::of_unlent()));
                     }
                     return Err(error);
                 }
@@ -498,23 +539,47 @@ impl VirtualPool {
                 saved: None,
                 protection: Protection::ReadWrite,
                 free: false,
+                retired: false,
+                region,
             });
             given.push((self.address + offset, block));
         }
         Ok(given)
     }
 
-    /// Gives the storage of the block at `address` back to the driver for good: it is unmapped
-    /// and released, the pool's reserved total drops by it, and the pool never gives its
-    /// addresses out again, unless they end what it gave out. A block given out before is no
-    /// storage afterwards, so its holder makes no use of it. An address the pool did not give
-    /// out is ignored.
+    /// Retires the block at `address`, which its holder gives back: the pool gives it out no
+    /// more, and unmaps it once no lease of it is held ([`Self::release`]). An address the pool
+    /// did not give out is ignored.
     ///
     /// # Errors
     ///
-    /// Fails when the pool is suspended, and when the driver refuses the unmap or the release;
-    /// the block is then as it was.
-    pub(crate) fn release(&mut self, address: u64) -> Result<()> {
+    /// The permission map's refusal of a block retired already.
+    pub(crate) fn retire(&mut self, address: u64) -> Result<()> {
+        let Some(chunk) = self
+            .chunks
+            .iter_mut()
+            .find(|chunk| self.address + chunk.offset == address)
+        else {
+            return Ok(());
+        };
+        chunk.region.retire()?;
+        chunk.retired = true;
+        Ok(())
+    }
+
+    /// Gives the storage of the retired block at `address`, of which `drained` states no lease
+    /// is held, back to the driver for good: the permission map grants the unmap first, then it
+    /// is unmapped and released, the pool's reserved total drops by it, and the pool never gives
+    /// its addresses out again, unless they end what it gave out. An address the pool did not
+    /// give out is ignored.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the pool is suspended, when the permission map refuses the unmap (a block not
+    /// retired), and when the driver refuses the unmap; the block is then as it was, mapped. A
+    /// refused release of the driver's handle or a refused restatement of the budget is
+    /// returned once the block was unmapped.
+    pub(crate) fn release(&mut self, address: u64, drained: Drained) -> Result<()> {
         if self.suspended {
             return Err(Error::invalid(
                 "a suspended pool's blocks are released with the pool",
@@ -528,8 +593,25 @@ impl VirtualPool {
             return Ok(());
         };
 
-        self.release_chunk(index)?;
         let chunk = self.chunks.remove(index);
+        if let Err((region, error)) = chunk.region.unmap(drained) {
+            self.chunks.insert(index, Chunk { region, ..chunk });
+            return Err(error);
+        }
+        let unmapped = match &chunk.block {
+            Some(block) => self.unmap_block(chunk.offset, chunk.bytes, block),
+            None => Ok(Ok(())),
+        };
+        let released = match unmapped {
+            Ok(released) => released,
+            Err(error) => {
+                // The driver kept the block mapped: the map takes its addresses back as a held
+                // region, which nothing else can hold, since they lie in this pool's reservation.
+                let region = Region::map(self.device, self.address + chunk.offset, chunk.bytes)?;
+                self.chunks.insert(index, Chunk { region, ..chunk });
+                return Err(error);
+            }
+        };
         // The addresses of a block at the end of what the pool gave out are given out again.
         if chunk.offset + chunk.bytes as u64 == self.used as u64 {
             self.used = self
@@ -539,7 +621,7 @@ impl VirtualPool {
                 .max()
                 .unwrap_or(0);
         }
-        Ok(())
+        released
     }
 
     /// Changes what the pool's device and its peers may do with the block at
@@ -651,10 +733,12 @@ impl VirtualPool {
     }
 
     /// Copies every chunk's contents to page-locked host storage and releases
-    /// its physical storage, keeping the reservation and every address. The
-    /// caller has drained all work that reads or writes the pool and starts
-    /// none until [`Self::restore`]. Suspending a suspended pool does
-    /// nothing.
+    /// its physical storage, keeping the reservation and every address. `quiet`
+    /// states that the device ran all work it was given, which the permission map
+    /// requires before it grants each chunk's suspension; the caller starts no work
+    /// that reads or writes the pool until [`Self::restore`]. A retired chunk
+    /// stays mapped, since a lease of it may still be held. Suspending a suspended
+    /// pool does nothing.
     ///
     /// A caller that exported a chunk with `Buffer::export` drains whoever
     /// imported it first: the importer holds its own reference to the storage
@@ -664,9 +748,10 @@ impl VirtualPool {
     ///
     /// # Errors
     ///
-    /// Fails when a copy or an unmap fails; the chunks suspended before the
-    /// failure stay suspended and are restored by [`Self::restore`].
-    pub fn suspend(&mut self) -> Result<()> {
+    /// Fails when a copy, the permission map or an unmap refuses; the chunks
+    /// suspended before the failure stay suspended and are restored by
+    /// [`Self::restore`].
+    pub fn suspend(&mut self, quiet: &Quiet) -> Result<()> {
         if self.suspended {
             return Ok(());
         }
@@ -675,7 +760,7 @@ impl VirtualPool {
             let Some(block) = self.chunks[index].block.clone() else {
                 continue;
             };
-            if !block.is_mapped() {
+            if !block.is_mapped() || self.chunks[index].retired {
                 continue;
             }
             let bytes = self.chunks[index].bytes;
@@ -692,12 +777,20 @@ impl VirtualPool {
                 )
             })?;
             stream.synchronize()?;
+            self.chunks[index].region.suspend(quiet)?;
+            // The trace holds a block as its holder's from its allocation until it is freed.
+            if !self.chunks[index].free {
+                crate::trace::remap(crate::trace::Range::Address(address));
+            }
             // The block stays with the chunk: a buffer given out before the suspension still
             // holds it, and its address and contents are what the restore brings back. Only its
             // handle goes. Retain `saved` whenever unmapping succeeded so a subsequent restore
             // can still recover the contents even if `cuMemRelease` reported an error.
             let released = self.release_chunk(index);
-            if !block.is_mapped() {
+            if block.is_mapped() {
+                // The driver kept the storage mapped: the region is mapped again, as it is.
+                self.chunks[index].region.restore()?;
+            } else {
                 self.chunks[index].saved = Some(saved);
             }
             released?;
@@ -707,7 +800,9 @@ impl VirtualPool {
     }
 
     /// Maps new physical storage at every chunk's address and copies its saved
-    /// contents back. Restoring a pool that is not suspended does nothing.
+    /// contents back; once every chunk is back, the permission map takes each
+    /// chunk's region as mapped again. Restoring a pool that is not suspended does
+    /// nothing.
     ///
     /// # Errors
     ///
@@ -792,7 +887,15 @@ impl VirtualPool {
                 for chunk in &mut self.chunks {
                     chunk.saved = None;
                 }
-                Ok(())
+                let mut restored = Ok(());
+                for index in mapped {
+                    if !self.chunks[index].free {
+                        let address = self.address + self.chunks[index].offset;
+                        crate::trace::remap(crate::trace::Range::Address(address));
+                    }
+                    restored = restored.and(self.chunks[index].region.restore());
+                }
+                restored
             }
             Some(error) => {
                 // A half-restored pool would reserve part of its storage, which a
@@ -812,11 +915,21 @@ impl VirtualPool {
         let Some(block) = self.chunks[index].block.clone() else {
             return Ok(());
         };
+        let (offset, bytes) = (self.chunks[index].offset, self.chunks[index].bytes);
+        self.unmap_block(offset, bytes, &block)?
+    }
+
+    /// Unmaps and releases the storage of `block`, mapped at `offset` for `bytes`, once the
+    /// permission map granted it, and restates the pool's total to its budget.
+    ///
+    /// Returns the outer error when the driver refused the unmap, the block then being mapped
+    /// as it was; and once it was unmapped, the inner result of the handle's release and the
+    /// budget's restatement.
+    fn unmap_block(&self, offset: u64, bytes: usize, block: &Block) -> Result<Result<()>> {
         if !block.is_mapped() {
-            return Ok(());
+            return Ok(Ok(()));
         }
-        let address = self.address + self.chunks[index].offset;
-        let bytes = self.chunks[index].bytes;
+        let address = self.address + offset;
         let raw = block.raw();
         let (unmapped, released) = in_context(self.context.raw(), |driver| {
             let unmapped = driver.check(
@@ -839,8 +952,8 @@ impl VirtualPool {
         // Always clear the block's mapped state and update the budget once `cuMemUnmap`
         // succeeded, even if `cuMemRelease` failed, so `Drop` never double-unmaps it.
         block.unmap();
-        self.reserve_total();
-        released
+        let restated = self.reserve_total();
+        Ok(released.and(restated))
     }
 }
 
@@ -885,7 +998,10 @@ impl Drop for MappedChunk<'_> {
         }
         drop(self.handle.take());
         if self.quota_reserved {
-            self.pool.reserve_total();
+            // The guard drops on the path of the failure it returns. A budget that refuses the
+            // lower total keeps counting the storage that was never mapped: it over-counts, and
+            // nothing is released early.
+            let _ = self.pool.reserve_total();
         }
     }
 }
@@ -902,25 +1018,25 @@ impl Drop for VirtualPool {
             .as_ref()
             .map(|quota| (quota.kind, Arc::clone(&quota.budget)));
         let (address, reserved) = (self.address, self.reserved);
-        // The memory trace states every block the pool gave out unmapped when the pool drops.
-        for chunk in &self.chunks {
+        // Every lease of a block holds a share of the pool's owner (`Lender::keeping`), so the
+        // pool drops only once no lease of any block is held: each block's region is retired and
+        // unmapped as a dropped owner's. A block the permission map refuses stays mapped, and so
+        // does the reservation that holds it: a refusal leaks the storage, never unmaps it early.
+        let mut mapped: Vec<(u64, usize, u64)> = Vec::new();
+        let mut kept = 0;
+        for chunk in std::mem::take(&mut self.chunks) {
             let block = crate::trace::Range::Address(address + chunk.offset);
+            if chunk.region.release_owned().is_err() {
+                kept += 1;
+                continue;
+            }
+            // The memory trace states every block the pool gave out unmapped when the pool drops.
             crate::trace::release(block);
             crate::trace::unmap_dropped(block);
+            if let Some(storage) = chunk.block.as_ref().filter(|storage| storage.is_mapped()) {
+                mapped.push((address + chunk.offset, chunk.bytes, storage.raw()));
+            }
         }
-        let mapped: Vec<(u64, usize, u64)> = self
-            .chunks
-            .iter()
-            .filter_map(|chunk| {
-                chunk.block.as_ref().and_then(|block| {
-                    block
-                        .is_mapped()
-                        .then(|| (address + chunk.offset, chunk.bytes, block.raw()))
-                })
-            })
-            .collect();
-        // The owner destroyed every graph that addresses the pool and
-        // drained the streams they ran on.
         reclaim::defer(move || {
             if reclaim::discarding() {
                 return Ok(());
@@ -928,24 +1044,30 @@ impl Drop for VirtualPool {
             let result = in_context(context.raw(), |driver| {
                 let mut result = Ok(());
                 for (chunk, bytes, handle) in mapped {
-                    // SAFETY: each chunk was mapped by this pool.
+                    // SAFETY: each chunk was mapped by this pool, and the permission map granted
+                    // its unmap.
                     let status = unsafe { (driver.mem_unmap)(chunk, bytes) };
                     result = result.and(driver.check(status, "cuMemUnmap"));
                     // SAFETY: each handle is this pool's reference.
                     let status = unsafe { (driver.mem_release)(handle) };
                     result = result.and(driver.check(status, "cuMemRelease"));
                 }
-                // SAFETY: the range was reserved by this pool.
+                if kept > 0 {
+                    return result.and(Err(Error::invalid(format!(
+                        "{kept} blocks of a dropped pool on {device} stay mapped: the region \
+                         permission map refused their unmap"
+                    ))));
+                }
+                // SAFETY: the range was reserved by this pool, and no block is mapped in it.
                 let status = unsafe { (driver.mem_address_free)(address, reserved) };
                 result.and(driver.check(status, "cuMemAddressFree"))
             });
-            // The pool's storage is gone, so the device's budget stops counting
-            // it. Releasing the last of a deployment's pools may outlive its
-            // quota client, hence best effort.
-            if let Some((kind, budget)) = release {
-                let _ = budget.reserve(device, kind, 0);
-            }
-            result
+            // The pool's storage is gone, so the device's budget stops counting it.
+            let restated = match release {
+                Some((kind, budget)) => budget.reserve(device, kind, 0),
+                None => Ok(()),
+            };
+            result.and(restated)
         });
     }
 }

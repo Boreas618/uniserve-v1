@@ -8,9 +8,10 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
 use crate::driver::{Driver, driver, in_context, reserve_addresses};
+use crate::regions::Region;
 use crate::sys::cuda as sys;
 use crate::{
-    DeviceGuard, DeviceId, DevicePtr, DeviceRange, Error, Lease, PrimaryContext, Result,
+    DeviceGuard, DeviceId, DevicePtr, DeviceRange, Error, Lease, PrimaryContext, Quiet, Result,
     WriteLease, lock, reclaim,
 };
 
@@ -347,9 +348,16 @@ pub(super) fn import_descriptor(descriptor: BorrowedFd<'_>) -> Result<OwnedAlloc
 /// A reserved virtual address range, the segments mapped into it and the
 /// physical allocation references that back them.
 ///
+/// The reservation is one region of the process's permission map from
+/// [`VirtualRange::reserve`] on: the range's owner drops it only once no lease
+/// of it is held (every lease shares its owner), so the drop retires and unmaps
+/// the region, and a replacement of its backing ([`VirtualRange::remap_from`])
+/// is granted only while the device is quiet.
+///
 /// Dropping the range (including a partially built one) queues teardown to
-/// the reclaimer: unmap each segment, free the address range, release each
-/// handle. Teardown issues no synchronization; see [`crate::reclaim`].
+/// the reclaimer once the map granted it: unmap each segment, free the address
+/// range, release each handle. A refused unmap leaves everything mapped.
+/// Teardown issues no synchronization; see [`crate::reclaim`].
 pub(crate) struct VirtualRange {
     context: PrimaryContext,
     address: u64,
@@ -364,6 +372,8 @@ pub(crate) struct VirtualRange {
     /// reclaimer closure immediately after `cuMemRelease` completes so `Item::Private`
     /// lowers only once physical HBM has returned to the driver.
     private_reservations: Vec<crate::private::PrivateReservation>,
+    /// The reservation's region in the permission map, from [`Self::reserve`] on.
+    region: Option<Region>,
 }
 
 impl VirtualRange {
@@ -377,6 +387,7 @@ impl VirtualRange {
             handles: Vec::new(),
             created_bytes: 0,
             private_reservations: Vec::new(),
+            region: None,
         }
     }
 
@@ -430,10 +441,45 @@ impl VirtualRange {
         self.private_reservations.push(reservation);
     }
 
-    pub(crate) fn reserve(&mut self, bytes: usize, alignment: usize) -> Result<()> {
+    /// Reserves `bytes` of addresses, aligned to `alignment`, without registering the whole
+    /// reservation as a single permission-map region (for owners like [`DualMapping`] that
+    /// register and authorize each segment's region individually).
+    pub(crate) fn reserve_untracked(&mut self, bytes: usize, alignment: usize) -> Result<()> {
         let address = reserve_addresses(driver()?, bytes, alignment)?;
         self.address = address;
         self.reserved = bytes;
+        Ok(())
+    }
+
+    /// Disarms teardown on drop so a reservation whose segment unmap was refused by the
+    /// permission map stays mapped (leaking rather than freeing live addresses).
+    pub(crate) fn disarm(&mut self) {
+        self.address = 0;
+        self.reserved = 0;
+        self.mapped.clear();
+        self.handles.clear();
+        self.created_bytes = 0;
+        let reservations = std::mem::take(&mut self.private_reservations);
+        if !reservations.is_empty() {
+            reclaim::quarantine(reservations);
+        }
+        let _ = self.region.take();
+    }
+
+    /// Reserves `bytes` of addresses, aligned to `alignment`, and takes them as one region of
+    /// the device's permission map, which every later unmap and remap of the range asks.
+    ///
+    /// # Errors
+    ///
+    /// The driver's refusal; the permission map's refusal of addresses a held region covers,
+    /// the reservation then being freed again by the range's drop.
+    pub(crate) fn reserve(&mut self, bytes: usize, alignment: usize) -> Result<()> {
+        self.reserve_untracked(bytes, alignment)?;
+        self.region = Some(Region::map(
+            self.context.device(),
+            self.address,
+            self.reserved,
+        )?);
         Ok(())
     }
 
@@ -464,8 +510,34 @@ impl VirtualRange {
 
     /// Replaces every mapped segment in this range with new references retained from `source`
     /// (whose base address is `source_base`), preserving this range's virtual address and granting
-    /// `protection` to `access`. Runs with the range's context current.
+    /// `protection` to `access`, once the permission map granted the replacement under `quiet`.
+    /// Runs with the range's context current.
+    ///
+    /// # Errors
+    ///
+    /// The permission map's refusal (a quiet of another device, a range not mapped or retired),
+    /// before anything changed; the driver's refusal, which after an unmap leaves the range
+    /// unusable.
     pub(crate) fn remap_from(
+        &mut self,
+        source: &Self,
+        source_base: u64,
+        access: &[DeviceId],
+        protection: Protection,
+        quiet: &Quiet,
+    ) -> Result<()> {
+        let region = self.region.take().ok_or_else(|| {
+            Error::invalid("a range that reserves no addresses has nothing to remap")
+        })?;
+        let replaced = region.rebind(quiet, || {
+            self.replace(source, source_base, access, protection)
+        });
+        self.region = Some(region);
+        replaced
+    }
+
+    /// [`Self::remap_from`]'s driver calls, once the permission map granted them.
+    fn replace(
         &mut self,
         source: &Self,
         source_base: u64,
@@ -629,6 +701,17 @@ impl Drop for VirtualRange {
             && private_reservations.is_empty())
             || reclaim::discarding()
         {
+            return;
+        }
+        // The owner's last share dropped, so no lease of the range is held: the permission map
+        // grants its unmap. A refused one leaves the range mapped and its handles held, leaking
+        // them rather than unmapping memory a use may still address.
+        if let Some(region) = self.region.take()
+            && region.release_owned().is_err()
+        {
+            if !private_reservations.is_empty() {
+                reclaim::quarantine(private_reservations);
+            }
             return;
         }
         reclaim::defer(move || {
@@ -1741,6 +1824,12 @@ struct DualSegment {
     /// Pre-booked private-ledger reservation for locally created segments (`create_segment_local`,
     /// `create_segment_within`), dropped only after `cuMemRelease` completes.
     reservation: Option<crate::private::PrivateReservation>,
+    /// Permission-map region for this segment's kernel-facing VA (present for `Guard` segments
+    /// from reservation, and for mappable segments while mapped).
+    kernel_region: Option<Region>,
+    /// Permission-map region for this segment's base-private writable alias (present for mapped
+    /// [`SegmentKind::DualReadOnly`] segments).
+    rw_region: Option<Region>,
 }
 
 /// Pure span resolver translating `[kernel_offset, kernel_offset + bytes)` into an `rw_range`
@@ -1910,22 +1999,41 @@ impl DualMapping {
         let _guard = context.enter()?;
 
         let mut kernel_range = VirtualRange::new(context.clone());
-        kernel_range.reserve(kernel_bytes, granularity)?;
+        kernel_range.reserve_untracked(kernel_bytes, granularity)?;
         let kernel_address = kernel_range.address();
 
         let (rw_range, rw_address) = match rw_bytes {
             Some(bytes) => {
                 let mut range = VirtualRange::new(context);
-                range.reserve(bytes, granularity)?;
+                range.reserve_untracked(bytes, granularity)?;
                 let addr = range.address();
                 (Some(range), Some(addr))
             }
             None => (None, None),
         };
 
-        let segments = plans
-            .into_iter()
-            .map(|plan| DualSegment {
+        let mut segments: Vec<DualSegment> = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let kernel_region = if plan.kind == SegmentKind::Guard {
+                match Region::map(
+                    device,
+                    kernel_address + plan.kernel_offset as u64,
+                    plan.reserved,
+                ) {
+                    Ok(region) => Some(region),
+                    Err(error) => {
+                        for seg in segments {
+                            if let Some(region) = seg.kernel_region {
+                                let _ = region.release_owned();
+                            }
+                        }
+                        return Err(error);
+                    }
+                }
+            } else {
+                None
+            };
+            segments.push(DualSegment {
                 kernel_offset: plan.kernel_offset,
                 rw_offset: plan.rw_offset,
                 reserved: plan.reserved,
@@ -1937,8 +2045,10 @@ impl DualMapping {
                 },
                 backing: None,
                 reservation: None,
-            })
-            .collect();
+                kernel_region,
+                rw_region: None,
+            });
+        }
 
         Ok(Self {
             device,
@@ -2225,6 +2335,12 @@ impl DualMapping {
             return Ok(());
         }
         placed.sort_by_key(|&(_, kernel_offset, ..)| kernel_offset);
+        if let Some(dup) = placed.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            return Err(Error::invalid(format!(
+                "duplicate segment index {} in import_segments",
+                dup[0].0
+            )));
+        }
 
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
@@ -2249,22 +2365,50 @@ impl DualMapping {
             };
             let raw = owned.raw();
             let kernel_addr = self.kernel_address + kernel_offset as u64;
+            let rw_target = if kind == SegmentKind::DualReadOnly {
+                let rw_base = self.rw_address.ok_or_else(|| {
+                    Error::invalid("DualReadOnly segment missing base-private rw reservation")
+                })?;
+                let rw_off = rw_offset
+                    .ok_or_else(|| Error::invalid("DualReadOnly segment missing rw offset"))?;
+                Some((rw_off, rw_base + rw_off as u64))
+            } else {
+                None
+            };
+
+            let kernel_region = match Region::map(self.device, kernel_addr, bytes) {
+                Ok(region) => region,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            };
+            let rw_region = match rw_target {
+                Some((_, rw_addr)) => match Region::map(self.device, rw_addr, bytes) {
+                    Ok(region) => Some(region),
+                    Err(error) => {
+                        let _ = kernel_region.release_owned();
+                        result = Err(error);
+                        break;
+                    }
+                },
+                None => None,
+            };
+
             let map_kernel = driver.check(
                 // SAFETY: `kernel_addr` lies inside `kernel_range`, unmapped, for `bytes`.
                 unsafe { (driver.mem_map)(kernel_addr, bytes, 0, raw, 0) },
                 "cuMemMap",
             );
             if let Err(error) = map_kernel {
+                if let Some(region) = rw_region {
+                    let _ = region.release_owned();
+                }
+                let _ = kernel_region.release_owned();
                 result = Err(error);
                 break;
             }
-            if kind == SegmentKind::DualReadOnly {
-                let rw_base = self.rw_address.ok_or_else(|| {
-                    Error::invalid("DualReadOnly segment missing base-private rw reservation")
-                })?;
-                let rw_off = rw_offset
-                    .ok_or_else(|| Error::invalid("DualReadOnly segment missing rw offset"))?;
-                let rw_addr = rw_base + rw_off as u64;
+            if let Some((rw_off, rw_addr)) = rw_target {
                 let map_rw = driver.check(
                     // SAFETY: `rw_addr` lies inside `rw_range`, unmapped, backed by the same handle.
                     unsafe { (driver.mem_map)(rw_addr, bytes, 0, raw, 0) },
@@ -2273,6 +2417,10 @@ impl DualMapping {
                 if let Err(error) = map_rw {
                     // SAFETY: unwind the kernel mapping we just made before dropping `owned`.
                     let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+                    if let Some(region) = rw_region {
+                        let _ = region.release_owned();
+                    }
+                    let _ = kernel_region.release_owned();
                     result = Err(error);
                     break;
                 }
@@ -2282,6 +2430,8 @@ impl DualMapping {
             let seg = &mut self.segments[index];
             seg.mapped = bytes;
             seg.backing = Some(SegmentBacking::Owned(Arc::new(owned)));
+            seg.kernel_region = Some(kernel_region);
+            seg.rw_region = rw_region;
             crate::trace::map(crate::trace::Range::Address(kernel_addr));
             kernel_mapped.push((kernel_offset, bytes, protection));
         }
@@ -2358,22 +2508,46 @@ impl DualMapping {
         let driver = driver()?;
 
         let mut to_release = Vec::with_capacity(indices.len());
+        let mut result = Ok(());
         for &index in indices {
             let seg = &mut self.segments[index];
-            let Some(backing) = seg.backing.take() else {
+            if seg.backing.is_none() {
                 continue;
-            };
+            }
+            // Ask the permission map before unmapping either alias; a refused segment stays
+            // mapped with its backing held rather than freeing live memory early.
             let kernel_addr = self.kernel_address + seg.kernel_offset as u64;
             let rw_addr = seg
                 .rw_offset
                 .and_then(|off| self.rw_address.map(|base| base + off as u64));
             let mapped = seg.mapped;
+
+            if let Some(region) = seg.rw_region.take()
+                && let Err((region, error)) = region.release_owned()
+            {
+                seg.rw_region = Some(region);
+                result = result.and(Err(error));
+                continue;
+            }
+            if let Some(region) = seg.kernel_region.take()
+                && let Err((region, error)) = region.release_owned()
+            {
+                seg.kernel_region = Some(region);
+                if let Some(rw_addr) = rw_addr {
+                    seg.rw_region = Region::map(self.device, rw_addr, mapped).ok();
+                }
+                result = result.and(Err(error));
+                continue;
+            }
+
+            let Some(backing) = seg.backing.take() else {
+                continue;
+            };
             seg.mapped = seg.reserved;
             let reservation = seg.reservation.take();
             to_release.push((kernel_addr, rw_addr, mapped, backing, reservation));
         }
 
-        let mut result = Ok(());
         for (kernel_addr, rw_addr, bytes, backing, reservation) in to_release {
             if let Some(rw_addr) = rw_addr {
                 // SAFETY: `rw_addr` was mapped by this mapping for `bytes`.
@@ -2459,16 +2633,34 @@ impl DualMapping {
 
         let (kernel_addr, rw_addr, bytes, backing, reservation) = {
             let src = &mut self.segments[from];
-            let backing = src
-                .backing
-                .take()
-                .ok_or_else(|| Error::invalid(format!("segment {from} is not mapped")))?;
-            let reservation = src.reservation.take();
+
             let kernel_addr = self.kernel_address + src.kernel_offset as u64;
             let rw_addr = src
                 .rw_offset
                 .and_then(|off| self.rw_address.map(|base| base + off as u64));
             let mapped = src.mapped;
+
+            if let Some(region) = src.rw_region.take()
+                && let Err((region, error)) = region.release_owned()
+            {
+                src.rw_region = Some(region);
+                return Err(error);
+            }
+            if let Some(region) = src.kernel_region.take()
+                && let Err((region, error)) = region.release_owned()
+            {
+                src.kernel_region = Some(region);
+                if let Some(rw_addr) = rw_addr {
+                    src.rw_region = Region::map(self.device, rw_addr, mapped).ok();
+                }
+                return Err(error);
+            }
+
+            let backing = src
+                .backing
+                .take()
+                .ok_or_else(|| Error::invalid(format!("segment {from} is not mapped")))?;
+            let reservation = src.reservation.take();
             src.mapped = src.reserved;
             (kernel_addr, rw_addr, mapped, backing, reservation)
         };
@@ -2493,23 +2685,35 @@ impl DualMapping {
     }
 
     /// Changes the kernel-facing access protection of a mapped [`SegmentKind::ReadWrite`] segment
-    /// in place (`cuMemSetAccess`), e.g. freezing a single-arena KV pool to
-    /// [`Protection::ReadOnly`] during `"trial"` mode and restoring it on commit/rollback.
+    /// in place (`cuMemSetAccess`), once the permission map authorizes the change under `quiet`
+    /// (e.g. freezing a single-arena KV pool to [`Protection::ReadOnly`] during `"trial"` mode and
+    /// restoring it on commit/rollback).
     ///
     /// Refuses [`SegmentKind::Guard`] and [`SegmentKind::DualReadOnly`] segments so a hardware
     /// read-only dual-mapped segment can never be weakened to writable on its kernel VA.
-    pub fn protect_segment(&mut self, index: usize, protection: Protection) -> Result<()> {
-        self.protect_segments(&[index], protection)
+    pub fn protect_segment(
+        &mut self,
+        index: usize,
+        protection: Protection,
+        quiet: &Quiet,
+    ) -> Result<()> {
+        self.protect_segments(&[index], protection, quiet)
     }
 
     /// Changes the kernel-facing access protection of every mapped [`SegmentKind::ReadWrite`]
-    /// segment in `indices` in one context entry, coalescing contiguous mapped runs into a single
-    /// `cuMemSetAccess` call per run so freezing/thawing a multi-GiB arena during `"trial"` mode
-    /// avoids per-segment driver overhead.
+    /// segment in `indices` in one context entry, authorized through the permission map under
+    /// `quiet` and coalescing contiguous mapped runs into a single `cuMemSetAccess` call per run
+    /// so freezing/thawing a multi-GiB arena during `"trial"` mode avoids per-segment driver
+    /// overhead.
     ///
     /// Validates every index before issuing any driver call: refuses out-of-range, unmapped,
     /// [`SegmentKind::Guard`], and [`SegmentKind::DualReadOnly`] segments.
-    pub fn protect_segments(&mut self, indices: &[usize], protection: Protection) -> Result<()> {
+    pub fn protect_segments(
+        &mut self,
+        indices: &[usize],
+        protection: Protection,
+        quiet: &Quiet,
+    ) -> Result<()> {
         let mut selected: Vec<(usize, usize, usize)> = Vec::with_capacity(indices.len());
         for &index in indices {
             let Some(seg) = self.segments.get(index) else {
@@ -2540,17 +2744,33 @@ impl DualMapping {
             }
         }
 
-        let context = PrimaryContext::retain(self.device)?;
-        let _guard = context.enter()?;
-        for (offset, bytes) in runs {
-            grant_devices(
+        let regions: Vec<&Region> = selected
+            .iter()
+            .map(|&(_, _, index)| {
+                self.segments[index].kernel_region.as_ref().ok_or_else(|| {
+                    Error::invalid(format!("mapped segment {index} lacks a permission region"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Region::rebind_many(&regions, quiet, || {
+            let context = PrimaryContext::retain(self.device)?;
+            let _guard = context.enter()?;
+            for &(offset, bytes) in &runs {
+                grant_devices(
+                    self.kernel_address + offset as u64,
+                    bytes,
+                    &self.access,
+                    protection,
+                )?;
+            }
+            Ok(())
+        })?;
+
+        for &(offset, _, index) in &selected {
+            crate::trace::remap(crate::trace::Range::Address(
                 self.kernel_address + offset as u64,
-                bytes,
-                &self.access,
-                protection,
-            )?;
-        }
-        for (_, _, index) in selected {
+            ));
             self.segments[index].kernel_protection = protection;
         }
         Ok(())
@@ -2709,8 +2929,9 @@ impl DualMapping {
     }
 
     /// Maps `backing` for `bytes` into `kernel_range` (and into `rw_range` if
-    /// [`SegmentKind::DualReadOnly`]) with `self.device`'s primary context current. Unwinds any
-    /// partial mapping on error so no ungranted VA remains mapped.
+    /// [`SegmentKind::DualReadOnly`]) with `self.device`'s primary context current, authorized
+    /// first by the permission map. Unwinds any partial mapping and region on error so no
+    /// ungranted VA remains mapped.
     fn map_segment(&mut self, index: usize, bytes: usize, backing: SegmentBacking) -> Result<()> {
         let driver = driver()?;
         let raw = backing.raw()?;
@@ -2724,31 +2945,52 @@ impl DualMapping {
             )
         };
         let kernel_addr = self.kernel_address + kernel_offset as u64;
+        let rw_addr = if kind == SegmentKind::DualReadOnly {
+            let rw_base = self.rw_address.ok_or_else(|| {
+                Error::invalid("DualReadOnly segment missing base-private rw reservation")
+            })?;
+            let rw_off = rw_offset
+                .ok_or_else(|| Error::invalid("DualReadOnly segment missing rw offset"))?;
+            Some(rw_base + rw_off as u64)
+        } else {
+            None
+        };
 
-        driver.check(
+        let kernel_region = Region::map(self.device, kernel_addr, bytes)?;
+        let rw_region = match rw_addr {
+            Some(addr) => match Region::map(self.device, addr, bytes) {
+                Ok(region) => Some(region),
+                Err(error) => {
+                    let _ = kernel_region.release_owned();
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
+
+        let unwind_regions = |k: Region, r: Option<Region>| {
+            if let Some(region) = r {
+                let _ = region.release_owned();
+            }
+            let _ = k.release_owned();
+        };
+
+        if let Err(error) = driver.check(
             // SAFETY: `kernel_addr` lies inside `kernel_range`, currently unmapped, for `bytes`.
             unsafe { (driver.mem_map)(kernel_addr, bytes, 0, raw, 0) },
             "cuMemMap",
-        )?;
+        ) {
+            unwind_regions(kernel_region, rw_region);
+            return Err(error);
+        }
         if let Err(error) = grant_devices(kernel_addr, bytes, &self.access, kernel_protection) {
             // SAFETY: unwind the fresh mapping before `backing` drops.
             let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+            unwind_regions(kernel_region, rw_region);
             return Err(error);
         }
 
-        if kind == SegmentKind::DualReadOnly {
-            let rw_base = self.rw_address.ok_or_else(|| {
-                // SAFETY: unwind kernel mapping on invariant mismatch.
-                let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
-                Error::invalid("DualReadOnly segment missing base-private rw reservation")
-            })?;
-            let rw_off = rw_offset.ok_or_else(|| {
-                // SAFETY: unwind kernel mapping on invariant mismatch.
-                let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
-                Error::invalid("DualReadOnly segment missing rw offset")
-            })?;
-            let rw_addr = rw_base + rw_off as u64;
-
+        if let Some(rw_addr) = rw_addr {
             if let Err(error) = driver.check(
                 // SAFETY: `rw_addr` lies inside `rw_range`, unmapped, backed by the same handle.
                 unsafe { (driver.mem_map)(rw_addr, bytes, 0, raw, 0) },
@@ -2756,6 +2998,7 @@ impl DualMapping {
             ) {
                 // SAFETY: unwind kernel mapping before `backing` drops.
                 let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+                unwind_regions(kernel_region, rw_region);
                 return Err(error);
             }
             if let Err(error) = grant_devices(rw_addr, bytes, &[self.device], Protection::ReadWrite)
@@ -2764,6 +3007,7 @@ impl DualMapping {
                 let _ = unsafe { (driver.mem_unmap)(rw_addr, bytes) };
                 // SAFETY: unwind the fresh `kernel_addr` mapping before `backing` drops.
                 let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+                unwind_regions(kernel_region, rw_region);
                 return Err(error);
             }
             crate::trace::map(crate::trace::Range::Address(rw_addr));
@@ -2773,20 +3017,45 @@ impl DualMapping {
         let seg = &mut self.segments[index];
         seg.mapped = bytes;
         seg.backing = Some(backing);
+        seg.kernel_region = Some(kernel_region);
+        seg.rw_region = rw_region;
         Ok(())
     }
 }
 
 impl Drop for DualMapping {
     fn drop(&mut self) {
-        // Defer all RW unmaps into `rw_range` (dropped first) and all kernel unmaps + unshared
-        // physical handles into `kernel_range` (dropped second), preserving strict FIFO unmap
-        // before release inside the reclaimer with zero per-segment closure fanout.
+        if reclaim::discarding() {
+            return;
+        }
+        // Authorize every segment's unmap through the permission map before deferring it to the
+        // reclaimer. Defer all RW unmaps into `rw_range` (dropped first) and all kernel unmaps +
+        // unshared physical handles into `kernel_range` (dropped second), preserving strict FIFO
+        // unmap before release with zero per-segment closure fanout. A refused unmap leaks the
+        // segment and its enclosing reservation rather than freeing live addresses early.
+        let mut rw_leaked = false;
+        let mut kernel_leaked = false;
+
         for seg in &mut self.segments {
+            if seg.kind == SegmentKind::Guard {
+                if let Some(region) = seg.kernel_region.take()
+                    && region.release_owned().is_err()
+                {
+                    kernel_leaked = true;
+                }
+                continue;
+            }
             let Some(backing) = seg.backing.take() else {
                 continue;
             };
-            if let (Some(rw_range), Some(rw_base), Some(rw_off)) =
+
+            let mut seg_rw_refused = false;
+            if let Some(region) = seg.rw_region.take()
+                && region.release_owned().is_err()
+            {
+                seg_rw_refused = true;
+                rw_leaked = true;
+            } else if let (Some(rw_range), Some(rw_base), Some(rw_off)) =
                 (self.rw_range.as_mut(), self.rw_address, seg.rw_offset)
             {
                 let rw_addr = rw_base + rw_off as u64;
@@ -2795,11 +3064,27 @@ impl Drop for DualMapping {
                 crate::trace::unmap_dropped(range);
                 rw_range.defer_unmap(rw_addr, seg.mapped);
             }
-            let kernel_addr = self.kernel_address + seg.kernel_offset as u64;
-            let range = crate::trace::Range::Address(kernel_addr);
-            crate::trace::release(range);
-            crate::trace::unmap_dropped(range);
-            self.kernel_range.defer_unmap(kernel_addr, seg.mapped);
+
+            let mut seg_kernel_refused = false;
+            if let Some(region) = seg.kernel_region.take()
+                && region.release_owned().is_err()
+            {
+                seg_kernel_refused = true;
+                kernel_leaked = true;
+            } else {
+                let kernel_addr = self.kernel_address + seg.kernel_offset as u64;
+                let range = crate::trace::Range::Address(kernel_addr);
+                crate::trace::release(range);
+                crate::trace::unmap_dropped(range);
+                self.kernel_range.defer_unmap(kernel_addr, seg.mapped);
+            }
+
+            if seg_rw_refused || seg_kernel_refused {
+                // Keep the physical handle and its private reservation alive for the process's
+                // life when either alias was refused unmap.
+                reclaim::quarantine((backing, seg.reservation.take()));
+                continue;
+            }
 
             match backing {
                 SegmentBacking::Owned(handle) => {
@@ -2822,6 +3107,13 @@ impl Drop for DualMapping {
             if let Some(reservation) = seg.reservation.take() {
                 self.kernel_range.defer_private_reservation(reservation);
             }
+        }
+
+        if rw_leaked && let Some(rw_range) = self.rw_range.as_mut() {
+            rw_range.disarm();
+        }
+        if kernel_leaked {
+            self.kernel_range.disarm();
         }
     }
 }
@@ -2988,6 +3280,8 @@ mod tests {
                 kernel_protection: Protection::ReadOnly,
                 backing: (p.kind != SegmentKind::Guard).then(fake_mapped).flatten(),
                 reservation: None,
+                kernel_region: None,
+                rw_region: None,
             })
             .collect();
 

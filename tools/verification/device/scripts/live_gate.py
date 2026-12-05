@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Gate a serving deployment on the device-interface checkers it runs.
 
-A deployment whose package sets `worker_config.device_check = true` runs
-the device ledger (`platform::ledger::DeviceLedger` over the verified
-`hlse_core::device::DeviceModel`) in every engine process from its first
-device operation on. Each engine reports, per checker, the operations it
+Every engine process asks the region permission map (the verified
+`hlse_core::regions::PermissionMap`, checker `permission_map`) before each
+map, unmap and remap of a directly addressed region, always. A deployment
+whose package sets `worker_config.device_check = true` also runs the device
+ledger (`platform::ledger::DeviceLedger` over the verified
+`hlse_core::device::DeviceModel`, checker `device_model`) in every engine
+process from its first device operation on. Each engine reports, per
+checker, the operations it
 checked and refused; the leader records them as the counters
 `hlse_conformance_inputs_total` and `hlse_conformance_refusals_total`
 (labels `replica`, `epoch`, `checker`) and each kept refusal as a `log`
@@ -70,6 +74,12 @@ RULES = {
         "a table entry names only a held unit; a unit is given back or "
         "grown once no entry names it and every step that read one ended",
         ("Unit", "Table", "Stamp"),
+    ),
+    "region": (
+        "a region is mapped only over addresses no held region covers, "
+        "unmapped only once retired with no lease held, and its backing "
+        "replaced or given back only while its device is quiet",
+        ("Empty", "Overlap", "State", "Device"),
     ),
 }
 
@@ -187,7 +197,7 @@ def arguments() -> argparse.Namespace:
         "--checker",
         action="append",
         help="a checker every serving replica must report, repeatable "
-        "(default: device_model)",
+        "(default: device_model and permission_map)",
     )
     parser.add_argument(
         "--wait",
@@ -200,7 +210,7 @@ def arguments() -> argparse.Namespace:
 
 def main() -> int:
     args = arguments()
-    required = args.checker or ["device_model"]
+    required = args.checker or ["device_model", "permission_map"]
 
     try:
         epochs = latest(args.admin, "hlse_replica_epoch", args.wait)

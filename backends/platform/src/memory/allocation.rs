@@ -6,10 +6,11 @@ use std::ptr::NonNull;
 
 use super::vmm::{Protection, VirtualRange, import_descriptor};
 use crate::driver::{driver, in_context};
+use crate::regions::Region;
 use crate::sys::cuda as sys;
 use crate::{
-    DeviceId, DevicePtr, DeviceRange, Error, HandleType, PrimaryContext, Result, ShareableHandle,
-    reclaim,
+    DeviceId, DevicePtr, DeviceRange, Error, HandleType, PrimaryContext, Quiet, Result,
+    ShareableHandle, reclaim,
 };
 
 /// Device storage owned by the worker.
@@ -24,8 +25,9 @@ use crate::{
 ///   allocation granularity.
 ///
 /// Dropping never calls CUDA on the dropping thread: the release is queued to
-/// the [`crate::reclaim`]er. The owner guarantees that no device work still
-/// addresses the storage when the last reference drops.
+/// the [`crate::reclaim`]er once the region permission map granted the unmap.
+/// Every lease of the storage shares its owner, so no use leased from it is
+/// held when the last reference drops.
 ///
 /// `Send + Sync` follow from the fields: the type holds only addresses,
 /// driver handles behind thread-safe owners, and no host-side views.
@@ -53,15 +55,25 @@ enum Kind {
     },
 }
 
-/// A `cuMemAlloc` allocation; freed by the reclaimer on drop.
+/// A `cuMemAlloc` allocation; freed by the reclaimer on drop, once the region permission map
+/// granted it.
 struct LinearMemory {
     context: PrimaryContext,
     address: u64,
+    /// The allocation's region in the permission map; `None` only while the allocation is made.
+    region: Option<Region>,
 }
 
 impl Drop for LinearMemory {
     fn drop(&mut self) {
         if reclaim::discarding() {
+            return;
+        }
+        // Every lease of the allocation shares its owner, so none is held once it drops. A
+        // refused unmap leaks the allocation rather than free memory a use may still address.
+        if let Some(region) = self.region.take()
+            && region.release_owned().is_err()
+        {
             return;
         }
         let (context, address) = (self.context.clone(), self.address);
@@ -96,14 +108,19 @@ impl DeviceAllocation {
             unsafe { (driver.mem_alloc)(&mut address, bytes) },
             "cuMemAlloc_v2",
         )?;
+        // The allocation is freed by its drop from here on, the region granted or not.
+        let mut storage = LinearMemory {
+            context,
+            address,
+            region: None,
+        };
+        storage.region = Some(Region::map(device, address, bytes)?);
 
         Ok(Self {
             device,
             address,
             bytes,
-            kind: Kind::Linear {
-                _storage: LinearMemory { context, address },
-            },
+            kind: Kind::Linear { _storage: storage },
         })
     }
 
@@ -472,8 +489,9 @@ impl Drop for HostRegistration {
 ///
 /// The mapping holds its own references to the physical storage, so it stays
 /// valid after the exporter or the aliased allocations release theirs.
-/// Dropping it queues unmap, address free and release to the reclaimer; the
-/// owner guarantees that no device work still reads or writes the mapping.
+/// Every lease of the mapping shares its owner, so it drops only once no lease
+/// is held: the region permission map then grants its unmap, and the unmap,
+/// address free and release are queued to the reclaimer.
 pub struct PeerMapping {
     device: DeviceId,
     address: u64,
@@ -602,8 +620,10 @@ impl PeerMapping {
     ///
     /// Both ranges must have the same device and byte extent. The destination
     /// keeps its virtual address, including pointers captured by CUDA graphs.
-    /// The caller drains all accesses before replacing it. Source mappings and
-    /// their creating allocations remain owned independently.
+    /// `quiet` states that the device ran every use it was given, which the
+    /// region permission map requires before it grants the replacement; the
+    /// caller issues no use of the mapping until this returns. Source mappings
+    /// and their creating allocations remain owned independently.
     ///
     /// A driver failure after unmapping leaves the destination unusable; its
     /// execution owner must retire it rather than resume numerical work.
@@ -611,7 +631,12 @@ impl PeerMapping {
     /// `protection` is what the destination grants afterwards: a retained
     /// weight stays read-only through the replacement, so no kernel can write
     /// the storage the Storage Server shares.
-    pub fn remap_from(&mut self, source: &Self, protection: Protection) -> Result<()> {
+    pub fn remap_from(
+        &mut self,
+        source: &Self,
+        protection: Protection,
+        quiet: &Quiet,
+    ) -> Result<()> {
         if self.device != source.device || self.bytes != source.bytes {
             return Err(Error::invalid(
                 "alias replacement requires one device and byte extent",
@@ -619,8 +644,13 @@ impl PeerMapping {
         }
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
-        self.range
-            .remap_from(&source.range, source.address, &self.access, protection)
+        self.range.remap_from(
+            &source.range,
+            source.address,
+            &self.access,
+            protection,
+            quiet,
+        )
     }
 
     /// Maps whole exportable allocations of one device contiguously, without

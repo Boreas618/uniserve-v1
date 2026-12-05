@@ -188,7 +188,11 @@ impl WeightBinding {
                 .unwrap_or_default();
 
             Box::new(move |runners: &mut [Box<dyn Runner>]| {
-                let moved = weights.rebind(&pairs)?;
+                // The worker runs this between two jobs; the observation states that the device
+                // ran every use the rank gave it, which the region permission map asks of each
+                // weight mapping it replaces.
+                let quiet = platform::quiesce(weights.device())?;
+                let moved = weights.rebind(&pairs, &quiet)?;
                 // The graphs read the weights at the addresses that were mapped again.
                 crate::profiling::storage_remapped();
 

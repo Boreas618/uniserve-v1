@@ -1702,7 +1702,12 @@ impl WeightBinding {
         self.each("suspending the graph pools", |_, rank| {
             let graphs = Arc::clone(&rank.graphs);
             Box::new(move |_: &mut [Box<dyn Runner>]| {
-                lock(&graphs).suspend()?;
+                let mut graphs = lock(&graphs);
+                // The worker runs this between two jobs; the observation states that the device
+                // ran every use the rank gave it, which the region permission map asks of each
+                // block it suspends.
+                let quiet = platform::quiesce(graphs.device())?;
+                graphs.suspend(&quiet)?;
                 crate::profiling::storage_remapped();
                 Ok(())
             })
@@ -1736,7 +1741,13 @@ impl WeightBinding {
         self.each("restoring the graph pools", |_, rank| {
             let graphs = Arc::clone(&rank.graphs);
             Box::new(move |runners: &mut [Box<dyn Runner>]| {
-                lock(&graphs).restore()?;
+                {
+                    let mut graphs = lock(&graphs);
+                    // Nothing replayed since the suspension; a refused restore suspends the pools
+                    // restored before it again under this observation.
+                    let quiet = platform::quiesce(graphs.device())?;
+                    graphs.restore(&quiet)?;
+                }
                 crate::profiling::storage_remapped();
 
                 if stale {
