@@ -171,6 +171,15 @@ impl Profiles {
         self.peak = self.peaks.values().copied().max().unwrap_or(0);
     }
 
+    /// The profiles of a runner that profiles no bucket (a media rank's, whose calls are profiled
+    /// apart: `MediaRunner::profile`), whose forwards stage `values` bytes of host values.
+    pub(crate) fn of_values(values: u64) -> Self {
+        Self {
+            input_peak: values,
+            ..Self::default()
+        }
+    }
+
     /// The bytes of the region a runner of `inputs` bytes of input tensors takes for these
     /// profiles: one alignment unit for an unaligned start, the input tensors, and the furthest
     /// byte any bucket's forward reached (`Graphs::peak`).
