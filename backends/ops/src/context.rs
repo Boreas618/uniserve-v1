@@ -1689,9 +1689,11 @@ impl Drop for CudaRecording {
                     waited = result;
                 }
             }
-            // The leases go whatever the wait reported: a device whose work failed runs none of
-            // it any longer.
-            drop(leases);
+            // The leases return only once every replay was observed ended; a failed wait leaves
+            // that unknowable, and they are quarantined for the process's life.
+            if waited.is_err() {
+                platform::reclaim::quarantine(leases);
+            }
             waited
         });
     }
