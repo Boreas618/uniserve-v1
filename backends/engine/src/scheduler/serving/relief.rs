@@ -356,7 +356,9 @@ impl Scheduler {
             }
             None => {
                 let held = self.serving.view(id.0).map_or(0, |view| view.computed);
-                self.step_lack(index, (held, top), writes)
+                // A request no step of which launched yet (`Entry::seen`) holds no live page.
+                let starts = self.cache.get(&id).is_some_and(|entry| !entry.seen);
+                self.step_lack(index, (held, top), (writes, starts))
             }
         };
         // The step's pages and the room one step of the group takes beside them, and the room
@@ -692,13 +694,20 @@ impl Scheduler {
 
     /// The pages per size a step through `top` of a request holding `held` computed positions
     /// on group `index` places: each appended context's blocks past the held ones, at least one
-    /// block, and, for a request that `writes` the cache, the checkpoint page each overwritten
-    /// context takes where the step crosses a block's end. A sliding window's context places
-    /// every block too: the step's `Grow` places each block from the held positions through
-    /// `top`, and only its `Commit` drops the blocks the window no longer reads. An upper bound:
-    /// a step that crosses no block's end places no checkpoint, and such a step is rarely
-    /// short.
-    fn step_lack(&self, index: usize, (held, top): (usize, usize), writes: bool) -> Places {
+    /// block; for a request that `writes` the cache, the checkpoint page each overwritten
+    /// context takes where the step crosses a block's end; and, for a request that `starts`
+    /// (no step of it launched yet), each overwritten context's live page, which its first
+    /// step's `Grow` places beside that checkpoint ([`overwritten_pages`]). A sliding window's
+    /// context places every block too: the step's `Grow` places each block from the held
+    /// positions through `top`, and only its `Commit` drops the blocks the window no longer
+    /// reads. An upper bound: a step that crosses no block's end places no checkpoint, and such
+    /// a step is rarely short.
+    fn step_lack(
+        &self,
+        index: usize,
+        (held, top): (usize, usize),
+        (writes, starts): (bool, bool),
+    ) -> Places {
         let block = self.block_size.max(1);
         let lacking = top.div_ceil(block).saturating_sub(held / block).max(1);
         let mut lack = Places::default();
@@ -707,7 +716,7 @@ impl Scheduler {
                 continue;
             };
             let blocks = if self.overwritten.contains(&class) {
-                usize::from(writes)
+                usize::from(writes) + usize::from(starts)
             } else {
                 lacking
             };
@@ -756,26 +765,24 @@ impl Scheduler {
     }
 
     /// The pages of one overwritten class the next `steps` steps of group `index` may place: per
-    /// request that may join them (as [`Scheduler::steps_bounds`] counts them), the block ends
-    /// its positions over the steps cross, each a checkpoint, and its live page when it has none
-    /// yet (one waiting or preempted, or admitted with no step launched); at most one a step per
-    /// request, and the step's calls a step in all.
+    /// request that may join them (as [`Scheduler::steps_bounds`] counts them), the checkpoints
+    /// and the live page [`overwritten_pages`] counts, the live page when it has none yet (one
+    /// waiting or preempted, or admitted with no step launched); in all, at most the steps'
+    /// calls of each.
     fn steps_checkpoints(&self, index: usize, steps: usize) -> usize {
         let block = self.block_size.max(1);
         let chunk = usize::try_from(self.budget.chunk).unwrap_or(usize::MAX);
         let width = 1 + self.config.draft_tokens;
         let prefill = chunk.saturating_mul(steps);
         let decode = width.saturating_mul(steps);
-        // The pages a request from `computed` of `prompt` positions places: the block ends its
-        // positions cross, and its live page when it starts, at most one a step.
+        // The pages a request from `computed` of `prompt` positions places.
         let pages = |prompt: usize, computed: usize, starts: bool| {
             let through = prompt
                 .saturating_sub(computed)
                 .min(prefill)
                 .saturating_add(decode)
                 .saturating_add(computed);
-            let crossed = through / block - computed / block;
-            (crossed + usize::from(starts)).min(steps)
+            overwritten_pages((computed, through), block, steps, starts)
         };
 
         let running = self
@@ -800,8 +807,8 @@ impl Scheduler {
             .filter_map(|request| self.serving.view(request.0))
             .map(|view| pages(view.prompt, 0, true));
 
-        let placed: usize = running.chain(waiting).chain(resuming).sum();
-        placed.min(self.budget.calls.saturating_mul(steps))
+        let calls = self.budget.calls.saturating_mul(steps);
+        overwritten_total(running.chain(waiting).chain(resuming), calls)
     }
 
     /// The most positions and requests the next `steps` steps of group `index` may compute.
@@ -1261,5 +1268,73 @@ impl Scheduler {
             .sum();
 
         unreserved.saturating_add(growing)
+    }
+}
+
+/// The pages of one overwritten class a request places over `steps` steps whose positions run
+/// from `computed` through `through`, as `(checkpoints, live)`: a checkpoint where its positions
+/// cross a block's end of `block` positions, at most one a step (a `Grow` names one checkpoint
+/// per overwritten class), and its live page when it `starts`, holding none yet. The pool places
+/// the live page and the checkpoint a `Grow`'s reach names in the same step
+/// (`buffer_pool::pages::overwritten`), so a first step that crosses a block's end places two
+/// pages of the class.
+fn overwritten_pages(
+    (computed, through): (usize, usize),
+    block: usize,
+    steps: usize,
+    starts: bool,
+) -> (usize, usize) {
+    let block = block.max(1);
+    let crossed = (through / block).saturating_sub(computed / block);
+
+    (crossed.min(steps), usize::from(starts))
+}
+
+/// The pages of one overwritten class the requests of `pages` (each as [`overwritten_pages`]
+/// counts it) place in steps of at most `calls` calls in all: at most one checkpoint and one
+/// live page per call, since each call is one request's.
+fn overwritten_total(pages: impl IntoIterator<Item = (usize, usize)>, calls: usize) -> usize {
+    let (checkpoints, live) =
+        pages
+            .into_iter()
+            .fold((0usize, 0usize), |(checkpoints, live), (saved, started)| {
+                (
+                    checkpoints.saturating_add(saved),
+                    live.saturating_add(started),
+                )
+            });
+
+    checkpoints.min(calls).saturating_add(live.min(calls))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request's first step that crosses a block's end places its live page and the
+    /// checkpoint at that end, two pages of each overwritten class; a running request's step
+    /// places the checkpoint alone, and a first step that crosses no block's end the live page
+    /// alone.
+    #[test]
+    fn a_first_step_across_a_block_end_places_the_live_page_and_a_checkpoint() {
+        // A 66-position prompt computed whole in its first step, blocks of 64 positions.
+        assert_eq!(overwritten_pages((0, 66), 64, 1, true), (1, 1));
+        // A decode from 3518 to 3522 crosses the end at 3520.
+        assert_eq!(overwritten_pages((3518, 3522), 64, 1, false), (1, 0));
+        // A 21-position prompt crosses no block's end.
+        assert_eq!(overwritten_pages((0, 21), 64, 1, true), (0, 1));
+        // A long prompt chunk crosses many ends, one checkpoint a step.
+        assert_eq!(overwritten_pages((0, 2048), 64, 1, true), (1, 1));
+    }
+
+    /// Steps of one call each place at most one checkpoint and one live page per step: two
+    /// requests starting across block ends in one step of two calls place four pages of each
+    /// overwritten class, and in one step of one call two.
+    #[test]
+    fn a_step_places_a_checkpoint_and_a_live_page_per_call() {
+        let starting = [(1, 1), (1, 1)];
+        assert_eq!(overwritten_total(starting, 2), 4);
+        assert_eq!(overwritten_total(starting, 1), 2);
+        assert_eq!(overwritten_total([(1, 0), (0, 1), (1, 0)], 2), 3);
     }
 }
