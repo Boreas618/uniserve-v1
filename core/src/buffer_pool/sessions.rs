@@ -1046,6 +1046,447 @@ impl BufferPool {
         self.retired(region)
     }
 
+    /// Attaches a host region to an open session `client`, binding the stated classes' host tier
+    /// and per-group host parts so the session may `Store` and `Load` blocks through it without
+    /// altering steady-state sessions that already bind a different host region.
+    #[verifier::spinoff_prover]
+    pub fn attach_host(
+        &mut self,
+        client: ClientId,
+        attach: &crate::storage::HostAttachment,
+    ) -> (res: Result<(u8, u32), String>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() >= old(self).num_regions_spec(),
+    {
+        if self.sessions_find(client).is_none() {
+            let mut msg = "session ".to_owned();
+            push_u64(&mut msg, client as u64);
+            msg.push_str(" is not open");
+            return Err(msg);
+        }
+        let Some(cidx) = self.classes_find(client) else {
+            return Err("session states no classes".to_owned());
+        };
+        let region = &attach.region;
+        if !medium_eq(region.tier, Medium::Host) {
+            return Err("attached region must have host tier".to_owned());
+        }
+        if region.part_bytes == 0
+            || region.unit_bytes == 0
+            || region.unit_bytes % region.part_bytes != 0
+            || (region.unit_bytes / region.part_bytes) > u32::MAX as u64
+        {
+            return Err("attached host region states invalid unit or part bytes".to_owned());
+        }
+        let end_ok = match checked_add_u32(region.reserved, region.units) {
+            Some(e) => e <= region.limit,
+            None => false,
+        };
+        if !end_ok || region.memory.as_str().len() > 0 || region.segments.len() > 0 {
+            return Err("attached host region states invalid bounds or device fields".to_owned());
+        }
+        if attach.bindings.len() == 0 {
+            return Err("attached host region states no class binding".to_owned());
+        }
+
+        let known = self.region_number(region.name.as_str());
+        if let Some(num) = known {
+            let found = &self.regions[num as usize];
+            let space_matches = (found.space as usize) < self.spaces.len()
+                && str_eq(self.spaces[found.space as usize].as_str(), region.space.as_str());
+            let same = medium_eq(found.tier, Medium::Host)
+                && space_matches
+                && found.unit_bytes == region.unit_bytes
+                && found.part_bytes == region.part_bytes
+                && found.span().0 == region.reserved
+                && found.memory().is_none();
+            if !same {
+                let mut msg = "region ".to_owned();
+                msg.push_str(region.name.as_str());
+                msg.push_str(" is stated with another layout than before");
+                return Err(msg);
+            }
+        } else {
+            let mut reusable: usize = 0;
+            let mut rk: usize = 0;
+            while rk < self.regions.len()
+                invariant
+                    self.inv(),
+                    0 <= rk <= self.regions@.len(),
+                    reusable <= rk,
+                decreases self.regions@.len() - rk,
+            {
+                if self.regions[rk].is_closed() && self.regions[rk].units() == 0 {
+                    reusable = reusable + 1;
+                }
+                rk = rk + 1;
+            }
+            if reusable == 0 && self.regions.len() >= REGIONS {
+                let mut msg = "a deployment's buffer pool numbers at most ".to_owned();
+                push_u64(&mut msg, REGIONS as u64);
+                msg.push_str(" regions");
+                return Err(msg);
+            }
+        }
+
+        let class_count = self.classes.val_at(cidx).0.len();
+        let mut bi: usize = 0;
+        while bi < attach.bindings.len()
+            invariant
+                self.inv(),
+                cidx < self.classes.keys_spec().len(),
+                class_count == self.classes.vals_spec()[cidx as int].0@.len(),
+                0 <= bi <= attach.bindings@.len(),
+            decreases attach.bindings@.len() - bi,
+        {
+            let cls = attach.bindings[bi].0 as usize;
+            if cls >= class_count {
+                let mut msg = "class ".to_owned();
+                push_u64(&mut msg, cls as u64);
+                msg.push_str(" names no class of session");
+                return Err(msg);
+            }
+            if let Some((existing, _)) = self.classes.val_at(cidx).0[cls].host {
+                let same_target = match known {
+                    Some(num) => existing == num,
+                    None => false,
+                };
+                if !same_target {
+                    let mut msg = "class ".to_owned();
+                    push_u64(&mut msg, cls as u64);
+                    msg.push_str(" already names another host region");
+                    return Err(msg);
+                }
+            }
+            bi = bi + 1;
+        }
+
+        // Validate group part bindings and memory bit budget before mutating state.
+        let mut stated_mems: Vec<(String, Option<u32>)> = Vec::new();
+        let mut gi: usize = 0;
+        while gi < attach.parts.len()
+            invariant
+                self.inv(),
+                0 <= gi <= attach.parts@.len(),
+            decreases attach.parts@.len() - gi,
+        {
+            let (gid, ref class_parts) = attach.parts[gi];
+            if self.groups_find(client, gid).is_none() {
+                let mut msg = "group ".to_owned();
+                push_u64(&mut msg, gid.0 as u64);
+                msg.push_str(" is not open in session");
+                return Err(msg);
+            }
+            let mut cpi: usize = 0;
+            while cpi < class_parts.len()
+                invariant
+                    self.inv(),
+                    0 <= cpi <= class_parts@.len(),
+                decreases class_parts@.len() - cpi,
+            {
+                let (cls, ref plist) = class_parts[cpi];
+                if (cls as usize) >= class_count {
+                    return Err("group host part names no class of session".to_owned());
+                }
+                let mut pi: usize = 0;
+                while pi < plist.len()
+                    invariant
+                        self.inv(),
+                        0 <= pi <= plist@.len(),
+                    decreases plist@.len() - pi,
+                {
+                    let desc = (plist[pi].0.as_str().to_owned(), Some(plist[pi].1));
+                    let mut dup = false;
+                    let mut si: usize = 0;
+                    while si < stated_mems.len()
+                        invariant
+                            0 <= si <= stated_mems@.len(),
+                        decreases stated_mems@.len() - si,
+                    {
+                        if memory_desc_eq(&stated_mems[si], &desc) {
+                            dup = true;
+                        }
+                        si = si + 1;
+                    }
+                    if !dup {
+                        stated_mems.push(desc);
+                    }
+                    pi = pi + 1;
+                }
+                cpi = cpi + 1;
+            }
+            gi = gi + 1;
+        }
+
+        let in_use = self.memories_in_use();
+        let mut needed: u64 = in_use.count() as u64;
+        let mut mi: usize = 0;
+        while mi < stated_mems.len()
+            invariant
+                self.inv(),
+                0 <= mi <= stated_mems@.len(),
+            decreases stated_mems@.len() - mi,
+        {
+            let mut known_in_use = false;
+            let mut mk: usize = 0;
+            while mk < self.memories.len()
+                invariant
+                    self.inv(),
+                    mi < stated_mems@.len(),
+                    0 <= mk <= self.memories@.len(),
+                decreases self.memories@.len() - mk,
+            {
+                if memory_desc_eq(&self.memories[mk], &stated_mems[mi])
+                    && in_use.meets(Memories::one(mk as u8))
+                {
+                    known_in_use = true;
+                }
+                mk = mk + 1;
+            }
+            if !known_in_use && needed < u64::MAX {
+                needed = needed + 1;
+            }
+            mi = mi + 1;
+        }
+        if needed > Memories::CAPACITY as u64 {
+            return Err("attaching host region exceeds the pool's memory-bit capacity".to_owned());
+        }
+
+        // Open or reopen the host region.
+        let num = match known {
+            Some(found_num) => {
+                self.region_reopen(found_num as usize);
+                let cur = self.regions[found_num as usize].units();
+                let missing = sat_sub_u32(region.units, cur);
+                let _ = self.grow_region_from_quota(found_num, missing);
+                found_num
+            }
+            None => {
+                let space = self.space(region);
+                self.open_region_with(
+                    region.name.as_str(),
+                    Medium::Host,
+                    space,
+                    (region.unit_bytes, region.part_bytes),
+                    region.reserved,
+                    region.units,
+                    region.limit,
+                    None,
+                )
+            }
+        };
+
+        // Bind classes on this session to `num`.
+        let mut updated_classes: Vec<Class> = Vec::new();
+        if let Some(cidx2) = self.classes_find(client) {
+            let trajectory = self.classes.val_at(cidx2).1;
+            let existing = &self.classes.val_at(cidx2).0;
+            let mut ci: usize = 0;
+            while ci < existing.len()
+                invariant
+                    self.inv(),
+                    cidx2 < self.classes.keys_spec().len(),
+                    0 <= ci <= existing@.len(),
+                    updated_classes@.len() == ci,
+                decreases existing@.len() - ci,
+            {
+                let mut c = clone_class(&existing[ci]);
+                let mut b_scan: usize = 0;
+                while b_scan < attach.bindings.len()
+                    invariant
+                        0 <= b_scan <= attach.bindings@.len(),
+                    decreases attach.bindings@.len() - b_scan,
+                {
+                    if (attach.bindings[b_scan].0 as usize) == ci {
+                        c.host = Some((num, attach.bindings[b_scan].1));
+                    }
+                    b_scan = b_scan + 1;
+                }
+                updated_classes.push(c);
+                ci = ci + 1;
+            }
+            self.classes_insert(client, updated_classes, trajectory);
+        }
+
+        // Register per-group host parts for the attached classes.
+        let mut reserved = self.memories_in_use();
+        let mut g2: usize = 0;
+        while g2 < attach.parts.len()
+            invariant
+                self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
+                held_eq(self.ghost_priv@, old(self).ghost_priv@),
+                held_eq(self.ghost_commit@, old(self).ghost_commit@),
+                super::keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() >= old(self).regions@.len(),
+                0 <= g2 <= attach.parts@.len(),
+            decreases attach.parts@.len() - g2,
+        {
+            let (gid, ref class_parts) = attach.parts[g2];
+            let mut cp2: usize = 0;
+            while cp2 < class_parts.len()
+                invariant
+                    self.inv(),
+                    held_eq(self.ghost_held@, old(self).ghost_held@),
+                    held_eq(self.ghost_priv@, old(self).ghost_priv@),
+                    held_eq(self.ghost_commit@, old(self).ghost_commit@),
+                    super::keeps_outputs(*old(self), *self),
+                    self.now == old(self).now,
+                    self.regions@.len() >= old(self).regions@.len(),
+                    0 <= cp2 <= class_parts@.len(),
+                decreases class_parts@.len() - cp2,
+            {
+                let (cls, ref plist) = class_parts[cp2];
+                let mut set = Memories::NONE;
+                let mut p2: usize = 0;
+                while p2 < plist.len()
+                    invariant
+                        self.inv(),
+                        held_eq(self.ghost_held@, old(self).ghost_held@),
+                        held_eq(self.ghost_priv@, old(self).ghost_priv@),
+                        held_eq(self.ghost_commit@, old(self).ghost_commit@),
+                        super::keeps_outputs(*old(self), *self),
+                        self.now == old(self).now,
+                        self.regions@.len() >= old(self).regions@.len(),
+                        0 <= p2 <= plist@.len(),
+                    decreases plist@.len() - p2,
+                {
+                    let bit = self.number_memory(
+                        (plist[p2].0.as_str().to_owned(), Some(plist[p2].1)),
+                        &mut reserved,
+                    );
+                    set = set.union(Memories::one(bit));
+                    p2 = p2 + 1;
+                }
+                self.groups_set_class_part(client, gid, cls as usize, set);
+                cp2 = cp2 + 1;
+            }
+            g2 = g2 + 1;
+        }
+
+        let units = if (num as usize) < self.regions.len() {
+            self.regions[num as usize].units()
+        } else {
+            0
+        };
+        Ok((num, units))
+    }
+
+    /// Detaches host region `region` from open session `client`: clears every class binding on
+    /// `client` pointing to `region` along with the corresponding per-group host parts, and if no
+    /// open session still names `region`, immediately retires it ([`Self::retire_region`]).
+    ///
+    /// Returns `(retired, unnamed)`: `unnamed` is `true` when no open session names `region` any
+    /// longer; `retired` is `true` when the region is closed with zero live blocks so its host
+    /// parts can be released at once.
+    #[verifier::spinoff_prover]
+    pub fn detach_host(&mut self, client: ClientId, region: u8) -> (res: (bool, bool))
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        if (region as usize) >= self.regions.len()
+            || !medium_eq(self.regions[region as usize].tier, Medium::Host)
+        {
+            return (false, false);
+        }
+
+        let mut cleared: Vec<usize> = Vec::new();
+        if let Some(cidx) = self.classes_find(client) {
+            let trajectory = self.classes.val_at(cidx).1;
+            let existing = &self.classes.val_at(cidx).0;
+            let mut updated: Vec<Class> = Vec::with_capacity(existing.len());
+            let mut ci: usize = 0;
+            while ci < existing.len()
+                invariant
+                    self.inv(),
+                    cidx < self.classes.keys_spec().len(),
+                    0 <= ci <= existing@.len(),
+                decreases existing@.len() - ci,
+            {
+                let mut c = clone_class(&existing[ci]);
+                if let Some((reg, _)) = c.host {
+                    if reg == region {
+                        c.host = None;
+                        cleared.push(ci);
+                    }
+                }
+                updated.push(c);
+                ci = ci + 1;
+            }
+            if cleared.len() > 0 {
+                self.classes_insert(client, updated, trajectory);
+            }
+        }
+
+        if cleared.len() > 0 {
+            let mut gids: Vec<GroupId> = Vec::new();
+            let mut gi: usize = 0;
+            while gi < self.groups.len()
+                invariant
+                    self.inv(),
+                    0 <= gi <= self.groups.keys_spec().len(),
+                decreases self.groups.keys_spec().len() - gi,
+            {
+                if self.groups.key_at(gi).0 == client {
+                    gids.push(self.groups.key_at(gi).1);
+                }
+                gi = gi + 1;
+            }
+            let mut g_idx: usize = 0;
+            while g_idx < gids.len()
+                invariant
+                    self.inv(),
+                    held_eq(self.ghost_held@, old(self).ghost_held@),
+                    held_eq(self.ghost_priv@, old(self).ghost_priv@),
+                    held_eq(self.ghost_commit@, old(self).ghost_commit@),
+                    super::keeps_outputs(*old(self), *self),
+                    self.now == old(self).now,
+                    self.regions@.len() == old(self).regions@.len(),
+                    0 <= g_idx <= gids@.len(),
+                decreases gids@.len() - g_idx,
+            {
+                let mut k: usize = 0;
+                while k < cleared.len()
+                    invariant
+                        self.inv(),
+                        held_eq(self.ghost_held@, old(self).ghost_held@),
+                        held_eq(self.ghost_priv@, old(self).ghost_priv@),
+                        held_eq(self.ghost_commit@, old(self).ghost_commit@),
+                        super::keeps_outputs(*old(self), *self),
+                        self.now == old(self).now,
+                        self.regions@.len() == old(self).regions@.len(),
+                        0 <= g_idx < gids@.len(),
+                        0 <= k <= cleared@.len(),
+                    decreases cleared@.len() - k,
+                {
+                    self.groups_set_class_part(client, gids[g_idx], cleared[k], Memories::NONE);
+                    k = k + 1;
+                }
+                g_idx = g_idx + 1;
+            }
+        }
+
+        let named = self.named_by_sessions();
+        if contains_u8(named.as_slice(), region) {
+            return (false, false);
+        }
+        let retired = self.retire_region(region);
+        (retired, true)
+    }
+
     /// Whether region `region` is retired: closed, and no live block holds a unit of it, so
     /// nothing reads or writes its memory and the pool may give its number to another region.
     pub fn retired(&self, region: u8) -> bool

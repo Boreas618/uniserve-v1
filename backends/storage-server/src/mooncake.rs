@@ -251,7 +251,9 @@ pub fn run(channel: service::Connection, node: &str, settings: &Settings) -> Res
                 | Event::PeerEnded { .. }
                 | Event::Peers { .. }
                 | Event::Allocate { .. }
-                | Event::Session { .. } => {}
+                | Event::Session { .. }
+                | Event::Reclaim { .. }
+                | Event::LiftReclaim { .. } => {}
             }
         }
         let finished = std::mem::take(&mut *lock(&shared.finished));

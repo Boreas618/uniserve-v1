@@ -11154,6 +11154,140 @@ impl BufferPool {
         res
     }
 
+    /// Sets the host-parts bitmask `part` for `class` on `(client, group)`, extending `group.parts`
+    /// with empty entries when needed. Leaves `deferred`, `memory`, `slots`, `regions`, and
+    /// `receives` untouched so every pool invariant stays intact.
+    #[verifier::spinoff_prover]
+    pub(crate) fn groups_set_class_part(
+        &mut self,
+        client: ClientId,
+        group: GroupId,
+        class: usize,
+        part: Memories,
+    )
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).sessions == old(self).sessions,
+            final(self).groups.keys_spec() == old(self).groups.keys_spec(),
+            final(self).groups.dom_spec() == old(self).groups.dom_spec(),
+    {
+        let Some(gidx) = self.groups_find(client, group) else {
+            return;
+        };
+        let ghost pre_groups = self.groups.vals_spec();
+        let mut grp = Group::new(0, 0, Vec::new());
+        self.groups.swap_val(gidx, &mut grp);
+        while grp.parts.len() <= class
+            invariant
+                grp.deferred@ == pre_groups[gidx as int].deferred@,
+                grp.memory == pre_groups[gidx as int].memory,
+            decreases (class + 1) - grp.parts@.len(),
+        {
+            grp.parts.push(Memories::NONE);
+        }
+        grp.parts.set(class, part);
+        let ghost new_grp = grp;
+        self.groups.swap_val(gidx, &mut grp);
+        proof {
+            assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                self.blocks@,
+                self.ghost_held@,
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.borrows.vals_spec(),
+                self.placing.vals_spec(),
+                self.copies.vals_spec(),
+                b,
+            ) by {
+                assert(block_refs_ok_fields(
+                    self.blocks@,
+                    self.ghost_held@,
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    pre_groups,
+                    self.holds.vals_spec(),
+                    self.borrows.vals_spec(),
+                    self.placing.vals_spec(),
+                    self.copies.vals_spec(),
+                    b,
+                ));
+                assert(self.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
+                lemma_seq_sum_update(pre_groups, gidx as int, new_grp, f_group_refs(b));
+            };
+            assert(roles_ok_fields(
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.copies.vals_spec(),
+                self.ghost_held@,
+                self.ghost_priv@,
+                self.ghost_commit@,
+            )) by {
+                assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.ghost_held@,
+                    self.ghost_priv@,
+                    self.ghost_commit@,
+                    b,
+                ) by {
+                    assert(block_roles_ok_fields(
+                        self.cache.vals_spec(),
+                        self.owners.vals_spec(),
+                        pre_groups,
+                        self.holds.vals_spec(),
+                        self.copies.vals_spec(),
+                        self.ghost_held@,
+                        self.ghost_priv@,
+                        self.ghost_commit@,
+                        b,
+                    ));
+                    assert(self.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
+                    lemma_seq_sum_update(pre_groups, gidx as int, new_grp, f_group_commit_refs(b));
+                };
+            };
+            assert(deferred_commits_wf(
+                self.groups.vals_spec(),
+                self.owners.vals_spec(),
+                self.owners.map_view(),
+                self.blocks@,
+            )) by {
+                assert forall|gi2: int, di2: int|
+                    0 <= gi2 < self.groups.vals_spec().len()
+                        && 0 <= di2 < (#[trigger] self.groups.vals_spec()[gi2]).deferred@.len()
+                implies deferred_item_wf(
+                    self.owners.vals_spec(),
+                    self.owners.map_view(),
+                    self.blocks@,
+                    (#[trigger] self.groups.vals_spec()[gi2].deferred@[di2]).1,
+                ) by {
+                    assert(self.groups.vals_spec()[gi2].deferred@ == pre_groups[gi2].deferred@);
+                };
+            };
+            assert(memories_indices_wf(self.groups.vals_spec(), self.regions@)) by {
+                assert forall|gi2: int| 0 <= gi2 < self.groups.vals_spec().len() implies
+                    (#[trigger] self.groups.vals_spec()[gi2]).memory < 64
+                by {
+                    assert(self.groups.vals_spec()[gi2].memory == pre_groups[gi2].memory);
+                };
+            };
+        }
+    }
+
     pub(crate) fn classes_find(&self, client: ClientId) -> (res: Option<usize>)
         requires
             self.classes.wf(),

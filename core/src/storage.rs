@@ -351,17 +351,17 @@ impl Versions {
     }
 }
 
-/// The versions of the buffer-pool runtime interface this build speaks: 16, and 17, whose
-/// completions include [`Completion::Fixed`] ([`FIXED_SINCE`]).
+/// The versions of the buffer-pool runtime interface this build speaks: 16 through 19
+/// (17 adds [`Completion::Fixed`] via [`FIXED_SINCE`]; 19 adds temporary switch host attach/detach).
 pub exec const VERSIONS: Versions
     ensures
         VERSIONS.wf(),
         VERSIONS.spec_oldest() == 16,
-        VERSIONS.spec_newest() == 17,
+        VERSIONS.spec_newest() == 19,
 {
     Versions {
         oldest: 16,
-        newest: 17,
+        newest: 19,
     }
 }
 
@@ -565,6 +565,19 @@ pub struct Region {
     pub limit: u32,
     pub segments: Segments,
     pub memory: String,
+}
+
+/// A host region attached to an open session after [`Open`], with the class bindings and
+/// per-group host parts that copy into it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+pub struct HostAttachment {
+    pub region: Region,
+    /// `(class, host_units)` pairs to bind to `region`.
+    pub bindings: Vec<(u8, u32)>,
+    /// Per group of the session, `(group, [(class, [(host, part), ...]), ...])`.
+    pub parts: Vec<(GroupId, Vec<(u8, Vec<(String, u32)>)>)>,
 }
 
 /// A kind of block declared by a session layout.

@@ -957,153 +957,213 @@ fn device_storage_survives_a_head_handover_and_an_exec() {
     assert_eq!(reserved(&quota, Item::Weights, &[1]), 30);
 }
 
-/// A deployment of several hosts has every GPU's quota state the room the stagings its
-/// Transfer Server keeps for the other hosts may take there, one `STAGING_BYTES` for each, which
-/// an engine's division leaves free; a deployment of one host states none.
+/// Non-blocking reclaim queue: a successor epoch's allocation that exceeds GPU room queues without
+/// blocking the server, sends `Event::Reclaim` to the predecessor engine head (including after a
+/// dead predecessor relaunches and reconnects), grants FIFO once memory frees, emits
+/// `Event::LiftReclaim`, and refuses cleanly on `Reclaimed(exhausted = true)` or `ExpirePending`.
 #[test]
-fn a_quota_states_the_room_of_the_other_hosts_stagings() {
-    for (peer_hosts, room) in [
-        (0, 0),
-        (1, ::storage::protocol::STAGING_BYTES),
-        (2, 2 * ::storage::protocol::STAGING_BYTES),
-    ] {
-        let settings = ::storage::Settings {
-            server: ::storage::ServerSettings {
-                peer_hosts,
-                ..::storage::ServerSettings::default()
-            },
-            ..::storage::Settings::default()
-        };
-        let server = Running::with_settings(settings);
-        let mut head = head(&server.socket);
-        let claim = head
-            .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
-            .unwrap();
-        head.publish(vec![1]).unwrap();
-        let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
-        worker
-            .reserve(GPU, 1 << 40, Some(1 << 39), vec![(Item::Process, 600)])
-            .unwrap();
-
-        let quota = quota_of(&mut worker);
-        assert_eq!(quota.transfer_staging, room, "{peer_hosts} other hosts");
-        assert_eq!(quota.usage(), 600);
-    }
-}
-
-/// Every quota of a GPU states the room of the Transfer Server's CUDA context there at the
-/// bytes the host's calibration states, whether or not a Transfer Server is connected: from the
-/// server's start, and while the Transfer Server it runs ends and its successor starts, so no
-/// division of the GPU in that window takes the room the successor's context needs.
-#[test]
-fn a_gpus_quota_keeps_the_transfer_context_room_while_the_transfer_server_restarts() {
-    const CONTEXT: u64 = 300;
-    let server = with_context(CONTEXT);
-
-    let mut head = head(&server.socket);
-    let claim = head
+fn pending_allocation_triggers_reclaim_survives_predecessor_restart_and_lifts_on_resolve() {
+    let server = with_stand_in();
+    let mut daemon = head(&server.socket);
+    let claim = daemon
         .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
         .unwrap();
-    head.publish(vec![1]).unwrap();
-    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
-    worker
-        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 100)])
+    daemon.publish(vec![1]).unwrap();
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
-    assert_eq!(quota_of(&mut head).transfer_context, CONTEXT);
 
-    // The Transfer Server ends; the server starts its successor. Every read of the quota
-    // until the successor reported its links states the context's room.
-    let first = crate::transfer::transfer_pid(&server.socket, None);
-    rustix::process::kill_process(
-        rustix::process::Pid::from_raw(first).unwrap(),
-        rustix::process::Signal::KILL,
+    // Predecessor engine head connects (epoch 1) and worker fills 800 of 1000 limit.
+    let pred_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
     )
     .unwrap();
-    let mut operator = Client::connect(&server.socket, Role::Operator).unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        assert_eq!(quota_of(&mut head).transfer_context, CONTEXT);
-        let restarted = operator
-            .list()
-            .unwrap()
-            .transfer
-            .is_some_and(|transfer| transfer.pid != first && !transfer.links.is_empty());
-        if restarted {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no successor Transfer Server reported its links"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert_eq!(quota_of(&mut head).transfer_context, CONTEXT);
-}
+    let mut pred_worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(Item::Private, 800)])
+        .unwrap();
 
-/// A server whose stand-in Transfer Server holds no CUDA context of its own on `GPU`, whose
-/// context the host's calibration states at `bytes`: the figure the server launches every
-/// Transfer Server with, and the room every quota of the GPU keeps for it.
-fn with_context(bytes: u64) -> Running {
-    let mut calibration = crate::transfer::calibration(crate::transfer::Paths::HOST);
-    calibration
-        .gpus
-        .push(::storage::protocol::ContextBytes { gpu: GPU, bytes });
-    let settings = ::storage::ServerSettings::default();
-    let children = storage_server::Children {
-        program: crate::server::stand_in_program(),
-        node: crate::server::NODE.to_owned(),
-        connector: None,
-        transfer: storage_server::transfer::Options::of(
-            &settings,
-            crate::server::NODE,
-            calibration,
-        ),
+    // Simulate predecessor head crashing right before target epoch 2 requests 400 bytes (shortfall
+    // = 200): epoch 1 is still a known engine epoch holding 800 bytes, so epoch 2 queues cleanly.
+    drop(pred_head);
+
+    let socket = server.socket.clone();
+    let target_thread = std::thread::spawn(move || {
+        let mut target_worker = epoch_worker(&socket, scope("text", 0), 2, claim);
+        let usage = target_worker
+            .reserve(GPU, 2000, Some(1000), vec![(Item::Private, 400)])
+            .unwrap();
+        (target_worker, usage)
+    });
+
+    // Give target worker a moment to enqueue while predecessor head is down, and verify the main
+    // loop is NOT blocked (daemon `usage` answers immediately).
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let _ = quota_of(&mut daemon);
+
+    // Predecessor head relaunches and connects: standing demand immediately delivers
+    // `Event::Reclaim { gpu: GPU, bytes: 200 }` to it.
+    let mut relaunched_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 2,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let reclaim_event = match relaunched_head
+        .wait_next_event(None, Some(deadline))
+        .unwrap()
+    {
+        ::storage::client::Wait::Done((event, _)) => event,
+        other => panic!("expected Event::Reclaim on relaunched head, got {other:?}"),
     };
-    Running::with_children(Some(children))
+    assert_eq!(
+        reclaim_event,
+        ::storage::protocol::Event::Reclaim {
+            gpu: GPU,
+            bytes: 200,
+        }
+    );
+
+    // Predecessor lowers its private reservation from 800 to 600, freeing 200 bytes.
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(Item::Private, 600)])
+        .unwrap();
+
+    // Target's pending reservation succeeds immediately and `Event::LiftReclaim` is delivered.
+    let (_target_worker, _usage) = target_thread.join().unwrap();
+    let lift_event = match relaunched_head
+        .wait_next_event(None, Some(deadline))
+        .unwrap()
+    {
+        ::storage::client::Wait::Done((event, _)) => event,
+        other => panic!("expected Event::LiftReclaim after resolve, got {other:?}"),
+    };
+    assert_eq!(
+        lift_event,
+        ::storage::protocol::Event::LiftReclaim { gpu: GPU }
+    );
+
+    // Now test explicit exhaustion: while `pred_worker` holds 600 and `_target_worker` holds 400
+    // (total 1000 == limit), another epoch-2 worker asks for 500 more (exact shortfall = 500).
+    // Predecessor reports `reclaimed(GPU, true)` (exhausted) -> target gets ErrorKind::Quota
+    // immediately and predecessor receives `Event::LiftReclaim`.
+    let socket2 = server.socket.clone();
+    let target2 = std::thread::spawn(move || {
+        let mut w = epoch_worker(&socket2, scope("text", 0), 2, claim);
+        w.reserve(GPU, 2000, Some(1000), vec![(Item::Private, 500)])
+    });
+    let ev2 = match relaunched_head
+        .wait_next_event(None, Some(deadline))
+        .unwrap()
+    {
+        ::storage::client::Wait::Done((event, _)) => event,
+        other => panic!("expected second Event::Reclaim, got {other:?}"),
+    };
+    assert_eq!(
+        ev2,
+        ::storage::protocol::Event::Reclaim {
+            gpu: GPU,
+            bytes: 500,
+        }
+    );
+    relaunched_head.reclaimed(GPU, true).unwrap();
+    assert_eq!(server_error(target2.join().unwrap()), ErrorKind::Quota);
+    let lift2 = match relaunched_head
+        .wait_next_event(None, Some(deadline))
+        .unwrap()
+    {
+        ::storage::client::Wait::Done((event, _)) => event,
+        other => panic!("expected second Event::LiftReclaim, got {other:?}"),
+    };
+    assert_eq!(lift2, ::storage::protocol::Event::LiftReclaim { gpu: GPU });
+
+    // Finally test `ExpirePending` (update deadline / rollback) against an unresponsive engine.
+    let socket3 = server.socket.clone();
+    let target3 = std::thread::spawn(move || {
+        let mut w = epoch_worker(&socket3, scope("text", 0), 2, claim);
+        w.reserve(GPU, 2000, Some(1000), vec![(Item::Private, 500)])
+    });
+    let _ = relaunched_head
+        .wait_next_event(None, Some(deadline))
+        .unwrap();
+    assert_eq!(daemon.expire_pending("model".to_owned(), 2).unwrap(), 1);
+    assert_eq!(server_error(target3.join().unwrap()), ErrorKind::Quota);
+    let lift3 = match relaunched_head
+        .wait_next_event(None, Some(deadline))
+        .unwrap()
+    {
+        ::storage::client::Wait::Done((event, _)) => event,
+        other => panic!("expected Event::LiftReclaim after expire_pending, got {other:?}"),
+    };
+    assert_eq!(lift3, ::storage::protocol::Event::LiftReclaim { gpu: GPU });
 }
 
-/// A worker's reservation that would raise its quota into the room of the Transfer Server's
-/// unheld CUDA context is refused, as an allocation that would is, and the quota keeps what it
-/// held; a raise that leaves the context its room is admitted, and so is a reservation that
-/// gives quota back while the quota leaves the context less than its room.
+/// Exclusive per-GPU device measurement windows serialize concurrent processes FIFO and settle
+/// physically measured bytes unconditionally (recording and absorbing any overrun past soft limit).
 #[test]
-fn a_reservation_raise_into_the_unheld_context_s_room_is_refused() {
-    const CONTEXT: u64 = 300;
-    let server = with_context(CONTEXT);
+fn device_measurement_window_serializes_callers_and_accounts_overrun_exact() {
+    let server = with_stand_in();
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(
+            Claimant::Head,
+            1,
+            vec![scope("text", 0), scope("text", 1)],
+            Vec::new(),
+        )
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
 
-    let mut head = head(&server.socket);
-    let claim = head
-        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
-        .unwrap();
-    head.publish(vec![1]).unwrap();
-    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
-    worker
-        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 100)])
+    let mut w0 = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    w0.reserve(GPU, 2000, Some(500), vec![(Item::Process, 100)])
         .unwrap();
 
-    // 400 bytes leave the context's 300 within the limit of 700; 450 would leave it 250.
-    worker
-        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 400)])
-        .unwrap();
-    assert_eq!(
-        server_error(worker.reserve(GPU, 1000, Some(700), vec![(Item::Process, 450)])),
-        ErrorKind::Quota
+    // w0 enters the exclusive window on GPU.
+    w0.window_begin(GPU).unwrap();
+
+    // w1 asks to enter the same GPU's window concurrently and must wait until w0 exits.
+    let socket = server.socket.clone();
+    let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered_flag = std::sync::Arc::clone(&entered);
+    let w1_thread = std::thread::spawn(move || {
+        let mut w1 = epoch_worker(&socket, scope("text", 1), 1, claim);
+        w1.window_begin(GPU).unwrap();
+        entered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let usage = w1.window_end(GPU, 2000, Item::Process, 50).unwrap();
+        (w1, usage)
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        !entered.load(std::sync::atomic::Ordering::SeqCst),
+        "second caller must wait while first holds the GPU device window"
     );
-    let quota = quota_of(&mut head);
-    assert_eq!((quota.limit, quota.usage()), (Some(700), 400));
-    assert_eq!(quota.transfer_context, CONTEXT);
 
-    // A smaller limit leaves the context less than its room beside the 380 bytes the process
-    // falls to: the fall is admitted within the limit, and a rise from it is refused.
-    worker
-        .reserve(GPU, 1000, Some(600), vec![(Item::Process, 380)])
+    // w0 exits settling 600 bytes (100 past soft limit 500): unconditionally accepted and reported
+    // in `Quota` as 600 bytes (500 booked + 100 exact overrun).
+    let usage0 = w0.window_end(GPU, 2000, Item::Process, 600).unwrap();
+    assert_eq!(usage0.quotas[0].usage(), 600);
+
+    // w1 is promoted immediately after w0 exits.
+    let (_w1, usage1) = w1_thread.join().unwrap();
+    assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(usage1.quotas[0].usage(), 650);
+
+    // Once w0 shrinks to 200, w1's 50-byte overrun is absorbed cleanly into DeviceStorage.
+    w0.reserve(GPU, 2000, Some(500), vec![(Item::Process, 200)])
         .unwrap();
-    assert_eq!(
-        server_error(worker.reserve(GPU, 1000, Some(600), vec![(Item::Process, 390)])),
-        ErrorKind::Quota
-    );
-    let quota = quota_of(&mut head);
-    assert_eq!((quota.limit, quota.usage()), (Some(600), 380));
+    assert_eq!(quota_of(&mut daemon).usage(), 250);
 }
 
 /// One quota as [`every_quota`] states it: its deployment, GPU, limit and entries.

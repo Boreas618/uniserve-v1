@@ -36,6 +36,7 @@ pub(super) struct Pending {
 }
 
 /// Who reserves on a GPU's quota ([`Server::reserve`]).
+#[derive(Clone)]
 pub(super) enum Reserver {
     /// A worker, in its deployment's quota.
     Worker { deployment: String },
@@ -246,7 +247,7 @@ impl Server {
     /// deployment's quota, the Transfer Server in every quota of the GPU.
     pub(super) fn reserve(
         &mut self,
-        id: ClientId,
+        (id, request_id): (ClientId, u64),
         reserver: Reserver,
         gpu: [u8; 16],
         (total, limit): (u64, Option<u64>),
@@ -256,7 +257,7 @@ impl Server {
             Reserver::Worker { .. } => {
                 matches!(
                     item,
-                    Item::GraphPool | Item::Process | Item::Staging | Item::Shadow
+                    Item::GraphPool | Item::Process | Item::Staging | Item::Shadow | Item::Private
                 )
             }
             Reserver::Transfer => matches!(item, Item::Staging | Item::TransferContext),
@@ -269,37 +270,157 @@ impl Server {
                 }
             }));
         }
+        let location = self.names.location_id(Location::Device { gpu })?;
+        let owner = match reserver {
+            Reserver::Worker { .. } => hlse_core::device_storage::WindowOwner::Proc(id),
+            Reserver::Transfer => hlse_core::device_storage::WindowOwner::TransferServer,
+        };
+        let (raises_bytes, in_quota) = self.reservation_raise_delta(id, &reserver, location, items);
+        let caller_dep_epoch = match reserver {
+            Reserver::Worker { .. } => self.proc_dep_epoch(id),
+            Reserver::Transfer => None,
+        };
+        if raises_bytes > 0
+            && self.must_queue_on(location, owner)
+            && let Some(held) = self.try_enqueue_admission(
+                (id, request_id),
+                owner,
+                caller_dep_epoch,
+                location,
+                (raises_bytes, in_quota),
+                super::reclaim::PendingKind::Quota {
+                    reserver: reserver.clone(),
+                    gpu,
+                    location,
+                    total,
+                    limit,
+                    items: items.to_vec(),
+                },
+            )
+        {
+            return Ok(held);
+        }
+        let prev_usage = self.device_total_usage(location);
+        match self.try_reserve_immediate(id, reserver.clone(), gpu, (total, limit), items) {
+            Ok(handling) => {
+                if self.device_total_usage(location) < prev_usage {
+                    self.reclaim.note_freed_gpu(location);
+                }
+                Ok(handling)
+            }
+            Err((ErrorKind::Quota, msg)) if raises_bytes > 0 => {
+                if let Some(held) = self.try_enqueue_admission(
+                    (id, request_id),
+                    owner,
+                    caller_dep_epoch,
+                    location,
+                    (raises_bytes, in_quota),
+                    super::reclaim::PendingKind::Quota {
+                        reserver,
+                        gpu,
+                        location,
+                        total,
+                        limit,
+                        items: items.to_vec(),
+                    },
+                ) {
+                    Ok(held)
+                } else {
+                    Err((ErrorKind::Quota, msg))
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Computes the exact positive raise in bytes (`0` if non-increasing) and whether any raised
+    /// item counts inside the deployment's quota.
+    fn reservation_raise_delta(
+        &self,
+        id: ClientId,
+        reserver: &Reserver,
+        location: hlse_core::device_storage::LocationId,
+        items: &[(Item, u64)],
+    ) -> (u64, bool) {
+        let mut add: u64 = 0;
+        let mut in_quota = false;
+        for &(item, new_bytes) in items {
+            let Some(iid) = item_id(item) else {
+                continue;
+            };
+            let cur = match reserver {
+                Reserver::Worker { .. } => self
+                    .ledger
+                    .list_procs()
+                    .find(|(pid, _)| *pid == id)
+                    .and_then(|(_, st)| {
+                        st.reservations
+                            .iter()
+                            .find(|((loc, it), _)| *loc == location && *it == iid)
+                            .map(|(_, b)| *b)
+                    })
+                    .unwrap_or(0),
+                Reserver::Transfer => self
+                    .ledger
+                    .transfer_reservations()
+                    .iter()
+                    .find(|((loc, it), _)| *loc == location && *it == iid)
+                    .map_or(0, |(_, b)| *b),
+            };
+            if new_bytes > cur {
+                add = add.saturating_add(new_bytes - cur);
+                if item.in_quota() {
+                    in_quota = true;
+                }
+            }
+        }
+        (add, in_quota)
+    }
+
+    /// Attempts to apply a reservation directly against [`DeviceStorage`] without queuing.
+    pub(super) fn try_reserve_immediate(
+        &mut self,
+        id: ClientId,
+        reserver: Reserver,
+        gpu: [u8; 16],
+        (total, limit): (u64, Option<u64>),
+        items: &[(Item, u64)],
+    ) -> Result<Handling, (ErrorKind, String)> {
         let numbered: Vec<_> = items
             .iter()
             .filter_map(|(item, bytes)| Some((item_id(*item)?, *bytes)))
             .collect();
         let location = self.names.location_id(Location::Device { gpu })?;
         let what = format!("reserving on GPU {}", ::storage::protocol::gpu_name(&gpu));
-        // A worker's raise is held to the room of the Transfer Server's unheld context, as an
-        // allocation is; the Transfer Server's own reservations are what that room is for.
-        if matches!(reserver, Reserver::Worker { .. }) {
-            self.check_reservation_raise(id, (gpu, location), limit, &numbered, &what)?;
-        }
+        let owner_key = match reserver {
+            Reserver::Worker { .. } => Some(id),
+            Reserver::Transfer => None,
+        };
         let (input, deployment) = match reserver {
             Reserver::Worker { deployment } => (
                 Input::Reserve {
                     proc_id: id,
                     gpu: location,
                     limit,
-                    items: numbered,
+                    items: numbered.clone(),
                 },
                 Some(deployment),
             ),
             Reserver::Transfer => (
                 Input::TransferServerReserve {
                     gpu: location,
-                    items: numbered,
+                    items: numbered.clone(),
                 },
                 None,
             ),
         };
         match self.take(input) {
             Answer::Done(Done::Reserved { .. }) => {
+                // Clear any prior measurement overrun for items whose exact reservation was just
+                // accepted cleanly into `DeviceStorage`.
+                for &(iid, _) in &numbered {
+                    self.reclaim.clear_overrun(owner_key, location, iid);
+                }
                 // The GPU's total as the last process that reserved on it stated it.
                 if total > 0 {
                     self.totals.insert(gpu, total);
@@ -425,6 +546,61 @@ impl Server {
         bytes: u64,
         segment: Option<Segment>,
     ) -> Result<Handling, (ErrorKind, String)> {
+        if let Location::Device { gpu } = location {
+            let location_id = self.names.location_id(location)?;
+            let owner = hlse_core::device_storage::WindowOwner::Proc(id);
+            let caller_dep_epoch = self.proc_dep_epoch(id);
+            if self.must_queue_on(location_id, owner)
+                && let Some(held) = self.try_enqueue_admission(
+                    (id, request),
+                    owner,
+                    caller_dep_epoch,
+                    location_id,
+                    (bytes, true),
+                    super::reclaim::PendingKind::Allocate {
+                        location: location_id,
+                        gpu,
+                        bytes,
+                        segment,
+                    },
+                )
+            {
+                return Ok(held);
+            }
+            match self.try_allocate_immediate((id, request), location, bytes, segment) {
+                Ok(handling) => return Ok(handling),
+                Err((ErrorKind::Quota, msg)) => {
+                    if let Some(held) = self.try_enqueue_admission(
+                        (id, request),
+                        owner,
+                        caller_dep_epoch,
+                        location_id,
+                        (bytes, true),
+                        super::reclaim::PendingKind::Allocate {
+                            location: location_id,
+                            gpu,
+                            bytes,
+                            segment,
+                        },
+                    ) {
+                        return Ok(held);
+                    }
+                    return Err((ErrorKind::Quota, msg));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.try_allocate_immediate((id, request), location, bytes, segment)
+    }
+
+    /// Attempts to allocate storage immediately against [`DeviceStorage`] without queuing.
+    pub(super) fn try_allocate_immediate(
+        &mut self,
+        (id, request): (ClientId, u64),
+        location: Location,
+        bytes: u64,
+        segment: Option<Segment>,
+    ) -> Result<Handling, (ErrorKind, String)> {
         let what = format!("allocating {bytes} bytes of storage");
         let location_id = self.names.location_id(location)?;
         let allocate = match self.take(Input::Allocate {
@@ -472,10 +648,6 @@ impl Server {
                     }
                     return Err(super::transfers::unavailable());
                 };
-                if let Err(refusal) = self.check_transfer_context_quota(id, gpu, location_id) {
-                    self.allocation_failed(allocate);
-                    return Err(refusal);
-                }
                 self.events.push((
                     transfer_server,
                     ::storage::protocol::Event::Allocate {

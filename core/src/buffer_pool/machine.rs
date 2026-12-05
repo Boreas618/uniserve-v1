@@ -21,7 +21,9 @@ use vstd::prelude::*;
 
 use crate::key::Key;
 use crate::machine::Machine;
-use crate::storage::{Completion, GroupId, Open, OwnerId, Page, Request, RequestId, Segment};
+use crate::storage::{
+    Completion, GroupId, HostAttachment, Open, OwnerId, Page, Request, RequestId, Segment,
+};
 
 #[cfg(verus_keep_ghost)]
 use super::bridge::{spec_kv_conserved, spec_p2_integrity_except_pins, spec_p2_pins_except_validity};
@@ -118,6 +120,13 @@ pub enum Input {
     Reply(Reply),
     /// Retire host region `region`, which no open session names ([`BufferPool::retire_region`]).
     RetireRegion(u8),
+    /// Attach a host region to open session `client` ([`BufferPool::attach_host`]).
+    AttachHost {
+        client: ClientId,
+        attach: HostAttachment,
+    },
+    /// Detach host region `region` from open session `client` ([`BufferPool::detach_host`]).
+    DetachHost { client: ClientId, region: u8 },
 }
 
 /// Every output [`BufferPool`] produces through [`Machine::next`].
@@ -137,6 +146,10 @@ pub enum Output {
     Span(SpanEvent),
     /// Result of [`Input::Admit`].
     Admitted(Result<Vec<(u8, u32)>, String>),
+    /// Result of [`Input::AttachHost`].
+    HostAttached(Result<(u8, u32), String>),
+    /// Result of [`Input::DetachHost`].
+    HostDetached { retired: bool, unnamed: bool },
     /// Result of [`Input::GrantSegments`] or [`Input::WithdrawSegment`].
     Segment(Result<(), String>),
     /// Places held by [`Input::Hold`].
@@ -266,6 +279,8 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
     }
     &&& match input {
         Input::Admit { .. } => spec_responds(pre, post, |o: Output| o is Admitted),
+        Input::AttachHost { .. } => spec_responds(pre, post, |o: Output| o is HostAttached),
+        Input::DetachHost { .. } => spec_responds(pre, post, |o: Output| o is HostDetached),
         Input::Tick(_)
         | Input::ReleaseHolds(_)
         | Input::GiveBack { .. }
@@ -292,7 +307,9 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
     }
     &&& match input {
         Input::Tick(now) => post.kv.now == now && post.regions == pre.regions,
-        Input::Admit { .. } => post.kv.now == pre.kv.now && post.regions >= pre.regions,
+        Input::Admit { .. } | Input::AttachHost { .. } => {
+            post.kv.now == pre.kv.now && post.regions >= pre.regions
+        }
         _ => post.kv.now == pre.kv.now && post.regions == pre.regions,
     }
 }
@@ -488,6 +505,14 @@ impl Machine for BufferPool {
             Input::RetireRegion(region) => {
                 let retired = self.retire_region(region);
                 self.respond(Output::Changed(retired));
+            }
+            Input::AttachHost { client, attach } => {
+                let result = self.attach_host(client, &attach);
+                self.respond(Output::HostAttached(result));
+            }
+            Input::DetachHost { client, region } => {
+                let (retired, unnamed) = self.detach_host(client, region);
+                self.respond(Output::HostDetached { retired, unnamed });
             }
         }
         proof {

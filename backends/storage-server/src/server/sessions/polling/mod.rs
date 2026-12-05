@@ -520,6 +520,34 @@ impl Pools {
             .is_none_or(|hosted| hosted.retire_region(deployment, region))
     }
 
+    /// Attaches a temporary switch host region to open session `client` in `deployment`'s pool.
+    pub(super) fn attach_host(
+        &mut self,
+        deployment: &str,
+        client: ClientId,
+        attach: &storage::runtime::HostAttachment,
+    ) -> Result<(u8, u32), String> {
+        let Some(hosted) = self.deployments.get_mut(deployment) else {
+            return Err(format!("deployment {deployment} has no open buffer pool"));
+        };
+        hosted.attach_host(deployment, client, attach)
+    }
+
+    /// Detaches host region `region` from open session `client` in `deployment`'s pool.
+    /// Returns `(retired, unnamed)`.
+    pub(super) fn detach_host(
+        &mut self,
+        deployment: &str,
+        client: ClientId,
+        region: &str,
+    ) -> (bool, bool) {
+        self.deployments
+            .get_mut(deployment)
+            .map_or((true, true), |hosted| {
+                hosted.detach_host(deployment, client, region)
+            })
+    }
+
     /// Reports, as [`Notice::HostRegionRetired`], each retiring host region that is retired: its
     /// pool states it retired, or numbers no region of its name, which only a retired region's
     /// number taken by another region leaves.

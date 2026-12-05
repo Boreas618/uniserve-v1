@@ -1091,6 +1091,129 @@ impl Client {
             other => Err(unexpected("hits", &other)),
         }
     }
+
+    /// See [`Request::AttachHost`]: attach a temporary switch host region to the open session.
+    pub fn attach_host(&mut self, attach: crate::runtime::HostAttachment) -> Result<(u8, u32)> {
+        if self.version < 51 {
+            return Err(Error::Protocol(format!(
+                "the server speaks protocol version {}, which does not serve attach_host (51 required)",
+                self.version
+            )));
+        }
+        match self.request(&Request::AttachHost(attach), &[])?.0 {
+            Response::HostAttached { region, units } => Ok((region, units)),
+            other => Err(unexpected("attach_host", &other)),
+        }
+    }
+
+    /// See [`Request::DetachHost`]: detach host region `region` from the open session.
+    pub fn detach_host(&mut self, region: String) -> Result<bool> {
+        if self.version < 51 {
+            return Err(Error::Protocol(format!(
+                "the server speaks protocol version {}, which does not serve detach_host (51 required)",
+                self.version
+            )));
+        }
+        match self.request(&Request::DetachHost { region }, &[])?.0 {
+            Response::HostDetached { retired } => Ok(retired),
+            other => Err(unexpected("detach_host", &other)),
+        }
+    }
+
+    /// See [`Request::WindowBegin`]: enter the exclusive per-GPU device measurement window.
+    pub fn window_begin(&mut self, gpu: [u8; 16]) -> Result<()> {
+        if self.version < 51 {
+            return Err(Error::Protocol(format!(
+                "the server speaks protocol version {}, which does not serve window_begin (51 required)",
+                self.version
+            )));
+        }
+        match self.request(&Request::WindowBegin { gpu }, &[])?.0 {
+            Response::WindowEntered => Ok(()),
+            other => Err(unexpected("window_begin", &other)),
+        }
+    }
+
+    /// See [`Request::WindowEnd`]: exit the per-GPU device measurement window and settle `item`
+    /// to its measured physical `bytes`.
+    pub fn window_end(
+        &mut self,
+        gpu: [u8; 16],
+        total: u64,
+        item: Item,
+        bytes: u64,
+    ) -> Result<Usage> {
+        if self.version < 51 {
+            return Err(Error::Protocol(format!(
+                "the server speaks protocol version {}, which does not serve window_end (51 required)",
+                self.version
+            )));
+        }
+        match self
+            .request(
+                &Request::WindowEnd {
+                    gpu,
+                    total,
+                    item,
+                    bytes,
+                },
+                &[],
+            )?
+            .0
+        {
+            Response::WindowSettled(usage) => Ok(usage),
+            other => Err(unexpected("window_end", &other)),
+        }
+    }
+
+    /// See [`Request::Reclaimed`]: report reclaim progress or exhaustion on `gpu`.
+    pub fn reclaimed(&mut self, gpu: [u8; 16], exhausted: bool) -> Result<()> {
+        if self.version < 51 {
+            return Err(Error::Protocol(format!(
+                "the server speaks protocol version {}, which does not serve reclaimed (51 required)",
+                self.version
+            )));
+        }
+        match self.request(&Request::Reclaimed { gpu, exhausted }, &[])?.0 {
+            Response::ReclaimNoted => Ok(()),
+            other => Err(unexpected("reclaimed", &other)),
+        }
+    }
+
+    /// See [`Request::RequestReclaim`]: request reclaiming at least `bytes` on `gpu` after a
+    /// driver OOM.
+    pub fn request_reclaim(&mut self, gpu: [u8; 16], bytes: u64) -> Result<u64> {
+        if self.version < 51 {
+            return Err(Error::Protocol(format!(
+                "the server speaks protocol version {}, which does not serve request_reclaim (51 required)",
+                self.version
+            )));
+        }
+        match self
+            .request(&Request::RequestReclaim { gpu, bytes }, &[])?
+            .0
+        {
+            Response::ReclaimSettled { freed } => Ok(freed),
+            other => Err(unexpected("request_reclaim", &other)),
+        }
+    }
+
+    /// See [`Request::ExpirePending`]: expire all pending queued requests of `(deployment, epoch)`.
+    pub fn expire_pending(&mut self, deployment: String, epoch: u64) -> Result<u64> {
+        if self.version < 51 {
+            return Err(Error::Protocol(format!(
+                "the server speaks protocol version {}, which does not serve expire_pending (51 required)",
+                self.version
+            )));
+        }
+        match self
+            .request(&Request::ExpirePending { deployment, epoch }, &[])?
+            .0
+        {
+            Response::PendingExpired { expired } => Ok(expired),
+            other => Err(unexpected("expire_pending", &other)),
+        }
+    }
 }
 
 /// The tensors of a response to a `Get`, with one descriptor per storage.
@@ -1267,6 +1390,12 @@ impl ClaimClient {
     /// every link a halving reduced.
     pub fn throttle(&mut self, throttle: Throttle) -> Result<()> {
         self.client.throttle(Vec::new(), throttle)
+    }
+
+    /// See [`Request::ExpirePending`]: expire all pending queued requests of `epoch` in this
+    /// deployment on update deadline or rollback.
+    pub fn expire_pending(&mut self, epoch: u64) -> Result<u64> {
+        self.client.expire_pending(self.deployment.clone(), epoch)
     }
 
     /// The deployment's quotas of every GPU of the host, what the host

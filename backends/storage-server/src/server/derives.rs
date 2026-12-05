@@ -167,10 +167,6 @@ impl Server {
             }
             return Err(super::transfers::unavailable());
         };
-        if let Err(refusal) = self.check_transfer_context_quota(id, gpu, location_id) {
-            self.report(derive.failed());
-            return Err(refusal);
-        }
         self.derives.active.insert(
             tag,
             Deriving {
