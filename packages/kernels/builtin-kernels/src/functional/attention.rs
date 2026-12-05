@@ -21,6 +21,7 @@ const DENSE_ATTENTION_F32_SOURCE: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("build.py", "attention/f32/build.py"),
         hlse::kernel_file!("dense.cu", "attention/f32/dense.cu"),
+        hlse::kernel_file!("dense.h", "attention/f32/dense.h"),
         hlse::kernel_file!("dense_attention.h", "attention/dense_attention.h"),
     ],
     module: "build",
@@ -210,6 +211,24 @@ fn launch_dense_attention(
             Arg::from(dtype_kv),
             Arg::from(dtype_o),
         ]);
+        // The memory the module's products work in (one query tile's scores, then cuBLASLt's
+        // workspace; `attention/f32/dense.h`) is a temporary of this forward at the size the
+        // module's plan entry states for the call's shape. Its storage is a block of the
+        // installed context's allocator, taken when the launch binds it: the runner's region
+        // when the forward launches or captures, and the planning region's addresses on the
+        // planning pass, whose peak therefore holds it. A forward that loads no module (the
+        // meta profile's) has no device to ask and launches nothing, so it lends none.
+        let workspace_at = args.len();
+        args.extend([Arg::from(0), Arg::from(0)]);
+        let workspace_bytes = match compute::loads_modules()? {
+            true => usize::try_from(compute::plan(&program, &mut args)?.workspace_bytes)
+                .map_err(|_| Error::new("an attention's workspace exceeds the address space"))?,
+            false => 0,
+        };
+        let mut workspace =
+            (workspace_bytes > 0).then(|| Tensor::temporary(&[workspace_bytes], DType::U8));
+        args[workspace_at] = Arg::write_bound(workspace.as_mut());
+        args[workspace_at + 1] = Arg::from(workspace_bytes);
         return compute::launch(&program, Grid::linear(1), &mut args);
     }
 

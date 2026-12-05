@@ -461,7 +461,7 @@ fn cuda_build_py_metadata_sizes_match_c_abi_headers() {
         ),
         (
             "packages/kernels/builtin-kernels/kernels/attention/f32/build.py",
-            "packages/kernels/builtin-kernels/kernels/attention/dense_attention.h",
+            "packages/kernels/builtin-kernels/kernels/attention/f32/dense.h",
         ),
         (
             "packages/kernels/builtin-kernels/kernels/attention/fa4/build.py",
