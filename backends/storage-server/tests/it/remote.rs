@@ -1167,8 +1167,7 @@ mod device {
         );
         let observed = destination_worker
             .derive(
-                target,
-                vec![derived],
+                vec![(target, derived)],
                 vec![read],
                 ::storage::protocol::Rounds::default(),
             )

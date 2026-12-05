@@ -1034,3 +1034,103 @@ fn an_offload_the_host_cannot_hold_is_refused_and_moves_nothing() {
 }
 
 pub(crate) mod device;
+
+/// One request derives tensors on two GPUs of the host, as a host's ranks' weights are derived
+/// in one task: each tensor lies on its GPU once every copy landed, holding the bytes its spans
+/// copied, and counts on that GPU's quota alone. A request one GPU's quota refuses for one of its
+/// tensors publishes neither, and leaves no storage on either GPU.
+#[test]
+fn a_derivation_across_gpus_publishes_every_tensor_on_its_gpu_or_none() {
+    use crate::server::{GPU, device, epoch_worker, publish_whole, with_stand_in};
+
+    const OTHER: [u8; 16] = [0x5b; 16];
+    let (near, far) = (
+        ::storage::Location::Device { gpu: GPU },
+        ::storage::Location::Device { gpu: OTHER },
+    );
+    let usage = |client: &mut Client, gpu: [u8; 16]| {
+        client
+            .usage(vec![gpu])
+            .unwrap()
+            .quotas
+            .first()
+            .map_or(0, ::storage::Quota::usage)
+    };
+
+    let server = with_stand_in();
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    let contents: Vec<u8> = (0..200_u8).collect();
+    let source = memfd(&contents);
+    publish_whole(
+        &mut worker,
+        vec![tensor(key(1), "source", 0, 0, Sharing::Shared)],
+        &[(device(200, None), source.as_fd())],
+    )
+    .unwrap();
+    let before = usage(&mut head, GPU);
+
+    // The source's first half to a tensor beside it, its second half to a tensor on the other
+    // GPU, in the round after.
+    let derived = |byte: u8| {
+        let mut derived = tensor(key(byte), "derived", 0, 0, Sharing::Shared);
+        derived.bytes = 100;
+        derived
+    };
+    let source_region = Region::Tensor {
+        key: key(1),
+        at: Some(near),
+    };
+    let into = |byte: u8, at| Region::Tensor {
+        key: key(byte),
+        at: Some(at),
+    };
+    let spans = vec![
+        span(source_region.clone(), 0, into(9, near), 0, 100),
+        span(source_region.clone(), 100, into(10, far), 0, 100),
+    ];
+    let bytes = worker
+        .derive(
+            vec![(near, derived(9)), (far, derived(10))],
+            spans,
+            ::storage::protocol::Rounds(vec![1]),
+        )
+        .unwrap();
+    assert_eq!(bytes, 200);
+    for (byte, at, half) in [(9, near, &contents[..100]), (10, far, &contents[100..])] {
+        let (found, descriptors) = worker
+            .get(vec![key(byte)], ::storage::Mode::Read, vec![at])
+            .unwrap();
+        let [held] = &found.tensors[..] else {
+            panic!("one copy of {byte} at {at:?}: {found:?}")
+        };
+        assert_eq!(found.storages[held.storage as usize].location, at);
+        let bytes = crate::server::contents(descriptors.into_iter().next().unwrap());
+        assert_eq!(&bytes[..100], half);
+    }
+    assert_eq!(usage(&mut head, GPU), before + 100);
+    assert_eq!(usage(&mut head, OTHER), 100);
+
+    // The other GPU's quota leaves room for neither tensor of the next request.
+    worker.reserve(OTHER, 1000, Some(150), Vec::new()).unwrap();
+    let refused = worker.derive(
+        vec![(near, derived(11)), (far, derived(12))],
+        vec![
+            span(source_region.clone(), 0, into(11, near), 0, 100),
+            span(source_region, 100, into(12, far), 0, 100),
+        ],
+        ::storage::protocol::Rounds::default(),
+    );
+    assert_eq!(server_error(refused), ErrorKind::Quota);
+    for (byte, at) in [(11, near), (12, far)] {
+        let (found, _) = worker
+            .get(vec![key(byte)], ::storage::Mode::Read, vec![at])
+            .unwrap();
+        assert!(found.tensors.is_empty(), "{found:?}");
+    }
+    assert_eq!(usage(&mut head, GPU), before + 100);
+    assert_eq!(usage(&mut head, OTHER), 100);
+}

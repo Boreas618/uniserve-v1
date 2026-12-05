@@ -118,8 +118,7 @@ fn a_derived_tensor_holds_its_rows_once_its_copies_landed() {
     let (derived, spans) = derivation(source, target);
     let bytes = worker
         .derive(
-            target,
-            vec![derived.clone()],
+            vec![(target, derived.clone())],
             spans.clone(),
             Rounds::default(),
         )
@@ -143,7 +142,11 @@ fn a_derived_tensor_holds_its_rows_once_its_copies_landed() {
     let ((first, mut both), (second, later)) = (renamed(10), renamed(11));
     both.extend(later);
     let bytes = worker
-        .derive(target, vec![first, second], both, Rounds(vec![1]))
+        .derive(
+            vec![(target, first), (target, second)],
+            both,
+            Rounds(vec![1]),
+        )
         .unwrap();
     assert!(bytes >= 2 * derived.bytes, "{bytes}");
     for number in [10, 11] {
@@ -157,8 +160,7 @@ fn a_derived_tensor_holds_its_rows_once_its_copies_landed() {
     assert!(
         worker
             .derive(
-                target,
-                vec![fresh, derived.clone()],
+                vec![(target, fresh), (target, derived.clone())],
                 fresh_spans,
                 Rounds::default()
             )
@@ -170,7 +172,7 @@ fn a_derived_tensor_holds_its_rows_once_its_copies_landed() {
     assert!(found.tensors.is_empty(), "{found:?}");
 
     // The key has a copy at the location now.
-    match worker.derive(target, vec![derived.clone()], spans, Rounds::default()) {
+    match worker.derive(vec![(target, derived.clone())], spans, Rounds::default()) {
         Err(::storage::Error::Server {
             kind: ErrorKind::Invalid,
             message,
@@ -191,7 +193,7 @@ fn a_derived_tensor_holds_its_rows_once_its_copies_landed() {
         key: key(8),
         at: Some(target),
     };
-    match worker.derive(target, vec![elsewhere], unretained, Rounds::default()) {
+    match worker.derive(vec![(target, elsewhere)], unretained, Rounds::default()) {
         Err(::storage::Error::Server {
             kind: ErrorKind::Invalid,
             message,
@@ -254,7 +256,7 @@ fn a_server_without_a_calibration_derives_within_a_gpu() {
     };
     let (derived, spans) = derivation(here, here);
     worker
-        .derive(here, vec![derived], spans, Rounds::default())
+        .derive(vec![(here, derived)], spans, Rounds::default())
         .unwrap();
     let (held, _) = mapped(&mut worker, key(9), here);
     assert_eq!(held, [&contents[..256], &contents[1024..1280]].concat());

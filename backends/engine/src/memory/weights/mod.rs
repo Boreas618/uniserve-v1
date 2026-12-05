@@ -376,7 +376,11 @@ impl WeightStore {
         let location = Location::Device { gpu: self.gpu };
         let bytes: u64 = tensors.iter().map(|tensor| tensor.bytes).sum();
         let derive = |client: &mut storage::Client| {
-            client.derive(location, tensors.clone(), spans.clone(), rounds.clone())
+            let tensors = tensors
+                .iter()
+                .map(|tensor| (location, tensor.clone()))
+                .collect();
+            client.derive(tensors, spans.clone(), rounds.clone())
         };
         // The derived storage counts on the GPU's quota as an allocation does, against the
         // remaining load the store planned ([`Self::ask_room`]).
