@@ -392,7 +392,14 @@ impl Library {
 pub(crate) struct Shards {
     pub(crate) source: Source,
     pub(crate) files: Vec<CheckpointFile>,
+    /// Every tensor by name; entered at the open and by [`Shards::place`] alone, which keep
+    /// `dtypes` with it.
     pub(crate) tensors: BTreeMap<String, TensorLocation>,
+    /// Every element type `tensors` holds, each once, in the order first met. A loader asks it
+    /// at every read ([`crate::Checkpoint::dtypes`]), and a checkpoint of hundreds of thousands
+    /// of tensors (one module an expert) holds a handful of types, so it is kept rather than
+    /// gathered from the tensors at each question.
+    dtypes: Vec<DType>,
 }
 
 impl Shards {
@@ -402,6 +409,7 @@ impl Shards {
             source,
             files: Vec::new(),
             tensors: BTreeMap::new(),
+            dtypes: Vec::new(),
         }
     }
 
@@ -473,10 +481,17 @@ impl Shards {
             files.push(file);
         }
 
+        let mut dtypes = Vec::new();
+        for location in locations.values() {
+            if !dtypes.contains(&location.dtype) {
+                dtypes.push(location.dtype);
+            }
+        }
         Ok(Self {
             source: source.clone(),
             files,
             tensors: locations,
+            dtypes,
         })
     }
 
@@ -491,6 +506,7 @@ impl Shards {
             source: self.source.clone(),
             files,
             tensors: self.tensors.clone(),
+            dtypes: self.dtypes.clone(),
         })
     }
 
@@ -523,7 +539,15 @@ impl Shards {
     }
 
     pub(crate) fn place(&mut self, location: TensorLocation) {
+        if !self.dtypes.contains(&location.dtype) {
+            self.dtypes.push(location.dtype);
+        }
         self.tensors.insert(location.tensor.clone(), location);
+    }
+
+    /// Every element type the shard set's tensors hold, each once.
+    pub(crate) fn dtypes(&self) -> &[DType] {
+        &self.dtypes
     }
 
     pub(crate) fn into_shards(self) -> (Vec<CheckpointFile>, BTreeMap<String, TensorLocation>) {

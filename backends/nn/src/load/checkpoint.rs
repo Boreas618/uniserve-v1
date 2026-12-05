@@ -580,9 +580,9 @@ impl Checkpoint {
         let mut dtypes: Vec<DType> = Vec::new();
         for dtype in self
             .shards
-            .tensors
-            .values()
-            .map(|location| location.dtype)
+            .dtypes()
+            .iter()
+            .copied()
             .chain(self.stages.values().flat_map(Checkpoint::dtypes))
         {
             if !dtypes.contains(&dtype) {
