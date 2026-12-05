@@ -57,6 +57,7 @@ use storage::{Key, Location, Mode};
 use super::client::byte_tensor;
 use super::manifest;
 use super::weights::WeightStore;
+use super::weights::convert::Converter;
 use crate::error::{Error, Result};
 
 /// What a rank's derivation came to: how many of its weights a source maps in place, how many
@@ -153,7 +154,6 @@ pub(crate) fn derive(
             .collect(),
         records: targets.iter().map(|(_, record, _)| *record).collect(),
         fingerprints: manifest::fingerprints(targets.iter().map(|(key, ..)| *key)),
-        remaining: store.remaining(),
     });
     let host::Handed {
         plan: shared,
@@ -516,16 +516,11 @@ fn derive_host(
         lend.lend(client, lent);
         let rounds: Rounds = spans.iter().map(|(round, _)| *round).collect();
         let spans: Vec<Span> = spans.into_iter().map(|(_, span)| span).collect();
-        let remaining: BTreeMap<Gpu, u64> = stated
-            .iter()
-            .map(|stated| (stated.gpu, stated.remaining))
-            .collect();
         store
             .derive_within_room(
                 "deriving the host's weights from another epoch's copies",
                 tensors.clone(),
                 (spans.clone(), rounds),
-                &remaining,
             )
             .map_err(|error| {
                 Error::Invalid(format!(
@@ -743,15 +738,23 @@ fn convert(
                 weight.staging
             )));
         }
-        store.publish_device(key, length, |target, stream| {
-            let runs = converter.upload(&weight.runs, stream)?;
-            converter.convert(&runs, (source, target), 1, stream)?;
-            // The gather's completion point, observed before the put and the staging's release.
-            let done = Event::new(EventFlags::default());
-            done.record(stream)?;
-            done.synchronize()?;
-            Ok(())
-        })
+        // The index of runs lies in storage the GPU's quota counts, freed once the gather ended.
+        store.with_scratch(
+            "creating a conversion's index of runs",
+            Converter::index_bytes(&weight.runs),
+            |index, stream| {
+                let runs = converter.upload(&weight.runs, index, stream)?;
+                store.publish_device(key, length, |target, stream| {
+                    converter.convert(&runs, (source, target), 1, stream)?;
+                    // The gather's completion point, observed before the put, the index's free
+                    // and the staging's release.
+                    let done = Event::new(EventFlags::default());
+                    done.record(stream)?;
+                    done.synchronize()?;
+                    Ok(())
+                })
+            },
+        )
     })?;
     converted.ok_or_else(|| {
         Error::Interface(format!(
