@@ -132,7 +132,6 @@ impl Executable {
         Ok(true)
     }
 
-
     /// Instantiates or renews the executable on `device` and records its first-instantiation
     /// latency and device-memory cost in `costs`.
     pub(super) fn refresh_costs(

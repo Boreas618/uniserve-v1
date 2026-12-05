@@ -263,6 +263,18 @@ pub struct Costs {
     pub kernel_nodes: u64,
 }
 
+/// The host time of one rehearsal ([`Graphs::rehearse`]), in two parts: issuing its forward,
+/// which holds every first use of a kernel and every plan a native module builds for a shape
+/// (both host work), and the wait for the stream to run what was left of the forward once it was
+/// issued. Zero for graphs that hold no device.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rehearsed {
+    /// From the region's fill to the forward's last launch issued.
+    pub issued: Duration,
+    /// From the forward's last launch to the stream's end of it.
+    pub waited: Duration,
+}
+
 /// The captured graphs of one runner, the context its forwards compute under, and the
 /// generations of kernels they launch.
 pub struct Graphs {
@@ -1427,6 +1439,8 @@ impl Graphs {
     /// rehearsal, so a value a collective would have written reads as zero, which every index a
     /// kernel reads keeps within its bounds.
     ///
+    /// Returns the host time of the rehearsal's issue and wait ([`Rehearsed`]).
+    ///
     /// # Errors
     ///
     /// When the memory cannot be allocated, the forward fails, or the driver refuses a copy or
@@ -1436,10 +1450,11 @@ impl Graphs {
         runner: &dyn Forward,
         bucket: &Bucket,
         kernels: &Arc<Generation>,
-    ) -> Result<()> {
+    ) -> Result<Rehearsed> {
         let Some(cuda) = &self.device else {
-            return Ok(());
+            return Ok(Rehearsed::default());
         };
+        let began = std::time::Instant::now();
 
         let region = cuda.rehearsal.borrow().clone().ok_or(Error::State(
             "the graphs are not a rehearsal's and hold no memory to rehearse in",
@@ -1466,6 +1481,7 @@ impl Graphs {
         let rehearsed = computing(Some(&rehearsal), runner.packages(), || {
             runner.forward(bucket)
         });
+        let issued = began.elapsed();
 
         // The forward's copies read the slot, and its kernels the memory: both are free once the
         // stream ran what the forward issued, whether it ran to its end or not. Preserve any
@@ -1477,7 +1493,10 @@ impl Graphs {
         released?;
         recorded?;
         synced?;
-        Ok(())
+        Ok(Rehearsed {
+            issued,
+            waited: began.elapsed().saturating_sub(issued),
+        })
     }
 
     /// Captures `bucket`'s forward under `kernels` on these graphs' stream, checking the
