@@ -187,15 +187,21 @@ fn group(
     })
 }
 
-/// The weights of `plan` (computed for `request`, one target rank on its GPU) that a conversion
-/// between layouts gives whole, each with its staging and its gather: those of the target
-/// storages `wanted` whose every byte a copy, a conversion or padding writes.
-pub(super) fn plan(request: &Request, plan: &Manifest, wanted: &[u32]) -> Vec<Converted> {
+/// The weights of target rank `rank` of `plan` (computed for `request`, each target rank on its
+/// GPU) that a conversion between layouts gives whole, each with its staging and its gather:
+/// those of the rank's target storages `wanted` whose every byte a copy, a conversion or padding
+/// writes.
+pub(super) fn plan(
+    request: &Request,
+    plan: &Manifest,
+    rank: u32,
+    wanted: &[u32],
+) -> Vec<Converted> {
     let source_storages = |rank: u32| source_storages(request, rank);
     let target_storages = request
         .target
         .ranks
-        .first()
+        .get(rank as usize)
         .map(|rank| rank.storages.as_slice())
         .unwrap_or_default();
 
@@ -225,7 +231,7 @@ pub(super) fn plan(request: &Request, plan: &Manifest, wanted: &[u32]) -> Vec<Co
             continue;
         };
         if staging.side == Side::Target
-            && staging.rank == 0
+            && staging.rank == rank
             && let Some(group) = group(staging, target_storages, &decode.fields, &mut forms)
         {
             staging_storage.insert(decode.staging, group.storage);
@@ -240,7 +246,7 @@ pub(super) fn plan(request: &Request, plan: &Manifest, wanted: &[u32]) -> Vec<Co
     // manifests plan in linear time.
     let mut copies_by_storage: HashMap<u32, Vec<&ManifestCopy>> = HashMap::new();
     for copy in &plan.copies {
-        if copy.target.rank != 0 {
+        if copy.target.rank != rank {
             continue;
         }
         let destination = match copy.target.space {
@@ -253,7 +259,7 @@ pub(super) fn plan(request: &Request, plan: &Manifest, wanted: &[u32]) -> Vec<Co
     }
     let mut fills_by_storage: HashMap<u32, Vec<&Fill>> = HashMap::new();
     for fill in &plan.fills {
-        if fill.rank == 0 {
+        if fill.rank == rank {
             fills_by_storage.entry(fill.storage).or_default().push(fill);
         }
     }
@@ -634,7 +640,7 @@ mod tests {
             let manifest = Manifest::compute(&request).unwrap();
             assert!(!manifest.decodes.is_empty(), "the half converts");
 
-            let converted = plan(&request, &manifest, &[0]);
+            let converted = plan(&request, &manifest, 0, &[0]);
             let [weight] = converted.as_slice() else {
                 panic!("one weight converts, not {}", converted.len());
             };
@@ -723,7 +729,7 @@ mod tests {
         assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
         assert!(!manifest.decodes.is_empty(), "the half converts");
 
-        let converted = plan(&request, &manifest, &[0]);
+        let converted = plan(&request, &manifest, 0, &[0]);
         let [weight] = converted.as_slice() else {
             panic!("one weight converts, not {}", converted.len());
         };
@@ -863,7 +869,7 @@ mod tests {
             !manifest.encodes.is_empty() || !manifest.decodes.is_empty(),
             "{label}: expected a conversion"
         );
-        let converted = plan(&request, &manifest, &[0]);
+        let converted = plan(&request, &manifest, 0, &[0]);
         let [weight] = converted.as_slice() else {
             panic!(
                 "{label}: expected 1 converted weight, got {}",

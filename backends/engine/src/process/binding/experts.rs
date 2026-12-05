@@ -80,12 +80,19 @@ impl WeightBinding {
             .collect();
         replacement.loaded = true;
 
+        // The ranks derive what copies give them from one copy manifest of the host, which they
+        // meet to compute ([`crate::memory::derive::host`]).
+        let shares = crate::memory::derive::host::HostPlan::shares(inputs.len());
         let orders: Vec<Result<Vec<(WeightKey, bool)>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = inputs
                 .iter()
-                .map(|(model, weights, serving)| {
+                .zip(shares)
+                .enumerate()
+                .map(|(member, ((model, weights, serving), share))| {
                     let target = &target;
-                    scope.spawn(move || reload(model.as_ref(), weights, serving, target))
+                    scope.spawn(move || {
+                        reload(model.as_ref(), weights, serving, target, (member, share))
+                    })
                 })
                 .collect();
 

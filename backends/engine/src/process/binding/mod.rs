@@ -685,20 +685,23 @@ fn publish(gauge: Option<&AtomicU64>, cache: &KvCacheMemory) {
 }
 
 /// One rank's second load of `target` through `weights`, beside the weights of `serving`: it
-/// publishes what changed and returns the load's order. A load that fails leaves the store with
-/// no load in progress; what it published is the discard's to release.
+/// publishes what changed and returns the load's order. `host` is the rank's place among the
+/// process's ranks and its share of their meeting, which computes the host's copy manifest the
+/// ranks derive their weights from. A load that fails leaves the store with no load in progress;
+/// what it published is the discard's to release.
 fn reload(
     model: &dyn ModelLoad,
     weights: &WeightStore,
     serving: &[(WeightKey, bool)],
     target: &Target,
+    host: (usize, crate::memory::derive::host::HostShare),
 ) -> Result<Vec<(WeightKey, bool)>> {
     // The weights of the target that copies of what the host's GPUs retain give whole (an
     // expert this rank does not hold, from the peer GPU that does) are derived on this rank's
     // GPU before the load, which then maps them; the rest it rearranges or reads.
     let meta = MetaWeights::new();
     model.load(target, &meta).map_err(Error::Invalid)?;
-    let derived = crate::memory::derive::derive(weights, &meta.into_loads(), &[])?;
+    let derived = crate::memory::derive::derive(weights, &meta.into_loads(), &[], host)?;
     if derived.derived > 0 {
         tracing::info!(
             device = %weights.device(),
