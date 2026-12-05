@@ -347,50 +347,57 @@ impl<'r> Context<'r> {
         }
     }
 
-    /// The bytes of target rank `rank`'s regions that the source ranks on
-    /// GPU `gpu` hold.
-    fn local_bytes(&self, overlaps: &Overlaps<'_>, rank: usize, gpu: Gpu) -> u64 {
-        let mut bytes = 0;
+    /// Target rank `rank`'s costs on each of the request's GPUs, in their order: the bytes of
+    /// its regions that the source ranks on that GPU hold, and how long the busiest link into
+    /// that GPU takes to carry the bytes of its regions that its sources hold elsewhere (each
+    /// source's shared bytes over the links from where its chunks lie, split by the chunks'
+    /// lengths, at the links' measured bandwidths). A link no bandwidth is measured for carries
+    /// nothing a manifest can use and adds nothing. The link time is what placing the rank on
+    /// the GPU loads the links into it with, and the GPU assignment breaks ties of local bytes
+    /// by it.
+    ///
+    /// Each target field meets its sources once and each source's shared elements are counted
+    /// once for every GPU: a rank of a checkpoint of one module an expert has hundreds of
+    /// thousands of fields. Every GPU's link loads add in the order of the rank's fields, their
+    /// sources and the sources' chunks, as a pass per GPU adds them.
+    fn row(&self, overlaps: &Overlaps<'_>, rank: usize) -> (Vec<u64>, Vec<f64>) {
+        let gpus = &self.request.gpus;
+        let receivers: Vec<LinkEnd> = gpus
+            .iter()
+            .map(|gpu| LinkEnd::Device { gpu: *gpu })
+            .collect();
+        let mut local = vec![0; gpus.len()];
+        let mut loads: Vec<BTreeMap<LinkEnd, f64>> = vec![BTreeMap::new(); gpus.len()];
         for held in &self.request.target.ranks[rank].storages {
-            for field in &held.layout.fields {
-                for source in &overlaps.meeting(field) {
-                    let rank = &self.request.source.ranks[source.rank as usize];
-                    if !rank.storages[source.storage as usize]
-                        .chunks
+            // Whether every chunk of the target storage lies on each GPU were the rank placed
+            // there: only then are a source's bytes on that GPU kept where they are.
+            let held_on: Vec<bool> = receivers
+                .iter()
+                .zip(gpus)
+                .map(|(receiver, gpu)| {
+                    held.chunks
                         .iter()
-                        .all(|chunk| {
-                            chunk.binding.end(rank.gpu).ok() == Some(LinkEnd::Device { gpu })
-                        })
-                        || !held.chunks.iter().all(|chunk| {
-                            chunk.binding.end(Some(gpu)).ok() == Some(LinkEnd::Device { gpu })
-                        })
-                    {
-                        continue;
-                    }
-                    let other = self.field(Side::Source, *source);
-                    bytes += shared_elements(&field.logical, &other.logical) * field.element;
-                }
-            }
-        }
-        bytes
-    }
-
-    /// How long the busiest link into GPU `gpu` takes to carry the bytes of target rank `rank`'s
-    /// regions that its sources hold elsewhere: each source's shared bytes over the links from
-    /// where its chunks lie, split by the chunks' lengths, at the links' measured bandwidths. A
-    /// link no bandwidth is measured for carries nothing a manifest can use and adds nothing.
-    /// It is what placing the rank on `gpu` loads the links into `gpu` with, and the GPU
-    /// assignment breaks ties of local bytes by it.
-    fn inbound_seconds(&self, overlaps: &Overlaps<'_>, rank: usize, gpu: Gpu) -> f64 {
-        let receiver = LinkEnd::Device { gpu };
-        let mut loads: BTreeMap<LinkEnd, f64> = BTreeMap::new();
-        for held in &self.request.target.ranks[rank].storages {
+                        .all(|chunk| chunk.binding.end(Some(*gpu)).ok().as_ref() == Some(receiver))
+                })
+                .collect();
             for field in &held.layout.fields {
                 for source in &overlaps.meeting(field) {
                     let source_rank = &self.request.source.ranks[source.rank as usize];
                     let storage = &source_rank.storages[source.storage as usize];
                     let other = self.field(Side::Source, *source);
                     let shared = shared_elements(&field.logical, &other.logical) * field.element;
+
+                    // The source's bytes count on each GPU that holds every chunk of its
+                    // storage.
+                    for (index, receiver) in receivers.iter().enumerate() {
+                        let source_on = storage.chunks.iter().all(|chunk| {
+                            chunk.binding.end(source_rank.gpu).ok().as_ref() == Some(receiver)
+                        });
+                        if source_on && held_on[index] {
+                            local[index] += shared;
+                        }
+                    }
+
                     let total: u64 = storage.chunks.iter().map(|chunk| chunk.length).sum();
                     if shared == 0 || total == 0 {
                         continue;
@@ -399,25 +406,31 @@ impl<'r> Context<'r> {
                         let Ok(end) = chunk.binding.end(source_rank.gpu) else {
                             continue;
                         };
-                        // Bytes already on the GPU cross no link.
-                        if end == receiver {
-                            continue;
-                        }
-                        let Some(bandwidth) = self
-                            .rates
-                            .links
-                            .get(&(end.clone(), receiver.clone()))
-                            .filter(|bandwidth| **bandwidth > 0.0)
-                        else {
-                            continue;
-                        };
                         let bytes = shared as f64 * chunk.length as f64 / total as f64;
-                        *loads.entry(end).or_insert(0.0) += bytes / bandwidth;
+                        for (index, receiver) in receivers.iter().enumerate() {
+                            // Bytes already on the GPU cross no link.
+                            if end == *receiver {
+                                continue;
+                            }
+                            let Some(bandwidth) = self
+                                .rates
+                                .links
+                                .get(&(end.clone(), receiver.clone()))
+                                .filter(|bandwidth| **bandwidth > 0.0)
+                            else {
+                                continue;
+                            };
+                            *loads[index].entry(end.clone()).or_insert(0.0) += bytes / bandwidth;
+                        }
                     }
                 }
             }
         }
-        loads.into_values().fold(0.0, f64::max)
+        let seconds = loads
+            .into_iter()
+            .map(|loads| loads.into_values().fold(0.0, f64::max))
+            .collect();
+        (local, seconds)
     }
 }
 
@@ -692,18 +705,7 @@ impl Context<'_> {
             let computing: Vec<_> = (0..self.request.target.ranks.len())
                 .map(|rank| {
                     let overlaps = &overlaps;
-                    scope.spawn(move || {
-                        let gpus = &self.request.gpus;
-                        let local = gpus
-                            .iter()
-                            .map(|gpu| self.local_bytes(overlaps, rank, *gpu))
-                            .collect();
-                        let seconds = gpus
-                            .iter()
-                            .map(|gpu| self.inbound_seconds(overlaps, rank, *gpu))
-                            .collect();
-                        (local, seconds)
-                    })
+                    scope.spawn(move || self.row(overlaps, rank))
                 })
                 .collect();
             computing
