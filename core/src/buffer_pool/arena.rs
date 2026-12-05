@@ -4413,23 +4413,24 @@ proof fn lemma_end_musts(pre: ArenasView, s1: ArenasView, post: ArenasView, f: F
     };
 }
 
-/// Numbers once a move ended: its retirement takes the move's number.
-#[verifier::rlimit(30)]
-proof fn lemma_end_ids(pre: ArenasView, s1: ArenasView, post: ArenasView, f: Finished, fl: Flight, j: int, sa: int, src: Held, da: int, dst: Held)
+/// The moves once the `j`-th ended: the others, each with its number, below the next number and
+/// apart from every other's number and source.
+proof fn lemma_end_flight_ids(pre: ArenasView, post: ArenasView, f: Finished, j: int)
     requires
         spec_ids_wf(pre),
-        move_ended(pre, s1, f, fl, j, sa, src, da, dst),
-        post.retirements == s1.retirements,
-        post.flights == s1.flights,
+        0 <= j < pre.flights.len(),
+        pre.flights[j].id == f.spec_id(),
+        post.flights == pre.flights.remove(j),
         pre.next_id <= post.next_id,
-        question_below(post.question, post.next_id),
     ensures
-        spec_ids_wf(post),
-        spec_records(pre, post, Input::Finished(f)),
         spec_flights(pre, post, Input::Finished(f)),
+        forall|jj: int| 0 <= jj < post.flights.len() ==> (#[trigger] post.flights[jj]).id < post.next_id,
+        forall|a: int, b: int|
+            #![trigger post.flights[a], post.flights[b]]
+            0 <= a < post.flights.len() && 0 <= b < post.flights.len() && a != b ==> post.flights[a].id
+                != post.flights[b].id && post.flights[a].from != post.flights[b].from,
 {
-    let last = pre.retirements.len() as int;
-    assert(fl.id < pre.next_id);
+    // `post.flights[k]` is `pre.flights[k]` before the ended move and `pre.flights[k + 1]` after it.
     assert forall|k: int| 0 <= k < post.flights.len() implies pre.flights.contains(#[trigger] post.flights[k])
         && post.flights[k].id != f.spec_id() by {
         let kk = if k < j { k } else { k + 1 };
@@ -4443,12 +4444,48 @@ proof fn lemma_end_ids(pre: ArenasView, s1: ArenasView, post: ArenasView, f: Fin
         let k = if i < j { i } else { i - 1 };
         assert(post.flights[k] == pre.flights[i]);
     };
+    assert forall|jj: int| 0 <= jj < post.flights.len() implies (#[trigger] post.flights[jj]).id < post.next_id by {
+        let kk = if jj < j { jj } else { jj + 1 };
+        assert(post.flights[jj] == pre.flights[kk]);
+    };
+    assert forall|a: int, b: int|
+        #![trigger post.flights[a], post.flights[b]]
+        0 <= a < post.flights.len() && 0 <= b < post.flights.len() && a != b implies post.flights[a].id
+        != post.flights[b].id && post.flights[a].from != post.flights[b].from by {
+        let ka = if a < j { a } else { a + 1 };
+        let kb = if b < j { b } else { b + 1 };
+        assert(post.flights[a] == pre.flights[ka] && post.flights[b] == pre.flights[kb]);
+    };
+}
+
+/// The retirements once a move ended: those of `pre` as they were, and at most one more, which
+/// takes the ended move's number; every number below the next and apart from every other's.
+proof fn lemma_end_retirement_ids(pre: ArenasView, post: ArenasView, f: Finished, j: int)
+    requires
+        spec_ids_wf(pre),
+        0 <= j < pre.flights.len(),
+        pre.flights[j].id == f.spec_id(),
+        post.retirements.len() == pre.retirements.len() || post.retirements.len() == pre.retirements.len() + 1,
+        forall|i: int| 0 <= i < pre.retirements.len() ==> #[trigger] post.retirements[i] == pre.retirements[i],
+        post.retirements.len() == pre.retirements.len() + 1 ==> post.retirements.last().id == f.spec_id(),
+        pre.next_id <= post.next_id,
+    ensures
+        spec_records(pre, post, Input::Finished(f)),
+        forall|i: int| 0 <= i < post.retirements.len() ==> (#[trigger] post.retirements[i]).id < post.next_id,
+        forall|i: int, k: int|
+            #![trigger post.retirements[i], post.retirements[k]]
+            0 <= i < post.retirements.len() && 0 <= k < post.retirements.len() && i != k ==> post.retirements[i].id
+                != post.retirements[k].id,
+{
+    let last = pre.retirements.len() as int;
+    // The ended move's number was issued, and no retirement of `pre` has it.
+    assert(pre.flights[j].id < pre.next_id);
     assert forall|i: int| 0 <= i < pre.retirements.len() implies post.retirements.contains(#[trigger] pre.retirements[i]) by {
         assert(post.retirements[i] == pre.retirements[i]);
     };
     assert forall|k: int| 0 <= k < post.retirements.len() implies pre.retirements.contains(#[trigger] post.retirements[k])
         || post.retirements[k].id == f.spec_id() by {
-        if k < pre.retirements.len() {
+        if k < last {
             assert(post.retirements[k] == pre.retirements[k]);
         }
     };
@@ -4471,18 +4508,26 @@ proof fn lemma_end_ids(pre: ArenasView, s1: ArenasView, post: ArenasView, f: Fin
             assert(pre.retirements[k].id != pre.flights[j].id);
         }
     };
-    assert forall|jj: int| 0 <= jj < post.flights.len() implies (#[trigger] post.flights[jj]).id < post.next_id by {
-        let kk = if jj < j { jj } else { jj + 1 };
-        assert(post.flights[jj] == pre.flights[kk]);
-    };
-    assert forall|a: int, b: int|
-        #![trigger post.flights[a], post.flights[b]]
-        0 <= a < post.flights.len() && 0 <= b < post.flights.len() && a != b implies post.flights[a].id
-        != post.flights[b].id && post.flights[a].from != post.flights[b].from by {
-        let ka = if a < j { a } else { a + 1 };
-        let kb = if b < j { b } else { b + 1 };
-        assert(post.flights[a] == pre.flights[ka] && post.flights[b] == pre.flights[kb]);
-    };
+}
+
+/// Once a move ended, no retirement has the number of a move still in flight: the new retirement
+/// takes the ended move's number, which no other move has.
+proof fn lemma_end_ids_apart(pre: ArenasView, post: ArenasView, f: Finished, j: int)
+    requires
+        spec_ids_wf(pre),
+        0 <= j < pre.flights.len(),
+        pre.flights[j].id == f.spec_id(),
+        post.flights == pre.flights.remove(j),
+        forall|i: int| 0 <= i < pre.retirements.len() ==> #[trigger] post.retirements[i] == pre.retirements[i],
+        post.retirements.len() > pre.retirements.len() ==> post.retirements.len() == pre.retirements.len() + 1
+            && post.retirements.last().id == f.spec_id(),
+    ensures
+        forall|i: int, jj: int|
+            #![trigger post.retirements[i], post.flights[jj]]
+            0 <= i < post.retirements.len() && 0 <= jj < post.flights.len() ==> post.retirements[i].id
+                != post.flights[jj].id,
+{
+    let last = pre.retirements.len() as int;
     assert forall|i: int, jj: int|
         #![trigger post.retirements[i], post.flights[jj]]
         0 <= i < post.retirements.len() && 0 <= jj < post.flights.len() implies post.retirements[i].id
@@ -4495,6 +4540,32 @@ proof fn lemma_end_ids(pre: ArenasView, s1: ArenasView, post: ArenasView, f: Fin
             assert(pre.flights[kk].id != pre.flights[j].id);
         }
     };
+}
+
+/// Numbers once a move ended: its retirement takes the move's number. Each family of numbers is
+/// its own lemma, stated over the plain facts of `move_ended` it reads, so that no one query
+/// carries every quantifier of the ledger.
+proof fn lemma_end_ids(pre: ArenasView, s1: ArenasView, post: ArenasView, f: Finished, fl: Flight, j: int, sa: int, src: Held, da: int, dst: Held)
+    requires
+        spec_ids_wf(pre),
+        move_ended(pre, s1, f, fl, j, sa, src, da, dst),
+        post.retirements == s1.retirements,
+        post.flights == s1.flights,
+        pre.next_id <= post.next_id,
+        question_below(post.question, post.next_id),
+    ensures
+        spec_ids_wf(post),
+        spec_records(pre, post, Input::Finished(f)),
+        spec_flights(pre, post, Input::Finished(f)),
+{
+    // The retirements `move_ended` states: those of `pre`, and the move's when it retires.
+    assert(forall|i: int| 0 <= i < pre.retirements.len() ==> #[trigger] post.retirements[i] == pre.retirements[i]);
+    if retires(f, fl) {
+        assert(post.retirements.last().id == f.spec_id());
+    }
+    lemma_end_flight_ids(pre, post, f, j);
+    lemma_end_retirement_ids(pre, post, f, j);
+    lemma_end_ids_apart(pre, post, f, j);
 }
 
 /// Once a move ended, every other move's source and destination are held for it.
@@ -5366,6 +5437,13 @@ proof fn lemma_move_progress(
             _ => false,
         },
 {
+    // The arenas' and the holds' parts of the ledger's invariant (`migrating` states it of `c0`)
+    // and the order of an arena's ranges are read by none of these facts: hidden, they are not
+    // instantiated over every pair of ranges the proof names. The moves' and the numbers' parts
+    // stay, for the moves the outputs name.
+    hide(spec_arenas_wf);
+    hide(spec_holds_wf);
+    hide(ordered);
     let n = moving_range(to, align, fid);
     let last = c0.flights.len() as int;
     assert(c1.flights[last] == c1.flights.last());
@@ -6906,14 +6984,174 @@ impl Arenas {
         }
     }
 
+    /// The source of the move `fl` at its end by `fin`, the `sk`-th range `src` of the arena at
+    /// `sa`. When the end retires it, a retirement under the move's number waits for the batches
+    /// that read it (`after`, and those of a release of the block while it moved) and the range
+    /// takes it; otherwise the ledger is left as it was. Only the source's arena and the
+    /// retirements change.
+    fn end_source(&mut self, fin: &Finished, fl: &Flight, sa: usize, Ghost(sk): Ghost<int>, Ghost(src): Ghost<Held>)
+        requires
+            0 <= sa < old(self).view().arenas.len(),
+            arena_wf(old(self).view().arenas[sa as int].held, old(self).view().arenas[sa as int].bytes),
+            0 <= sk < old(self).view().arenas[sa as int].held.len(),
+            old(self).view().arenas[sa as int].held[sk] == src,
+            src.offset == fl.from.offset,
+            src.hold == Hold::Live(fl.block),
+            fl.id == fin.spec_id(),
+        ensures
+            final(self).view() == (ArenasView {
+                arenas: final(self).view().arenas,
+                retirements: final(self).view().retirements,
+                ..old(self).view()
+            }),
+            final(self).outputs == old(self).outputs,
+            final(self).pending == old(self).pending,
+            retires(*fin, *fl) ==> {
+                &&& final(self).view().retirements.len() == old(self).view().retirements.len() + 1
+                &&& forall|i: int|
+                    0 <= i < old(self).view().retirements.len() ==> #[trigger] final(self).view().retirements[i]
+                        == old(self).view().retirements[i]
+                &&& final(self).view().retirements.last().id == fl.id
+                &&& final(self).view().retirements.last().readers@ == finish_readers(*fin, *fl)
+            },
+            !retires(*fin, *fl) ==> final(self).view() == old(self).view(),
+            final(self).view().arenas.len() == old(self).view().arenas.len(),
+            forall|b: int|
+                0 <= b < old(self).view().arenas.len() && b != sa ==> #[trigger] final(self).view().arenas[b]
+                    == old(self).view().arenas[b],
+            final(self).view().arenas[sa as int].index == old(self).view().arenas[sa as int].index,
+            final(self).view().arenas[sa as int].medium == old(self).view().arenas[sa as int].medium,
+            final(self).view().arenas[sa as int].bytes == old(self).view().arenas[sa as int].bytes,
+            final(self).view().arenas[sa as int].owner == old(self).view().arenas[sa as int].owner,
+            arena_wf(final(self).view().arenas[sa as int].held, final(self).view().arenas[sa as int].bytes),
+            // Every other range of the source's arena stays at its place.
+            final(self).view().arenas[sa as int].held.len() == old(self).view().arenas[sa as int].held.len(),
+            forall|k: int|
+                0 <= k < old(self).view().arenas[sa as int].held.len() && k != sk ==> #[trigger] final(self).view().arenas[sa
+                    as int].held[k] == old(self).view().arenas[sa as int].held[k],
+            forall|x: Held|
+                #[trigger] final(self).view().arenas[sa as int].held.contains(x) <==> ((old(self).view().arenas[sa as int].held.contains(x)
+                    && x != src) || x == source_after(*fin, *fl, src)),
+    {
+        if fin.ok || fl.released.is_some() {
+            let mut readers = copy_stamps(&fin.after);
+            if let Some(rs) = &fl.released {
+                append_stamps(&mut readers, rs);
+            }
+            self.retirements.push(Retirement { id: fl.id, readers });
+            self.arenas[sa].held.set_hold(fl.from.offset, Ghost(sk), Hold::Retired { retirement: fl.id });
+        } else {
+            proof {
+                // The source keeps its hold: it is its own range after the end.
+                assert(source_after(*fin, *fl, src) == src);
+            }
+        }
+    }
+
+    /// The destination of the move `fl` at its end by `fin`, when in an arena the `dk`-th range
+    /// `dst` of the arena at `da`. When the move ended well the range becomes the block's page, or
+    /// a range retired under the move's number when the block was released meanwhile; when it
+    /// failed the range is taken out, and its page is returned to be deallocated. A destination in
+    /// a tier changes nothing. Only the destination's arena changes.
+    fn end_destination(&mut self, fin: &Finished, fl: &Flight, da: usize, Ghost(dk): Ghost<int>, Ghost(dst): Ghost<Held>) -> (pages: Vec<Page>)
+        requires
+            is_page(fl.to) ==> {
+                &&& 0 <= da < old(self).view().arenas.len()
+                &&& arena_wf(old(self).view().arenas[da as int].held, old(self).view().arenas[da as int].bytes)
+                &&& 0 <= dk < old(self).view().arenas[da as int].held.len()
+                &&& old(self).view().arenas[da as int].held[dk] == dst
+                &&& dst.offset == page_in(fl.to).offset
+            },
+        ensures
+            final(self).view() == (ArenasView { arenas: final(self).view().arenas, ..old(self).view() }),
+            final(self).outputs == old(self).outputs,
+            final(self).pending == old(self).pending,
+            pages@ == (if is_page(fl.to) && !fin.spec_ok() { seq![page_in(fl.to)] } else { Seq::<Page>::empty() }),
+            !is_page(fl.to) ==> final(self).view().arenas == old(self).view().arenas,
+            is_page(fl.to) ==> {
+                &&& final(self).view().arenas.len() == old(self).view().arenas.len()
+                &&& forall|b: int|
+                    0 <= b < old(self).view().arenas.len() && b != da ==> #[trigger] final(self).view().arenas[b]
+                        == old(self).view().arenas[b]
+                &&& final(self).view().arenas[da as int].index == old(self).view().arenas[da as int].index
+                &&& final(self).view().arenas[da as int].medium == old(self).view().arenas[da as int].medium
+                &&& final(self).view().arenas[da as int].bytes == old(self).view().arenas[da as int].bytes
+                &&& final(self).view().arenas[da as int].owner == old(self).view().arenas[da as int].owner
+                &&& arena_wf(final(self).view().arenas[da as int].held, final(self).view().arenas[da as int].bytes)
+                &&& fin.spec_ok() ==> forall|x: Held|
+                    #[trigger] final(self).view().arenas[da as int].held.contains(x) <==> ((old(self).view().arenas[da
+                        as int].held.contains(x) && x != dst) || x == destination_after(*fl, dst))
+                &&& !fin.spec_ok() ==> forall|x: Held|
+                    #[trigger] final(self).view().arenas[da as int].held.contains(x) <==> (old(self).view().arenas[da
+                        as int].held.contains(x) && x != dst)
+                &&& !fin.spec_ok() ==> free_in(final(self).view().arenas[da as int].held, dst.offset as int, dst.bytes as int)
+            },
+    {
+        let mut pages: Vec<Page> = Vec::new();
+        match fl.to {
+            Location::Page(q) => {
+                if !fin.ok {
+                    self.arenas[da].held.remove(q.offset, Ghost(dk));
+                    pages.push(q);
+                } else if fl.released.is_none() {
+                    self.arenas[da].held.set_hold(q.offset, Ghost(dk), Hold::Live(fl.block));
+                } else {
+                    self.arenas[da].held.set_hold(q.offset, Ghost(dk), Hold::Retired { retirement: fl.id });
+                }
+            },
+            Location::Tier(_) => {},
+        }
+        proof {
+            if is_page(fl.to) && !fin.spec_ok() {
+                assert(pages@ =~= seq![page_in(fl.to)]);
+            } else {
+                assert(pages@ =~= Seq::<Page>::empty());
+            }
+        }
+        pages
+    }
+
+    /// The outputs of the move `fl`'s end by `fin`: the deallocation of `pages`, the failed
+    /// destination's page if any, and the repointing of the block's tables when the move ended
+    /// well and its block was not released. Only the outputs change.
+    fn end_outputs(&mut self, fin: &Finished, fl: &Flight, pages: Vec<Page>)
+        requires
+            old(self).outputs.wf(),
+        ensures
+            final(self).view() == (ArenasView { outputs: final(self).view().outputs, ..old(self).view() }),
+            final(self).outputs.wf(),
+            final(self).pending == old(self).pending,
+            super::seq_extends(old(self).view().outputs, final(self).view().outputs),
+            forall|k: int|
+                old(self).view().outputs.len() <= k < final(self).view().outputs.len()
+                    ==> match #[trigger] final(self).view().outputs[k] {
+                    Output::Deallocate(d) => d.spec_pages() == pages@ && pages@.len() > 0,
+                    Output::Repointed(r) => fin.spec_ok() && fl.released.is_none() && r.spec_block() == fl.block
+                        && r.spec_from() == fl.from && r.spec_to() == fl.to,
+                    _ => false,
+                },
+            pages@.len() > 0 ==> match final(self).view().outputs[old(self).view().outputs.len() as int] {
+                Output::Deallocate(d) => d.spec_pages() == pages@,
+                _ => false,
+            } && old(self).view().outputs.len() < final(self).view().outputs.len(),
+    {
+        if pages.len() > 0 {
+            self.outputs.push_back(Output::Deallocate(Deallocate { owner: self.lessee, pages }));
+        }
+        if fin.ok && fl.released.is_none() {
+            self.outputs.push_back(Output::Repointed(Repointed { block: fl.block, from: fl.from, to: fl.to }));
+        }
+    }
+
     /// A move ended: `ok` when its copy and the workers' repointing of its block's tables
     /// succeeded, `after` the stamps of the last batches that read the page at its old place.
     ///
     /// When it ended well, the destination becomes the block's page and the source is retired
     /// under `after`; when it failed, the destination is free again and the source stays the
     /// block's page. A move whose block was released meanwhile retires both under `after` and the
-    /// release's stamps (I3).
-    #[verifier::rlimit(30)]
+    /// release's stamps (I3). The source, the destination and the outputs each change in a step of
+    /// their own (`end_source`, `end_destination`, `end_outputs`), whose postconditions are the
+    /// facts `lemma_end_state` reads.
     fn finished(&mut self, fin: Finished)
         requires
             old(self).wf(),
@@ -6921,6 +7159,11 @@ impl Arenas {
             final(self).wf(),
             spec_take(old(self).view(), final(self).view(), Input::Finished(fin)),
     {
+        // Every arena's ranges are ordered (I1) and a range is found at the place of its offset:
+        // facts the steps and lemmas below read whole, so this body only passes them on. Hidden,
+        // they are not instantiated over every pair of the ranges of the four ledgers it names.
+        hide(ordered);
+        hide(extents::place);
         let ghost pre = self.view();
         let ghost input = Input::Finished(fin);
         let j = match self.flight_index(fin.id) {
@@ -6962,50 +7205,30 @@ impl Arenas {
         proof {
             assert(pre.arenas[sa as int].held[sk] == src);
             assert(pre.arenas[sa as int].held.contains(src));
+            assert(arena_wf(v0.arenas[sa as int].held, v0.arenas[sa as int].bytes));
             if is_page(fl.to) {
                 assert(pre.arenas[da as int].held[dk] == dst);
                 assert(pre.arenas[da as int].held.contains(dst));
+                assert(arena_wf(v0.arenas[da as int].held, v0.arenas[da as int].bytes));
             }
         }
-        if retire {
-            let mut readers = copy_stamps(&fin.after);
-            if let Some(rs) = &fl.released {
-                append_stamps(&mut readers, rs);
-            }
-            self.retirements.push(Retirement { id: fl.id, readers });
-            proof {
-                assert(arena_wf(v0.arenas[sa as int].held, v0.arenas[sa as int].bytes));
-            }
-            self.arenas[sa].held.set_hold(fl.from.offset, Ghost(sk), Hold::Retired { retirement: fl.id });
-        }
+        self.end_source(&fin, &fl, sa, Ghost(sk), Ghost(src));
         let ghost v1 = self.view();
-        let mut pages: Vec<Page> = Vec::new();
-        match fl.to {
-            Location::Page(q) => {
-                proof {
-                    // The destination is not the source: their holds differ.
-                    assert(v1.arenas[da as int].held[dk] == dst);
-                    assert(v1.arenas[da as int].held.contains(dst));
+        proof {
+            if is_page(fl.to) {
+                // The destination is not the source: their holds differ, so it keeps its place.
+                assert(src.hold != dst.hold);
+                if da == sa {
+                    assert(dk != sk);
                 }
-                if !fin.ok {
-                    self.arenas[da].held.remove(q.offset, Ghost(dk));
-                    pages.push(q);
-                } else if fl.released.is_none() {
-                    self.arenas[da].held.set_hold(q.offset, Ghost(dk), Hold::Live(fl.block));
-                } else {
-                    self.arenas[da].held.set_hold(q.offset, Ghost(dk), Hold::Retired { retirement: fl.id });
-                }
-            },
-            Location::Tier(_) => {},
+                assert(v1.arenas[da as int].held[dk] == dst);
+                assert(v1.arenas[da as int].held.contains(dst));
+            }
         }
+        let pages = self.end_destination(&fin, &fl, da, Ghost(dk), Ghost(dst));
         let ghost v2 = self.view();
         let ghost dealloc = pages@;
-        if pages.len() > 0 {
-            self.outputs.push_back(Output::Deallocate(Deallocate { owner: self.lessee, pages }));
-        }
-        if fin.ok && fl.released.is_none() {
-            self.outputs.push_back(Output::Repointed(Repointed { block: fl.block, from: fl.from, to: fl.to }));
-        }
+        self.end_outputs(&fin, &fl, pages);
         let ghost s1 = self.view();
         proof {
             lemma_end_state(pre, v0, v1, v2, s1, fin, fl, j as int, sa as int, src, da as int, dst, dealloc);
