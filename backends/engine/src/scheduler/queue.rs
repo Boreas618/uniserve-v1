@@ -194,6 +194,11 @@ fn names(taken: Option<(u8, u32, u32)>, class: u8, at: u32) -> bool {
 /// no request for one the pool wrote of its own: `Upcall`, `Move`, `Freed`), and the completion.
 pub(super) type Response = (runtime::RequestId, Option<runtime::Request>, Completion);
 
+/// Maximum keys in one `Request::Evict` record: bounds each eviction's time on the shared
+/// buffer-pool thread to a sub-millisecond slice so a bulk flush interleaves with a sibling
+/// session's handoff requests rather than freezing the pool for tens of milliseconds.
+const MAX_EVICT_KEYS: usize = 128;
+
 impl Pair {
     /// The end `queue`, whose arenas are those of `arenas` (each with the group whose tables
     /// enter its pages) and whose context classes have the block shapes `classes`.
@@ -468,8 +473,9 @@ impl Pair {
         }
         let bound = self.ring() / 4;
         // Reserve header + length-word + alignment headroom so both the submission record and
-        // `Completion::Evicted` stay comfortably within `bound`.
-        let max_keys = (bound.saturating_sub(64) / KEY).max(1);
+        // `Completion::Evicted` stay comfortably within `bound`, while capping each batch at
+        // `MAX_EVICT_KEYS` so a bulk flush yields the buffer-pool thread between small slices.
+        let max_keys = (bound.saturating_sub(64) / KEY).clamp(1, MAX_EVICT_KEYS);
         if keys.len() <= max_keys {
             self.submit(runtime::Request::Evict { keys });
             return;
@@ -1804,5 +1810,31 @@ mod tests {
             }
         ));
         assert!(matches!(written[2], runtime::Request::Grow { .. }));
+    }
+
+    /// A bulk eviction splits into bounded chunks of at most `MAX_EVICT_KEYS` keys rather than
+    /// filling a quarter of the ring with one monolithic `Request::Evict`.
+    #[test]
+    fn bulk_evicts_split_into_bounded_slices() {
+        let (mut pair, mut pool) = test_pair();
+        let keys: Vec<storage::Key> = (0..(MAX_EVICT_KEYS * 2 + 5))
+            .map(|index| {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                storage::Key(bytes)
+            })
+            .collect();
+        pair.submit_evicts(keys);
+        pair.post().unwrap();
+
+        let written = drain_pool(&mut pool);
+        let lengths: Vec<usize> = written
+            .iter()
+            .map(|request| match request {
+                runtime::Request::Evict { keys } => keys.len(),
+                other => panic!("expected Request::Evict, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(lengths, vec![MAX_EVICT_KEYS, MAX_EVICT_KEYS, 5]);
     }
 }
