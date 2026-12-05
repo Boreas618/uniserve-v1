@@ -200,6 +200,7 @@ fn is_model_kind(kind: &str) -> bool {
             | "release"
             | "unmap"
             | "place"
+            | "remap"
             | "entry"
     )
 }
@@ -873,6 +874,23 @@ pub fn release(range: Range) {
         let result = ledger.release(range);
         ledger.note_infallible(result);
     }
+}
+
+/// States that the owner of directly addressed `range` replaced its backing in place, at
+/// unchanged addresses and with its contents carried over (a graph pool's suspend or restore, an
+/// expert weight rebind). The ledger refuses it (`Rule::Unended`) while a use of the range is not
+/// observed ended; leases of the range stay live across it.
+pub fn remap(range: Range) {
+    let Range::Address(_) = range else {
+        return;
+    };
+    apply_model_infallible(
+        "remap",
+        |line| {
+            let _ = write!(line, " range={range}");
+        },
+        |ledger| ledger.remap(range),
+    );
 }
 
 /// States that `range` was unmapped because its owner dropped (a pool or a segmented mapping

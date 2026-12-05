@@ -636,6 +636,11 @@ impl Replay<'_> {
                 self.follow(range)?;
                 DeviceInput::Release { range }
             }
+            "remap" => {
+                let range = self.range(record)?;
+                self.follow(range)?;
+                DeviceInput::Remap { range }
+            }
             "unmap" => {
                 let name = record.field("range")?;
                 if let Some(&unit) = self.names.units.get(name) {
@@ -773,6 +778,7 @@ fn step(input: &DeviceInput) -> String {
         DeviceInput::Release { range } => format!("release {range}"),
         DeviceInput::Unmap { range } => format!("unmap {range}"),
         DeviceInput::Place { range } => format!("place {range}"),
+        DeviceInput::Remap { range } => format!("remap {range}"),
         DeviceInput::SetEntry { entry, unit } => format!("entry {entry} {}", optional(unit)),
         DeviceInput::GiveBack { unit } => format!("giveback {unit}"),
         DeviceInput::Grow { unit } => format!("grow {unit}"),

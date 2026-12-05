@@ -163,9 +163,10 @@ fn check_order() {
     );
 }
 
-/// Lease & address rules (`NoUnmappedUse`): direct ranges require a live lease, leases cannot
-/// return before uses end, retiring ranges cannot unmap while leased, and mapped ranges cannot
-/// be double-mapped.
+/// Lease, address and remap rules (`NoUnmappedUse`): direct ranges require a live lease, leases
+/// cannot return before uses end, retiring ranges cannot unmap while leased, mapped ranges cannot
+/// be double-mapped, and a backing is replaced in place only once every use of the range ended
+/// (live leases may remain).
 fn check_leases_and_address() {
     let mut m = DeviceModel::new(1, 1, &vec![true], 0, &vec![]);
     expect_ok(&mut m, DeviceInput::Map { range: 0 }, "lease: map");
@@ -216,6 +217,13 @@ fn check_leases_and_address() {
         "NoUnmappedUse",
         "return lease before use observed",
     );
+    expect_refused(
+        &mut m,
+        DeviceInput::Remap { range: 0 },
+        Rule::Unended,
+        "NoUnmappedUse",
+        "remap while a use is not observed ended",
+    );
     expect_ok(&mut m, DeviceInput::Release { range: 0 }, "lease: release");
     expect_refused(
         &mut m,
@@ -246,6 +254,12 @@ fn check_leases_and_address() {
         &mut m,
         DeviceInput::Map { range: 0 },
         "lease: remap after unmap",
+    );
+    expect_ok(&mut m, DeviceInput::Grant { range: 0 }, "remap: grant 1");
+    expect_ok(
+        &mut m,
+        DeviceInput::Remap { range: 0 },
+        "remap: replace the backing under a live lease with no use in flight",
     );
 }
 
