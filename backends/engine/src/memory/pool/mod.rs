@@ -384,7 +384,7 @@ impl KvCacheMemory {
         };
         let arena = Arena::meta(config.units, config.unit_bytes, step.bytes(), protection)?;
         let tables = PageTables::meta(&config.layout, config.slots, config.width)?;
-        let per_page = per_page_states(&config.layout, arena.region_bytes(), None)?;
+        let per_page = per_page_states(&config.layout, arena.appended_bytes(), None)?;
 
         Ok(Self {
             config,
@@ -486,12 +486,7 @@ impl KvCacheMemory {
             owner,
             stream,
         };
-        let per_page_bytes = if arena.trial_spare_info().is_some() {
-            arena.bytes()
-        } else {
-            arena.step_va_start()
-        };
-        let per_page = per_page_states(&config.layout, per_page_bytes, Some(&taken))?;
+        let per_page = per_page_states(&config.layout, arena.appended_bytes(), Some(&taken))?;
         let scale_reducer = if per_page
             .iter()
             .any(|state| state.is_compact() && state.has_scaled_parts())
@@ -686,6 +681,7 @@ impl KvCacheMemory {
                             position,
                             pages: Some(spare_pages.clone()),
                             reset: false,
+                            imported: false,
                             writable,
                         });
                         entries.push(EvacuatedEntry {
@@ -785,6 +781,7 @@ impl KvCacheMemory {
                             position: entry.position,
                             pages: Some(entry.orig_pages.clone()),
                             reset: false,
+                            imported: false,
                             writable: entry.writable,
                         });
                     }
@@ -843,6 +840,7 @@ impl KvCacheMemory {
                             position: entry.position,
                             pages: Some(entry.orig_pages.clone()),
                             reset: false,
+                            imported: false,
                             writable: entry.writable,
                         })
                         .collect();
@@ -2583,6 +2581,7 @@ mod tests {
                         position: 0,
                         pages: Some(vec![ro_page]),
                         reset: false,
+                        imported: false,
                         writable: false,
                     },
                     Change {
@@ -2591,6 +2590,7 @@ mod tests {
                         position: 1,
                         pages: Some(vec![rw_page]),
                         reset: true,
+                        imported: false,
                         writable: true,
                     },
                 ],
@@ -2709,6 +2709,7 @@ mod tests {
                         position: 0,
                         pages: Some(vec![committed_kv]),
                         reset: false,
+                        imported: false,
                         writable: false,
                     },
                     Change {
@@ -2717,6 +2718,7 @@ mod tests {
                         position: 1,
                         pages: Some(vec![tail_kv]),
                         reset: true,
+                        imported: false,
                         writable: true,
                     },
                     Change {
@@ -2725,6 +2727,7 @@ mod tests {
                         position: 0,
                         pages: Some(vec![live_state]),
                         reset: false,
+                        imported: false,
                         writable: true,
                     },
                     Change {
@@ -2733,6 +2736,7 @@ mod tests {
                         position: 1,
                         pages: Some(vec![ckpt_state]),
                         reset: false,
+                        imported: false,
                         writable: false,
                     },
                 ],
@@ -3256,6 +3260,7 @@ mod tests {
                         position: 0,
                         pages: Some(vec![committed_kv]),
                         reset: false,
+                        imported: false,
                         writable: false,
                     },
                     Change {
@@ -3264,6 +3269,7 @@ mod tests {
                         position: 1,
                         pages: Some(vec![tail_kv]),
                         reset: true,
+                        imported: false,
                         writable: true,
                     },
                     Change {
@@ -3272,6 +3278,7 @@ mod tests {
                         position: 0,
                         pages: Some(vec![live_state]),
                         reset: false,
+                        imported: false,
                         writable: true,
                     },
                     Change {
@@ -3280,6 +3287,7 @@ mod tests {
                         position: 1,
                         pages: Some(vec![ckpt_state]),
                         reset: false,
+                        imported: false,
                         writable: false,
                     },
                 ],

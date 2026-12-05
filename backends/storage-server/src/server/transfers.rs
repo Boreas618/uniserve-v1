@@ -300,6 +300,8 @@ impl Transfers {
             links: &self.links,
             ends: &self.ends,
             reads: &self.reads,
+            pools: &self.pools,
+            rows: &self.rows,
             task_ns: self.task_ns.unwrap_or(0),
         }
     }

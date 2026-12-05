@@ -1347,6 +1347,21 @@ impl PerPage {
     ) -> Result<()> {
         match &self.backing {
             PerPageBacking::Meta => Ok(()),
+            PerPageBacking::Shared {
+                written, scales, ..
+            } => {
+                batch.push(
+                    written.lease().slice(target, 1)?,
+                    written.lease().slice(source, 1)?,
+                )?;
+                for scale in scales.iter().flatten() {
+                    batch.push(
+                        scale.lease().slice(4 * target, 4)?,
+                        scale.lease().slice(4 * source, 4)?,
+                    )?;
+                }
+                Ok(())
+            }
             PerPageBacking::Split { written, scales } => {
                 written.copy_entry_sm(batch, target, source)?;
                 for arr in scales.iter().flatten() {

@@ -109,6 +109,8 @@ pub(super) fn plan(
         gpus,
         links,
         ends: calibration.ends.to_vec(),
+        pools: calibration.pools.to_vec(),
+        rows: calibration.rows.to_vec(),
         task_ns: calibration.task_ns,
     };
 
@@ -141,7 +143,7 @@ pub(super) fn plan(
         .collect();
     let mut placed = Vec::new();
     for span in manifest.bind(&request, &request.source).spans() {
-        let mut span = span.map_err(|error| format!("a copy of the handoff: {error}"))?;
+        let (_, mut span) = span.map_err(|error| format!("a copy of the handoff: {error}"))?;
         if let Region::Remote {
             transport: crossing,
             ..
@@ -943,6 +945,8 @@ mod tests {
                 links: &self.links,
                 ends: &[],
                 reads: &self.reads,
+                pools: &[],
+                rows: &[],
                 task_ns: 10_000,
             }
         }
