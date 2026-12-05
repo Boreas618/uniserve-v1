@@ -9,7 +9,7 @@ use super::region::{Span, atoms, volume};
 use super::sources::{Demand, Pair, Rates};
 use super::{
     Binding, Conversion, ConversionField, Copy, Costs, Endpoint, Error, Fill, Gpu, LinkLoad,
-    Manifest, Mapping, Missing, Reason, Request, Result, Side, Space, Staging,
+    Manifest, Mapping, Missing, Names, Reason, Request, Result, Side, Space, Staging,
 };
 use crate::Key;
 use crate::transfer::LinkEnd;
@@ -101,10 +101,10 @@ enum Block {
 struct Context<'r> {
     request: &'r Request,
     /// Source fields by logical tensor.
-    sources: HashMap<&'r str, Vec<FieldRef>>,
+    sources: HashMap<&'r str, Vec<FieldRef>, Names>,
     /// Encoded fields by `(side, rank)` then `group`, so group staging and conversion planning
     /// resolve members in O(group size) without scanning every field or aliasing by tensor name.
-    groups: HashMap<(Side, u32), HashMap<&'r str, Vec<FieldRef>>>,
+    groups: HashMap<(Side, u32), HashMap<&'r str, Vec<FieldRef>, Names>>,
     /// Source regions by GPU, retained allocation, byte offset and length.
     chunks: HashMap<(LinkEnd, Key, u64, u64), SourceChunk>,
     /// The measured links and ends.
@@ -113,8 +113,8 @@ struct Context<'r> {
 
 impl<'r> Context<'r> {
     fn new(request: &'r Request) -> Result<Self> {
-        let mut sources: HashMap<&str, Vec<FieldRef>> = HashMap::new();
-        let mut groups: HashMap<(Side, u32), HashMap<&str, Vec<FieldRef>>> = HashMap::new();
+        let mut sources: HashMap<&str, Vec<FieldRef>, Names> = HashMap::default();
+        let mut groups: HashMap<(Side, u32), HashMap<&str, Vec<FieldRef>, Names>> = HashMap::new();
         let mut chunks = HashMap::new();
         for (rank, source) in request.source.ranks.iter().enumerate() {
             for (storage, held) in source.storages.iter().enumerate() {
@@ -442,7 +442,7 @@ impl<'r> Context<'r> {
 /// every rank and GPU the costs are computed over. A source field the index leaves out shares
 /// no element with the target field, so its costs are the same either way.
 struct Overlaps<'r> {
-    by_tensor: HashMap<&'r str, Ordered>,
+    by_tensor: HashMap<&'r str, Ordered, Names>,
 }
 
 /// One tensor's source fields: those with first-dimension indices, as `(first index, last
