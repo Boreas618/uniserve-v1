@@ -449,10 +449,11 @@ impl Slot {
     }
 
     /// The moment the Transfer Server starts to hold the GPU's context: it enters the GPU's
-    /// exclusive device measurement window, flushes deferred driver calls, measures this
-    /// process's exact NVML device storage before and after retaining the primary context, and
-    /// settles `Item::TransferContext` to that exact measured delta. On CUDA OOM, it exits the
-    /// window, requests doubling-segment reclaim on the GPU, and retries.
+    /// exclusive device measurement window, retains and enters the primary context, flushes
+    /// deferred driver calls, measures this process's NVML storage minus its already-accounted
+    /// `cuMemCreate` and private VMM handles, and settles `Item::TransferContext` to that exact
+    /// driver-context size. On CUDA OOM, it exits the window, requests doubling-segment reclaim on
+    /// the GPU, and retries.
     fn retain(&self) -> Result<Arc<Session>, String> {
         const INITIAL_RECLAIM_BYTES: u64 = 256 << 20;
         const MAX_OOM_ATTEMPTS: usize = 6;
@@ -483,20 +484,32 @@ impl Slot {
                 })?;
 
             let _ = platform::reclaim::flush();
-            let before = nvml.process_storage(self.gpu.device).unwrap_or(0);
             match PrimaryContext::retain(self.gpu.device) {
                 Ok(context) => {
                     // Enter the context once to ensure driver initialization completes before
-                    // measuring the process's exact NVML storage delta.
+                    // sampling the process's NVML storage.
                     if let Err(error) = context.enter() {
                         drop(context);
                         let _ = platform::reclaim::flush();
                         self.end_window_with(0);
                         return Err(format!("entering CUDA context of {}: {error}", self.name()));
                     }
-                    let _ = platform::reclaim::flush();
-                    let after = nvml.process_storage(self.gpu.device).unwrap_or(before);
-                    let measured = after.saturating_sub(before);
+                    let (nvml_bytes, created_bytes, measured) = {
+                        // Hold the local device window lock across flush + sampling (matching
+                        // `MeasuredWindow::enter`/`settle`) so neither deferred `Drop` releases
+                        // nor concurrent `PhysicalAllocation::create`/`release` calls can skew
+                        // `created_bytes` relative to NVML.
+                        let _local = platform::private::lock_device_window(self.gpu.device);
+                        let _ = platform::reclaim::flush();
+                        let nvml_bytes = nvml.process_storage(self.gpu.device).unwrap_or(0);
+                        let created_bytes = platform::created_bytes(self.gpu.device);
+                        let private_bytes = platform::private::nvml_counted_bytes(self.gpu.device);
+                        (
+                            nvml_bytes,
+                            created_bytes,
+                            driver_context_bytes(nvml_bytes, created_bytes, private_bytes),
+                        )
+                    };
                     let (end_tx, end_rx) = mpsc::sync_channel(1);
                     self.reservations.send(Reservation::WindowEnd {
                         gpu: self.gpu.uuid,
@@ -508,6 +521,8 @@ impl Slot {
                     let _ = end_rx.recv();
                     tracing::info!(
                         gpu = %self.name(),
+                        nvml_bytes,
+                        created_bytes,
                         measured_bytes = measured,
                         milliseconds = started.elapsed().as_secs_f64() * 1e3,
                         "retained and measured the GPU's CUDA context for transfers"
@@ -918,9 +933,47 @@ impl Session {
     }
 }
 
+/// Exact driver-context bytes on a GPU from this process's NVML total, deducting physical
+/// allocations this process created via `cuMemCreate` (`platform::created_bytes`) and any private
+/// VMM allocations (`platform::private::nvml_counted_bytes`) that are already accounted for in
+/// their own ledger rows.
+///
+/// Without a primary context NVML omits the Transfer Server from its compute process table (`0`),
+/// so subtracting a pre-retain NVML reading would falsely fold all previously created fabric
+/// weight and KV-cache handles into `Item::TransferContext` when the context is re-retained.
+fn driver_context_bytes(nvml_bytes: u64, created_bytes: u64, private_bytes: u64) -> u64 {
+    nvml_bytes.saturating_sub(created_bytes.saturating_add(private_bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driver_context_bytes_deducts_created_and_private_storage_across_reretains() {
+        // Cold retain with no created handles reports the pure CUDA primary context.
+        let ctx = 715_128_832_u64;
+        assert_eq!(driver_context_bytes(ctx, 0, 0), ctx);
+
+        // Re-retaining after creating fabric-backed weights must not double-count those weights.
+        let weights = 20_132_659_200_u64;
+        assert_eq!(driver_context_bytes(ctx + weights, weights, 0), ctx);
+
+        // Re-retaining after additional KV segments keeps reporting only the primary context.
+        let weights_and_kv = 28_458_352_640_u64;
+        assert_eq!(
+            driver_context_bytes(ctx + weights_and_kv, weights_and_kv, 0),
+            ctx
+        );
+
+        // Private VMM allocations and absent NVML rows both saturate cleanly without underflow.
+        let private = 4 << 20;
+        assert_eq!(
+            driver_context_bytes(ctx + weights + private, weights, private),
+            ctx
+        );
+        assert_eq!(driver_context_bytes(0, weights, private), 0);
+    }
 
     #[test]
     fn contexts_joins_release_and_reaper_threads_cleanly_on_drop() {

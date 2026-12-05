@@ -304,7 +304,7 @@ pub fn register(
 /// Acquires the process-local exclusive device window lock for `device` (without contacting the
 /// Storage Server). Used around local `cuMemCreate` calls so they never race an active
 /// [`MeasuredWindow`] on the same device.
-pub(crate) fn lock_device_window(device: DeviceId) -> LocalWindowGuard {
+pub fn lock_device_window(device: DeviceId) -> LocalWindowGuard {
     let entry = entry_for(device);
     // SAFETY: `entry` is kept alive inside `LocalWindowGuard` for the guard's lifetime.
     // To avoid self-referential lifetimes, lock via a raw leak-free `Arc` + owned guard pattern:
@@ -316,7 +316,7 @@ pub(crate) fn lock_device_window(device: DeviceId) -> LocalWindowGuard {
 }
 
 /// Process-local lock guard returned by [`lock_device_window`].
-pub(crate) struct LocalWindowGuard {
+pub struct LocalWindowGuard {
     _guard: MutexGuard<'static, ()>,
 }
 

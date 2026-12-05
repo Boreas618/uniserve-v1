@@ -774,6 +774,18 @@ impl PhysicalAllocation {
     /// Fails when `bytes` is not a positive multiple of the descriptor
     /// granularity, or the driver refuses.
     pub fn create(device: DeviceId, bytes: usize) -> Result<(Self, OwnedFd)> {
+        let local = super::private::lock_device_window(device);
+        Self::create_with_lock(device, bytes, &local)
+    }
+
+    /// Creates `bytes` of device storage on `device` while the caller already holds
+    /// `device`'s process-local window lock (`LocalWindowGuard`), avoiding re-entrant locking
+    /// on paths like [`SegmentedMapping::create`].
+    pub(crate) fn create_with_lock(
+        device: DeviceId,
+        bytes: usize,
+        _window: &super::private::LocalWindowGuard,
+    ) -> Result<(Self, OwnedFd)> {
         let granularity = HandleType::Descriptor.granularity(device)?;
         if bytes == 0 || !bytes.is_multiple_of(granularity) {
             return Err(Error::invalid(format!(
@@ -793,6 +805,9 @@ impl PhysicalAllocation {
         let _guard = context.enter()?;
         let driver = driver()?;
         let mut handle = 0;
+        // Caller holds `_window`, keeping `cuMemCreate` + `count_created` atomic against
+        // in-process NVML window sampling so `nvml - created_bytes` never observes an uncounted
+        // handle.
         driver.check(
             // SAFETY: the driver reads the borrowed properties and writes one
             // handle to the local `handle`.
@@ -863,6 +878,9 @@ impl PhysicalAllocation {
             return Ok(());
         };
         let driver = driver()?;
+        // Serialize `cuMemRelease` + `count_created` against in-process NVML window sampling so
+        // `nvml.process_storage(device) - created_bytes(device)` never skews mid-release.
+        let _local = super::private::lock_device_window(self.device);
         // SAFETY: the creating handle is this value's own reference, taken out
         // above so that the drop releases nothing more; `cuMemRelease` needs no
         // current context.
@@ -1036,9 +1054,10 @@ impl SegmentedMapping {
             bytes as u64,
             crate::private::NvmlPresence::Excluded,
         )?;
-        let _window = crate::private::lock_device_window(self.device);
+        let window = crate::private::lock_device_window(self.device);
         // A failed import drops `created` and `reservation`, releasing both storage and budget.
-        let (created, descriptor) = PhysicalAllocation::create(self.device, bytes)?;
+        let (created, descriptor) =
+            PhysicalAllocation::create_with_lock(self.device, bytes, &window)?;
         self.import(index, &descriptor)?;
         self.created[index] = Some(Arc::new(created));
         self.private_reservations[index] = Some(reservation);
@@ -2973,5 +2992,40 @@ mod tests {
             resolve_write_span_offsets(&segs, 0, g as u64).unwrap(),
             (g as u64, g)
         );
+    }
+
+    #[test]
+    fn create_with_lock_and_reclaim_flush_never_self_deadlock_under_device_window() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let device = DeviceId(9_099);
+        let guard = super::super::private::lock_device_window(device);
+
+        // Mirrors `SegmentedMapping::create`: calling `create_with_lock` while already holding
+        // `LocalWindowGuard` must reach validation/driver check without re-acquiring the
+        // non-reentrant window mutex.
+        let err = PhysicalAllocation::create_with_lock(device, 0, &guard);
+        assert!(err.is_err());
+
+        // Mirrors `TransferContext::retain`: flushing deferred drops while holding
+        // `LocalWindowGuard` must complete without deadlocking against the reclaim worker.
+        crate::reclaim::flush().unwrap();
+
+        // Another thread attempting to lock the same device window must block until `guard` drops.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _other = super::super::private::lock_device_window(device);
+            let _ = entered_tx.send(());
+        });
+        assert!(
+            entered_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "second thread entered device window while first guard was still held"
+        );
+        drop(guard);
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second thread did not acquire device window after guard dropped");
+        waiter.join().unwrap();
     }
 }
