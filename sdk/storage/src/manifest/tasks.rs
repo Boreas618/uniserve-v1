@@ -15,7 +15,7 @@
 use super::{Binding, Copy, Endpoint, Epoch, Error, Gpu, Request, Result, Side, Space, Staging};
 use crate::Key;
 use crate::records::Location;
-use crate::transfer::{Region, Span};
+use crate::transfer::{Region, Rounds, Span};
 
 /// Derives the storage key under which a manifest's staging space is retained.
 pub(super) fn staging_key(digest: &[u8; 32], staging: u32) -> Key {
@@ -103,6 +103,8 @@ impl<'m> Locator<'m> {
 pub struct BoundManifest<'m> {
     locator: Locator<'m>,
     copies: &'m [Copy],
+    /// The rounds the copies run in ([`super::Manifest::rounds`], over `copies`).
+    rounds: &'m Rounds,
 }
 
 impl<'m> BoundManifest<'m> {
@@ -110,7 +112,7 @@ impl<'m> BoundManifest<'m> {
         digest: &'m [u8; 32],
         gpus: &'m [Gpu],
         stagings: &'m [Staging],
-        copies: &'m [Copy],
+        (copies, rounds): (&'m [Copy], &'m Rounds),
         request: &'m Request,
         sources: &'m Epoch,
     ) -> Self {
@@ -123,16 +125,20 @@ impl<'m> BoundManifest<'m> {
                 sources,
             },
             copies,
+            rounds,
         }
     }
 
     /// Copies as Transfer Server spans, after source conversions and
-    /// before target conversions. Both allocations remain retained until
-    /// their transfer completes.
+    /// before target conversions, each with the round of its copy: the
+    /// rounds do not decrease along the spans, so collecting them gives a
+    /// task's [`Rounds`] over its spans. Both allocations remain retained
+    /// until their transfer completes.
     pub fn spans(self) -> Spans<'m> {
         Spans {
             locator: self.locator,
             copies: self.copies,
+            rounds: self.rounds,
             copy: 0,
             row: 0,
             done: 0,
@@ -168,6 +174,7 @@ impl Binding {
 pub struct Spans<'m> {
     locator: Locator<'m>,
     copies: &'m [Copy],
+    rounds: &'m Rounds,
     /// The copy, its row and the bytes of the row done.
     copy: usize,
     row: u64,
@@ -228,10 +235,16 @@ impl Spans<'_> {
 }
 
 impl Iterator for Spans<'_> {
-    type Item = Result<Span>;
+    /// The round of the span's copy, and the span.
+    type Item = Result<(u32, Span)>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let copy = *self.copies.get(self.copy)?;
+        // The copy's round: one past every round that starts at or before it.
+        let round = self
+            .rounds
+            .0
+            .partition_point(|&start| start as usize <= self.copy) as u32;
         let span = self.span(&copy);
         match &span {
             // Whole rows advance the row; a part of a row advances within
@@ -249,13 +262,13 @@ impl Iterator for Spans<'_> {
             // A failed span ends the iteration after reporting it.
             Err(_) => {
                 self.copy = self.copies.len();
-                return Some(span);
+                return Some(span.map(|span| (round, span)));
             }
         }
         if self.row == copy.rows {
             self.row = 0;
             self.copy += 1;
         }
-        Some(span)
+        Some(span.map(|span| (round, span)))
     }
 }

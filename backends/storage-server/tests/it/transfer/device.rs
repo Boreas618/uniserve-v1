@@ -559,6 +559,7 @@ fn a_manifest_stages_borrowed_device_regions_through_host_storage() {
         let spans = manifest
             .bind(&request, &request.source)
             .spans()
+            .map(|spanned| spanned.map(|(_, span)| span))
             .collect::<::storage::manifest::Result<Vec<_>>>()
             .unwrap();
         let task = worker.copy(spans, Priority::Background, 1).unwrap();
@@ -813,6 +814,7 @@ fn a_four_gpu_redistribution_runs_against_its_planned_makespan() {
         let spans = manifest
             .bind(&request, &request.source)
             .spans()
+            .map(|spanned| spanned.map(|(_, span)| span))
             .collect::<::storage::manifest::Result<Vec<_>>>()
             .unwrap();
         let bytes = manifest.copied_bytes();

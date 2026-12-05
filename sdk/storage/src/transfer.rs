@@ -120,6 +120,24 @@ impl Rounds {
     }
 }
 
+/// The rounds of spans given the round of each span in their order: a round starts at each span
+/// whose round differs from the one before it, so rounds that do not decrease (a manifest's
+/// [`crate::manifest::BoundManifest::spans`], or any subsequence of them) keep their order, and
+/// a round no span takes is no round.
+impl FromIterator<u32> for Rounds {
+    fn from_iter<I: IntoIterator<Item = u32>>(rounds: I) -> Self {
+        let mut starts = Vec::new();
+        let mut previous = None;
+        for (index, round) in rounds.into_iter().enumerate() {
+            if previous.is_some_and(|previous| previous != round) {
+                starts.push(index as u32);
+            }
+            previous = Some(round);
+        }
+        Self(starts)
+    }
+}
+
 impl Span {
     /// The bytes the span copies: its rows' bytes.
     pub fn copied(&self) -> u64 {
@@ -982,5 +1000,15 @@ mod tests {
         for refused in [vec![0], vec![2, 2], vec![3, 1], vec![5]] {
             assert!(Rounds(refused.clone()).of(5).is_err(), "{refused:?}");
         }
+    }
+
+    /// Spans kept from rounds that do not decrease start a round wherever the kept round
+    /// changes, so a round none of them takes is no round, and the rounds read back.
+    #[test]
+    fn the_rounds_of_kept_spans_start_where_their_round_changes() {
+        let kept: Rounds = [0, 0, 2, 2, 2, 5].into_iter().collect();
+        assert_eq!(kept, Rounds(vec![2, 5]));
+        assert_eq!(kept.of(6).unwrap(), vec![0, 0, 1, 1, 1, 2]);
+        assert_eq!([3, 3].into_iter().collect::<Rounds>(), Rounds::default());
     }
 }

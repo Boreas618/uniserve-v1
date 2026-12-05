@@ -298,7 +298,7 @@ pub(crate) fn derive(
         .collect();
     let mut spans: BTreeMap<usize, Vec<Span>> = BTreeMap::new();
     for span in plan.bind(&request, &request.source).spans() {
-        let span =
+        let (_, span) =
             span.map_err(|error| Error::Invalid(format!("binding the weights' copies: {error}")))?;
         if let Region::Tensor { key, .. } = &span.destination
             && let Some(&position) = index.get(key)
