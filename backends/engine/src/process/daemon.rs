@@ -280,6 +280,7 @@ fn hello(
         // The request link: the process link states `PROCESS` on its own socket, and both name
         // the same engine number.
         interface: proto::process::Interface::Requests as i32,
+        abi_identity: hlse::abi::IDENTITY.to_owned(),
     })?;
     let welcome: wire::Welcome = next(connection)
         .context("the daemon closed the request interface before it welcomed this engine")?;

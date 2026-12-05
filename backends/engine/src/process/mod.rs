@@ -1042,6 +1042,28 @@ fn check(launch: &EngineArgs) -> Result<()> {
     }
 }
 
+/// Opens the processor of `modules`, the modules this start's predecessor serves, in `chat`
+/// ([`chat::ChatEngine::open_processor`]), and logs how long it took. A processor that does not
+/// open here does not fail the start: a migrated request's response is formatted as it would be
+/// without the opening, its processor asked for again then.
+fn open_predecessor_processor(
+    chat: &chat::ChatEngine,
+    modules: &crate::package::processor::Modules,
+) {
+    let began = Instant::now();
+    match chat.open_processor(modules) {
+        Ok(()) => tracing::info!(
+            ms = began.elapsed().as_secs_f64() * 1e3,
+            "the processor of the modules the predecessor serves opened before the start ended"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            "the processor of the modules the predecessor serves did not open before the start \
+             ended"
+        ),
+    }
+}
+
 /// Runs the control thread over `requests`, the daemon's request connection after [`connect`],
 /// which agreed on `agreed`, and `process`, its process interface, with the engine `start` builds
 /// from `launch`, until the daemon shuts the engine down or closes both interfaces.
@@ -1205,9 +1227,15 @@ pub(crate) struct MainProcess {
     /// The changes of what the engine executes so far, program swaps and generations' starts:
     /// a program kept for a swap back is of the change it was kept at, and none after it.
     changes: u64,
-    /// Lazily loaded checkpoint tokenizer, chat template renderer, image processor, and output
-    /// parser for `HandleBytes` / `FormatEvents` chat requests.
-    chat: Option<Arc<chat::ChatEngine>>,
+    /// The checkpoint's tokenizer, chat template renderer, image processor and output parser for
+    /// `HandleBytes` / `FormatEvents` chat requests, loaded as the process is made, before it
+    /// serves any request ([`chat::ChatEngine::of`]).
+    chat: Arc<chat::ChatEngine>,
+    /// The predecessor's processor modules when its SDK ABI identity did not match this engine's
+    /// (`PredecessorModules::Incompatible`): skipped during start precompilation, and used by
+    /// `FormatEvents` to immediately switch legacy pre-fix continuation sessions onto this
+    /// engine's own already-loaded processor.
+    incompatible_predecessor: Option<crate::package::processor::Modules>,
     /// The Storage Server the engine's ranks map their storage from, which its shadow sandbox
     /// maps the serving weights from too.
     storage: Option<crate::memory::client::StorageLaunch>,
@@ -1318,6 +1346,21 @@ impl MainProcess {
 
         let report_period = launch.engine_config.worker.report_period;
         let options = launch.engine_config.graph_options();
+
+        // The chat engine is loaded before the control thread serves anything, so no request's
+        // handling reads the tokenizer: the first response an epoch update's target formats is a
+        // migrated request's, on the client's stream.
+        let chat = Arc::new(chat::ChatEngine::of(&launch.engine_config));
+        let incompatible_predecessor = match launch
+            .predecessor
+            .as_ref()
+            .and_then(crate::package::processor::Modules::classify_predecessor)
+        {
+            Some(crate::package::processor::PredecessorModules::Incompatible(modules)) => {
+                Some(modules)
+            }
+            Some(crate::package::processor::PredecessorModules::Compatible(_)) | None => None,
+        };
         Ok(Self {
             inbox,
             completed,
@@ -1374,7 +1417,8 @@ impl MainProcess {
             router: Arc::new(std::sync::Mutex::new(router::Router::default())),
             kept_program: None,
             changes: 0,
-            chat: None,
+            chat,
+            incompatible_predecessor,
             storage: None,
             shadow: None,
             shadow_held: false,
@@ -1472,7 +1516,7 @@ impl MainProcess {
         // The generation whose processor renders the request's prompt and parses its
         // completion to its end.
         let modules = crate::package::processor::Modules::of(&builtins, package.as_ref());
-        let chat = self.chat_engine();
+        let chat = Arc::clone(&self.chat);
         let limits = self.engine.as_ref().map(|e| e.limits.clone());
         let fallback_max_logprobs = self.options.max_logprobs;
         let engine_config = self.launch.engine_config.clone();
@@ -2173,7 +2217,8 @@ impl MainProcess {
         let handlers = Arc::clone(&self.handlers);
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
         let fallback_modules = crate::package::processor::Modules::of(&builtins, package.as_ref());
-        let chat = self.chat_engine();
+        let incompatible_predecessor = self.incompatible_predecessor.clone();
+        let chat = Arc::clone(&self.chat);
 
         self.work_pooled(Box::new(move || {
             let result = (|| -> Result<Option<wire::operated::Reports>> {
@@ -2192,7 +2237,7 @@ impl MainProcess {
                 let mut session: chat::ChatFormatSession =
                     service::msgpack::decode(&req.session)
                         .map_err(|err| anyhow::anyhow!("decoding chat session: {err}"))?;
-                session.bind_default_modules(&fallback_modules);
+                session.bind_modules(&fallback_modules, incompatible_predecessor.as_ref());
                 let mut decoded = Vec::with_capacity(req.events.len());
                 for timed in req.events {
                     if let Some(ev) = timed.event {
@@ -2356,7 +2401,7 @@ impl MainProcess {
     fn notify(&mut self, front: usize, req: wire::Notify) {
         let handlers = Arc::clone(&self.handlers);
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
-        let chat = self.chat_engine();
+        let chat = Arc::clone(&self.chat);
 
         let job: Job = Box::new(move || {
             let result = (|| -> Result<Option<wire::operated::Reports>> {
@@ -2419,6 +2464,12 @@ impl MainProcess {
 
     /// Starts `start` on its thread, serves `filed` (commands the claim read first), and then
     /// serves what arrives until the control thread ends.
+    ///
+    /// A launch whose predecessor names the modules it serves
+    /// ([`crate::package::processor::Modules::served_by`]) has their processor opened beside the
+    /// start, which ends once it is open: the requests that predecessor drains to this engine
+    /// name it, and the first response formatted for each of them, which their migration waits
+    /// for, then loads nothing.
     fn serve(
         mut self,
         start: Start,
@@ -2426,10 +2477,39 @@ impl MainProcess {
     ) -> std::result::Result<(), Failed> {
         let inbox = self.completed.0.clone();
         let launch = self.launch.clone();
+        let chat = Arc::clone(&self.chat);
+        let predecessor = match launch
+            .predecessor
+            .as_ref()
+            .and_then(crate::package::processor::Modules::classify_predecessor)
+        {
+            Some(crate::package::processor::PredecessorModules::Compatible(modules)) => {
+                Some(modules)
+            }
+            Some(crate::package::processor::PredecessorModules::Incompatible(_)) => {
+                let predecessor_abi = launch
+                    .predecessor
+                    .as_ref()
+                    .map_or("", |p| p.abi_identity.as_str());
+                tracing::info!(
+                    predecessor_abi,
+                    target_abi = hlse::abi::IDENTITY,
+                    "skipping predecessor processor pre-open across SDK ABI boundary; migrated \
+                     continuation sessions will format with this engine's processor"
+                );
+                None
+            }
+            None => None,
+        };
         std::thread::Builder::new()
             .name("start".to_owned())
             .spawn(move || {
-                let started = start(&launch);
+                let started = std::thread::scope(|scope| {
+                    if let Some(modules) = &predecessor {
+                        scope.spawn(|| open_predecessor_processor(&chat, modules));
+                    }
+                    start(&launch)
+                });
                 let _ = inbox.send(Completed::Started(Box::new(started)));
             })
             .context("starting the rank start's thread")?;
@@ -3799,7 +3879,7 @@ impl MainProcess {
             return self.operated(front, id, Err(starting()));
         };
         let schedulers = engine.inboxes();
-        let chat = self.chat_engine();
+        let chat = Arc::clone(&self.chat);
         let router = Arc::clone(&self.router);
         let handlers = Arc::clone(&self.handlers);
         let queued = std::time::Instant::now();

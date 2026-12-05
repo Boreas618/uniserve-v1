@@ -42,7 +42,6 @@ use proto::request::{
 };
 
 use super::MainProcess;
-use super::chat::ChatEngine;
 use super::lifecycle::Lifecycle;
 use crate::scheduler::Message;
 
@@ -642,22 +641,6 @@ impl MainProcess {
             let (event, _) = lost.to_wire(id);
             self.send(front, from_engine::Kind::Event(event), None);
         }
-    }
-
-    /// Lazily loads and caches the checkpoint's [`ChatEngine`].
-    pub(super) fn chat_engine(&mut self) -> Arc<ChatEngine> {
-        Arc::clone(self.chat.get_or_insert_with(|| {
-            let config = &self.launch.engine_config;
-            let model = &config.model;
-            Arc::new(ChatEngine::load(
-                std::path::Path::new(&model.model),
-                model.base.as_deref().map(std::path::Path::new),
-                crate::process::video::serves(config),
-                model.max_model_len,
-                &model.eos,
-                &config.chat,
-            ))
-        }))
     }
 
     /// Ends one request before any scheduler took it, with the refusal that says why: the

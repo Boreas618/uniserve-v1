@@ -401,6 +401,7 @@ impl Deployment {
                         args.predecessor = Some(proto::request::wire::Predecessor {
                             epoch: SERVING,
                             lent: 0.0,
+                            ..Default::default()
                         });
                         if engine.head != engine.launch {
                             args.world = Some(proto::config::World {

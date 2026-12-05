@@ -157,6 +157,32 @@ impl ChatEngine {
         self.processors.adopt(modules, loaded);
     }
 
+    /// Opens the processor `modules` register before a request names it ([`Processors::open`]):
+    /// a start opens the one of the modules its predecessor serves, which the requests that
+    /// predecessor drains to it name.
+    ///
+    /// # Errors
+    ///
+    /// A module that does not load here, or a processor that does not open.
+    pub(super) fn open_processor(&self, modules: &Modules) -> Result<(), String> {
+        self.processors.open(modules)
+    }
+
+    /// The chat engine of the deployment `config` states: its checkpoint and the base release
+    /// it continues, whether it serves video, its context length and its chat options
+    /// ([`Self::load`]). Every engine loads it before it starts serving, its tokenizer read once.
+    pub(super) fn of(config: &proto::config::EngineConfig) -> Self {
+        let model = &config.model;
+        Self::load(
+            Path::new(&model.model),
+            model.base.as_deref().map(Path::new),
+            crate::process::video::serves(config),
+            model.max_model_len,
+            &model.eos,
+            &config.chat,
+        )
+    }
+
     /// Loads the tokenizer, generation defaults and multimodal image processor of the checkpoint
     /// at `checkpoint_dir`, beside its model packages' processors, which open as their
     /// generations' requests arrive and read the components an export omits from `base`, the

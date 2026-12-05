@@ -64,6 +64,10 @@ pub(crate) struct ChatFormatSession {
     /// The generation whose processor rendered the prompt and parses the completion.
     #[serde(default)]
     pub(super) modules: Option<Modules>,
+    /// The SDK ABI identity (`hlse::abi::IDENTITY`) of the engine build that created or last
+    /// rebound this session; `None` for sessions serialized by an earlier build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) abi_identity: Option<String>,
     pub(super) prompt_ids: Vec<u32>,
     pub(super) tokens: Vec<u32>,
     token_logprobs: Vec<Vec<StoredLogprob>>,
@@ -176,6 +180,7 @@ impl ChatFormatSession {
             prompt_len,
             reasoning: lowered.reasoning,
             modules: Some(lowered.modules.clone()),
+            abi_identity: Some(hlse::abi::IDENTITY.to_owned()),
             prompt_ids,
             tokens: Vec::new(),
             token_logprobs: Vec::new(),
@@ -211,15 +216,29 @@ impl ChatFormatSession {
         }
     }
 
-    /// Binds `modules` as the processor generation for any choice whose session did not carry one
-    /// (for instance, an in-flight session migrated from an engine build before processor
-    /// generations were serialized on sessions).
-    pub(crate) fn bind_default_modules(&mut self, modules: &Modules) {
-        if self.modules.is_none() {
-            self.modules = Some(modules.clone());
+    /// Binds the processor generation for any choice whose session either omits one, carries a
+    /// different SDK ABI identity than this engine's (`hlse::abi::IDENTITY`), or names a
+    /// predecessor generation whose SDK ABI identity did not match this engine's. Such migrated
+    /// continuation sessions switch immediately to `target` (this engine's already-loaded
+    /// processor) without compiling or opening incompatible predecessor modules.
+    pub(crate) fn bind_modules(
+        &mut self,
+        target: &Modules,
+        incompatible_predecessor: Option<&Modules>,
+    ) {
+        let incompatible_abi = self
+            .abi_identity
+            .as_deref()
+            .is_some_and(|id| id != hlse::abi::IDENTITY);
+        let legacy_incompatible = self.abi_identity.is_none()
+            && incompatible_predecessor
+                .is_some_and(|predecessor| self.modules.as_ref() == Some(predecessor));
+        if self.modules.is_none() || incompatible_abi || legacy_incompatible {
+            self.modules = Some(target.clone());
+            self.abi_identity = Some(hlse::abi::IDENTITY.to_owned());
         }
         for other in &mut self.others {
-            other.bind_default_modules(modules);
+            other.bind_modules(target, incompatible_predecessor);
         }
     }
 }

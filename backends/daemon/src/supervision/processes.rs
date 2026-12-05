@@ -863,6 +863,7 @@ mod tests {
         launch.predecessor = Some(proto::request::wire::Predecessor {
             epoch: 1,
             lent: 0.0,
+            ..Default::default()
         });
         launch
     }

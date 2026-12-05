@@ -415,6 +415,7 @@ fn target_launch(host: &str, rank: u32, launch: u64) -> proto::config::EngineArg
     args.predecessor = Some(proto::request::wire::Predecessor {
         epoch: SERVING,
         lent: 0.0,
+        ..Default::default()
     });
     args
 }

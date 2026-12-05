@@ -198,6 +198,7 @@ fn a_control_resumed_beside_a_network_process_socket_takes_dials_at_both_request
                 build: String::new(),
                 engine,
                 interface: proto::process::Interface::Requests as i32,
+                abi_identity: String::new(),
             })
             .unwrap();
         connection
@@ -252,6 +253,7 @@ fn a_targets_launch_states_its_generation_and_whether_it_parks() {
     args.predecessor = Some(wire::Predecessor {
         epoch: 3,
         lent: 0.0,
+        ..Default::default()
     });
     let parked = control.target_world(&args, &[10]).unwrap();
     assert!(parked[0].0.parked());

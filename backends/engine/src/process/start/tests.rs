@@ -175,6 +175,7 @@ fn update(server: &StorageServer) -> (Engine, EngineArgs, Open) {
     target.predecessor = Some(proto::request::wire::Predecessor {
         epoch: serving.epoch,
         lent: 0.0,
+        ..Default::default()
     });
     target.engine_config.kv_cache.arena_bytes = NonZeroU64::new(TARGET_ARENA_BYTES);
 
@@ -421,6 +422,7 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
     parked.predecessor = Some(proto::request::wire::Predecessor {
         epoch: launch.epoch,
         lent: 0.0,
+        ..Default::default()
     });
     let liveness = Liveness::new(Arc::new(|| {}));
     let standby = start(&parked, &storage, built_in_schedule(), liveness, no_room()).unwrap();

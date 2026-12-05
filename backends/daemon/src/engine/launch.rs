@@ -73,6 +73,7 @@ mod tests {
             predecessor: Some(Predecessor {
                 epoch: 11,
                 lent: 0.0,
+                ..Default::default()
             }),
             host: "host-0".to_owned(),
             // The interfaces are data the engine reads; no socket is opened here.
