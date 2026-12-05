@@ -43,6 +43,9 @@ message Hello {
   // Which of the process's links this connection is, as `process.proto`'s
   // `Interface` states it: this one is always `INTERFACE_REQUESTS`.
   int32 interface = 5;
+  // The SDK ABI identity (`hlse::abi::IDENTITY`) the engine process was built against.
+  // Empty from an earlier engine build that did not state it.
+  string abi_identity = 7;
 }
 
 // The response to a `Hello`.
@@ -1983,4 +1986,22 @@ message Predecessor {
   // its limit raised by it until its predecessor exited, then the deployment's
   // own share again. Zero for a standby, and when nothing was lent.
   double lent = 3;
+  // The modules the predecessor serves, as the sessions of the requests it
+  // drains to the target name the processor that renders and parses them
+  // (`proto::config::Package::module`): the built-in packages' root crate
+  // directory and source digest, and the deployment's package's, absent for a
+  // deployment the built-in packages serve alone. The engine opens their
+  // processor before its start ends, so the first response it formats for a
+  // migrated request loads nothing. Empty `builtins` (a standby's, or a launch
+  // that states none) names no modules: the engine opens no predecessor's
+  // processor.
+  string builtins = 4;
+  string builtins_digest = 5;
+  optional string package = 6;
+  string package_digest = 7;
+  // The SDK ABI identity (`hlse::abi::IDENTITY`) the predecessor build speaks. A target engine
+  // pre-opens the predecessor's processor only when this equals its own `hlse::abi::IDENTITY`;
+  // when empty or different, pre-opening is skipped and migrated continuation sessions switch
+  // directly to the target engine's own already-loaded processor.
+  string abi_identity = 8;
 }

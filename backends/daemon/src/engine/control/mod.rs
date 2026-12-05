@@ -348,20 +348,24 @@ impl EngineControl {
         }
         let mut links = Vec::with_capacity(launches.len());
         let mut versions = Vec::with_capacity(launches.len());
+        let mut abis = Vec::with_capacity(launches.len());
         for (launch, control) in launches.iter().zip(controls.iter_mut()) {
-            let (reader, writer, version) = self.welcome(launch.engine, control)?;
+            let (reader, writer, version, abi_identity) = self.welcome(launch.engine, control)?;
             links.push((reader, writer));
             versions.push(version);
+            abis.push(abi_identity);
         }
         let started = await_started(&mut links, &mut controls, &launches, parked)?;
 
         let mut clients = Vec::with_capacity(launches.len());
         let mut sinks = std::iter::once(stats);
-        for ((((reader, writer), control), version), (launch, (info, state))) in links
-            .into_iter()
-            .zip(controls)
-            .zip(versions)
-            .zip(launches.iter().zip(started))
+        for (((((reader, writer), control), version), abi_identity), (launch, (info, state))) in
+            links
+                .into_iter()
+                .zip(controls)
+                .zip(versions)
+                .zip(abis)
+                .zip(launches.iter().zip(started))
         {
             // A peer holds no scheduler, so it reports no statistics.
             let sink = sinks.next().unwrap_or_else(|| Box::new(|_| {}));
@@ -373,7 +377,8 @@ impl EngineControl {
             clients.push(
                 EngineClient::new(reader, writer, epoch, info, state, sink, process)?
                     .on_host(&launch.host)
-                    .speaking(version),
+                    .speaking(version)
+                    .with_abi_identity(&abi_identity),
             );
         }
         let mut clients = clients.into_iter();
@@ -471,11 +476,11 @@ impl EngineControl {
         &self,
         engine: u64,
         control: &mut Connection,
-    ) -> anyhow::Result<(Connection, Connection, u32)> {
+    ) -> anyhow::Result<(Connection, Connection, u32, String)> {
         let (reader, mut writer, hello) = self.accept(engine, Exits::Owned(control), None)?;
         let version = welcome(&mut writer, &hello, engine)?;
         tracing::info!(engine, build = %hello.build, version, "the engine process connected; awaiting its start");
-        Ok((reader, writer, version))
+        Ok((reader, writer, version, hello.abi_identity))
     }
 
     /// The deployment the engines serve, which names its storage at the Storage Servers.
@@ -581,7 +586,8 @@ impl EngineControl {
             clients.push(
                 EngineClient::new(reader, writer, epoch, info, known, sink, process)?
                     .speaking(version)
-                    .on_host(host),
+                    .on_host(host)
+                    .with_abi_identity(&hello.abi_identity),
             );
         }
         let mut clients = clients.into_iter();
@@ -651,6 +657,7 @@ impl EngineControl {
                         .on_host(&self.host)
                         .speaking(version)
                         .built(&hello.build)
+                        .with_abi_identity(&hello.abi_identity)
                 });
             }
         }

@@ -49,6 +49,18 @@ pub(crate) struct Modules {
     package: Option<(String, String)>,
 }
 
+/// The modules a predecessor engine serves, classified by whether its SDK ABI identity matches
+/// this engine's (`hlse::abi::IDENTITY`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PredecessorModules {
+    /// Same SDK ABI identity: pre-open during start so migrated continuation sessions hit a warm
+    /// processor pool without loading on the response path.
+    Compatible(Modules),
+    /// Different or unknown SDK ABI identity: skip pre-opening and switch migrated continuation
+    /// sessions directly to this engine's own already-loaded processor.
+    Incompatible(Modules),
+}
+
 impl Modules {
     /// The modules `builtins` and `package` build.
     pub(crate) fn of(
@@ -62,6 +74,44 @@ impl Modules {
         Self {
             builtins: named(builtins),
             package: package.map(named),
+        }
+    }
+
+    /// Classifies the modules `predecessor` serves ([`proto::request::wire::Predecessor::builtins`])
+    /// against this engine's SDK ABI identity (`hlse::abi::IDENTITY`): `None` when it names no
+    /// built-in packages, `Compatible` when `predecessor.abi_identity == hlse::abi::IDENTITY`, and
+    /// `Incompatible` when the predecessor runs a different or unstated SDK ABI.
+    pub(crate) fn classify_predecessor(
+        predecessor: &proto::request::wire::Predecessor,
+    ) -> Option<PredecessorModules> {
+        if predecessor.builtins.is_empty() {
+            return None;
+        }
+        let modules = Self {
+            builtins: (
+                predecessor.builtins.clone(),
+                predecessor.builtins_digest.clone(),
+            ),
+            package: predecessor
+                .package
+                .clone()
+                .map(|directory| (directory, predecessor.package_digest.clone())),
+        };
+        if predecessor.abi_identity == hlse::abi::IDENTITY {
+            Some(PredecessorModules::Compatible(modules))
+        } else {
+            Some(PredecessorModules::Incompatible(modules))
+        }
+    }
+
+    /// The compatible modules `predecessor` serves ([`Self::classify_predecessor`]): `Some` only
+    /// when `predecessor` names built-in packages whose SDK ABI identity matches this engine's,
+    /// so start pre-opens them without triggering cross-build compilation or ABI refusal.
+    #[cfg(test)]
+    pub(crate) fn served_by(predecessor: &proto::request::wire::Predecessor) -> Option<Self> {
+        match Self::classify_predecessor(predecessor) {
+            Some(PredecessorModules::Compatible(modules)) => Some(modules),
+            Some(PredecessorModules::Incompatible(_)) | None => None,
         }
     }
 
@@ -262,6 +312,21 @@ impl Processors {
             .call(PROCESSOR, &pool.architecture, OPEN, &checkpoint)
             .map_err(|error| format!("opening the processor of {}: {error}", pool.architecture))?;
         registry.end_call();
+        Ok(())
+    }
+
+    /// Opens the processor `modules` register ahead of the first request that names it: its
+    /// modules loaded into its pool (from the host's sealed module cache, compiled where this
+    /// build's code of them is not cached) and one instance opened and kept idle, so that
+    /// request's call opens nothing.
+    ///
+    /// # Errors
+    ///
+    /// A module that does not load, or a processor that does not open.
+    pub(crate) fn open(&self, modules: &Modules) -> Result<(), String> {
+        let pool = self.pool(modules)?;
+        let instance = pool.open()?;
+        lock(&pool.idle).push(instance);
         Ok(())
     }
 
@@ -515,5 +580,79 @@ impl InterfaceBackend for FileBackend {
                 self.interface()
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn package(directory: &str, digest: &str) -> proto::config::Package {
+        proto::config::Package {
+            directory: directory.to_owned(),
+            digest: digest.to_owned(),
+            kernels: proto::config::Kernels::new(),
+        }
+    }
+
+    /// The modules a launch's predecessor names are classified as compatible only when its SDK ABI
+    /// identity matches this engine's (`hlse::abi::IDENTITY`), and incompatible when the ABI
+    /// identity differs or is absent (preventing cross-build precompilation); a predecessor that
+    /// names no built-in packages names none.
+    #[test]
+    fn a_predecessor_names_the_modules_its_sessions_name() {
+        let builtins = package("/srv/hlse/packages/builtins", "b");
+        let deployment = package("/srv/deployments/model", "m");
+        let mut predecessor = proto::request::wire::Predecessor {
+            epoch: 3,
+            builtins: builtins.directory.clone(),
+            builtins_digest: builtins.digest.clone(),
+            package: Some(deployment.directory.clone()),
+            package_digest: deployment.digest.clone(),
+            abi_identity: hlse::abi::IDENTITY.to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            Modules::classify_predecessor(&predecessor),
+            Some(PredecessorModules::Compatible(Modules::of(
+                &builtins,
+                Some(&deployment)
+            )))
+        );
+        assert_eq!(
+            Modules::served_by(&predecessor),
+            Some(Modules::of(&builtins, Some(&deployment)))
+        );
+
+        predecessor.package = None;
+        predecessor.package_digest.clear();
+        assert_eq!(
+            Modules::served_by(&predecessor),
+            Some(Modules::of(&builtins, None))
+        );
+
+        // Different or missing SDK ABI identity is classified as incompatible and not pre-opened.
+        predecessor.abi_identity = format!("{}-other", hlse::abi::IDENTITY);
+        assert_eq!(
+            Modules::classify_predecessor(&predecessor),
+            Some(PredecessorModules::Incompatible(Modules::of(
+                &builtins, None
+            )))
+        );
+        assert_eq!(Modules::served_by(&predecessor), None);
+
+        predecessor.abi_identity.clear();
+        assert_eq!(
+            Modules::classify_predecessor(&predecessor),
+            Some(PredecessorModules::Incompatible(Modules::of(
+                &builtins, None
+            )))
+        );
+        assert_eq!(Modules::served_by(&predecessor), None);
+
+        predecessor.builtins.clear();
+        predecessor.builtins_digest.clear();
+        assert_eq!(Modules::classify_predecessor(&predecessor), None);
+        assert_eq!(Modules::served_by(&predecessor), None);
     }
 }

@@ -288,6 +288,9 @@ pub struct EngineClient {
     /// The build the engine runs, as its hello stated it, when this daemon adopted it: an engine
     /// a daemon of another image started runs that image's build.
     build: Option<String>,
+    /// The SDK ABI identity (`hlse::abi::IDENTITY`) the engine process reported in its request
+    /// hello; `None` for an earlier engine build that did not state it.
+    abi_identity: Option<String>,
 }
 
 impl EngineClient {
@@ -353,6 +356,7 @@ impl EngineClient {
             peers: Vec::new(),
             interface: None,
             build: None,
+            abi_identity: None,
         })
     }
 
@@ -398,6 +402,20 @@ impl EngineClient {
     /// The build the engine runs, when this daemon adopted it.
     pub fn build(&self) -> Option<&str> {
         self.build.as_deref()
+    }
+
+    /// Records the SDK ABI identity stated by the engine's request hello, when non-empty.
+    #[must_use]
+    pub(super) fn with_abi_identity(mut self, abi_identity: &str) -> Self {
+        if !abi_identity.is_empty() {
+            self.abi_identity = Some(abi_identity.to_owned());
+        }
+        self
+    }
+
+    /// The SDK ABI identity (`hlse::abi::IDENTITY`) the engine reported, when stated.
+    pub fn abi_identity(&self) -> Option<&str> {
+        self.abi_identity.as_deref()
     }
 
     /// The versions of the engine interface this engine and its peers speak: what a hot

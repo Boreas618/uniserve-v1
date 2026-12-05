@@ -649,7 +649,7 @@ impl MainProcess {
         let schedulers = engine.inboxes();
         let router = Arc::clone(&self.router);
         let pooled = self.handlers.idle();
-        let chat = self.chat_engine();
+        let chat = Arc::clone(&self.chat);
         let serving = (self.options.builtins.clone(), self.options.package.clone());
         let target = (
             proto::config::Package {

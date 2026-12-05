@@ -196,7 +196,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     // A launch file written before a field was added still reads, the field at its default.
-    config.field_attribute(".hlse.request.Predecessor.lent", "#[serde(default)]");
+    for field in [
+        "lent",
+        "builtins",
+        "builtins_digest",
+        "package",
+        "package_digest",
+        "abi_identity",
+    ] {
+        config.field_attribute(
+            format!(".hlse.request.Predecessor.{field}"),
+            "#[serde(default)]",
+        );
+    }
     config.compile_fds(descriptors)?;
 
     emit_source_digest()?;

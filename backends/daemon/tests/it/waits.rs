@@ -91,6 +91,7 @@ impl Leader {
             build: proto::BUILD.to_owned(),
             engine,
             interface: proto::process::Interface::Requests as i32,
+            abi_identity: String::new(),
         })
         .unwrap();
         let welcome = link

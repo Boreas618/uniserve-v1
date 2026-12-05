@@ -412,8 +412,10 @@ fn migrated_session_without_modules_binds_serving_processor() {
     };
     let lowered = lower_chat(&engine, body.as_bytes(), RequestId(1), None, 20).unwrap();
     let mut session = ChatFormatSession::new(key, request, &lowered, 1, 1_000);
+    assert_eq!(session.abi_identity.as_deref(), Some(hlse::abi::IDENTITY));
     session.modules = None;
-    session.bind_default_modules(&modules());
+    session.bind_modules(&modules(), None);
+    assert_eq!(session.modules, Some(modules()));
 
     let ids = tok.encode("hello", false).unwrap();
     let formatted = format(
@@ -426,32 +428,87 @@ fn migrated_session_without_modules_binds_serving_processor() {
     assert!(!formatted.failed);
     assert!(String::from_utf8_lossy(&formatted.response).contains("hello"));
 
-    // An in-flight session carrying an earlier SDK ABI's unloadable module digest also falls
-    // back to the serving generation's processor cleanly.
-    let mut stale_session = ChatFormatSession::new(
-        session.handler_key.clone(),
-        session.handler_request.clone(),
-        &lowered,
-        2,
-        2_000,
-    );
-    stale_session.modules = Some(Modules::of(
+    // A migrated continuation session stamped with a different SDK ABI identity switches directly
+    // to the target engine's already-loaded processor on bind_modules, avoiding any attempt to
+    // compile or open the incompatible predecessor's modules.
+    let foreign_modules = Modules::of(
         &proto::config::Package {
             directory: "/nonexistent/earlier-abi".to_owned(),
             digest: "0000000000000000".to_owned(),
             kernels: proto::config::Kernels::new(),
         },
         None,
-    ));
+    );
+    let mut cross_abi_session = ChatFormatSession::new(
+        session.handler_key.clone(),
+        session.handler_request.clone(),
+        &lowered,
+        2,
+        2_000,
+    );
+    cross_abi_session.modules = Some(foreign_modules.clone());
+    cross_abi_session.abi_identity = Some(format!("{}-other", hlse::abi::IDENTITY));
+    cross_abi_session.bind_modules(&modules(), None);
+    assert_eq!(cross_abi_session.modules, Some(modules()));
+    assert_eq!(
+        cross_abi_session.abi_identity.as_deref(),
+        Some(hlse::abi::IDENTITY)
+    );
     let formatted = format(
         &engine,
         &mut host,
-        &mut stale_session,
+        &mut cross_abi_session,
         generated(0, 4, &ids, FinishReason::Eos),
     );
     assert!(formatted.finished);
     assert!(!formatted.failed);
     assert!(String::from_utf8_lossy(&formatted.response).contains("hello"));
+
+    // A migrated continuation session from a pre-fix build (no `abi_identity`) whose modules match
+    // an incompatible predecessor also switches directly to the target engine's processor (on both
+    // root and multi-choice `others`), while a same-ABI predecessor session keeps its modules.
+    let mut legacy_session = ChatFormatSession::new(
+        session.handler_key.clone(),
+        session.handler_request.clone(),
+        &lowered,
+        3,
+        3_000,
+    );
+    legacy_session.modules = Some(foreign_modules.clone());
+    legacy_session.abi_identity = None;
+    let mut legacy_other = ChatFormatSession::new(
+        session.handler_key.clone(),
+        session.handler_request.clone(),
+        &lowered,
+        4,
+        4_000,
+    );
+    legacy_other.modules = Some(foreign_modules.clone());
+    legacy_other.abi_identity = None;
+    let mut multi = ChatFormatSession::response(legacy_session, vec![legacy_other]);
+    multi.bind_modules(&modules(), Some(&foreign_modules));
+    assert_eq!(multi.modules, Some(modules()));
+    assert_eq!(multi.abi_identity.as_deref(), Some(hlse::abi::IDENTITY));
+    let formatted = format(
+        &engine,
+        &mut host,
+        &mut multi,
+        generated(0, 4, &ids, FinishReason::Eos),
+    );
+    assert!(!formatted.failed);
+    assert!(String::from_utf8_lossy(&formatted.response).contains("hello"));
+
+    let mut same_abi_session = ChatFormatSession::new(
+        session.handler_key.clone(),
+        session.handler_request.clone(),
+        &lowered,
+        5,
+        5_000,
+    );
+    same_abi_session.modules = Some(foreign_modules.clone());
+    same_abi_session.abi_identity = Some(hlse::abi::IDENTITY.to_owned());
+    same_abi_session.bind_modules(&modules(), None);
+    assert_eq!(same_abi_session.modules, Some(foreign_modules));
 }
 
 /// A streamed response of several choices states each step under its choice's index, as

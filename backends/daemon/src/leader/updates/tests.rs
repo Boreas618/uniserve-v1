@@ -1221,6 +1221,7 @@ fn target_engine(
         build: proto::BUILD.to_owned(),
         engine,
         interface: proto::process::Interface::Requests as i32,
+        abi_identity: hlse::abi::IDENTITY.to_owned(),
     })
     .expect("the target says hello");
     if !matches!(
@@ -1404,6 +1405,7 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
     launch.predecessor = Some(proto::request::wire::Predecessor {
         epoch: 1,
         lent: 0.0,
+        ..Default::default()
     });
     let mut record = epochs.get(1).expect("the serving record");
     record.generation = None;
@@ -1558,4 +1560,63 @@ async fn a_lost_engine_that_does_not_start_again_leaves_the_replica_holding() {
         status.reason
     );
     leader.shutdown().await.unwrap();
+}
+
+/// An epoch update's target names the modules its predecessor serves: the packages that
+/// predecessor's engines take from the committed configuration, without the deployment's where
+/// none was read, and none at all where no built-in packages were.
+#[test]
+fn a_targets_predecessor_names_the_modules_its_engines_serve() {
+    let mut config = Config::default();
+    config.builtins = Some(package("b", "k"));
+    config.package = Some(proto::config::Package {
+        directory: "/srv/deployments/model".to_owned(),
+        digest: "m".to_owned(),
+        kernels: proto::config::Kernels::new(),
+    });
+    let engine = crate::config::engine_config(&config).unwrap();
+    let deployment = engine.package.as_ref().expect("the deployment's package");
+
+    let own_build = compile::sysroot::engine_build();
+    let predecessor = predecessor_serving(4, &config, Some(&own_build), None);
+    assert_eq!(predecessor.epoch, 4);
+    assert_eq!(predecessor.abi_identity, hlse::abi::IDENTITY);
+    assert_eq!(
+        (
+            predecessor.builtins.as_str(),
+            predecessor.builtins_digest.as_str()
+        ),
+        engine.builtins.module()
+    );
+    assert_eq!(
+        (
+            predecessor.package.as_deref(),
+            predecessor.package_digest.as_str()
+        ),
+        (
+            Some(deployment.directory.as_str()),
+            deployment.digest.as_str()
+        )
+    );
+
+    // An explicit SDK ABI identity reported by the predecessor engine is preserved even across a
+    // build change; a pre-fix engine of another build without an ABI identity leaves it empty so
+    // the target does not attempt a cross-ABI precompile.
+    let foreign_build = "2.0.0+0000000000000000";
+    let explicit_abi = format!("{}-other", hlse::abi::IDENTITY);
+    let with_explicit = predecessor_serving(4, &config, Some(foreign_build), Some(&explicit_abi));
+    assert_eq!(with_explicit.abi_identity, explicit_abi);
+    let legacy_foreign = predecessor_serving(4, &config, Some(foreign_build), None);
+    assert!(legacy_foreign.abi_identity.is_empty());
+
+    config.package = None;
+    let alone = predecessor_serving(4, &config, Some(&own_build), None);
+    assert_eq!((alone.package, alone.package_digest.as_str()), (None, ""));
+
+    config.builtins = None;
+    assert!(
+        predecessor_serving(4, &config, Some(&own_build), None)
+            .builtins
+            .is_empty()
+    );
 }

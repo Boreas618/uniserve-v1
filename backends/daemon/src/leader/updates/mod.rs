@@ -406,6 +406,46 @@ pub(crate) fn beside_refusal(options: &crate::config::UpdateConfig) -> Option<St
     None
 }
 
+/// An epoch update's target's predecessor: the engine of epoch `epoch` whose replica serves
+/// `config`, with the modules it serves (`Predecessor::builtins`), the packages of that committed
+/// configuration as its engines take them (`crate::config::engine_config`), and its SDK ABI
+/// identity (`Predecessor::abi_identity`). A configuration no package was read for names the empty
+/// built-in packages, so no modules. When the predecessor engine did not report `abi_identity`
+/// (an earlier engine build), it matches this daemon's SDK ABI only when `served_build` names this
+/// daemon's own build; otherwise `abi_identity` is left empty so the target skips pre-opening and
+/// formats migrated continuation sessions with its own processor. Nothing is lent yet.
+pub(crate) fn predecessor_serving(
+    epoch: u64,
+    config: &Config,
+    served_build: Option<&str>,
+    abi_identity: Option<&str>,
+) -> proto::request::wire::Predecessor {
+    let builtins = config.builtins.clone().unwrap_or_default();
+    let abi_identity = match abi_identity {
+        Some(id) if !id.is_empty() => id.to_owned(),
+        _ if served_build.is_none_or(|b| b.is_empty() || b == compile::sysroot::engine_build()) => {
+            hlse::abi::IDENTITY.to_owned()
+        }
+        _ => String::new(),
+    };
+    proto::request::wire::Predecessor {
+        epoch,
+        lent: 0.0,
+        builtins: builtins.directory,
+        builtins_digest: builtins.digest,
+        package: config
+            .package
+            .as_ref()
+            .map(|package| package.directory.clone()),
+        package_digest: config
+            .package
+            .as_ref()
+            .map(|package| package.digest.clone())
+            .unwrap_or_default(),
+        abi_identity,
+    }
+}
+
 /// Each of `replicas` as an epoch change sides it ([`Sides::of`]): the launch its engine serves
 /// with and the nodes of that engine ([`serving_nodes_of`]).
 fn serving_of(replicas: &[Arc<Replica>]) -> Result<Vec<Serving>, UpdateError> {
@@ -1174,13 +1214,22 @@ impl Leader {
             bystanders,
             targets: starting,
         } = Sides::of(found, launches);
-        let predecessors: Vec<u64> = starting
+        // Each target succeeds the engine of the replica it replaces, or the serving epoch where
+        // it replaces none, and names the modules that engine serves: the requests it drains to
+        // the target name the processor of those modules, which the target opens before it parks.
+        let predecessors: Vec<proto::request::wire::Predecessor> = starting
             .iter()
             .map(|(index, _)| {
-                replicas
-                    .get(*index)
+                let replica = replicas.get(*index);
+                let predecessor = replica.unwrap_or(&replicas[0]);
+                let served = predecessor.served();
+                let epoch = replica
                     .and_then(|replica| replica.served().map(|s| s.epoch))
-                    .unwrap_or(serving.number())
+                    .unwrap_or(serving.number());
+                let served_build = served.as_ref().map(|s| s.engine_config.executable.as_str());
+                let client = predecessor.client();
+                let abi_identity = client.as_ref().and_then(|c| c.abi_identity());
+                predecessor_serving(epoch, &predecessor.config(), served_build, abi_identity)
             })
             .collect();
         let launches: Vec<_> = starting.into_iter().map(|(_, args)| args).collect();
@@ -1313,8 +1362,8 @@ impl Leader {
         for ((args, _, numbers), predecessor) in worlds.into_iter().zip(&predecessors) {
             let mut parked = args.clone();
             parked.predecessor = Some(proto::request::wire::Predecessor {
-                epoch: *predecessor,
                 lent,
+                ..predecessor.clone()
             });
             let (placing, numbering) = (Arc::clone(&control), numbers.clone());
             let mut world =

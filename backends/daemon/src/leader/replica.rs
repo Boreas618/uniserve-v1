@@ -1021,6 +1021,8 @@ impl Replica {
         args.predecessor = Some(wire::Predecessor {
             epoch: serving.epoch(),
             lent: 0.0,
+            // A standby names no modules of its predecessor's to open (`Predecessor::builtins`).
+            ..Default::default()
         });
         args.standby_storage = match storage {
             Storage::Resident => crate::config::StandbyStorage::Resident,
