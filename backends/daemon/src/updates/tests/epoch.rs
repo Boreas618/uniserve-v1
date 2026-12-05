@@ -1247,6 +1247,62 @@ fn a_target_that_fails_while_switching_leaves_the_serving_engine_serving() {
     assert_eq!(*deployment.epochs.served().borrow(), SERVING);
 }
 
+/// A serving engine whose regions the target maps (the target states them shared) that faults
+/// while it drains rolls the update back, as a target's fault does: the fault cannot be told
+/// apart from one the target's writes into the shared regions caused. Once its drain ended it is
+/// promoted again, new requests return to it, and the target drains and stops.
+#[test]
+fn a_serving_engine_whose_regions_the_target_maps_rolls_the_update_back_when_it_faults() {
+    let mut deployment = Deployment::new(Refusals::default());
+    deployment
+        .engines
+        .arm_spawned(|engine| engine.state_shares_regions(Some(true)));
+    deployment.engines.engine(PREVIOUS).withhold();
+    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    deployment.apply(update);
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+
+    let fault = deployment
+        .engines
+        .engine(PREVIOUS)
+        .fault("an illegal address");
+    deployment.engines.report(PREVIOUS, fault);
+    deployment.run();
+    deployment.release(PREVIOUS);
+    deployment.release(PREVIOUS);
+
+    assert_eq!(deployment.status()["phase"], "rolled_back");
+    assert_eq!(deployment.status()["failure"]["kind"], "device_fault");
+    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    assert_eq!(deployment.engines.stops(), vec![Some(SPAWNED)]);
+}
+
+/// A serving engine whose regions no target maps (the target states its regions its own) that
+/// faults while it drains leaves the update going: its drain ends, and the update's trial begins
+/// with new requests going to the target.
+#[test]
+fn a_serving_engine_whose_regions_no_target_maps_leaves_the_update_going_when_it_faults() {
+    let mut deployment = Deployment::new(Refusals::default());
+    deployment
+        .engines
+        .arm_spawned(|engine| engine.state_shares_regions(Some(false)));
+    deployment.engines.engine(PREVIOUS).withhold();
+    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    deployment.apply(update);
+
+    let fault = deployment
+        .engines
+        .engine(PREVIOUS)
+        .fault("an illegal address");
+    deployment.engines.report(PREVIOUS, fault);
+    deployment.run();
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+
+    deployment.release(PREVIOUS);
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
+    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+}
+
 /// An epoch update on trial commits at its trial's end as a decision does: the target serves on.
 #[test]
 fn an_epoch_trial_commits_at_its_end() {
