@@ -656,6 +656,19 @@ impl Checkpoint {
         Some(self.shards.files[location.file].identity())
     }
 
+    /// [`Checkpoint::identity`] of the tensor at `location`, one of this checkpoint's own
+    /// ([`Checkpoint::locate`]), for a reader that has located it already.
+    pub(crate) fn identity_at(&self, location: &TensorLocation) -> &FileIdentity {
+        if let Some(delta) = self
+            .adapter
+            .as_ref()
+            .and_then(|fusion| fusion.delta(&location.tensor))
+        {
+            return &delta.identity;
+        }
+        self.shards.files[location.file].identity()
+    }
+
     /// The location of the tensor named `name`, as its shard's header states it.
     ///
     /// Unlike [`Checkpoint::tensor`], an absent name is an error. No payload byte is touched.

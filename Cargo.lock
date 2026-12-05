@@ -3171,6 +3171,7 @@ version = "2.0.0"
 dependencies = [
  "half",
  "hlse",
+ "indexmap 2.14.0",
  "nn-testing",
  "ops",
  "proto",

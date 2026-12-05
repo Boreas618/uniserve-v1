@@ -29,6 +29,9 @@ sha2.workspace = true
 safetensors.workspace = true
 # A scalar's BF16 rounding on the host, as the tensor library computes it.
 half.workspace = true
+# A shard set's tensors by name: hashed for the lookup of every name a load reads, and kept in
+# name order for every reader that lists them.
+indexmap.workspace = true
 
 [dev-dependencies]
 # The integration tests' checkpoints, meta forwards and values (`tests/crates/nn-testing`).
