@@ -93,7 +93,13 @@ fn no_room() -> Arc<dyn crate::memory::room::RoomAsk> {
 /// ends unparked, and at each `Promote` that finds it parked, a rollback's included
 /// (`MainProcess::open_admission`). Every start settled its memory before it parked.
 fn open_admission(engine: &Engine) {
-    promote(&engine.inboxes(), engine.head.as_deref(), &engine.binding).unwrap();
+    promote(
+        &engine.inboxes(),
+        engine.head.as_deref(),
+        &engine.binding,
+        false,
+    )
+    .unwrap();
 }
 
 /// Drains `engine` beside an epoch of the same layout, which keeps the regions the two share

@@ -645,13 +645,72 @@ fn whole(
     Ok(())
 }
 
-/// Opens admission on an engine a drain or its start parked (`docs/architecture.md`, `Promote`):
-/// the graph pools a parked engine gave back are restored at the addresses the graphs hold, what
-/// the ranks' processes hold beside their pools is reserved in their GPUs' quotas once (an epoch
-/// update's target reserved at its start, [`settle_warm`]), the session's head (`head`, none on a
-/// peer, whose regions the scheduler node's head states) has every scheduler resize its regions
-/// to the units the session states of them ([`grow_regions`]), and every scheduler admits again.
-/// The regions a drain shrank grow by [`grow`].
+/// What an opening's parts took ([`promote`], [`ready_promotion`]), in milliseconds, and when
+/// every scheduler was sent `Resume`: the end of the admission pause.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Opening {
+    /// Restoring the graph pools a parked engine gave back.
+    pub(crate) restore_ms: f64,
+    /// Reserving what the ranks' processes hold beside their pools in their GPUs' quotas.
+    pub(crate) reserve_ms: f64,
+    /// Sending every scheduler its regions' resizes ([`ask_resizes`]).
+    pub(crate) resize_ms: f64,
+    /// Stating each region's growth outstanding ([`state_growth`]).
+    pub(crate) growth_ms: f64,
+    /// Waiting, after `Resume`, for the resizes' replies ([`reached`]).
+    pub(crate) resized_ms: f64,
+    /// When every scheduler was sent `Resume`.
+    pub(crate) resumed: Option<Instant>,
+}
+
+fn elapsed_ms(began: Instant) -> f64 {
+    began.elapsed().as_secs_f64() * 1e3
+}
+
+/// Readies a start that parks for its promotion, before it reports `Parked`, on the session's
+/// head (none on a peer, whose ranks the head's call reaches over their links): what the ranks'
+/// processes hold beside their pools is reserved in their GPUs' quotas, the start's schedulers
+/// and counters included, and every scheduler is told the growth its regions have outstanding
+/// ([`state_growth`]). Neither depends on the serving engine's drain: while the predecessor
+/// serves, the memory it holds is `Room::elsewhere`, as it still is at the promotion. So the
+/// promotion of a readied start resizes its regions and admits, and nothing else
+/// ([`promote`]).
+///
+/// # Errors
+///
+/// A quota that refuses the reservation, a rank's failure to read its room, or a scheduler that
+/// stopped; the start fails then.
+pub(crate) fn ready_promotion(
+    schedulers: &[Sender<Message>],
+    head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
+) -> Result<Opening> {
+    let mut opening = Opening::default();
+
+    let began = Instant::now();
+    binding
+        .reserve_serving()
+        .context("reserving what the ranks hold in their devices' quotas")?;
+    opening.reserve_ms = elapsed_ms(began);
+
+    let began = Instant::now();
+    state_growth(schedulers, head, binding, false)
+        .context("stating the parked engine's growth outstanding")?;
+    opening.growth_ms = elapsed_ms(began);
+    Ok(opening)
+}
+
+/// Opens admission on an engine a drain or its start parked (`docs/architecture.md`, `Promote`).
+/// A start that was readied before it parked ([`ready_promotion`], `readied`) has the session's
+/// head (`head`, none on a peer, whose regions the scheduler node's head states) send every
+/// scheduler its regions' resizes ([`ask_resizes`]) and then `Resume`, so admission opens with no
+/// wait on the buffer pool, the Storage Server or a device: each scheduler takes the resize, and
+/// the lease of the arena's ledger it takes, before the `Resume` behind it, and the pool answers
+/// its queue pair in order. The replies are waited for once admission opened. Any other engine (a
+/// standby, or one a drain parked, which a rollback promotes) first has the graph pools it gave
+/// back restored at the addresses the graphs hold and what its ranks' processes hold reserved in
+/// their GPUs' quotas, and states its regions' growth outstanding before it admits. The regions
+/// a drain shrank grow by [`grow`].
 ///
 /// A peer's opening (no `head`) restores and reserves nothing itself: the scheduler node's
 /// opening does both on every peer's ranks over their links ([`WeightBinding::restore_graphs`],
@@ -668,35 +727,60 @@ fn whole(
 /// it was given before, or the units asked for when more, and none past them: the region shrinks
 /// off the units past them in the scheduler as their pages come free.
 ///
+/// Returns what each part took and when `Resume` was sent ([`Opening`]).
+///
 /// # Errors
 ///
 /// A device or quota that refuses the graph pools or the reservation, or a scheduler that
-/// stopped; nothing admits then.
+/// stopped; nothing admits then, unless the scheduler stopped after its `Resume`.
 pub(crate) fn promote(
     schedulers: &[Sender<Message>],
     head: Option<&Mutex<StorageClient>>,
     binding: &WeightBinding,
-) -> Result<()> {
+    readied: bool,
+) -> Result<Opening> {
+    let mut opening = Opening::default();
     let Some(head) = head else {
         resume(schedulers);
-        return Ok(());
+        opening.resumed = Some(Instant::now());
+        return Ok(opening);
     };
 
-    binding
-        .restore_graphs()
-        .context("restoring the promoted engine's graph pools")?;
-    binding
-        .reserve_serving()
-        .context("reserving what the ranks hold in their devices' quotas")?;
+    if !readied {
+        let began = Instant::now();
+        binding
+            .restore_graphs()
+            .context("restoring the promoted engine's graph pools")?;
+        opening.restore_ms = elapsed_ms(began);
 
-    // The regions are resized first, so the first request admitted finds what the epoch states,
-    // and the growth they have outstanding (a target's while the serving epoch's memory returns)
-    // is stated before any request is admitted.
-    grow_regions(schedulers, head).context("resizing the promoted engine's regions")?;
-    state_growth(schedulers, head, binding, false)
-        .context("stating the promoted engine's growth outstanding")?;
+        let began = Instant::now();
+        binding
+            .reserve_serving()
+            .context("reserving what the ranks hold in their devices' quotas")?;
+        opening.reserve_ms = elapsed_ms(began);
+    }
+
+    let began = Instant::now();
+    let resizing =
+        ask_resizes(schedulers, head).context("resizing the promoted engine's regions")?;
+    opening.resize_ms = elapsed_ms(began);
+
+    // An engine that was not readied states its growth outstanding before it admits, so the
+    // first request it admits finds it; a readied start stated it before it parked.
+    if !readied {
+        let began = Instant::now();
+        state_growth(schedulers, head, binding, false)
+            .context("stating the promoted engine's growth outstanding")?;
+        opening.growth_ms = elapsed_ms(began);
+    }
+
     resume(schedulers);
-    Ok(())
+    opening.resumed = Some(Instant::now());
+
+    let began = Instant::now();
+    reached(resizing).context("resizing the promoted engine's regions")?;
+    opening.resized_ms = elapsed_ms(began);
+    Ok(opening)
 }
 
 /// The session the head opened: its layout, and the buffer pool's response with each region's
@@ -956,6 +1040,26 @@ pub(super) fn grow_regions(
     schedulers: &[Sender<Message>],
     head: &Mutex<StorageClient>,
 ) -> Result<Vec<(u8, u32)>> {
+    reached(ask_resizes(schedulers, head)?)
+}
+
+/// A region's resize a scheduler took ([`ask_resizes`]), by the scheduler's index and the
+/// region's number, with the channel its reply, the units the region reached, comes on.
+pub(super) type Resizing = Vec<(usize, u8, Receiver<u32>)>;
+
+/// Sends every scheduler the resizes of its regions [`grow_regions`] states, and returns the
+/// replies owed without waiting for any. A scheduler takes its messages in order: what it is sent
+/// after a resize (a `Resume`) finds the resize and the ledger's lease it takes submitted to its
+/// queue pair first, whose requests the pool answers in order, so a step admitted after them
+/// places its pages in the resized arena as the lessee.
+///
+/// # Errors
+///
+/// When the head opened no session, or a scheduler has stopped.
+pub(super) fn ask_resizes(
+    schedulers: &[Sender<Message>],
+    head: &Mutex<StorageClient>,
+) -> Result<Resizing> {
     let targets: Vec<(usize, u8, u32)> = {
         let head = lock(head);
         let (open, opened) = session(&head)?;
@@ -1003,8 +1107,17 @@ pub(super) fn grow_regions(
             .map_err(|_| stopped(scheduler))?;
         replies.push((scheduler, number, replied));
     }
+    Ok(replies)
+}
 
-    replies
+/// Waits for every reply of `resizing` ([`ask_resizes`]) and returns each region's number with
+/// the units it reached.
+///
+/// # Errors
+///
+/// When a scheduler stopped before it replied.
+pub(super) fn reached(resizing: Resizing) -> Result<Vec<(u8, u32)>> {
+    resizing
         .into_iter()
         .map(|(scheduler, number, replied)| {
             let reached = replied.recv().map_err(|_| stopped(scheduler))?;
