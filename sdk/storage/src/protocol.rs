@@ -626,9 +626,11 @@ pub enum Request {
         fabric: Option<FabricHandle>,
         failure: Option<String>,
     },
-    /// From the Transfer Server (version 43): it released the creating handle of each of
-    /// `storages`, which [`Event::StoragesReleased`] named, or holds none of it, so nothing of this
-    /// process keeps their storage on its GPU any more. The server responds to the request whose
+    /// From the Transfer Server (version 43): it holds nothing any more of each of `storages`,
+    /// which [`Event::StoragesReleased`] named: no task copies its allocation, the mappings and
+    /// registrations its GPU sessions made of it are torn down and their import handles released,
+    /// and its creating handle, if it created the storage, is released. Nothing of this process
+    /// keeps their storage on its GPU any more. The server responds to the request whose
     /// handling freed them once every one of them is released. Responded with
     /// [`Response::Noted`].
     Released { storages: Vec<u64> },
@@ -1153,11 +1155,13 @@ pub enum Event {
     /// too, it names only storage the server freed.
     StorageReleased { storage: u64 },
     /// To the Transfer Server (version 43): the server freed the ledger's `storages`, which this
-    /// Transfer Server created with fabric handles ([`Event::Allocate`]), all those one request
-    /// freed together: it releases their creating handles, after which their fabric handles
-    /// import no more and their storage leaves the GPU, and reports them
-    /// ([`Request::Released`]). It names only storage the server freed, as
-    /// [`Event::StorageReleased`] does.
+    /// Transfer Server holds, all those one request freed together: it was given their
+    /// allocations ([`Event::Allocation`]) or created them with fabric handles
+    /// ([`Event::Allocate`]). It takes back each allocation the server did not take back before,
+    /// waits for the tasks that still copy them, tears down its mappings of them and releases
+    /// their creating handles, after which their fabric handles import no more, and reports them
+    /// once it holds nothing of them ([`Request::Released`]). It names only storage the server
+    /// freed, as [`Event::StorageReleased`] does.
     StoragesReleased { storages: Vec<u64> },
     /// To the Transfer Server: copy `moves` as task `task` at `priority`,
     /// and report with [`Request::Copied`].
