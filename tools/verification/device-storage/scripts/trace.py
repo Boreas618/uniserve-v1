@@ -30,11 +30,12 @@ from pathlib import Path
 # (`backends/storage-server/src/server/ledger.rs`, `GPUS`).
 GPUS = 64
 # The items of a reservation by the ledger's number (`ledger::item_id`): what a
-# worker reserves (graph pool, process storage, staging, its shadow sandbox) and
-# what the Transfer Server reserves (staging, its context), as `Server::reserve`
-# admits them. The shadow sandbox's item (`SHADOW_ITEM`) lies outside its
-# deployment's quota and counts on its GPU's room alone.
-WORKER_ITEMS = {0, 1, 2, 4}
+# worker reserves (graph pool, process storage, staging, its shadow sandbox,
+# private VMM storage) and what the Transfer Server reserves (staging, its
+# context), as `Server::reserve` admits them. The shadow sandbox's item
+# (`SHADOW_ITEM`) lies outside its deployment's quota and counts on its GPU's
+# room alone.
+WORKER_ITEMS = {0, 1, 2, 4, 5}
 TRANSFER_ITEMS = {2, 3}
 OUTSIDE_ITEMS = {4}
 # A refused submit whose reason is the byte bounds of its spans, which the model
