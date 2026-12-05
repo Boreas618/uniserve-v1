@@ -1196,6 +1196,17 @@ impl Arena {
         }
     }
 
+    /// The view of the region's memory alone, without the step pages after it: what an appended
+    /// class's blocks are lent ([`super::Blocks`]). A page table names pages of the region only,
+    /// so its page indices, and the per-page state indexed by them, end with the region, whose
+    /// size every epoch that maps the region shares.
+    pub(crate) fn region_view(&self) -> View {
+        View {
+            bytes: self.region_bytes(),
+            ..self.view()
+        }
+    }
+
     /// The arena's view up to byte `end`, past [`Self::bytes`] when it reaches step pages in a
     /// spare segment ([`Spare`]): what the forwards of a shape whose step pages lie there address
     /// every page through.

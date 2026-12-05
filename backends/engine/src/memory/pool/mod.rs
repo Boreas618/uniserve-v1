@@ -156,8 +156,11 @@ impl KvCacheConfig {
     }
 
     /// The exact device bytes the arena holds beside the region's memory and its per-page state:
-    /// the step pages with theirs, the table backing (`TableRing` when protected, linear tables
-    /// when `"off"`), the publisher SM copy ring (when protected), and the attention workspace.
+    /// the step pages, the table backing (`TableRing` when protected, linear tables when `"off"`),
+    /// the publisher SM copy ring (when protected), and the attention workspace. In `"off"` and
+    /// `"always"` modes the per-page state spans the region's page indices alone (plus the dual-
+    /// arena guard in `"always"`), excluding step pages; in `"trial"` mode it spans through the
+    /// reserved evacuation spare past the step pages.
     pub(crate) fn fixed_bytes(&self) -> u64 {
         let step = self.step_pages().bytes();
         let tables_bytes = match self.write_protection {
@@ -173,14 +176,16 @@ impl KvCacheConfig {
         };
         let extra = match self.write_protection {
             WriteProtection::Off => 0,
-            WriteProtection::Trial => publisher::PUBLISHER_RING_BYTES as u64,
+            WriteProtection::Trial => {
+                publisher::PUBLISHER_RING_BYTES as u64 + self.layout.per_page_bytes(step)
+            }
             WriteProtection::Always => {
                 publisher::PUBLISHER_RING_BYTES as u64
                     + self.layout.per_page_bytes(layout::MAX_ALIGN)
             }
         };
 
-        step + self.layout.per_page_bytes(step) + tables_bytes + extra + self.workspace_bytes
+        step + tables_bytes + extra + self.workspace_bytes
     }
 
     /// Checks what the arena's tensors rely on: a class, the attention workspace of an arena of
@@ -379,7 +384,7 @@ impl KvCacheMemory {
         };
         let arena = Arena::meta(config.units, config.unit_bytes, step.bytes(), protection)?;
         let tables = PageTables::meta(&config.layout, config.slots, config.width)?;
-        let per_page = per_page_states(&config.layout, arena.bytes(), None)?;
+        let per_page = per_page_states(&config.layout, arena.region_bytes(), None)?;
 
         Ok(Self {
             config,
@@ -464,8 +469,11 @@ impl KvCacheMemory {
                 tables::STAGING_BYTES,
             )?,
         };
-        // The scale planes are keyed as the region's memory is: by the epoch of its first
-        // segment, so every epoch that maps the region maps the same planes.
+        // The per-page state is keyed as the region's memory is: by the epoch of its first
+        // segment, so every epoch that maps the region maps the same flags and scales of the
+        // pages it shares. In `"off"` and `"always"` modes it spans the region's page indices
+        // alone (`arena.step_va_start()`), excluding step pages; in `"trial"` mode it spans
+        // through the reserved evacuation spare (`arena.bytes()`).
         let region_epoch = config
             .segments
             .as_deref()
@@ -478,7 +486,12 @@ impl KvCacheMemory {
             owner,
             stream,
         };
-        let per_page = per_page_states(&config.layout, arena.bytes(), Some(&taken))?;
+        let per_page_bytes = if arena.trial_spare_info().is_some() {
+            arena.bytes()
+        } else {
+            arena.step_va_start()
+        };
+        let per_page = per_page_states(&config.layout, per_page_bytes, Some(&taken))?;
         let scale_reducer = if per_page
             .iter()
             .any(|state| state.is_compact() && state.has_scaled_parts())
@@ -1032,7 +1045,7 @@ impl KvCacheMemory {
         let tables = (self.tables.pages(class)?, self.tables.writable(class)?);
         Ok(Blocks::new(
             (appended, self.config.layout.positions),
-            vec![self.arena.view()],
+            vec![self.arena.region_view()],
             tables,
             self.per_page_tensors(class)?,
             self.workspace()?,
@@ -2167,10 +2180,11 @@ fn index_runs(mut resets: Vec<(u8, usize)>) -> Vec<(u8, usize, usize)> {
     runs
 }
 
-/// The per-page state of `layout`'s appended classes over a single mutable view of `bytes`:
-/// Storage Server-backed arenas retain each E4M3 part's scale plane (`arena.scale/{class}/{part}`)
-/// under the region's identity so every epoch mapping the region shares it and handoff copies
-/// reach it; process-local arenas use [`PerPage::new`], and meta arenas allocate no device memory.
+/// The per-page state of `layout`'s appended classes over the region's `bytes`: Storage
+/// Server-backed arenas retain each class's written flags (`arena.written/{class}`) and each E4M3
+/// part's scale plane (`arena.scale/{class}/{part}`) under the region's identity so every epoch
+/// mapping the region shares them and handoff copies reach the scales; process-local arenas use
+/// [`PerPage::new`], and meta arenas allocate no device memory.
 fn per_page_states(
     layout: &CacheLayout,
     bytes: u64,
@@ -2217,6 +2231,77 @@ mod tests {
             StepCounts { pages: tokens },
         )
         .unwrap()
+    }
+
+    /// The arena of Ergo's two appended attention contexts, a full one and a sliding-window
+    /// one, stored in E4M3, beside a recurrent state of one layer, laid out for strided steps of
+    /// `tokens` tokens: the state's step pages follow the region, sized by `tokens`.
+    fn windowed_arena(tokens: u32) -> KvCacheMemory {
+        let planes = || {
+            ["keys", "values"]
+                .map(|name| StateField {
+                    name: name.to_owned(),
+                    dtype: DType::BF16,
+                    dims: vec![1, 128],
+                })
+                .to_vec()
+        };
+        let full = ContextLayout::appended_planes("full", (0, 512), 2, planes());
+        let window = ContextLayout::appended_planes("window", (128, 512), 2, planes());
+        let field = StateField {
+            name: "conv".to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 128],
+        };
+        let state = ContextLayout::overwritten("state", 0, vec![vec![field]]);
+        meta_arena(
+            &[full, window, state],
+            (64, DType::F8E4M3),
+            (4, 2),
+            StepCounts { pages: tokens },
+        )
+        .unwrap()
+    }
+
+    /// Every appended class's written flags and E4M3 scales span the region's page indices
+    /// alone, whatever step pages follow the region: two epochs of one region laid out for
+    /// steps of different widths state one shape of per-page state, so the state one epoch
+    /// keeps of the pages they share is the state the other maps, the sliding-window class's
+    /// as the full one's.
+    #[test]
+    fn per_page_state_spans_the_region_whatever_step_pages_follow_it() {
+        let (narrow, wide) = (windowed_arena(4), windowed_arena(1 << 16));
+        assert_eq!(narrow.arena.region_bytes(), wide.arena.region_bytes());
+        assert!(
+            narrow.arena.bytes() < wide.arena.bytes(),
+            "the wider steps lay out more step pages after the region"
+        );
+
+        let classes: Vec<(u8, u64)> = narrow
+            .config
+            .layout
+            .appended()
+            .map(|(class, appended)| (class, appended.align))
+            .collect();
+        assert_eq!(classes.len(), 2, "the full and the sliding-window class");
+        for (class, align) in classes {
+            let indices = (narrow.arena.region_bytes() / align) as usize;
+            for cache in [&narrow, &wide] {
+                let blocks = cache.blocks(class).unwrap();
+                let (_, written, scale) = blocks.field(0, "keys").unwrap();
+                assert_eq!(
+                    written.shape().dims(),
+                    [indices],
+                    "class {class}'s written flags"
+                );
+                let scale = scale.expect("an E4M3 field's pages hold scales");
+                assert_eq!(
+                    scale.shape().dims(),
+                    [indices],
+                    "class {class}'s key scales"
+                );
+            }
+        }
     }
 
     /// Step pages a shape holds of its own lie past every byte of the arena, inside the view its
