@@ -874,13 +874,12 @@ int plan(HlseGemmCall* call, hlse_plan* plan, void* stream) {
                            dtype_bytes(HLSE_OUTPUT_TYPE));
   void* workspace = scratch.take(static_cast<uint64_t>(call->workspace_bytes));
   if (!scratch.fits()) {
-    return fail(call,
-                "planning [%lld, %lld] over %lld needs %llu bytes of scratch and the plan holds "
-                "%llu",
-                static_cast<long long>(call->m), static_cast<long long>(call->n),
-                static_cast<long long>(call->k),
-                static_cast<unsigned long long>(scratch.needed()),
-                static_cast<unsigned long long>(scratch.held()));
+    fail(call,
+         "planning [%lld, %lld] over %lld needs %llu bytes of scratch and the plan holds %llu",
+         static_cast<long long>(call->m), static_cast<long long>(call->n),
+         static_cast<long long>(call->k), static_cast<unsigned long long>(scratch.needed()),
+         static_cast<unsigned long long>(scratch.held()));
+    return scratch.request_more(plan);
   }
 
   // The products read the input's values, so they read zeros rather than whatever the scratch

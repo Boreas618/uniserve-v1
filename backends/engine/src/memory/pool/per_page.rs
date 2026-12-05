@@ -1005,12 +1005,18 @@ impl PerPage {
         match &self.backing {
             PerPageBacking::Meta => {
                 let indices = self.indices();
-                let written = ops::meta_at(0, &[indices], DType::U8)?;
+                // Non-null aligned meta addresses so planning walks satisfy native `hlse_plan`
+                // checks without touching any address.
+                let written = ops::meta_at(ops::allocator::ALIGNMENT, &[indices], DType::U8)?;
                 let scales = self
                     .scaled_parts
                     .iter()
                     .map(|&scaled| match scaled {
-                        true => Ok(Some(ops::meta_at(0, &[indices], DType::F32)?)),
+                        true => Ok(Some(ops::meta_at(
+                            ops::allocator::ALIGNMENT,
+                            &[indices],
+                            DType::F32,
+                        )?)),
                         false => Ok(None),
                     })
                     .collect::<Result<Vec<_>>>()?;

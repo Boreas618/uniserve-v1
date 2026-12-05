@@ -24,15 +24,25 @@
 //! values and which a replay reads. Some work is done only by running a kernel: cuBLASLt loads
 //! an algorithm's kernels at its first `cublasLtMatmul`, a vendor runner loads a cubin inside
 //! its `run`, and the measurement of equivalent candidates times them. Such a **run** happens
-//! once for each thing it loads or measures on the device, on `stream`, with every written
-//! operand placed in the plan's scratch memory (`scratch`, `scratch_bytes`), which the entry
-//! zeroes where the run reads values; the call's weights are read where they lie. The entry
-//! adds the runs it enqueued to `runs`. A module that does no host work on a launch exports no
-//! plan entry, and a planning walk passes its calls.
+//! once for each thing it loads or measures on the device, on `stream`, with every operand it
+//! writes or reads other than the call's weights placed in the plan's scratch memory (`scratch`,
+//! `scratch_bytes`), which the entry zeroes where the run reads values; the call's weights are
+//! read where they lie, and no other address of the call is touched. The entry adds the runs it
+//! enqueued to `runs`. A module that does no host work on a launch exports no plan entry, and a
+//! planning walk passes its calls.
 //!
-//! The entry returns 0, or nonzero with the call structure's message set, as a launch entry
-//! does. Its runs are ordered on `stream` and nothing else: the walk waits for the stream after
-//! an entry that ran something, so no kernel library loads behind a kernel still in flight.
+//! **The walk's side.** A planning walk's tensors take addresses from an allocator that no memory
+//! backs ([`crate::Context::planning`]): what the forward reached of it is what a launch of the
+//! bucket allocates, a workspace a plan entry states included, and so what the runner's region is
+//! sized by. The scratch memory is the walk's [`Scratch`]: when an entry's run needs more scratch
+//! than `scratch_bytes` holds, it writes the exact byte count it needs into `scratch_bytes` and
+//! returns [`NEED_SCRATCH`] without enqueuing device work, so a growing planning region reallocates
+//! to that exact size and retries the entry.
+//!
+//! The entry returns 0, [`NEED_SCRATCH`] to ask for more scratch, or another nonzero status with
+//! the call structure's message set, as a launch entry does. Its runs are ordered on `stream` and
+//! nothing else: the walk waits for the stream after an entry that ran something, so no kernel
+//! library loads behind a kernel still in flight.
 //!
 //! **The workspace.** A call whose launch takes device workspace the caller allocates (a cuDNN
 //! execution plan's) states its size in `workspace_bytes`: the entry writes it for the shape,
@@ -59,6 +69,12 @@ use crate::{Error, Result};
 /// The C entry a native module that does host work on a launch exports:
 /// `int32_t hlse_plan(const <call>* call, hlse_plan* plan, void* stream)`.
 pub const PLAN_ENTRY: &str = "hlse_plan";
+
+/// Status returned by a module's [`PLAN_ENTRY`] when a run needs more scratch memory than
+/// [`Plan::scratch_bytes`] offered: the entry writes the exact needed bytes into
+/// [`Plan::scratch_bytes`] without enqueuing device work, so a growing planning region can
+/// reallocate to that exact size and retry the entry.
+pub const NEED_SCRATCH: i32 = 2;
 
 /// The signature of a module's [`PLAN_ENTRY`].
 pub type Entry =
@@ -94,17 +110,30 @@ pub struct Planned {
     pub run_time: Duration,
 }
 
+/// The scratch memory of a planning walk's runs, which the walk's owner holds.
+pub trait Scratch: Send + Sync {
+    /// The scratch memory of at least `needed` bytes for a plan entry's run (pass `0` to borrow
+    /// the current region without growing). While growing, the owner reallocates to `needed`
+    /// bytes; once settled, requests past its held size are refused with [`Error::OutOfMemory`].
+    /// It is the entry's until it returns, and its runs' until the walk waited for them.
+    ///
+    /// # Errors
+    ///
+    /// Device memory the owner cannot allocate, or [`Error::OutOfMemory`] on a settled region.
+    fn lease(&self, needed: u64) -> Result<Lease>;
+}
+
 /// The device side of a planning context: the stream a plan entry's runs are ordered on, the
 /// scratch memory they write, and what the walk did so far.
 pub struct Planner {
     stream: Stream,
-    scratch: Lease,
+    scratch: Arc<dyn Scratch>,
     planned: Mutex<Planned>,
 }
 
 impl Planner {
     /// A planner whose runs are ordered on `stream` and write in `scratch`.
-    pub(crate) fn new(stream: Stream, scratch: Lease) -> Arc<Self> {
+    pub(crate) fn new(stream: Stream, scratch: Arc<dyn Scratch>) -> Arc<Self> {
         Arc::new(Self {
             stream,
             scratch,
@@ -125,6 +154,10 @@ impl Planner {
     /// Hands the native call at `call` of `image` to the module's plan entry, when it exports
     /// one; `message` reads the error text the entry wrote into the call structure.
     ///
+    /// If the entry returns [`NEED_SCRATCH`] with a larger [`Plan::scratch_bytes`] and zero
+    /// runs, the planner asks its [`Scratch`] for that exact byte count and retries the entry
+    /// once the region grew.
+    ///
     /// # Safety
     ///
     /// `call` points to the structure the module's entries declare, laid out as its header
@@ -135,12 +168,40 @@ impl Planner {
         call: *mut c_void,
         message: &dyn Fn() -> Option<String>,
     ) -> Result<()> {
-        let began = Instant::now();
-        // SAFETY: forwarded from the caller.
-        let Some(plan) =
-            (unsafe { enter(image, call, message, &self.stream, Some(&self.scratch)) })?
-        else {
+        if image.plan_entry().is_none() {
             return Ok(());
+        }
+        let began = Instant::now();
+        let mut scratch = self.scratch.lease(0)?;
+        let plan = loop {
+            let offered = scratch.bytes();
+            // SAFETY: forwarded from the caller.
+            let Some((status, plan)) =
+                (unsafe { enter(image, call, &self.stream, Some(&scratch)) })?
+            else {
+                return Ok(());
+            };
+            if status == 0 {
+                break plan;
+            }
+            if status == NEED_SCRATCH && plan.runs == 0 {
+                let wanted = u64::try_from(plan.scratch_bytes).unwrap_or(0);
+                if wanted > offered {
+                    match self.scratch.lease(wanted) {
+                        Ok(grown) if grown.bytes() >= wanted => {
+                            scratch = grown;
+                            continue;
+                        }
+                        Ok(_) | Err(Error::OutOfMemory { .. }) => {}
+                        Err(other) => return Err(other),
+                    }
+                }
+            }
+            return Err(Error::Native {
+                entry: format!("{} ({PLAN_ENTRY})", image.name()),
+                status,
+                message: message(),
+            });
         };
 
         // A run may load a kernel library, which no later run loads behind: the walk waits for
@@ -177,9 +238,16 @@ pub(crate) unsafe fn workspace(
     stream: &Stream,
 ) -> Result<u64> {
     // SAFETY: forwarded from the caller.
-    let Some(plan) = (unsafe { enter(image, call, message, stream, None) })? else {
+    let Some((status, plan)) = (unsafe { enter(image, call, stream, None) })? else {
         return Ok(0);
     };
+    if status != 0 {
+        return Err(Error::Native {
+            entry: format!("{} ({PLAN_ENTRY})", image.name()),
+            status,
+            message: message(),
+        });
+    }
     if plan.runs != 0 || plan.workspace_bytes < 0 {
         return Err(Error::Native {
             entry: format!("{} ({PLAN_ENTRY})", image.name()),
@@ -194,8 +262,8 @@ pub(crate) unsafe fn workspace(
 }
 
 /// Calls the plan entry of `image` for the call at `call` on `stream`, with `scratch` as the
-/// memory its runs write (none: it may run nothing), and returns what the entry wrote; `None`
-/// for a module that exports no plan entry.
+/// memory its runs write (none: it may run nothing), and returns its raw status and what the
+/// entry wrote; `None` for a module that exports no plan entry.
 ///
 /// # Safety
 ///
@@ -203,10 +271,9 @@ pub(crate) unsafe fn workspace(
 unsafe fn enter(
     image: &Image,
     call: *mut c_void,
-    message: &dyn Fn() -> Option<String>,
     stream: &Stream,
     scratch: Option<&Lease>,
-) -> Result<Option<Plan>> {
+) -> Result<Option<(i32, Plan)>> {
     let Some(entry) = image.plan_entry() else {
         return Ok(None);
     };
@@ -227,12 +294,5 @@ unsafe fn enter(
             unsafe { entry(call.cast_const(), &mut plan, stream.raw() as *mut c_void) }
         })
         .map_err(Error::Platform)?;
-    if status != 0 {
-        return Err(Error::Native {
-            entry: format!("{} ({PLAN_ENTRY})", image.name()),
-            status,
-            message: message(),
-        });
-    }
-    Ok(Some(plan))
+    Ok(Some((status, plan)))
 }

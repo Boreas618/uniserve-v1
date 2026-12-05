@@ -365,8 +365,8 @@ impl Slots {
             }
             None => {
                 // SAFETY: a tensor over the meta device has no memory: its address is never
-                // read or written.
-                tables.bans = ops::meta_at(0, shape, DType::U32)?;
+                // read or written; one alignment unit keeps it non-null for planning walks.
+                tables.bans = ops::meta_at(ALIGNMENT, shape, DType::U32)?;
                 None
             }
         };
@@ -515,12 +515,12 @@ impl Slots {
             }
             None => {
                 // SAFETY: a tensor over the meta device has no memory: its address is never
-                // read or written.
-                tables.future = ops::meta_at(0, shape.clone(), DType::U32)?;
+                // read or written; one alignment unit keeps it non-null for planning walks.
+                tables.future = ops::meta_at(ALIGNMENT, shape.clone(), DType::U32)?;
                 // SAFETY: as above.
-                tables.parents = ops::meta_at(0, shape, DType::I32)?;
+                tables.parents = ops::meta_at(ALIGNMENT, shape, DType::I32)?;
                 tables.distributions = if distributions {
-                    Some(ops::meta_at(0, distributed, DType::F32)?)
+                    Some(ops::meta_at(ALIGNMENT, distributed, DType::F32)?)
                 } else {
                     None
                 };
@@ -725,8 +725,9 @@ impl Slots {
                         .external(offsets[index] as usize, shape, dtype)
                 },
                 // SAFETY: a tensor over the meta device has no memory: its address is never
-                // read or written.
-                None => Ok(ops::meta_at(0, shape, dtype)?),
+                // read or written; offsetting from one alignment unit keeps every table non-null
+                // and aligned for planning walks.
+                None => Ok(ops::meta_at(ALIGNMENT + offsets[index], shape, dtype)?),
             }
         };
 

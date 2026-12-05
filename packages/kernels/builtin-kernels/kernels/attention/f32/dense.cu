@@ -893,9 +893,10 @@ extern "C" int32_t hlse_plan(hlse_dense_attention_call* call, struct hlse_plan* 
   void* workspace =
       scheduled.workspace_bytes > 0 ? scratch.take(scheduled.workspace_bytes) : nullptr;
   if (!scratch.fits()) {
-    return fail(call, "planning the attention needs %llu bytes of scratch and the plan holds %llu",
-                static_cast<unsigned long long>(scratch.needed()),
-                static_cast<unsigned long long>(scratch.held()));
+    fail(call, "planning the attention needs %llu bytes of scratch and the plan holds %llu",
+         static_cast<unsigned long long>(scratch.needed()),
+         static_cast<unsigned long long>(scratch.held()));
+    return scratch.request_more(plan);
   }
   const cudaError_t cleared = cudaMemsetAsync(weights, 0, weights_bytes, queue);
   if (cleared != cudaSuccess) {

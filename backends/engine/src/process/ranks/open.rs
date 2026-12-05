@@ -342,6 +342,11 @@ fn open_rank(rank: &mut LoadedRank, region: Option<(u32, &Segments)>) -> Result<
         rank.peaks.inputs,
         2,
     )?;
+    // The planning region the rank's load planning pass grew is the runner's from here on, and
+    // what the pass planned seeds its worker's capture thread, so the warm-up only captures.
+    if let Some(plan) = rank.planning.take() {
+        graphs.hold_planning(plan);
+    }
     let mut runner = model_runner.runner(
         Arc::clone(&rank.model),
         config.clone(),

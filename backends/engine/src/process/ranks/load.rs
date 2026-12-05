@@ -23,7 +23,7 @@ use crate::memory::reload::MetaWeights;
 use crate::memory::room::RoomAsk;
 use crate::memory::weights::WeightStore;
 use crate::parallel::{HostGroup, Rendezvous};
-use crate::runner::graphs::{Graphs, Profiles};
+use crate::runner::graphs::{Graphs, LoadPlan, Profiles};
 use crate::runner::media::MediaRunner;
 use crate::runner::step::content::ContentState;
 use crate::runner::step::experts::JoinHook;
@@ -369,8 +369,13 @@ pub(crate) struct TextRank {
     /// Whether this rank encodes content-keyed inputs (`ModelRunner::encodes_images`).
     pub(crate) has_content: bool,
     /// What the rank's one profile pass found of each bucket of its runner, which the serving
-    /// runner takes at the rank's opening instead of profiling again ([`open_ranks`]).
+    /// runner takes at the rank's opening instead of profiling again ([`open_ranks`]); on a
+    /// served rank of token steps, with its captured buckets' peaks the planning pass's.
     pub(crate) profiles: Profiles,
+    /// What the load planning pass of a served rank of token steps did on its device
+    /// ([`plan_load`]), which its serving runner's graphs hold from the rank's opening so its
+    /// warm-up captures without planning; `None` for any other rank.
+    pub(crate) planning: Option<LoadPlan>,
     /// The communicator of the rank's worker group, over the group's one parallel axis (its
     /// tensor, pipeline or sequence ranks); `None` for a group of one and on the meta device.
     pub(crate) group: Option<Arc<ops::Group>>,
@@ -395,8 +400,12 @@ pub(crate) struct TextRank {
     /// workers once [`spawn`] set them, the rank's place among them, and the multiprocessors of
     /// the rank's device its exchange is compiled for, as its start's backing stated them
     /// ([`Backing`]); `None` outside a union.
-    pub(crate) union: Option<(Arc<HostGroup>, Members, usize, u32)>,
+    pub(crate) union: Option<UnionMember>,
 }
+
+/// A rank's membership of its node's expert union: the union's host group, the members'
+/// workers, the rank's place among them and the multiprocessors its exchange is compiled for.
+pub(crate) type UnionMember = (Arc<HostGroup>, Members, usize, u32);
 
 impl LoadedRank {
     /// What the weight binding holds of this rank once `worker` serves it
@@ -1299,6 +1308,7 @@ fn load_rank(
         let graphs = crate::runner::Forward::graphs(&profiled);
         let serving = Peaks {
             graph: graphs.peak(),
+            widest: 0,
             inputs: graphs.input_peak(),
             buffers: 0,
             state: 0,
@@ -1340,6 +1350,7 @@ fn load_rank(
                 );
                 Peaks {
                     graph: serving.graph.max(widest.graph),
+                    widest: widest.graph,
                     inputs: serving.inputs.max(widest.inputs),
                     ..serving
                 }
@@ -1420,6 +1431,7 @@ fn load_rank(
                     peaks,
                     has_content,
                     profiles,
+                    planning: None,
                     group,
                     block_axes,
                     config: meta_config,
@@ -1456,6 +1468,7 @@ fn load_rank(
                     peaks,
                     has_content,
                     profiles,
+                    planning: None,
                     group,
                     block_axes,
                     config: meta_config,
@@ -1549,6 +1562,65 @@ fn load_rank(
         "publishing the multiples of the allocation granularity of the epoch's packed weights",
     )?;
 
+    // Step 10a: the planning pass. Every bucket the serving runner captures is walked once on
+    // the device (`Graphs::plan`), before the division and with no capture of the process open:
+    // the host work each native call does on its first launch of a shape happens here, the
+    // walks' forwards state what a launch allocates (the workspaces plan entries state
+    // included), and the planning region they grew is device memory of the process when the
+    // division measures it. The captured buckets' planning peaks replace their profiled peaks,
+    // so the runner's region of the graph pool is sized by what its launches allocate. This
+    // sizes the serving pools of the division alone, not an update's room.
+    let mut profiles = profiles;
+    let mut peaks = peaks;
+    let computes_tokens = super::model::computes_tokens(model.as_ref());
+    // How the rank partitions each function's forwards over its block groups, which the
+    // planning runners take as the serving runner does.
+    let partitionings = model_runner.partitionings(&block_axes);
+    let planning = if computes_tokens {
+        let profiled = peaks.graph;
+        let pass = plan_load(
+            &model_runner,
+            (&model, &meta_config, &meta_cache),
+            (device, &kernels),
+            (group.as_ref(), &union),
+            (has_content, &partitionings, &profiles),
+            None,
+        )?;
+        profiles.plan_peaks(&pass.reached);
+        peaks.graph = profiles.region_bytes(pass.inputs).max(peaks.widest);
+        // The standing planning region covers both the largest scratch any plan entry requested
+        // (`ops::plan::NEED_SCRATCH`) and the furthest byte any captured bucket's forward reached
+        // (`Graphs::planning_peak`), so later generations of the same shape reuse it without
+        // allocating a second planning region beside serving (`Worker::measure`, `Graphs::over`,
+        // `Graphs::plans`).
+        if let Some(captured_peak) = pass.reached.values().copied().max() {
+            let standing = ops::allocator::ALIGNMENT
+                + pass.inputs.next_multiple_of(ops::allocator::ALIGNMENT)
+                + captured_peak;
+            pass.plan.region.grow_to(standing)?;
+        }
+        pass.plan.region.settle();
+        platform::reclaim::flush()?;
+        tracing::info!(
+            rank = model_runner.rank(),
+            device = %device,
+            elapsed_ms = elapsed_ms(),
+            buckets = pass.plan.buckets.len(),
+            walk_ms = pass.walk.as_millis() as u64,
+            calls = pass.planned.calls,
+            runs = pass.planned.runs,
+            run_ms = pass.planned.run_time.as_millis() as u64,
+            profiled,
+            planned = peaks.graph,
+            widest = peaks.widest,
+            planning_region = pass.plan.region.bytes(),
+            "the rank planned its captured buckets: its region is their planning peak"
+        );
+        Some(pass.plan)
+    } else {
+        None
+    };
+
     // Steps 11-15: the division of the GPU's quota into the pools, the expert transport of a union
     // member as its package states it, the request slots and the cache's units; on a rank that
     // encodes images, also its runner's content staging, which a prefill encodes its images into.
@@ -1602,12 +1674,30 @@ fn load_rank(
     // A rank whose share holds fewer slots than the deployment runs serves with those: the
     // storages its slots take are sized by them from here on. Its buckets and its pools are the
     // deployment's, which the slots do not change.
-    let (model_runner, meta_config, meta_cache) = if slots == model_runner.slots() {
+    let reslotted = slots != model_runner.slots();
+    let (model_runner, meta_config, meta_cache) = if !reslotted {
         (model_runner, meta_config, meta_cache)
     } else {
         let model_runner = model_runner.with_slots(slots);
         let (config, cache) = meta_owners(&model_runner, model.as_ref(), &layout)?;
         (model_runner, config, cache)
+    };
+    // A runner of fewer slots launches its calls over other slot extents: it is planned again,
+    // within the planning region the division measured, which a walk that reaches past it
+    // refuses rather than growing the process beside what the division counted.
+    let planning = match planning {
+        Some(held) if reslotted => {
+            let pass = plan_load(
+                &model_runner,
+                (&model, &meta_config, &meta_cache),
+                (device, &kernels),
+                (group.as_ref(), &union),
+                (has_content, &partitionings, &profiles),
+                Some(held.region),
+            )?;
+            Some(pass.plan)
+        }
+        held => held,
     };
 
     tracing::info!(
@@ -1618,6 +1708,8 @@ fn load_rank(
         units,
         first,
         replaces,
+        graph_region = peaks.graph,
+        planning_region = planning.as_ref().map_or(0, |plan| plan.region.bytes()),
         storage = %storage.socket,
         "the rank loaded its model and divided its device's quota"
     );
@@ -1641,6 +1733,7 @@ fn load_rank(
             peaks,
             has_content,
             profiles,
+            planning,
             group,
             block_axes,
             config: meta_config,
@@ -1649,6 +1742,132 @@ fn load_rank(
             media: None,
             union,
         })),
+    })
+}
+
+/// What one load planning pass did ([`plan_load`]).
+struct LoadPass {
+    /// The region, kernels and buckets the rank's worker starts from.
+    plan: LoadPlan,
+    /// The furthest byte of its allocator's addresses each walk's forward reached, by bucket.
+    reached: std::collections::HashMap<crate::runner::buckets::Bucket, u64>,
+    /// The bytes of the runner's input tensors.
+    inputs: u64,
+    /// What the plan entries did over every walk.
+    planned: ops::plan::Planned,
+    /// The host time of the pass.
+    walk: std::time::Duration,
+}
+
+/// Plans every bucket the serving runner of the rank captures, on `device` under `kernels`
+/// (step 10a): a runner over `model`, its `config` and the meta `cache`, with the rank's
+/// communicator and union member, walks each bucket under a planning context
+/// ([`Graphs::plan`]) in the planning region (`region`, a settled one an earlier pass grew, or a
+/// new one that grows), after the first uses it plans are noted ([`Graphs::first_uses`]). The
+/// walks touch only the weights in place and the region: the cache's memory is not opened yet,
+/// and no call reads an address of a walk.
+///
+/// # Errors
+///
+/// What the runner, a walk or a plan entry fails with; a settled region a walk reaches past.
+fn plan_load(
+    model_runner: &ModelRunner,
+    (model, config, cache): (
+        &Arc<crate::package::PackageModel>,
+        &StepConfig,
+        &Arc<Mutex<KvCacheMemory>>,
+    ),
+    (device, kernels): (DeviceId, &Arc<Generation>),
+    (group, union): (Option<&Arc<ops::Group>>, &Option<UnionMember>),
+    (content, partitionings, profiles): (
+        bool,
+        &BTreeMap<String, crate::process::ranks::Partitioning>,
+        &Profiles,
+    ),
+    region: Option<Arc<crate::runner::graphs::PlanningRegion>>,
+) -> Result<LoadPass> {
+    let began = std::time::Instant::now();
+    let inputs = StepRunner::input_bytes(config, model.as_ref())?;
+    let stream =
+        Stream::new(device).with_context(|| format!("creating device {}'s stream", device.0))?;
+    let graphs = Graphs::load_planning(stream, Arc::clone(kernels), inputs, profiles, region)?;
+
+    let member = match union {
+        Some((group, targets, place, multiprocessors)) => model_runner.union_member(
+            (device, *multiprocessors),
+            model.as_ref(),
+            Arc::clone(group),
+            join_hook(Arc::clone(targets), *place),
+        )?,
+        None => None,
+    };
+    let mut runner = model_runner.runner(
+        Arc::clone(model),
+        config.clone(),
+        graphs,
+        None,
+        cache,
+        group.cloned(),
+        member,
+        kernels,
+    )?;
+    if content {
+        runner.set_content()?;
+    }
+    runner.set_partitionings(partitionings.clone());
+
+    let graphs = crate::runner::Forward::graphs(&runner);
+    let buckets = crate::runner::Forward::buckets(&runner);
+    let mut used = crate::runner::graphs::FirstUses::new();
+    let mut reached = std::collections::HashMap::new();
+    let mut planned = ops::plan::Planned::default();
+    for bucket in &buckets {
+        let first = graphs.first_uses(bucket, None, kernels, &used)?;
+        let cost = graphs
+            .plan(&runner, bucket, kernels)
+            .with_context(|| format!("planning bucket {bucket} at the rank's load"))?;
+        // The walk's time holds the plan entries' host work and their runs; the runs' own
+        // share is `run_ms`.
+        tracing::info!(
+            rank = model_runner.rank(),
+            device = %device,
+            %bucket,
+            first_uses = first.len(),
+            plan_ms = cost.walk.as_secs_f64() * 1e3,
+            calls = cost.planned.calls,
+            runs = cost.planned.runs,
+            run_ms = cost.planned.run_time.as_secs_f64() * 1e3,
+            reached = cost.reached,
+            "the rank's load planned a bucket"
+        );
+        for kernel in &first {
+            used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
+        }
+        reached.insert(bucket.clone(), cost.reached);
+        planned.calls += cost.planned.calls;
+        planned.runs += cost.planned.runs;
+        planned.run_time += cost.planned.run_time;
+    }
+    let region = graphs
+        .planning_held()
+        .context("the load planning graphs hold their planning region")?;
+    // Drop the temporary load-planning runner and flush deferred CUDA releases so any
+    // pre-growth planning allocations replaced during the walks are freed before the division
+    // measures this process's device memory.
+    drop(runner);
+    platform::reclaim::flush()
+        .context("reclaiming superseded planning allocations before division")?;
+
+    Ok(LoadPass {
+        plan: LoadPlan {
+            region,
+            used,
+            buckets,
+        },
+        reached,
+        inputs,
+        planned,
+        walk: began.elapsed(),
     })
 }
 
@@ -1840,6 +2059,7 @@ fn widest_peaks(
     graphs.profile_buckets(&runner, &buckets)?;
     Ok(Some(Peaks {
         graph: graphs.peak(),
+        widest: 0,
         inputs: graphs.input_peak(),
         buffers: 0,
         state: 0,

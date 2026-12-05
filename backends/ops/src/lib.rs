@@ -44,8 +44,8 @@ pub mod breaks {
 pub mod compute {
     pub use crate::dispatch::{
         Arg, Constant, File, LAUNCH_ENTRY, LOAD_ENTRY, Module, Named, NamedFile, Source,
-        StagedModule, Value, device, finish, launch, load, load_staged, module, module_message,
-        module_named, request, stage, start, target, workspace,
+        StagedModule, Value, device, finish, launch, load, load_staged, loads_modules, module,
+        module_message, module_named, request, stage, start, target, workspace,
     };
     pub use crate::sources::{Sources, Text};
 }

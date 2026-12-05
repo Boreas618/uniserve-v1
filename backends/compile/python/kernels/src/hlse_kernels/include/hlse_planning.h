@@ -52,12 +52,19 @@ class DeviceSet {
   std::set<std::pair<int, Key>> keys_;
 };
 
+// Status returned by `hlse_plan` when a run needs more scratch than `plan->scratch_bytes` held:
+// the entry writes the exact bytes it needs into `plan->scratch_bytes` without enqueuing device
+// work (`Scratch::request_more`). A growing planning region reallocates to that exact size and
+// calls the entry again; a settled region refuses the call with `call->error`.
+constexpr int32_t kNeedScratch = 2;
+
 // The plan's scratch memory, carved front to back into a run's operands.
 //
 // Every operand starts on a 256-byte boundary (the scratch itself is so aligned), which every
 // operand alignment a library asks for divides. `take` hands out addresses past the end as well,
-// so an entry carves all of a run's operands first and then asks `fits` once, naming `needed`
-// against `held` in its refusal; nothing may be enqueued on an operand before that check.
+// so an entry carves all of a run's operands first and then asks `fits` once, reporting `needed`
+// through `request_more` (with `call->error` set for settled regions); nothing may be enqueued on
+// an operand before that check.
 class Scratch {
  public:
   static constexpr uint64_t kAlignment = 256;
@@ -80,6 +87,13 @@ class Scratch {
   uint64_t held() const { return held_; }
 
   bool fits() const { return used_ <= held_; }
+
+  // Writes the exact bytes this run needs into `plan->scratch_bytes` and returns `kNeedScratch`
+  // so a growing planning region can reallocate to `needed()` and retry the entry.
+  int32_t request_more(hlse_plan* plan) const {
+    plan->scratch_bytes = static_cast<int64_t>(used_);
+    return kNeedScratch;
+  }
 
  private:
   uint64_t base_;

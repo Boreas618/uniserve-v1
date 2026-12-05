@@ -18,7 +18,7 @@ use tensor::{DType, Device, Tensor};
 use super::capture::Executable;
 use super::input_buffer::InputBuffer;
 use super::load::Counters;
-use super::{Axes, Bucket, Copies, Costs, Graphs, Recorded, Table};
+use super::{Axes, Bucket, Copies, Costs, FirstUses, Graphs, Recorded, Table};
 use crate::error::{Error, Result};
 
 /// Module images a retarget replaces, each with the image that replaces it.
@@ -27,26 +27,116 @@ type ImagePairs = Vec<(Arc<ops::Image>, Arc<ops::Image>)>;
 /// A retarget's cloned graph templates, the images they launch, and the replaced images.
 type Templates = (Box<dyn Recording>, Vec<Arc<ops::Image>>, ImagePairs);
 
-/// The planning region of a runner's standing update room (`docs/configuration.md`): device
-/// memory sized for the captured buckets of the generation it was made for
-/// ([`Graphs::planning_peak`]), which a planning walk of a bucket on the capture thread
-/// ([`Graphs::plan`]) walks in: its input tensors at its start, the addresses of its allocations
-/// after them, and the memory its plan entries' runs write. A planning walk takes the region's
-/// turn for its whole use and returns it only once the device passed the runs it wrote there, so
-/// no two planning walks use it at once.
+/// The planning region of a runner's standing update room (`docs/configuration.md`): the device
+/// memory a planning walk's plan entries' runs write in ([`Graphs::plan`]), which no replay reads.
+/// A rank's load makes it growing, for its planning pass (`Graphs::load_planning`): when a plan
+/// entry's run needs more scratch than the region holds, it states the exact byte count it needs
+/// (`ops::plan::NEED_SCRATCH`) and the region grows to that exact size, so it ends as large as
+/// the largest single plan entry run needs (at least the walk's input tensors), and is measured
+/// with the process before the division of the GPU's quota counts it. The rank's worker then keeps
+/// it, settled, for every later walk ([`PlanningRegion::settle`]). A planning walk takes the
+/// region's turn for its whole use and returns it only once the device passed the runs it wrote
+/// there, so no two planning walks use it at once.
 pub(crate) struct PlanningRegion {
-    pub(super) memory: Arc<DeviceAllocation>,
+    device: platform::DeviceId,
+    /// The memory itself: replaced by a larger allocation while the region grows, between two
+    /// runs of the one walk holding its turn, which waited for the runs before.
+    memory: std::sync::Mutex<Arc<DeviceAllocation>>,
+    /// Whether a walk grows the region: during the load's planning pass alone.
+    grows: std::sync::atomic::AtomicBool,
     /// Held by the planning walk in the region, so no two use it at once.
     pub(super) turn: std::sync::Mutex<()>,
 }
 
 impl PlanningRegion {
-    /// A region of `bytes` bytes of `device`'s memory.
+    /// A settled region of `bytes` bytes of `device`'s memory.
     pub(super) fn new(device: platform::DeviceId, bytes: usize) -> Result<Self> {
         Ok(Self {
-            memory: Arc::new(DeviceAllocation::linear(device, bytes)?),
+            device,
+            memory: std::sync::Mutex::new(Arc::new(DeviceAllocation::linear(device, bytes)?)),
+            grows: std::sync::atomic::AtomicBool::new(false),
             turn: std::sync::Mutex::new(()),
         })
+    }
+
+    /// A region of `bytes` bytes of `device`'s memory to begin with, which walks grow
+    /// ([`PlanningRegion::settle`]).
+    pub(super) fn growing(device: platform::DeviceId, bytes: usize) -> Result<Self> {
+        let region = Self::new(device, bytes)?;
+        region
+            .grows
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(region)
+    }
+
+    /// Ends the region's growth: its size stays what the walks so far grew it to.
+    pub(crate) fn settle(&self) {
+        self.grows
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Grows the region while it grows to at least `wanted` bytes, the exact size of the
+    /// allocation that replaces it; a no-op when the region already holds `wanted` bytes, and
+    /// refuses once settled (`PlanningRegion::settle`).
+    pub(crate) fn grow_to(&self, wanted: u64) -> Result<()> {
+        let _turn = service::lock(&self.turn);
+        self.grown(wanted)?;
+        Ok(())
+    }
+
+    /// The bytes of the region.
+    pub(crate) fn bytes(&self) -> u64 {
+        service::lock(&self.memory).len() as u64
+    }
+
+    /// The lease of the region's memory as it stands.
+    pub(super) fn lease(&self) -> Lease {
+        service::lock(&self.memory).lease()
+    }
+
+    /// Grows the region, while it grows, to `wanted` bytes, the exact size of the allocation
+    /// that replaces it, and returns the lease of its memory; a settled region smaller than
+    /// `wanted` refuses. The caller holds the region's
+    /// turn, and the device ran every run enqueued in the memory replaced: a lease of that memory
+    /// a tensor of the walk holds keeps it until the walk ends.
+    fn grown(&self, wanted: u64) -> ops::Result<Lease> {
+        let mut memory = service::lock(&self.memory);
+        let held = memory.len() as u64;
+        if wanted <= held {
+            return Ok(memory.lease());
+        }
+
+        // A settled region was sized for every walk it serves (the load's planning pass, or a
+        // shape's measure, `Graphs::over`): a walk that reaches past it is refused rather than
+        // given less scratch memory than its operands take.
+        if !self.grows.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(ops::Error::OutOfMemory {
+                needed: wanted,
+                used: 0,
+                capacity: held,
+            });
+        }
+        let bytes = usize::try_from(wanted).map_err(|_| ops::Error::OutOfMemory {
+            needed: wanted,
+            used: held,
+            capacity: usize::MAX as u64,
+        })?;
+        *memory = Arc::new(DeviceAllocation::linear(self.device, bytes)?);
+        Ok(memory.lease())
+    }
+}
+
+/// The scratch memory of one planning walk ([`ops::plan::Scratch`]): its region, grown while it
+/// grows to the exact byte count each plan entry requests.
+pub(super) struct WalkScratch {
+    pub(super) region: Arc<PlanningRegion>,
+}
+
+impl ops::plan::Scratch for WalkScratch {
+    fn lease(&self, needed: u64) -> ops::Result<Lease> {
+        // The walk holds the region's turn and waited for every run it enqueued before this call
+        // (`ops::plan::Planner`), so nothing on the device writes the memory a growth replaces.
+        self.region.grown(needed)
     }
 }
 
@@ -65,16 +155,25 @@ pub(super) struct Cuda {
     /// Recorded on the stream behind each replay and eager forward: what a reader of the
     /// outputs waits on.
     pub(super) done: Event,
-    /// The device memory planning walks of these graphs' buckets walk in, sized for the captured
-    /// buckets of the generation it was made for ([`Graphs::planning_peak`]): made by the first
-    /// [`Graphs::planning`] of the graphs and shared by every graphs made from them so, and by
+    /// The device memory planning walks of these graphs' buckets walk in: the region the rank's
+    /// load planning pass grew (`Graphs::hold_planning`), or one sized for the captured buckets of
+    /// the generation it was made for ([`Graphs::planning_peak`]), made by the first
+    /// [`Graphs::planning`] of the graphs; shared by every graphs made from them so, and by
     /// the graphs of a shape whose planning walks it holds ([`Graphs::over`]). Held for as long as
     /// any of them, so no generation that plans within it allocates or releases it beside
     /// the serving graphs. `None` until the first such graphs are made.
     pub(super) planning: RefCell<Option<Arc<PlanningRegion>>>,
+    /// What the rank's load planning pass planned on the device, held by a serving runner's
+    /// graphs from its opening until its worker takes it for its capture thread
+    /// ([`Graphs::hold_planning`], [`Graphs::take_load_plan`]). `None` for any other graphs.
+    pub(super) load_plan: RefCell<Option<(FirstUses, Vec<Bucket>)>>,
     /// The runner's expert load, which the launching context lends its forwards, once it was
     /// given its routed layers ([`Graphs::set_expert_load`]).
     pub(super) load: RefCell<Option<Counters>>,
+    /// Whether these graphs belong to a rank's load planning pass ([`Graphs::load_planning`]):
+    /// their launching context holds no region of its own and launches nothing, so a runner built
+    /// over them takes no serving stream.
+    pub(super) load_planning: bool,
     /// The memory trace's lease of `region`, which these graphs' forwards hold and which is
     /// given back when the graphs drop.
     pub(super) lease: platform::trace::Lease,

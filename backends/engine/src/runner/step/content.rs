@@ -181,8 +181,9 @@ impl ContentState {
             match &storage {
                 // SAFETY: `storage` is owned by `ContentState` and outlives captured graph replays.
                 Some(storage) => unsafe { storage.external(offset as usize, shape, dtype) },
-                // SAFETY: meta tensor addresses are never dereferenced.
-                None => Ok(ops::meta_at(offset, shape, dtype)?),
+                // SAFETY: meta tensor addresses are never dereferenced; offsetting from one
+                // alignment unit keeps every staging tensor non-null for planning walks.
+                None => Ok(ops::meta_at(ALIGNMENT + offset, shape, dtype)?),
             }
         };
 

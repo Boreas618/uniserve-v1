@@ -274,6 +274,7 @@ fn capacity_records(largest: &[Media], capacities: &[u32]) -> Result<Vec<Arc<Med
 pub(crate) fn media_peaks(measured: crate::runner::media::Measured) -> super::memory::Peaks {
     super::memory::Peaks {
         graph: measured.peak.saturating_add(measured.state),
+        widest: 0,
         inputs: measured.inputs,
         buffers: measured.buffers,
         state: measured.state,

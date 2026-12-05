@@ -1197,6 +1197,8 @@ impl InterfaceBackend for ShapeDeviceBackend {
             13 => ok_reply(&()),
             // It meets no other rank, so no axis has symmetric buffers.
             14 => ok_reply(&Option::<u64>::None),
+            // A forward over extents alone loads no module.
+            15 => ok_reply(&false),
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }

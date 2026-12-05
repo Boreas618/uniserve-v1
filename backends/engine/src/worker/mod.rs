@@ -202,7 +202,6 @@ use crate::runner::graphs::{Graph, Launches};
 use crate::runner::{GraphOptions, Runner};
 
 use self::capture::{Capturer, Key, Readiness};
-pub(crate) use self::capture::{PlanPart, Plans};
 
 /// The copies one batch started: the request of each, in the order they were queued, with
 /// whether it was issued; and the runners, by index, that were passed copies, whose copies the
@@ -466,9 +465,8 @@ pub(crate) enum Job {
     /// stamped with the number of the last job the rank launched.
     Stamp(Vec<Request>),
     /// Hand every bucket the runners state and have no graph of to the capture thread, under
-    /// the serving generation, which plans them beside the process's other workers and
-    /// captures them once every worker planned: the warm-up.
-    Capture(PlanPart),
+    /// the serving generation, which captures them as the rank's load planned them: the warm-up.
+    Capture,
     /// Begin preparing a generation beside the serving one on every runner and hand its buckets
     /// to the capture thread, the most replayed first; with a reshape, a generation of other
     /// graph options, whose runners capture every bucket of their shapes under them; with a
@@ -542,7 +540,7 @@ impl Job {
             Self::Pass { .. } => c"hlse.worker.pass",
             Self::Map { .. } => c"hlse.worker.map",
             Self::Stamp(_) => c"hlse.worker.stamp",
-            Self::Capture(_) => c"hlse.worker.capture",
+            Self::Capture => c"hlse.worker.capture",
             Self::Prepare(..) => c"hlse.worker.prepare",
             Self::Captured { .. } => c"hlse.worker.captured",
             Self::SwitchBuckets(..) => c"hlse.worker.switch_buckets",
@@ -582,7 +580,7 @@ impl std::fmt::Display for Job {
                 "applying and stamping {} requests",
                 requests.len()
             ),
-            Self::Capture(_) => formatter.write_str("warming up: capturing the runners' buckets"),
+            Self::Capture => formatter.write_str("warming up: capturing the runners' buckets"),
             Self::Prepare(next, _) => write!(formatter, "preparing generation {}", next.number()),
             Self::Captured {
                 generation, key, ..
@@ -756,10 +754,17 @@ impl Worker {
 
         // Each runner's forward is instanced twice for the capture thread: over graphs beside
         // the runner's, which capture, and over planning graphs, which plan the first uses of
-        // the native calls a capture records.
+        // the native calls a capture records. The thread starts from what the rank's load
+        // planned on the device, which the serving graphs hold until here.
         let mut instances = capture::Instances::new();
+        let mut used = crate::runner::graphs::FirstUses::new();
+        let mut planned = std::collections::BTreeSet::new();
         for (index, runner) in runners.iter().enumerate() {
             let graphs = runner.graphs();
+            if let Some((first, buckets)) = graphs.take_load_plan() {
+                used.extend(first);
+                planned.extend(buckets.into_iter().map(|bucket| (index, bucket)));
+            }
             instances.insert(
                 index,
                 (
@@ -768,7 +773,7 @@ impl Worker {
                 ),
             );
         }
-        let capturer = Capturer::spawn(device, instances, Arc::clone(&queue))?;
+        let capturer = Capturer::spawn(device, instances, Arc::clone(&queue), (used, planned))?;
 
         // The communicators the runners issue on, each once: several runners of a rank may share
         // a group.
@@ -966,16 +971,15 @@ impl Worker {
     }
 
     /// Warms the runners up: hands every bucket they state to the capture thread under the
-    /// serving generation ([`Job::Capture`]), which plans them as `plan_part`, the worker's
-    /// part in the process's planning walks ([`Plans`]), beside the other workers, and captures
-    /// them once every worker of the process planned. The submission completes once every
-    /// bucket's graph is installed, and fails with the first planning or capture that failed.
+    /// serving generation ([`Job::Capture`]), which captures them, each planned by the rank's
+    /// load. The submission completes once every bucket's graph is installed, and fails with
+    /// the first capture that failed.
     ///
     /// # Errors
     ///
     /// Once the queue is closed.
-    pub(crate) fn warm_up(&self, plan_part: PlanPart) -> Result<Submission> {
-        let capture = self.queue.submit(Job::Capture(plan_part))?;
+    pub(crate) fn warm_up(&self) -> Result<Submission> {
+        let capture = self.queue.submit(Job::Capture)?;
         Ok(self.readiness.wait(self.first, None).joined(vec![capture]))
     }
 

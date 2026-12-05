@@ -165,6 +165,10 @@ pub trait DeviceObject: Send {
     /// without reserving any; `None` when the axis's communicator has none, as `symmetric`
     /// would answer under the same forward.
     fn symmetric_ranks(&self, axis: u32) -> Result<Option<u64>>;
+    /// Whether the forward loads modules on a device (`compute::loads_modules`): a launching
+    /// forward's and a planning walk's, whose module calls reach the device's modules; not a
+    /// forward over extents alone (a profile's, a meta model's), which loads none.
+    fn loads_modules(&self) -> Result<bool>;
 }
 
 /// A compiled kernel module (`compute::module`), launched over tensor handles.

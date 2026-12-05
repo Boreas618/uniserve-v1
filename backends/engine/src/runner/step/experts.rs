@@ -176,11 +176,12 @@ impl Member {
             )));
         }
 
-        // A profile run computes over regions of the transport's extents and no memory.
+        // A profile or planning walk computes over regions of the transport's extents and no
+        // memory; one alignment unit keeps the meta addresses non-null.
         let mut regions = Vec::with_capacity(5);
         for (dtype, extents) in shape.regions() {
             let dims: Vec<usize> = extents.iter().map(|&extent| extent as usize).collect();
-            regions.push(ops::meta_at(0, dims, dtype)?);
+            regions.push(ops::meta_at(ops::allocator::ALIGNMENT, dims, dtype)?);
         }
 
         Ok(Self {
@@ -286,7 +287,11 @@ impl Member {
         // The member's own tensors over the transport's memory hold its leases: they go first,
         // so the transport's release finds none but those of graphs still to be returned.
         for region in &mut self.regions {
-            *region = ops::meta_at(0, region.dims().to_vec(), region.dtype())?;
+            *region = ops::meta_at(
+                ops::allocator::ALIGNMENT,
+                region.dims().to_vec(),
+                region.dtype(),
+            )?;
         }
         let Some(transport) = self.transport.take() else {
             return Ok(());

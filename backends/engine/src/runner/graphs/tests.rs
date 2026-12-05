@@ -844,7 +844,7 @@ fn a_changed_launch_table_is_captured_again() {
 
     // The forward itself launches differently for the new generation, under the same kernels:
     // the bucket is captured again, and planned by nothing, since the device ran each of its
-    // native kernels' first use when the warm-up planned them.
+    // native kernels' first use when the rank's planning walks planned them.
     runner.model.deep.store(true, Ordering::Relaxed);
     let (_, examined) = prepared(&runner, &serving, &next);
     assert!(examined.iter().all(|&(capture, plan)| capture && !plan));
@@ -1219,4 +1219,41 @@ fn an_input_tensor_lies_inside_the_runner_s_input_block() {
     // Unaligned, and past the block.
     assert!(runner.graphs.input(4, ROWS, DType::U32).is_err());
     assert!(runner.graphs.input(OFFSETS, 65, DType::U32).is_err());
+}
+
+/// The planning walks' peaks replace the profiled peaks of the buckets they walked, larger or
+/// smaller, and a bucket no walk planned keeps its profiled peak: the region holds the input
+/// tensors and the furthest byte any bucket's forward reaches.
+#[test]
+fn planning_peaks_replace_the_profiled_peaks_of_the_walked_buckets() {
+    use ops::allocator::ALIGNMENT;
+
+    let (small, large, eager) = (
+        Bucket::decode(2, true),
+        Bucket::decode(4, true),
+        Bucket::decode(8, true),
+    );
+    let mut profiles = super::Profiles::default();
+    for (bucket, peak) in [(&small, 1_000), (&large, 3_000), (&eager, 2_000)] {
+        profiles.peaks.insert(bucket.clone(), peak);
+    }
+    profiles.peak = 3_000;
+
+    // The large bucket's walk reached less than its meta forward, the small one's more, through
+    // a workspace its plan entry states; the eager bucket is not walked.
+    let reached = std::collections::HashMap::from([(small, 2_500), (large, 1_500)]);
+    profiles.plan_peaks(&reached);
+
+    let inputs = 100;
+    assert_eq!(
+        profiles.region_bytes(inputs),
+        ALIGNMENT + inputs.next_multiple_of(ALIGNMENT) + 2_500
+    );
+
+    // With a walk that reaches past every profiled forward, the region follows it.
+    profiles.plan_peaks(&std::collections::HashMap::from([(eager, 9_000)]));
+    assert_eq!(
+        profiles.region_bytes(inputs),
+        ALIGNMENT + inputs.next_multiple_of(ALIGNMENT) + 9_000
+    );
 }

@@ -11,10 +11,10 @@
 //!    bucket of a warm-up, whose launches the start's one profile pass states, and one a
 //!    generation of another model examined before handing it over ([`Work::buckets`]), is
 //!    captured without an examination;
-//! 2. plans it ([`Graphs::plan`]): its forward is walked once over idle inputs under a planning
-//!    context, which hands each native call to its module's plan entry, so the host work a
-//!    launch of the call's shape does on its first use happens outside any capture; a warm-up
-//!    plans every bucket, and a later generation the buckets named below;
+//! 2. plans it, when a later generation needs it ([`Graphs::plan`]): its forward is walked once
+//!    over idle inputs under a planning context, which hands each native call to its module's
+//!    plan entry, so the host work a launch of the call's shape does on its first use happens
+//!    outside any capture;
 //! 3. captures it on the capture stream ([`Graphs::capture`]);
 //! 4. hands the result to its worker as a job (`Job::Captured`), which installs it in the
 //!    runner's graphs between two batches ([`Graphs::install`]) and states the bucket ready
@@ -27,21 +27,21 @@
 //! the thread instances of what serves, which capture every later generation
 //! ([`Capturer::renew`]).
 //!
-//! A warm-up plans before it captures anything: every worker's capture thread plans
-//! every bucket of its warm-up at once with the process's other workers, each on its own device,
-//! and captures only once every worker of the process has planned ([`Plans`]). So every
+//! A warm-up only captures. Every bucket it captures was planned by the rank's load, before the
+//! division of the GPU's quota and before any worker of the process started
+//! (`process::ranks::load`), and the thread starts from what that pass planned: the native
+//! kernels whose first use it planned and the buckets it walked ([`Capturer::spawn`]). So every
 //! kernel's first use, and every plan a native module builds for a shape on its first launch
 //! (cuBLASLt's algorithm choice, the loading of the kernels the algorithm runs, a collective
 //! module's function attributes), happens while no capture of the process is open. Such work
 //! waits for its device under a lock of the whole process (the driver's when it sets a kernel's
-//! attributes, cuBLASLt's while it loads a kernel library). Taken while another thread of the
+//! attributes, cuBLASLt's while it loads a kernel library): taken while another thread of the
 //! process held a capture open, that lock held the capturing thread in front of it, and the
-//! capture never ended; taken beside other planning walks, it holds them only while the work
-//! runs, since a planning walk waits for nothing but its own device. A capture then finds every
-//! plan built and loads nothing. A bucket of a later generation is planned before its capture
-//! when it launches a native kernel whose first use was not planned on the device
-//! ([`Graphs::first_uses`]), when it is captured over the generation's own instances, or when it
-//! was never planned on the device.
+//! capture never ended. A warm-up bucket the load did not plan therefore fails its capture
+//! rather than being planned beside other workers' captures. A bucket of a later generation is
+//! planned before its capture when it launches a native kernel whose first use was not planned
+//! on the device ([`Graphs::first_uses`]), when it is captured over the generation's own
+//! instances, or when it was never planned on the device.
 //!
 //! The thread touches nothing of the runners' graphs, which the worker thread alone does: it
 //! captures over its own instances, and a graph reaches the runner only through the worker's
@@ -50,7 +50,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -112,109 +112,6 @@ pub(crate) struct Work {
     pub(crate) resident: BTreeMap<Key, u64>,
     /// Set once the generation was rolled back: the thread examines no further bucket of it.
     pub(crate) cancelled: Arc<AtomicBool>,
-    /// A warm-up's part in the process's planning walks ([`PlanPart`]): the thread plans every
-    /// bucket and captures once every worker of the process planned. `None` for a generation
-    /// prepared beside serving.
-    pub(crate) plan_part: Option<PlanPart>,
-}
-
-/// The planning walks of one warm-up of a process: each of its workers plans every bucket of its
-/// warm-up on its own device, all at once, and captures once every worker's planning walks ended
-/// ([`PlanPart`]), so no planning of the process runs while a capture of it is open. Each
-/// worker records whether its planning walks succeeded.
-///
-/// No lock is held across device work: a worker plans holding nothing, states its end, and
-/// waits for the others' ends.
-pub(crate) struct Plans {
-    /// Each worker's end: `None` until it ends, then whether its planning walks succeeded.
-    ended: Mutex<Vec<Option<bool>>>,
-    changed: Condvar,
-}
-
-impl Plans {
-    /// The planning walks of a warm-up of `workers` workers, each known by its index.
-    pub(crate) fn new(workers: usize) -> Arc<Self> {
-        Arc::new(Self {
-            ended: Mutex::new(vec![None; workers]),
-            changed: Condvar::new(),
-        })
-    }
-
-    /// The part of worker `index` in the planning walks.
-    ///
-    /// # Panics
-    ///
-    /// When `index` is not below the workers' count.
-    pub(crate) fn part(self: &Arc<Self>, index: usize) -> PlanPart {
-        assert!(
-            index < lock(&self.ended).len(),
-            "worker {index} of a warm-up"
-        );
-        PlanPart {
-            plans: Arc::clone(self),
-            index,
-            ended: false,
-        }
-    }
-
-    /// Waits until `done` holds of the workers' ends.
-    fn wait(&self, done: impl Fn(&[Option<bool>]) -> bool) -> Vec<Option<bool>> {
-        let mut ended = lock(&self.ended);
-        while !done(&ended) {
-            ended = self
-                .changed
-                .wait(ended)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        ended.clone()
-    }
-}
-
-/// A worker's part in a warm-up's [`Plans`]. A part dropped before it ended ends as failed,
-/// so a worker whose warm-up failed before its planning walks holds no other worker back.
-pub(crate) struct PlanPart {
-    plans: Arc<Plans>,
-    index: usize,
-    ended: bool,
-}
-
-impl PlanPart {
-    /// The only part of a warm-up of one worker.
-    #[cfg(test)]
-    pub(crate) fn alone() -> Self {
-        Plans::new(1).part(0)
-    }
-
-    /// Whether another worker's planning walks already failed, which fails the warm-up whatever
-    /// this worker's planning walks give, so it plans no further bucket.
-    fn failed_elsewhere(&self) -> bool {
-        lock(&self.plans.ended)
-            .iter()
-            .enumerate()
-            .any(|(index, end)| index != self.index && *end == Some(false))
-    }
-
-    /// Ends this worker's planning walks, which `succeeded` or not.
-    fn end(&mut self, succeeded: bool) {
-        if self.ended {
-            return;
-        }
-        self.ended = true;
-        lock(&self.plans.ended)[self.index] = Some(succeeded);
-        self.plans.changed.notify_all();
-    }
-
-    /// Waits until every worker's planning walks ended: whether they all succeeded.
-    fn finished(&self) -> bool {
-        let ended = self.plans.wait(|ended| ended.iter().all(Option::is_some));
-        ended.iter().all(|end| *end == Some(true))
-    }
-}
-
-impl Drop for PlanPart {
-    fn drop(&mut self) {
-        self.end(false);
-    }
 }
 
 /// What a worker hands its capture thread, in order.
@@ -236,7 +133,9 @@ pub(crate) struct Capturer {
 impl Capturer {
     /// Starts the capture thread of `device` (`None` for a worker of no device) over
     /// `instances`, each runner's capture instance and planning instance in the worker's order
-    /// of runners, handing what it makes to the worker through `queue`.
+    /// of runners, handing what it makes to the worker through `queue`. `planned` is what the
+    /// rank's load planned on the device: the native kernels whose first use it planned and the
+    /// buckets it walked, by key (`Graphs::take_load_plan`).
     ///
     /// # Errors
     ///
@@ -245,6 +144,7 @@ impl Capturer {
         device: Option<DeviceId>,
         instances: Instances,
         queue: Arc<Queue>,
+        planned: (FirstUses, BTreeSet<Key>),
     ) -> Result<Self> {
         let (work, jobs) = crossbeam_channel::unbounded::<CaptureJob>();
         let mut instances = instances;
@@ -267,12 +167,11 @@ impl Capturer {
                 // the capture arena, apart from the serving threads' (`crate::heap`).
                 crate::heap::bind();
 
-                // The native kernels whose first use was planned on the device, over every
-                // generation the thread captures, and the buckets planned on the device: the
-                // plans native modules build for a bucket's shapes on its first launch are built
-                // by its planning walk.
-                let mut used = FirstUses::new();
-                let mut planned = BTreeSet::new();
+                // The native kernels whose first use was planned on the device, over the rank's
+                // load and every generation the thread captures, and the buckets planned on the
+                // device: the plans native modules build for a bucket's shapes on its first launch
+                // are built by its planning walk.
+                let (mut used, mut planned) = planned;
                 for job in jobs {
                     match job {
                         CaptureJob::Work(work) => {
@@ -357,21 +256,6 @@ fn capture(
     (used, planned): (&mut FirstUses, &mut BTreeSet<Key>),
 ) {
     let generation = work.kernels.number();
-
-    // A warm-up plans every bucket and captures once every worker of the process planned.
-    if let Some(plan_part) = work.plan_part.take()
-        && let Err(failure) = plan_warm_up(device, instances, &work, (used, planned), plan_part)
-    {
-        let PlanningFailure { key, error } = *failure;
-        if let Some(key) = key {
-            let _ = queue.submit(Job::Captured {
-                generation,
-                key,
-                result: Err(error),
-            });
-        }
-        return;
-    }
 
     // Process pre-planned kernel-source graph retargets first (hottest MRU buckets first) across
     // a small background worker pool so serving decode steps never pause during `cuGraphClone`.
@@ -649,127 +533,6 @@ fn capture(
     }
 }
 
-/// A warm-up planning's failure: the bucket it is reported for, if the work has one, and its
-/// error.
-///
-/// It is boxed where it is returned: the cold failure path carries it, and the success path
-/// returns no more than a pointer.
-struct PlanningFailure {
-    key: Option<Key>,
-    error: Error,
-}
-
-/// Plans every bucket of the warm-up `work` on this device, beside the other workers of the
-/// process planning theirs, records the kernels and buckets it planned, ends the worker's
-/// part (`plan_part`), and waits until every worker's planning walks ended, so that the thread
-/// captures only once no worker of the process plans any more ([`Plans`]).
-///
-/// # Errors
-///
-/// The first bucket whose planning failed, with its key; or, keyed by the work's first bucket
-/// (none for a work of no bucket), the failure of another worker's planning walks.
-fn plan_warm_up(
-    device: Option<DeviceId>,
-    instances: &Instances,
-    work: &Work,
-    (used, planned): (&mut FirstUses, &mut BTreeSet<Key>),
-    mut plan_part: PlanPart,
-) -> std::result::Result<(), Box<PlanningFailure>> {
-    let first_key = work.buckets.first().map(|(key, _, _)| key.clone());
-    let elsewhere = || {
-        Box::new(PlanningFailure {
-            key: first_key.clone(),
-            error: Error::State(
-                "another worker of the process failed the planning walks of its warm-up",
-            ),
-        })
-    };
-
-    let began = Instant::now();
-    // What the device's plan entries did over the warm-up: the calls, the runs they enqueued
-    // (each a load or a measurement done once per device) and the time of those runs.
-    let mut total = ops::plan::Planned::default();
-    for ((runner, bucket), _, _) in &work.buckets {
-        if work.cancelled.load(Ordering::Acquire) {
-            break;
-        }
-        // The warm-up fails with another worker's planning walks: this one's would only delay
-        // it.
-        if plan_part.failed_elsewhere() {
-            plan_part.end(false);
-            return Err(elsewhere());
-        }
-        let key = (*runner, bucket.clone());
-        let Some((capture, planning)) =
-            work.instances.get(runner).or_else(|| instances.get(runner))
-        else {
-            plan_part.end(false);
-            let error = Error::Invariant(format!(
-                "generation {} names runner {runner}, and the worker holds {}",
-                work.kernels.number(),
-                instances.len()
-            ));
-            return Err(Box::new(PlanningFailure {
-                key: Some(key),
-                error,
-            }));
-        };
-        let planned_bucket = capture
-            .graphs()
-            .first_uses(bucket, None, &work.kernels, used)
-            .and_then(|first| {
-                let cost = planning.graphs().plan(&**planning, bucket, &work.kernels)?;
-                Ok((first, cost))
-            });
-        match planned_bucket {
-            Ok((first, cost)) => {
-                // The walk's time holds the plan entries' host work and their runs; the runs'
-                // own share is `run_ms`.
-                tracing::info!(
-                    device = ?device,
-                    runner,
-                    %bucket,
-                    first_uses = first.len(),
-                    plan_ms = cost.walk.as_secs_f64() * 1e3,
-                    calls = cost.planned.calls,
-                    runs = cost.planned.runs,
-                    run_ms = cost.planned.run_time.as_secs_f64() * 1e3,
-                    "the warm-up planned a bucket"
-                );
-                total.calls += cost.planned.calls;
-                total.runs += cost.planned.runs;
-                total.run_time += cost.planned.run_time;
-                for kernel in &first {
-                    used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
-                }
-                planned.insert(key);
-            }
-            Err(error) => {
-                plan_part.end(false);
-                return Err(Box::new(PlanningFailure {
-                    key: Some(key),
-                    error,
-                }));
-            }
-        }
-    }
-    plan_part.end(true);
-    tracing::info!(
-        device = ?device,
-        buckets = work.buckets.len(),
-        elapsed_ms = began.elapsed().as_millis() as u64,
-        calls = total.calls,
-        runs = total.runs,
-        run_ms = total.run_time.as_millis() as u64,
-        "the warm-up planned every bucket on the device"
-    );
-
-    if !plan_part.finished() {
-        return Err(elsewhere());
-    }
-    Ok(())
-}
-
 /// Records `bucket`'s CUDA graph on `capture` when the bucket is already examined and planned.
 fn capture_bucket_recorded(
     device: Option<DeviceId>,
@@ -806,7 +569,8 @@ fn capture_bucket_recorded(
 /// launches a native kernel whose first use was not planned on the device (`used`), when it is
 /// captured over the generation's own instances, or when it was never planned on the device
 /// (`planned`): its planning builds the plans native modules make for its shapes, which a
-/// capture does not build. The kernels and the bucket it planned are recorded there.
+/// capture does not build. The kernels and the bucket it planned are recorded there. A warm-up
+/// bucket that needs planning fails instead: the rank's load planned every one.
 fn capture_bucket(
     device: Option<DeviceId>,
     (capture, planning): (&dyn Forward, &dyn Forward),
@@ -830,6 +594,15 @@ fn capture_bucket(
     let key = (runner, bucket.clone());
     let own_instances = work.instances.contains_key(&runner);
     if !first.is_empty() || own_instances || !planned.contains(&key) {
+        // A warm-up's buckets were planned by the rank's load: a planning walk here would run
+        // beside the captures other workers of the process hold open.
+        if work.serving.is_none() && device.is_some() {
+            return Err(Error::Invariant(format!(
+                "bucket {bucket} of runner {runner} reaches the warm-up unplanned ({} first uses \
+                 the rank's load did not plan)",
+                first.len()
+            )));
+        }
         planning.graphs().plan(planning, bucket, &work.kernels)?;
         for kernel in &first {
             used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
@@ -1016,57 +789,5 @@ fn finish(settled: Vec<(Arc<SubmissionState>, std::result::Result<(), String>)>)
             }
         };
         state.finish(status);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    use super::Plans;
-
-    /// How long a worker that must not capture yet is given to finish anyway.
-    const HELD: Duration = Duration::from_millis(200);
-
-    /// Every worker plans from the start, none waiting for another, and none captures
-    /// before every worker's planning walks ended: a worker that ended its own waits for the rest.
-    #[test]
-    fn workers_plan_at_once_and_capture_once_every_one_ended() {
-        let plans = Plans::new(2);
-        let mut first = plans.part(0);
-        let second = plans.part(1);
-
-        let (finished, finishing) = mpsc::channel();
-        let waiting = std::thread::spawn(move || {
-            let mut second = second;
-            // The second worker plans while the first still does.
-            assert!(!second.failed_elsewhere());
-            second.end(true);
-            finished.send(second.finished()).unwrap();
-        });
-        assert!(
-            finishing.recv_timeout(HELD).is_err(),
-            "a worker captured before every worker's planning walks ended"
-        );
-
-        first.end(true);
-        assert_eq!(finishing.recv_timeout(Duration::from_secs(10)), Ok(true));
-        assert!(first.finished());
-        waiting.join().unwrap();
-    }
-
-    /// A part dropped before it ended, as by a worker whose warm-up failed before its
-    /// planning walks, ends as failed: every other worker learns it while it plans, so it stops,
-    /// and learns the warm-up failed once every worker ended.
-    #[test]
-    fn a_dropped_part_fails_the_warm_up_of_every_worker() {
-        let plans = Plans::new(2);
-        drop(plans.part(0));
-        let mut second = plans.part(1);
-
-        assert!(second.failed_elsewhere());
-        second.end(true);
-        assert!(!second.finished());
     }
 }

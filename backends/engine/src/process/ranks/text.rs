@@ -43,14 +43,16 @@ pub(crate) use crate::modules::kernels::Keys;
 
 impl ModelRunner {
     /// The runner of `model` under `config`, over the rank's `cache` and computing
-    /// in `graphs`, which replay on `stream` (`None` for graphs that hold no device): the profiled
-    /// runner of step 7 and the serving runner of step 22.
+    /// in `graphs`, which replay on `stream` (`None` for graphs that serve no device, namely
+    /// `Graphs::meta` and `Graphs::load_planning`): the profiled runner of step 7, the
+    /// load-planning runner of step 10a and the serving runner of step 22.
     ///
     /// The runner issues its page work through the cache, its forwards split over its worker
-    /// group's communicator `group` at this rank's position, a runner on a device counts its
-    /// routed layers' expert load (`Graphs::set_expert_load`), and `union_member` makes it the
-    /// rank's member of the node's expert union: on a device its transport is created first, with
-    /// `kernels`, on the stream the runner's worker issues on.
+    /// group's communicator `group` at this rank's position, a serving runner (`stream.is_some()`)
+    /// counts its routed layers' expert load (`Graphs::set_expert_load`), and `union_member` makes
+    /// it the rank's member of the node's expert union: only a serving runner creates the
+    /// transport with `kernels` on `stream`; a profiled or load-planning runner joins over the
+    /// member's meta regions without allocating device memory or communicating.
     ///
     /// # Errors
     ///
