@@ -112,8 +112,8 @@ use std::time::Duration;
 
 use ::storage::client::Client;
 use ::storage::protocol::{
-    Allocation, Event, FabricHandle, Link, LinkEnd, Move, Priority, Registration, Request,
-    Response, Role, Rounds, TaskFailure, TaskStatus,
+    Allocation, Event, FabricHandle, Link, LinkEnd, LinkShare, Move, Priority, Registration,
+    Request, Response, Role, Rounds, TaskFailure, TaskStatus,
 };
 use ::storage::settings::Transports;
 use platform::{DeviceId, PhysicalAllocation};
@@ -390,6 +390,7 @@ enum Done {
     Sources {
         task: u64,
         priority: Priority,
+        pre_copy: Vec<LinkShare>,
         pieces: Result<Sources, (TaskFailure, String)>,
     },
     /// The registrations of the server's exposure `request`: the agent's metadata, each range's
@@ -711,7 +712,8 @@ impl TransferServer {
                 priority,
                 moves,
                 rounds,
-            } => self.transfer(task, priority, &moves, &rounds),
+                pre_copy,
+            } => self.transfer(task, priority, &moves, &rounds, pre_copy),
             Event::Session { session, gpus } => {
                 if gpus.is_empty() {
                     if let Some(holds) = self.sessions.remove(&session) {
@@ -806,7 +808,14 @@ impl TransferServer {
     /// Queue task `task`'s moves on their copy threads, in `rounds` ([`threads::Threads::submit`]),
     /// or fail it whole when one cannot run here. A task with moves from other hosts queues once
     /// a helper had those hosts expose their sources.
-    fn transfer(&mut self, task: u64, priority: Priority, moves: &[Move], rounds: &Rounds) {
+    fn transfer(
+        &mut self,
+        task: u64,
+        priority: Priority,
+        moves: &[Move],
+        rounds: &Rounds,
+        pre_copy: Vec<LinkShare>,
+    ) {
         let rounds = match rounds.of(moves.len()) {
             Ok(rounds) => rounds,
             Err(message) => {
@@ -912,7 +921,7 @@ impl TransferServer {
             "a transfer task's pieces of this host are prepared"
         );
         if inbound.is_empty() {
-            self.threads.submit(task, priority, pieces);
+            self.threads.submit(task, priority, pieces, pre_copy);
             return;
         }
 
@@ -933,6 +942,7 @@ impl TransferServer {
             Some(Done::Sources {
                 task,
                 priority,
+                pre_copy,
                 pieces,
             })
         });
@@ -1174,6 +1184,7 @@ impl TransferServer {
             Done::Sources {
                 task,
                 priority,
+                pre_copy,
                 pieces,
             } => {
                 let cancelled = self
@@ -1188,7 +1199,8 @@ impl TransferServer {
                     }
                     Ok(sources) => {
                         self.leases.insert(task, sources.leases);
-                        self.threads.submit(task, priority, sources.pieces);
+                        self.threads
+                            .submit(task, priority, sources.pieces, pre_copy);
                     }
                     Err(_) if cancelled => self.threads.end(task, TaskStatus::Cancelled),
                     Err((failure, message)) => {

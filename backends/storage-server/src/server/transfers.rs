@@ -96,8 +96,9 @@ use std::sync::Arc;
 
 use ::storage::protocol::{
     Allocation, ContextBytes, EndBandwidth, ErrorKind, Event, Exposed, Extent, FabricExport, Link,
-    LinkBandwidth, LinkEnd, Move, Priority, Region, Registration, Response, Role, Rounds,
-    STAGING_BYTES, Sharing, Span, TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
+    LinkBandwidth, LinkDemand, LinkEnd, LinkShare, Move, Priority, Region, Registration, Response,
+    Role, Rounds, STAGING_BYTES, Sharing, Span, TaskListing, TaskStatus, TaskTotal, Throttle,
+    TransferListing,
 };
 
 pub(super) use super::exposures::Exposing;
@@ -127,6 +128,9 @@ pub(super) struct Task {
     /// The bytes of this host's allocations the task reads or writes, each move's from its
     /// first row's start to its last row's end.
     touches: Vec<Bytes>,
+    /// The host-local links this task copies over (used to coordinate shared pool and end
+    /// budgets across concurrent pre-copy tasks).
+    links: BTreeSet<Link>,
 }
 
 /// Who submitted a task, and learns of its progress and end.
@@ -1053,7 +1057,7 @@ impl Server {
         if spans.is_empty() {
             return Err(invalid("a transfer copies at least one span"));
         }
-        rounds
+        let span_rounds = rounds
             .of(spans.len())
             .map_err(|reason| invalid(&format!("a transfer's rounds: {reason}")))?;
 
@@ -1069,8 +1073,10 @@ impl Server {
         let mut moves = Vec::with_capacity(spans.len());
         let mut touches = Vec::new();
         let mut needed: BTreeMap<Allocation, Mapping> = BTreeMap::new();
+        let mut round_demands: BTreeMap<u32, BTreeMap<Link, u64>> = BTreeMap::new();
+        let mut task_links: BTreeSet<Link> = BTreeSet::new();
         let mut bytes = 0_u64;
-        for span in spans {
+        for (span, round) in spans.iter().zip(span_rounds) {
             if span.bytes == 0 || span.rows == 0 {
                 return Err(invalid("a span copies at least one byte"));
             }
@@ -1162,7 +1168,7 @@ impl Server {
                     destination_offset + reach,
                 ));
             }
-            let (source, source_offset) = match &span.source {
+            let (source, source_offset, source_end) = match &span.source {
                 // Another host's region: that host checks it, and the span
                 // against it, once the Transfer Server asks it to expose
                 // the range.
@@ -1175,7 +1181,7 @@ impl Server {
                         return Err(crossing);
                     }
                     let source = remote(deployment, endpoint, region, *transport)?;
-                    (source, span.source_offset)
+                    (source, span.source_offset, None)
                 }
                 region => {
                     let (source, base, limit) = self.resolve(deployment, region, false)?;
@@ -1191,15 +1197,31 @@ impl Server {
                         touches.push((source.allocation.clone(), offset, offset + reach));
                     }
                     let allocation = source.allocation.clone();
+                    let end = source.end.clone();
                     need(&mut needed, source);
-                    (allocation, offset)
+                    (allocation, offset, Some(end))
                 }
             };
-            bytes = span
+            let copied = span
                 .bytes
                 .checked_mul(span.rows)
-                .and_then(|copied| bytes.checked_add(copied))
                 .ok_or_else(|| invalid("the spans' bytes overflow"))?;
+            bytes = bytes
+                .checked_add(copied)
+                .ok_or_else(|| invalid("the spans' bytes overflow"))?;
+            if let Some(source_end) = source_end {
+                let link = Link {
+                    source: source_end,
+                    destination: destination.end.clone(),
+                };
+                task_links.insert(link.clone());
+                let entry = round_demands
+                    .entry(round)
+                    .or_default()
+                    .entry(link)
+                    .or_insert(0);
+                *entry = entry.saturating_add(copied);
+            }
             moves.push(Move {
                 source,
                 source_offset,
@@ -1218,6 +1240,12 @@ impl Server {
             ));
         }
 
+        let pre_copy = if matches!(priority, Priority::Warming | Priority::Background) {
+            self.pre_copy_shares(&round_demands, &task_links)
+        } else {
+            Vec::new()
+        };
+
         for (allocation, mapping) in needed {
             self.give(transfer_server, allocation, &mapping);
         }
@@ -1231,8 +1259,9 @@ impl Server {
             cancelled: false,
             lost: None,
             touches,
+            links: task_links,
         };
-        Ok(self.forward_task(transfer_server, task, moves, rounds.clone()))
+        Ok(self.forward_task(transfer_server, task, moves, rounds.clone(), pre_copy))
     }
 
     /// The storage a derivation fills, mapped writable for its copies: all of it, from its
@@ -1304,6 +1333,15 @@ impl Server {
         self.give(transfer_server, from.allocation.clone(), &from);
         self.give(transfer_server, to.allocation.clone(), &to);
 
+        let link = Link {
+            source: from.end.clone(),
+            destination: to.end.clone(),
+        };
+        let mut round_demands = BTreeMap::new();
+        round_demands.insert(0, BTreeMap::from([(link.clone(), bytes)]));
+        let task_links = BTreeSet::from([link]);
+        let pre_copy = self.pre_copy_shares(&round_demands, &task_links);
+
         let task = Task {
             owner: Owner::Move { number, index },
             deployment: deployment.to_owned(),
@@ -1314,8 +1352,9 @@ impl Server {
             cancelled: false,
             lost: None,
             touches,
+            links: task_links,
         };
-        self.forward_task(transfer_server, task, moves, Rounds::default());
+        self.forward_task(transfer_server, task, moves, Rounds::default(), pre_copy);
         Ok(())
     }
 
@@ -1401,8 +1440,9 @@ impl Server {
             cancelled: false,
             lost: None,
             touches,
+            links: BTreeSet::new(),
         };
-        self.forward_task(transfer_server, task, moves, Rounds::default());
+        self.forward_task(transfer_server, task, moves, Rounds::default(), Vec::new());
     }
 
     /// The task timing a task's cost ended: its cost is the time since its hand-off, when it
@@ -1432,6 +1472,68 @@ impl Server {
         }
     }
 
+    /// Computes per-link pre-copy bandwidth shares for a `Warming` or `Background` task across its
+    /// rounds, accounting for concurrent active pre-copy tasks sharing measured end or hardware
+    /// pool capacities. Only links scaled below `LinkShare::FULL` are returned.
+    fn pre_copy_shares(
+        &self,
+        round_demands: &BTreeMap<u32, BTreeMap<Link, u64>>,
+        task_links: &BTreeSet<Link>,
+    ) -> Vec<LinkShare> {
+        if round_demands.is_empty() || self.transfers.links.is_empty() {
+            return Vec::new();
+        }
+        let concurrent_links: Vec<Link> = self
+            .transfers
+            .tasks
+            .values()
+            .filter(|task| {
+                !task.cancelled
+                    && task.lost.is_none()
+                    && matches!(task.priority, Priority::Warming | Priority::Background)
+            })
+            .flat_map(|task| task.links.iter().cloned())
+            .collect();
+
+        let mut shares: BTreeMap<Link, u32> = BTreeMap::new();
+        for demands in round_demands.values() {
+            let mut list: Vec<LinkDemand> = demands
+                .iter()
+                .map(|(link, &bytes)| LinkDemand {
+                    link: link.clone(),
+                    bytes,
+                    deadline: None,
+                })
+                .collect();
+            for link in &concurrent_links {
+                if !demands.contains_key(link) {
+                    list.push(LinkDemand {
+                        link: link.clone(),
+                        bytes: 1,
+                        deadline: None,
+                    });
+                }
+            }
+            for share in ::storage::manifest::budget::allocate(
+                &list,
+                &self.transfers.links,
+                &self.transfers.ends,
+                &self.transfers.pools,
+            ) {
+                if share.share_ppm < LinkShare::FULL && task_links.contains(&share.link) {
+                    shares
+                        .entry(share.link)
+                        .and_modify(|existing| *existing = (*existing).min(share.share_ppm))
+                        .or_insert(share.share_ppm);
+                }
+            }
+        }
+        shares
+            .into_iter()
+            .map(|(link, share_ppm)| LinkShare { link, share_ppm })
+            .collect()
+    }
+
     /// Numbers `task`, keeps it, and hands its moves to the Transfer Server, whose client is
     /// `transfer_server`, once the request being handled gets its response. Returns its number.
     fn forward_task(
@@ -1440,6 +1542,7 @@ impl Server {
         task: Task,
         moves: Vec<Move>,
         rounds: Rounds,
+        pre_copy: Vec<LinkShare>,
     ) -> u64 {
         let number = self.transfers.next_task;
         self.transfers.next_task += 1;
@@ -1449,6 +1552,7 @@ impl Server {
             spans = moves.len(),
             bytes = task.bytes,
             ?priority,
+            pre_copy_links = pre_copy.len(),
             "forwarding a transfer task"
         );
         self.transfers.insert(number, task);
@@ -1459,6 +1563,7 @@ impl Server {
                 priority,
                 moves,
                 rounds,
+                pre_copy,
             },
             Vec::new(),
         ));

@@ -242,7 +242,7 @@ use crate::runtime::{Open, Opened};
 /// bound a copy manifest's copies besides each link's and each end's rates; a derivation also
 /// derives several tensors in one request, each on its own GPU, its copies in rounds
 /// ([`Request::Derive`], [`Rounds`]), and the Transfer Server's task states the rounds its moves
-/// copy in ([`Event::Task`]).
+/// copy in and any per-link pre-copy bandwidth shares ([`Event::Task`], [`LinkShare`]).
 /// Version 39 is the oldest spoken.
 pub const VERSIONS: service::Versions = service::Versions::new(39, 52);
 
@@ -1173,6 +1173,11 @@ pub enum Event {
         /// or derived with; none: one round.
         #[serde(default)]
         rounds: Rounds,
+        /// Per-link pre-copy bandwidth shares (`Priority::Warming` and `Priority::Background`),
+        /// enforced through the Transfer Server's single per-link token bucket alongside
+        /// serving-step feedback ([`Throttle`]). Empty leaves every link unthrottled at 1.0.
+        #[serde(default)]
+        pre_copy: Vec<LinkShare>,
     },
     /// Retain local GPU contexts between tasks of an operation. A session
     /// with no GPUs ends its holds; task holds remain independent.
