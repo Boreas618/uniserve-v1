@@ -476,8 +476,10 @@ pub enum Request {
         update: u64,
     },
     /// Hold the transfer contexts of these local GPUs across successive
-    /// tasks. Contexts remain lazy and quota-accounted. The session ends
-    /// explicitly or when its owning connection closes.
+    /// tasks. The Transfer Server starts each GPU's context as the session
+    /// opens, without the response waiting for it, and counts it in every
+    /// quota of the GPU while held. The session ends explicitly or when its
+    /// owning connection closes.
     OpenSession { gpus: Vec<[u8; 16]> },
     /// End a session of this connection. Submitted tasks keep their own
     /// holds until physical completion; this releases only the session.

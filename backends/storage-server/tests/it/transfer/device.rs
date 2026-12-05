@@ -922,6 +922,30 @@ fn holds_context(nvml: &Nvml, device: DeviceId, pid: i32) -> bool {
         .unwrap()
 }
 
+/// Wait, at most ten seconds, until the Transfer Server `pid` holds its
+/// context on `device`, and the quota `client` reads reserves it at
+/// `context` bytes.
+fn await_context(
+    nvml: &Nvml,
+    client: &mut ::storage::Client,
+    device: DeviceId,
+    pid: i32,
+    context: u64,
+) {
+    let gpu = device.uuid().unwrap().0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !holds_context(nvml, device, pid) || reserved_context(client, gpu) != Some(context) {
+        assert!(
+            Instant::now() < deadline,
+            "the Transfer Server does not hold and reserve its context on {device}: \
+             NVML lists it there: {}, the quota reserves: {:?}",
+            holds_context(nvml, device, pid),
+            reserved_context(client, gpu)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Wait, at most ten seconds, until the Transfer Server `pid` holds no
 /// context on `device`, and the quota `client` reads reserves none.
 fn await_release(nvml: &Nvml, client: &mut ::storage::Client, device: DeviceId, pid: i32) {
@@ -944,8 +968,9 @@ fn await_release(nvml: &Nvml, client: &mut ::storage::Client, device: DeviceId, 
 /// GPU, the context, reserved in the deployment's quota of the GPU at the
 /// bytes its calibration states; once the task ended, neither the context (NVML
 /// lists the process on the GPU no more) nor its reservation. A following
-/// task on the GPU retains it again. Explicit sessions keep it between
-/// tasks until their last owner closes or disconnects.
+/// task on the GPU retains it again. An explicit session starts it as it
+/// opens and keeps it between tasks until its last owner closes or
+/// disconnects.
 #[test]
 #[ignore = "requires a CUDA device"]
 fn a_gpu_releases_transfer_contexts_after_tasks_and_sessions_end() {
@@ -1024,11 +1049,12 @@ fn a_gpu_releases_transfer_contexts_after_tasks_and_sessions_end() {
     await_release(&nvml, &mut head, first, pid);
     assert_eq!(device_bytes(destination), source_bytes);
 
-    // Two independent operations share the context, without creating
-    // or reservation it until a task actually uses the GPU.
+    // An operation's session starts the context as it opens, before any
+    // task uses the GPU, reserved at the same bytes; two independent
+    // operations share it.
     let session = worker.open_session(vec![gpu]).unwrap();
     let other_session = head.open_session(vec![gpu]).unwrap();
-    assert_eq!(reserved_context(&mut head, gpu), None);
+    await_context(&nvml, &mut head, first, pid, context);
     let tail: u64 = 2 << 20;
     let task = worker
         .copy(

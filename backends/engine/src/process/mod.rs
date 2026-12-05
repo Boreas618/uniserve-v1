@@ -4419,6 +4419,10 @@ impl MainProcess {
             }
         };
         let lend = Arc::clone(&self.lend);
+        let transfers = self
+            .engine
+            .as_ref()
+            .map(|engine| Arc::clone(&engine.transfers));
         let wait = self.launch.engine_config.worker.compare_timeout;
         self.serial(Box::new(move || {
             // A lend the target kept past its admission returns first, once its predecessor's
@@ -4443,6 +4447,21 @@ impl MainProcess {
                         "the target keeps the lend: its KV cache did not give back its tail past \
                          its share, and the next grow tries again"
                     ),
+                }
+            }
+            // The transfer session the target held for the switch's imports ends with its
+            // predecessor's storage, which no import of a lend reads any more.
+            if let Some(transfers) = transfers {
+                let held = *lock(&transfers);
+                if let Some(held) = held {
+                    match epoch::end_transfers(&head, &binding, held) {
+                        Ok(true) => *lock(&transfers) = None,
+                        Ok(false) => {}
+                        Err(error) => tracing::warn!(
+                            error = %format!("{error:#}"),
+                            "the target keeps its transfer session, and the next grow closes it"
+                        ),
+                    }
                 }
             }
             if let Err(error) = epoch::grow(&schedulers, &head, &binding) {

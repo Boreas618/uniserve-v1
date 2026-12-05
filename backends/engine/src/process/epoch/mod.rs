@@ -372,6 +372,71 @@ pub(crate) struct Lend {
     pub(crate) fractions: std::collections::BTreeMap<u32, f64>,
 }
 
+/// The transfer session an epoch update's target holds from its start beside its predecessor
+/// until the predecessor's storage is retired ([`StorageClient::open_transfers`]).
+///
+/// The imports of the switch (the positions the predecessor's drain lends its running requests,
+/// which the target copies into its own pages) run on the Transfer Server, whose CUDA context
+/// on a GPU otherwise starts at the first copy that needs it and takes a second or more: on
+/// the switch's critical path, as every lent request waits for its import. The session starts
+/// the contexts of both epochs' GPUs while the target prepares, and keeps them through the
+/// switch; it ends once the predecessor's epoch holds no storage ([`end_transfers`]), when no
+/// import of its lends remains, as a lent position's lease holds the predecessor's pages until
+/// its import landed. A target whose process ends unpromoted closes it with its connection.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Transfers {
+    /// The epoch whose retirement ends the session.
+    pub(crate) predecessor: u64,
+    /// The session the target's head opened.
+    pub(crate) session: u64,
+}
+
+/// Opens the transfer session of a target that starts beside `predecessor` ([`Transfers`]),
+/// `None` when this host holds none of the deployment's storage.
+///
+/// # Errors
+///
+/// The Storage Server's refusal: the target's start fails, as a failure of its settle does.
+pub(crate) fn open_transfers(head: &StorageClient, predecessor: u64) -> Result<Option<Transfers>> {
+    let Some(session) = head.open_transfers()? else {
+        return Ok(None);
+    };
+    tracing::info!(
+        predecessor,
+        session,
+        "the target holds the transfer contexts of both epochs' GPUs until the switch's imports \
+         end"
+    );
+    Ok(Some(Transfers {
+        predecessor,
+        session,
+    }))
+}
+
+/// Closes the target's transfer session once its predecessor's epoch holds no storage
+/// ([`Transfers`]). Returns whether it closed: `false` while the predecessor's storage stands.
+///
+/// # Errors
+///
+/// A rank's quota that cannot be read, or the server's refusal of the close: the session
+/// stands, and the next grow tries again.
+pub(crate) fn end_transfers(
+    head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
+    transfers: Transfers,
+) -> Result<bool> {
+    if binding.holds_storage_of(transfers.predecessor)? {
+        return Ok(false);
+    }
+    lock(head).close_transfers(transfers.session)?;
+    tracing::info!(
+        predecessor = transfers.predecessor,
+        session = transfers.session,
+        "the target closed its transfer session: its predecessor's storage is retired"
+    );
+    Ok(true)
+}
+
 /// Settles a start's memory once its ranks are warm, here and on every peer: the ranks
 /// instantiate their graphs, the warm processes are reserved in their GPUs' quotas, and only then
 /// does the KV cache take the quota past the fewest segments the start created before its

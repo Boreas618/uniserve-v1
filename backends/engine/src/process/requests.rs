@@ -916,6 +916,7 @@ mod tests {
             streams: Arc::new(Vec::new()),
             shares_regions: None,
             lend: None,
+            transfers: Arc::new(Mutex::new(None)),
         });
         (main, mailbox, output)
     }
