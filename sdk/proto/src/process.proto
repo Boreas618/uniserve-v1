@@ -387,6 +387,8 @@ message StorageSettings {
   // The deployment's other hosts, whose Transfer Servers the server's keeps a
   // staging for on each GPU; 0 on a deployment of one host.
   uint32 peer_hosts = 20;
+  // The directory of the server's own trace, for its model; empty for none.
+  string server_trace = 21;
 }
 
 enum HandoffTransport {

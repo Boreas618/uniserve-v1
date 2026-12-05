@@ -31,6 +31,7 @@ impl From<&storage::Settings> for StorageSettings {
             transfer_deadline_s: server.transfer_deadline_s,
             put_deadline_s: server.put_deadline_s,
             buffer_pool_trace: path(&server.buffer_pool_trace),
+            server_trace: path(&server.server_trace),
             child_restart_s: server.child_restart_s,
             child_restart_max_s: server.child_restart_max_s,
             shoot_down_s: server.shoot_down_s,
@@ -144,7 +145,7 @@ impl TryFrom<&StorageSettings> for storage::Settings {
                 transfer_deadline_s: message.transfer_deadline_s,
                 put_deadline_s: message.put_deadline_s,
                 buffer_pool_trace: path(&message.buffer_pool_trace),
-                server_trace: None,
+                server_trace: path(&message.server_trace),
                 child_restart_s: message.child_restart_s,
                 child_restart_max_s: message.child_restart_max_s,
                 shoot_down_s: message.shoot_down_s,
@@ -162,19 +163,30 @@ impl TryFrom<&StorageSettings> for storage::Settings {
 mod tests {
     use super::*;
 
-    /// Settings cross the process interface unchanged.
+    /// Settings cross the process interface unchanged. Every field is stated, each unlike its
+    /// default, so a field the conversion leaves out fails the comparison, and a field added to
+    /// the settings fails to compile here until the test states it.
     #[test]
     fn settings_cross_the_process_interface_unchanged() {
         let settings = storage::Settings {
             server: storage::ServerSettings {
                 tcp: Some("0.0.0.0:0".parse().unwrap()),
+                host_reserve_gib: 24,
                 transfer_calibration: Some("transfer.json".into()),
+                transfer_chunk_us: 2000,
+                transfer_progress_ms: 50,
                 nixl_transports: storage::settings::Transports::Rdma,
+                transfer_deadline_s: 90,
+                put_deadline_s: 120,
+                buffer_pool_trace: Some("/var/trace/pool".into()),
+                server_trace: Some("/var/trace/server".into()),
+                child_restart_s: 7,
+                child_restart_max_s: 600,
                 directory: Some("10.0.0.1:7100".parse().unwrap()),
                 peer_hosts: 1,
                 directory_period_ms: 250,
                 handoff_transports: vec![hlse::kv::Transport::Mooncake, hlse::kv::Transport::Nixl],
-                ..storage::ServerSettings::default()
+                shoot_down_s: 30,
             },
             connector: Some(storage::connector::Settings {
                 master: "10.0.0.1:50051".parse().unwrap(),
