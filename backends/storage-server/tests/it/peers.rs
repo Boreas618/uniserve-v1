@@ -263,25 +263,27 @@ fn an_exposure_reaches_its_ranges_alone_and_writes_none_it_may_not() {
 }
 
 /// The byte ranges of the lent blocks of `lent`, as the borrower's host's Transfer Server
-/// exposes them to READ them: each lent unit of each field of each rank of this host.
+/// exposes them to READ them: each lent page's bytes on each rank of this host, in the runs that
+/// hold them (a page's bytes are counted in the rank's one field of its region).
 fn lent_extents(lent: &Lent) -> Vec<Extent> {
     let mut extents = Vec::new();
-    for (_, _, runs) in &lent.blocks {
-        for (region, first, count) in runs {
+    for (_, _, pages) in &lent.pages {
+        for (region, offset, bytes) in pages {
             for rank in lent.ranks.iter().filter(|rank| &rank.region == region) {
                 for run in &rank.runs {
-                    let (from, to) = (
-                        (*first).max(run.first),
-                        (first + count).min(run.first + run.count),
+                    let (start, end) = (
+                        u64::from(run.first) * run.bytes,
+                        u64::from(run.first + run.count) * run.bytes,
                     );
+                    let (from, to) = ((*offset).max(start), (offset + bytes).min(end));
                     if from < to {
                         extents.push(Extent {
                             region: Region::Tensor {
                                 key: run.key,
                                 at: Some(run.location),
                             },
-                            offset: run.offset + u64::from(from - run.first) * run.bytes,
-                            bytes: u64::from(to - from) * run.bytes,
+                            offset: run.offset + (from - start),
+                            bytes: to - from,
                         });
                     }
                 }

@@ -873,15 +873,11 @@ impl Client {
     }
 
     /// `layout` as the connection's agreed version states it: the description of an arena's
-    /// pages ([`UnitLayout::arena`]) only from version 42, which added it.
+    /// blocks in the copy manifest's vocabulary ([`UnitLayout::paged`]) only from version 49,
+    /// which states it; a server of an earlier version is told no layout, so its handoffs copy a
+    /// block only between replicas of one layout.
     fn agreed_layout(&self, layout: Option<UnitLayout>) -> Option<UnitLayout> {
-        layout.map(|layout| match self.version {
-            ..42 => UnitLayout {
-                arena: Vec::new(),
-                ..layout
-            },
-            _ => layout,
-        })
+        layout.filter(|_| self.version >= 49)
     }
 
     /// See [`Request::PlaceRemote`]: where part `part` of the units of the

@@ -139,6 +139,15 @@ pub struct Part {
     /// in the cache's scale plane; its field states the type its
     /// canonical form holds.
     pub scaled: bool,
+    /// Whether the part's values are its rank's own, of no split the
+    /// model states over the tensor-parallel group: its logical tensors
+    /// are the rank's alone, the same only on the rank of the same index of
+    /// a group of as many ranks. Whoever states the part in a manifest
+    /// names its tensors by the rank and the group (through the
+    /// `instance` of [`Part::storage`]), so it moves between layouts of
+    /// other page sizes or element types but not between other groups.
+    #[serde(default)]
+    pub local: bool,
 }
 
 /// What one request holds of a part on one rank: its entries
@@ -567,6 +576,7 @@ mod tests {
                 strides: vec![4, 1],
             }],
             scaled,
+            local: false,
         }
     }
 

@@ -209,8 +209,8 @@ use crate::runtime::{Open, Opened};
 /// deployment's other hosts may still take on its GPU ([`Quota::transfer_staging`]). In version 41
 /// a borrow states the lent blocks' pages by their bytes ([`Lent::pages`]), which a page of an
 /// arena region needs, lying inside a unit. In version 42 a rank's place of an arena region states
-/// the ranges of the model's axes its pages hold ([`UnitLayout::arena`]), by which a handoff
-/// reshards an arena page between replicas of other tensor-parallel layouts. In version 43 the
+/// the ranges of the model's axes its pages hold, by which a handoff reshards an arena page between
+/// replicas of other tensor-parallel layouts. In version 43 the
 /// server names the storages one request freed in one event ([`Event::StoragesReleased`]), the
 /// Transfer Server reports the creating handles it released ([`Request::Released`]), and a request
 /// whose handling freed such storage is responded once they are released, so its storage has left
@@ -229,7 +229,11 @@ use crate::runtime::{Open, Opened};
 /// whether that epoch is private to the server ([`TensorListing::publisher`],
 /// [`TensorListing::private`]), so a worker counts as retained only what its own epoch maps.
 /// In version 49 a grant states a run of consecutive segments, which the server grants together
-/// or refuses whole ([`Request::Grant`]'s `following`).
+/// or refuses whole ([`Request::Grant`]'s `following`), and a rank's place of an arena region
+/// states its blocks in the copy manifest's vocabulary and the scale planes of its E4M3 parts
+/// ([`UnitLayout::paged`]), by which a handoff copies a running request's pages and states between
+/// replicas of any two layouts (another tensor-parallel degree, block size or cache element type)
+/// through a copy manifest, and a lend states its blocks by their pages alone ([`Lent`]).
 /// In version 51 the server adds temporary switch host regions ([`Request::AttachHost`],
 /// [`Request::DetachHost`]), per-GPU serial device measurement windows ([`Request::WindowBegin`],
 /// [`Request::WindowEnd`]), non-blocking reclaim coordination ([`Event::Reclaim`],

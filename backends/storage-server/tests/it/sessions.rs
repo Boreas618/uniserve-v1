@@ -15,8 +15,11 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use ::storage::manifest::Segment as Held;
+use ::storage::manifest::pages::{EntryField, Part};
+use ::storage::manifest::region::Span as Indices;
 use ::storage::protocol::{
-    BlockState, ErrorKind, Listing, PageLayout, UnitLayout, UnitRun, Waiting, planes,
+    ArenaClass, ArenaPage, BlockState, ErrorKind, Listing, UnitLayout, UnitRun, Waiting,
 };
 use ::storage::runtime::{
     Cause, Class, Completion, Context, Demand, Group, GroupId, Lender, Medium, Open, Opened,
@@ -32,7 +35,6 @@ use crate::server::{
     Running, claimed, device, engine_head, epoch_worker, head, host, key, memfd, publish, scope,
     server_error, stand_in_program, tensor, with_stand_in, worker,
 };
-use crate::transfer::{Gpus, read, serving};
 
 pub(crate) const PREFILL: GroupId = GroupId(0);
 pub(crate) const DECODE: GroupId = GroupId(1);
@@ -836,70 +838,78 @@ pub(crate) fn rank(socket: &Path, group: &str, rank: u32, claim: Claim) -> Clien
 }
 
 /// The heads of each layer of the KV region of the handoff cases, the bytes of a head of a
-/// token, the tokens of a page and the units a rank holds: a page's plane is two tokens of two
-/// heads of four bytes on a rank that holds both heads.
+/// token, the tokens of a page and the units a rank holds: a page of a rank that holds both heads
+/// is its keys' plane, two tokens of two heads of four bytes, then its values' plane, one unit.
 pub(crate) const HEADS: u32 = 2;
 pub(crate) const HEAD_BYTES: u32 = 4;
 pub(crate) const PAGE: u32 = 2;
 const CELLS: u32 = 9;
 
-/// How a rank holding `heads` heads from `offset` lays out its part of the KV region's units:
-/// one layer in one column, a page a unit.
+/// Where a page's values' plane begins, on every rank: half a unit in.
+const VALUES: u64 = PART / 2;
+
+/// How a rank holding `heads` heads from `offset` lays out a KV page in the copy manifest's
+/// vocabulary: a page a unit of its arena, its keys from byte 0 and its values from [`VALUES`],
+/// each [`PAGE`] entries of the rank's heads of the logical planes `kv/0/keys/0` and
+/// `kv/0/values/0`.
 pub(crate) fn kv_layout(offset: u32, heads: u32) -> UnitLayout {
-    UnitLayout {
-        columns: 1,
-        classes: vec![PageLayout {
-            class: KV,
-            block_size: PAGE,
-            layers: vec![0],
-            kv_heads: heads,
-            kv_head_offset: offset,
-            total_kv_heads: HEADS,
-            head_bytes: HEAD_BYTES,
-            quantized: false,
-            index_bytes: 0,
+    let plane = |name: &str, at: u64| Part {
+        offset: at,
+        per_page: u64::from(PAGE),
+        entry_bytes: u64::from(heads * HEAD_BYTES),
+        fields: vec![EntryField {
+            tensor: format!("kv/0/{name}/0"),
+            dtype: "uint8".into(),
+            element: 1,
+            offset: 0,
+            entry: vec![u64::from(HEADS), u64::from(HEAD_BYTES)],
+            dims: vec!["head".into(), "byte".into()],
+            units: vec![1, 0],
+            held: vec![
+                vec![Held {
+                    span: Indices::range(u64::from(offset), u64::from(heads)),
+                    local: 0,
+                }],
+                vec![Held {
+                    span: Indices::range(0, u64::from(HEAD_BYTES)),
+                    local: 0,
+                }],
+            ],
+            strides: vec![u64::from(HEAD_BYTES), 1],
         }],
-        arena: Vec::new(),
+        scaled: false,
+        local: false,
+    };
+    UnitLayout {
+        paged: vec![ArenaClass {
+            class: KV,
+            positions: 64,
+            pages: vec![ArenaPage {
+                bytes: PART,
+                parts: vec![plane("keys", 0), plane("values", VALUES)],
+            }],
+            scales: Vec::new(),
+        }],
     }
 }
 
-/// The bytes of a rank's plane of a page when it holds `heads` heads.
-pub(crate) fn plane(heads: u32) -> u64 {
-    u64::from(PAGE * heads * HEAD_BYTES)
-}
-
-/// Where a rank holding `heads` heads keeps every unit's fields in the tensor `key` at
-/// `location`: the keys' planes, the values' planes, then the two planes' written flags, nine
-/// units each.
-pub(crate) fn kv_runs(key: Key, heads: u32, location: Location) -> Vec<UnitRun> {
-    let plane = plane(heads);
-    let fields = [
-        (planes::VALUES[0], 0, plane),
-        (planes::VALUES[1], u64::from(CELLS) * plane, plane),
-        (planes::FLAGS[0], 2 * u64::from(CELLS) * plane, 1),
-        (
-            planes::FLAGS[1],
-            2 * u64::from(CELLS) * plane + u64::from(CELLS),
-            1,
-        ),
-    ];
-    fields
-        .into_iter()
-        .map(|(name, offset, bytes)| UnitRun {
-            field: planes::field(name, 0),
-            key,
-            location,
-            first: 0,
-            count: CELLS,
-            offset,
-            bytes,
-        })
-        .collect()
+/// Where a rank keeps its part of the arena's units in the tensor `key` at `location`: one field,
+/// [`CELLS`] units of [`PART`] bytes from the tensor's first byte.
+pub(crate) fn kv_runs(key: Key, location: Location) -> Vec<UnitRun> {
+    vec![UnitRun {
+        field: "arena/0".into(),
+        key,
+        location,
+        first: 0,
+        count: CELLS,
+        offset: 0,
+        bytes: PART,
+    }]
 }
 
 /// The bytes of a rank's tensor of [`kv_runs`].
-pub(crate) fn kv_bytes(heads: u32) -> u64 {
-    2 * u64::from(CELLS) * plane(heads) + 2 * u64::from(CELLS)
+pub(crate) fn kv_bytes() -> u64 {
+    u64::from(CELLS) * PART
 }
 
 /// Places the units of `rank` of `group`, held in the tensor `key` at `location`, as part
@@ -918,7 +928,7 @@ pub(crate) fn place_kv(
         arena(group, 0),
         memory.into(),
         part,
-        kv_runs(key, heads, location),
+        kv_runs(key, location),
         Some(kv_layout(offset, heads)),
     )
     .unwrap();
@@ -930,9 +940,8 @@ pub(crate) fn kv_byte(page: u32, plane: u32, token: u32, head: u32, byte: u32) -
 }
 
 /// Writes pages, page `index` into unit `units[index]`, as a rank holding `heads` heads from
-/// `offset` holds them in the tensor `file` laid out by [`kv_runs`].
+/// `offset` holds them in the tensor `file` laid out by [`kv_runs`] and [`kv_layout`].
 pub(crate) fn write_pages(file: &std::fs::File, units: &[u32], (offset, heads): (u32, u32)) {
-    let plane_bytes = plane(heads);
     for (page, unit) in units.iter().enumerate() {
         for kind in 0..2 {
             let mut bytes = Vec::new();
@@ -943,10 +952,8 @@ pub(crate) fn write_pages(file: &std::fs::File, units: &[u32], (offset, heads): 
                     }
                 }
             }
-            let at = u64::from(kind * CELLS + unit) * plane_bytes;
+            let at = u64::from(*unit) * PART + u64::from(kind) * VALUES;
             file.write_all_at(&bytes, at).unwrap();
-            let flag = 2 * u64::from(CELLS) * plane_bytes + u64::from(kind * CELLS + unit);
-            file.write_all_at(&[1], flag).unwrap();
         }
     }
 }
@@ -958,11 +965,11 @@ pub(crate) fn handoff_ranks(socket: &Path, claim: Claim) -> [(Client, OwnedFd); 
     let placed =
         |group: &str, number: u32, memory: &str, part: u32, (offset, heads): (u32, u32)| {
             let mut rank = rank(socket, group, number, claim);
-            let storage = memfd(&vec![0; kv_bytes(heads) as usize]);
+            let storage = memfd(&vec![0; kv_bytes() as usize]);
             let name = 20 + number as u8 + if group == "decode" { 10 } else { 0 };
             let values = tensor(key(name), "kv", 0, 0, Sharing::Private);
             let storage = rank
-                .put_whole(vec![values], &[(host(kv_bytes(heads)), storage.as_fd())])
+                .put_whole(vec![values], &[(host(kv_bytes()), storage.as_fd())])
                 .unwrap()
                 .remove(0);
             place_kv(
@@ -1045,87 +1052,16 @@ pub(crate) fn imported_units(completion: Completion) -> Vec<u32> {
     pages.iter().map(unit).collect()
 }
 
-/// Whether the decode ranks' tensors hold the two pages in `units`, each rank its own head,
-/// with the planes' flags set.
-pub(crate) fn assert_imported(decode: &[&OwnedFd], units: &[u32]) {
-    for (head, storage) in decode.iter().enumerate() {
-        let expected = memfd(&vec![0; kv_bytes(1) as usize]);
-        write_pages(&expected, units, (head as u32, 1));
-        let file = std::fs::File::from(storage.try_clone().unwrap());
-        let bytes = kv_bytes(1) as usize;
-        assert_eq!(
-            read(&file, 0, bytes),
-            read(&expected, 0, bytes),
-            "decode rank {head} holds its head of both pages"
-        );
-    }
-}
-
-#[test]
-fn an_import_reshards_a_lent_owner_s_pages_into_its_owner_s_ranks_through_the_transfer_server() {
-    import_through_the_transfer_server(&serving(Gpus::Hidden));
-}
-
-/// The scenario of the test above on `server`, whose Transfer Server runs the import: two
-/// replicas of one engine, the prefill's owner lending two pages and the decode's importing
-/// them. The trace's test replays it (`super::trace`).
-pub(crate) fn import_through_the_transfer_server(server: &Running) {
-    let claim = head(&server.socket)
-        .claim(
-            Claimant::Head,
-            0,
-            vec![scope("prefill", 0), scope("decode", 1), scope("decode", 2)],
-            Vec::new(),
-        )
-        .unwrap();
-    let [(_prefill, lent), (_first, first), (_second, second)] =
-        handoff_ranks(&server.socket, claim);
-
-    // Two replicas of one engine: the prefill scheduler's owner lends what its rank wrote, and
-    // the decode scheduler's owner imports it, each of its two ranks taking its head.
-    let mut engine = engine_head(&server.socket, 0, claim);
-    let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
-    let mut schedulers = Scheduler::all(&opened, descriptors);
-    let lender = lend_two_pages(&mut schedulers, &opened, |units| {
-        write_pages(
-            &std::fs::File::from(lent.try_clone().unwrap()),
-            units,
-            (0, HEADS),
-        );
-    });
-    let import = Request::Import {
-        owner: OwnerId(2),
-        tables: vec![(KV, 0, 2)],
-        lender: lender.clone(),
-        push: false,
-        transport: storage::runtime::transport_code(hlse::kv::Transport::Nixl),
-        trace: 0,
-    };
-    let units = imported_units(schedulers[1].ask(import));
-    assert_imported(&[&first, &second], &units);
-
-    // The import ended the lend: another of it fails at once.
-    let again = Request::Import {
-        owner: OwnerId(2),
-        tables: vec![(KV, 2, 2)],
-        lender,
-        push: true,
-        transport: storage::runtime::transport_code(hlse::kv::Transport::Nixl),
-        trace: 0,
-    };
-    assert_eq!(schedulers[1].ask(again), Completion::Failed);
-}
-
 /// The class of recurrent-state blocks in [`hybrid_layout`]: one page of two units of the
-/// group's arena a request, whose fields lie over the cells of those units.
-const STATE: u8 = 1;
+/// group's arena a request.
+pub(crate) const STATE: u8 = 1;
 
 /// The units of one state block.
 const STATE_UNITS: u32 = 2;
 
 /// [`layout`] with the class of recurrent-state blocks, kept in each group's arena: a hybrid
 /// model's two replicas.
-fn hybrid_layout(epoch: u64) -> Open {
+pub(crate) fn hybrid_layout(epoch: u64) -> Open {
     let mut open = layout(epoch);
     open.classes.push(Class {
         units: 0,
@@ -1142,145 +1078,48 @@ fn hybrid_layout(epoch: u64) -> Open {
     open
 }
 
-/// The byte of part `part`'s value plane of unit `unit` of a state block, at `byte`.
-fn state_byte(part: u32, unit: u32, byte: u32) -> u8 {
-    (part * 53 + unit * 17 + byte + 200) as u8
+/// The bytes of a state block.
+pub(crate) const STATE_BYTES: u64 = STATE_UNITS as u64 * PART;
+
+/// [`kv_layout`] with the class of recurrent-state blocks, which the model states no split of:
+/// each block one state, the rank's own bytes of the whole page.
+pub(crate) fn hybrid_kv_layout(offset: u32, heads: u32) -> UnitLayout {
+    let mut layout = kv_layout(offset, heads);
+    layout.paged.push(ArenaClass {
+        class: STATE,
+        positions: 0,
+        pages: vec![ArenaPage {
+            bytes: STATE_BYTES,
+            parts: vec![Part {
+                offset: 0,
+                per_page: 1,
+                entry_bytes: STATE_BYTES,
+                fields: vec![EntryField {
+                    tensor: "state/0/conv/0".into(),
+                    dtype: "uint8".into(),
+                    element: 1,
+                    offset: 0,
+                    entry: vec![STATE_BYTES],
+                    dims: vec!["byte".into()],
+                    units: vec![0],
+                    held: vec![vec![Held {
+                        span: Indices::range(0, STATE_BYTES),
+                        local: 0,
+                    }]],
+                    strides: vec![1],
+                }],
+                scaled: false,
+                local: true,
+            }],
+        }],
+        scales: Vec::new(),
+    });
+    layout
 }
 
-/// A hybrid model's handoff imports the lent recurrent-state block beside the attention pages,
-/// both in the KV region: the pages are resharded by head into the decode ranks as any page is,
-/// and the state block, which no page layout states, is copied unit by unit, every field of each
-/// unit, from the lender's rank of each part into the importer's rank of the same part.
-#[test]
-fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
-    let server = serving(Gpus::Hidden);
-    let claim = head(&server.socket)
-        .claim(
-            Claimant::Head,
-            0,
-            vec![
-                scope("prefill", 0),
-                scope("prefill", 3),
-                scope("decode", 1),
-                scope("decode", 2),
-            ],
-            Vec::new(),
-        )
-        .unwrap();
-    // Both replicas over two parts of one head each: one layout, whose state blocks copy whole.
-    let placed = |group: &str, number: u32, memory: &str, part: u32| {
-        let mut rank = rank(&server.socket, group, number, claim);
-        let storage = memfd(&vec![0; kv_bytes(1) as usize]);
-        let name = 20 + number as u8 + if group == "decode" { 10 } else { 0 };
-        let values = tensor(key(name), "kv", 0, 0, Sharing::Private);
-        let storage = rank
-            .put_whole(vec![values], &[(host(kv_bytes(1)), storage.as_fd())])
-            .unwrap()
-            .remove(0);
-        place_kv(
-            &mut rank,
-            (group, memory, part),
-            key(name),
-            (part, 1),
-            Location::Host { numa_node: None },
-        );
-        (rank, OwnedFd::from(storage))
-    };
-    let lenders = [
-        placed("prefill", 0, "gpu0", 0),
-        placed("prefill", 3, "gpu0", 1),
-    ];
-    let importers = [
-        placed("decode", 1, "gpu1", 0),
-        placed("decode", 2, "gpu1", 1),
-    ];
-
-    let mut engine = engine_head(&server.socket, 0, claim);
-    let (opened, descriptors) = engine.open_pool(hybrid_layout(0)).unwrap();
-    let mut schedulers = Scheduler::all(&opened, descriptors);
-    schedulers[0].contexts(vec![KV, STATE]);
-
-    // The prefill's owner holds two pages and the state block, which its ranks wrote, each part
-    // of the block its own bytes, and lends them.
-    attach(&mut schedulers[0], 1, PREFILL);
-    let placed = schedulers[0]
-        .grow(1, PREFILL, 1, 128)
-        .expect("the arena has room");
-    let units = |class: u8| -> Vec<&Page> {
-        placed
-            .iter()
-            .filter(|(of, ..)| *of == class)
-            .flat_map(|(.., pages)| pages)
-            .collect()
-    };
-    let pages: Vec<u32> = units(KV).into_iter().map(unit).collect();
-    // The state's live page, at position 0 (the grow also places the checkpoints of the block
-    // boundaries it crosses, which the import does not bring).
-    let [state] = placed
-        .iter()
-        .filter(|(of, at, _)| *of == STATE && *at == 0)
-        .flat_map(|(.., pages)| pages)
-        .collect::<Vec<&Page>>()[..]
-    else {
-        panic!("the state's live page is one page");
-    };
-    let (first, count) = (unit(state), u32::try_from(state.bytes / PART).unwrap());
-    assert_eq!(count, STATE_UNITS);
-    let plane_bytes = plane(1);
-    let state_plane = |part: u32, unit: u32| -> Vec<u8> {
-        (0..plane_bytes as u32)
-            .map(|byte| state_byte(part, unit, byte))
-            .collect()
-    };
-    for (part, (_, storage)) in (0..).zip(&lenders) {
-        let file = std::fs::File::from(storage.try_clone().unwrap());
-        write_pages(&file, &pages, (part, 1));
-        for unit in first..first + count {
-            let at = u64::from(CELLS + unit) * plane_bytes;
-            file.write_all_at(&state_plane(part, unit - first), at)
-                .unwrap();
-        }
-    }
-    let lend = Request::Lend {
-        owner: OwnerId(1),
-        lease: 60_000_000_000,
-        after: Vec::new(),
-    };
-    assert_eq!(schedulers[0].ask(lend), Completion::Done);
-    let lender = Lender {
-        endpoint: None,
-        session: opened.session,
-        owner: OwnerId(1),
-    };
-    attach_decode(&mut schedulers[1]);
-
-    let import = Request::Import {
-        owner: OwnerId(2),
-        tables: vec![(KV, 0, 2), (STATE, 0, 1)],
-        lender,
-        push: false,
-        transport: storage::runtime::transport_code(hlse::kv::Transport::Nixl),
-        trace: 0,
-    };
-    let Completion::Imported { pages } = schedulers[1].ask(import) else {
-        panic!("the import failed");
-    };
-    let imported = pages
-        .iter()
-        .find(|page| page.bytes == u64::from(STATE_UNITS) * PART)
-        .map(unit)
-        .expect("the import holds the state block");
-    for (part, (_, storage)) in (0..).zip(&importers) {
-        let file = std::fs::File::from(storage.try_clone().unwrap());
-        for unit in 0..STATE_UNITS {
-            let at = u64::from(CELLS + imported + unit) * plane_bytes;
-            assert_eq!(
-                read(&file, at, plane_bytes as usize),
-                state_plane(part, unit),
-                "decode part {part} holds the lender's part {part} of unit {unit} of the block"
-            );
-        }
-    }
+/// The byte of part `part`'s state block at `byte`.
+pub(crate) fn state_byte(part: u32, byte: u64) -> u8 {
+    (u64::from(part) * 53 + byte + 200) as u8
 }
 
 /// A lend whose lease passes with no further request of its scheduler ends at the pool's next

@@ -31,10 +31,12 @@ use platform::{
 };
 use tensor::{DType, Tensor};
 
+use super::arena::ARENA;
 use super::layout::{Appended, MAX_ALIGN};
 use super::tables::NO_PAGE;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
+use crate::memory::exclusive::{ExclusiveConfig, ExclusiveStorage};
 
 /// Neutral FP8 E4M3 scale (`1.0f32`) as raw bits for 32-bit fills.
 pub(crate) const UNIT_SCALE: u32 = 1.0_f32.to_bits();
@@ -907,10 +909,30 @@ impl CompactPerPageArray {
     }
 }
 
+/// What an arena on a device takes its per-page state with: its device and the peers that address
+/// it, the epoch that keys its region's memory (`None` for storage the rank's own epoch keys), the
+/// rank's storage owner, and the stream the state is initialized on.
+pub(crate) struct Taken<'a> {
+    pub(crate) device: DeviceId,
+    pub(crate) peers: &'a [DeviceId],
+    pub(crate) epoch: Option<u64>,
+    pub(crate) owner: &'a dyn ExclusiveStorage,
+    pub(crate) stream: &'a Stream,
+}
+
 /// Device backing for one appended class's per-page metadata.
 enum PerPageBacking {
     /// Meta arena (no device storage).
     Meta,
+    /// Storage Server-backed single mutable arena whose scale planes (and written flags once
+    /// shared) are retained under the region's identity across epochs and reachable by handoff
+    /// copies.
+    Shared {
+        device: DeviceId,
+        indices: usize,
+        written: Arc<Storage>,
+        scales: Vec<Option<Arc<Storage>>>,
+    },
     /// Preferred 2 MiB-aligned split `[DualReadOnly(immut) | (Guard) | ReadWrite(mut)]`.
     Split {
         written: SplitPerPageArray,
@@ -925,6 +947,9 @@ pub(crate) struct PerPage {
     pub(crate) class: u8,
     pub(crate) strategy: PerPageStrategy,
     pub(crate) align: u64,
+    /// The key each scale plane is retained under at the Storage Server and its GPU, in the
+    /// parts' order; `None` for a part of no scales or a plane local to the process.
+    pub(crate) scale_keys: Vec<Option<(storage::Key, [u8; 16])>>,
     scaled_parts: Vec<bool>,
     backing: PerPageBacking,
 }
@@ -1013,8 +1038,102 @@ impl PerPage {
             class,
             strategy,
             align: appended.align,
+            scale_keys: vec![None; appended.parts.len()],
             scaled_parts,
             backing,
+        })
+    }
+
+    /// Creates per-page state for a single mutable arena of `indices` pages backed by `taken`:
+    /// when `taken.owner` retains storage at a Storage Server, E4M3 scale planes are taken from it
+    /// (`arena.scale/{class}/{part}`) under the region's identity so every epoch mapping the
+    /// region shares them and handoff copies reach them; a process-local owner uses [`Self::new`].
+    pub(crate) fn open_shared(
+        class: u8,
+        appended: &Appended,
+        positions: u32,
+        indices: usize,
+        caps: KernelPageIndexCaps,
+        taken: &Taken<'_>,
+    ) -> Result<Self> {
+        let probe_name = format!("{ARENA}.written/{class}");
+        let probe = ExclusiveConfig {
+            name: &probe_name,
+            device: taken.device,
+            bytes: indices.max(1),
+            access: taken.peers,
+            epoch: taken.epoch,
+        };
+        if taken.owner.key(&probe)?.is_none() {
+            return Self::new(
+                class,
+                appended,
+                positions,
+                (0, indices),
+                caps,
+                Some((taken.device, taken.stream)),
+            );
+        }
+
+        let granularity = DualMapping::granularity(taken.device)?;
+        let strategy = select_per_page_strategy(
+            0,
+            indices,
+            appended.align,
+            positions,
+            granularity,
+            caps,
+        );
+        let scaled_parts: Vec<bool> = appended.parts.iter().map(|part| part.scaled()).collect();
+
+        // The fills span each storage's `indices` entries; the caller drains the stream before a
+        // reader addresses them, and each fill holds its storage until then.
+        let written = Storage::linear(taken.device, indices.max(1))?;
+        let flags = written.lease().slice(0, indices as u64)?;
+        drop(platform::fill_u8(&flags, 0, taken.stream)?);
+
+        let mut scales = Vec::with_capacity(appended.parts.len());
+        let mut scale_keys = Vec::with_capacity(appended.parts.len());
+        for (part, held) in appended.parts.iter().enumerate() {
+            if !held.scaled() {
+                scales.push(None);
+                scale_keys.push(None);
+                continue;
+            }
+            let name = format!("{ARENA}.scale/{class}/{part}");
+            let config = ExclusiveConfig {
+                name: &name,
+                device: taken.device,
+                bytes: (indices * 4).max(4),
+                access: taken.peers,
+                epoch: taken.epoch,
+            };
+            let key = taken.owner.key(&config)?;
+            let (storage, created) = taken
+                .owner
+                .exclusive(&[config])?
+                .pop()
+                .ok_or_else(|| Error::Invariant("a scale plane's storage is missing".into()))?;
+            if created {
+                let entries = storage.lease().slice(0, 4 * indices as u64)?;
+                drop(platform::fill_u32(&entries, UNIT_SCALE, taken.stream)?);
+            }
+            scales.push(Some(storage));
+            scale_keys.push(key);
+        }
+
+        Ok(Self {
+            class,
+            strategy,
+            align: appended.align,
+            scale_keys,
+            scaled_parts,
+            backing: PerPageBacking::Shared {
+                device: taken.device,
+                indices,
+                written,
+                scales,
+            },
         })
     }
 
@@ -1038,6 +1157,9 @@ impl PerPage {
     pub(crate) fn mapped_bytes(&self) -> usize {
         match &self.backing {
             PerPageBacking::Meta => 0,
+            PerPageBacking::Shared {
+                written, scales, ..
+            } => written.bytes() + scales.iter().flatten().map(|s| s.bytes()).sum::<usize>(),
             PerPageBacking::Split { written, scales } => {
                 written.mapped_bytes()
                     + scales
@@ -1077,6 +1199,31 @@ impl PerPage {
                     .collect::<Result<Vec<_>>>()?;
                 Ok((written, scales))
             }
+            PerPageBacking::Shared {
+                device,
+                indices,
+                written,
+                scales,
+            } => {
+                let dev = ops::cuda(device.0 as usize);
+                let flags = written.lease().slice(0, *indices as u64)?;
+                // SAFETY: `flags` spans `indices` U8 entries owned by `written`.
+                let written = unsafe { ops::external(&flags, &[*indices], DType::U8, &dev) }?;
+                let scales = scales
+                    .iter()
+                    .map(|scale| {
+                        scale
+                            .as_ref()
+                            .map(|storage| {
+                                let entries = storage.lease().slice(0, 4 * *indices as u64)?;
+                                // SAFETY: `entries` spans `indices` F32 entries owned by `storage`.
+                                Ok(unsafe { ops::external(&entries, &[*indices], DType::F32, &dev) }?)
+                            })
+                            .transpose()
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((written, scales))
+            }
             PerPageBacking::Split { written, scales } => {
                 let written = written.tensor(DType::U8)?;
                 let scales = scales
@@ -1094,6 +1241,21 @@ impl PerPage {
     pub(crate) fn reset_run(&self, first: usize, count: usize, stream: &Stream) -> Result<Issued> {
         match &self.backing {
             PerPageBacking::Meta => Ok(Issued::new(stream)),
+            PerPageBacking::Shared {
+                written, scales, ..
+            } => {
+                let mut issued = Issued::new(stream);
+                if count == 0 {
+                    return Ok(issued);
+                }
+                let flags = written.lease().slice(first as u64, count as u64)?;
+                issued.join(platform::fill_u8(&flags, 0, stream)?)?;
+                for scale in scales.iter().flatten() {
+                    let entries = scale.lease().slice(4 * first as u64, 4 * count as u64)?;
+                    issued.join(platform::fill_u32(&entries, UNIT_SCALE, stream)?)?;
+                }
+                Ok(issued)
+            }
             PerPageBacking::Split { written, scales } => {
                 let mut issued = written.fill_run(first, count, 0, stream)?;
                 for arr in scales.iter().flatten() {
@@ -1109,6 +1271,7 @@ impl PerPage {
     pub(crate) fn reset_all(&self, stream: &Stream) -> Result<Issued> {
         match &self.backing {
             PerPageBacking::Meta => Ok(Issued::new(stream)),
+            PerPageBacking::Shared { indices, .. } => self.reset_run(0, *indices, stream),
             PerPageBacking::Split { written, scales } => {
                 let mut issued = written.reset_all(0, stream)?;
                 for arr in scales.iter().flatten() {
@@ -1130,6 +1293,13 @@ impl PerPage {
     ) -> Result<Issued> {
         match &self.backing {
             PerPageBacking::Meta => Ok(Issued::new(stream)),
+            PerPageBacking::Shared { written, .. } => {
+                if count == 0 {
+                    return Ok(Issued::new(stream));
+                }
+                let flags = written.lease().slice(first as u64, count as u64)?;
+                Ok(platform::fill_u8(&flags, 1, stream)?)
+            }
             PerPageBacking::Split { written, .. } => written.fill_run(first, count, 1, stream),
             PerPageBacking::Compact(compact) => compact.mark_written(first, count, stream),
         }
@@ -1139,6 +1309,21 @@ impl PerPage {
     pub(crate) fn push_move(&self, batch: &mut CopyBatch, target: u64, source: u64) -> Result<()> {
         match &self.backing {
             PerPageBacking::Meta => Ok(()),
+            PerPageBacking::Shared {
+                written, scales, ..
+            } => {
+                batch.push(
+                    written.lease().slice(target, 1)?,
+                    written.lease().slice(source, 1)?,
+                )?;
+                for scale in scales.iter().flatten() {
+                    batch.push(
+                        scale.lease().slice(4 * target, 4)?,
+                        scale.lease().slice(4 * source, 4)?,
+                    )?;
+                }
+                Ok(())
+            }
             PerPageBacking::Split { written, scales } => {
                 written.copy_entry(batch, target, source)?;
                 for arr in scales.iter().flatten() {

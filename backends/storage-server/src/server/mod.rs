@@ -1914,7 +1914,11 @@ impl Server {
         let notices = self.sessions.take_notices();
         for notice in notices {
             let connector_connected = self.kv_storage.is_connected();
-            match self.sessions.prepare_notice(notice, connector_connected) {
+            let calibration = self.transfers.calibration();
+            match self
+                .sessions
+                .prepare_notice(notice, connector_connected, calibration)
+            {
                 None => {}
                 Some(sessions::Dispatch::CancelTransfer(number)) => {
                     self.cancel_pool_transfer(number);

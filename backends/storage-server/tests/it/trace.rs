@@ -7,8 +7,9 @@ use ::storage::runtime::{Completion, RequestId};
 use storage_server::buffer_pool::replay::replay;
 use storage_server::buffer_pool::trace::{files, node_directory};
 
+use crate::handoff::device::import_on_one_host;
 use crate::server::Running;
-use crate::sessions::{grow_into_segments, import_through_the_transfer_server, serve_a_session};
+use crate::sessions::{grow_into_segments, serve_a_session};
 use crate::transfer::{Gpus, serving_configured};
 
 /// The integration test of the buffer pool's sessions, recorded, replays with every completion
@@ -105,15 +106,16 @@ fn a_run_with_refused_withdrawals_replays_with_every_response_equal() {
 /// the prefill hold): the trace states the import's task ended before the lend's end, as the
 /// data plane's model steps them, the push's end before the prefill's release.
 #[test]
+#[ignore = "requires three CUDA devices whose copy engines address each other"]
 fn a_handoff_s_lend_ends_after_the_pool_took_its_import_s_end() {
     let directory = tempfile::tempdir().unwrap();
     let trace = directory.path().to_owned();
     {
         let recorded = trace.clone();
-        let server = serving_configured(Gpus::Hidden, move |server| {
+        let server = serving_configured(Gpus::Visible, move |server| {
             server.watch_pools(Some(recorded));
         });
-        import_through_the_transfer_server(&server);
+        import_on_one_host(&server, false);
     }
     let (inputs, _) = files(&node_directory(&trace, crate::server::NODE), "model");
     let mut states = Vec::new();

@@ -39,18 +39,27 @@
 //! keep the type the model declared. Every field of an overwritten context keeps its declared
 //! type.
 //!
-//! A field the model splits over the tensor-parallel group (`hlse::context::Context::shard`)
-//! is described by the ranges of the model's axes its bytes hold ([`CacheLayout::arena`]): a
-//! part's rows are its entries times the extents of the entry's dimensions before the split one,
-//! and each row concatenates the field's slices, an entry of a slice being the extents after
-//! the split dimension in the stored element type. A handoff reshards a page between replicas of
-//! other layouts by it.
+//! Every field is described in the copy manifest's vocabulary ([`CacheLayout::paged`],
+//! `storage::manifest::pages`): a part of a block holds entries of the field. For a field the
+//! model states the tensor-parallel split of (`hlse::context::Context::shard`, a slice of the
+//! whole axis for a field every rank holds whole), each slice of the split dimension is the rank's
+//! part of a logical tensor of its own, `{context}/{layer}/{field}/{slice}` of the field's extents
+//! with the split dimension of the slice's, laid beside the other slices in an entry. A field the
+//! model states no split of is the rank's own (`pages::Part::local`): its whole entry, which a
+//! handoff names by the rank, so it moves only between groups of one tensor-parallel degree. An E4M3 part's
+//! canonical form is the field in the type the model declared, and its scales lie in the arena's
+//! scale plane of the part (`storage::protocol::ScalePlane`). A running request's pages and states
+//! move between replicas of any two layouts (another tensor-parallel degree, block size or cache
+//! element type) through a copy manifest built from it.
 
 use std::collections::BTreeMap;
 
-use hlse::context::Shard;
+use hlse::context::{Shard, Slice};
 use proto::config::ContextKind;
-use storage::protocol::{ArenaClass, ArenaPage, AxisRange, PagePart};
+use storage::manifest::Segment;
+use storage::manifest::pages::{self, EntryField};
+use storage::manifest::region::Span;
+use storage::protocol::{ArenaClass, ArenaPage};
 use tensor::DType;
 
 use crate::batch::cache::ContextPolicy;
@@ -197,6 +206,9 @@ pub struct Part {
     pub name: String,
     /// The element type the arena stores the field in.
     pub dtype: DType,
+    /// The element type the model declared the field in: what it computes the values in, the
+    /// canonical form of a field stored in E4M3.
+    pub declared: DType,
     /// The extents of one entry of the field.
     pub dims: Vec<usize>,
     /// The positions one entry stands for (`hlse::context::Context::every`).
@@ -220,13 +232,15 @@ impl Part {
         self.dtype == DType::F8E4M3
     }
 
-    /// The ranges of the model's axes the part holds in a page of `positions` positions; `None`
-    /// for a field the model states no split of.
-    pub fn described(&self, positions: u32) -> Option<PagePart> {
+    /// The part of one layer's page of `positions` positions in the copy manifest's vocabulary,
+    /// from its offset in the page, its logical tensors named under `tensor` ([`describe`]);
+    /// `None` for a field whose element type has no whole-byte width, or one stored in E4M3 split
+    /// into several slices.
+    pub fn described(&self, positions: u32, tensor: &str) -> Option<pages::Part> {
         let entries = self.entries(positions) as u64;
-        described(&self.dims, self.dtype, entries, self.shard.as_ref()?).map(|part| PagePart {
+        let stored = (self.dtype, self.declared, self.scaled());
+        describe(&self.dims, stored, entries, self.shard.as_ref(), tensor).map(|part| pages::Part {
             offset: self.offset,
-            scaled: self.scaled(),
             ..part
         })
     }
@@ -279,10 +293,18 @@ pub struct StatePage {
 }
 
 impl StatePage {
-    /// The ranges of the model's axes the page holds, one state from its first byte; `None` for
-    /// a field the model states no split of.
-    pub fn described(&self) -> Option<PagePart> {
-        described(&self.field.dims, self.field.dtype, 1, self.shard.as_ref()?)
+    /// The page in the copy manifest's vocabulary, one state from its first byte, its logical
+    /// tensors named under `tensor` ([`describe`]); `None` for a field whose element type has no
+    /// whole-byte width.
+    pub fn described(&self, tensor: &str) -> Option<pages::Part> {
+        let dtype = self.field.dtype;
+        describe(
+            &self.field.dims,
+            (dtype, dtype, false),
+            1,
+            self.shard.as_ref(),
+            tensor,
+        )
     }
 }
 
@@ -573,51 +595,61 @@ impl CacheLayout {
             })
     }
 
-    /// Per class whose every field the model splits over the tensor-parallel group, the ranges
-    /// of the model's axes each page of a block holds, in the order [`Class::pages`] states the
-    /// pages (`storage::protocol::UnitLayout::arena`). A class of a field the model states no
-    /// split of is left out: its pages move only between replicas of one layout.
-    pub fn arena(&self) -> Vec<ArenaClass> {
+    /// Per class, its block in the copy manifest's vocabulary (`storage::protocol::UnitLayout::paged`): one page, the block, whose
+    /// parts are each layer's fields at their place in it (an appended class's layer by layer,
+    /// each layer's fields in order; an overwritten class's pages in the order [`Class::offsets`]
+    /// states them), with no scale plane stated yet (the arena states where its scales lie). A
+    /// part's logical tensors are named by the context, the layer, the field and the slice, alike
+    /// under every layout of the model, a field the model states no split of being the rank's own
+    /// ([`describe`]). A class of a field no part describes (an element type of no whole-byte
+    /// width, an E4M3 field of several slices) is left out: no handoff moves its blocks.
+    pub fn paged(&self) -> Vec<ArenaClass> {
         self.classes
             .iter()
             .enumerate()
             .filter_map(|(class, layout)| {
-                // One page, the block: each layer's parts at their place in it.
-                let page = match layout {
+                let (positions, page) = match layout {
                     Class::Appended(appended) => {
                         let mut parts = Vec::new();
                         for layer in 0..appended.layers {
                             for part in &appended.parts {
-                                let mut described = part.described(self.positions)?;
+                                let tensor = format!("{}/{layer}/{}", appended.name, part.name);
+                                let mut described = part.described(self.positions, &tensor)?;
                                 described.offset += appended.layer_offset(layer);
                                 parts.push(described);
                             }
                         }
-                        ArenaPage {
+                        let page = ArenaPage {
                             bytes: appended.block_bytes(),
                             parts,
-                        }
+                        };
+                        (u64::from(self.positions), page)
                     }
                     Class::Overwritten(overwritten) => {
-                        let parts = overwritten
-                            .pages()
-                            .zip(&overwritten.offsets)
-                            .map(|(page, &offset)| {
-                                let mut described = page.described()?;
-                                described.offset += offset;
-                                Some(described)
-                            })
-                            .collect::<Option<Vec<_>>>()?;
-                        ArenaPage {
+                        // `offsets` follows `pages()`: layer by layer, each layer's fields in order.
+                        let mut offsets = overwritten.offsets.iter();
+                        let mut parts = Vec::new();
+                        for (layer, fields) in overwritten.layers.iter().enumerate() {
+                            for page in fields {
+                                let tensor =
+                                    format!("{}/{layer}/{}", overwritten.name, page.field.name);
+                                let mut described = page.described(&tensor)?;
+                                described.offset += offsets.next()?;
+                                parts.push(described);
+                            }
+                        }
+                        let page = ArenaPage {
                             bytes: overwritten.bytes,
                             parts,
-                        }
+                        };
+                        (0, page)
                     }
                 };
-                let pages = vec![page];
                 Some(ArenaClass {
                     class: u8::try_from(class).ok()?,
-                    pages,
+                    positions,
+                    pages: vec![page],
+                    scales: Vec::new(),
                 })
             })
             .collect()
@@ -797,34 +829,149 @@ fn policy(context: &ContextLayout) -> ContextPolicy {
     policy.after(context.after)
 }
 
-/// The rows `entries` entries of a field of `dims` in `dtype` take when split as `shard` states,
-/// from byte 0 of their part, unscaled: an entry's dimensions before the split one times the
-/// entries, each row the shard's slices in order, an entry of a slice the extents after the split
-/// dimension. `None` for an element type of no whole-byte width or a shard of a dimension the
-/// field lacks.
-fn described(dims: &[usize], dtype: DType, entries: u64, shard: &Shard) -> Option<PagePart> {
-    let element = ops::abi::bytes(dtype)?;
+/// The DLPack name of `dtype`, as the copy manifest names element types.
+fn dlpack(dtype: DType) -> &'static str {
+    match dtype {
+        DType::BF16 => "bfloat16",
+        DType::F16 => "float16",
+        DType::F32 => "float32",
+        DType::F64 => "float64",
+        DType::F8E4M3 => pages::E4M3,
+        DType::U8 => "uint8",
+        DType::I8 => "int8",
+        DType::U32 => "uint32",
+        DType::I16 => "int16",
+        DType::I32 => "int32",
+        DType::I64 => "int64",
+        other => other.as_str(),
+    }
+}
+
+/// A part of `entries` entries of a field of `dims` from byte 0 of its page, split as `shard`
+/// states ([`described`]). A field the model states no split of is its rank's own
+/// (`pages::Part::local`): the rank holds the whole of an entry as it lays it out, which another
+/// rank of another group may not, so its logical tensors are named by the rank where a handoff
+/// states them, and it moves between layouts of other page sizes or element types of one group.
+/// A field of no dimension is one of a single element.
+fn describe(
+    dims: &[usize],
+    stored: (DType, DType, bool),
+    entries: u64,
+    shard: Option<&Shard>,
+    tensor: &str,
+) -> Option<pages::Part> {
+    if let Some(shard) = shard {
+        return described(dims, stored, entries, shard, tensor);
+    }
+    let dims = if dims.is_empty() { &[1][..] } else { dims };
+    let whole = Shard {
+        dim: 0,
+        slices: vec![Slice::whole(dims[0])],
+    };
+    described(dims, stored, entries, &whole, tensor).map(|part| pages::Part {
+        local: true,
+        ..part
+    })
+}
+
+/// A part of `entries` entries of a field of `dims`, split as `shard` states, from byte 0 of its
+/// page: `(stored, declared, scaled)` are the element type the arena stores it in, the one the
+/// model declared, and whether it is stored in E4M3 with a scale per page. Each slice of the split
+/// dimension is a logical tensor `{tensor}/{slice}` of the field's extents with the split
+/// dimension of the slice's, an entry holding the slices side by side along it; every other
+/// dimension is the whole of its axis on every rank (`hlse::context::Context::shard`). `None` for
+/// an element type of no whole-byte width, a shard of a dimension the field lacks, or an E4M3
+/// field of several slices, whose page scale would span tensors of their own.
+fn described(
+    dims: &[usize],
+    (stored, declared, scaled): (DType, DType, bool),
+    entries: u64,
+    shard: &Shard,
+    tensor: &str,
+) -> Option<pages::Part> {
+    let element = ops::abi::bytes(stored)?;
+    let dims: Vec<u64> = dims.iter().map(|&extent| extent as u64).collect();
     let (before, after) = (dims.get(..shard.dim)?, dims.get(shard.dim + 1..)?);
-    let rows = entries * before.iter().product::<usize>() as u64;
-    let element = element * after.iter().product::<usize>() as u64;
-    let ranges = shard
+    if scaled && shard.slices.len() != 1 {
+        return None;
+    }
+
+    // Elements of one row along the split dimension (every slice's), and of one index of it.
+    let inner: u64 = after.iter().product();
+    let row: u64 = shard
         .slices
         .iter()
-        .enumerate()
-        .map(|(axis, slice)| AxisRange {
-            axis: axis as u32,
-            extent: slice.extent as u64,
-            start: slice.start as u64,
-            count: slice.count as u64,
-            element,
-        })
-        .collect();
+        .map(|slice| slice.count as u64)
+        .sum::<u64>()
+        * inner;
+    let entry_bytes = before.iter().product::<u64>() * row * element;
+    let whole = |extent: u64| {
+        vec![Segment {
+            span: Span::range(0, extent),
+            local: 0,
+        }]
+    };
 
-    Some(PagePart {
+    let mut fields = Vec::with_capacity(shard.slices.len());
+    let mut within = 0;
+    for (index, slice) in shard.slices.iter().enumerate() {
+        let (extent, start, count) = (slice.extent as u64, slice.start as u64, slice.count as u64);
+        let mut entry = before.to_vec();
+        entry.push(extent);
+        entry.extend(after);
+
+        let mut held: Vec<Vec<Segment>> = before.iter().map(|&extent| whole(extent)).collect();
+        held.push(vec![Segment {
+            span: Span::range(start, count),
+            local: 0,
+        }]);
+        held.extend(after.iter().map(|&extent| whole(extent)));
+
+        // The local strides, in elements: the dimensions after the split one row-major, the split
+        // one by them, each dimension before it by the rows of every slice inside it.
+        let mut strides = vec![0; entry.len()];
+        let mut stride = 1;
+        for dim in (shard.dim + 1..entry.len()).rev() {
+            strides[dim] = stride;
+            stride *= entry[dim];
+        }
+        strides[shard.dim] = inner;
+        let mut stride = row;
+        for dim in (0..shard.dim).rev() {
+            strides[dim] = stride;
+            stride *= entry[dim];
+        }
+
+        // Only the split dimension is divided between ranks, one index at a time.
+        let units = (0..entry.len())
+            .map(|dim| u64::from(dim == shard.dim))
+            .collect();
+        // An E4M3 part's field states its canonical form: the values in the declared type.
+        let (dtype, field_element) = match scaled {
+            true => (declared, ops::abi::bytes(declared)?),
+            false => (stored, element),
+        };
+        fields.push(EntryField {
+            tensor: format!("{tensor}/{index}"),
+            dtype: dlpack(dtype).to_owned(),
+            element: field_element,
+            offset: within * element,
+            dims: (0..entry.len()).map(|dim| format!("dim{dim}")).collect(),
+            entry,
+            units,
+            held,
+            strides,
+        });
+        within += count * inner;
+    }
+
+    Some(pages::Part {
         offset: 0,
-        rows,
-        ranges,
-        scaled: false,
+        per_page: entries,
+        entry_bytes,
+        fields,
+        scaled,
+        local: false,
     })
 }
 
@@ -890,6 +1037,7 @@ fn appended(context: &ContextLayout, positions: u32, stored: DType) -> Result<Ap
         parts.push(Part {
             name: field.name.clone(),
             dtype,
+            declared: field.dtype,
             dims: field.dims.clone(),
             every,
             offset,
@@ -982,13 +1130,15 @@ mod tests {
         assert_eq!(appended.align, 1024);
     }
 
-    /// A field the model splits over the tensor-parallel group is described by the ranges of
-    /// the model's axes its rows hold: an attention plane's row is a position's slice of heads,
-    /// each a head's elements in the stored type (FP8 marked as scaled); a convolution window's
-    /// row is an input's three channel slices; a delta rule's matrices one row of the rank's
-    /// heads. A context of a field the model does not split describes no page.
+    /// A field the model splits over the tensor-parallel group is described in the copy
+    /// manifest's vocabulary, one page a block: an attention plane's part holds a block's
+    /// positions of one layer, each entry the rank's heads of a logical tensor of every head,
+    /// stored in E4M3 whose canonical form is the declared type; a convolution window's entry
+    /// holds three slices side by side, each the rank's channels of a logical tensor of its own; a
+    /// delta rule's matrices the rank's heads. A field the model does not split is its rank's own,
+    /// the whole of each entry as the rank holds it.
     #[test]
-    fn a_split_field_is_described_by_its_rows_and_ranges_of_the_model_s_axes() {
+    fn a_split_field_is_described_by_its_logical_tensors_and_their_slices() {
         use hlse::context::Slice;
 
         let slice = |extent, start, count| Slice {
@@ -996,21 +1146,13 @@ mod tests {
             start,
             count,
         };
-        let range = |axis, extent, start, count, element| AxisRange {
-            axis,
-            extent,
-            start,
-            count,
-            element,
-        };
-        let heads = slice(8, 2, 2);
         let shard = |dim, slices: &[Slice]| {
             Some(Shard {
                 dim,
                 slices: slices.to_vec(),
             })
         };
-        let attention = keys_values(2, 2, 64).shards(vec![shard(0, &[heads]); 2]);
+        let attention = keys_values(2, 2, 64).shards(vec![shard(0, &[slice(8, 2, 2)]); 2]);
         let recurrent = ContextLayout::overwritten(
             "gdn",
             0,
@@ -1033,55 +1175,87 @@ mod tests {
             ContextLayout::overwritten("ple", 0, vec![vec![field("conv", DType::BF16, &[3, 100])]]);
 
         let layout = CacheLayout::new(&[attention, recurrent, unsplit], 16, DType::F8E4M3).unwrap();
-        let arena = layout.arena();
-
+        let paged = layout.paged();
         assert_eq!(
-            arena.iter().map(|class| class.class).collect::<Vec<_>>(),
-            [0, 1]
+            paged
+                .iter()
+                .map(|class| (class.class, class.positions))
+                .collect::<Vec<_>>(),
+            [(0, 16), (1, 0), (2, 0)]
         );
-        // One block of two layers' pages of 4096 bytes, each sixteen positions of two E4M3 heads
-        // of 64 elements a plane.
-        let plane = |offset| PagePart {
-            offset,
-            rows: 16,
-            ranges: vec![range(0, 8, 2, 2, 64)],
-            scaled: true,
-        };
-        let page = ArenaPage {
-            bytes: 8192,
-            parts: vec![plane(0), plane(2048), plane(4096), plane(6144)],
-        };
-        assert_eq!(arena[0].pages, vec![page]);
+        assert!(
+            paged[..2]
+                .iter()
+                .all(|class| class.pages[0].parts.iter().all(|part| !part.local))
+        );
 
-        // One block of a layer's window then its matrices, layer after layer: the matrices of
-        // 128 KiB first in the block, then the windows of 768 bytes.
-        let window = |offset| PagePart {
-            offset,
-            rows: 3,
-            ranges: vec![
-                range(0, 40, 20, 20, 2),
-                range(1, 40, 20, 20, 2),
-                range(2, 120, 60, 60, 2),
-            ],
-            scaled: false,
+        // One block of two layers' pages of 4096 bytes, each sixteen positions of two E4M3 heads
+        // of 64 elements a plane: layer 1's keys from byte 4096 of the block.
+        let [block] = paged[0].pages.as_slice() else {
+            panic!("a block is one page");
         };
-        let matrices = |offset| PagePart {
-            offset,
-            rows: 1,
-            ranges: vec![range(0, 4, 2, 2, 128 * 128 * 4)],
-            scaled: false,
+        assert_eq!((block.bytes, block.parts.len()), (8192, 4));
+        let keys = &block.parts[2];
+        assert!(keys.scaled);
+        assert_eq!(
+            (keys.offset, keys.per_page, keys.entry_bytes),
+            (4096, 16, 128)
+        );
+        let [plane] = keys.fields.as_slice() else {
+            panic!("an E4M3 plane is one field");
         };
-        let block = ArenaPage {
-            bytes: 2 * 131_072 + 2 * 768,
-            parts: vec![
-                window(262_144),
-                matrices(0),
-                window(262_144 + 768),
-                matrices(131_072),
-            ],
+        assert_eq!(plane.tensor, "kv/1/keys/0");
+        assert_eq!((plane.dtype.as_str(), plane.element), ("bfloat16", 2));
+        assert_eq!(plane.entry, [8, 64]);
+        assert_eq!(plane.held[0][0].span, Span::range(2, 2));
+        assert_eq!(block.parts[3].offset, 6144);
+
+        // A layer's window then its matrices, layer after layer, at the places the block lays
+        // them: the matrices of 128 KiB first, then the windows of 768 bytes. A window's three
+        // slices lie side by side in each of its three rows of 100 channels.
+        let [block] = paged[1].pages.as_slice() else {
+            panic!("a block is one page");
         };
-        assert_eq!(arena[1].pages, vec![block]);
-        assert_eq!(arena[1].pages[0].parts[0].row_bytes(), 200);
+        let offsets: Vec<u64> = block.parts.iter().map(|part| part.offset).collect();
+        assert_eq!(offsets, [262_144, 0, 262_144 + 768, 131_072]);
+        let window = &block.parts[2];
+        assert_eq!((window.per_page, window.entry_bytes), (1, 600));
+        let slices: Vec<(&str, Vec<u64>, u64, Vec<u64>)> = window
+            .fields
+            .iter()
+            .map(|field| {
+                (
+                    field.tensor.as_str(),
+                    field.entry.clone(),
+                    field.offset,
+                    field.strides.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            slices,
+            [
+                ("gdn/1/conv/0", vec![3, 40], 0, vec![100, 1]),
+                ("gdn/1/conv/1", vec![3, 40], 40, vec![100, 1]),
+                ("gdn/1/conv/2", vec![3, 120], 80, vec![100, 1]),
+            ]
+        );
+        let matrices = &block.parts[3];
+        assert_eq!(matrices.entry_bytes, 2 * 128 * 128 * 4);
+        assert_eq!(matrices.fields[0].entry, [4, 128, 128]);
+
+        // The unsplit window: the rank's own, every channel of its three rows.
+        let [block] = paged[2].pages.as_slice() else {
+            panic!("a block is one page");
+        };
+        let [window] = block.parts.as_slice() else {
+            panic!("one layer's one field");
+        };
+        assert!(window.local);
+        assert_eq!((window.per_page, window.entry_bytes), (1, 600));
+        assert_eq!(window.fields[0].tensor, "ple/0/conv/0");
+        assert_eq!(window.fields[0].entry, [3, 100]);
+        assert_eq!(window.fields[0].held[0][0].span, Span::range(0, 3));
     }
 
     /// An overwritten context keeps one page per layer and field, each rounded to 256 bytes, in one

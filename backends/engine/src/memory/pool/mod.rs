@@ -14,7 +14,10 @@
 //!   indices with the blocks' writable bits, and the state table `[slots + 1, columns, fields]`
 //!   of the overwritten contexts' pages;
 //! - the **per-page state** of each appended context: a written flag per page index, and an F32
-//!   scale per page index of each field stored in E4M3;
+//!   scale per page index of each field stored in E4M3, the field's scale plane, which the rank
+//!   takes from its storage owner as it takes the arena (retained at the Storage Server with the
+//!   region's memory, so a handoff's copies reach it and every epoch that maps the region reads
+//!   its pages' scales);
 //! - the **attention workspace**, which the paged-attention kernel uses during a forward;
 //! - the **host tier** ([`host`]): the rank's parts of the host regions pages are copied through.
 //!
@@ -82,7 +85,7 @@ use self::host::HostTier;
 use self::host_pages::HostParts;
 pub use self::layout::{CacheLayout, Stored};
 pub use self::per_page::{KernelPageIndexCaps, PerPageStrategy, SCALE_REPLACE_FLAG, StepScales};
-use self::per_page::{PerPage, ScaleReducer};
+use self::per_page::{PerPage, ScaleReducer, Taken};
 use self::publisher::Publisher;
 pub use self::publisher::{PublishOp, PublishResult};
 pub(crate) use self::segments::PlaneSegment;
@@ -461,7 +464,21 @@ impl KvCacheMemory {
                 tables::STAGING_BYTES,
             )?,
         };
-        let per_page = per_page_states(&config.layout, arena.bytes(), Some((device, stream)))?;
+        // The scale planes are keyed as the region's memory is: by the epoch of its first
+        // segment, so every epoch that maps the region maps the same planes.
+        let region_epoch = config
+            .segments
+            .as_deref()
+            .and_then(<[PlaneSegment]>::first)
+            .map(|first| first.segment.epoch);
+        let taken = Taken {
+            device,
+            peers,
+            epoch: region_epoch,
+            owner,
+            stream,
+        };
+        let per_page = per_page_states(&config.layout, arena.bytes(), Some(&taken))?;
         let scale_reducer = if per_page
             .iter()
             .any(|state| state.is_compact() && state.has_scaled_parts())
@@ -1269,18 +1286,47 @@ impl KvCacheMemory {
         self.placement.as_ref()
     }
 
-    /// How the rank's part of the arena lays out the pages of its classes, as every place of it
-    /// states it (`storage::protocol::Request::Place`): the ranges of the model's axes each page
-    /// of a class the model splits over the tensor-parallel group holds, by which a handoff
-    /// reshards its pages between replicas of other layouts. `None` for an arena of no such
-    /// class, whose pages move only between replicas of one layout.
+    /// How the rank's part of the arena lays out the blocks of its classes, as every place of it
+    /// states it (`storage::protocol::Request::Place`): each class's block in the copy manifest's
+    /// vocabulary ([`CacheLayout::paged`]), with where each E4M3 part's scales lie, by which a
+    /// handoff copies a request's blocks between replicas of any two layouts. `None` for an arena
+    /// of no class it describes, whose blocks no handoff moves.
     pub(crate) fn unit_layout(&self) -> Option<::storage::protocol::UnitLayout> {
-        let arena = self.config.layout.arena();
-        (!arena.is_empty()).then(|| ::storage::protocol::UnitLayout {
-            columns: 1,
-            classes: Vec::new(),
-            arena,
-        })
+        let mut paged = self.config.layout.paged();
+        for class in &mut paged {
+            let Some((_, appended)) = self
+                .config
+                .layout
+                .appended()
+                .find(|(held, _)| *held == class.class)
+            else {
+                continue;
+            };
+            let Some(per_page) = self.per_page.iter().find(|held| held.class == class.class) else {
+                continue;
+            };
+            // A block's parts are each layer's fields in order (`CacheLayout::paged`): part
+            // `layer · fields + field` has field `field`'s scale of the layer's page, at the page's
+            // own index of the class's alignment.
+            let fields = appended.parts.len();
+            let mut scales = Vec::new();
+            for layer in 0..appended.layers as usize {
+                for (field, key) in per_page.scale_keys.iter().enumerate() {
+                    let Some((key, gpu)) = *key else {
+                        continue;
+                    };
+                    scales.push(::storage::protocol::ScalePlane {
+                        part: (layer * fields + field) as u32,
+                        key,
+                        location: ::storage::Location::Device { gpu },
+                        offset: appended.layer_offset(layer as u32),
+                        align: per_page.align,
+                    });
+                }
+            }
+            class.scales = scales;
+        }
+        (!paged.is_empty()).then_some(::storage::protocol::UnitLayout { paged })
     }
 
     /// Whether `region` is memory of the arena, as [`Self::set_regions`] stated it: the arena
@@ -1322,6 +1368,9 @@ impl KvCacheMemory {
         // The resets: a placed block of the region's memory, each page a kernel reads in it at
         // its place there.
         let mut resets = Vec::new();
+        // The pages an import's copies filled: their written flags are raised, as a batch's
+        // write raises them, since the import copied each page's content and its scale.
+        let mut raised = Vec::new();
         let mut cleared_rw: Vec<(u64, u64)> = Vec::new();
         let mut cleared_ro: Vec<(u64, u64)> = Vec::new();
         let mut cleared_pages: Vec<Page> = Vec::new();
@@ -1329,6 +1378,20 @@ impl KvCacheMemory {
         let trace_issues = platform::trace::wants("issue");
         let trace_places = platform::trace::wants("place");
         let track_trial = self.config.write_protection == WriteProtection::Trial;
+        for change in held.iter().filter(|change| change.imported) {
+            let Ok(per_page) = self.per_page(change.class) else {
+                continue;
+            };
+            let offsets = self.config.layout.classes[usize::from(change.class)].offsets();
+            for page in change.pages.iter().flatten() {
+                for offset in &offsets {
+                    raised.push((
+                        change.class,
+                        ((page.offset + offset) / per_page.align) as usize,
+                    ));
+                }
+            }
+        }
         for change in held.iter().filter(|change| change.reset) {
             let Ok(per_page) = self.per_page(change.class) else {
                 continue;
@@ -1395,6 +1458,10 @@ impl KvCacheMemory {
             for (class, first, count) in index_runs(resets) {
                 let per_page = self.per_page(class)?;
                 filled.join(per_page.reset_run(first, count, stream)?)?;
+            }
+            for (class, first, count) in index_runs(raised) {
+                let per_page = self.per_page(class)?;
+                filled.join(per_page.mark_written(first, count, stream)?)?;
             }
         }
         if trace_issues || track_trial {
@@ -2100,27 +2167,26 @@ fn index_runs(mut resets: Vec<(u8, usize)>) -> Vec<(u8, usize, usize)> {
     runs
 }
 
-/// The per-page state of `layout`'s appended classes over a single mutable view of `bytes`, on
-/// `device`, reset on its stream (flags zero, scales one), or meta tensors for an arena of no
-/// device.
+/// The per-page state of `layout`'s appended classes over a single mutable view of `bytes`:
+/// Storage Server-backed arenas retain each E4M3 part's scale plane (`arena.scale/{class}/{part}`)
+/// under the region's identity so every epoch mapping the region shares it and handoff copies
+/// reach it; process-local arenas use [`PerPage::new`], and meta arenas allocate no device memory.
 fn per_page_states(
     layout: &CacheLayout,
     bytes: u64,
-    device: Option<(DeviceId, &Stream)>,
+    taken: Option<&Taken<'_>>,
 ) -> Result<Vec<PerPage>> {
     let caps = KernelPageIndexCaps::builtin_default();
     layout
         .appended()
         .map(|(class, appended)| {
-            let mut_pages = (bytes / appended.align) as usize;
-            PerPage::new(
-                class,
-                appended,
-                layout.positions,
-                (0, mut_pages),
-                caps,
-                device,
-            )
+            let indices = (bytes / appended.align) as usize;
+            match taken {
+                Some(taken) => {
+                    PerPage::open_shared(class, appended, layout.positions, indices, caps, taken)
+                }
+                None => PerPage::new(class, appended, layout.positions, (0, indices), caps, None),
+            }
         })
         .collect()
 }
@@ -2224,6 +2290,7 @@ mod tests {
             .next()
             .unwrap();
         let change = |slot, offset| Change {
+            imported: false,
             slot,
             class,
             position: 0,
@@ -2319,6 +2386,7 @@ mod tests {
             position: 0,
             pages: Some(vec![block(1)]),
             reset: true,
+            imported: false,
             writable: true,
         };
         cache.apply(&[placed], Some(&stream)).unwrap();

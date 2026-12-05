@@ -293,6 +293,17 @@ struct Total {
 }
 
 impl Transfers {
+    /// What the connected Transfer Server measured and the task cost the server timed, which an
+    /// import's copy manifest plans by; a task of no timed cost counts nothing.
+    pub(super) fn calibration(&self) -> super::sessions::Calibration<'_> {
+        super::sessions::Calibration {
+            links: &self.links,
+            ends: &self.ends,
+            reads: &self.reads,
+            task_ns: self.task_ns.unwrap_or(0),
+        }
+    }
+
     pub(super) fn new(process: Process) -> Self {
         // The host's context figures, from the calibration every Transfer Server of this
         // supervisor is launched with; none for a server that launches no Transfer Server,
