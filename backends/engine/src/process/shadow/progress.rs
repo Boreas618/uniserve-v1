@@ -16,18 +16,19 @@ use serde::{Deserialize, Serialize};
 
 type ProfilerResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// Every rank's [`Watch`], in rank order.
+/// Every rank's [`Watch`] of this process, in rank order.
 #[derive(Default)]
 pub(super) struct Progress {
     watches: Mutex<Vec<Arc<Watch>>>,
 }
 
 impl Progress {
-    /// The watch of the next rank the sandbox loads.
-    pub(super) fn watch(&self) -> Arc<Watch> {
+    /// The watch of the sandbox's rank `rank`, by its number in the deployment: a sandbox across
+    /// hosts reports every process's ranks under their own numbers.
+    pub(super) fn watch(&self, rank: usize) -> Arc<Watch> {
         let mut watches = service::lock(&self.watches);
         let watch = Arc::new(Watch {
-            rank: watches.len(),
+            rank,
             state: Mutex::new(State {
                 phase: "loaded",
                 since: Instant::now(),

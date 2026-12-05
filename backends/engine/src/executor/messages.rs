@@ -290,6 +290,12 @@ pub enum DataOperation {
         fractions: std::collections::BTreeMap<u32, f64>,
         lent: f64,
     },
+    /// Starts the member of the scheduler node's shadow sandbox `0.instance` on the peer's host,
+    /// after ending the one it held (`crate::process::shadow::ShadowMember::start`).
+    StartShadowMember(Box<crate::process::shadow::MemberStart>),
+    /// Ends the member of the scheduler node's shadow sandbox `instance` on the peer's host, when
+    /// the peer holds it (`crate::process::shadow::ShadowMember::end`).
+    EndShadowMember { instance: u64 },
     /// Runs an operation the daemon commands on every rank beside the batches. Responds to the
     /// peer's ranks' [`RankReports`].
     Rank(RankOperation),
@@ -390,7 +396,8 @@ pub(crate) struct AdapterReport {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OperatedReply {
     /// Acknowledgement for operations that return no payload (`SetFractions`, `SuspendGraphs`,
-    /// `RestoreGraphs`, `ReserveServing`, `ChargeProcess`, `LoadModules`, `Reclaim`).
+    /// `RestoreGraphs`, `ReserveServing`, `ChargeProcess`, `LoadModules`, `Reclaim`,
+    /// `StartShadowMember`, `EndShadowMember`).
     Unit,
     /// Boolean reply (`AwaitModules`).
     Bool(bool),

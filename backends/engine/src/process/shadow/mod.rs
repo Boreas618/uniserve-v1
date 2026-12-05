@@ -69,7 +69,9 @@
 //! `Stopped` ([`ShadowSandbox::close`]), and should the engine end first, its daemon's release of
 //! the engine's file removes them with the engine's own.
 
+mod group;
 mod judge;
+mod member;
 mod probes;
 mod progress;
 #[cfg(test)]
@@ -95,6 +97,7 @@ use crate::memory::client::StorageLaunch;
 
 pub(crate) use self::judge::Verdict;
 use self::judge::{OperatorCheck, ProbeMetrics};
+pub(crate) use self::member::ShadowMember;
 pub(crate) use self::worker::run_shadow_worker;
 
 /// How long the sandbox may take to start, and to compile and load a candidate's modules.
@@ -116,18 +119,71 @@ const STDERR_TAIL: usize = 64 * 1024;
 /// The largest frame of the sandbox's protocol.
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 
-/// What the engine hands the sandbox at its start, in a sealed file: the engine's launch, the
-/// Storage Server it maps the serving weights from, and the graph options the serving
-/// generation was made with.
+/// What the engine hands a process of the sandbox at its start, in a sealed file: the launch of
+/// the engine of its host, the Storage Server it maps the serving weights from, the graph options
+/// the serving generation was made with, and its role among the sandbox's processes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ShadowSpec {
     launch: EngineArgs,
     storage: StorageLaunch,
     serving: GraphOptions,
+    role: Role,
+}
+
+/// A process's role in its sandbox ([`group`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum Role {
+    /// Every rank of the engine lies on its host: the sandbox is this one process.
+    Alone,
+    /// The leader of sandbox `instance`, whose ranks span hosts: it holds the scheduler node's
+    /// ranks and speaks with the engine. It accepts its `members` on the listener at descriptor
+    /// `link`, and its ranks' rendezvous, reached at `rendezvous`, on the listener at descriptor
+    /// `ranks`; the engine bound both before any process of the sandbox started.
+    Leader {
+        instance: u64,
+        members: usize,
+        link: i32,
+        ranks: i32,
+        rendezvous: String,
+    },
+    /// The member of sandbox `instance` that holds a peer's ranks, from `first_rank` on: it
+    /// reaches its leader at `link` and its ranks' rendezvous at `rendezvous`.
+    Member {
+        instance: u64,
+        first_rank: u32,
+        link: String,
+        rendezvous: String,
+    },
+}
+
+/// What a peer's engine starts the member of a sandbox across hosts with
+/// ([`ShadowMember::start`]): the sandbox's instance, where its leader accepts members and where
+/// its ranks meet, and the graph options of the generation the sandbox computes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MemberStart {
+    pub instance: u64,
+    pub link: String,
+    pub rendezvous: String,
+    pub serving: Box<GraphOptions>,
+}
+
+/// What starts and ends the members of the scheduler node's sandbox on its peers' hosts: the
+/// engine relays each to every peer, whose engine starts or ends its member
+/// ([`ShadowMember`]).
+pub(crate) trait MemberHosts: Send + Sync {
+    /// Starts the member of sandbox `start.instance` on every peer's host.
+    ///
+    /// # Errors
+    ///
+    /// A peer that cannot be asked, or whose member does not start.
+    fn start_members(&self, start: &MemberStart) -> Result<()>;
+
+    /// Ends the member of sandbox `instance` on every peer's host, once its leader ended.
+    fn end_members(&self, instance: u64);
 }
 
 /// A request of the engine to its sandbox.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 enum ShadowRequest {
     /// The GPUs are the sandbox's: no request runs or waits on the engine, or, `forced`, an update
     /// needs the baseline. A baseline suite computes its next probe step and those after it: at
@@ -178,8 +234,12 @@ enum ShadowFrame {
     /// A request failed: `poisoned` when the sandbox's device context may be faulted, after
     /// which the sandbox ends and the engine starts another.
     Failed { reason: String, poisoned: bool },
-    /// Where every rank stands, in rank order: the answer to `ShadowRequest::Diagnose`.
-    Diagnosis(Vec<progress::Standing>),
+    /// Where every rank stands, in rank order, and the hosts of the sandbox's processes that did
+    /// not answer: the answer to `ShadowRequest::Diagnose`.
+    Diagnosis {
+        standings: Vec<progress::Standing>,
+        silent: Vec<String>,
+    },
 }
 
 /// What verifying a candidate found ([`ShadowSandbox::verify`]): how its probe logits compare
@@ -221,6 +281,9 @@ struct ChildState {
     /// The section of the engine's shared memory file the sandbox states its NCCL files in
     /// (`service::shared_memory::ChildSection`); `None` in an engine its daemon passed no file.
     section: Option<Arc<ChildSection>>,
+    /// For the leader of a sandbox across hosts, what ends its members and its instance: they
+    /// end once it was reaped.
+    members: Option<(Arc<dyn MemberHosts>, u64)>,
 }
 
 impl ChildState {
@@ -234,6 +297,8 @@ impl ChildState {
     /// Reaps the sandbox, which has ended or was killed, and removes the NCCL files it stated as
     /// its communicators formed: NCCL unlinks them only at a communicator's destroy, which a
     /// sandbox never reaches, as it ends at once whether it was shut down, failed or killed.
+    /// A leader's members end with it: each peer's engine kills and reaps its member and removes
+    /// its NCCL files likewise ([`ShadowMember::end`]).
     fn reaped(&mut self) {
         let _ = self.child.wait();
         if let Some(section) = &self.section {
@@ -245,6 +310,9 @@ impl ChildState {
                     "removed the NCCL shared memory the shadow sandbox left"
                 );
             }
+        }
+        if let Some((hosts, instance)) = self.members.take() {
+            hosts.end_members(instance);
         }
     }
 
@@ -259,9 +327,14 @@ impl ChildState {
         }
         let threads = thread_states(self.pid);
         let ranks = match self.standings() {
-            Ok(standings) => standings
+            Ok((standings, silent)) => standings
                 .iter()
                 .map(|standing| format!("\n  {standing}"))
+                .chain(
+                    silent
+                        .iter()
+                        .map(|host| format!("\n  the process on {host}: no answer")),
+                )
                 .collect::<String>(),
             Err(error) => format!("\n  no answer: {error:#}"),
         };
@@ -275,13 +348,13 @@ impl ChildState {
     /// # Errors
     ///
     /// A request that cannot be written, or no answer within [`REPLY_TIMEOUT`].
-    fn standings(&mut self) -> Result<Vec<progress::Standing>> {
+    fn standings(&mut self) -> Result<(Vec<progress::Standing>, Vec<String>)> {
         write_frame(&mut self.ipc, &ShadowRequest::Diagnose)?;
         let deadline = Instant::now() + REPLY_TIMEOUT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match read_frame_within(&mut self.ipc, left.max(Duration::from_millis(1)))? {
-                ShadowFrame::Diagnosis(standings) => return Ok(standings),
+                ShadowFrame::Diagnosis { standings, silent } => return Ok((standings, silent)),
                 late => tracing::info!(frame = ?late, "a late frame of the shadow sandbox"),
             }
         }
@@ -344,6 +417,13 @@ pub(crate) struct ShadowSandbox {
     resolved: Condvar,
     /// The engine's grant of the GPUs to a sandbox that computes its baseline.
     granting: Mutex<Granting>,
+    /// For an engine whose ranks span hosts, what starts and ends the members of each sandbox on
+    /// the peers' hosts ([`group`]); `None` when every rank lies on this host.
+    members: Option<Arc<dyn MemberHosts>>,
+    /// The instance number of the last sandbox started across hosts.
+    instances: std::sync::atomic::AtomicU64,
+    /// Why the last start of a sandbox failed, which an update that waited for it reports.
+    failed: Mutex<Option<String>>,
 }
 
 /// The engine's side of the grant ([`ShadowRequest::Grant`], [`ShadowRequest::Hold`]): the
@@ -404,35 +484,33 @@ impl Granting {
 
 impl ShadowSandbox {
     /// Whether an engine of `launch` runs a sandbox: one that computes on devices from a
-    /// checkpoint's weights, every rank of whose worker groups lies on this host. An engine of
-    /// ranks on several hosts verifies no generation in a sandbox.
+    /// checkpoint's weights. An engine whose ranks span hosts runs one across the same hosts
+    /// ([`group`]).
     pub(crate) fn supported(launch: &EngineArgs) -> bool {
-        if launch.devices.is_empty() || launch.engine_config.load.format == "dummy" {
-            return false;
-        }
-        let groups = &launch.engine_config.parallel.worker_groups;
-        !groups.is_empty()
-            && groups
-                .iter()
-                .all(|group| group.ranks.iter().all(|rank| rank.host == launch.host))
+        !launch.devices.is_empty()
+            && launch.engine_config.load.format != "dummy"
+            && !launch.engine_config.parallel.worker_groups.is_empty()
     }
 
     /// Starts the sandbox of an engine of `launch` on a thread of its own, over the Storage
     /// Server `storage`, computing the serving generation of graph options `serving`: the
     /// engine goes on meanwhile, and waits for the baseline where it must
     /// ([`Self::baseline_ready`]). `idle` states whether every scheduler of the engine holds no
-    /// request now; each change reaches [`Self::serving_idle`].
+    /// request now; each change reaches [`Self::serving_idle`]. An engine whose ranks span hosts
+    /// passes `members`, which starts each sandbox's members on the peers' hosts.
     pub(crate) fn spawn(
         launch: EngineArgs,
         storage: StorageLaunch,
         serving: GraphOptions,
         idle: bool,
+        members: Option<Arc<dyn MemberHosts>>,
     ) -> Arc<Self> {
         let sandbox = Arc::new(Self {
             spec: Mutex::new(ShadowSpec {
                 launch,
                 storage,
                 serving,
+                role: Role::Alone,
             }),
             // `/proc/self/exe` is this process's image even when its file was replaced on disk.
             program: PathBuf::from("/proc/self/exe"),
@@ -445,6 +523,9 @@ impl ShadowSandbox {
                 idle,
                 ..Granting::default()
             }),
+            members,
+            instances: std::sync::atomic::AtomicU64::new(0),
+            failed: Mutex::new(None),
         });
         Self::start(Arc::clone(&sandbox));
         sandbox
@@ -504,6 +585,7 @@ impl ShadowSandbox {
                     Ok(child) => child,
                     Err(error) => {
                         tracing::warn!(error = %format!("{error:#}"), "the shadow sandbox did not start");
+                        sandbox.record_failure(&error);
                         let mut slot = service::lock(&sandbox.slot);
                         *slot = match *slot {
                             Slot::Closing | Slot::Closed => Slot::Closed,
@@ -576,6 +658,7 @@ impl ShadowSandbox {
                         error = %format!("{error:#}"),
                         "the shadow sandbox did not become ready"
                     );
+                    self.record_failure(&error);
                     child.kill_and_reap();
                     *slot = Slot::Empty;
                     self.changed.notify_all();
@@ -610,6 +693,7 @@ impl ShadowSandbox {
                     error = %format!("{error:#}"),
                     "the shadow sandbox did not become ready"
                 );
+                self.record_failure(&error);
                 child.kill_and_reap();
                 *slot = Slot::Empty;
             }
@@ -617,9 +701,88 @@ impl ShadowSandbox {
         self.changed.notify_all();
     }
 
-    /// Starts a sandbox of `spec` ([`spawn_child`]).
+    /// Keeps `error`, why a sandbox's start failed, for an update that waits for it.
+    fn record_failure(&self, error: &anyhow::Error) {
+        *service::lock(&self.failed) = Some(format!("{error:#}"));
+    }
+
+    /// Starts a sandbox of `spec` ([`spawn_child`]). Across hosts, the sandbox's leader is
+    /// started here with the two listeners its members and its ranks' rendezvous are reached at,
+    /// bound first at the scheduler node's address as the epoch's own rendezvous is, and every
+    /// peer is then asked to start its member, which reaches them ([`MemberHosts`]).
+    ///
+    /// # Errors
+    ///
+    /// A listener that cannot be bound, a leader that does not spawn, or a member that does not
+    /// start, after which the leader is killed.
     fn spawn_child(&self, spec: &ShadowSpec) -> Result<ChildState> {
-        spawn_child(spec, &self.program, self.section.as_ref())
+        let Some(hosts) = &self.members else {
+            let spec = ShadowSpec {
+                role: Role::Alone,
+                ..spec.clone()
+            };
+            return spawn_child(&spec, &self.program, self.section.as_ref(), &[]);
+        };
+        let world = spec
+            .launch
+            .world
+            .as_ref()
+            .context("a shadow sandbox across hosts serves an engine of no world")?;
+        // The scheduler node's address as its peers reach it: the host of the epoch's own
+        // rendezvous.
+        let (host, _) = world
+            .store
+            .rsplit_once(':')
+            .with_context(|| format!("the epoch's rendezvous {} names no host", world.store))?;
+        let bind = || {
+            std::net::TcpListener::bind((host.trim_start_matches('[').trim_end_matches(']'), 0))
+                .with_context(|| format!("binding a listener of the shadow sandbox at {host}"))
+        };
+        let endpoint = |listener: &std::net::TcpListener| -> Result<String> {
+            Ok(format!("{host}:{}", listener.local_addr()?.port()))
+        };
+        let (link, ranks) = (bind()?, bind()?);
+        let instance = self
+            .instances
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let start = MemberStart {
+            instance,
+            link: endpoint(&link)?,
+            rendezvous: endpoint(&ranks)?,
+            serving: Box::new(spec.serving.clone()),
+        };
+        let leader = ShadowSpec {
+            role: Role::Leader {
+                instance,
+                members: world.peers as usize,
+                link: link.as_raw_fd(),
+                ranks: ranks.as_raw_fd(),
+                rendezvous: start.rendezvous.clone(),
+            },
+            ..spec.clone()
+        };
+        let mut child = spawn_child(
+            &leader,
+            &self.program,
+            self.section.as_ref(),
+            &[link.as_raw_fd(), ranks.as_raw_fd()],
+        )?;
+        // The leader holds the listeners from here on.
+        drop((link, ranks));
+        child.members = Some((Arc::clone(hosts), instance));
+        if let Err(error) = hosts.start_members(&start) {
+            child.kill_and_reap();
+            return Err(error.context("starting the shadow sandbox's members on the peers' hosts"));
+        }
+        tracing::info!(
+            instance,
+            members = world.peers,
+            link = start.link,
+            rendezvous = start.rendezvous,
+            "the shadow sandbox spans hosts: its members start on the peers' hosts"
+        );
+        Ok(child)
     }
 
     /// Ends the sandbox and closes the handle, whatever state the sandbox is in and whoever
@@ -852,7 +1015,7 @@ impl ShadowSandbox {
     /// As [`Self::ready`]: a closed sandbox, one that does not start, or one whose baseline does
     /// not compute within [`COMPILE_TIMEOUT`]. The engine serves without it then, and the next
     /// update starts another.
-    pub(crate) fn baseline_ready(&self) -> Result<()> {
+    pub(crate) fn baseline_ready(self: &Arc<Self>) -> Result<()> {
         self.ready().map(drop)
     }
 
@@ -864,20 +1027,39 @@ impl ShadowSandbox {
     ///
     /// A closed sandbox, one that does not start, or one whose baseline the grant does not bring
     /// within [`COMPILE_TIMEOUT`], which is killed (its start's thread reaps it).
-    fn ready(&self) -> Result<std::sync::MutexGuard<'_, Slot>> {
+    fn ready(self: &Arc<Self>) -> Result<std::sync::MutexGuard<'_, Slot>> {
         self.force(true);
         let ready = self.baseline();
         self.force(false);
         ready
     }
 
-    /// The slot once a sandbox holds its baseline ([`Self::ready`]), the grant forced.
-    fn baseline(&self) -> Result<std::sync::MutexGuard<'_, Slot>> {
+    /// The slot once a sandbox holds its baseline ([`Self::ready`]), the grant forced: a sandbox
+    /// is started as at the engine's start when none runs ([`Self::start`]), and waited for.
+    fn baseline(self: &Arc<Self>) -> Result<std::sync::MutexGuard<'_, Slot>> {
         let mut slot = service::lock(&self.slot);
         let mut granted_at: Option<Instant> = None;
+        let mut started = false;
         loop {
             // The sandbox whose baseline is pending; `None` while a sandbox's setup runs.
             let pending = match *slot {
+                Slot::Empty if !started => {
+                    started = true;
+                    *service::lock(&self.failed) = None;
+                    drop(slot);
+                    Self::start(Arc::clone(self));
+                    slot = service::lock(&self.slot);
+                    continue;
+                }
+                Slot::Empty => {
+                    let failed = service::lock(&self.failed).clone();
+                    bail!(
+                        "the shadow sandbox did not start: {}",
+                        failed
+                            .as_deref()
+                            .unwrap_or("its start ended with no sandbox")
+                    );
+                }
                 Slot::Spawning { .. } => None,
                 Slot::Baseline { pid } => Some(pid),
                 _ => break,
@@ -913,39 +1095,8 @@ impl ShadowSandbox {
             };
         }
         match &*slot {
-            Slot::Closing | Slot::Closed => bail!("the shadow sandbox is closed"),
             Slot::Ready(_) => Ok(slot),
-            Slot::Empty | Slot::Spawning { .. } | Slot::Baseline { .. } => {
-                let spec = service::lock(&self.spec).clone();
-                let mut child = self
-                    .spawn_child(&spec)
-                    .context("starting the shadow sandbox")?;
-                // An update waits: the baseline computes at once, under the same bound.
-                let ready = wait_loaded(&mut child).and_then(|(init_ms, ranks)| {
-                    write_frame(&mut child.ipc, &ShadowRequest::Grant { forced: true })
-                        .context("granting the shadow sandbox's baseline")?;
-                    let (suite_ms, held_ms) = wait_baseline(&mut child, Some(COMPILE_TIMEOUT))?;
-                    Ok((init_ms, ranks, suite_ms, held_ms))
-                });
-                match ready {
-                    Ok((init_ms, ranks, suite_ms, held_ms)) => {
-                        tracing::info!(
-                            pid = child.pid,
-                            init_ms,
-                            ranks,
-                            suite_ms,
-                            held_ms,
-                            "the shadow sandbox is ready"
-                        );
-                        *slot = Slot::Ready(child);
-                        Ok(slot)
-                    }
-                    Err(error) => {
-                        child.kill_and_reap();
-                        Err(error)
-                    }
-                }
-            }
+            _ => bail!("the shadow sandbox is closed"),
         }
     }
 
@@ -1051,29 +1202,65 @@ fn wait_baseline(child: &mut ChildState, timeout: Option<Duration>) -> Result<(u
 }
 
 /// Starts the sandbox of `spec` as `PROGRAM engine --shadow-worker SPEC --shadow-ipc IPC
-/// --lifeline LIFELINE`, `program` being the engine's own image, as the leader of a process group
-/// of its own, so killing the group ends the compilers it started too. Its lifeline is a pipe
-/// whose write end this process keeps: the sandbox ends once this process does, however it ends.
-/// It states its NCCL files in `section` ([`ChildSection`]), which it inherits.
+/// --lifeline LIFELINE` ([`spawn_process`]), with its end of a socket pair with this process as
+/// IPC, and the descriptors `listeners` (a leader's, [`Role::Leader`]) inherited at the same
+/// numbers.
 fn spawn_child(
     spec: &ShadowSpec,
     program: &Path,
     section: Option<&Arc<ChildSection>>,
+    listeners: &[i32],
 ) -> Result<ChildState> {
+    let (ipc, theirs) = UnixStream::pair().context("making the sandbox's socket pair")?;
+    let process = spawn_process(spec, program, section, Some(theirs.as_raw_fd()), listeners)?;
+    drop(theirs);
+    Ok(ChildState {
+        child: process.child,
+        pid: process.pid,
+        ipc,
+        _lifeline: process.lifeline,
+        stderr: process.stderr,
+        section: section.cloned(),
+        members: None,
+    })
+}
+
+/// A process of the sandbox as [`spawn_process`] started it.
+struct Spawned {
+    child: Child,
+    pid: i32,
+    /// The write end of the process's lifeline: it ends once this process does, which closes it
+    /// whatever way this process ends.
+    lifeline: OwnedFd,
+    /// The end of its standard error, which a failure quotes.
+    stderr: Arc<Mutex<VecDeque<u8>>>,
+}
+
+/// Starts a process of the sandbox of `spec` as `PROGRAM engine --shadow-worker SPEC
+/// [--shadow-ipc IPC] --lifeline LIFELINE`, `program` being the engine's own image, as the leader
+/// of a process group of its own, so killing the group ends the compilers it started too. `ipc`
+/// is its end of its socket to the engine, which a member has none of, and `inherited` are
+/// further descriptors it inherits at the same numbers. Its lifeline is a pipe whose write end
+/// this process keeps: the sandbox ends once this process does, however it ends. It states its
+/// NCCL files in `section` ([`ChildSection`]), which it inherits.
+fn spawn_process(
+    spec: &ShadowSpec,
+    program: &Path,
+    section: Option<&Arc<ChildSection>>,
+    ipc: Option<i32>,
+    inherited: &[i32],
+) -> Result<Spawned> {
     let encoded = service::msgpack::encode(spec).context("encoding the sandbox's specification")?;
     let spec_file = sealed_file(&encoded).context("writing the sandbox's specification")?;
-    let (ipc, theirs) = UnixStream::pair().context("making the sandbox's socket pair")?;
 
     let service::Lifeline {
         read: lifeline_read,
         write: lifeline_write,
     } = service::Lifeline::new().context("making the sandbox's lifeline")?;
 
-    let inherited = [
-        spec_file.as_raw_fd(),
-        theirs.as_raw_fd(),
-        lifeline_read.as_raw_fd(),
-    ];
+    let mut kept = vec![spec_file.as_raw_fd(), lifeline_read.as_raw_fd()];
+    kept.extend(ipc);
+    kept.extend_from_slice(inherited);
     let mut command = Command::new(program);
     if let Some(section) = section {
         section.inherit(&mut command);
@@ -1081,11 +1268,13 @@ fn spawn_child(
     command
         .arg("engine")
         .arg("--shadow-worker")
-        .arg(inherited[0].to_string())
-        .arg("--shadow-ipc")
-        .arg(inherited[1].to_string())
+        .arg(spec_file.as_raw_fd().to_string());
+    if let Some(ipc) = ipc {
+        command.arg("--shadow-ipc").arg(ipc.to_string());
+    }
+    command
         .arg("--lifeline")
-        .arg(inherited[2].to_string())
+        .arg(lifeline_read.as_raw_fd().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -1095,7 +1284,7 @@ fn spawn_child(
             if libc::setpgid(0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            for descriptor in inherited {
+            for &descriptor in &kept {
                 let flags = libc::fcntl(descriptor, libc::F_GETFD);
                 if flags < 0
                     || libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0
@@ -1108,7 +1297,7 @@ fn spawn_child(
     }
     let mut child = command.spawn().context("spawning the shadow sandbox")?;
     let pid = i32::try_from(child.id()).unwrap_or(0);
-    drop((spec_file, theirs, lifeline_read));
+    drop((spec_file, lifeline_read));
 
     // The sandbox's standard error is kept, its tail quoted by a failure.
     let stderr = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL)));
@@ -1139,13 +1328,11 @@ fn spawn_child(
     }
 
     tracing::info!(pid, "started the shadow sandbox");
-    Ok(ChildState {
+    Ok(Spawned {
         child,
         pid,
-        ipc,
-        _lifeline: lifeline_write,
+        lifeline: lifeline_write,
         stderr,
-        section: section.cloned(),
     })
 }
 
@@ -1154,8 +1341,10 @@ fn sealed_file(bytes: &[u8]) -> Result<OwnedFd> {
     service::sealed_memfd(c"hlse-shadow-spec", bytes).context("creating sealed shadow spec")
 }
 
-/// Writes `value` as one frame: its length, four bytes little-endian, then its MessagePack.
-fn write_frame<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
+/// Writes `value` as one frame: its length, four bytes little-endian, then its MessagePack. The
+/// engine's socket to its sandbox and the links between a sandbox's processes
+/// ([`group`]) carry the same frames.
+fn write_frame<T: Serialize>(stream: &mut impl Write, value: &T) -> Result<()> {
     let payload = service::msgpack::encode(value).context("encoding a sandbox frame")?;
     let length = u32::try_from(payload.len()).context("a sandbox frame past 4 GiB")?;
     stream.write_all(&length.to_le_bytes())?;
@@ -1165,7 +1354,7 @@ fn write_frame<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
 }
 
 /// Reads one frame ([`write_frame`]).
-fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<T> {
+fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut impl Read) -> Result<T> {
     let mut header = [0_u8; 4];
     stream.read_exact(&mut header)?;
     let length = u32::from_le_bytes(header) as usize;

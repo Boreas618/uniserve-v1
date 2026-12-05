@@ -293,7 +293,7 @@ fn a_verification_reads_the_baselines_drafts_when_the_proposer_drafts_otherwise(
     // baseline's drafts, computes the baseline's logits, and only the drafts its proposer
     // chose otherwise are counted.
     assert_eq!(difference(&baseline, &candidate), 0.0);
-    let metrics = ProbeMetrics::of(&plan, &[Some(&baseline)], &[Some(candidate.clone())], 0.5);
+    let metrics = Tally::of(&plan, &[Some(&baseline)], &[Some(candidate.clone())], 0.5).metrics();
     assert_eq!(metrics.flips, 0);
     assert_eq!(metrics.js_max, 0.0);
     assert!(metrics.draft_mismatches > 0);
@@ -506,7 +506,7 @@ fn a_verification_that_commits_otherwise_at_a_near_tie_leaves_its_slot_out_of_th
             .all(|(kept, next)| kept != next)
     );
 
-    let metrics = ProbeMetrics::of(&plan, &[Some(&baseline)], &[Some(candidate.clone())], 0.5);
+    let metrics = Tally::of(&plan, &[Some(&baseline)], &[Some(candidate.clone())], 0.5).metrics();
     assert!(metrics.diverged_rows > 0);
     assert_eq!(metrics.flips, 1);
     assert_eq!(metrics.near_tie_pass, 1.0);
@@ -767,7 +767,7 @@ fn the_metrics_cover_every_row_and_count_flips_and_drafts() {
             step(0, vec![3.0, 0.0, 0.0], vec![0, 6, 9]),
         ],
     };
-    let metrics = ProbeMetrics::of(&plan, &[Some(&kept)], &[Some(next)], 0.5);
+    let metrics = Tally::of(&plan, &[Some(&kept)], &[Some(next)], 0.5).metrics();
 
     assert_eq!(metrics.rows, 2);
     assert_eq!(metrics.flips, 1);
@@ -786,13 +786,78 @@ fn the_metrics_cover_every_row_and_count_flips_and_drafts() {
             kept.steps[1].clone(),
         ],
     };
-    let metrics = ProbeMetrics::of(&plan, &[Some(&kept)], &[Some(broken)], 0.5);
+    let metrics = Tally::of(&plan, &[Some(&kept)], &[Some(broken)], 0.5).metrics();
     assert!(metrics.l_inf.is_nan());
     let short = SuiteOutputs {
         steps: vec![kept.steps[0].clone()],
     };
-    let metrics = ProbeMetrics::of(&plan, &[Some(&kept)], &[Some(short)], 0.5);
+    let metrics = Tally::of(&plan, &[Some(&kept)], &[Some(short)], 0.5).metrics();
     assert!(metrics.l_inf.is_nan());
+}
+
+/// A sandbox whose ranks span two hosts tallies each host's ranks in its own process: the merged
+/// tallies give the metrics one process holding every rank computes, the worst step included.
+#[test]
+fn tallies_of_the_hosts_merge_to_the_metrics_of_every_rank() {
+    let plan = ProbePlan::build(&shape(64, 1, 0), (16, &formula(8)));
+    let step = |chosen: u32, logits: Vec<f32>| StepOutputs {
+        rows: 1,
+        chosen: vec![chosen],
+        logits,
+        futures: vec![vec![chosen, 4]],
+        lengths: Vec::new(),
+    };
+    let kept = SuiteOutputs {
+        steps: vec![step(0, vec![2.0, 1.0, 0.0]), step(0, vec![3.0, 0.0, 0.0])],
+    };
+    // The first host's rank differs a little; the second host's rank differs more at the first
+    // step and chooses otherwise at the second; a third rank's logit is not a number.
+    let first = SuiteOutputs {
+        steps: vec![step(0, vec![2.0, 1.01, 0.0]), step(0, vec![3.0, 0.06, 0.0])],
+    };
+    let second = SuiteOutputs {
+        steps: vec![step(0, vec![2.0, 1.12, 0.0]), step(1, vec![1.0, 3.0, 0.0])],
+    };
+    let third = SuiteOutputs {
+        steps: vec![
+            step(0, vec![2.0, f32::NAN, 0.0]),
+            step(0, vec![3.0, 0.0, 0.0]),
+        ],
+    };
+    let kept = [Some(&kept), Some(&kept), Some(&kept)];
+
+    let ranks = [Some(first.clone()), Some(second.clone())];
+    let whole = Tally::of(&plan, &kept[..2], &ranks, 0.5).metrics();
+    let mut merged = Tally::of(&plan, &kept[..1], &ranks[..1], 0.5);
+    merged.merge(Tally::of(&plan, &kept[1..2], &ranks[1..], 0.5));
+    assert_eq!(merged.metrics(), whole);
+    assert_eq!(whole.rows, 4);
+    assert_eq!(whole.flips, 1);
+    assert_eq!(whole.worst_step.as_ref().unwrap().0, 1);
+
+    // A difference that is not a number on a later host is the worst step, and the first one.
+    let outputs = [Some(first), Some(second), Some(third)];
+    let whole = Tally::of(&plan, &kept, &outputs, 0.5).metrics();
+    let mut merged = Tally::of(&plan, &kept[..1], &outputs[..1], 0.5);
+    merged.merge(Tally::of(&plan, &kept[1..], &outputs[1..], 0.5));
+    let merged = merged.metrics();
+    assert!(merged.l_inf.is_nan() && whole.l_inf.is_nan());
+    let (index, label, difference) = merged.worst_step.clone().unwrap();
+    assert!(difference.is_nan());
+    assert_eq!(index, 0);
+    assert_eq!(
+        Some((index, label)),
+        whole.worst_step.map(|(index, label, _)| (index, label))
+    );
+    assert_eq!(
+        (
+            merged.rows,
+            merged.flips,
+            merged.js_max,
+            merged.top1_dlogp_p95
+        ),
+        (whole.rows, whole.flips, whole.js_max, whole.top1_dlogp_p95)
+    );
 }
 
 #[test]
@@ -976,6 +1041,7 @@ fn sandbox(slot: Slot, program: PathBuf, section: Option<ChildSection>) -> Arc<S
             launch,
             storage,
             serving,
+            role: Role::Alone,
         }),
         program,
         section: section.map(Arc::new),
@@ -984,6 +1050,9 @@ fn sandbox(slot: Slot, program: PathBuf, section: Option<ChildSection>) -> Arc<S
         resolving: Mutex::new(None),
         resolved: Condvar::new(),
         granting: Mutex::default(),
+        members: None,
+        instances: std::sync::atomic::AtomicU64::new(0),
+        failed: Mutex::new(None),
     })
 }
 
@@ -999,6 +1068,7 @@ fn served_child(ipc: UnixStream) -> ChildState {
         _lifeline: OwnedFd::from(lifeline),
         stderr: Arc::default(),
         section: None,
+        members: None,
     }
 }
 
@@ -1551,7 +1621,10 @@ fn a_silent_sandbox_is_diagnosed_before_it_is_killed() {
                     write_frame(&mut sandbox_end, &ShadowFrame::Executing).unwrap();
                 }
                 Ok(ShadowRequest::Diagnose) => {
-                    let answer = ShadowFrame::Diagnosis(vec![stalled.clone()]);
+                    let answer = ShadowFrame::Diagnosis {
+                        standings: vec![stalled.clone()],
+                        silent: Vec::new(),
+                    };
                     write_frame(&mut sandbox_end, &answer).unwrap();
                 }
                 Ok(_) => {}
@@ -1610,4 +1683,283 @@ fn collect_rank_results_preserves_order_and_escalates_poisoned_failures() {
     .unwrap_err();
     assert!(poisoned.poisoned);
     assert_eq!(poisoned.reason, "rank 1 poisoned");
+}
+
+/// A member of a sandbox across hosts, connected to `leader`'s listener at `endpoint` as the
+/// member of sandbox `instance` on host `peer` whose first rank is 4, with its grant led by the
+/// leader; its losses are recorded in `lost` rather than ending the test's process.
+fn connect_member(
+    endpoint: &str,
+    instance: u64,
+    lost: &Arc<Mutex<Vec<String>>>,
+) -> (
+    group::Member,
+    std::sync::mpsc::Receiver<ShadowRequest>,
+    Arc<Grant>,
+) {
+    let grant = Arc::new(Grant::led());
+    let recorded = Arc::clone(lost);
+    let lost: group::Lost = Arc::new(move |reason| service::lock(&recorded).push(reason));
+    let (member, requests) = group::Member::connect(
+        endpoint,
+        (instance, 4, "peer"),
+        Instant::now() + Duration::from_secs(10),
+        (&grant, &Arc::default()),
+        &lost,
+    )
+    .unwrap();
+    (member, requests, grant)
+}
+
+/// The leader of sandbox 7 on `listener`, with one member, its losses recorded in `lost`.
+fn accept_leader(
+    listener: &std::net::TcpListener,
+    lost: &Arc<Mutex<Vec<String>>>,
+) -> Arc<group::Leader> {
+    let recorded = Arc::clone(lost);
+    let lost: group::Lost = Arc::new(move |reason| service::lock(&recorded).push(reason));
+    Arc::new(
+        group::Leader::accept(
+            listener,
+            (1, 7),
+            Instant::now() + Duration::from_secs(10),
+            &lost,
+        )
+        .unwrap(),
+    )
+}
+
+/// The processes of a sandbox across hosts act as one: every process returns the decision the
+/// leader took from every process's part, a member takes the engine's requests the leader
+/// relays in order, and a member's baseline passes a probe point only once the leader's ranks
+/// passed it, so a held leader holds the member before the same step and both compute the same
+/// suite.
+#[test]
+fn the_processes_of_a_sandbox_across_hosts_act_on_the_leaders_decisions() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let lost = Arc::new(Mutex::new(Vec::new()));
+
+    let (member, requests, member_grant) = connect_member(&endpoint, 7, &lost);
+    let leader = accept_leader(&listener, &lost);
+    let member = group::Peers::Member(member);
+    let leading = group::Peers::Leader(Arc::clone(&leader));
+
+    // Every process states its loaded ranks; each returns the sum over the sandbox.
+    let stated = std::thread::spawn(move || {
+        let decided = member.agree(4_usize, |parts| parts.into_iter().sum::<usize>());
+        (member, decided.unwrap())
+    });
+    let decided = leading
+        .agree(4_usize, |parts| parts.into_iter().sum::<usize>())
+        .unwrap();
+    let (member, member_decided) = stated.join().unwrap();
+    assert_eq!((decided, member_decided), (8, 8));
+
+    leader
+        .relay(ShadowRequest::Discard { generation: 9 })
+        .unwrap();
+    leader
+        .relay(ShadowRequest::Commit {
+            generation: 10,
+            options: testkit::serving::launch().engine_config.graph_options(),
+        })
+        .unwrap();
+    assert!(matches!(
+        requests.recv_timeout(Duration::from_secs(5)),
+        Ok(ShadowRequest::Discard { generation: 9 })
+    ));
+    assert!(matches!(
+        requests.recv_timeout(Duration::from_secs(5)),
+        Ok(ShadowRequest::Commit { generation: 10, .. })
+    ));
+
+    // The member's baseline waits for the leader's passes.
+    let plan = Arc::new(ProbePlan::build(
+        &shape(64, 1, 0),
+        (16, &formula(ToySide::VOCABULARY as u32)),
+    ));
+    let following = {
+        let (grant, plan) = (Arc::clone(&member_grant), Arc::clone(&plan));
+        std::thread::spawn(move || {
+            grant.begin();
+            let mut side = Granted {
+                side: ToySide::new(0.0),
+                grant: &grant,
+            };
+            run_steps(&mut side, &plan, None).unwrap().unwrap()
+        })
+    };
+    std::thread::sleep(QUIET);
+    assert!(
+        !following.is_finished(),
+        "a member computed a probe step its leader had not passed"
+    );
+    let leader_grant = Arc::new(Grant::new(Duration::ZERO));
+    let announced = Arc::clone(&leader);
+    leader_grant.announce_to(Arc::new(move |suite, point| announced.pass(suite, point)));
+    leader_grant.begin();
+    leader_grant.set(true, true);
+    let led = run_steps(
+        &mut Granted {
+            side: ToySide::new(0.0),
+            grant: &leader_grant,
+        },
+        &plan,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let followed = following.join().unwrap();
+    assert_eq!(difference(&led, &followed), 0.0);
+    assert_eq!(led.steps.len(), followed.steps.len());
+
+    // A member that fails outside an agreement is the leader's loss, by host.
+    let group::Peers::Member(member) = member else {
+        unreachable!()
+    };
+    member.failed("its device faulted");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while service::lock(&lost).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let lost = service::lock(&lost).clone();
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert!(
+        lost[0].contains("host peer") && lost[0].contains("its device faulted"),
+        "{lost:?}"
+    );
+}
+
+/// A process of an ended sandbox that reaches the leader of a later one is closed, and the
+/// leader goes on waiting for its own member.
+#[test]
+fn a_member_of_an_ended_sandbox_is_refused_by_a_later_leader() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let lost = Arc::new(Mutex::new(Vec::new()));
+
+    let (_ended, ended_requests, _) = connect_member(&endpoint, 6, &lost);
+    let (_member, requests, _) = connect_member(&endpoint, 7, &lost);
+    let leader = accept_leader(&listener, &lost);
+
+    leader
+        .relay(ShadowRequest::Discard { generation: 3 })
+        .unwrap();
+    assert!(matches!(
+        requests.recv_timeout(Duration::from_secs(5)),
+        Ok(ShadowRequest::Discard { generation: 3 })
+    ));
+    assert!(ended_requests.recv_timeout(QUIET).is_err());
+    // The refused process saw its link close.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while service::lock(&lost).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let lost = service::lock(&lost).clone();
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert!(lost[0].contains("leader ended"), "{lost:?}");
+}
+
+/// The peers' side of a sandbox across hosts as a test states it: each start of the sandbox's
+/// members is recorded and refused once `refusing`, and each end is recorded.
+#[derive(Default)]
+struct PeerHosts {
+    starts: Mutex<Vec<MemberStart>>,
+    ends: Mutex<Vec<u64>>,
+    /// The stand-in leader's marker, waited for before a start is refused.
+    marker: Mutex<Option<PathBuf>>,
+}
+
+impl MemberHosts for PeerHosts {
+    fn start_members(&self, start: &MemberStart) -> Result<()> {
+        service::lock(&self.starts).push(start.clone());
+        if let Some(marker) = service::lock(&self.marker).as_ref() {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !marker.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        anyhow::bail!("the peer's host is unreachable")
+    }
+
+    fn end_members(&self, instance: u64) {
+        service::lock(&self.ends).push(instance);
+    }
+}
+
+/// An update of an engine whose ranks span hosts waits for the sandbox across the hosts, and
+/// when its members do not start, the update is refused with why, never passed unverified; the
+/// leader that started is killed and reaped, and the members are told to end.
+#[test]
+fn an_update_whose_sandbox_across_hosts_does_not_start_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("leader");
+    let program = directory.path().join("sandbox");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\necho $$ > {marker}.part && mv {marker}.part {marker}\nexec sleep 600\n",
+            marker = marker.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let hosts = Arc::new(PeerHosts::default());
+    *service::lock(&hosts.marker) = Some(marker.clone());
+
+    let sandbox = sandbox(Slot::Empty, program, None);
+    let sandbox = {
+        let mut sandbox = Arc::into_inner(sandbox).unwrap();
+        sandbox.members = Some(Arc::clone(&hosts) as Arc<dyn MemberHosts>);
+        service::lock(&sandbox.spec).launch.world = Some(proto::config::World {
+            scheduler: 1,
+            channel: "127.0.0.1:1".into(),
+            store: "127.0.0.1:1".into(),
+            peers: 1,
+            inherited: None,
+        });
+        Arc::new(sandbox)
+    };
+    let options = service::lock(&sandbox.spec).serving.clone();
+
+    let refused = sandbox
+        .verify(
+            2,
+            (options.clone(), options),
+            (ShadowBounds::default(), MIN_FORWARD_TIMEOUT),
+        )
+        .unwrap_err();
+    let report = format!("{refused:#}");
+    assert!(
+        report.contains("did not start") && report.contains("the peer's host is unreachable"),
+        "{report}"
+    );
+
+    let starts = service::lock(&hosts.starts).clone();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].instance, 1);
+    assert!(starts[0].link.starts_with("127.0.0.1:"), "{:?}", starts[0]);
+    assert!(
+        starts[0].rendezvous.starts_with("127.0.0.1:"),
+        "{:?}",
+        starts[0]
+    );
+    assert_ne!(starts[0].link, starts[0].rendezvous);
+    assert_eq!(*service::lock(&hosts.ends), vec![1]);
+
+    // The leader was reaped: its id names no process, not even one that exited.
+    let pid: i32 = std::fs::read_to_string(&marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 checks for the process the test started and sends nothing.
+    let checked = unsafe { libc::kill(pid, 0) };
+    assert_eq!(checked, -1, "the leader is not reaped");
+    sandbox.close();
 }

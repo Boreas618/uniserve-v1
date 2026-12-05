@@ -39,6 +39,7 @@ use service::lock;
 use super::epoch::{self, PeerModules, ask, at_boundary, resume, stopped};
 use crate::memory::client::StorageClient;
 use crate::process::binding::WeightBinding;
+use crate::process::shadow::ShadowMember;
 use crate::scheduler::{Bounded, Message};
 use crate::worker::Worker;
 
@@ -503,14 +504,14 @@ fn read_spans(since: u64) -> Vec<service::span::Span> {
 /// options of a measured generation are resolved against.
 pub(crate) fn operator(
     (binding, workers): (Arc<WeightBinding>, Vec<Arc<Worker>>),
-    peer_modules: Arc<PeerModules>,
+    (peer_modules, shadow): (Arc<PeerModules>, Arc<ShadowMember>),
     tuning: Arc<ArcSwap<Tuning>>,
     config: proto::config::EngineConfig,
 ) -> Operate {
     Box::new(move |operation| {
         operate(
             (&binding, &workers, &config),
-            (&peer_modules, &*tuning),
+            (&peer_modules, &shadow, &*tuning),
             operation,
         )
         .map_err(|error| format!("{error:#}"))
@@ -529,7 +530,7 @@ fn operate(
         &[Arc<Worker>],
         &proto::config::EngineConfig,
     ),
-    (peer_modules, tuning): (&Arc<PeerModules>, &ArcSwap<Tuning>),
+    (peer_modules, shadow, tuning): (&Arc<PeerModules>, &ShadowMember, &ArcSwap<Tuning>),
     operation: DataOperation,
 ) -> Result<Vec<u8>> {
     use DataOperation as Operation;
@@ -565,6 +566,8 @@ fn operate(
         }
         Operation::LoadModules { generation } => encoded(&peer_modules.run_load(generation)?),
         Operation::Reclaim => encoded(&super::generation::reclaim_local(workers, binding)?),
+        Operation::StartShadowMember(start) => encoded(&shadow.start(&start)?),
+        Operation::EndShadowMember { instance } => encoded(&shadow.end(instance)),
         // A peer runs the operation on its own ranks alone: the scheduler node asks every peer.
         // The scheduler node's step values become this peer's snapshot, which its control
         // thread takes at its next turn (`MainProcess::retune`).

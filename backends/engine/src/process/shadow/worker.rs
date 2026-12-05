@@ -5,10 +5,11 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{Scope, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,7 @@ use crate::memory::pool::KvCacheMemory;
 use crate::memory::tables::BlockTables;
 use crate::memory::weights::WeightStore;
 use crate::package::PackageModel;
+use crate::parallel::Rendezvous;
 use crate::process::binding::Target;
 use crate::process::generation::same_modules;
 use crate::process::ranks::{
@@ -33,13 +35,14 @@ use crate::runner::Forward;
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::step::StepRunner;
 
-use super::judge::{OperatorCheck, ProbeMetrics, agreement, judge};
+use super::group::{Leader, Lost, Member, Peers};
+use super::judge::{OperatorCheck, ProbeMetrics, Tally, agreement, judge};
 use super::probes::{
     ProbePlan, ProbeShape, ProbeStep, ProbeText, StepOutputs, SuiteOutputs, probe_tables,
     tokenize_probe_passages,
 };
 use super::progress::{Progress, Watch};
-use super::{ShadowFrame, ShadowRequest, ShadowSpec, VerifyOutcome, read_frame, write_frame};
+use super::{Role, ShadowFrame, ShadowRequest, ShadowSpec, VerifyOutcome, read_frame, write_frame};
 
 /// What a rank's region holds beside a candidate's peak, so a candidate whose forwards allocate a
 /// little more computes in a region of the same size.
@@ -369,12 +372,73 @@ struct Staged {
     worst: Option<(usize, f64)>,
 }
 
+/// A candidate this process built ([`Session::build`]): its kernel sources, whether it keeps
+/// the serving model and modules, and each rank's candidate.
+struct Build {
+    sources: Arc<ops::compute::Sources>,
+    kernels_only: bool,
+    candidates: Vec<Candidate>,
+}
+
+/// One rank's per-operator comparison as an agreement states it: its calls, the largest
+/// difference among them and the function that differed most; or why it could not run.
+type RankCompared = std::result::Result<(usize, f64, Option<String>), String>;
+
+/// A process's part of the agreement on a candidate's build ([`Session::verify`]).
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Built {
+    /// Why the build failed on this process.
+    failure: Option<Stated>,
+    /// Whether the candidate keeps the serving model and modules, as this process read them.
+    kernels_only: bool,
+    /// Whether the candidate changes a function on any of the process's ranks.
+    changed: bool,
+    /// How many times the process's ranks opened a model for it.
+    opens: u64,
+}
+
+/// The decision on a candidate's build that every process built: whether it changes a function
+/// on any rank, and how many times every rank opened a model for it.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct Decided {
+    changed: bool,
+    opens: u64,
+}
+
+impl Built {
+    /// Decides from every process's part, in rank order: the failure that stands for theirs
+    /// ([`first_failure`]), a refusal when the processes read the candidate's modules otherwise,
+    /// else the build over every rank.
+    fn decide(parts: Vec<Self>) -> std::result::Result<Decided, Stated> {
+        if let Some(failure) = first_failure(parts.iter().map(|part| part.failure.clone())) {
+            return Err(failure);
+        }
+        if parts
+            .windows(2)
+            .any(|pair| pair[0].kernels_only != pair[1].kernels_only)
+        {
+            return Err((
+                "the sandbox's hosts read the candidate's modules otherwise".into(),
+                false,
+            ));
+        }
+        Ok(Decided {
+            changed: parts.iter().any(|part| part.changed),
+            opens: parts.iter().map(|part| part.opens).sum(),
+        })
+    }
+}
+
 /// Why a request of the engine failed in the sandbox: `poisoned` when the sandbox's device
-/// context may be faulted, and the sandbox ends.
+/// context may be faulted, and the sandbox ends; `agreed` when every process of a sandbox that
+/// spans hosts took the failure as the decision of an agreement ([`Peers::agree`]), so the
+/// leader reports it and the processes still act as one. Any other failure of a sandbox that
+/// spans hosts leaves its processes apart, and ends it.
 #[derive(Debug)]
 pub(super) struct Failure {
     pub(super) reason: String,
     pub(super) poisoned: bool,
+    pub(super) agreed: bool,
 }
 
 impl Failure {
@@ -382,6 +446,7 @@ impl Failure {
         Self {
             reason: reason.into(),
             poisoned: false,
+            agreed: false,
         }
     }
 
@@ -389,31 +454,41 @@ impl Failure {
         Self {
             reason: reason.into(),
             poisoned: true,
+            agreed: false,
         }
     }
 }
 
-/// The sandbox's process (`hlse engine --shadow-worker SPEC --shadow-ipc IPC`): reads its
-/// specification, sets up ([`Session::load`], then `Loaded`), computes its baseline under the
+/// A failure as an agreement states it: its reason and whether it is poisoned.
+type Stated = (String, bool);
+
+/// The failure that stands for `parts`, each process's in rank order, as
+/// [`collect_rank_results`] chooses among ranks: the first, unless a later one is poisoned and
+/// it is not.
+fn first_failure(parts: impl IntoIterator<Item = Option<Stated>>) -> Option<Stated> {
+    parts
+        .into_iter()
+        .flatten()
+        .reduce(|first, next| match (first.1, next.1) {
+            (false, true) => next,
+            _ => first,
+        })
+}
+
+/// The sandbox's process (`hlse engine --shadow-worker SPEC [--shadow-ipc IPC]`): reads its
+/// specification, meets the sandbox's other processes when its ranks span hosts
+/// ([`super::group`]), sets up ([`Session::load`], then `Loaded`), computes its baseline under the
 /// engine's grant ([`Session::compute_baseline`], then `Ready`) and serves the engine's requests
-/// until the engine shuts it down or is gone.
+/// until the engine shuts it down or is gone. A member, which has no socket to the engine (`ipc`
+/// is `None`), serves the requests its leader relays, and ends with its leader.
 ///
 /// # Errors
 ///
 /// A specification that cannot be read, a setup or a baseline that fails (reported to the engine
 /// first), or a frame that cannot be written.
-pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
-    // The socket is the engine's way to see this process end: no process this one starts (a
-    // compile job) inherits it, so it closes with this process.
-    // SAFETY: fcntl takes integers only; the descriptor is this process's.
-    unsafe { libc::fcntl(ipc, libc::F_SETFD, libc::FD_CLOEXEC) };
-    // SAFETY: the engine passed both descriptors for this process alone (`spawn_child`).
-    let (mut spec_file, ipc) = unsafe {
-        (
-            std::fs::File::from_raw_fd(spec),
-            UnixStream::from_raw_fd(ipc),
-        )
-    };
+pub(crate) fn run_shadow_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()> {
+    // SAFETY: the engine passed the descriptor for this process alone (`spawn_child`).
+    let mut spec_file = unsafe { std::fs::File::from_raw_fd(spec) };
     let mut encoded = Vec::new();
     spec_file
         .read_to_end(&mut encoded)
@@ -423,17 +498,112 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
         service::msgpack::decode(&encoded).context("decoding the sandbox's specification")?;
 
     let began = Instant::now();
-    let grant = Arc::new(Grant::new(QUIET_FLOOR));
     let progress = Arc::new(Progress::default());
-    let frames = Frames::new(ipc);
-    let requests = listen(&frames, &grant, &progress)?;
+    let join = spec.launch.engine_config.worker.join_timeout;
+    let (engine, peers) = match (&spec.role, ipc) {
+        (
+            Role::Member {
+                instance,
+                link,
+                first_rank,
+                ..
+            },
+            None,
+        ) => {
+            let grant = Arc::new(Grant::led());
+            let lost: Lost = Arc::new(|reason: String| {
+                tracing::info!(
+                    reason,
+                    "the shadow sandbox's leader is gone: this member ends"
+                );
+                let _ = std::io::stderr().flush();
+                // SAFETY: ends the process at once, as a sandbox always ends (`Shutdown`).
+                unsafe { libc::_exit(0) };
+            });
+            let (member, requests) = Member::connect(
+                link,
+                (*instance, *first_rank, &spec.launch.host),
+                Instant::now() + join,
+                (&grant, &progress),
+                &lost,
+            )?;
+            let engine = Engine {
+                frames: None,
+                grant,
+                requests,
+            };
+            (engine, Peers::Member(member))
+        }
+        (Role::Member { .. }, Some(_)) => bail!("a sandbox member speaks with its leader alone"),
+        (_, None) => bail!("the sandbox's leader is started with its socket to the engine"),
+        (role, Some(ipc)) => {
+            // The socket is the engine's way to see this process end: no process this one starts
+            // (a compile job) inherits it, so it closes with this process.
+            // SAFETY: fcntl takes integers only; the descriptor is this process's.
+            unsafe { libc::fcntl(ipc, libc::F_SETFD, libc::FD_CLOEXEC) };
+            // SAFETY: the engine passed the descriptor for this process alone (`spawn_child`).
+            let frames = Frames::new(unsafe { UnixStream::from_raw_fd(ipc) });
+            let grant = Arc::new(Grant::new(QUIET_FLOOR));
+            let leader: Arc<OnceLock<Arc<Leader>>> = Arc::default();
+            let requests = listen(&frames, &grant, &progress, &leader)?;
+            let peers = match role {
+                Role::Leader {
+                    instance,
+                    members,
+                    link,
+                    ..
+                } => {
+                    let lost: Lost = {
+                        let frames = frames.clone();
+                        Arc::new(move |reason: String| {
+                            let _ = frames.send(&ShadowFrame::Failed {
+                                reason,
+                                poisoned: true,
+                            });
+                            let _ = std::io::stderr().flush();
+                            // SAFETY: as a poisoned failure ends the sandbox at once.
+                            unsafe { libc::_exit(1) };
+                        })
+                    };
+                    // SAFETY: the engine bound the listener for this process and passed it at
+                    // this descriptor (`spawn_child`); nothing else in the process owns it.
+                    let listener = unsafe { TcpListener::from_raw_fd(*link) };
+                    let accepted = Leader::accept(
+                        &listener,
+                        (*members, *instance),
+                        Instant::now() + join,
+                        &lost,
+                    );
+                    let accepted = match accepted {
+                        Ok(accepted) => Arc::new(accepted),
+                        Err(error) => {
+                            let _ = frames.send(&ShadowFrame::Failed {
+                                reason: format!("{error:#}"),
+                                poisoned: true,
+                            });
+                            return Err(error);
+                        }
+                    };
+                    let announced = Arc::clone(&accepted);
+                    grant.announce_to(Arc::new(move |suite, point| announced.pass(suite, point)));
+                    let _ = leader.set(Arc::clone(&accepted));
+                    Peers::Leader(accepted)
+                }
+                _ => Peers::Alone,
+            };
+            let engine = Engine {
+                frames: Some(frames),
+                grant,
+                requests,
+            };
+            (engine, peers)
+        }
+    };
+
     let mut session = match Session::load(&spec, &progress) {
         Ok(session) => session,
         Err(error) => {
-            let _ = frames.send(&ShadowFrame::Failed {
-                reason: format!("{error:#}"),
-                poisoned: true,
-            });
+            engine.fail(&peers, &format!("{error:#}"));
             return Err(error);
         }
     };
@@ -442,74 +612,142 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
     // destroys a communicator: it ends at once, and its engine, or the engine's daemon, removes
     // what it stated once it was reaped (`ChildState::reaped`).
     crate::process::state_shared_memory();
-    frames.send(&ShadowFrame::Loaded {
+    let ranks = peers
+        .agree(session.ranks.len(), |parts| {
+            parts.into_iter().sum::<usize>()
+        })
+        .map_err(|failure| anyhow!(failure.reason))?;
+    engine.send(&ShadowFrame::Loaded {
         init_ms: began.elapsed().as_millis() as u64,
-        ranks: session.ranks.len(),
+        ranks,
     })?;
 
-    // The baseline computes its probe steps under the engine's grant.
-    match session.compute_baseline(&grant) {
-        Ok((suite, held)) => frames.send(&ShadowFrame::Ready {
-            suite_ms: suite.as_millis() as u64,
-            held_ms: held.as_millis() as u64,
-        })?,
+    // The baseline computes its probe steps under the engine's grant. A process whose suite
+    // fails leaves the others inside a collective, so its failure ends the sandbox.
+    match session.compute_baseline(&engine.grant) {
+        Ok((suite, held)) => {
+            peers
+                .agree((), drop)
+                .map_err(|failure| anyhow!(failure.reason))?;
+            engine.send(&ShadowFrame::Ready {
+                suite_ms: suite.as_millis() as u64,
+                held_ms: held.as_millis() as u64,
+            })?;
+        }
         Err(error) => {
-            let _ = frames.send(&ShadowFrame::Failed {
-                reason: format!("{error:#}"),
-                poisoned: true,
-            });
+            engine.fail(&peers, &format!("{error:#}"));
             return Err(error);
         }
     }
 
     loop {
-        let Ok(request) = requests.recv() else {
+        let Ok(request) = engine.requests.recv() else {
             // The engine closed its end: it ends, and the sandbox with it.
             return Ok(());
         };
-        let failed = match request {
+        // Every process serves the engine's requests in the same order.
+        if let Peers::Leader(leader) = &peers
+            && matches!(
+                request,
+                ShadowRequest::Verify { .. }
+                    | ShadowRequest::Commit { .. }
+                    | ShadowRequest::Discard { .. }
+            )
+            && let Err(error) = leader.relay(request.clone())
+        {
+            engine.fail(
+                &peers,
+                &format!("relaying a request to the sandbox's members: {error:#}"),
+            );
+            return Err(error);
+        }
+        let outcome = match request {
             // The reader applies the grant and answers a diagnosis itself (`listen`); a ready
             // sandbox needs no grant.
-            ShadowRequest::Grant { .. } | ShadowRequest::Hold | ShadowRequest::Diagnose => None,
+            ShadowRequest::Grant { .. } | ShadowRequest::Hold | ShadowRequest::Diagnose => continue,
             ShadowRequest::Verify {
                 generation,
                 stated,
                 serving,
                 bounds,
-            } => match session.verify(generation, (&stated, &serving), &bounds, &frames) {
-                Ok(outcome) => {
-                    frames.send(&ShadowFrame::Verified(Box::new(outcome)))?;
-                    None
-                }
-                Err(failure) => Some(failure),
-            },
-            ShadowRequest::Commit { generation, .. } => match session.commit(generation) {
-                Ok(()) => {
-                    frames.send(&ShadowFrame::Ack)?;
-                    None
-                }
-                Err(failure) => Some(failure),
-            },
-            ShadowRequest::Discard { generation } => match session.discard(generation) {
-                Ok(()) => {
-                    frames.send(&ShadowFrame::Ack)?;
-                    None
-                }
-                Err(failure) => Some(failure),
-            },
+            } => session
+                .verify(generation, (&stated, &serving), &bounds, (&peers, &engine))
+                .map(|outcome| ShadowFrame::Verified(Box::new(outcome))),
+            ShadowRequest::Commit { generation, .. } => session
+                .commit(generation, &peers)
+                .map(|()| ShadowFrame::Ack),
+            ShadowRequest::Discard { generation } => session
+                .discard(generation, &peers)
+                .map(|()| ShadowFrame::Ack),
             ShadowRequest::Shutdown => {
                 let _ = std::io::stderr().flush();
                 // SAFETY: ends the process at once: its device contexts and the read-only
-                // mappings go with it, with no destructor waiting on a device.
+                // mappings go with it, with no destructor waiting on a device. A member's
+                // link closes with it, which ends the member.
                 unsafe { libc::_exit(0) };
             }
         };
-        if let Some(Failure { reason, poisoned }) = failed {
-            let _ = frames.send(&ShadowFrame::Failed { reason, poisoned });
-            if poisoned {
-                let _ = std::io::stderr().flush();
-                // SAFETY: as above: a context that faulted serves nothing more.
-                unsafe { libc::_exit(1) };
+        match outcome {
+            Ok(frame) => engine.send(&frame)?,
+            // A failure every process agreed is the leader's to report: the processes still
+            // act as one, and a poisoned one ends the leader, whose link ends every member.
+            Err(failure) if failure.agreed && !peers.speaks() => {}
+            Err(failure) => {
+                let poisoned = failure.poisoned || (peers.spans_hosts() && !failure.agreed);
+                match peers.speaks() {
+                    true => {
+                        let _ = engine.send(&ShadowFrame::Failed {
+                            reason: failure.reason,
+                            poisoned,
+                        });
+                    }
+                    false => engine.fail(&peers, &failure.reason),
+                }
+                if poisoned {
+                    let _ = std::io::stderr().flush();
+                    // SAFETY: as above: a context that faulted serves nothing more, and
+                    // processes that no longer act as one compute no collective together.
+                    unsafe { libc::_exit(1) };
+                }
+            }
+        }
+    }
+}
+
+/// How a process of the sandbox reaches the engine: the leader, or a sandbox of one process,
+/// speaks with it over its socket; a member reaches it through its leader alone.
+struct Engine {
+    /// The socket to the engine; `None` on a member.
+    frames: Option<Frames>,
+    /// The engine's grant to the baseline suite: the engine's own, or on a member the leader's.
+    grant: Arc<Grant>,
+    /// The engine's requests, in order: from the socket, or on a member relayed by the leader.
+    requests: std::sync::mpsc::Receiver<ShadowRequest>,
+}
+
+impl Engine {
+    /// Writes `frame` to the engine; a member writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// A frame that cannot be encoded or written.
+    fn send(&self, frame: &ShadowFrame) -> Result<()> {
+        match &self.frames {
+            Some(frames) => frames.send(frame),
+            None => Ok(()),
+        }
+    }
+
+    /// Reports a failure that ends this process: to the engine as a poisoned one, or by a member
+    /// to its leader, which reports it.
+    fn fail(&self, peers: &Peers, reason: &str) {
+        match peers {
+            Peers::Member(member) => member.failed(reason),
+            Peers::Alone | Peers::Leader(_) => {
+                let _ = self.send(&ShadowFrame::Failed {
+                    reason: reason.to_owned(),
+                    poisoned: true,
+                });
             }
         }
     }
@@ -518,8 +756,9 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
 /// Reads the engine's requests from the socket `frames` writes to on a thread of its own, so a
 /// grant reaches a baseline suite while it computes and a diagnosis is answered while the ranks
 /// compute: `Grant` and `Hold` set `grant`, `Diagnose` is answered with where every rank stands
-/// (`progress`), and every other request is passed on in order. The engine's end of the socket
-/// closing ends `grant`, which ends a suite held at a probe step, and the channel.
+/// (`progress`, and each member's once the sandbox's `leader` holds its members), and every other
+/// request is passed on in order. The engine's end of the socket closing ends `grant`, which ends
+/// a suite held at a probe step, and the channel.
 ///
 /// # Errors
 ///
@@ -528,9 +767,15 @@ fn listen(
     frames: &Frames,
     grant: &Arc<Grant>,
     progress: &Arc<Progress>,
+    leader: &Arc<OnceLock<Arc<Leader>>>,
 ) -> Result<std::sync::mpsc::Receiver<ShadowRequest>> {
     let mut reader = frames.reader()?;
-    let (frames, grant, progress) = (frames.clone(), Arc::clone(grant), Arc::clone(progress));
+    let (frames, grant, progress, leader) = (
+        frames.clone(),
+        Arc::clone(grant),
+        Arc::clone(progress),
+        Arc::clone(leader),
+    );
     let (sender, requests) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("shadow-requests".to_owned())
@@ -540,7 +785,16 @@ fn listen(
                     Ok(ShadowRequest::Grant { forced }) => grant.set(true, forced),
                     Ok(ShadowRequest::Hold) => grant.set(false, false),
                     Ok(ShadowRequest::Diagnose) => {
-                        let report = ShadowFrame::Diagnosis(progress.report());
+                        let mut standings = progress.report();
+                        let silent = match leader.get() {
+                            Some(leader) => {
+                                let (members, silent) = leader.diagnose();
+                                standings.extend(members);
+                                silent
+                            }
+                            None => Vec::new(),
+                        };
+                        let report = ShadowFrame::Diagnosis { standings, silent };
                         if frames.send(&report).is_err() {
                             break;
                         }
@@ -576,7 +830,7 @@ impl Frames {
     ///
     /// A frame that cannot be encoded or written.
     fn send(&self, frame: &ShadowFrame) -> Result<()> {
-        write_frame(&mut service::lock(&self.0), frame)
+        write_frame(&mut *service::lock(&self.0), frame)
     }
 
     /// The socket's read side, for the reader thread alone.
@@ -633,10 +887,23 @@ pub(super) const QUIET_STEPS: u32 = 10;
 /// only under the grant, and every rank that reaches it later passes it whatever the grant is
 /// by then. A hold therefore stops every rank before the same step, never one rank inside a
 /// collective the others do not join.
+///
+/// In a sandbox whose ranks span several hosts ([`super::group`]) only the leader holds the
+/// engine's grant. When its first rank passes a point, the leader tells every member before the
+/// rank goes on ([`Grant::announce_to`]), and a member's grant ([`Grant::led`]) passes a point
+/// only once the leader's has passed it, so every process's ranks stop before the same step.
 pub(super) struct Grant {
     state: Mutex<GrantState>,
     changed: Condvar,
+    /// Whether the points are the leader's to pass: a member's grant.
+    led: bool,
+    /// What tells the members of a point the leader's ranks passed, of the suite then running.
+    announce: Mutex<Option<Announce>>,
 }
+
+/// What a leader's grant tells the members with ([`Grant::announce_to`]): the suite and the point
+/// its ranks passed.
+pub(super) type Announce = Arc<dyn Fn(u64, usize) + Send + Sync>;
 
 /// What [`Grant`] guards.
 struct GrantState {
@@ -646,9 +913,13 @@ struct GrantState {
     forced: bool,
     /// Whether the engine closed its socket: it ended, and no grant comes any more.
     ended: bool,
+    /// The number of the running suite: each [`Grant::begin`] counts one more.
+    suite: u64,
     /// The last point of the running suite the ranks were let compute: 0 its start, `i + 1` its
     /// step `i`.
     opened: Option<usize>,
+    /// On a member, the furthest point the leader passed, with its suite ([`Grant::lead`]).
+    passed: Option<(u64, usize)>,
     /// When the running suite stopped at a point, held.
     stopped: Option<Instant>,
     /// How long the running suite stood held.
@@ -669,19 +940,49 @@ impl GrantState {
 impl Grant {
     /// A held grant whose quiet period is at least `floor`.
     pub(super) fn new(floor: Duration) -> Self {
+        Self::of(floor, false)
+    }
+
+    /// A member's grant, which passes a point only once the leader's ranks passed it.
+    pub(super) fn led() -> Self {
+        Self::of(QUIET_FLOOR, true)
+    }
+
+    fn of(floor: Duration, led: bool) -> Self {
         Self {
             state: Mutex::new(GrantState {
                 granted_since: None,
                 forced: false,
                 ended: false,
+                suite: 0,
                 opened: None,
+                passed: None,
                 stopped: None,
                 held: Duration::ZERO,
                 longest: Duration::ZERO,
                 floor,
             }),
             changed: Condvar::new(),
+            led,
+            announce: Mutex::new(None),
         }
+    }
+
+    /// Tells `announce` each point the ranks pass from now on, with the suite it belongs to,
+    /// before the rank that passed it goes on: a leader's grant tells its members.
+    pub(super) fn announce_to(&self, announce: Announce) {
+        *service::lock(&self.announce) = Some(announce);
+    }
+
+    /// The leader's ranks passed `point` of suite `suite`: a member's ranks may pass it. A pass
+    /// of a suite this process has not begun yet is kept for it.
+    pub(super) fn lead(&self, suite: u64, point: usize) {
+        let mut state = service::lock(&self.state);
+        if state.passed.is_none_or(|passed| passed < (suite, point)) {
+            state.passed = Some((suite, point));
+        }
+        drop(state);
+        self.changed.notify_all();
     }
 
     /// The engine grants the GPUs (`granted`, an update's grant when `forced`) or holds them. A
@@ -706,6 +1007,7 @@ impl Grant {
     /// Begins a suite: none of its points is passed, and it stood held for no time.
     pub(super) fn begin(&self) {
         let mut state = service::lock(&self.state);
+        state.suite += 1;
         state.opened = None;
         state.stopped = None;
         state.held = Duration::ZERO;
@@ -722,8 +1024,9 @@ impl Grant {
         state.longest = state.longest.max(elapsed);
     }
 
-    /// Passes `point` of the running suite: at once when another rank passed it or an update
-    /// forced the grant, else once the engine has granted the GPUs for the quiet period.
+    /// Passes `point` of the running suite: at once when another rank passed it; on a member
+    /// once the leader passed it; else at once when an update forced the grant, or once the
+    /// engine has granted the GPUs for the quiet period.
     ///
     /// # Errors
     ///
@@ -734,28 +1037,38 @@ impl Grant {
             if state.opened.is_some_and(|opened| opened >= point) {
                 return Ok(());
             }
-            let left = match state.granted_since {
-                Some(_) if state.forced => Duration::ZERO,
-                Some(since) => state.quiet().saturating_sub(since.elapsed()),
-                None => Duration::MAX,
+            let left = match (self.led, state.granted_since) {
+                (true, _) => match state.passed {
+                    Some(passed) if passed >= (state.suite, point) => Duration::ZERO,
+                    _ => Duration::MAX,
+                },
+                (false, Some(_)) if state.forced => Duration::ZERO,
+                (false, Some(since)) => state.quiet().saturating_sub(since.elapsed()),
+                (false, None) => Duration::MAX,
             };
             if left.is_zero() {
                 if let Some(stopped) = state.stopped.take() {
                     state.held += stopped.elapsed();
                 }
                 state.opened = Some(point);
+                let suite = state.suite;
+                drop(state);
+                let announce = service::lock(&self.announce).clone();
+                if let Some(announce) = announce {
+                    announce(suite, point);
+                }
                 return Ok(());
             }
             if state.ended {
                 bail!("the engine ended while the shadow sandbox's baseline waited for the GPUs");
             }
             state.stopped.get_or_insert_with(Instant::now);
-            state = match state.granted_since {
-                None => self
+            state = match left {
+                Duration::MAX => self
                     .changed
                     .wait(state)
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
-                Some(_) => {
+                left => {
                     self.changed
                         .wait_timeout(state, left)
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -789,6 +1102,51 @@ impl<S: ProbeSide> ProbeSide for Granted<'_, S> {
 
     fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
         self.side.force(slot, futures)
+    }
+}
+
+/// Where the sandbox's ranks form their host group: within this process when the sandbox is one
+/// process, else at the rendezvous of the sandbox's own whose listener the engine bound for the
+/// leader (`Role::Leader`), as a group of the sandbox's instance, so a process of another
+/// sandbox of the same epoch is refused there ([`crate::parallel::Rendezvous::formation`]).
+///
+/// # Errors
+///
+/// A sandbox across hosts whose engine's launch states no world.
+fn meeting(spec: &ShadowSpec) -> Result<Meeting> {
+    let world = || {
+        spec.launch
+            .world
+            .as_ref()
+            .context("a shadow sandbox across hosts serves an engine of no world")
+    };
+    let rendezvous = |listener, endpoint: &str, instance| -> Result<Meeting> {
+        Ok(Meeting::World(Rendezvous {
+            listener,
+            endpoint: endpoint.to_owned(),
+            epoch: world()?.scheduler,
+            formation: instance,
+            timeout: spec.launch.engine_config.worker.join_timeout,
+        }))
+    };
+    match &spec.role {
+        Role::Alone => Ok(Meeting::Local),
+        Role::Leader {
+            instance,
+            ranks,
+            rendezvous: endpoint,
+            ..
+        } => {
+            // SAFETY: the engine bound the listener for this process and passed it at this
+            // descriptor (`spawn_child`); nothing else in the process owns it.
+            let listener = unsafe { TcpListener::from_raw_fd(*ranks) };
+            rendezvous(Some(listener), endpoint, *instance)
+        }
+        Role::Member {
+            instance,
+            rendezvous: endpoint,
+            ..
+        } => rendezvous(None, endpoint, *instance),
     }
 }
 
@@ -895,7 +1253,7 @@ impl Session {
                 kernels: resolve,
             },
             launch,
-            Meeting::Local,
+            meeting(spec)?,
         )?;
 
         // The probe suite decides the arena each rank opens: the blocks its slots hold.
@@ -918,6 +1276,7 @@ impl Session {
                 .model_runner
                 .device()
                 .context("a shadow rank serves no device")?;
+            let rank_number = rank.model_runner.rank() as usize;
             let store = rank.store.context("a shadow rank holds no weight store")?;
             let serving = rank.weights;
             let Loaded::Text(text) = rank.loaded;
@@ -943,7 +1302,7 @@ impl Session {
                 keys: rank.keys,
                 serving,
                 differences: false,
-                watch: progress.watch(),
+                watch: progress.watch(rank_number),
                 baseline: None,
             });
         }
@@ -980,16 +1339,134 @@ impl Session {
     /// strict bound, its changed functions are compared call by call on the step that differed
     /// most ([`Session::compare_operators`]). A refusal that is only marginal is judged once
     /// more on a clean re-run ([`super::judge::Judgement::marginal`]). The candidate is staged until it
-    /// commits or is discarded. `frames` tells the engine when the candidate's forwards begin.
+    /// commits or is discarded. `engine` is told when the candidate's forwards begin.
+    ///
+    /// In a sandbox across hosts every process builds the candidate on its own ranks and the
+    /// build, the metrics, the per-operator comparison and the probe rows' choices are agreed
+    /// over every process's ranks ([`Peers::agree`]), so each process judges alike.
     fn verify(
         &mut self,
         generation: u64,
         (stated, serving): (&GraphOptions, &GraphOptions),
         bounds: &ShadowBounds,
-        frames: &Frames,
+        (peers, engine): (&Peers, &Engine),
     ) -> std::result::Result<VerifyOutcome, Failure> {
-        self.discard_staged()?;
         let (stated, serving) = (&judged(stated), &judged(serving));
+        let built = self.build(generation, (stated, serving));
+
+        // The build is agreed before any collective: a process whose build failed leads every
+        // process to give its candidate back.
+        let local = match &built {
+            Ok(build) => Built {
+                failure: None,
+                kernels_only: build.kernels_only,
+                changed: build
+                    .candidates
+                    .iter()
+                    .any(|candidate| !candidate.changed.is_empty()),
+                opens: build
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.opens)
+                    .sum(),
+            },
+            Err(failure) => Built {
+                failure: Some((failure.reason.clone(), failure.poisoned)),
+                ..Built::default()
+            },
+        };
+        let decided = peers.agree(local, Built::decide)?;
+        let (build, decided) = match (built, decided) {
+            (Ok(build), Ok(decided)) => (build, decided),
+            (built, Err((reason, poisoned))) => {
+                if let Ok(build) = built {
+                    self.give_back(build.candidates)?;
+                }
+                return Err(Failure {
+                    reason,
+                    poisoned,
+                    agreed: true,
+                });
+            }
+            (Err(failure), Ok(_)) => return Err(failure),
+        };
+        let require_operator = build.kernels_only && decided.changed;
+
+        engine
+            .send(&ShadowFrame::Executing)
+            .map_err(|error| Failure::poisoned(format!("telling the engine: {error:#}")))?;
+        let began = Instant::now();
+        self.staged = Some(Staged {
+            generation,
+            sources: build.sources,
+            candidates: build.candidates,
+            outputs: Vec::new(),
+            worst: None,
+        });
+
+        let (mut metrics, mut operator) = self.compare_staged(bounds, peers)?;
+        let mut judgement = judge(&metrics, operator.as_ref(), bounds, require_operator);
+        let rechecked = judgement.marginal;
+        if rechecked {
+            tracing::info!(
+                generation,
+                verdict = ?judgement.verdict,
+                "the candidate was refused marginally: its probe suite runs once more"
+            );
+            (metrics, operator) = self.compare_staged(bounds, peers)?;
+            judgement = judge(&metrics, operator.as_ref(), bounds, require_operator);
+        }
+        let forward_ms = began.elapsed().as_millis() as u64;
+
+        // The probe rows' choices are the first suite's of the first rank that computes logits,
+        // on whichever host it lies.
+        let staged = self
+            .staged
+            .as_ref()
+            .map_or(&[][..], |staged| &staged.outputs[..]);
+        let local = (
+            staged
+                .iter()
+                .flatten()
+                .next()
+                .map(|suite| agreement(std::iter::once(suite))),
+            self.ranks
+                .iter()
+                .find_map(|rank| rank.baseline.as_ref())
+                .map(|suite| agreement(std::iter::once(suite))),
+        );
+        let ((chosen, candidates_top), (baseline_chosen, baseline_candidates)) =
+            peers.agree(local, |parts| {
+                let (candidate, baseline): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+                (
+                    candidate.into_iter().flatten().next().unwrap_or_default(),
+                    baseline.into_iter().flatten().next().unwrap_or_default(),
+                )
+            })?;
+        Ok(VerifyOutcome {
+            metrics,
+            operator,
+            verdict: judgement.verdict,
+            rechecked,
+            chosen,
+            candidates: candidates_top,
+            baseline_chosen,
+            baseline_candidates,
+            forward_ms,
+            opens: decided.opens,
+        })
+    }
+
+    /// The candidate `generation` of graph options `stated` on this process's ranks: whatever
+    /// was staged is dropped first, then the candidate replaces the serving modules compiled from
+    /// a changed source when it keeps the serving model and modules ([`Self::replaced`]), and is
+    /// opened over the serving weights otherwise ([`Self::remodeled`]).
+    fn build(
+        &mut self,
+        generation: u64,
+        (stated, serving): (&GraphOptions, &GraphOptions),
+    ) -> std::result::Result<Build, Failure> {
+        self.discard_staged()?;
         let sources = Arc::new(
             crate::modules::sources(&stated.builtins, stated.package.as_ref(), None)
                 .map_err(|error| Failure::clean(format!("reading the kernel sources: {error}")))?,
@@ -1002,65 +1479,40 @@ impl Session {
             true => self.replaced(generation, &sources)?,
             false => self.remodeled(generation, (&sources, stated))?,
         };
-        let require_operator = kernels_only
-            && candidates
-                .iter()
-                .any(|candidate| !candidate.changed.is_empty());
-        let opens = candidates.iter().map(|candidate| candidate.opens).sum();
-
-        frames
-            .send(&ShadowFrame::Executing)
-            .map_err(|error| Failure::poisoned(format!("telling the engine: {error:#}")))?;
-        let began = Instant::now();
-        self.staged = Some(Staged {
-            generation,
+        Ok(Build {
             sources,
+            kernels_only,
             candidates,
-            outputs: Vec::new(),
-            worst: None,
-        });
-
-        let (mut metrics, mut operator) = self.compare_staged(bounds)?;
-        let mut judgement = judge(&metrics, operator.as_ref(), bounds, require_operator);
-        let rechecked = judgement.marginal;
-        if rechecked {
-            tracing::info!(
-                generation,
-                verdict = ?judgement.verdict,
-                "the candidate was refused marginally: its probe suite runs once more"
-            );
-            (metrics, operator) = self.compare_staged(bounds)?;
-            judgement = judge(&metrics, operator.as_ref(), bounds, require_operator);
-        }
-        let forward_ms = began.elapsed().as_millis() as u64;
-
-        let staged = self
-            .staged
-            .as_ref()
-            .map_or(&[][..], |staged| &staged.outputs[..]);
-        let (chosen, candidates_top) = agreement(staged.iter().flatten());
-        let (baseline_chosen, baseline_candidates) =
-            agreement(self.ranks.iter().filter_map(|rank| rank.baseline.as_ref()));
-        Ok(VerifyOutcome {
-            metrics,
-            operator,
-            verdict: judgement.verdict,
-            rechecked,
-            chosen,
-            candidates: candidates_top,
-            baseline_chosen,
-            baseline_candidates,
-            forward_ms,
-            opens,
         })
     }
 
+    /// Gives back `candidates`, a candidate this process built that is not staged: the weights a
+    /// candidate of another model added, the tables its load wrote and the modules only it
+    /// loaded.
+    ///
+    /// # Errors
+    ///
+    /// A weight its load added that the store did not give back ([`forget_weights`]).
+    fn give_back(&self, candidates: Vec<Candidate>) -> std::result::Result<(), Failure> {
+        for (rank, candidate) in self.ranks.iter().zip(candidates) {
+            if let Some((.., order)) = candidate.replacement {
+                forget_weights(rank, weights_beside(&order, &rank.serving))?;
+            }
+            rank.store.abandon();
+            rank.store.release_tables();
+        }
+        self.release_unused();
+        Ok(())
+    }
+
     /// Runs the probe suite with the staged candidate on every rank, keeps its outputs, and
-    /// compares them with the baseline's; past the strict bound, also compares the candidate's
-    /// changed functions call by call on the step that differed most.
+    /// compares them with the baseline's over every rank of the sandbox; past the strict bound,
+    /// also compares the candidate's changed functions call by call on the step that differed
+    /// most.
     fn compare_staged(
         &mut self,
         bounds: &ShadowBounds,
+        peers: &Peers,
     ) -> std::result::Result<(ProbeMetrics, Option<OperatorCheck>), Failure> {
         let Some(mut staged) = self.staged.take() else {
             return Err(Failure::clean("no candidate is staged"));
@@ -1084,7 +1536,22 @@ impl Session {
             .iter()
             .map(|rank| rank.baseline.as_ref())
             .collect();
-        let metrics = ProbeMetrics::of(&self.plan, &baselines, &outputs, bounds.near_tie);
+        let tally = Tally::of(&self.plan, &baselines, &outputs, bounds.near_tie);
+        let agreed = peers.agree(tally, |parts| {
+            let mut parts = parts.into_iter();
+            let mut tally = parts.next().unwrap_or_default();
+            for later in parts {
+                tally.merge(later);
+            }
+            tally.metrics()
+        });
+        let metrics = match agreed {
+            Ok(metrics) => metrics,
+            Err(failure) => {
+                self.staged = Some(staged);
+                return Err(failure);
+            }
+        };
         staged.outputs = outputs;
         staged.worst = metrics
             .worst_step
@@ -1092,11 +1559,11 @@ impl Session {
             .map(|(index, _, difference)| (*index, *difference));
 
         let operator = match metrics.l_inf.is_finite() && metrics.l_inf <= bounds.strict_tolerance {
-            true => None,
-            false => self.compare_operators(&mut staged),
+            true => Ok(None),
+            false => self.compare_operators(&mut staged, peers),
         };
         self.staged = Some(staged);
-        Ok((metrics, operator))
+        Ok((metrics, operator?))
     }
 
     /// The candidate of the serving modules with the kernel sources `sources`, on every rank in
@@ -1250,16 +1717,32 @@ impl Session {
     /// the candidate's kernel, with its own model when it loaded another, and as the reference by
     /// the serving model's kernel at the call, else the base's (`Graphs::run_shadow_diagnostic`,
     /// `PackageModel::replaces`). `None` when no step was found or the candidate changes no
-    /// function; a comparison that cannot run states why.
-    fn compare_operators(&mut self, staged: &mut Staged) -> Option<OperatorCheck> {
-        let (step, _) = staged.worst?;
+    /// function on any rank; a comparison that cannot run states why. The changed functions,
+    /// whether every rank loaded its difference kernels and the comparison's outcome are agreed
+    /// over every process's ranks, so every rank of a sandbox across hosts runs the comparison's
+    /// collectives or none does.
+    ///
+    /// # Errors
+    ///
+    /// An agreement that fails ([`Peers::agree`]).
+    fn compare_operators(
+        &mut self,
+        staged: &mut Staged,
+        peers: &Peers,
+    ) -> std::result::Result<Option<OperatorCheck>, Failure> {
+        let Some((step, _)) = staged.worst else {
+            return Ok(None);
+        };
         let changed: BTreeSet<String> = staged
             .candidates
             .iter()
             .flat_map(|candidate| candidate.changed.iter().cloned())
             .collect();
+        let changed = peers.agree(changed, |parts| {
+            parts.into_iter().flatten().collect::<BTreeSet<String>>()
+        })?;
         if changed.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut check = OperatorCheck {
             step: self
@@ -1325,9 +1808,13 @@ impl Session {
                 })
                 .collect()
         });
-        if let Err(failure) = collect_rank_results(load_outcomes) {
-            check.refused = Some(failure.reason);
-            return Some(check);
+        let loaded = collect_rank_results(load_outcomes)
+            .err()
+            .map(|failure| failure.reason);
+        let refused = peers.agree(loaded, |parts| parts.into_iter().flatten().next())?;
+        if let Some(reason) = refused {
+            check.refused = Some(reason);
+            return Ok(Some(check));
         }
 
         let plan = &self.plan;
@@ -1354,26 +1841,40 @@ impl Session {
                 })
                 .collect()
         });
-
-        for result in results {
-            match result {
-                Ok(compared) => {
-                    check.calls += compared.calls;
-                    let largest = f64::from(compared.largest);
-                    let worse =
-                        largest.is_nan() || largest > check.largest || check.worst.is_none();
-                    if !check.largest.is_nan() && worse && compared.worst.is_some() {
-                        check.largest = largest;
-                        check.worst = compared.worst;
+        let local: Vec<RankCompared> = results
+            .into_iter()
+            .map(|result| {
+                result
+                    .map(|compared| (compared.calls, f64::from(compared.largest), compared.worst))
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .collect();
+        let (calls, largest, worst, refused) = peers.agree(local, |parts| {
+            let mut merged = OperatorCheck::default();
+            for result in parts.into_iter().flatten() {
+                match result {
+                    Ok((calls, largest, worst)) => {
+                        merged.calls += calls;
+                        let worse =
+                            largest.is_nan() || largest > merged.largest || merged.worst.is_none();
+                        if !merged.largest.is_nan() && worse && worst.is_some() {
+                            merged.largest = largest;
+                            merged.worst = worst;
+                        }
+                    }
+                    Err(reason) => {
+                        merged.refused = Some(reason);
+                        break;
                     }
                 }
-                Err(error) => {
-                    check.refused = Some(format!("{error:#}"));
-                    break;
-                }
             }
-        }
-        Some(check)
+            (merged.calls, merged.largest, merged.worst, merged.refused)
+        })?;
+        check.calls = calls;
+        check.largest = largest;
+        check.worst = worst;
+        check.refused = refused;
+        Ok(Some(check))
     }
 
     /// Makes the staged candidate `generation` the baseline. The candidate's comparison run
@@ -1382,11 +1883,15 @@ impl Session {
     /// the committed generation, free-running, to compute the baseline the next candidate is
     /// compared with.
     ///
+    /// Whether the suite runs once more is agreed over every process of a sandbox across hosts,
+    /// whose ranks run it together, and the commit ends once every process holds the committed
+    /// baseline.
+    ///
     /// # Errors
     ///
     /// The free-running suite failing, after which the sandbox holds no baseline it can trust:
     /// the failure is poisoned, and the engine starts another sandbox from the committed options.
-    fn commit(&mut self, generation: u64) -> std::result::Result<(), Failure> {
+    fn commit(&mut self, generation: u64, peers: &Peers) -> std::result::Result<(), Failure> {
         let Some(staged) = self.staged.take() else {
             return Ok(());
         };
@@ -1400,6 +1905,7 @@ impl Session {
             .map(|rank| rank.baseline.clone())
             .collect();
         let refresh = refreshes_baseline(&baselines, &staged.outputs);
+        let refresh = peers.agree(refresh, |parts| parts.into_iter().any(|refresh| refresh))?;
 
         ops::set_sources(staged.sources);
         for ((rank, candidate), outputs) in self
@@ -1449,15 +1955,16 @@ impl Session {
                  step: its baseline was computed again, free-running"
             );
         }
-        Ok(())
+        peers.agree((), drop)
     }
 
-    /// Drops the staged candidate `generation`.
+    /// Drops the staged candidate `generation`; the discard ends once every process of a
+    /// sandbox across hosts dropped it.
     ///
     /// # Errors
     ///
     /// A weight its load added that the store did not give back ([`forget_weights`]).
-    fn discard(&mut self, generation: u64) -> std::result::Result<(), Failure> {
+    fn discard(&mut self, generation: u64, peers: &Peers) -> std::result::Result<(), Failure> {
         if self
             .staged
             .as_ref()
@@ -1465,7 +1972,7 @@ impl Session {
         {
             self.discard_staged()?;
         }
-        Ok(())
+        peers.agree((), drop)
     }
 
     /// Drops whatever candidate is staged, the weights its load added, the tables its model

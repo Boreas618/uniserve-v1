@@ -67,7 +67,9 @@ impl ReplyKind {
             | DataOperation::ChargeProcess { .. }
             | DataOperation::InstantiateGraphs
             | DataOperation::LoadModules { .. }
-            | DataOperation::Reclaim => Self::Unit,
+            | DataOperation::Reclaim
+            | DataOperation::StartShadowMember(_)
+            | DataOperation::EndShadowMember { .. } => Self::Unit,
             DataOperation::AwaitModules { .. } => Self::Bool,
             DataOperation::CommitExperts { .. } => Self::WeightsUpdated,
             DataOperation::ServingOrder => Self::ServingOrder,
