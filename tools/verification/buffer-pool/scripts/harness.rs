@@ -189,7 +189,7 @@ impl Rig {
                     }
                     continue;
                 }
-                Output::Refused { .. } => continue,
+                Output::Refused { .. } | Output::Fixed { .. } => continue,
                 other => panic!("the rig's allocator carries out no {other:?}"),
             };
             Machine::take(&mut self.pool, input);

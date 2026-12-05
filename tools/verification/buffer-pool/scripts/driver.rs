@@ -687,7 +687,7 @@ impl Driver {
                     question.answer(offsets)
                 }
                 Output::Migrate(question) => question.answer(Vec::new()),
-                Output::Freed { .. } => continue,
+                Output::Freed { .. } | Output::Fixed { .. } => continue,
                 other => panic!("unexpected allocator output {other:?}"),
             };
             Machine::take(&mut self.pool, input);
