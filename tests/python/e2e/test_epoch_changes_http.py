@@ -611,9 +611,11 @@ def _counters(server: Server) -> dict[str, float]:
     """The prefix cache's counters of every epoch so far, in tokens: the
     tokens admissions looked up (``queries``, a request's prompt less its
     last token), the tokens of their hits (``hits``) and those of the hits
-    loaded from the host tier (``host_hits``).
+    loaded from the host tier (``host_hits``); and the imports of a moved
+    request's blocks that failed (``import_failures``), each a request that
+    could not continue where its predecessor left it.
     """  # noqa: D205
-    return {
+    counters = {
         name: admin.counter(server, f"hlse_prefix_cache_{counter}_total")
         for name, counter in (
             ("queries", "queried_tokens"),
@@ -621,6 +623,10 @@ def _counters(server: Server) -> dict[str, float]:
             ("host_hits", "host_hit_tokens"),
         )
     }
+    counters["import_failures"] = admin.counter(
+        server, "hlse_request_import_failures_total"
+    )
+    return counters
 
 
 def _query_reported(server: Server, queries: float, what: str) -> None:
@@ -672,7 +678,9 @@ def _reused_by_the_migrated_request(
     """The target's admission of the migrated request found every token it
     looked up cached: the blocks the serving epoch committed under their
     keys, the partial last one by its tail key, so admission leaves only the
-    last emitted token to compute.
+    last emitted token to compute. No import of its blocks failed: a refused
+    import would leave the request to compute again what its predecessor
+    computed.
     """  # noqa: D205
     _query_reported(
         server,
@@ -683,6 +691,8 @@ def _reused_by_the_migrated_request(
     reused = after["hits"] - before["hits"]
     queried = after["queries"] - before["queries"]
     assert reused == queried > 0, (reused, queried)
+    failed = after["import_failures"] - before["import_failures"]
+    assert failed == 0, (after, before)
 
 
 @pytest.mark.parametrize(
