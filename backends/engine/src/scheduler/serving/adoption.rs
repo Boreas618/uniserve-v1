@@ -209,6 +209,9 @@ impl Scheduler {
             lent = adoption.lender.1,
             named = adoption.named,
             pinned = adoption.pinned.len(),
+            // The wall clock in milliseconds places the adoption between the lend and the
+            // import on an epoch switch's timeline, as those lines do.
+            realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
             "a lent request's committed blocks are taken in place"
         );
         // A request that ended meanwhile detached its owner, which gave the pins back; its
