@@ -63,7 +63,7 @@ struct Round {
     residue_blocks: u64,
     /// Their bytes in this session's representation.
     residue_bytes: u64,
-    /// The bytes the round's imports filled.
+    /// The bytes the round's imports filled: those its holders hold once the pool answered them.
     copied_bytes: u64,
 }
 
@@ -113,15 +113,18 @@ impl Scheduler {
             }
             previous = Some(stated.residue_blocks);
 
-            let submitted = self.import_missing(missing);
+            // What the round copied is what its holders hold after its imports were answered
+            // more than before: an import the pool answers without its pages copies nothing.
+            let before = self.held_bytes();
+            self.import_missing(missing);
             let answered = self.pump(ROUND_WAIT, |scheduler| {
                 scheduler
                     .holders
                     .values()
                     .all(|holder| holder.importing.is_empty())
             })?;
-            stated.copied_bytes = submitted;
-            total += submitted;
+            stated.copied_bytes = self.held_bytes().saturating_sub(before);
+            total += stated.copied_bytes;
             tracing::info!(
                 round,
                 residue_blocks = stated.residue_blocks,
@@ -200,14 +203,13 @@ impl Scheduler {
     }
 
     /// Submits one import per listed owner of the runs its holder lacks, attaching a holder for
-    /// an owner that has none on the group with the most free slots. Returns the bytes the
-    /// imports fill. An owner no group has a slot for is left to the switch.
-    fn import_missing(&mut self, missing: Missing) -> u64 {
+    /// an owner that has none on the group with the most free slots. An owner no group has a
+    /// slot for is left to the switch.
+    fn import_missing(&mut self, missing: Missing) {
         let Some(&transport) = self.transports.first() else {
             tracing::warn!("the Storage Server states no transport: nothing is pre-copied");
-            return 0;
+            return;
         };
-        let mut bytes = 0;
         for ((session, lent), runs) in missing {
             if !self.holders.contains_key(&(session, lent)) {
                 let Some(home) = self.holder_home() else {
@@ -233,10 +235,6 @@ impl Scheduler {
             };
             holder.importing.clone_from(&runs);
             let owner = holder.owner;
-            bytes += runs
-                .iter()
-                .map(|&(class, _, count)| u64::from(count) * self.class_bytes(class))
-                .sum::<u64>();
             self.pair.submit(runtime::Request::Import {
                 owner,
                 tables: runs,
@@ -250,7 +248,15 @@ impl Scheduler {
                 trace: 0,
             });
         }
-        bytes
+    }
+
+    /// The bytes every holder holds, in this session's representation.
+    fn held_bytes(&self) -> u64 {
+        self.holders
+            .values()
+            .flat_map(|holder| holder.held.iter())
+            .map(|(&class, positions)| positions.len() as u64 * self.class_bytes(class))
+            .sum()
     }
 
     /// The group a new holder is attached to: the one with the most slots free, if any is.
