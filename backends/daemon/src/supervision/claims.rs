@@ -236,7 +236,7 @@ impl ClaimHolder {
     }
 
     /// The socket of the deployment's storage server on this node.
-    fn socket(&self) -> anyhow::Result<PathBuf> {
+    pub(crate) fn socket(&self) -> anyhow::Result<PathBuf> {
         storage::socket(&self.runtime, &self.deployment).with_context(|| {
             format!(
                 "finding the storage socket of deployment {}",

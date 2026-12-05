@@ -8,8 +8,8 @@ use super::layout::{Encoding, Field, Logical, Piece, Segment};
 use super::region::{Span, atoms, volume};
 use super::sources::{Demand, Pair, Rates};
 use super::{
-    Binding, Conversion, ConversionField, Copy, Endpoint, Error, Fill, Gpu, LinkLoad, Manifest,
-    Mapping, Missing, Reason, Request, Result, Side, Space, Staging,
+    Binding, Conversion, ConversionField, Copy, Costs, Endpoint, Error, Fill, Gpu, LinkLoad,
+    Manifest, Mapping, Missing, Reason, Request, Result, Side, Space, Staging,
 };
 use crate::Key;
 use crate::transfer::LinkEnd;
@@ -559,9 +559,70 @@ fn hungarian(cost: &[Vec<i128>], gpus: usize) -> Vec<usize> {
     assignment
 }
 
+/// What placing each target rank of `request` on each of its GPUs costs ([`Costs`]).
+///
+/// # Errors
+///
+/// Fails when the request's layouts are inconsistent ([`Context::new`]).
+pub(super) fn costs(request: &Request) -> Result<Costs> {
+    let context = Context::new(request)?;
+    Ok(context.costs())
+}
+
+/// The placement of the least cost ([`Costs`], [`assignment`]): for each target rank, the index
+/// of its GPU among the GPUs the costs were computed over.
+///
+/// # Errors
+///
+/// Fails when the costs are not one row per rank of one entry per GPU, name fewer GPUs than
+/// ranks, or exceed 128-bit arithmetic.
+pub(super) fn place(costs: &Costs) -> Result<Vec<usize>> {
+    let gpus = costs.local.first().map_or(0, Vec::len);
+    let rectangular = costs.local.len() == costs.seconds.len()
+        && costs
+            .local
+            .iter()
+            .zip(&costs.seconds)
+            .all(|(local, seconds)| local.len() == gpus && seconds.len() == gpus);
+    if !rectangular || gpus < costs.local.len() {
+        return Err(Error::Manifest(format!(
+            "a placement's costs state {} ranks over {gpus} GPUs, not one entry per rank and GPU \
+             with a GPU for each rank",
+            costs.local.len()
+        )));
+    }
+    assignment(&costs.local, &costs.seconds, gpus)
+}
+
+impl Context<'_> {
+    /// Each target rank's local bytes and inbound link seconds on each of the request's GPUs.
+    fn costs(&self) -> Costs {
+        let ranks = 0..self.request.target.ranks.len();
+        let local = ranks
+            .clone()
+            .map(|rank| {
+                self.request
+                    .gpus
+                    .iter()
+                    .map(|gpu| self.local_bytes(rank, *gpu))
+                    .collect()
+            })
+            .collect();
+        let seconds = ranks
+            .map(|rank| {
+                self.request
+                    .gpus
+                    .iter()
+                    .map(|gpu| self.inbound_seconds(rank, *gpu))
+                    .collect()
+            })
+            .collect();
+        Costs { local, seconds }
+    }
+}
+
 pub(super) fn compute(request: &Request) -> Result<Manifest> {
     let context = Context::new(request)?;
-    let ranks = request.target.ranks.len();
     // Target ranks already running on their GPUs keep them; otherwise the
     // manifest assigns every rank a GPU.
     let fixed: Option<Vec<usize>> = request
@@ -580,27 +641,7 @@ pub(super) fn compute(request: &Request) -> Result<Manifest> {
                 "target ranks name GPUs for some ranks only, or GPUs outside the request's".into(),
             ));
         }
-        None => {
-            let local: Vec<Vec<u64>> = (0..ranks)
-                .map(|rank| {
-                    request
-                        .gpus
-                        .iter()
-                        .map(|gpu| context.local_bytes(rank, *gpu))
-                        .collect()
-                })
-                .collect();
-            let seconds: Vec<Vec<f64>> = (0..ranks)
-                .map(|rank| {
-                    request
-                        .gpus
-                        .iter()
-                        .map(|gpu| context.inbound_seconds(rank, *gpu))
-                        .collect()
-                })
-                .collect();
-            assignment(&local, &seconds, request.gpus.len())?
-        }
+        None => place(&context.costs())?,
     };
     let gpus: Vec<Gpu> = assignment.iter().map(|&gpu| request.gpus[gpu]).collect();
     let mut manifest = Draft::new(&context, gpus).build()?;

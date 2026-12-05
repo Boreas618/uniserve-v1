@@ -783,8 +783,9 @@ impl Client {
         }
     }
 
-    /// See [`Request::Weights`]: from a [`Role::Peer`] connection, read the shared tensors and
-    /// weights manifests the remote server retains for `deployment`.
+    /// See [`Request::Weights`]: from a [`Role::Peer`] connection or a local
+    /// [`Role::Operator`] one, read the shared tensors and weights manifests the server retains
+    /// for `deployment`.
     pub fn weights(&mut self, deployment: String) -> Result<RetainedWeights> {
         if self.version < 45 {
             return Err(Error::Protocol(format!(

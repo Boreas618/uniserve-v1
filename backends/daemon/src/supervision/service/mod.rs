@@ -98,6 +98,9 @@ pub(crate) struct Local {
     /// Cached end-sorted span snapshots so multi-page `Spans` queries read the daemon and
     /// Storage Server rings once instead of on every page.
     pub(crate) span_pager: service::span::Pager,
+    /// The descriptions of epoch updates' targets running on this node (`process::Describe`),
+    /// each replied to once its process ended ([`Local::described`]).
+    descriptions: crate::supervision::describe::Descriptions,
     /// The claims of this node that await its Storage Server's start, in arrival order, each
     /// with whom it is served for, who asked and its request's id: they are made once the server
     /// serves, or refused with why it did not start ([`Local::settled`]). Empty but while the
@@ -118,6 +121,7 @@ impl Local {
             claims,
             address,
             span_pager: service::span::Pager::new(),
+            descriptions: crate::supervision::describe::Descriptions::default(),
             awaiting: Vec::new(),
         }
     }
@@ -362,12 +366,43 @@ impl Local {
                     Err(error) => reply.error = format!("{error:#}"),
                 }
             }
+            // A description runs as a process of its own, whose end replies to it
+            // ([`Local::described`]).
+            Some(request::Kind::Describe(describe)) => {
+                match self.describe((asker, request.id), describe) {
+                    Ok(()) => return None,
+                    Err(error) => reply.error = error,
+                }
+            }
             Some(request::Kind::Nodes(_)) => {
                 reply.error = "the leader replies for the deployment's nodes".to_owned();
             }
             None => reply.error = "an empty request".to_owned(),
         }
         Some(reply)
+    }
+
+    /// Starts the description `describe` asks for, request `id` of `asker`: the target's launch
+    /// it carries, which reads the weights this node's Storage Server retains.
+    fn describe(
+        &mut self,
+        (asker, id): (Asker, u64),
+        describe: &process::Describe,
+    ) -> Result<(), String> {
+        let launch: proto::config::EngineArgs = serde_json::from_slice(&describe.launch)
+            .map_err(|error| format!("reading the target's launch: {error}"))?;
+        let socket = self.claims.socket().map_err(|error| format!("{error:#}"))?;
+        let describing = proto::config::Describing {
+            launch,
+            socket: socket.to_string_lossy().into_owned(),
+        };
+        let image = self.supervisor.image().to_path_buf();
+        self.descriptions.start(&image, (asker, id), &describing)
+    }
+
+    /// The replies of the descriptions that ended on this node since the last call.
+    fn described(&self) -> Vec<(Asker, Reply)> {
+        self.descriptions.ended()
     }
 
     /// Makes `claim`, which [`ClaimHolder::admit`] admitted, for `owner` at this node's serving
@@ -411,11 +446,13 @@ impl Local {
     }
 
     /// The descriptors whose readiness this node's part acts on: one per supervised process,
-    /// readable once it exited, and the Storage Server's start, readable once it ended.
+    /// readable once it exited, the Storage Server's start, readable once it ended, and the
+    /// descriptions' wake, readable once one ended.
     fn descriptors(&self) -> impl Iterator<Item = RawFd> + '_ {
         self.supervisor
             .exit_descriptors()
             .chain(self.claims.descriptor())
+            .chain(self.descriptions.descriptor())
     }
 }
 
@@ -1570,6 +1607,7 @@ pub(crate) fn serve_member(
             .stopped()
             .into_iter()
             .chain(local.settled())
+            .chain(local.described())
         {
             leader.deliver(&FromMember {
                 kind: Some(from_member::Kind::Replied(Replied {

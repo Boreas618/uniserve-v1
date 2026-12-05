@@ -191,6 +191,7 @@ message Request {
     ConfigureStorage configure_storage = 13;
     SpansQuery spans = 16;
     CopySource copy_source = 17;
+    Describe describe = 18;
   }
 }
 
@@ -214,6 +215,7 @@ message Reply {
     StorageConfigured storage_configured = 14;
     NodeSpans spans = 17;
     SourceCopied source_copied = 18;
+    Described described = 20;
   }
   // The node the request went to was lost before it replied: whether it acted
   // on the request is unknown, and `error` says why.
@@ -489,6 +491,22 @@ message ConfigureStorage {
 }
 
 message StorageConfigured {}
+
+// Describe the ranks an epoch update's target places on `host`, before any of its engines starts:
+// the node runs the `engine` command of its daemon's image in its describe mode over `launch`,
+// which opens the target's model on the meta device for the host's ranks and states what placing
+// each of them on each GPU `launch` gives them costs, against the weights the host's Storage
+// Server retains (`proto::config::Description`). Replied with `Described` once it ended.
+message Describe {
+  string host = 1;
+  // The target's launch of the host's main process (`proto::config::EngineArgs` as JSON).
+  bytes launch = 2;
+}
+
+// What a `Describe` came to: `proto::config::Description` as JSON.
+message Described {
+  bytes description = 1;
+}
 
 // Have a node hold a copy of the source the deployment's module of digest
 // `digest` is built from (`daemon::package::copy`), from which every engine

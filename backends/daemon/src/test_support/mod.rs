@@ -106,13 +106,19 @@ pub(crate) fn unsupervised(engine: u64) -> EngineProcess {
     }
 }
 
+/// What a test's node describes of a target's launch on its host (`process::Describe`): the
+/// description, or why the description failed.
+pub(crate) type Describe =
+    dyn Fn(&proto::config::EngineArgs) -> Result<proto::config::Description, String> + Send;
+
 /// The daemon's process socket as a test plays it, at a socket of a directory of its own: it
 /// welcomes every connection and responds to each stop of an engine process once `stop` returned
 /// for its launch number, with the error `stop` returns, if any, holds every claim it is asked
 /// for ([`Self::claims`]) and publishes every epoch it is asked to ([`Self::publications`]). It
-/// copies the source of every launch and records each spawn it is asked for ([`Self::spawns`]),
-/// which it refuses: no engine process starts. Every other request is responded to with an
-/// error.
+/// copies the source of every launch, describes a target's launch as the test states
+/// ([`Self::describing`]; [`Self::serve`] fails every description) and records each spawn it is
+/// asked for ([`Self::spawns`]), which it refuses: no engine process starts.
+/// Every other request is responded to with an error.
 pub(crate) struct Supervision {
     pub(crate) processes: ProcessSocket,
     /// The process socket's endpoint, as an engine control names it.
@@ -125,6 +131,17 @@ pub(crate) struct Supervision {
 
 impl Supervision {
     pub(crate) fn serve(stop: impl Fn(u64) -> Result<(), String> + Send + 'static) -> Self {
+        Self::describing(
+            stop,
+            Box::new(|_| Err("the test describes no target".to_owned())),
+        )
+    }
+
+    /// [`Self::serve`], with each description of a target's launch as `describe` states it.
+    pub(crate) fn describing(
+        stop: impl Fn(u64) -> Result<(), String> + Send + 'static,
+        describe: Box<Describe>,
+    ) -> Self {
         use proto::process::{downstream, reply, request, upstream};
 
         let directory = tempfile::tempdir().expect("a directory for the process socket");
@@ -185,6 +202,21 @@ impl Supervision {
                             Some(request::Kind::Spawn(spawn)) => {
                                 service::lock(&spawned).push(spawn.generation);
                                 responded.error = "the test starts no engine process".to_owned();
+                            }
+                            Some(request::Kind::Describe(asked)) => {
+                                let launch = serde_json::from_slice(&asked.launch)
+                                    .expect("a description's launch");
+                                match describe(&launch) {
+                                    Ok(description) => {
+                                        responded.kind = Some(reply::Kind::Described(
+                                            proto::process::Described {
+                                                description: serde_json::to_vec(&description)
+                                                    .expect("a description's encoding"),
+                                            },
+                                        ));
+                                    }
+                                    Err(error) => responded.error = error,
+                                }
                             }
                             Some(request::Kind::PublishEpochs(publish)) => {
                                 service::lock(&published).push(publish);

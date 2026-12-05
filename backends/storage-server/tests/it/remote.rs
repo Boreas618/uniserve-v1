@@ -168,7 +168,8 @@ fn a_read_from_another_host_fails_when_that_host_cannot_expose_its_source() {
 
 /// A worker reads the shared tensors and weights manifests another host retains for its
 /// deployment through its own Storage Server, which relays the request as a proven peer;
-/// private tensors and other deployments' tensors and manifests are excluded.
+/// private tensors and other deployments' tensors and manifests are excluded. An operator of
+/// that host reads them alike.
 #[test]
 fn a_worker_reads_another_hosts_retained_weights_and_manifests_through_its_server() {
     use ::storage::{Scope, WeightsManifest};
@@ -300,6 +301,11 @@ fn a_worker_reads_another_hosts_retained_weights_and_manifests_through_its_serve
             text: manifest_text.to_owned(),
         }]
     );
+
+    // An operator's client of the source host, holding no claim, reads the same.
+    let mut operator = Client::connect(&source_host.socket, Role::Operator).unwrap();
+    let local = operator.weights(scope("text", 0).deployment).unwrap();
+    assert_eq!(local, weights);
 }
 
 /// Reading another host's retained weights is refused without a peer secret, with a mismatched

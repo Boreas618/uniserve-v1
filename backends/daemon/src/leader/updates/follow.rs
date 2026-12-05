@@ -41,17 +41,19 @@ impl Replica {
         let mut target_engine = replicas.get(self.ordinal).cloned().ok_or_else(|| {
             UpdateError::Refused("the target changes the replica group".to_owned())
         })?;
-        let explicit_devices = target.worker_groups.is_some()
-            || (stated.contains("device_config.device")
-                && target.device_config.device != proto::config::DeviceKind::Cuda)
-            || !target.device_config.devices.is_empty();
-        if !explicit_devices
-            && target.tensor_parallel_size == current.tensor_parallel_size
-            && target.data_parallel_size == current.data_parallel_size
-            && target.device_config.worker_hosts == current.device_config.worker_hosts
-            && target_engine.parallel.engine_host == served.engine_config.parallel.engine_host
-        {
-            retain_devices(&served.engine_config, &mut target_engine);
+        // A change in place moves no rank (every device option reloads as an epoch), so the
+        // target's ranks run where the served launch's run, which an epoch update or a recovery
+        // may have placed off the numbered order.
+        for group in &mut target_engine.parallel.worker_groups {
+            if let Some(served) = served
+                .engine_config
+                .parallel
+                .worker_groups
+                .iter()
+                .find(|served| served.id == group.id)
+            {
+                group.ranks.clone_from(&served.ranks);
+            }
         }
         Box::pin(self.take(
             &current,

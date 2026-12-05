@@ -38,6 +38,7 @@ pub(crate) mod binding;
 mod chat;
 pub(crate) mod controllers;
 mod daemon;
+mod describe;
 pub(crate) mod egress;
 mod epoch;
 mod generation;
@@ -562,6 +563,18 @@ fn open_controllers<'slot>(
     }
     slot.as_mut()
         .ok_or_else(|| anyhow::anyhow!("controller host unavailable"))
+}
+
+/// What placing each rank an epoch update's target places on this host on each GPU its launch
+/// gives them costs, from the target's model opened on the meta device and the weights the host
+/// retains (the `engine` command's describe mode, `process::Describe`).
+///
+/// # Errors
+///
+/// When the model cannot be opened, the host's Storage Server or a GPU cannot be read, or the
+/// costs cannot be computed.
+pub fn describe(describing: &proto::config::Describing) -> Result<proto::config::Description> {
+    describe::describe(describing)
 }
 
 /// Runs the main process `launch` describes, until its daemon commands

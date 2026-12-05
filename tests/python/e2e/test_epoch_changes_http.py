@@ -59,8 +59,10 @@ test's deployment runs a Storage Server of its own.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
+import re
 import signal
 import threading
 import time
@@ -1186,6 +1188,133 @@ def test_a_tensor_group_over_two_hosts_changes_its_degree_in_place(
     # Ranks 0-3 lie on this host in both layouts.
     here = {str(rank) for rank in range(4)}
     assert here <= set(read), read
+    assert all(bytes_ == 0 for bytes_ in read.values()), read
+    assert set(derived) == set(read), derived
+    assert all(bytes_ > 0 for bytes_ in derived.values()), derived
+
+
+def _numbered_over_two_hosts(peer: RemoteHost, degree: int) -> Config:
+    """One tensor-parallel group of `degree` ranks, four or eight, stated by
+    the rank-layout shorthand alone, so an epoch update places its ranks: four
+    on this host, and for eight four more on the second host `peer`
+    (``device_config.worker_hosts``), each host's numbered from GPU 0.
+    """  # noqa: D205
+    hosts = [peer.name] if degree == 8 else []
+    return {
+        "tensor_parallel_size": degree,
+        "device_config": {"worker_hosts": hosts},
+    }
+
+
+# One placement the leader logs per host of the target: the host, the GPUs of
+# its ranks in rank order, each rank's bytes on each of those GPUs, the GPU
+# each rank runs on, and the bytes those placed and the numbered order find.
+PLACED = "placed the target's ranks on the GPUs holding their weights"
+
+
+@dataclass(frozen=True)
+class _Placement:
+    host: str
+    devices: list[int]
+    local: list[list[int]]
+    placed: list[int]
+    local_bytes: int
+    numbered_local_bytes: int
+
+
+def _placements(log: Path) -> list[_Placement]:
+    """The placements the leader's log `log` states (:data:`PLACED`)."""
+
+    def field(line: str, name: str, pattern: str) -> str:
+        match = re.search(rf"\b{name}=({pattern})", line)
+        assert match, f"no {name} in {line!r}"
+        return match.group(1)
+
+    placements = []
+    text = log.read_text(encoding="utf-8", errors="replace")
+    for line in re.sub(r"\x1b\[[0-9;]*m", "", text).splitlines():
+        if PLACED not in line:
+            continue
+        placements.append(
+            _Placement(
+                host=field(line, "host", r"\S+"),
+                devices=json.loads(field(line, "devices", r"\[[^\]]*\]")),
+                local=json.loads(field(line, "local", r"\[\[.*?\]\]")),
+                placed=json.loads(field(line, "placed", r"\[[^\]]*\]")),
+                local_bytes=int(field(line, "local_bytes", r"\d+")),
+                numbered_local_bytes=int(
+                    field(line, "numbered_local_bytes", r"\d+")
+                ),
+            )
+        )
+    return placements
+
+
+def _most_bytes(placement: _Placement) -> int:
+    """The most bytes any assignment of the host's GPUs to its ranks finds
+    on them, by every ordering of its GPUs.
+    """  # noqa: D205
+    return max(
+        sum(row[column] for row, column in zip(placement.local, order))
+        for order in itertools.permutations(range(len(placement.devices)))
+    )
+
+
+@pytest.mark.gpus(4)
+@pytest.mark.parametrize(("serving", "target"), [(4, 8), (8, 4)])
+@pytest.mark.parametrize("checkpoint", DEGREE_CHECKPOINTS)
+def test_a_tensor_group_over_two_hosts_placed_by_its_weights_changes_its_degree(
+    deployments: Deployments,
+    peer_host: RemoteHost,
+    checkpoint: str,
+    serving: int,
+    target: int,
+):
+    """A tensor-parallel group whose configuration states no devices changes
+    its degree between four ranks on this host and eight over this host and
+    a second one in the same NVLink domain, and the leader places the
+    target's ranks on the GPUs that hold their weights: each host's ranks run
+    in the order of the most bytes the host's description shows any order of
+    its GPUs finding, more than the numbered order finds on this host, whose
+    GPUs hold the serving epoch's slices either way. The ranks of this host's
+    main process read no byte from the checkpoint and derived their weights,
+    and the count streaming across the switch continues on the target
+    unbroken.
+    """  # noqa: D205
+    config = merged(
+        OPTIONS,
+        _degree_model(checkpoint),
+        two_hosts(peer_host),
+        _numbered_over_two_hosts(peer_host, serving),
+        READ_TRIAL,
+    )
+    with (
+        deployments.serve(config, serving=False) as server,
+        deployments.follower(peer_host, server),
+    ):
+        read, derived = _degree_changed(
+            server, _numbered_over_two_hosts(peer_host, target)
+        )
+        assert server.log_path is not None
+        placements = _placements(server.log_path)
+
+    # One placement per host of the target: the peer's ranks are the target's
+    # from four ranks to eight alone.
+    hosts = [placement.host for placement in placements]
+    targets = [peer_host.here, peer_host.name][: target // 4]
+    assert sorted(hosts) == sorted(targets), placements
+    for placement in placements:
+        found = sum(
+            row[placement.devices.index(gpu)]
+            for row, gpu in zip(placement.local, placement.placed)
+        )
+        assert found == placement.local_bytes, placement
+        assert found == _most_bytes(placement), placement
+        assert sorted(placement.placed) == sorted(placement.devices), placement
+    here = [p for p in placements if p.host == peer_host.here]
+    assert all(p.local_bytes > p.numbered_local_bytes for p in here), here
+
+    assert {str(rank) for rank in range(4)} <= set(read), read
     assert all(bytes_ == 0 for bytes_ in read.values()), read
     assert set(derived) == set(read), derived
     assert all(bytes_ > 0 for bytes_ in derived.values()), derived

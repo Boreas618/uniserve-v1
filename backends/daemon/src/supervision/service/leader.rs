@@ -174,6 +174,10 @@ impl LeaderService {
         for (asker, reply) in self.local.supervisor.stopped() {
             self.stopped_here(asker, reply);
         }
+        // The descriptions that ended on this node.
+        for (asker, reply) in self.local.described() {
+            self.deliver(asker, reply);
+        }
 
         Ok(())
     }
@@ -1536,6 +1540,7 @@ fn target_host(request: &Request) -> Option<&str> {
         Some(request::Kind::ConfigureStorage(configure)) => Some(configure.host.as_str()),
         Some(request::Kind::Spans(query)) => Some(query.host.as_str()),
         Some(request::Kind::CopySource(copy)) => Some(copy.host.as_str()),
+        Some(request::Kind::Describe(describe)) => Some(describe.host.as_str()),
         Some(request::Kind::Stop(_) | request::Kind::Nodes(_)) | None => None,
     }
 }

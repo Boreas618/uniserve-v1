@@ -408,10 +408,11 @@ pub enum Request {
     /// when `endpoint` cannot be reached or refuses the proof, or when the peer speaks a version
     /// before 45.
     PeerWeights { endpoint: String },
-    /// From another host's Storage Server ([`Role::Peer`] of `deployment`, version 45): the
-    /// shared tensors `deployment` retains on this host and the UTF-8 texts of its retained
-    /// weights manifests (`crate::manifest::weights::NAME`). Responded with
-    /// [`Response::Weights`]; refused for any deployment other than the peer's own.
+    /// From another host's Storage Server ([`Role::Peer`] of `deployment`, version 45), or from an
+    /// operator's client of this host: the shared tensors `deployment` retains on this host and
+    /// the UTF-8 texts of its retained weights manifests (`crate::manifest::weights::NAME`),
+    /// retaining nothing for the caller. Responded with [`Response::Weights`]; refused for a
+    /// peer of another deployment.
     Weights { deployment: String },
     /// Serve with `settings` from now on, every one of which the running server takes
     /// (`ServerSettings::restarts` holds of none): the host reserve at the next admission, the
