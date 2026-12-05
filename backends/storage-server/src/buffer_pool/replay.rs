@@ -310,17 +310,23 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
     let mut names = SessionNames::default();
     let mut started = VecDeque::new();
     let (mut copies, mut replayed, mut requests) = (0, 0, 0);
+    // A state is rendered only when it is written: rendering reads the whole pool, so a replay
+    // that rendered one after every input and dropped it would cost the trace's length times the
+    // pool's size, while the checks it runs after every input are the verification itself.
+    let stating = states.is_some();
     let mut write = |text: String| match states.as_mut() {
         Some(states) => states
             .write_all(text.as_bytes())
             .map_err(|error| error.to_string()),
         None => Ok(()),
     };
-    write(format!(
-        "{}state 0\n{}\n\n",
-        pool.replay_layout(&names),
-        pool.replay_stated(&names, &owners, 0)
-    ))?;
+    if stating {
+        write(format!(
+            "{}state 0\n{}\n\n",
+            pool.replay_layout(&names),
+            pool.replay_stated(&names, &owners, 0)
+        ))?;
+    }
     for (at, input) in &records {
         let named = |pool: &BufferPool, names: &SessionNames| {
             format!(
@@ -343,7 +349,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
         }
         // The input as the pool it acts on names it: a closing session's
         // epoch is named before it closes.
-        let text = stated_input(&pool, &names, input);
+        let text = stating.then(|| stated_input(&pool, &names, input));
         let response = apply(&mut pool, &mut held, input)
             .map_err(|error| format!("{}: {error}", named(&pool, &names)))?;
         // The replay's pool responds to an `Open`, a grant and a withdrawal as the run's did.
@@ -419,6 +425,9 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
             .check(&pool)
             .map_err(|inconsistency| format!("after {}: {inconsistency}", named(&pool, &names)))?;
 
+        let Some(text) = text else {
+            continue;
+        };
         let changes_layout = matches!(input, Input::Image(_) | Input::Open(..) | Input::Close(_));
         write(format!(
             "step {} {replayed} {}\n{}state {replayed}\n{}\n{}\n\n",
