@@ -26,11 +26,12 @@
 //! registrations this host's own copies use are none of an exposure's, and a
 //! range reaches the staging only through this process's copies of it.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ::storage::protocol::LinkEnd;
 use hlse::kv::Transport;
@@ -68,10 +69,69 @@ pub(super) struct Mapping {
     /// The host NUMA node a host allocation's first page lies on, found at
     /// its first use.
     node: Once<u32>,
-    /// The allocation's POSIX handle or memfd. Declared last: every
-    /// mapping holds its own reference, so the descriptor only needs to
-    /// outlive their creation.
+    /// The allocation's POSIX handle or memfd. Every mapping holds its own
+    /// reference, so the descriptor only needs to outlive their creation.
     descriptor: OwnedFd,
+    /// For an allocation of a storage the server numbers: this process's hold on the storage.
+    /// Declared last, so it ends after the descriptor closed and the drop queued the sessions'
+    /// teardown of their mappings ([`Held`]).
+    _hold: Option<StorageHold>,
+}
+
+/// The storages the server numbers that this process still holds an allocation of, and how
+/// many: a task that copies one holds its allocation after the server took it back, until its
+/// copies end. A storage the server freed is reported released only once this process holds
+/// nothing of it ([`super::TransferServer::release`]).
+pub(super) struct Held {
+    counts: Mutex<HashMap<u64, usize>>,
+    /// The write end of the main thread's wake pipe: a release waits on the main thread for the
+    /// last hold of its storages to end.
+    wake: Arc<OwnedFd>,
+}
+
+impl Held {
+    pub(super) fn new(wake: Arc<OwnedFd>) -> Arc<Self> {
+        Arc::new(Self {
+            counts: Mutex::new(HashMap::new()),
+            wake,
+        })
+    }
+
+    /// A hold on `storage` until the returned value drops.
+    pub(super) fn hold(self: &Arc<Self>, storage: u64) -> StorageHold {
+        *::service::lock(&self.counts).entry(storage).or_default() += 1;
+        StorageHold {
+            held: Arc::clone(self),
+            storage,
+        }
+    }
+
+    /// Whether this process holds an allocation of `storage`.
+    pub(super) fn holds(&self, storage: u64) -> bool {
+        ::service::lock(&self.counts).contains_key(&storage)
+    }
+}
+
+/// A hold on one storage the server numbers ([`Held`]).
+pub(super) struct StorageHold {
+    held: Arc<Held>,
+    storage: u64,
+}
+
+impl Drop for StorageHold {
+    fn drop(&mut self) {
+        {
+            let mut counts = ::service::lock(&self.held.counts);
+            if let Some(count) = counts.get_mut(&self.storage) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(&self.storage);
+                }
+            }
+        }
+        // A full pipe already wakes the main thread.
+        let _ = rustix::io::write(&*self.held.wake, b"x");
+    }
 }
 
 impl Mapping {
@@ -82,6 +142,7 @@ impl Mapping {
         descriptor: OwnedFd,
         gpus: &Gpus,
         on_drop: Arc<dyn Fn(u64) + Send + Sync>,
+        hold: Option<StorageHold>,
     ) -> Self {
         let device = match &end {
             LinkEnd::Device { gpu } => gpus
@@ -100,6 +161,7 @@ impl Mapping {
             host: OnceLock::new(),
             node: OnceLock::new(),
             descriptor,
+            _hold: hold,
         }
     }
 
@@ -124,6 +186,7 @@ impl Mapping {
             host: OnceLock::new(),
             node: OnceLock::new(),
             descriptor,
+            _hold: None,
         }
     }
 
@@ -392,5 +455,37 @@ impl Drop for HostMap {
         if let Err(error) = unsafe { rustix::mm::munmap(self.address, self.bytes) } {
             tracing::warn!(%error, "unmapping host storage failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_storage_stays_held_until_its_last_allocation_drops_and_each_drop_wakes() {
+        let (reader, writer) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+        )
+        .unwrap();
+        let held = Held::new(Arc::new(writer));
+
+        // The server's allocation and a task's hold of the same storage after the server gave
+        // it again.
+        let given = held.hold(7);
+        let copying = held.hold(7);
+        let other = held.hold(8);
+        assert!(held.holds(7));
+
+        drop(given);
+        assert!(held.holds(7), "a task still copies the storage");
+
+        drop(copying);
+        assert!(!held.holds(7));
+        assert!(held.holds(8));
+
+        let mut woken = [0_u8; 8];
+        assert_eq!(rustix::io::read(&reader, &mut woken).unwrap(), 2);
+        drop(other);
     }
 }

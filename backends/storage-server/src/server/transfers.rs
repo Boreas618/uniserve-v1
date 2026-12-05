@@ -170,6 +170,8 @@ pub(super) struct TransfersHandoff {
     ends: Vec<EndBandwidth>,
     reads: Vec<::storage::protocol::ReadBandwidth>,
     #[serde(default)]
+    mapped: Vec<StorageId>,
+    #[serde(default)]
     platform: Option<::storage::protocol::Platform>,
     #[serde(default)]
     pools: Vec<::storage::protocol::PoolBandwidth>,
@@ -197,6 +199,10 @@ pub(super) struct Transfers {
     /// Incremented whenever `given` changes, so a handover's ledger pre-copy detects stale
     /// snapshots before placing the boundary.
     given_version: u64,
+    /// The storages the connected Transfer Server was given an allocation of, until the server
+    /// frees them: after the server took the allocation back, the Transfer Server may still
+    /// hold it for a task or its mappings for the reclaimer ([`Server::mapped_freed`]).
+    mapped: BTreeSet<StorageId>,
     /// What it measured: every link of this host when it started, and the
     /// links from other hosts it timed since.
     links: Vec<LinkBandwidth>,
@@ -235,21 +241,21 @@ pub(super) struct Transfers {
     /// ([`TaskStatus::Lost`]), with its process and the bytes they touch: those copies may
     /// still reach the bytes until that process exits.
     lingering: BTreeMap<u64, (u32, String, Vec<Bytes>)>,
-    /// The fabric-exportable storages the request being handled freed ([`Event::StorageReleased`]),
-    /// whose creating handles the Transfer Server still holds: the request's response waits
-    /// for their release ([`Server::respond_once_released`]). `None` while no request is
+    /// The storages the Transfer Server may hold that the request being handled freed
+    /// ([`Server::storage_released`]): the request's response waits for the Transfer Server to
+    /// let go of them ([`Server::respond_once_released`]). `None` while no request is
     /// handled, when a storage freed (a closed connection's, say) has no response to hold.
     pub(super) freeing: Option<Vec<StorageId>>,
-    /// The fabric-exportable storages the server freed and has not named to the Transfer
-    /// Server yet ([`Server::send_releases`]).
+    /// The storages the Transfer Server may hold that the server freed and has not named to it
+    /// yet ([`Server::send_releases`]).
     unsent: Vec<StorageId>,
-    /// The fabric-exportable storages the server freed whose creating handles the connected
-    /// Transfer Server has not reported released yet ([`Request::Released`]).
+    /// The storages the server freed that the connected Transfer Server has not reported
+    /// released yet ([`Request::Released`]).
     ///
     /// [`Request::Released`]: ::storage::protocol::Request::Released
     releasing: BTreeSet<StorageId>,
-    /// The responses that wait for the Transfer Server to release the creating handles of the
-    /// storages their requests freed.
+    /// The responses that wait for the Transfer Server to let go of the storages their requests
+    /// freed.
     unreleased: Vec<Unreleased>,
     /// What each deployment's tasks copied since the server started, by
     /// priority (indexed by [`Priority::rank`]): the bytes of the tasks
@@ -299,6 +305,7 @@ impl Transfers {
             next_session: 1,
             given: BTreeSet::new(),
             given_version: 0,
+            mapped: BTreeSet::new(),
             links: Vec::new(),
             ends: Vec::new(),
             reads: Vec::new(),
@@ -395,6 +402,7 @@ impl Transfers {
             links: self.links.clone(),
             ends: self.ends.clone(),
             reads: self.reads.clone(),
+            mapped: self.mapped.iter().copied().collect(),
             platform: self.platform.clone(),
             pools: self.pools.clone(),
             rows: self.rows.clone(),
@@ -430,6 +438,12 @@ impl Transfers {
         transfers.sessions = handoff.sessions.into_iter().collect();
         transfers.next_session = handoff.next_session;
         transfers.given = given;
+        transfers.mapped = handoff.mapped.into_iter().collect();
+        for allocation in &transfers.given {
+            if let Allocation::Storage { storage } = allocation {
+                transfers.mapped.insert(*storage);
+            }
+        }
         transfers.links = handoff.links;
         transfers.ends = handoff.ends;
         transfers.reads = handoff.reads;
@@ -1414,6 +1428,7 @@ impl Server {
                 self.note_ledger_change();
             }
             self.allocation_released(Allocation::Storage { storage });
+            self.mapped_freed(storage);
         }
     }
 
@@ -1457,6 +1472,9 @@ impl Server {
             return;
         }
         self.transfers.given_version += 1;
+        if let Allocation::Storage { storage } = &allocation {
+            self.transfers.mapped.insert(*storage);
+        }
         let Some(attachment) = mapping.attachment else {
             return;
         };
@@ -1732,6 +1750,7 @@ impl Server {
             self.transfers.given.clear();
             self.transfers.given_version += 1;
         }
+        self.transfers.mapped.clear();
         // No report of a release comes any more: the creating handles it held go with its
         // process, which the held responses wait for ([`Self::settle_lost_tasks`]).
         self.transfers.unsent.clear();
@@ -1859,15 +1878,27 @@ impl Server {
         }
     }
 
+    /// The server freed the ledger's storage `storage`: returns whether the connected Transfer
+    /// Server was given an allocation of it, which it may still hold, or its mappings.
+    pub(super) fn mapped_freed(&mut self, storage: StorageId) -> bool {
+        self.transfers.mapped.remove(&storage)
+    }
+
     /// The server freed, or never retained, the ledger's storage `storage`, which the connected
-    /// Transfer Server created with a fabric handle: it releases the creating handle, after
-    /// which the fabric handle imports no more. An exposure that handed the handle out ended
-    /// with the storage's release, and a reader's import holds a reference of its own.
+    /// Transfer Server may hold: it was given the storage's allocation ([`Self::mapped_freed`]),
+    /// or created the storage with a fabric handle. It lets go of everything it holds of the
+    /// storage: the allocation once no task copies it, with the mappings its GPU sessions made
+    /// of it, and the creating handle, after which the fabric handle imports no more. An
+    /// exposure that handed the handle out ended with the storage's release, and a reader's
+    /// import holds a reference of its own.
     ///
-    /// The storage's device memory stays with that creating handle until the Transfer Server
-    /// releases it, so the request being handled, if any, is responded only once it reports the
-    /// release ([`Self::respond_once_released`]): a worker whose give-back is responded finds
-    /// the memory free on its GPU. The storages freed until the server next sends its events
+    /// The storage's device memory stays on its GPU while the Transfer Server holds any of
+    /// these, so it reports the release ([`Request::Released`]) only once it holds none, its
+    /// mappings unmapped, and the request being handled, if any, is responded only on that
+    /// report ([`Self::respond_once_released`]): a worker whose give-back is responded finds the
+    /// memory free on its GPU.
+    ///
+    /// [`Request::Released`]: ::storage::protocol::Request::Released The storages freed until the server next sends its events
     /// go in one event ([`Self::send_releases`]): a sleeping engine frees tens of thousands at
     /// once, and an event of each took the Transfer Server seconds to take. A Transfer Server of
     /// a version before 43 is sent an event of each, reports nothing, and nothing waits for it.
@@ -1912,8 +1943,8 @@ impl Server {
     }
 
     /// Responds to `client`'s request `request` with `reply` once the Transfer Server has
-    /// released the creating handles of `freeing`, the storages the request freed: until then
-    /// their memory is still on their GPU, which the client would read as taken. The client's
+    /// let go of `freeing`, the storages the request freed: until then their memory is still on
+    /// their GPU, which the client would read as taken. The client's
     /// queue is held meanwhile, as for a device allocation; a request whose storages are all
     /// released already is responded at once.
     pub(super) fn respond_once_released(
@@ -1940,9 +1971,9 @@ impl Server {
         self.respond_released(|held| held.storages.is_empty());
     }
 
-    /// The Transfer Server released the creating handles of `storages` ([`Request::Released`]):
-    /// every held response none of whose storages it still holds is sent, and its client's
-    /// queue served again.
+    /// The Transfer Server holds nothing of `storages` any more ([`Request::Released`]): every
+    /// held response none of whose storages it still holds is sent, and its client's queue
+    /// served again.
     ///
     /// [`Request::Released`]: ::storage::protocol::Request::Released
     pub(super) fn released(&mut self, storages: &[StorageId]) {

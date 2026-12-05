@@ -634,6 +634,12 @@ impl Close {
 }
 
 /// Free storages the ledger no longer holds: their descriptors close.
+///
+/// The quotas stop counting them at once, which holds of the GPU only once nothing keeps their
+/// memory: the backend carries a release out by closing the descriptors and having the Transfer
+/// Server let go of every allocation, mapping and creating handle of them, and responds to the
+/// request whose step released them only once the Transfer Server reports that done. A process
+/// that hears that response finds the bytes free on its GPU.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Release {
     pub(crate) storages: Vec<StorageId>,

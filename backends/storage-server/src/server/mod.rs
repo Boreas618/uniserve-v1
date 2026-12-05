@@ -1803,15 +1803,19 @@ impl Server {
                 self.note_ledger_change();
             }
             self.allocation_released(Allocation::Storage { storage });
+            // Host memory: nothing waits for the Transfer Server's unmap of it.
+            self.mapped_freed(storage);
             if let Some((connector, event)) = self.kv_storage.release(pool) {
                 self.events.push((connector, event, Vec::new()));
             }
         }
     }
 
-    /// Frees the storages the ledger released: their descriptors close, the Transfer Server
-    /// unmaps each it was given once no task copies it, and releases the creating handle of
-    /// each it recorded a fabric handle of.
+    /// Frees the storages the ledger released: their descriptors close, and the Transfer Server
+    /// lets go of each it holds, the allocation it was given once no task copies it and the
+    /// creating handle of each it recorded a fabric handle of. A storage the Transfer Server
+    /// holds is released only once it reports nothing of it left ([`Self::storage_released`]),
+    /// so the request that freed it is responded when its memory has left the GPU.
     fn release_storages(&mut self, storages: &[StorageId]) {
         for storage in storages {
             if let Some(backing) = self.storages.remove(storage) {
@@ -1822,7 +1826,8 @@ impl Server {
                 }
                 self.note_ledger_change();
                 self.allocation_released(Allocation::Storage { storage: *storage });
-                if backing.record.fabric.is_some() {
+                let mapped = self.mapped_freed(*storage);
+                if mapped || backing.record.fabric.is_some() {
                     self.storage_released(*storage);
                 }
             }

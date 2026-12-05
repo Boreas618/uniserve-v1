@@ -70,14 +70,21 @@
 //! creator holds the creating handle: it reports the handle with the
 //! descriptor and keeps the creating handle until the server frees the
 //! storage ([`Event::StoragesReleased`]), so another host's Transfer Server
-//! copies the storage over the fabric rather than READ it. The creating
-//! handle holds the storage's device memory, so it is released as soon as
-//! the server frees the storage and the release reported
-//! ([`Request::Released`]): the request that freed the storage is responded
-//! only then. The creating handle holds no GPU context: the driver keeps the allocation and its
-//! fabric export while this process holds no context on the GPU, and NVML
-//! lists it on no GPU meanwhile. Its fabric handles end with the process,
-//! and the server records none of them after it ended.
+//! copies the storage over the fabric rather than READ it. The creating handle holds no GPU
+//! context: the driver keeps the allocation and its fabric export while this process holds no
+//! context on the GPU, and NVML lists it on no GPU meanwhile. Its fabric handles end with the
+//! process, and the server records none of them after it ended.
+//!
+//! A storage the server frees has left its GPU, as far as this process goes, when the server
+//! responds to the request that freed it: the server names every freed storage this process
+//! holds ([`Event::StoragesReleased`]), and this process reports it released
+//! ([`Request::Released`]), which that response waits for, only once it holds nothing of it.
+//! Each of these holds the storage's device memory: the allocation the server gave, which a task
+//! that copies it holds until its copies end; the import mappings its GPU sessions made of it,
+//! whose unmap and import-handle release run on the reclaimer after the allocation's last drop;
+//! and the creating handle. The release waits for the last drop, then for the reclaimer to have
+//! run those teardowns, and releases the creating handle, before it reports
+//! ([`TransferServer::release`]).
 //!
 //! It reports each task's progress and end ([`Request::Copied`]) only
 //! after the host saw the copies complete (an event its copy thread waited for, or a
@@ -118,7 +125,7 @@ pub use contexts::{IDLE_GRACE, RDMA_IDLE_GRACE};
 use devices::Gpus;
 use network::{Direction, Exposure, Inbound, Leases, Network};
 use staging::Staging;
-use storage::{Fabric, Mapping};
+use storage::{Fabric, Held, Mapping};
 use threads::{CopyThreads, End, Piece, Policy, Runner, Sources, ThreadKey};
 
 /// How the Transfer Server copies: what its server tells it when it starts it.
@@ -239,6 +246,8 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         contexts: Arc::clone(&contexts),
         allocations: HashMap::new(),
         created: HashMap::new(),
+        held: Held::new(Arc::clone(&wake)),
+        releasing: Vec::new(),
         helpers: Helpers {
             sender,
             wake,
@@ -341,6 +350,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
             server.send(&mut client, &copied)?;
         }
         server.collect(&mut client);
+        server.settle_releases();
         server.helpers.reap_finished();
     }
 }
@@ -411,9 +421,19 @@ enum Done {
         request: u64,
         allocated: Result<(OwnedFd, u64, Option<PhysicalAllocation>), String>,
     },
-    /// The creating handles of the storages the server freed are released
+    /// Nothing of the storages the server freed is held by this process any more: no task holds
+    /// their allocations, their mappings are torn down and their creating handles released
     /// ([`TransferServer::release`]).
     Released { storages: Vec<u64> },
+}
+
+/// A release of storages the server freed, waiting for the tasks that still copy them
+/// ([`TransferServer::release`]).
+struct Releasing {
+    /// The freed storages, by the ledger's storage number.
+    storages: Vec<u64>,
+    /// The creating handles of those this process created with a fabric handle.
+    created: Vec<(u64, PhysicalAllocation)>,
 }
 
 /// Runs work that waits on another host, on a GPU's context or on
@@ -495,6 +515,12 @@ struct TransferServer {
     /// a fabric handle, by the ledger's storage number, until the server
     /// frees the storage: each keeps its fabric handle importable.
     created: HashMap<u64, PhysicalAllocation>,
+    /// The storages this process holds an allocation of, whether the server still gives it or
+    /// a task that copies it holds it after the server took it back.
+    held: Arc<Held>,
+    /// The releases of freed storages waiting for a task to let their allocations go
+    /// ([`Self::release`]).
+    releasing: Vec<Releasing>,
     threads: CopyThreads,
     /// The NIXL agent of the path between hosts, which the copy threads and the
     /// helpers share.
@@ -651,6 +677,10 @@ impl TransferServer {
                     tracing::warn!(?allocation, "an allocation came without its descriptor");
                     return;
                 };
+                let hold = match allocation {
+                    Allocation::Storage { storage } => Some(self.held.hold(storage)),
+                    Allocation::Fabric { .. } | Allocation::Remote { .. } => None,
+                };
                 let mapped = Mapping::new(
                     end,
                     bytes,
@@ -658,6 +688,7 @@ impl TransferServer {
                     descriptor,
                     &self.gpus,
                     self.contexts.forget_hook(),
+                    hold,
                 );
                 self.allocations.insert(allocation, Arc::new(mapped));
             }
@@ -1069,26 +1100,71 @@ impl TransferServer {
         });
     }
 
-    /// Releases the creating handles of `storages`, which the server freed, on a helper, and
-    /// reports them once released ([`Request::Released`]): the request that freed them is
-    /// responded only then. The helper releases them itself rather than through the reclaimer, so
-    /// the report states storage that has left the GPU, and off the main thread, which a release
-    /// of tens of thousands would hold for seconds. A storage whose
-    /// handle this process does not hold (it created it without a fabric handle, or an earlier
-    /// Transfer Server created it) is reported as released.
+    /// Takes back every storage of `storages`, device storage the server freed, and reports
+    /// them released ([`Request::Released`]) only once this process holds nothing of them: the
+    /// request that freed them is responded only then, so a released storage has left its GPU
+    /// as far as this process is concerned.
+    ///
+    /// What this process holds of a storage: the allocation the server gave for its copies
+    /// (taken back here if the server did not take it back before), which a task that still
+    /// copies it holds until its copies end; the mappings and registrations the GPU sessions
+    /// made of that allocation, whose teardown its drop queues for the reclaimer; and the
+    /// creating handle of storage it created with a fabric handle. The release waits on the main
+    /// thread for the last allocation of its storages to drop ([`Held`],
+    /// [`Self::settle_releases`]); then a helper releases the creating handles and waits for the
+    /// reclaimer to have run the teardowns, off the main thread, which a release of tens of
+    /// thousands would hold for seconds.
     fn release(&mut self, storages: Vec<u64>) {
         let created: Vec<(u64, PhysicalAllocation)> = storages
             .iter()
             .filter_map(|storage| Some((*storage, self.created.remove(storage)?)))
             .collect();
-        self.helpers.spawn(move || {
-            for (storage, allocation) in created {
-                if let Err(error) = allocation.release() {
-                    tracing::warn!(storage, %error, "releasing a freed storage's creating handle failed");
+
+        // Dropping the server's reference here ends its hold when no task copies the storage;
+        // a task's reference ends with its copies, and its hold wakes the main thread.
+        for storage in &storages {
+            self.allocations
+                .remove(&Allocation::Storage { storage: *storage });
+        }
+
+        self.releasing.push(Releasing { storages, created });
+        self.settle_releases();
+    }
+
+    /// Hands every release of which this process holds no allocation any more to a helper,
+    /// which releases the creating handles, waits for the reclaimer to have run every teardown
+    /// queued before (those the allocations' drops queued among them), and reports the storages
+    /// released. Runs on the main thread after each round of events and reports.
+    fn settle_releases(&mut self) {
+        let (ready, waiting): (Vec<Releasing>, Vec<Releasing>) =
+            std::mem::take(&mut self.releasing)
+                .into_iter()
+                .partition(|release| {
+                    release
+                        .storages
+                        .iter()
+                        .all(|storage| !self.held.holds(*storage))
+                });
+        self.releasing = waiting;
+
+        for Releasing { storages, created } in ready {
+            self.helpers.spawn(move || {
+                for (storage, allocation) in created {
+                    if let Err(error) = allocation.release() {
+                        tracing::warn!(storage, %error, "releasing a freed storage's creating handle failed");
+                    }
                 }
-            }
-            Some(Done::Released { storages })
-        });
+
+                // The allocations' last drops queued their sessions' unmaps and import-handle
+                // releases before their holds ended, and the reclaimer runs this process's
+                // releases in order: once the flush returns they all ran. A failed one leaves
+                // its storage allocated until this process exits, which the flush reports.
+                if let Err(error) = platform::reclaim::flush() {
+                    tracing::warn!(%error, "tearing down a freed storage's mappings failed");
+                }
+                Some(Done::Released { storages })
+            });
+        }
     }
 
     /// Take what a helper finished; returns the report it makes to the

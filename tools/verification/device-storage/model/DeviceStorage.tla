@@ -317,7 +317,11 @@ Drop(Gone(_, _)) ==
              IN IF kept = {} THEN NoTensor ELSE [ten[id] EXCEPT !.ret = kept]]
 
 (* The tensors become `tens`, and the retained storages none of them lies   *)
-(* in are released (`spec_settled`).                                        *)
+(* in are released (`spec_settled`). A released storage leaves its quota    *)
+(* at once, which holds of the GPU because the server responds to the      *)
+(* request that released it only once the Transfer Server holds nothing of *)
+(* it (`Request::Released`): no copy, mapping or creating handle, so its   *)
+(* bytes have left the GPU before the requester can allocate them again.   *)
 Settle(tens) ==
     /\ ten' = tens
     /\ sto' = [s \in Storages |->
