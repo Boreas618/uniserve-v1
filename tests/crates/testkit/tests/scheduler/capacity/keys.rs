@@ -765,3 +765,193 @@ fn a_map_missed_during_a_clone_gives_its_tail_back_after_the_copy() {
     );
     assert_eq!(harness.held(), 0);
 }
+
+/// Replacing only `speculative_config.model` / `model_dir` in a kernel generation keeps the
+/// epoch's startup page seeds and package code unchanged, so the drafter's weights identity
+/// carried in `Numerics` must isolate draft-cache block keys across switch, trial, commit and
+/// rollback: blocks cached under drafter A are never matched under drafter B (or the trial
+/// between them), and rolling back to drafter A restores drafter A's block keys without matching
+/// anything drafter B or the trial wrote.
+#[test]
+fn a_generation_changing_only_the_drafter_keys_draft_cache_blocks_apart() {
+    use crossbeam_channel::bounded;
+    use engine::batch::Numerics;
+
+    let build = compile::Build::new("meta", "meta", "meta");
+    let kernels = proto::config::Kernels::new();
+    let drafter_a = Key([0x11; 32]);
+    let drafter_b = Key([0x22; 32]);
+    let numerics_a = Numerics::with_drafter(&build, ("", &kernels), None, Some(&drafter_a));
+    let numerics_b = Numerics::with_drafter(&build, ("", &kernels), None, Some(&drafter_b));
+    let trial = Numerics::trial(numerics_a, numerics_b);
+
+    let mut harness = Deployment::tokens()
+        .speculative(3)
+        .cache(&[
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::append(), BLOCK),
+        ])
+        .numerics(numerics_a)
+        .build();
+
+    let draft_commits = |harness: &Harness, owner: OwnerId| -> Vec<Key> {
+        commits(harness, owner)
+            .into_iter()
+            .filter(|(class, ..)| *class == 1)
+            .map(|(_, _, key, _)| key)
+            .collect()
+    };
+    let draft_pins = |harness: &Harness, skip: usize| -> Vec<Key> {
+        pins(harness, skip)
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::Pin { class: 1, keys, .. } => Some(keys),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    let renumber = |harness: &mut Harness, numerics: Numerics| {
+        let (reply, replied) = bounded(1);
+        harness.apply(Message::Numerics(numerics, reply));
+        replied.try_recv().unwrap();
+    };
+
+    // Drafter A commits draft-cache blocks (class 1), and a second request under drafter A hits them.
+    let first_a = served(&mut harness, token(1, 12, 1));
+    let draft_a = draft_commits(&harness, first_a);
+    assert_eq!(
+        draft_a.len(),
+        3,
+        "three full draft-cache blocks under drafter A"
+    );
+
+    let mut hit_a = token(2, 12, 1);
+    hit_a.prompt_token_ids = prompt(1, 12);
+    let skip = harness.taken().len();
+    served(&mut harness, hit_a);
+    assert_eq!(draft_pins(&harness, skip), draft_a[..2]);
+
+    // Switching to the trial between drafter A and drafter B isolates cached draft blocks.
+    renumber(&mut harness, trial);
+    let mut on_trial = token(3, 12, 1);
+    on_trial.prompt_token_ids = prompt(1, 12);
+    let skip = harness.taken().len();
+    let trial_owner = served(&mut harness, on_trial);
+    assert!(
+        draft_pins(&harness, skip).is_empty(),
+        "trial must not pin drafter A's draft-cache blocks"
+    );
+    let draft_trial = draft_commits(&harness, trial_owner);
+    assert_eq!(draft_trial.len(), 3);
+    assert!(
+        draft_trial.iter().all(|key| !draft_a.contains(key)),
+        "trial draft-cache keys must differ from drafter A's"
+    );
+
+    // Committing drafter B produces distinct draft-cache keys and pins nothing from A or trial.
+    renumber(&mut harness, numerics_b);
+    let mut on_b = token(4, 12, 1);
+    on_b.prompt_token_ids = prompt(1, 12);
+    let skip = harness.taken().len();
+    let owner_b = served(&mut harness, on_b);
+    assert!(
+        draft_pins(&harness, skip).is_empty(),
+        "drafter B must not pin drafter A's or trial's draft-cache blocks"
+    );
+    let draft_b = draft_commits(&harness, owner_b);
+    assert_eq!(draft_b.len(), 3);
+    assert!(
+        draft_b
+            .iter()
+            .all(|key| !draft_a.contains(key) && !draft_trial.contains(key)),
+        "drafter B's draft-cache keys must differ from both drafter A's and trial's"
+    );
+
+    // Rolling back to drafter A triggers a fresh replacement version: it pins nothing from
+    // drafter B or the trial, commits its own distinct draft-cache keys, and serves hits under
+    // those keys on subsequent requests.
+    renumber(&mut harness, numerics_a);
+    let mut back_to_a = token(5, 12, 1);
+    back_to_a.prompt_token_ids = prompt(1, 12);
+    let skip = harness.taken().len();
+    let owner_back = served(&mut harness, back_to_a);
+    assert!(
+        draft_pins(&harness, skip).is_empty(),
+        "rollback to drafter A must never pin drafter B's or trial's draft-cache blocks"
+    );
+    let draft_back = draft_commits(&harness, owner_back);
+    assert_eq!(draft_back.len(), 3);
+    assert!(
+        draft_back
+            .iter()
+            .all(|key| !draft_b.contains(key) && !draft_trial.contains(key)),
+        "post-rollback draft-cache keys must differ from drafter B's and trial's"
+    );
+
+    let mut hit_back = token(6, 12, 1);
+    hit_back.prompt_token_ids = prompt(1, 12);
+    let skip = harness.taken().len();
+    served(&mut harness, hit_back);
+    assert_eq!(draft_pins(&harness, skip), draft_back[..2]);
+
+    // Across two fresh epochs sharing one buffer pool (same initial declaration version),
+    // identical drafter A shares `draft_a` keys while a different drafter B produces distinct
+    // draft-cache keys and never pins `draft_a`.
+    let spec_deployment = |numerics: Numerics| {
+        Deployment::tokens()
+            .speculative(3)
+            .cache(&[
+                (ContextPolicy::append(), BLOCK),
+                (ContextPolicy::append(), BLOCK),
+            ])
+            .numerics(numerics)
+    };
+    let mut epoch1 = spec_deployment(numerics_a).build();
+    let epoch1_owner = served(&mut epoch1, token(1, 12, 1));
+    let epoch1_draft_a = draft_commits(&epoch1, epoch1_owner);
+    assert_eq!(epoch1_draft_a, draft_a);
+
+    let mut epoch2_b = epoch1.beside(spec_deployment(numerics_b));
+    let mut req_b = token(11, 12, 1);
+    req_b.prompt_token_ids = prompt(1, 12);
+    let skip = epoch2_b.taken().len();
+    let epoch2_b_owner = served(&mut epoch2_b, req_b);
+    assert!(
+        draft_pins(&epoch2_b, skip).is_empty(),
+        "a fresh epoch with drafter B must not pin drafter A's cached draft blocks"
+    );
+    let epoch2_draft_b: Vec<Key> = epoch2_b
+        .taken()
+        .into_iter()
+        .skip(skip)
+        .filter_map(|request| match request {
+            Request::Commit {
+                owner,
+                class: 1,
+                key,
+                ..
+            } if owner == epoch2_b_owner => Some(key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(epoch2_draft_b.len(), 3);
+    assert!(
+        epoch2_draft_b
+            .iter()
+            .all(|key| !epoch1_draft_a.contains(key)),
+        "a fresh epoch with drafter B must commit distinct draft-cache keys from drafter A"
+    );
+
+    let epoch1_back = epoch2_b.roll_back();
+    let mut epoch3_a = epoch1_back.beside(spec_deployment(numerics_a));
+    let mut req_a = token(12, 12, 1);
+    req_a.prompt_token_ids = prompt(1, 12);
+    let skip = epoch3_a.taken().len();
+    served(&mut epoch3_a, req_a);
+    assert_eq!(
+        draft_pins(&epoch3_a, skip),
+        epoch1_draft_a[..2],
+        "a fresh epoch with the same drafter A pins drafter A's cached draft blocks"
+    );
+}

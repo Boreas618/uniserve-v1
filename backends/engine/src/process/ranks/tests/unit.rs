@@ -234,3 +234,81 @@ mod widest_unit {
         }
     }
 }
+
+mod drafter_identity_unit {
+    use std::path::Path;
+
+    use crate::process::ranks::drafter_identity;
+
+    fn write_drafter(dir: &Path, payload: [u8; 4]) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"architectures":["DSparkDraftModel"]}"#,
+        )
+        .unwrap();
+        let header = br#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut bytes = Vec::with_capacity(8 + header.len() + payload.len());
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(&payload);
+        std::fs::write(dir.join("model.safetensors"), bytes).unwrap();
+    }
+
+    #[test]
+    fn drafter_identity_distinguishes_drafter_checkpoints_and_drives_distinct_numerics() {
+        let root = tempfile::tempdir().unwrap();
+        let dir_a = root.path().join("drafter-a");
+        let dir_b = root.path().join("drafter-b");
+        write_drafter(&dir_a, [1, 2, 3, 4]);
+        write_drafter(&dir_b, [5, 6, 7, 8]);
+
+        let id_a = drafter_identity(4, Some(&dir_a), "auto")
+            .unwrap()
+            .expect("active separate drafter A has a weights identity");
+        let id_b = drafter_identity(4, Some(&dir_b), "auto")
+            .unwrap()
+            .expect("active separate drafter B has a weights identity");
+        assert_ne!(id_a, id_b);
+        assert_eq!(
+            drafter_identity(4, Some(&dir_a), "auto").unwrap(),
+            Some(id_a)
+        );
+        assert_eq!(drafter_identity(0, Some(&dir_a), "auto").unwrap(), None);
+        assert_eq!(drafter_identity(4, None, "auto").unwrap(), None);
+
+        // Dummy load mode still distinguishes separate drafter directories by their config sidecar.
+        let dummy_a = drafter_identity(4, Some(&dir_a), "dummy").unwrap();
+        let dummy_b = drafter_identity(4, Some(&dir_b), "dummy").unwrap();
+        assert!(dummy_a.is_some() && dummy_b.is_some() && dummy_a != dummy_b);
+
+        // Identical packages and device slices with different drafters compute distinct numerics,
+        // and returning to drafter A restores the exact original numerics.
+        let builtins = proto::config::Package::default();
+        let slices = ("slice".to_owned(), None);
+        let numerics_none = crate::modules::numerics((&builtins, None), &slices, None);
+        let numerics_a = crate::modules::numerics((&builtins, None), &slices, Some(&id_a));
+        let numerics_b = crate::modules::numerics((&builtins, None), &slices, Some(&id_b));
+        assert_ne!(numerics_a, numerics_none);
+        assert_ne!(numerics_b, numerics_none);
+        assert_ne!(numerics_a, numerics_b);
+        assert_eq!(
+            crate::modules::numerics((&builtins, None), &slices, Some(&id_a)),
+            numerics_a
+        );
+
+        // Replacing a shard in place changes its file identity and thus its drafter identity.
+        let updated = root.path().join("drafter-a-new.safetensors");
+        let header = br#"{"w":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#;
+        let mut bytes = Vec::with_capacity(8 + header.len() + 8);
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(&[9; 8]);
+        std::fs::write(&updated, bytes).unwrap();
+        std::fs::rename(&updated, dir_a.join("model.safetensors")).unwrap();
+        let id_a_replaced = drafter_identity(4, Some(&dir_a), "auto")
+            .unwrap()
+            .expect("replaced drafter A has a weights identity");
+        assert_ne!(id_a_replaced, id_a);
+    }
+}
