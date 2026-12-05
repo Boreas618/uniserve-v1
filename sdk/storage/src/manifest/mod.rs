@@ -601,11 +601,21 @@ pub struct Planning {
     /// time each rank's inbound copies take on each GPU, and the assignment; zero when the
     /// target ranks run on their GPUs already.
     pub assignment_seconds: f64,
+    /// Matching every target region against the source regions of its tensor: the mappings,
+    /// the conversions and the blocks the copies divide.
+    #[serde(default)]
+    pub regions_seconds: f64,
     /// Dividing the blocks among their sources: the linear programs of [`sources`].
     pub sources_seconds: f64,
     /// Decomposing the copies between GPUs into permutation rounds ([`rounds`]).
     #[serde(default)]
     pub rounds_seconds: f64,
+    /// Cutting the divided blocks into copies at chunk bounds and whole rows.
+    #[serde(default)]
+    pub copies_seconds: f64,
+    /// Digesting the request and the manifest, which name it to every rank and host.
+    #[serde(default)]
+    pub digest_seconds: f64,
     /// The whole computation, from the request to the digest.
     pub seconds: f64,
 }

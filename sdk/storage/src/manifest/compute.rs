@@ -255,10 +255,6 @@ impl<'r> Context<'r> {
         }
     }
 
-    fn sources_for(&self, tensor: &str) -> &[FieldRef] {
-        self.sources.get(tensor).map_or(&[], Vec::as_slice)
-    }
-
     fn group_fields(&self, side: Side, rank: u32, group: &str) -> &[FieldRef] {
         self.groups
             .get(&(side, rank))
@@ -504,7 +500,14 @@ struct Ordered {
 }
 
 impl<'r> Overlaps<'r> {
+    /// The index of the source fields' regions as they are stored.
     fn of(context: &Context<'r>) -> Self {
+        Self::by(context, |field| &field.logical)
+    }
+
+    /// The index of the source fields' regions as `held` states each: as stored, or in the form
+    /// a copy reads it in.
+    fn by(context: &Context<'r>, held: impl Fn(&'r Field) -> &'r Logical) -> Self {
         let by_tensor = context
             .sources
             .iter()
@@ -515,7 +518,7 @@ impl<'r> Overlaps<'r> {
                     unordered: Vec::new(),
                 };
                 for (position, source) in sources.iter().enumerate() {
-                    match first_indices(&context.field(Side::Source, *source).logical) {
+                    match first_indices(held(context.field(Side::Source, *source))) {
                         Some((first, last)) => {
                             ordered.widest = ordered.widest.max(last - first);
                             ordered.fields.push((first, last, position, *source));
@@ -535,11 +538,17 @@ impl<'r> Overlaps<'r> {
     /// The source fields of `field`'s tensor whose first-dimension indices can meet `field`'s,
     /// in the order the request states them, so sums over them add in one order.
     fn meeting(&self, field: &Field) -> Vec<FieldRef> {
-        let Some(ordered) = self.by_tensor.get(field.tensor.as_str()) else {
+        self.meeting_indices(&field.tensor, first_indices(&field.logical))
+    }
+
+    /// The source fields of `tensor` whose first-dimension indices can meet `indices` (the first
+    /// and last index; `None` meets every field), in the order the request states them.
+    fn meeting_indices(&self, tensor: &str, indices: Option<(u64, u64)>) -> Vec<FieldRef> {
+        let Some(ordered) = self.by_tensor.get(tensor) else {
             return Vec::new();
         };
         let mut met: Vec<(usize, FieldRef)> = ordered.unordered.clone();
-        match first_indices(&field.logical) {
+        match indices {
             Some((first, last)) => {
                 // A source meets `first..=last` only if it begins at or before `last` and ends
                 // at or after `first`, so it begins no earlier than `first - widest`.
@@ -798,8 +807,10 @@ pub(super) fn compute(request: &Request) -> Result<Manifest> {
     let assigned = started.elapsed();
     let gpus: Vec<Gpu> = assignment.iter().map(|&gpu| request.gpus[gpu]).collect();
     let mut manifest = Draft::new(&context, gpus).build()?;
+    let digesting = Instant::now();
     manifest.request = request.digest()?;
     manifest.digest = manifest.compute_digest()?;
+    manifest.planning.digest_seconds = digesting.elapsed().as_secs_f64();
     manifest.planning.assignment_seconds = assigned.as_secs_f64();
     manifest.planning.seconds = started.elapsed().as_secs_f64();
     Ok(manifest)
@@ -808,6 +819,12 @@ pub(super) fn compute(request: &Request) -> Result<Manifest> {
 /// One GPU assignment's manifest under construction.
 struct Draft<'c, 'r> {
     context: &'c Context<'r>,
+    /// The source fields of each tensor ordered along its first dimension, as stored and as a
+    /// copy reads each (in canonical form when encoded), so a target region visits only the
+    /// sources that can meet it: a tensor stacking a layer's experts holds a field per expert
+    /// and rank on each side.
+    stored: Overlaps<'r>,
+    read: Overlaps<'r>,
     gpus: Vec<Gpu>,
     mappings: Vec<Mapping>,
     stagings: Vec<Staging>,
@@ -823,6 +840,14 @@ impl<'c, 'r> Draft<'c, 'r> {
     fn new(context: &'c Context<'r>, gpus: Vec<Gpu>) -> Self {
         Self {
             context,
+            stored: Overlaps::of(context),
+            read: Overlaps::by(context, |field| match &field.encoding {
+                Encoding::Encoded {
+                    canonical: Some(canonical),
+                    ..
+                } => &canonical.logical,
+                _ => &field.logical,
+            }),
             gpus,
             mappings: Vec::new(),
             stagings: Vec::new(),
@@ -836,9 +861,11 @@ impl<'c, 'r> Draft<'c, 'r> {
     }
 
     fn build(mut self) -> Result<Manifest> {
+        let matching = Instant::now();
         for rank in 0..self.context.target_rank_count() {
             self.rank(rank as u32)?;
         }
+        let regions_seconds = matching.elapsed().as_secs_f64();
         let dividing = Instant::now();
         let (links, transfer) = self.choose_sources()?;
         let sources_seconds = dividing.elapsed().as_secs_f64();
@@ -848,7 +875,9 @@ impl<'c, 'r> Draft<'c, 'r> {
         } else {
             self.context.request.task_ns as f64 / 1e9 + transfer
         };
+        let cutting = Instant::now();
         let copies = self.copies()?;
+        let copies_seconds = cutting.elapsed().as_secs_f64();
         let scheduling = Instant::now();
         let schedule = self.schedule(copies);
         let rounds_seconds = scheduling.elapsed().as_secs_f64();
@@ -867,8 +896,10 @@ impl<'c, 'r> Draft<'c, 'r> {
             links,
             makespan,
             planning: Planning {
+                regions_seconds,
                 sources_seconds,
                 rounds_seconds,
+                copies_seconds,
                 ..Planning::default()
             },
             digest: [0; 32],
@@ -1185,10 +1216,14 @@ impl<'c, 'r> Draft<'c, 'r> {
                     .any(|segment| segment.span.intersect(span).is_some())
             })
         };
-        let sources: Vec<(FieldRef, Form, &Logical)> = context
-            .sources_for(&field.tensor)
-            .iter()
-            .filter_map(|&source| {
+        let first = logical
+            .first()
+            .and_then(|span| Some(span.start).zip(span.last()));
+        let sources: Vec<(FieldRef, Form, &Logical)> = self
+            .read
+            .meeting_indices(&field.tensor, first)
+            .into_iter()
+            .filter_map(|source| {
                 let other = context.field(Side::Source, source);
                 if other.logical.shape != field.logical.shape {
                     return None;
@@ -1277,18 +1312,18 @@ impl<'c, 'r> Draft<'c, 'r> {
     fn same_sources(&self, at: FieldRef) -> Candidates {
         let context = self.context;
         let field = context.field(Side::Target, at);
-        context
-            .sources_for(&field.tensor)
-            .iter()
+        self.stored
+            .meeting(field)
+            .into_iter()
             .filter(|source| {
-                let other = context.field(Side::Source, **source);
+                let other = context.field(Side::Source, *source);
                 other.encoding == field.encoding
                     && other.dtype == field.dtype
                     && other.shape == field.shape
                     && other.strides == field.strides
                     && other.logical == field.logical
             })
-            .map(|source| (*source, Form::Stored))
+            .map(|source| (source, Form::Stored))
             .collect()
     }
 
