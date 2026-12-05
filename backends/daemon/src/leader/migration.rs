@@ -33,11 +33,11 @@
 //! crosses the daemon's exec with its response (`node::handoff::StreamHandoff::record`), and
 //! the next image's stream migrates from it as this one would have, with what the stream carries
 //! beside it ([`Continuity`]): a migration whose continuation was not submitted yet, which the
-//! next image submits, and what the consumer read. The request's consumer reads one stream throughout
-//! ([`RequestEvents`]): the new engine continues after the last token it
-//! received and charges the request's whole usage, or continues the
-//! trajectory from the stored step, and the daemon's detokenizer,
-//! stop-string matcher and response assembly keep their state.
+//! next image submits, and what the consumer read, the prompt positions whose scores it received
+//! among it. The request's consumer reads one stream throughout ([`RequestEvents`]): the new
+//! engine continues after the last token it received and charges the request's whole usage, or
+//! continues the trajectory from the stored step, and the daemon's detokenizer, stop-string
+//! matcher and response assembly keep their state.
 //!
 //! A token request that scores its prompt (`prompt_logprobs`) and leaves
 //! before its first token, in the middle of its prefill, received the scores
@@ -349,6 +349,14 @@ pub(crate) struct Continuity {
     /// replica and its scheduler's index in its engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) decode: Option<(u32, u32)>,
+    /// The prompt positions whose scores the consumer received, from every engine that served
+    /// the request.
+    #[serde(default)]
+    pub(crate) prompt_positions: u64,
+    /// The positions the engine serving now scores again that the consumer received from one
+    /// before it, which the stream still drops.
+    #[serde(default)]
+    pub(crate) repeated_positions: u64,
 }
 
 impl Continuity {
@@ -491,8 +499,9 @@ impl Migrator {
             pending,
             resumed: scheduled,
             scheduled,
-            prompt_positions: 0,
-            repeated_positions: 0,
+            prompt_positions: usize::try_from(continuity.prompt_positions).unwrap_or(usize::MAX),
+            repeated_positions: usize::try_from(continuity.repeated_positions)
+                .unwrap_or(usize::MAX),
             migrated_at: None,
             open: true,
         })
@@ -895,6 +904,8 @@ impl RequestEvents {
                 epoch: self.pending.as_ref().map_or(0, |migration| migration.epoch),
                 scheduled: Some(self.scheduled),
                 decode: self.decode,
+                prompt_positions: self.prompt_positions as u64,
+                repeated_positions: self.repeated_positions as u64,
             },
         };
         self.open = false;
@@ -1762,6 +1773,90 @@ mod tests {
         };
         assert_eq!(continued.lend, Some(lend()));
         assert_eq!(continued.generated_token_ids, [u32::from(b'a')]);
+    }
+
+    /// A request that scores its prompt, handed over by an exec in the middle of its prefill and
+    /// drained after it, receives every prompt score once: the next image knows the positions
+    /// its consumer received, and the stream drops them when the next engine scores the prompt
+    /// from its start again.
+    #[tokio::test]
+    async fn an_exec_in_a_scoring_prefill_repeats_no_prompt_score() {
+        let prompt: Vec<u32> = b"abcdefgh".iter().copied().map(u32::from).collect();
+
+        // The first engine sends the scores of positions 1 and 2 before the exec, and those of
+        // 3 and 4, which its journal holds past the consumer's position, after it; then drains.
+        let sent = prompt.clone();
+        let (first, _) = scripted_client(1, move |arrival| match arrival {
+            Arrival::Submitted(_) => vec![scheduling(), scores(&sent, 1..3)],
+            Arrival::TakenOver(_) => vec![
+                scores(&sent, 3..5),
+                migratable(MigrationCause::Drain, 0, &[]),
+            ],
+        });
+        let (leader, hold) = deployment(Arc::new(first));
+        let mut asking = request(1);
+        asking.prompt_token_ids = prompt.clone();
+        asking.sampling.return_prompt_logprobs = true;
+        asking.sampling.n_prompt_logprobs = 2;
+        let (mut events, _) = leader
+            .submit(Request::Generation(Box::new(asking)))
+            .await
+            .unwrap();
+
+        let leading = |positions: &[PositionLogprobs]| -> Vec<u32> {
+            positions
+                .iter()
+                .map(|position| position.entries[0].token_id)
+                .collect()
+        };
+        let mut received = Vec::new();
+        while received.len() < 2 {
+            match events.recv().await {
+                Some(Event::PromptLogprobs { positions }) => received.extend(leading(&positions)),
+                Some(event) if event.is_terminal() => panic!("{event:?}"),
+                Some(_) => {}
+                None => panic!("the request ended in its prefill"),
+            }
+        }
+        let mut next = across_exec(&leader, 0, &mut events);
+        drop(events);
+
+        // The engine of the epoch the first drains to scores every position again when the
+        // continuation asks for the scores, as an engine does.
+        let sent = prompt.clone();
+        let (following, _) = scripted_client(2, move |arrival| {
+            let asks = matches!(
+                arrival,
+                Arrival::Submitted(Request::Generation(request))
+                    if request.sampling.prompt_logprobs_requested()
+            );
+            let mut events = vec![scheduling()];
+            if asks {
+                events.extend([scores(&sent, 1..4), scores(&sent, 4..8)]);
+            }
+            events.push(Event::TextToken {
+                id: u32::from(b'z'),
+                logprob: None,
+            });
+            events.push(finished(1));
+            events
+        });
+        let following = Arc::new(following);
+        hold.set_target(HoldTarget::Engine(Arc::clone(&following)));
+
+        let end = loop {
+            match tokio::time::timeout(Duration::from_secs(5), next.recv())
+                .await
+                .expect("the request goes on")
+            {
+                Some(Event::PromptLogprobs { positions }) => received.extend(leading(&positions)),
+                Some(event) if event.is_terminal() => break event,
+                Some(_) => {}
+                None => panic!("the request ended without a terminal event"),
+            }
+        };
+        assert!(matches!(end, Event::Finished { .. }), "{end:?}");
+        assert_eq!(received, prompt[1..], "every position once, in order");
     }
 
     /// A media request continues from the calls its previous life computed, its pages named by
