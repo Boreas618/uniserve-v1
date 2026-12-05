@@ -159,7 +159,7 @@ The engines' device operations (the uses each batch issues over device ranges, t
 | `hlse_conformance_refusals_total` | `replica`, `epoch`, `checker` | Operations it refused (written every report, `0` while none) |
 | `log` event, `source` `conformance` | `replica`, `epoch`, `checker` | `operation`, `rule`, `input` (the refused operation's fields), `message` |
 
-The checker is `device_model`. Another checker of the device interface reports under its own name in the same rows.
+Two checkers report in these rows. `device_model` is the device ledger, which runs only in an epoch with `device_check = true`. `permission_map` is the region permission map (`hlse_core::regions::PermissionMap`, proved with Verus beside the device model), which every engine process runs always: each map, unmap and in-place remap of a directly addressed region (a graph-pool block, a weight's mapping, an allocation of the process) asks it first, and an operation it refuses is not made, so the region stays mapped and its memory leaks rather than being released early. A refusal of either checker fails the gate.
 
 **The gate.** Once the update converged, the gate command reads these rows through the admin socket and judges the epoch every replica serves now:
 
@@ -169,7 +169,7 @@ admin=$(jq -r 'select(.state == "serving") | .endpoints.admin | ltrimstr("unix:"
 python3 -I tools/verification/device/scripts/live_gate.py --admin "$admin" --revision 12
 ```
 
-`--revision` is the revision the update wrote ([Packages](#packages)): a replica that still serves an earlier one makes the verdict inconclusive. `--checker NAME` (repeatable, default `device_model`) names the checkers every serving replica must have reported; any other checker a replica reported is judged as well. The command prints the rules it checked, then one line per serving replica and checker with the operations checked and refused, and exits with one of three statuses:
+`--revision` is the revision the update wrote ([Packages](#packages)): a replica that still serves an earlier one makes the verdict inconclusive. `--checker NAME` (repeatable, default `device_model` and `permission_map`) names the checkers every serving replica must have reported; any other checker a replica reported is judged as well. The command prints the rules it checked, then one line per serving replica and checker with the operations checked and refused, and exits with one of three statuses:
 
 | Status | Verdict | Meaning |
 | --- | --- | --- |
@@ -188,6 +188,7 @@ The rules, each enforced by the model's refusal rules named in parentheses:
 | address | A range is mapped again only once it was unmapped (`Address`) |
 | contents | A use reads a range only after a write that fills every byte of it was issued since the range was mapped or placed for a new holder (`Unwritten`, `Access`, `Page`) |
 | tables | A device-table entry names only a held arena unit; a unit is given back or grown only once no entry names it and every table-reading step issued while one did ended (`Unit`, `Table`, `Stamp`) |
+| region | A region is mapped only over addresses no held region covers; it is unmapped only once its owner retired it and no lease of it is held; its backing is replaced in place or given back only while every use its device was given was observed (`Empty`, `Overlap`, `State`, `Device`) |
 
 An operation that names a stream, rank, range, point or lease the ledger does not hold (`Unknown`), a batch out of a rank's order (`Batch`) or a count past what the model counts (`Capacity`) is refused as not well formed.
 

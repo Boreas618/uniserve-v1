@@ -21,6 +21,16 @@ pub enum Error {
         leases: usize,
     },
 
+    /// An operation on a directly addressed region the process's verified permission map
+    /// refused (`regions`): the driver was not called, and the region stays as it was.
+    #[error("the region permission map refused the {operation}: rule {rule}")]
+    Refused {
+        /// The operation asked for (`map`, `retire`, `drain`, `unmap`, `suspend`, ...).
+        operation: &'static str,
+        /// The rule it broke.
+        rule: String,
+    },
+
     /// A shared library could not be opened (for example, no NVIDIA driver).
     #[error("cannot load {library}: {source}")]
     Load {

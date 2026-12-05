@@ -36,7 +36,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use platform::{Allocator, Budget, Buffer, DeviceId, DeviceRange, Lease, Lender, PoolKind};
+use platform::{Allocator, Budget, Buffer, DeviceId, DeviceRange, Lease, Lender, PoolKind, Quiet};
 use proto::request::wire::{DeviceMemory, PoolMemory};
 use storage::Item;
 
@@ -350,43 +350,53 @@ impl GraphPool {
         self.give_back(taken.into_iter().map(|(_, _, region)| region).collect())
     }
 
-    /// Gives `regions` back to the device: each whose leases all returned at once, and each
-    /// still leased (a graph captured over it, or a tensor over it, exists, or a dropped graph's
-    /// last replay has not ended) once its last lease returns, at a later operation of the pool
-    /// ([`GraphPool::reap`]). A retiring region stays mapped at its addresses and counted in the
-    /// quota, and the allocator hands out none of its addresses, so no use of a leased range can
-    /// meet another region's memory there.
+    /// Gives `regions` back to the device: each is retired in the region permission map at once,
+    /// and unmapped once its leases all returned: at once, or, still leased (a graph captured
+    /// over it, or a tensor over it, exists, or a dropped graph's last replay has not ended), once
+    /// its last lease returns, at a later operation of the pool ([`GraphPool::reap`]). A retiring
+    /// region stays mapped at its addresses and counted in the quota, and the allocator hands out
+    /// none of its addresses, so no use of a leased range can meet another region's memory there.
     ///
     /// # Errors
     ///
-    /// The reclaimer's failure, or the driver's refusal to unmap a region; the rest are given
-    /// back all the same.
+    /// The permission map's refusal to retire a region (one retired already), the reclaimer's
+    /// failure, or a refusal to unmap a region; the rest are given back all the same, and a
+    /// region whose retirement was refused stays mapped.
     fn give_back(&mut self, regions: Vec<Region>) -> Result<()> {
-        self.retiring.extend(regions);
-        self.reap()
+        let mut retired = Ok(());
+        for region in regions {
+            let result = lock(&self.allocator).retire(&region.buffer);
+            if retired.is_ok() {
+                retired = result.map_err(Error::from);
+            }
+            self.retiring.push(region);
+        }
+        let reaped = self.reap();
+        retired.and(reaped)
     }
 
     /// Gives back every retiring region of which no lease is held, once the leases dropped so far
-    /// were returned (`platform::Lender::idle`); the others stay retiring.
+    /// were returned: its lender states it drained (`platform::Lender::drained`), which the
+    /// region permission map takes before it grants the unmap; the others stay retiring.
     ///
     /// # Errors
     ///
-    /// The reclaimer's failure, or the driver's refusal to unmap a region; the rest are given
-    /// back all the same.
+    /// The reclaimer's failure, or the permission map's or the driver's refusal to unmap a
+    /// region; the rest are given back all the same.
     pub fn reap(&mut self) -> Result<()> {
         if self.retiring.is_empty() {
             return Ok(());
         }
         let mut released = Ok(());
         for region in std::mem::take(&mut self.retiring) {
-            match region.lender.idle() {
-                Ok(true) => {
-                    let result = lock(&self.allocator).release(region.buffer);
+            match region.lender.drained() {
+                Ok(Some(drained)) => {
+                    let result = lock(&self.allocator).release(region.buffer, drained);
                     if released.is_ok() {
                         released = result.map_err(Error::from);
                     }
                 }
-                Ok(false) => {
+                Ok(None) => {
                     tracing::info!(
                         leases = region.lender.leases(),
                         bytes = region.buffer.len(),
@@ -456,19 +466,25 @@ impl GraphPool {
         Arc::clone(&self.usage)
     }
 
+    /// The device the pools map on.
+    pub fn device(&self) -> DeviceId {
+        lock(&self.allocator).device()
+    }
+
     /// Gives the pools' storage back to the device for a sleeping rank: every region's bytes
     /// are kept in page-locked host memory, its addresses stay reserved, and the pools'
-    /// reservation in the quota drops to nothing.
+    /// reservation in the quota drops to what the regions still retiring map.
     ///
-    /// The caller has waited for every stream that addresses the pools, and nothing reads or
-    /// writes them until [`GraphPool::restore`] returned.
+    /// `quiet` states that the device ran every use it was given (`platform::quiesce`), which
+    /// the region permission map requires before it grants each block's suspension; nothing
+    /// reads or writes the pools until [`GraphPool::restore`] returned.
     ///
     /// # Errors
     ///
-    /// When a copy or an unmapping fails; what was suspended before the failure stays
-    /// suspended and [`GraphPool::restore`] brings it back.
-    pub fn suspend(&mut self) -> Result<()> {
-        Ok(lock(&self.allocator).suspend()?)
+    /// When a copy, the permission map or an unmapping refuses; what was suspended before the
+    /// failure stays suspended and [`GraphPool::restore`] brings it back.
+    pub fn suspend(&mut self, quiet: &Quiet) -> Result<()> {
+        Ok(lock(&self.allocator).suspend(quiet)?)
     }
 
     /// Maps storage at every region's address again, with the bytes it held, and reserves the
@@ -480,9 +496,10 @@ impl GraphPool {
     /// # Errors
     ///
     /// When the driver or the quota refuses a mapping: every pool then stays suspended, and
-    /// the restore may be tried again.
-    pub fn restore(&mut self) -> Result<()> {
-        Ok(lock(&self.allocator).restore()?)
+    /// the restore may be tried again. A pool restored before the refusal is suspended again
+    /// under `quiet`, the device's observation taken before this call.
+    pub fn restore(&mut self, quiet: &Quiet) -> Result<()> {
+        Ok(lock(&self.allocator).restore(quiet)?)
     }
 }
 

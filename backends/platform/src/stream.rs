@@ -179,6 +179,106 @@ static IDLE: std::sync::LazyLock<Mutex<IdlePool<Idle>>> = std::sync::LazyLock::n
     Mutex::default()
 });
 
+/// One stream this process created and has not destroyed: its device, its handle and the
+/// retention of its context, by which [`quiesce`] records a point on it.
+struct Created {
+    device: DeviceId,
+    raw: Handle,
+    retention: Retention,
+}
+
+// SAFETY: as for `Stream`: the handle is only passed to thread-safe driver calls (an event
+// record) while the registry's lock keeps its stream from being destroyed.
+unsafe impl Send for Created {}
+
+/// Every stream this process created and has not destroyed, idle ones included: the streams any
+/// device work of the process was issued on, which [`quiesce`] observes. A stream is entered when
+/// it is created and leaves when it is destroyed, under this lock, so a point is never recorded
+/// on a destroyed stream.
+static CREATED: Mutex<Vec<Created>> = Mutex::new(Vec::new());
+
+/// Enters a stream the process just created into [`CREATED`].
+fn created(device: DeviceId, raw: Handle, retention: &Retention) {
+    lock(&CREATED).push(Created {
+        device,
+        raw,
+        retention: retention.clone(),
+    });
+}
+
+/// Destroys `raw`, a stream this process created, and takes it out of [`CREATED`].
+fn destroy(raw: Handle) {
+    let mut created = lock(&CREATED);
+    created.retain(|stream| stream.raw != raw);
+    if let Ok(driver) = driver() {
+        // SAFETY: the stream was created by this process and is destroyed once, here, while
+        // its context's retention is alive. The driver defers physical release until its queued
+        // work completes.
+        let _ = unsafe { (driver.stream_destroy)(raw) };
+    }
+}
+
+/// The observation that a device ran every use it was given: every stream of the device this
+/// process created was passed by the device up to a point recorded on it ([`quiesce`]). Only
+/// [`quiesce`] makes one, so code outside this crate cannot state that a device is quiet without
+/// observing it:
+///
+/// ```compile_fail,E0451
+/// let quiet = platform::Quiet { device: platform::DeviceId(0) };
+/// ```
+#[derive(Debug)]
+pub struct Quiet {
+    device: DeviceId,
+}
+
+impl Quiet {
+    /// The device that is quiet.
+    pub fn device(&self) -> DeviceId {
+        self.device
+    }
+}
+
+/// Observes that `device` ran every use issued to it so far: a point is recorded on every stream
+/// of the device this process created, and each is waited for. A stream that is capturing runs
+/// nothing on the device (its uses run when the graph is replayed on another stream), so it is
+/// left out. The caller issues nothing new to the device while it relies on the observation:
+/// what [`crate::Pending`] work the device holds ended, and a remap of the device's regions
+/// (`regions`) may replace their backing.
+///
+/// Work issued on a stream another library created and that no stream of this process waits for
+/// is not observed: the process's device work is issued on its own streams, and a library's
+/// stream it joins through a point of one of them.
+///
+/// # Errors
+///
+/// A device fault reported for a point: whether the device ran the work is then unknown, and no
+/// observation is made.
+pub fn quiesce(device: DeviceId) -> Result<Quiet> {
+    let points = {
+        let created = lock(&CREATED);
+        let mut points = Vec::new();
+        for stream in created.iter().filter(|stream| stream.device == device) {
+            let Retention::Primary { _context: context } = &stream.retention;
+            let view = Stream {
+                raw: stream.raw,
+                device,
+                context: context.raw(),
+                retention: stream.retention.clone(),
+                _created: None,
+            };
+            if view.capture_status()? != CaptureStatus::None {
+                continue;
+            }
+            points.push(Point::record_blocking(&view)?);
+        }
+        points
+    };
+    for point in points {
+        point.wait()?;
+    }
+    Ok(Quiet { device })
+}
+
 /// Removes every idle stream cached in [`IDLE`], releasing their retained
 /// primary contexts. When called outside process teardown (when
 /// [`crate::reclaim::discarding`] is `false`), each removed stream is also
@@ -188,13 +288,10 @@ fn clear_idle() {
     if crate::reclaim::discarding() {
         return;
     }
-    if let Ok(driver) = driver() {
-        for idle in drained {
-            // SAFETY: `idle.raw` was created by this process, removed from
-            // `IDLE`, and is destroyed once here while `idle.retention` keeps
-            // its primary context alive.
-            let _ = unsafe { (driver.stream_destroy)(idle.raw) };
-        }
+    for idle in drained {
+        // `idle.raw` was created by this process and removed from `IDLE`; `idle.retention`
+        // keeps its primary context alive while it is destroyed.
+        destroy(idle.raw);
     }
 }
 
@@ -294,12 +391,7 @@ impl Drop for OwnedStream {
         {
             return;
         }
-        if let Ok(driver) = driver() {
-            // SAFETY: the stream was created by this process and is destroyed
-            // once. The driver defers physical release until its queued work
-            // completes.
-            let _ = unsafe { (driver.stream_destroy)(self.raw) };
-        }
+        destroy(self.raw);
     }
 }
 
@@ -347,6 +439,7 @@ impl Stream {
 
         let context_handle = context.raw();
         let retention = Retention::Primary { _context: context };
+        created(device, raw, &retention);
         Ok(Self {
             raw,
             device,
@@ -381,6 +474,7 @@ impl Stream {
 
         let context_handle = context.raw();
         let retention = Retention::Primary { _context: context };
+        created(device, raw, &retention);
         Ok(Self {
             raw,
             device,
@@ -444,6 +538,7 @@ impl Stream {
             )
         })?;
 
+        created(self.device, raw, &self.retention);
         Ok(Self {
             raw,
             device: self.device,

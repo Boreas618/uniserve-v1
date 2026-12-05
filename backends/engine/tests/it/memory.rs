@@ -606,7 +606,8 @@ fn a_rebind_puts_the_changed_weights_at_the_serving_addresses() {
     load(&target_checkpoint, &reload, DEVICE_ROWS);
     assert_eq!(reload.finish().unwrap(), target);
 
-    assert_eq!(store.rebind(&pairs).unwrap(), 2);
+    let quiet = platform::quiesce(device).unwrap();
+    assert_eq!(store.rebind(&pairs, &quiet).unwrap(), 2);
     assert_eq!(device_bytes(&norm, device), norm_bytes(100.0));
     assert_eq!(
         device_bytes(&embed, device),

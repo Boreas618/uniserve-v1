@@ -264,30 +264,56 @@ pub fn check_device_interface() -> crate::Result<()> {
 
 /// What one checker of the device interface found since the previous [`take_conformance`]: the
 /// operations it checked, those it refused, and the refused ones it keeps with their operations
-/// ([`crate::ledger::KEPT`] over the process's life).
+/// (the first sixteen over the process's life).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Conformance {
-    /// The checker's name: `device_model` for the live ledger over the Verus `DeviceModel`.
+    /// The checker's name: `device_model` for the live ledger over the Verus `DeviceModel`,
+    /// `permission_map` for the region permission map over the Verus `PermissionMap`.
     pub checker: &'static str,
     /// Operations checked since the previous take.
     pub inputs: u64,
     /// Operations refused since the previous take.
     pub refusals: u64,
     /// Refused operations kept since the previous take, in the order they came.
-    pub refused: Vec<crate::ledger::Refused>,
+    pub refused: Vec<Refused>,
 }
 
-/// What each active checker of this process's device interface found since the previous call:
-/// empty when none is active. The process's metrics report call it once a period, so each
-/// report states its interval's counts and the kept refusals it has not stated before.
+/// One refused operation a checker kept: the operation, the rule it broke, and its input in the
+/// process's names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub operation: &'static str,
+    pub rule: String,
+    pub input: String,
+}
+
+/// What each checker of this process's device interface found since the previous call: the
+/// region permission map, which is always on, and the live device ledger when the process checks
+/// the device interface. The process's metrics report call it once a period, so each report
+/// states its interval's counts and the kept refusals it has not stated before.
 pub fn take_conformance() -> Vec<Conformance> {
+    let (inputs, refusals, refused) = crate::regions::take_conformance();
+    let permissions = Conformance {
+        checker: "permission_map",
+        inputs,
+        refusals,
+        refused: refused
+            .into_iter()
+            .map(|(operation, rule, input)| Refused {
+                operation,
+                rule,
+                input,
+            })
+            .collect(),
+    };
+
     let Some(trace) = PROCESS.get().and_then(|process| process.state.as_ref()) else {
-        return Vec::new();
+        return vec![permissions];
     };
     let mut trace = lock(trace);
     let trace = &mut *trace;
     let Some(ledger) = trace.ledger.as_ref() else {
-        return Vec::new();
+        return vec![permissions];
     };
 
     let stats = ledger.stats();
@@ -297,10 +323,19 @@ pub fn take_conformance() -> Vec<Conformance> {
         checker: "device_model",
         inputs: inputs.saturating_sub(taken_inputs),
         refusals: refusals.saturating_sub(taken_refusals),
-        refused: kept.get(taken_kept..).unwrap_or_default().to_vec(),
+        refused: kept
+            .get(taken_kept..)
+            .unwrap_or_default()
+            .iter()
+            .map(|refused| Refused {
+                operation: refused.refusal.op,
+                rule: format!("{:?}", refused.refusal.rule),
+                input: refused.input.clone(),
+            })
+            .collect(),
     };
     trace.taken = (inputs, refusals, kept.len());
-    vec![conformance]
+    vec![conformance, permissions]
 }
 
 /// Whether this process writes file records of `kind` ([`RECORDS`]).

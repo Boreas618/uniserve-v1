@@ -723,7 +723,10 @@ impl Arena {
             return Err(Error::State("trial arena must be segmented"));
         };
         let indices: Vec<usize> = (0..segments.released_from as usize).collect();
-        device.storage.protect_segments(&indices, protection)
+        let quiet = platform::quiesce(device.device)?;
+        device
+            .storage
+            .protect_segments(&indices, protection, &quiet)
     }
 
     /// Base-private [`WriteLease`] into `ImmutableArena`'s writable alias (`immut_rw`) for

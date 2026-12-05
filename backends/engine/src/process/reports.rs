@@ -170,8 +170,8 @@ impl MainProcess {
                     .refused
                     .into_iter()
                     .map(|refused| wire::ConformanceRefusal {
-                        operation: refused.refusal.op.to_owned(),
-                        rule: format!("{:?}", refused.refusal.rule),
+                        operation: refused.operation.to_owned(),
+                        rule: refused.rule,
                         input: refused.input,
                     })
                     .collect(),

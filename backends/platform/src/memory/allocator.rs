@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use super::pool::{Block, Budget, POOLS, PoolKind, VirtualPool};
 use super::vmm::HandleType;
-use crate::{Device, DeviceId, DevicePtr, DeviceRange, Error, Protection, Result};
+use crate::{Device, DeviceId, DevicePtr, DeviceRange, Drained, Error, Protection, Quiet, Result};
 
 /// A block of device storage given out by an [`Allocator`]: its address, the
 /// storage mapped there, its pool, and the descriptor it exports to other
@@ -257,30 +257,49 @@ impl Allocator {
             .collect())
     }
 
-    /// Gives `buffer`'s storage back to the driver for good, where
-    /// [`Self::free`] keeps it mapped for the pool's next allocation: the
-    /// pool's reserved total drops by it, and its addresses are not given out
-    /// again unless they end what the pool gave out. Nothing may address the
-    /// buffer any more.
+    /// Retires `buffer`, which its holder gives back for good: its pool gives its block out no
+    /// more, and [`Self::release`] unmaps it once its lender states no lease of it is held.
     ///
     /// # Errors
     ///
-    /// Fails when `buffer` belongs to another allocator, when its pool is not
-    /// reserved or is suspended, and when the driver refuses the unmap or the
-    /// release, the buffer's storage then being as it was.
-    pub fn release(&mut self, buffer: Buffer) -> Result<()> {
-        if buffer.device() != self.device.id() {
-            return Err(Error::invalid(format!(
-                "{buffer:?} belongs to {}, not to {}",
-                buffer.device(),
-                self.device.id()
-            )));
-        }
+    /// Fails when `buffer` belongs to another allocator, when its pool is not reserved, and when
+    /// the region permission map refuses (a buffer retired already).
+    pub fn retire(&mut self, buffer: &Buffer) -> Result<()> {
+        self.owns(buffer)?;
+        self.pool(buffer.pool())?.retire(buffer.address())
+    }
+
+    /// Gives the retired `buffer`'s storage back to the driver for good, where [`Self::free`]
+    /// keeps it mapped for the pool's next allocation, once `drained` states that no lease of
+    /// it is held: the region permission map grants the unmap before the driver is asked, the
+    /// pool's reserved total drops by it, and its addresses are not given out again unless they
+    /// end what the pool gave out.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `buffer` belongs to another allocator, when its pool is not reserved or is
+    /// suspended, when the permission map refuses (a buffer not retired), and when the driver
+    /// refuses the unmap, the buffer's storage then being as it was; and when the driver refuses
+    /// the release of its handle or the budget its lower total once it was unmapped.
+    pub fn release(&mut self, buffer: Buffer, drained: Drained) -> Result<()> {
+        self.owns(&buffer)?;
         let address = buffer.address();
-        self.pool(buffer.pool())?.release(address)?;
+        self.pool(buffer.pool())?.release(address, drained)?;
         crate::trace::release(crate::trace::Range::Address(address));
         crate::trace::unmap(crate::trace::Range::Address(address));
         Ok(())
+    }
+
+    /// Refuses a buffer of another allocator's device.
+    fn owns(&self, buffer: &Buffer) -> Result<()> {
+        if buffer.device() == self.device.id() {
+            return Ok(());
+        }
+        Err(Error::invalid(format!(
+            "{buffer:?} belongs to {}, not to {}",
+            buffer.device(),
+            self.device.id()
+        )))
     }
 
     /// Changes what the pool's device and its peers may do with `buffer`'s
@@ -317,6 +336,8 @@ impl Allocator {
     /// drops to what it maps, so the parked process does not hold the device's
     /// budget for storage it no longer uses.
     ///
+    /// `quiet` states that the device ran every use it was given, which the
+    /// region permission map requires before it grants a block's suspension.
     /// Nothing may read or write a buffer between this call and
     /// [`Self::restore`]. A buffer keeps its address and its contents across
     /// the pair, but a descriptor exported before it is invalid afterwards,
@@ -326,10 +347,10 @@ impl Allocator {
     ///
     /// Fails when a copy or an unmap fails; the blocks suspended before the
     /// failure stay suspended and are restored by [`Self::restore`].
-    pub fn suspend(&mut self) -> Result<()> {
+    pub fn suspend(&mut self, quiet: &Quiet) -> Result<()> {
         let mut result = Ok(());
         for pool in self.pools.iter_mut().flatten() {
-            result = result.and(pool.suspend());
+            result = result.and(pool.suspend(quiet));
         }
         result
     }
@@ -343,6 +364,8 @@ impl Allocator {
     /// refuses the new total — every pool this call had already brought back is
     /// suspended again before the error, which names the pool that refused and
     /// carries its cause, so a standby is either fully promoted or fully parked.
+    /// The rollback suspends again under `quiet`, the observation the caller made
+    /// before it suspended the allocator: nothing was issued to the device since.
     /// [`Self::mapped_bytes`] returns for every pool after a failed restore what
     /// it returned before the call, and each block keeps its saved contents; a
     /// caller may therefore retry the restore once the condition that refused it
@@ -354,7 +377,7 @@ impl Allocator {
     /// a copy or the budget refuses; if one of the already-restored pools
     /// cannot be parked again, the error says so, since only then is the standby
     /// left partially promoted.
-    pub fn restore(&mut self) -> Result<()> {
+    pub fn restore(&mut self, quiet: &Quiet) -> Result<()> {
         let mut restored = [false; POOLS];
         for (index, kind) in PoolKind::ALL.into_iter().enumerate() {
             // Only a pool that was parked can be a rollback candidate: a pool
@@ -374,7 +397,7 @@ impl Allocator {
                         continue;
                     }
                     if let Some(pool) = self.pools[other].as_mut() {
-                        rollback = rollback.and(pool.suspend());
+                        rollback = rollback.and(pool.suspend(quiet));
                     }
                 }
                 return Err(match rollback {

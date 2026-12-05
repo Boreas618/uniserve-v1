@@ -207,14 +207,21 @@ fn parts_lie_back_to_back_and_a_released_tail_leaves_the_budget() {
     // its contents across a suspension and a restore.
     let mut parts = parts;
     for buffer in parts.split_off(2) {
-        allocator.release(buffer).unwrap();
+        // The parts were never lent: a lender of none states them drained.
+        allocator.retire(&buffer).unwrap();
+        let drained = platform::Lender::new().drained().unwrap().unwrap();
+        allocator.release(buffer, drained).unwrap();
     }
     let held = 3 * part;
     assert_eq!(allocator.mapped_bytes(PoolKind::Resident), held);
     assert_eq!(budget.reserved(PoolKind::Resident), Some(held as u64));
 
-    allocator.suspend().unwrap();
-    allocator.restore().unwrap();
+    allocator
+        .suspend(&platform::quiesce(allocator.device()).unwrap())
+        .unwrap();
+    allocator
+        .restore(&platform::quiesce(allocator.device()).unwrap())
+        .unwrap();
     assert_eq!(allocator.mapped_bytes(PoolKind::Resident), held);
     // SAFETY: as above, the first part is mapped again with its saved contents.
     unsafe { platform::copy(&locked(&host, 0, 16), &before, &stream).map(drop) }.unwrap();
@@ -306,7 +313,9 @@ fn a_suspended_allocator_gives_its_budget_back_and_restores_its_blocks() {
 
     // A parked standby gives the device's budget back: it counts what the
     // process maps, and the process maps nothing while suspended.
-    allocator.suspend().unwrap();
+    allocator
+        .suspend(&platform::quiesce(allocator.device()).unwrap())
+        .unwrap();
     assert_eq!(allocator.mapped_bytes(PoolKind::Scratch), 0);
     assert_eq!(allocator.mapped_bytes(PoolKind::Graph), 0);
     assert_eq!(budget.reserved(PoolKind::Scratch), Some(0));
@@ -314,7 +323,9 @@ fn a_suspended_allocator_gives_its_budget_back_and_restores_its_blocks() {
 
     // Restoring maps the storage again at the same addresses, reserves exactly
     // what it maps, and brings every block's contents back.
-    allocator.restore().unwrap();
+    allocator
+        .restore(&platform::quiesce(allocator.device()).unwrap())
+        .unwrap();
     assert_eq!(first.address(), first_address, "addresses are restored");
     assert_eq!(second.address(), second_address, "addresses are restored");
     assert_eq!(graph.address(), graph_address, "addresses are restored");
@@ -411,7 +422,9 @@ fn a_restore_a_shrunk_budget_refuses_parks_every_pool_again() {
     unsafe { platform::fill_u8(&at(&graph, 0, 16), 0x33, &stream).map(drop) }.unwrap();
     stream.synchronize().unwrap();
 
-    allocator.suspend().unwrap();
+    allocator
+        .suspend(&platform::quiesce(allocator.device()).unwrap())
+        .unwrap();
     assert_eq!(allocator.mapped_bytes(PoolKind::Resident), 0);
 
     // The allowance shrinks to what the graph and scratch pools reserve, which is
@@ -427,7 +440,9 @@ fn a_restore_a_shrunk_budget_refuses_parks_every_pool_again() {
         resident.len()
     );
     budget.set_limit(limit);
-    let refused = allocator.restore().unwrap_err();
+    let refused = allocator
+        .restore(&platform::quiesce(allocator.device()).unwrap())
+        .unwrap_err();
     let message = refused.to_string();
     assert!(message.contains("resident"), "{message}");
     // A refused restore names the cause too, not only the pool.
@@ -448,7 +463,9 @@ fn a_restore_a_shrunk_budget_refuses_parks_every_pool_again() {
     // With the allowance back, the same restore brings every pool back at its
     // address with its contents, so nothing was lost to the failure.
     budget.set_limit(64 << 20);
-    allocator.restore().unwrap();
+    allocator
+        .restore(&platform::quiesce(allocator.device()).unwrap())
+        .unwrap();
     assert_eq!(
         (graph.address(), scratch.address(), resident.address()),
         addresses
@@ -509,7 +526,9 @@ fn a_pool_keeps_addresses_and_contents_across_a_suspension() {
         .unwrap();
     let fill = capture.end().unwrap().instantiate().unwrap();
 
-    allocator.suspend().unwrap();
+    allocator
+        .suspend(&platform::quiesce(allocator.device()).unwrap())
+        .unwrap();
     assert_eq!(
         allocator.mapped_bytes(PoolKind::Graph),
         0,
@@ -525,7 +544,9 @@ fn a_pool_keeps_addresses_and_contents_across_a_suspension() {
         "a suspended pool maps nothing, so the budget must stop counting it: an over-count \
          would refuse an allocation that fits"
     );
-    allocator.restore().unwrap();
+    allocator
+        .restore(&platform::quiesce(allocator.device()).unwrap())
+        .unwrap();
     assert_eq!(allocator.mapped_bytes(PoolKind::Graph), mapped);
     assert_eq!(
         budget.reserved(PoolKind::Graph),
@@ -658,9 +679,13 @@ fn several_allocators_of_one_pool_reserve_one_quota_through_an_adapter() {
 
     // A suspension reports the pool down to nothing, and the quota releases
     // exactly that allocator's share; the restore puts it back.
-    first.suspend().unwrap();
+    first
+        .suspend(&platform::quiesce(first.device()).unwrap())
+        .unwrap();
     assert_eq!(quota.total(), two.len() as u64);
-    first.restore().unwrap();
+    first
+        .restore(&platform::quiesce(first.device()).unwrap())
+        .unwrap();
     assert_eq!(quota.total(), one.len() as u64 + two.len() as u64);
 }
 
@@ -682,7 +707,9 @@ fn an_exported_block_follows_the_storage_a_restore_maps() {
         "a mapped block exports a descriptor"
     );
 
-    allocator.suspend().unwrap();
+    allocator
+        .suspend(&platform::quiesce(allocator.device()).unwrap())
+        .unwrap();
     let refused = block.export().unwrap_err();
     assert!(
         refused.to_string().contains("suspended"),
@@ -690,7 +717,9 @@ fn an_exported_block_follows_the_storage_a_restore_maps() {
     );
 
     // The restore maps new storage; the block the buffer holds must name it.
-    allocator.restore().unwrap();
+    allocator
+        .restore(&platform::quiesce(allocator.device()).unwrap())
+        .unwrap();
     assert!(
         block.export().unwrap().as_raw_fd() >= 0,
         "after the restore the block exports the storage the restore mapped"

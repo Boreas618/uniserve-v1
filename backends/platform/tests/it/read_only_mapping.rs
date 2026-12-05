@@ -583,12 +583,18 @@ fn dual_mapping_and_guard_hole_enforce_hardware_isolation() {
     assert_eq!(arena.mapped_bytes(), 4 * g);
 
     // DualReadOnly cannot be weakened via protect_segments; ReadWrite segments freeze & thaw cleanly.
-    assert!(arena.protect_segment(0, Protection::ReadWrite).is_err());
+    let quiet = platform::quiesce(DEVICE).unwrap();
+    assert!(
+        arena
+            .protect_segment(0, Protection::ReadWrite, &quiet)
+            .is_err()
+    );
     arena
-        .protect_segments(&[3, 4], Protection::ReadOnly)
+        .protect_segments(&[3, 4], Protection::ReadOnly, &quiet)
         .unwrap();
+    let quiet = platform::quiesce(DEVICE).unwrap();
     arena
-        .protect_segments(&[3, 4], Protection::ReadWrite)
+        .protect_segments(&[3, 4], Protection::ReadWrite, &quiet)
         .unwrap();
 
     // Release seg 1, then migrate seg 4 -> seg 1 (`ReadWrite -> DualReadOnly`), preserving bytes.
