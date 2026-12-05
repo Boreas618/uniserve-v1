@@ -1188,7 +1188,8 @@ impl BufferPool {
         } else {
             wanted.len() as u32
         };
-        let blocks = self.obtain(region, class, count, size, Validity::NOWHERE);
+        let encoding = self.representation(queue.0, class);
+        let blocks = self.obtain(region, class, encoding, count, size, Validity::NOWHERE);
         let ghost after_obt = self.ghost_held@;
         let ghost after_obt_gp = self.ghost_priv@;
 

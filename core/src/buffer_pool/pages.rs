@@ -2268,7 +2268,8 @@ impl BufferPool {
         let pages = &shape.pages;
         let paged = PageTable { ledger: shape.ledger, arena: shape.region, set, pages: Vec::new() };
         // The owner's table and the placement each hold the block.
-        let bid = self.alloc_paged_block(class, valid, paged);
+        let encoding = self.representation(client, class);
+        let bid = self.alloc_paged_block(class, encoding, valid, paged);
         let mut tabled = false;
         if let Some(oidx) = self.owners_find(client, owner) {
             if (class as usize) < self.owners.val_at(oidx).tables.len() {
@@ -2781,6 +2782,8 @@ impl BufferPool {
                 ));
             };
         }
+        // Every new block holds the class's representation: a load converts into it.
+        let encoding = self.representation(client, class);
         while b < sources.len()
             invariant
                 self.inv(),
@@ -2825,7 +2828,7 @@ impl BufferPool {
             let ghost pre_blocks = blocks@;
             let ghost pre_listed = listed@;
             let paged = PageTable { ledger: shape.ledger, arena: shape.region, set, pages: Vec::new() };
-            let bid = self.alloc_paged_block(class, valid, paged);
+            let bid = self.alloc_paged_block(class, encoding, valid, paged);
             // The caller holds the block with no ownership of its own: a copy's write.
             self.disown_block(bid);
             let mut k: usize = 0;

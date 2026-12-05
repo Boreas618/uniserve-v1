@@ -175,6 +175,10 @@ pub struct ImageBlock {
     pub runs: Vec<ImageRun>,
     #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
     pub paged: Option<ImagePageTable>,
+    /// The representation its bytes hold (`Block::encoding`). An image that states none states
+    /// zero, which no class writes: such a block serves no group until it is evicted.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub encoding: ([u8; 32], [u8; 32]),
     pub valid: ImageValidity,
 }
 
@@ -442,6 +446,7 @@ pub ghost struct BlockState {
     pub class: Option<u8>,
     pub runs: Seq<ImageRun>,
     pub paged: Option<(QueueId, u8, usize, Seq<Location>)>,
+    pub encoding: ([u8; 32], [u8; 32]),
     pub valid: Validity,
 }
 
@@ -702,7 +707,13 @@ impl ImageRegion {
 
 impl ImageBlock {
     pub open(crate) spec fn state(&self) -> BlockState {
-        BlockState { class: self.class, runs: self.runs@, paged: paged_of(self.paged), valid: validity_of(self.valid) }
+        BlockState {
+            class: self.class,
+            runs: self.runs@,
+            paged: paged_of(self.paged),
+            encoding: self.encoding,
+            valid: validity_of(self.valid),
+        }
     }
 }
 
@@ -1035,6 +1046,7 @@ impl Block {
             class: self.class,
             runs: self.runs@.map_values(|r: Run| r.state()),
             paged: paged_state(self.paged),
+            encoding: self.encoding,
             valid: self.valid,
         }
     }
@@ -3145,7 +3157,14 @@ impl BufferPool {
             decreases num_blocks - i,
         {
             let ib = &image.blocks[i];
-            let mut block = Block::new(ib.class, runs_from_image(&ib.runs), validity_from_image(ib.valid), 0, 1);
+            let mut block = Block::new(
+                ib.class,
+                runs_from_image(&ib.runs),
+                ib.encoding,
+                validity_from_image(ib.valid),
+                0,
+                1,
+            );
             block.paged = paged_from_image(&ib.paged);
             proof {
                 assert(block.state().runs =~= ib.state().runs);
@@ -3554,6 +3573,7 @@ impl BufferPool {
                     set: paged.set as u64,
                     pages: paged.pages.clone(),
                 }),
+                encoding: block.encoding,
                 valid: to_image_validity(block.valid),
             });
         }

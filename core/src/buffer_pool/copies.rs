@@ -1685,7 +1685,8 @@ impl BufferPool {
                 }
                 sz as u32
             };
-            blocks = self.obtain(region, class, new_count, size, Validity::NOWHERE);
+            let encoding = self.representation(queue.0, class);
+            blocks = self.obtain(region, class, encoding, new_count, size, Validity::NOWHERE);
             if blocks.len() < new_count as usize {
                 proof {
                     assert forall|bid: BlockId|
@@ -2435,7 +2436,8 @@ impl BufferPool {
         }
 
         // A host copy takes units of the class's host region, as long as its free runs hold them.
-        let blocks = self.obtain(region, class, new_count, size, Validity::NOWHERE);
+        let encoding = self.representation(queue.0, class);
+        let blocks = self.obtain(region, class, encoding, new_count, size, Validity::NOWHERE);
         let ghost after_obt = self.ghost_held@;
         let ghost after_obt_gp = self.ghost_priv@;
         proof {
@@ -2901,7 +2903,8 @@ impl BufferPool {
         }
 
         let parts = self.parts(client, group, trajectory);
-        let mut blocks = self.obtain(region, trajectory, 1, units, Validity::NOWHERE);
+        let encoding = self.representation(client, trajectory);
+        let mut blocks = self.obtain(region, trajectory, encoding, 1, units, Validity::NOWHERE);
         let ghost obt_blocks = blocks@;
         let write = match blocks.pop() {
             Some(bid) => bid,

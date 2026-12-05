@@ -66,7 +66,7 @@ use pages::{PageTable, Placing};
 use region::{Region, Run};
 #[cfg(verus_keep_ghost)]
 use util::ranges_wf;
-use util::{Queue, clone_stamps, clone_vec_usize, group_bit, sat_add_u32};
+use util::{Queue, bytes32_eq, clone_stamps, clone_vec_usize, group_bit, sat_add_u32};
 
 verus! {
 
@@ -583,6 +583,11 @@ pub struct Block {
     pub(crate) runs: Vec<Run>,
     /// Its pages, for a block of a class of the model's contexts.
     pub(crate) paged: Option<PageTable>,
+    /// The representation its bytes hold: the digests of the content and of the layout of the
+    /// session class that wrote them (`Class::tensors`, `Class::encoding`). One key's content may
+    /// be held in several representations (another element type, block layout or number of
+    /// ranks), and a group reads only a copy in its own class's; zero for a slot row.
+    pub(crate) encoding: Encoding,
     /// The memories that hold the block's content, a bit each.
     pub(crate) valid: Validity,
     /// The key it is cached under, while an entry of the cache holds it.
@@ -617,6 +622,7 @@ impl Block {
     pub(crate) fn new(
         class: Option<u8>,
         runs: Vec<Run>,
+        encoding: Encoding,
         valid: Validity,
         owned: u32,
         refs: u32,
@@ -625,6 +631,7 @@ impl Block {
             res.class == class,
             res.runs@ == runs@,
             res.paged.is_none(),
+            res.encoding == encoding,
             res.valid == valid,
             res.cached.is_none(),
             res.owned == owned,
@@ -634,6 +641,7 @@ impl Block {
             class,
             runs,
             paged: None,
+            encoding,
             valid,
             cached: None,
             owned,
@@ -6093,6 +6101,18 @@ impl BufferPool {
         }
     }
 
+    /// The representation a block's bytes hold ([`Block::encoding`]); zero for no live block.
+    pub(crate) fn block_encoding(&self, id: BlockId) -> Encoding {
+        if id < self.blocks.len() {
+            match &self.blocks[id] {
+                Some(b) => b.encoding,
+                None => ([0u8; 32], [0u8; 32]),
+            }
+        } else {
+            ([0u8; 32], [0u8; 32])
+        }
+    }
+
     /// Whether a block holds pages of an arena: a block of a context class.
     pub(crate) fn block_paged(&self, id: BlockId) -> bool {
         if id < self.blocks.len() {
@@ -7348,6 +7368,7 @@ impl BufferPool {
         &mut self,
         region: u8,
         class: u8,
+        encoding: Encoding,
         size: u32,
         valid: Validity,
         owned: u32,
@@ -7434,7 +7455,7 @@ impl BufferPool {
         }
         let mut runs: Vec<Run> = Vec::with_capacity(1);
         runs.push(run);
-        let block = Block::new(Some(class), runs, valid, owned, 1);
+        let block = Block::new(Some(class), runs, encoding, valid, owned, 1);
         proof {
             assert(block.wf(self.regions@));
             assert(regions_covered_except(self.regions@, self.blocks@, block.runs@)) by {
@@ -7552,7 +7573,7 @@ impl BufferPool {
         }
         let mut runs: Vec<Run> = Vec::with_capacity(1);
         runs.push(run);
-        let block = Block::new(None, runs, Validity::Everywhere, 1, 1);
+        let block = Block::new(None, runs, ([0u8; 32], [0u8; 32]), Validity::Everywhere, 1, 1);
         proof {
             assert(block.wf(self.regions@));
             assert(regions_covered_except(self.regions@, self.blocks@, block.runs@)) by {
@@ -8422,7 +8443,13 @@ impl BufferPool {
 
     /// A paged block of class `class`, valid in `valid`, whose pages `paged` names: held by the
     /// owner's table and by its placement (`refs == 2`), private to the owner.
-    pub(crate) fn alloc_paged_block(&mut self, class: u8, valid: Validity, paged: PageTable) -> (id: BlockId)
+    pub(crate) fn alloc_paged_block(
+        &mut self,
+        class: u8,
+        encoding: Encoding,
+        valid: Validity,
+        paged: PageTable,
+    ) -> (id: BlockId)
         requires
             old(self).inv(),
         ensures
@@ -8451,7 +8478,7 @@ impl BufferPool {
             forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
                 ==> final(self).blocks@[b] == old(self).blocks@[b],
     {
-        let mut block = Block::new(Some(class), Vec::new(), valid, 1, 2);
+        let mut block = Block::new(Some(class), Vec::new(), encoding, valid, 1, 2);
         block.paged = Some(paged);
         self.insert_arena_block(block)
     }
@@ -13435,6 +13462,19 @@ impl BufferPool {
         }
     }
 
+    /// The representation the blocks session `client` writes for class `class` hold
+    /// ([`Block::encoding`]): the class's content and layout digests, zero for a class the
+    /// session does not state.
+    pub(crate) fn representation(&self, client: ClientId, class: u8) -> Encoding
+        requires
+            self.classes.wf(),
+    {
+        match self.class(client, class) {
+            Ok(found) => (found.tensors, found.encoding),
+            Err(_) => ([0u8; 32], [0u8; 32]),
+        }
+    }
+
     /// Whether positions `at .. at + count` of the owner's table of a class
     /// are free: they hold no entry, and no copy writes for them.
     pub(crate) fn free_positions(
@@ -14916,6 +14956,7 @@ impl BufferPool {
         &mut self,
         region: u8,
         class: u8,
+        encoding: Encoding,
         count: u32,
         size: u32,
         valid: Validity,
@@ -14991,7 +15032,7 @@ impl BufferPool {
                 0 <= n <= count,
             decreases count - n,
         {
-            match self.take_and_alloc_block(region, class, size, valid, 0) {
+            match self.take_and_alloc_block(region, class, encoding, size, valid, 0) {
                 Some(bid) => {
                     let ghost pre_b = blocks@;
                     blocks.push(bid);
@@ -15044,6 +15085,9 @@ impl BufferPool {
         // addresses: a copy in another session's arena of the group's memory serves it as well
         // (a prefix hit across epochs pins pages of the arena of the epoch that wrote them).
         let paged = self.paged_class(client, class);
+        // Only a copy in the group's own representation serves it: another element type, block
+        // layout or number of ranks holds the same content in bytes its kernels do not read.
+        let wanted = self.representation(client, class);
         let cidx = match self.cache_find(key) {
             Some(i) => i,
             None => return None,
@@ -15067,7 +15111,10 @@ impl BufferPool {
             } else {
                 self.block_region(bid) == region
             };
+            let held = self.block_encoding(bid);
             if placed
+                && bytes32_eq(&held.0, &wanted.0)
+                && bytes32_eq(&held.1, &wanted.1)
                 && self.block_valid(bid).meets(memory)
                 && self.visible(maker, client)
             {

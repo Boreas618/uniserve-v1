@@ -1357,7 +1357,8 @@ impl BufferPool {
             let (class, _, count, region, size) = wanted[wi];
             let mut allocated: Vec<BlockId> = Vec::new();
             if !self.paged_class(client, class) {
-                allocated = self.obtain(region, class, count, size, Validity::In(memory));
+                let encoding = self.representation(client, class);
+                allocated = self.obtain(region, class, encoding, count, size, Validity::In(memory));
                 if allocated.len() < count as usize {
                     // Nothing of the import is held: what was taken goes back.
                     let ghost alloc_v = allocated;

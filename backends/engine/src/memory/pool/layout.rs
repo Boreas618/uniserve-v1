@@ -1130,6 +1130,21 @@ mod tests {
         assert_eq!(appended.align, 1024);
     }
 
+    /// A cache stored in E4M3 and one stored in BF16 hold the same content: their page identities,
+    /// which seed the block keys, are equal, while their encodings differ, so a block one wrote is
+    /// found under the same key by the other and only its representation tells them apart.
+    #[test]
+    fn caches_of_two_element_types_share_page_identities_and_differ_in_encoding() {
+        let e4m3 = CacheLayout::new(&[keys_values(2, 4, 64)], 16, DType::F8E4M3).unwrap();
+        let bf16 = CacheLayout::new(&[keys_values(2, 4, 64)], 16, DType::BF16).unwrap();
+
+        assert_eq!(e4m3.identities("weights"), bf16.identities("weights"));
+        let (e4m3_tensors, e4m3_encoding) = e4m3.class_digests(0, 4);
+        let (bf16_tensors, bf16_encoding) = bf16.class_digests(0, 4);
+        assert_eq!(e4m3_tensors, bf16_tensors);
+        assert_ne!(e4m3_encoding, bf16_encoding);
+    }
+
     /// A field the model splits over the tensor-parallel group is described in the copy
     /// manifest's vocabulary, one page a block: an attention plane's part holds a block's
     /// positions of one layer, each entry the rank's heads of a logical tensor of every head,

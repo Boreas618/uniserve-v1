@@ -1279,6 +1279,55 @@ fn the_lessee_moves_no_page_another_session_pinned() {
     assert_eq!((moved, refused), (vec![(QUEUE, page(2))], 1));
 }
 
+/// A session whose class holds the same content in another encoding (an update that changes only
+/// the cache's element type, whose block keys are equal) neither lists nor pins the block the
+/// serving session's encoding wrote: its kernels would read those bytes as its own layout.
+#[test]
+fn a_session_of_another_encoding_neither_lists_nor_pins_a_block_written_in_the_serving_one() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+
+    let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    layout.epoch = 2;
+    layout.classes[0].encoding = [9; 32];
+    fixture.pool.admit(2, &layout).unwrap();
+    let target = (2, 0);
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.submit(target, attach);
+
+    let listed = fixture.submit(target, Request::List);
+    let Some(Completion::Listing { keys }) = fixture.response(listed) else {
+        panic!("a list responds with the listing")
+    };
+    assert!(
+        keys.iter().all(|listed| listed.0 != key(7) || listed.4 == 0),
+        "the target's group is listed as holding a block of another encoding: {keys:?}"
+    );
+
+    let pin = Request::Pin {
+        owner: OwnerId(1),
+        class: KV,
+        at: 0,
+        keys: vec![key(7)],
+    };
+    let id = fixture.submit(target, pin);
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Pinned {
+            blocks: Vec::new(),
+            host: 0
+        })
+    );
+}
+
 /// A session pins no block a page of which another queue pair's workers move: their tables alone
 /// are repointed at the move's end. The pin stops short of it, as at a key no device copy serves,
 /// and once the move ended it pins the block at its new page.
