@@ -142,8 +142,10 @@ pub(crate) struct Handoff {
     settings: storage::Settings,
     claim: Option<(storage::ClaimHandoff, String)>,
     /// The storage server's state ([`storage_server::Handoff::state`]) and how many descriptors
-    /// it names, once the node started one.
-    storage: Option<(Vec<u8>, usize)>,
+    /// it names, once the node started one. The state is one MessagePack `bin`: the next image
+    /// reads it as one copy and a reader that does not need it skips it whole, where an array
+    /// of its bytes would be written and read one byte at a time.
+    storage: Option<(serde_bytes::ByteBuf, usize)>,
     /// The deployment's peer secret, as this node knows it, and as its claim stated it.
     #[serde(default)]
     peer_secret: Option<storage::protocol::PeerSecret>,
@@ -919,7 +921,7 @@ impl ClaimHolder {
                 let handoff = storage.freeze(Some(self.settings.clone()))?;
                 let count = handoff.descriptors.len();
                 descriptors.extend(handoff.descriptors);
-                Some((handoff.state, count))
+                Some((serde_bytes::ByteBuf::from(handoff.state), count))
             }
             None => None,
         };
@@ -975,7 +977,7 @@ impl ClaimHolder {
         };
         if let Some((state, count)) = handoff.storage {
             let handoff = storage_server::Handoff {
-                state,
+                state: state.into_vec(),
                 descriptors: descriptors.by_ref().take(count).collect(),
             };
             anyhow::ensure!(
