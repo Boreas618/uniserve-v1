@@ -3921,6 +3921,7 @@ impl BufferPool {
     }
 
     /// Inserts `held` into `(client, owner)`'s `class` table at `at`, reclaiming any displaced entry.
+    #[verifier::spinoff_prover]
     fn attach_finished_held(
         &mut self,
         client: ClientId,
@@ -4152,7 +4153,9 @@ impl BufferPool {
         }
         let cidx = self.cache_ensure(key, class, 0);
         if self.entry_copy_in_at(cidx, region).is_some() {
-            // R4: the key gained a device block meanwhile; this block stays private to the owner.
+            // R4: the key gained a device block meanwhile; this block stays private to the owner,
+            // its loaded bytes final: it is marked committed (`Block::committed`).
+            self.set_block_committed(copy.write);
             return (Held::Private(copy.write), Completion::Duplicate, true);
         }
         // The block is shared on the device and pinned for the owner.

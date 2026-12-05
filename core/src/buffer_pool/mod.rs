@@ -596,6 +596,12 @@ pub struct Block {
     pub(crate) owned: u32,
     /// Total active holder references to this block (`>= 1` while live).
     pub(crate) refs: u32,
+    /// Whether a commit took its content: the block is full and no write follows. A shared
+    /// block is committed by its entry's key; this marks a private block a commit left with its
+    /// owner, a duplicate of a key the cache holds already (R4), whose bytes are as final as a
+    /// shared block's, so that a running owner's committed blocks are read by their positions
+    /// whether or not the cache took them.
+    pub(crate) committed: bool,
 }
 
 impl Block {
@@ -636,6 +642,7 @@ impl Block {
             res.cached.is_none(),
             res.owned == owned,
             res.refs == refs,
+            !res.committed,
     {
         Self {
             class,
@@ -646,6 +653,7 @@ impl Block {
             cached: None,
             owned,
             refs,
+            committed: false,
         }
     }
 
@@ -6232,6 +6240,22 @@ impl BufferPool {
         }
     }
 
+    /// Whether block `id` is live and committed ([`Block::committed`]).
+    pub(crate) fn block_committed(&self, id: BlockId) -> (res: bool)
+        ensures
+            res == ((id as int) < self.blocks@.len() && self.blocks@[id as int].is_some()
+                && self.blocks@[id as int].unwrap().committed),
+    {
+        if id < self.blocks.len() {
+            match &self.blocks[id] {
+                Some(b) => b.committed,
+                None => false,
+            }
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn block_cached(&self, id: BlockId) -> Option<Key> {
         if id < self.blocks.len() {
             match &self.blocks[id] {
@@ -6928,6 +6952,103 @@ impl BufferPool {
             self.blocks.set(id, slot);
             proof {
                 assert(blocks_state(self.blocks@) =~= blocks_state(old(self).blocks@));
+                if regions_covered(old(self).regions@, pre_blocks) {
+                    lemma_regions_covered_same_runs(self.regions@, pre_blocks, self.blocks@);
+                }
+                if old(self).refs_balanced() {
+                    assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
+                        self.blocks@,
+                        self.ghost_held@,
+                        self.cache.vals_spec(),
+                        self.owners.vals_spec(),
+                        self.groups.vals_spec(),
+                        self.holds.vals_spec(),
+                        self.borrows.vals_spec(),
+                        self.placing.vals_spec(),
+                        self.copies.vals_spec(),
+                        bid,
+                    ) by {
+                        assert(block_refs_ok_fields(
+                            pre_blocks,
+                            self.ghost_held@,
+                            self.cache.vals_spec(),
+                            self.owners.vals_spec(),
+                            self.groups.vals_spec(),
+                            self.holds.vals_spec(),
+                            self.borrows.vals_spec(),
+                            self.placing.vals_spec(),
+                            self.copies.vals_spec(),
+                            bid,
+                        ));
+                    };
+                }
+                if old(self).roles_inv() {
+                    lemma_blocks_meta_preserves_roles_inv(
+                        pre_blocks,
+                        self.blocks@,
+                        self.cache.vals_spec(),
+                        self.owners.vals_spec(),
+                        self.owners.map_view(),
+                        self.groups.vals_spec(),
+                        self.copies.vals_spec(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Marks a live arena block committed ([`Block::committed`]): a commit left it with its owner
+    /// as a duplicate of a cached key, its bytes final.
+    pub(crate) fn set_block_committed(&mut self, id: BlockId)
+        requires
+            old(self).struct_inv(),
+        ensures
+            final(self).sessions == old(self).sessions,
+            final(self).struct_inv(),
+            old(self).refs_balanced() ==> final(self).refs_balanced(),
+            regions_covered(old(self).regions@, old(self).blocks@)
+                ==> regions_covered(final(self).regions@, final(self).blocks@),
+            old(self).roles_inv() ==> final(self).roles_inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self).same_but_blocks(&*old(self)),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).holds == old(self).holds,
+            final(self).borrows == old(self).borrows,
+            final(self).placing == old(self).placing,
+            final(self).copies == old(self).copies,
+            final(self).blocks@.len() == old(self).blocks@.len(),
+            (id as int) < final(self).blocks@.len() && final(self).blocks@[id as int].is_some()
+                ==> final(self).blocks@[id as int].unwrap().committed,
+            forall|b: int| 0 <= b < final(self).blocks@.len() ==> {
+                &&& final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some()
+                &&& (final(self).blocks@[b].is_some() ==> {
+                    &&& final(self).blocks@[b].unwrap().refs == old(self).blocks@[b].unwrap().refs
+                    &&& final(self).blocks@[b].unwrap().valid == old(self).blocks@[b].unwrap().valid
+                    &&& final(self).blocks@[b].unwrap().runs@ == old(self).blocks@[b].unwrap().runs@
+                    &&& final(self).blocks@[b].unwrap().paged == old(self).blocks@[b].unwrap().paged
+                    &&& final(self).blocks@[b].unwrap().encoding == old(self).blocks@[b].unwrap().encoding
+                    &&& final(self).blocks@[b].unwrap().cached == old(self).blocks@[b].unwrap().cached
+                    &&& final(self).blocks@[b].unwrap().owned == old(self).blocks@[b].unwrap().owned
+                    &&& final(self).blocks@[b].unwrap().class == old(self).blocks@[b].unwrap().class
+                })
+            },
+    {
+        if id < self.blocks.len() {
+            let ghost pre_blocks = self.blocks@;
+            let mut slot = self.blocks[id].take();
+            if let Some(mut b) = slot {
+                b.committed = true;
+                slot = Some(b);
+            }
+            self.blocks.set(id, slot);
+            proof {
                 if regions_covered(old(self).regions@, pre_blocks) {
                     lemma_regions_covered_same_runs(self.regions@, pre_blocks, self.blocks@);
                 }
@@ -17779,7 +17900,9 @@ impl BufferPool {
         }
         // The commit's reference passes to the entry, or is let go.
         self.disown_block(block);
-        // R4: a key that is cached keeps its block; this one stays private.
+        // R4: a key that is cached keeps its block; this one stays private, its bytes as final
+        // as the cached block's: it is marked committed, so that its owner's committed positions
+        // are read by position (`Request::Owners`, a running owner's import, `Request::Take`).
         if cached {
             proof {
                 let ghost pre_gc = self.ghost_commit@;
@@ -17807,6 +17930,7 @@ impl BufferPool {
                     block,
                 );
             }
+            self.set_block_committed(block);
             self.reclaim(block);
             return Completion::Duplicate;
         }

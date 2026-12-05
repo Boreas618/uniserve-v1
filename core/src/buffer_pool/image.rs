@@ -10,8 +10,9 @@
 //! [`BufferPool::inv`] and has the image's state ([`PoolImage::state`], [`BufferPool::state`]).
 //!
 //! An image is in the newest format of the build that wrote it ([`FORMATS`]). This build writes
-//! format 14 and reads formats 13 and 14: an image of format 13 reads as one of format 14
-//! ([`format_13`]), so that a Storage Server of an earlier build passes itself on in place.
+//! format 15 and reads formats 13 to 15, so that a Storage Server of an earlier build passes
+//! itself on in place: an image of format 13 reads as one of format 14 ([`format_13`]), and one
+//! of format 14 is one of format 15 without its blocks' `committed`, which reads as false.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -45,7 +46,7 @@ use super::{
 };
 
 /// The formats of the images this build reads, of which it writes the newest.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(13, 14);
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(13, 15);
 
 pub mod format_13;
 
@@ -180,6 +181,12 @@ pub struct ImageBlock {
     #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
     pub encoding: ([u8; 32], [u8; 32]),
     pub valid: ImageValidity,
+    /// Whether a commit took its content (`Block::committed`). Images of formats 13 and 14 state
+    /// none, and read as stating no block committed: a duplicate committed before such an image
+    /// is then not listed as a running owner's committed block, and moves at a switch as the
+    /// rest of its owner's positions do.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub committed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -452,6 +459,7 @@ pub ghost struct BlockState {
     pub paged: Option<(QueueId, u8, usize, Seq<Location>)>,
     pub encoding: ([u8; 32], [u8; 32]),
     pub valid: Validity,
+    pub committed: bool,
 }
 
 /// An owner: its group, its slot, per class its entries as `(position, (private, block))`, and
@@ -718,6 +726,7 @@ impl ImageBlock {
             paged: paged_of(self.paged),
             encoding: self.encoding,
             valid: validity_of(self.valid),
+            committed: self.committed,
         }
     }
 }
@@ -1054,6 +1063,7 @@ impl Block {
             paged: paged_state(self.paged),
             encoding: self.encoding,
             valid: self.valid,
+            committed: self.committed,
         }
     }
 }
@@ -1331,6 +1341,11 @@ impl BufferPool {
     /// state.
     pub open(crate) spec fn same_state_as(&self, other: &BufferPool) -> bool {
         &&& blocks_state(self.blocks@) == blocks_state(other.blocks@)
+        &&& self.same_but_blocks(other)
+    }
+
+    /// Two pools that have the same state but for their blocks', of which they hold as many.
+    pub open(crate) spec fn same_but_blocks(&self, other: &BufferPool) -> bool {
         &&& self.blocks@.len() == other.blocks@.len()
         &&& regions_state(self.regions@) == regions_state(other.regions@)
         &&& self.classes == other.classes
@@ -3174,6 +3189,7 @@ impl BufferPool {
                 1,
             );
             block.paged = paged_from_image(&ib.paged);
+            block.committed = ib.committed;
             proof {
                 assert(block.state().runs =~= ib.state().runs);
             }
@@ -3583,6 +3599,7 @@ impl BufferPool {
                 }),
                 encoding: block.encoding,
                 valid: to_image_validity(block.valid),
+                committed: block.committed,
             });
         }
         let name = |bid: BlockId| -> Result<u32, String> {
