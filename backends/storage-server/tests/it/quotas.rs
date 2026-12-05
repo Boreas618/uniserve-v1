@@ -1220,3 +1220,93 @@ fn quotas_kept_through_changes_equal_a_count_afresh() {
     let ended = checked(&mut server, &mut operator, "the successor's process ended");
     assert_ne!(ended, committed);
 }
+
+/// `Item::Shadow` lies outside its deployment's quota while counting against the GPU's calibrated
+/// whole-device room, which spans deployments and survives an `exec` handover.
+#[test]
+fn calibrated_gpu_room_counts_shadow_outside_quota_and_survives_exec() {
+    use crate::server::{stand_in_program, with_stand_in_configured};
+
+    let mut server = with_stand_in_configured(|server| {
+        server.calibrate_gpu(GPU, 200).unwrap();
+    });
+
+    // Deployment "serving" fills its 120-byte quota and also holds 60 bytes of `Item::Shadow`
+    // outside that quota: 120 inside quota, 180 on the calibrated 200-byte GPU.
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    head.publish(vec![1]).unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    worker
+        .reserve(
+            GPU,
+            1000,
+            Some(120),
+            vec![(Item::Process, 120), (Item::Shadow, 60)],
+        )
+        .unwrap();
+
+    let quota = quota_of(&mut head);
+    assert_eq!(quota.limit, Some(120));
+    assert_eq!(quota.usage(), 120);
+    assert_eq!(reserved(&quota, Item::Shadow, &[1]), 60);
+
+    // Raising `Item::Shadow` past the 200-byte GPU room (120 + 90 = 210 > 200) is refused with
+    // `ErrorKind::Quota`, leaving the 60-byte reservation intact.
+    let refused = worker.reserve(
+        GPU,
+        1000,
+        Some(120),
+        vec![(Item::Process, 120), (Item::Shadow, 90)],
+    );
+    assert_eq!(server_error(refused), ErrorKind::Quota);
+    assert_eq!(reserved(&quota_of(&mut head), Item::Shadow, &[1]), 60);
+
+    // A second deployment on the same GPU has no quota limit of its own, yet is bounded by the
+    // remaining 20 bytes of the GPU's 200-byte room.
+    let mut other_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "other".to_owned(),
+            epoch: 0,
+            generation: 0,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let other_scope = Scope {
+        deployment: "other".into(),
+        group: "text".into(),
+        rank: 0,
+    };
+    let other_claim = other_head
+        .claim(Claimant::Head, 1, vec![other_scope.clone()], Vec::new())
+        .unwrap();
+    let mut other_worker = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: other_scope,
+            generation: 1,
+            claim: other_claim,
+            epoch: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        server_error(other_worker.allocate(device(30, None).location, 30, None)),
+        ErrorKind::Quota
+    );
+
+    // After an `exec`, the calibrated 200-byte room still holds: 30 bytes is still refused, while
+    // 20 bytes fits.
+    server.exec(Some(stand_in_program()));
+    assert_eq!(
+        server_error(other_worker.allocate(device(30, None).location, 30, None)),
+        ErrorKind::Quota
+    );
+    other_worker
+        .allocate(device(20, None).location, 20, None)
+        .unwrap();
+}

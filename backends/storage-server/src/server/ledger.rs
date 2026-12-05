@@ -250,6 +250,7 @@ pub(super) fn item_id(item: Item) -> Option<ItemId> {
         Item::Process => Some(1),
         Item::Staging => Some(2),
         Item::TransferContext => Some(3),
+        Item::Shadow => Some(4),
         Item::Weights | Item::CacheSegment | Item::Exclusive => None,
     }
 }
@@ -261,6 +262,7 @@ pub(super) fn item_of(id: ItemId) -> Option<Item> {
         1 => Some(Item::Process),
         2 => Some(Item::Staging),
         3 => Some(Item::TransferContext),
+        4 => Some(Item::Shadow),
         _ => None,
     }
 }
@@ -412,6 +414,10 @@ pub(super) fn refused(reason: Refusal, what: &str) -> (ErrorKind, String) {
         Refusal::QuotaExceeded => (
             ErrorKind::Quota,
             "the storage would take its deployment's quota of the GPU past its limit",
+        ),
+        Refusal::DeviceExceeded => (
+            ErrorKind::Quota,
+            "the storage would take the GPU's usage past its calibrated room",
         ),
         Refusal::NotStandby => (ErrorKind::Invalid, "the tensor is not held in standby"),
         Refusal::UnknownProcess => (
@@ -680,6 +686,37 @@ impl Server {
         let ledger = &self.ledger;
         self.peers
             .retain(|id, _| clients.contains_key(id) || ledger.proc(*id).is_some());
+    }
+
+    /// Sets the whole-device room of `gpu` to `bytes` (`Input::Calibrate`): accepted once per GPU
+    /// while what the ledger counts there fits.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `gpu` cannot be mapped to a ledger GPU location, was already calibrated, or its
+    /// counted usage already exceeds `bytes`.
+    pub fn calibrate_gpu(&mut self, gpu: [u8; 16], bytes: u64) -> Result<(), (ErrorKind, String)> {
+        let what = format!("calibrating GPU {}", ::storage::protocol::gpu_name(&gpu));
+        let location = self.names.location_id(Location::Device { gpu })?;
+        match self.take(Input::Calibrate {
+            gpu: location,
+            bytes,
+        }) {
+            Answer::Done(hlse_core::device_storage::Done::Calibrated) => Ok(()),
+            Answer::Refused(Refusal::DeviceExceeded) => Err(self.device_refusal(location, &what)),
+            Answer::Refused(reason) => Err(refused(reason, &what)),
+            _ => Err((
+                ErrorKind::Invalid,
+                format!("{what}: the ledger answered nothing"),
+            )),
+        }
+    }
+
+    /// What the ledger counts on `gpu` across every deployment and the Transfer Server, and its
+    /// calibrated room, if the server has seen `gpu`.
+    pub fn device_usage(&self, gpu: [u8; 16]) -> Option<hlse_core::device_storage::Device> {
+        let location = self.names.find_gpu(&gpu)?;
+        Some(self.ledger.device(location))
     }
 
     /// Whether `token` is the claim token of `deployment`'s current claim: a worker's request

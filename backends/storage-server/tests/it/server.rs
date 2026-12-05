@@ -516,6 +516,13 @@ pub(crate) fn stand_in_record() -> PathBuf {
 /// A server whose Transfer Server is the stand-in of the tests' helper ([`stand_in_transfer`]),
 /// its calibration named in the server's settings ([`stand_in_record`]), connected.
 pub(crate) fn with_stand_in() -> Running {
+    with_stand_in_configured(|_| {})
+}
+
+/// [`with_stand_in`], configured by `configure` before it serves.
+pub(crate) fn with_stand_in_configured(
+    configure: impl FnOnce(&mut Server) + Send + 'static,
+) -> Running {
     let settings = ::storage::Settings {
         server: ::storage::ServerSettings {
             host_reserve_gib: 0,
@@ -524,7 +531,7 @@ pub(crate) fn with_stand_in() -> Running {
         },
         connector: None,
     };
-    let server = Running::with_settings_and_children(settings, Some(stand_in_transfer()));
+    let server = Running::serving_with(settings, configure, Some(stand_in_transfer()));
     crate::transfer::transfer_pid(&server.socket, None);
     server
 }

@@ -62,7 +62,37 @@ impl Storage {
         };
         let host_record = crate::transfer::Calibration::host_record();
         let children = Children::of(program, node, &settings, host_record.as_deref(), None)?;
+        let gpus: Vec<[u8; 16]> = children
+            .transfer
+            .calibration
+            .gpus
+            .iter()
+            .map(|context| context.gpu)
+            .collect();
         let mut server = Server::new(listener, node.to_owned(), settings.clone(), Some(children))?;
+        if !gpus.is_empty() {
+            let nvml = platform::Nvml::init()
+                .context("reading the GPUs' free storage as the storage server starts")?;
+            for gpu in gpus {
+                let memory = nvml
+                    .storage_of(platform::DeviceUuid(gpu))
+                    .with_context(|| {
+                        format!(
+                            "reading GPU {}'s free storage as the storage server starts",
+                            platform::DeviceUuid(gpu)
+                        )
+                    })?;
+                server
+                    .calibrate_gpu(gpu, memory.free)
+                    .map_err(|(_, message)| anyhow::anyhow!(message))?;
+                tracing::info!(
+                    gpu = %platform::DeviceUuid(gpu),
+                    free_bytes = memory.free,
+                    total_bytes = memory.total,
+                    "calibrated a GPU's room at storage server start"
+                );
+            }
+        }
         if let Some(endpoint) = &settings.server.tcp {
             let bound = bind_tcp(endpoint)
                 .and_then(|listener| server.listen_tcp(listener))

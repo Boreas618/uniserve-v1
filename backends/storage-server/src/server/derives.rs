@@ -154,6 +154,9 @@ impl Server {
                 let deployment = self.deployment_of_proc(id);
                 return Err(self.quota_refusal(&deployment, location_id, &what));
             }
+            Answer::Refused(Refusal::DeviceExceeded) => {
+                return Err(self.device_refusal(location_id, &what));
+            }
             Answer::Refused(reason) => return Err(refused(reason, &what)),
             _ => return Err(invalid(&format!("{what}: the ledger answered nothing"))),
         };
