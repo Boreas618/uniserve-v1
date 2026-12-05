@@ -1569,8 +1569,8 @@ impl Scheduler {
         }
     }
 
-    /// A completion the pool wrote of its own: the allocator's question, a move, places freed,
-    /// the end of a lend.
+    /// A completion the pool wrote of its own: the allocator's question, a move, places freed or
+    /// fixed, the end of a lend.
     fn unsolicited(&mut self, completion: Completion) {
         let answers = match completion {
             Completion::Upcall {
@@ -1621,6 +1621,10 @@ impl Scheduler {
                 self.allocator.moving(&page, &to);
                 Ok(Vec::new())
             }
+            // The pool states places fixed before the question that follows them on the same
+            // completion queue, which the loop reads in order: the allocator answers that
+            // question knowing them.
+            Completion::Fixed { pages, fixed } => self.allocator.fixed(&pages, fixed),
             // A drain's lend ended: the loop's next `respond_to_drain` sees it. The end of any
             // other lend (P/D, a group move's) changes nothing here.
             Completion::Returned { owner } => {

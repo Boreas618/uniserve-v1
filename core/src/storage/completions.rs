@@ -324,6 +324,27 @@ impl Completion {
             | Self::Freed {.. }
             | Self::Shortage {.. }
             | Self::Returned {.. } => self.encode_part_d(id, record),
+            Self::Fixed {.. } => self.encode_fixed(id, record),
+        }
+    }
+
+    /// Appends the record of a `Fixed`: its places, then whether they are fixed.
+    pub(super) fn encode_fixed(&self, id: RequestId, record: &mut Vec<u8>)
+        requires
+            matches!(*self, Self::Fixed {.. }),
+        ensures
+            final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
+    {
+        if let Self::Fixed { pages, fixed } = self {
+            push_u64_le(record, id.0);
+            let ghost base = record@;
+            record.push(30);
+            push_pages(record, pages.as_slice());
+            record.push(if *fixed { 1 } else { 0 });
+            proof {
+                assert(record@ =~= base + seq![30u8] + spec_encode_pages(pages@)
+                    + seq![if *fixed { 1u8 } else { 0u8 }]);
+            }
         }
     }
 
@@ -732,6 +753,45 @@ impl Completion {
         }
     }
 
+    /// Decodes a `Fixed` (variant 30) after the record's identity and tag: its places, then
+    /// whether they are fixed.
+    pub(super) fn decode_fixed(
+        Ghost(id): Ghost<RequestId>,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<Self, WireError>)
+        requires
+            old(reader).wf(),
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![30u8] + old(reader).rem()
+                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        let ghost b0 = seq![30u8];
+        let ghost r0 = reader.rem();
+        let pages = reader.pages()?;
+        let ghost r1 = reader.rem();
+        let ghost b1 = b0 + spec_encode_pages(pages@);
+        proof {
+            lemma_seq_step(b0, spec_encode_pages(pages@), r1, r0);
+        }
+        let fixed = reader.flag()?;
+        let ghost r2 = reader.rem();
+        let ghost b2 = b1 + seq![if fixed { 1u8 } else { 0u8 }];
+        let comp = Self::Fixed { pages, fixed };
+        proof {
+            lemma_seq_step(b1, seq![if fixed { 1u8 } else { 0u8 }], r2, r1);
+            assert(b0 + r0 == b2 + r2);
+            assert(spec_encode_completion(id, comp) == spec_u64_to_le_bytes(id.0) + b2);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b2, r2, b2 + r2);
+        }
+        Ok(comp)
+    }
+
     /// Reads a completion and the number of the request it responds to from a wire record.
     ///
     /// # Errors
@@ -755,6 +815,8 @@ impl Completion {
             Self::decode_tag_c(Ghost(id), tag, &mut reader)?
         } else if tag <= 27 {
             Self::decode_tag_d(Ghost(id), tag, &mut reader)?
+        } else if tag == 30 {
+            Self::decode_fixed(Ghost(id), &mut reader)?
         } else {
             return Err(wire_err_u8(
                 "completion variant ",

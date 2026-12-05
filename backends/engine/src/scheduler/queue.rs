@@ -1264,7 +1264,8 @@ impl Pair {
     }
 
     /// Passes a `Freed` the pool wrote of its own to the group of each page's arena, and queues a
-    /// `Move` for the step that starts it ([`Pair::start_moves`]).
+    /// `Move` for the step that starts it ([`Pair::start_moves`]). A `Fixed` changes no table a
+    /// worker reads: only the scheduler's allocator applies it.
     fn unsolicited(&mut self, executor: &dyn Executor, completion: &Completion) {
         let mut by_group: Vec<(GroupId, Completion)> = Vec::new();
         match completion {
