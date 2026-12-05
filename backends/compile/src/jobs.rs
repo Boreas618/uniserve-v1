@@ -16,7 +16,7 @@
 //! - **in time**: every process of the job is killed once the job runs past its deadline
 //!   ([`JOB_TIMEOUT`]), and when the job's program exits, whatever it left running;
 //! - **in filesystem scope**: the job writes only its workspace, its output directory and the
-//!   record of its misses, and reads every file but the base's sealing key: the job is a
+//!   record of its misses, and reads every file but the base's sealing keys: the job is a
 //!   toolchain child ([`crate::child`]), which the kernel confines. The base writes the
 //!   source's files into the workspace itself, every path validated to stay strictly inside it
 //!   (rejecting absolute paths, `..` traversal, NUL bytes, and symlink escapes).

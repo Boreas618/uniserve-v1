@@ -8,7 +8,7 @@
 //! A build runs the package's own code natively (its build scripts and procedural macros, and
 //! whatever its cargo configuration names), so cargo runs as a toolchain child ([`compile::child`],
 //! the toolchain confinement assumption): it writes only its own target directory and the lockfile
-//! of the crate's workspace, reads every file but the base's sealing key, and every process of it
+//! of the crate's workspace, reads every file but the base's sealing keys, and every process of it
 //! is killed once it runs past [`BUILD_TIMEOUT`] or holds more than its share of the host's memory
 //! ([`build_memory`]). The compiled code of the module it builds is kept in a cache directory
 //! outside the target directory, which the build therefore cannot write.
