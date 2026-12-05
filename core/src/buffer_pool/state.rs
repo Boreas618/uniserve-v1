@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use vstd::prelude::*;
 
+use crate::collections::DenseMap;
 #[cfg(verus_keep_ghost)]
 use crate::collections::{lemma_seq_sum_push, seq_sum};
 use crate::key::Key;
@@ -95,6 +96,24 @@ spec fn count_matches_at(
 }
 
 /// Pointwise saturating refcount agreement between `counts` and `target`.
+/// Spec predicate: device copy `copy` (its block and the epoch on trial that made it) is recorded
+/// in `makers`, the index [`BufferPool::trial_makers`] builds. A copy no epoch on trial made needs
+/// no record; a copy an epoch on trial made has its block in the index, mapped to that epoch when
+/// every such copy of the block has it, or to `None` when the copies' epochs differ.
+spec fn maker_indexed(makers: Map<BlockId, Option<u64>>, copy: (BlockId, Option<u64>)) -> bool {
+    match copy.1 {
+        None => true,
+        Some(m) => makers.dom().contains(copy.0) && (makers[copy.0] == Some(m) || makers[copy.0] is None),
+    }
+}
+
+/// Spec predicate: `makers` records every device copy of `cache` ([`maker_indexed`]).
+spec fn trial_makers_wf(cache: Seq<super::Entry>, makers: Map<BlockId, Option<u64>>) -> bool {
+    forall|a: int, d: int|
+        0 <= a < cache.len() && 0 <= d < cache[a].device@.len()
+            ==> maker_indexed(makers, #[trigger] cache[a].device@[d])
+}
+
 spec fn counts_match(counts: Seq<u32>, target: spec_fn(BlockId) -> nat) -> bool {
     forall|bid: BlockId| #[trigger] count_matches_at(counts, target, bid)
 }
@@ -3122,26 +3141,28 @@ impl BufferPool {
         Ok((wrd, put, cfl))
     }
 
-    /// Whether `client`'s session sees every device copy of block `bid` (`true` only if so).
-    fn block_seen(&self, bid: BlockId, client: ClientId) -> (res: bool)
+    /// Indexes the device copies of the cache that an epoch on trial made, by block, in one pass
+    /// over the cache: a block maps to the epoch that made its copies when they share one, and to
+    /// `None` when they do not. A block whose copies no epoch on trial made is absent, so outside a
+    /// trial the index is empty. The visibility checks of a restored image look a block up here
+    /// instead of scanning the whole cache for each shared hold.
+    fn trial_makers(&self) -> (res: DenseMap<BlockId, Option<u64>>)
         requires
             self.struct_inv(),
         ensures
-            res ==> super::block_seen_spec(self.cache.vals_spec(), self.sessions.map_view(), bid, client),
+            res.wf(),
+            trial_makers_wf(self.cache.vals_spec(), res.map_view()),
     {
+        let mut makers: DenseMap<BlockId, Option<u64>> = DenseMap::new();
         let mut ci: usize = 0;
         while ci < self.cache.len()
             invariant
                 self.struct_inv(),
+                makers.wf(),
                 0 <= ci <= self.cache.vals_spec().len(),
                 forall|a: int, d: int|
                     0 <= a < ci && 0 <= d < self.cache.vals_spec()[a].device@.len()
-                        && (#[trigger] self.cache.vals_spec()[a].device@[d]).0 == bid
-                        ==> super::spec_visible_client(
-                            self.sessions.map_view(),
-                            self.cache.vals_spec()[a].device@[d].1,
-                            client,
-                        ),
+                        ==> maker_indexed(makers.map_view(), #[trigger] self.cache.vals_spec()[a].device@[d]),
             decreases self.cache.vals_spec().len() - ci,
         {
             proof {
@@ -3152,25 +3173,59 @@ impl BufferPool {
             while d < entry.device.len()
                 invariant
                     self.struct_inv(),
+                    makers.wf(),
                     0 <= ci < self.cache.vals_spec().len(),
                     *entry == self.cache.vals_spec()[ci as int],
                     0 <= d <= entry.device@.len(),
                     forall|a: int, e: int|
                         0 <= a < ci && 0 <= e < self.cache.vals_spec()[a].device@.len()
-                            && (#[trigger] self.cache.vals_spec()[a].device@[e]).0 == bid
-                            ==> super::spec_visible_client(
-                                self.sessions.map_view(),
-                                self.cache.vals_spec()[a].device@[e].1,
-                                client,
-                            ),
+                            ==> maker_indexed(makers.map_view(), #[trigger] self.cache.vals_spec()[a].device@[e]),
                     forall|e: int|
-                        0 <= e < d && (#[trigger] entry.device@[e]).0 == bid
-                            ==> super::spec_visible_client(self.sessions.map_view(), entry.device@[e].1, client),
+                        0 <= e < d ==> maker_indexed(makers.map_view(), #[trigger] entry.device@[e]),
                 decreases entry.device@.len() - d,
             {
                 let (b, maker) = entry.device[d];
-                if b == bid && !self.visible(maker, client) {
-                    return false;
+                if let Some(m) = maker {
+                    let seen: Option<Option<u64>> = match makers.get(&b) {
+                        Some(v) => Some(*v),
+                        None => None,
+                    };
+
+                    // A first copy of the block records its epoch; a copy of a different epoch
+                    // marks the block as made by more than one, which no session sees.
+                    let update: Option<Option<u64>> = match seen {
+                        None => Some(Some(m)),
+                        Some(Some(prev)) => if prev != m { Some(None) } else { None },
+                        Some(None) => None,
+                    };
+                    if let Some(value) = update {
+                        let ghost pre = makers.map_view();
+                        let _ = makers.insert(b, value);
+                        proof {
+                            // Copies of other blocks keep their records. An earlier copy of `b`
+                            // made by an epoch on trial put `b` in the index, so the insert is
+                            // the mark of differing epochs, which covers it.
+                            assert forall|a: int, e: int|
+                                0 <= a < ci && 0 <= e < self.cache.vals_spec()[a].device@.len()
+                                implies maker_indexed(makers.map_view(), #[trigger] self.cache.vals_spec()[a].device@[e])
+                            by {
+                                let copy = self.cache.vals_spec()[a].device@[e];
+                                assert(maker_indexed(pre, copy));
+                                if copy.0 == b && copy.1.is_some() {
+                                    assert(pre.dom().contains(b));
+                                }
+                            };
+                            assert forall|e: int| 0 <= e < d
+                                implies maker_indexed(makers.map_view(), #[trigger] entry.device@[e])
+                            by {
+                                let copy = entry.device@[e];
+                                assert(maker_indexed(pre, copy));
+                                if copy.0 == b && copy.1.is_some() {
+                                    assert(pre.dom().contains(b));
+                                }
+                            };
+                        }
+                    }
                 }
                 d = d + 1;
             }
@@ -3179,14 +3234,47 @@ impl BufferPool {
         proof {
             self.cache.lemma_wf_lens();
         }
-        true
+        makers
+    }
+
+    /// Whether `client`'s session sees every device copy of block `bid` (`true` only if so),
+    /// looked up in `makers`, the index [`Self::trial_makers`] built over the cache.
+    fn block_seen(&self, makers: &DenseMap<BlockId, Option<u64>>, bid: BlockId, client: ClientId) -> (res: bool)
+        requires
+            self.struct_inv(),
+            makers.wf(),
+            trial_makers_wf(self.cache.vals_spec(), makers.map_view()),
+        ensures
+            res ==> super::block_seen_spec(self.cache.vals_spec(), self.sessions.map_view(), bid, client),
+    {
+        let res = match makers.get(&bid) {
+            // No epoch on trial made a copy of the block: every session sees all of them.
+            None => true,
+            Some(Some(m)) => self.visible(Some(*m), client),
+            // Copies of the block were made by different epochs: no session sees them all.
+            Some(None) => false,
+        };
+        proof {
+            if res {
+                assert forall|ci: int, d: int|
+                    0 <= ci < self.cache.vals_spec().len() && 0 <= d < self.cache.vals_spec()[ci].device@.len()
+                        && (#[trigger] self.cache.vals_spec()[ci].device@[d]).0 == bid
+                    implies super::spec_visible_client(self.sessions.map_view(), self.cache.vals_spec()[ci].device@[d].1, client)
+                by {
+                    assert(maker_indexed(makers.map_view(), self.cache.vals_spec()[ci].device@[d]));
+                };
+            }
+        }
+        res
     }
 
     /// Validates `pins_visible_wf` on a restored pool image: every block an owner holds shared
     /// has no device copy that an epoch on trial other than its session's epoch made.
-    fn validate_pins_visible(&self) -> (res: Result<(), String>)
+    fn validate_pins_visible(&self, makers: &DenseMap<BlockId, Option<u64>>) -> (res: Result<(), String>)
         requires
             self.struct_inv(),
+            makers.wf(),
+            trial_makers_wf(self.cache.vals_spec(), makers.map_view()),
         ensures
             res.is_ok() ==> super::pins_visible_wf(
                 self.owners.map_view(),
@@ -3198,6 +3286,8 @@ impl BufferPool {
         while oi < self.owners.len()
             invariant
                 self.struct_inv(),
+                makers.wf(),
+                trial_makers_wf(self.cache.vals_spec(), makers.map_view()),
                 0 <= oi <= self.owners.vals_spec().len(),
                 forall|a: int, cls: int, j: int|
                     0 <= a < oi && 0 <= cls < self.owners.vals_spec()[a].tables@.len()
@@ -3222,6 +3312,8 @@ impl BufferPool {
             while cls < owner.tables.len()
                 invariant
                     self.struct_inv(),
+                    makers.wf(),
+                    trial_makers_wf(self.cache.vals_spec(), makers.map_view()),
                     0 <= oi < self.owners.vals_spec().len(),
                     *owner == self.owners.vals_spec()[oi as int],
                     client == self.owners.keys_spec()[oi as int].0,
@@ -3256,6 +3348,8 @@ impl BufferPool {
                 while j < table.len()
                     invariant
                         self.struct_inv(),
+                        makers.wf(),
+                        trial_makers_wf(self.cache.vals_spec(), makers.map_view()),
                         0 <= cls < owner.tables@.len(),
                         *table == owner.tables@[cls as int],
                         0 <= j <= table@.len(),
@@ -3272,7 +3366,7 @@ impl BufferPool {
                     decreases table@.len() - j,
                 {
                     if let Held::Shared(b) = table[j].1 {
-                        if !self.block_seen(b, client) {
+                        if !self.block_seen(makers, b, client) {
                             return Err("a pinned device copy is of another epoch on trial".to_owned());
                         }
                     }
@@ -3318,9 +3412,11 @@ impl BufferPool {
 
     /// Validates `fills_visible_wf` on a restored pool image: every load fill has no deadline
     /// and its task's session sees the device block it fills.
-    fn validate_fills_visible(&self) -> (res: Result<(), String>)
+    fn validate_fills_visible(&self, makers: &DenseMap<BlockId, Option<u64>>) -> (res: Result<(), String>)
         requires
             self.struct_inv(),
+            makers.wf(),
+            trial_makers_wf(self.cache.vals_spec(), makers.map_view()),
         ensures
             res.is_ok() ==> super::fills_visible_wf(
                 self.copies.map_view(),
@@ -3332,6 +3428,8 @@ impl BufferPool {
         while ti < self.copies.len()
             invariant
                 self.struct_inv(),
+                makers.wf(),
+                trial_makers_wf(self.cache.vals_spec(), makers.map_view()),
                 0 <= ti <= self.copies.vals_spec().len(),
                 forall|a: int, j: int|
                     0 <= a < ti && 0 <= j < self.copies.vals_spec()[a]@.len()
@@ -3353,6 +3451,8 @@ impl BufferPool {
             while j < list.len()
                 invariant
                     self.struct_inv(),
+                    makers.wf(),
+                    trial_makers_wf(self.cache.vals_spec(), makers.map_view()),
                     0 <= ti < self.copies.vals_spec().len(),
                     *list == self.copies.vals_spec()[ti as int],
                     client == self.copies.keys_spec()[ti as int].0.0,
@@ -3385,7 +3485,7 @@ impl BufferPool {
                     if cp.deadline.is_some() {
                         return Err("a load fill has a deadline".to_owned());
                     }
-                    if !self.block_seen(cp.write, client) {
+                    if !self.block_seen(makers, cp.write, client) {
                         return Err("a load fill writes a device copy of another epoch on trial".to_owned());
                     }
                 }
@@ -4307,8 +4407,9 @@ impl BufferPool {
         self.validate_roles_wf_cache_deferred(&pr)?;
         self.validate_roles_wf_copies(&cd, &ch)?;
         self.validate_sessions_meta()?;
-        self.validate_pins_visible()?;
-        self.validate_fills_visible()?;
+        let makers = self.trial_makers();
+        self.validate_pins_visible(&makers)?;
+        self.validate_fills_visible(&makers)?;
         Ok(())
     }
 
@@ -5350,7 +5451,6 @@ fn copy_listing_le(a: &CopyListing, b: &CopyListing) -> bool {
 }
 
 } // verus!
-
 
 impl BufferPool {
     /// The number of blocks in each observed state, per region and class.
