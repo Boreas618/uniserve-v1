@@ -83,9 +83,9 @@ pub use kernel::tensormap::{Interleave, L2Promotion, OobFill, Swizzle, TensorMap
 pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping, PinnedBuffer};
 pub use memory::allocator::{Allocator, Buffer};
 pub use memory::copy::{
-    CopyBatch, Pitched, PitchedBatch, Recording, copy, copy_from_host, copy_to_host, fill_rows_u8,
-    fill_rows_u32, fill_u8, fill_u32, write_copy, write_copy_from_host, write_fill_u8,
-    write_fill_u32,
+    CopyBatch, DEFAULT_SM_COPY_RING_BYTES, Pitched, PitchedBatch, Recording, SmCopier, SmCopyBatch,
+    SmCopyDesc, copy, copy_from_host, copy_to_host, fill_rows_u8, fill_rows_u32, fill_u8, fill_u32,
+    write_copy, write_copy_from_host, write_fill_u8, write_fill_u32,
 };
 pub use memory::lease::{Behind, Issued, Keeper, Lease, Lender, Memory, WeakLease, WriteLease};
 pub use memory::pool::{Budget, PoolKind, VirtualPool};

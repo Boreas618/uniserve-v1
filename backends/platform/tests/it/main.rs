@@ -12,6 +12,7 @@ mod cupti;
 mod gpu;
 mod mapping;
 mod read_only_mapping;
+mod sm_copy;
 
 use std::sync::Arc;
 

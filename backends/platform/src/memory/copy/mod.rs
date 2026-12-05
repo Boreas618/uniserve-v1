@@ -14,6 +14,7 @@
 //! page-locked end is submitted with a call of its own.
 
 mod pitched;
+mod sm;
 
 use crate::driver::driver;
 use crate::memory::lease::{Issued, Keeper, Lease, Memory, WriteLease};
@@ -21,6 +22,7 @@ use crate::sys::cuda as sys;
 use crate::{CaptureStatus, Error, Point, Result, Stream};
 
 pub use pitched::{Pitched, PitchedBatch};
+pub use sm::{DEFAULT_SM_COPY_RING_BYTES, SmCopier, SmCopyBatch, SmCopyDesc};
 
 /// Rejects streams on which the batch APIs are not used: the legacy NULL
 /// stream (not allowed by the API) and capturing streams (capture of batch
