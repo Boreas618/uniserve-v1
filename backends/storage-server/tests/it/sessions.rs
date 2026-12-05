@@ -1993,7 +1993,7 @@ fn tables_through_changes(exec: bool) -> Vec<Vec<(Segment, u32, u32)>> {
         .unwrap();
     // The table each later session of epoch 2 opens with: its head closes its session and opens
     // the next.
-    let mut reopened = |target: &mut Client| {
+    let reopened = |target: &mut Client| {
         target.close_pool().unwrap();
         let (opened, _) = target.open_pool(shared_layout(2)).unwrap();
         opened.segments[UNITS].clone()
