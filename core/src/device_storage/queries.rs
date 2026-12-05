@@ -65,6 +65,51 @@ impl Quota {
     }
 }
 
+/// What the ledger counts on one GPU across every deployment and the Transfer Server, and the
+/// room the GPU had as the server started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Device {
+    /// The bytes the GPU had free as the server started ([`Input::Calibrate`]), if calibrated.
+    pub room: Option<u64>,
+    /// The bytes of the storages every deployment owns there; `None` past `u64::MAX`.
+    pub storages: Option<u64>,
+    /// Every deployment's reservations there, inside its quota and outside it; `None` past
+    /// `u64::MAX`.
+    pub reservations: Option<u64>,
+    /// The Transfer Server's reservations there; `None` past `u64::MAX`.
+    pub transfer: Option<u64>,
+}
+
+impl Device {
+    /// Everything the ledger counts on the GPU: storages, reservations and the Transfer Server's
+    /// reservations; `None` past `u64::MAX`.
+    pub fn usage(&self) -> (res: Option<u64>)
+        ensures
+            match (res, self.storages, self.reservations, self.transfer) {
+                (Some(u), Some(s), Some(r), Some(t)) => u as nat == s as nat + r as nat + t as nat,
+                (Some(_), _, _, _) => false,
+                _ => true,
+            },
+    {
+        let s = match self.storages {
+            Some(s) => s,
+            None => return None,
+        };
+        let r = match self.reservations {
+            Some(r) => r,
+            None => return None,
+        };
+        let t = match self.transfer {
+            Some(t) => t,
+            None => return None,
+        };
+        match s.checked_add(r) {
+            Some(sr) => sr.checked_add(t),
+            None => None,
+        }
+    }
+}
+
 impl DeviceStorage {
     /// Storage `s`, if the ledger holds it.
     pub fn storage(&self, s: StorageId) -> (res: Option<StorageImage>)
@@ -222,9 +267,158 @@ impl DeviceStorage {
         Quota {
             limit: self.limit(deployment, location),
             storages: self.storage_bytes_of(deployment, location),
-            reservations: Self::worker_bytes_checked(&self.procs, &self.lost, Ghost(self.spec_view()), deployment, location),
+            reservations: Self::worker_bytes_checked(&self.procs, &self.lost, Ghost(self.spec_view()), deployment, location, false),
             transfer: Self::ts_bytes_checked(&self.ts_reservations, Ghost(self.spec_view()), location),
         }
+    }
+
+    /// Sums the storages and all-item reservations on `location` over the holder list `hs`.
+    fn device_holder_totals(
+        &self,
+        location: LocationId,
+        hs: &Vec<DeploymentId>,
+    ) -> (res: (Option<u64>, Option<u64>))
+        requires
+            self.wf_struct(),
+            self.spec_view().spec_inv(),
+            seq_unique(hs@),
+            forall|d: DeploymentId| !hs@.to_set().contains(d) ==> self.spec_view().device_part(d, location) == 0,
+        ensures
+            match res {
+                (Some(s), Some(r)) =>
+                    s as nat + r as nat + self.spec_view().ts_bytes(location) == self.spec_view().device_usage(location),
+                _ => self.spec_view().device_usage(location) > u64::MAX as nat,
+            },
+    {
+        let ghost sv = self.spec_view();
+        let ghost f = |d: DeploymentId| sv.device_part(d, location);
+        proof {
+            lemma_device_holders_sum(sv, hs@.to_set(), location, f);
+            assert(hs@.subrange(0, 0).to_set() =~= Set::<DeploymentId>::empty());
+            lemma_set_sum_empty(f);
+        }
+        let mut storages: Option<u64> = Some(0);
+        let mut reservations: Option<u64> = Some(0);
+        let ghost mut s_sum: nat = 0;
+        let ghost mut w_sum: nat = 0;
+        let mut i: usize = 0;
+        while i < hs.len()
+            invariant
+                self.wf_struct(),
+                sv == self.spec_view(),
+                sv.spec_inv(),
+                seq_unique(hs@),
+                0 <= i <= hs@.len(),
+                forall|d: DeploymentId| #[trigger] f(d) == sv.device_part(d, location),
+                set_sum(hs@.to_set(), f) + sv.ts_bytes(location) == sv.device_usage(location),
+                s_sum + w_sum == set_sum(hs@.subrange(0, i as int).to_set(), f),
+                match storages {
+                    Some(v) => v as nat == s_sum,
+                    None => s_sum > u64::MAX as nat,
+                },
+                match reservations {
+                    Some(v) => v as nat == w_sum,
+                    None => w_sum > u64::MAX as nat,
+                },
+            decreases hs@.len() - i,
+        {
+            let d = hs[i];
+            let ghost prev = hs@.subrange(0, i as int).to_set();
+            let ghost next = hs@.subrange(0, i + 1).to_set();
+            proof {
+                assert(hs@.contains(d)) by { assert(hs@[i as int] == d); };
+                assert(!prev.contains(d)) by {
+                    if prev.contains(d) {
+                        let m = choose|m: int| 0 <= m < i && hs@[m] == d;
+                        assert(hs@[m] == hs@[i as int]);
+                    }
+                };
+                assert(hs@.subrange(0, i + 1) =~= hs@.subrange(0, i as int).push(d));
+                assert(next =~= prev.insert(d));
+                lemma_set_sum_insert(prev, d, f);
+                assert(f(d) == sv.device_part(d, location));
+                assert(f(d) == sv.storage_bytes(d, location) + sv.worker_all_bytes(d, location));
+            }
+            let sb = self.storage_bytes_of(d, location);
+            storages = match storages {
+                Some(cur) => cur.checked_add(sb),
+                None => None,
+            };
+            let wb = Self::worker_bytes_checked(&self.procs, &self.lost, Ghost(sv), d, location, true);
+            reservations = match (reservations, wb) {
+                (Some(cur), Some(add)) => cur.checked_add(add),
+                _ => None,
+            };
+            proof {
+                s_sum = s_sum + sv.storage_bytes(d, location);
+                w_sum = w_sum + sv.worker_all_bytes(d, location);
+            }
+            i += 1;
+        }
+        proof {
+            assert(hs@.subrange(0, hs@.len() as int) =~= hs@);
+            assert(s_sum + w_sum + sv.ts_bytes(location) == sv.device_usage(location));
+        }
+        (storages, reservations)
+    }
+
+    /// What the ledger counts on `location` across every deployment and the Transfer Server, and
+    /// its calibrated room, if any.
+    pub fn device(&self, location: LocationId) -> (res: Device)
+        requires
+            self.inv(),
+        ensures
+            match res.room {
+                Some(r) => self.abstract_state().device_room.contains_key(location)
+                    && self.abstract_state().device_room[location] == r as nat,
+                None => !self.abstract_state().device_room.contains_key(location),
+            },
+            match res.transfer {
+                Some(b) => b as nat == self.abstract_state().ts_bytes(location),
+                None => self.abstract_state().ts_bytes(location) > u64::MAX as nat,
+            },
+            match (res.storages, res.reservations, res.transfer) {
+                (Some(s), Some(r), Some(t)) =>
+                    s as nat + r as nat + t as nat == self.abstract_state().device_usage(location),
+                _ => self.abstract_state().device_usage(location) > u64::MAX as nat,
+            },
+    {
+        proof {
+            self.lemma_inv();
+            self.lemma_abstract_state();
+        }
+        let room = self.room_of(location);
+        let hs = self.device_holders(location, &self.procs, &self.lost, Ghost(self.spec_view()));
+        let (storages, reservations) = self.device_holder_totals(location, &hs);
+        let transfer = Self::ts_bytes_checked(&self.ts_reservations, Ghost(self.spec_view()), location);
+        Device { room, storages, reservations, transfer }
+    }
+
+    /// The calibrated GPUs and their rooms.
+    pub fn device_rooms(&self) -> (res: &Vec<(LocationId, u64)>)
+        requires
+            self.inv(),
+        ensures
+            forall|i: int, j: int| 0 <= i < res@.len() && 0 <= j < res@.len() && i != j ==> res@[i].0 != res@[j].0,
+            forall|j: int| 0 <= j < res@.len() ==> {
+                let entry = #[trigger] res@[j];
+                self.abstract_state().device_room.contains_key(entry.0)
+                    && self.abstract_state().device_room[entry.0] == entry.1 as nat
+            },
+            forall|g: LocationId| #[trigger] self.abstract_state().device_room.contains_key(g) ==>
+                exists|j: int| 0 <= j < res@.len() && res@[j].0 == g,
+    {
+        proof {
+            self.lemma_inv();
+            self.lemma_abstract_state();
+            lemma_kv_dom_finite(self.device_room@);
+            assert forall|g: LocationId| #[trigger] self.abstract_state().device_room.contains_key(g) implies
+                exists|j: int| 0 <= j < self.device_room@.len() && self.device_room@[j].0 == g
+            by {
+                assert(kv_dom(self.device_room@).contains(g));
+            };
+        }
+        &self.device_room
     }
 
     /// The bytes of the storages each deployment owns at each location, for each pair that owns

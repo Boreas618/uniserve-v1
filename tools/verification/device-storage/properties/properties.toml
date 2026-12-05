@@ -16,8 +16,9 @@ kind = "safety"
 statement = """Usage never exceeds a quota: per deployment and GPU, the storages the deployment \
 owns there (each once; an allocation counted at the size asked while its allocator creates it and \
 at the size the allocator observed from then on), the largest reservation of each item of each \
-scope and epoch (its processes' and what a lost one left) and the Transfer Server's reservations \
-add up to at most the smallest limit its epochs stated."""
+scope and epoch (its processes' and what a lost one left) of the items inside the quota (every \
+item but the shadow sandbox's) and the Transfer Server's reservations add up to at most the \
+smallest limit its epochs stated."""
 formulas = ["QuotaBound"]
 violated_by = ["ShrinkingLimit", "UnadmittedReplace", "NoAdmission", "StatedAdmission"]
 guarantee_to = []
@@ -166,3 +167,22 @@ status = "proved"
 assumes = ["Design", "WellFormed"]
 proof = "proof/StorageStep.tla (DeriveHidden), proof/StorageAction.tla (DeriveComplete)"
 configurations = ["MC_Derive"]
+
+[[property]]
+id = "S10"
+file = "StorageSafety.tla"
+name = "Device"
+kind = "safety"
+statement = """What the server counts on a GPU never exceeds the room it found free there at its \
+start, once it calibrated that room: every storage there, of every deployment, the largest \
+reservation of each item of each deployment, scope and epoch, inside its deployment's quota or \
+outside it (the shadow sandbox's), and the Transfer Server's reservations there. A GPU is \
+calibrated once, with a room that holds what the server counts there already; every step that \
+grows a count there is refused past the room, and a restart in place hands the rooms over."""
+formulas = ["DeviceBound"]
+violated_by = ["NoDeviceAdmission"]
+guarantee_to = []
+status = "proved"
+assumes = ["Design", "WellFormed"]
+proof = "proof/StorageStep.tla"
+configurations = ["MC_Device"]

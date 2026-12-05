@@ -122,6 +122,6 @@ pub use image::image_state;
 pub use ledger::*;
 #[cfg(verus_keep_ghost)]
 pub use ops::*;
-pub use queries::Quota;
+pub use queries::{Device, Quota};
 pub use spec::*;
 pub use types::*;

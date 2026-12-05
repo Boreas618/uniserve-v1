@@ -206,6 +206,9 @@ pub struct Image {
     pub weights_only: Vec<(DeploymentId, EpochId)>,
     pub ts_reservations: Vec<((LocationId, ItemId), u64)>,
     pub gpu_locations: Vec<LocationId>,
+    /// The room of each calibrated GPU; absent from images taken before GPUs were calibrated.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub device_room: Vec<(LocationId, u64)>,
     pub locations: Vec<LocationId>,
     pub sessions: Vec<(SessionId, (HeadId, bool))>,
     pub next_storage: u64,
@@ -374,6 +377,12 @@ pub enum Input {
     },
     /// A session's open or close ended: [`Open::refused`] or [`Close::closed`].
     Session(SessionEnd),
+    /// Set the room of GPU `gpu` to `bytes`, the bytes the server found free there at its start;
+    /// accepted once per GPU while what the ledger counts there fits.
+    Calibrate {
+        gpu: LocationId,
+        bytes: u64,
+    },
     /// Forget every process and head nothing refers to any more.
     Prune,
 }
@@ -728,6 +737,8 @@ pub enum Done {
     Derived {
         tag: u64,
     },
+    /// A GPU's room was calibrated.
+    Calibrated,
 }
 
 /// Outputs emitted by [`DeviceStorage`].
@@ -769,6 +780,8 @@ pub enum Refusal {
     /// stays theirs.
     HiddenCopy,
     QuotaExceeded,
+    /// What the ledger counts on a calibrated GPU would exceed its room.
+    DeviceExceeded,
     NotStandby,
     UnknownProcess,
     /// A put names a storage that is not an allocation the caller holds, at the wrong location,
@@ -812,6 +825,9 @@ pub struct DeviceStorage {
     pub(crate) weights_only: Vec<(DeploymentId, EpochId)>,
     pub(crate) ts_reservations: Vec<((LocationId, ItemId), u64)>,
     pub(crate) gpu_locations: Vec<LocationId>,
+    /// The bytes each calibrated GPU holds for what the ledger counts on it
+    /// ([`Input::Calibrate`]): the room the Storage Server found free there at its start.
+    pub(crate) device_room: Vec<(LocationId, u64)>,
     /// Every location a storage was asked for at (and every GPU): the copies of a key lie at
     /// these.
     pub(crate) locations: Vec<LocationId>,

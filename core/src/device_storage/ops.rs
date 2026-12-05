@@ -3,6 +3,8 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use crate::collections::{DenseMap, FifoQueue};
 
+#[cfg(verus_keep_ghost)]
+use super::ledger::*;
 use super::spec::*;
 use super::types::*;
 
@@ -243,6 +245,11 @@ impl StorageRecord {
     }
 }
 
+/// The room of each calibrated GPU, as the spec states it.
+pub(crate) open spec fn room_view(v: Seq<(LocationId, u64)>) -> Map<LocationId, nat> {
+    Map::new(kv_map(v).dom(), |g: LocationId| kv_map(v)[g] as nat)
+}
+
 /// The tensors a [`DenseMap`] of records holds, as the spec states them.
 pub(crate) open spec fn tensors_view(m: DenseMap<(TensorKey, LocationId), TensorRecord>) -> Map<(TensorKey, LocationId), SpecTensor> {
     Map::new(m.dom_spec(), |id: (TensorKey, LocationId)| m.map_view()[id].spec_view())
@@ -269,6 +276,7 @@ impl DeviceStorage {
         &&& seq_unique(self.weights_only@)
         &&& slot_map_wf(self.ts_reservations@)
         &&& seq_unique(self.gpu_locations@)
+        &&& kv_unique(self.device_room@)
         &&& seq_unique(self.locations@)
         &&& forall|g: LocationId| #[trigger] self.gpu_locations@.contains(g) ==> self.locations@.contains(g)
         &&& kv_unique(self.sessions@)
@@ -305,6 +313,7 @@ impl DeviceStorage {
             },
             tasks: Map::empty(),
             gpu_locations: self.gpu_locations@.to_set(),
+            device_room: room_view(self.device_room@),
             sessions: kv_map(self.sessions@),
         }
     }
@@ -1096,12 +1105,16 @@ impl DeviceStorage {
         max_entries
     }
 
+    /// The bytes `deployment`'s workers and lost processes reserve on `gpu`: of every item when
+    /// `all` (`worker_all_bytes`), else of the items inside its quota (`worker_bytes`). `None`
+    /// past `u64::MAX`.
     pub(crate) fn worker_bytes_checked(
         procs: &Vec<(ProcId, ProcState)>,
         lost: &Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
         spec_s: Ghost<DeviceStorageSpec>,
         deployment: DeploymentId,
         gpu: LocationId,
+        all: bool,
     ) -> (res: Option<u64>)
         requires
             kv_unique(procs@),
@@ -1114,23 +1127,43 @@ impl DeviceStorage {
             spec_s@.dep_and_quota_inv(),
         ensures
             match res {
-                Some(b) => b as nat == spec_s@.worker_bytes(deployment, gpu),
-                None => spec_s@.worker_bytes(deployment, gpu) > u64::MAX as nat,
+                Some(b) => b as nat == (if all {
+                    spec_s@.worker_all_bytes(deployment, gpu)
+                } else {
+                    spec_s@.worker_bytes(deployment, gpu)
+                }),
+                None => (if all {
+                    spec_s@.worker_all_bytes(deployment, gpu)
+                } else {
+                    spec_s@.worker_bytes(deployment, gpu)
+                }) > u64::MAX as nat,
             },
     {
         let max_entries = Self::collect_worker_max_entries(procs, lost, spec_s, deployment, gpu);
         let mut total: u64 = 0;
         let mut idx: usize = 0;
         let ghost f = |k: (ScopeId, EpochId, ItemId)| spec_s@.worker_res(deployment, gpu, k.0, k.1, k.2);
+        // The keys the sum counts: every key, or those of the items inside the quota.
+        let ghost keep = |k: (ScopeId, EpochId, ItemId)| all || !item_outside(k.2);
+        let ghost target = if all { spec_s@.worker_keys(deployment, gpu) } else { spec_s@.inside_keys(deployment, gpu) };
+        proof {
+            assert(spec_s@.worker_keys(deployment, gpu).filter(keep) =~= target);
+            lemma_finite_product_union_worker_keys(spec_s@, deployment, gpu);
+            vstd::set_lib::lemma_len_subset(target, spec_s@.worker_keys(deployment, gpu));
+        }
         while idx < max_entries.len()
             invariant
                 0 <= idx <= max_entries@.len(),
                 kv_unique(max_entries@),
                 kv_dom(max_entries@) =~= spec_s@.worker_keys(deployment, gpu),
-                forall|k: (ScopeId, EpochId, ItemId)| f(k) == spec_s@.worker_res(deployment, gpu, k.0, k.1, k.2),
+                target == (if all { spec_s@.worker_keys(deployment, gpu) } else { spec_s@.inside_keys(deployment, gpu) }),
+                spec_s@.worker_keys(deployment, gpu).filter(keep) =~= target,
+                target.finite(),
+                forall|k: (ScopeId, EpochId, ItemId)| #[trigger] f(k) == spec_s@.worker_res(deployment, gpu, k.0, k.1, k.2),
+                forall|k: (ScopeId, EpochId, ItemId)| #[trigger] keep(k) == (all || !item_outside(k.2)),
                 forall|j: int| 0 <= j < max_entries@.len() ==>
                     max_entries@[j].1 as nat == f(max_entries@[j].0),
-                total as nat == set_sum(kv_dom(max_entries@.take(idx as int)), f),
+                total as nat == set_sum(kv_dom(max_entries@.take(idx as int)).filter(keep), f),
             decreases max_entries@.len() - idx,
         {
             let (_k, b) = max_entries[idx];
@@ -1142,35 +1175,57 @@ impl DeviceStorage {
                 assert(max_entries@.take(idx as int + 1) =~= max_entries@.take(idx as int).push((_k, b)));
                 lemma_kv_push_fresh(max_entries@.take(idx as int), _k, b);
                 assert(next_dom =~= prev_dom.insert(_k));
-                lemma_set_sum_insert(prev_dom, _k, f);
             }
-            match total.checked_add(b) {
-                Some(sum) => {
-                    total = sum;
+            if all || !item_outside_exec(_k.2) {
+                proof {
+                    assert(keep(_k));
+                    assert(next_dom.filter(keep) =~= prev_dom.filter(keep).insert(_k));
+                    lemma_set_sum_insert(prev_dom.filter(keep), _k, f);
                 }
-                None => {
-                    proof {
-                        lemma_kv_dom_finite(max_entries@);
-                        assert(next_dom.subset_of(kv_dom(max_entries@)));
-                        lemma_set_sum_subset(next_dom, kv_dom(max_entries@), f);
-                        lemma_set_sum_eq(
-                            kv_dom(max_entries@),
-                            spec_s@.worker_keys(deployment, gpu),
-                            f,
-                            |k: (ScopeId, EpochId, ItemId)| spec_s@.worker_res(deployment, gpu, k.0, k.1, k.2),
-                        );
-                        assert(set_sum(next_dom, f) == total as nat + b as nat);
+                match total.checked_add(b) {
+                    Some(sum) => {
+                        total = sum;
                     }
-                    return None;
+                    None => {
+                        proof {
+                            lemma_kv_dom_finite(max_entries@);
+                            assert forall|k: (ScopeId, EpochId, ItemId)|
+                                next_dom.filter(keep).contains(k) implies target.contains(k)
+                            by {
+                                assert(next_dom.contains(k));
+                                let sub = max_entries@.take(idx as int + 1);
+                                let j = choose|j: int| 0 <= j < sub.len() && sub[j].0 == k;
+                                assert(max_entries@[j] == sub[j]);
+                                assert(0 <= j < max_entries@.len() && max_entries@[j].0 == k);
+                                assert(kv_dom(max_entries@).contains(k));
+                            };
+                            assert(next_dom.filter(keep).subset_of(target));
+                            lemma_set_sum_subset(next_dom.filter(keep), target, f);
+                            lemma_set_sum_eq(
+                                target,
+                                target,
+                                f,
+                                |k: (ScopeId, EpochId, ItemId)| spec_s@.worker_res(deployment, gpu, k.0, k.1, k.2),
+                            );
+                            assert(set_sum(next_dom.filter(keep), f) == total as nat + b as nat);
+                        }
+                        return None;
+                    }
+                }
+            } else {
+                proof {
+                    assert(!keep(_k));
+                    assert(next_dom.filter(keep) =~= prev_dom.filter(keep));
                 }
             }
             idx += 1;
         }
         proof {
             assert(max_entries@.take(max_entries@.len() as int) =~= max_entries@);
+            assert(kv_dom(max_entries@).filter(keep) =~= target);
             lemma_set_sum_eq(
-                kv_dom(max_entries@),
-                spec_s@.worker_keys(deployment, gpu),
+                kv_dom(max_entries@).filter(keep),
+                target,
                 f,
                 |k: (ScopeId, EpochId, ItemId)| spec_s@.worker_res(deployment, gpu, k.0, k.1, k.2),
             );
@@ -1357,7 +1412,7 @@ impl DeviceStorage {
             },
     {
         let sb = self.storage_bytes_of(deployment, gpu);
-        let wb = match Self::worker_bytes_checked(procs, lost, spec_s, deployment, gpu) {
+        let wb = match Self::worker_bytes_checked(procs, lost, spec_s, deployment, gpu, false) {
             Some(v) => v,
             None => return None,
         };
@@ -1381,6 +1436,346 @@ impl DeviceStorage {
             None => return None,
         };
         s1.checked_add(tb)
+    }
+
+    /// The room calibrated for `gpu`, if any.
+    pub(crate) fn room_of(&self, gpu: LocationId) -> (res: Option<u64>)
+        requires
+            self.wf_struct(),
+        ensures
+            match res {
+                Some(r) => self.spec_view().device_room.contains_key(gpu)
+                    && self.spec_view().device_room[gpu] == r as nat,
+                None => !self.spec_view().device_room.contains_key(gpu),
+            },
+    {
+        let mut i: usize = 0;
+        while i < self.device_room.len()
+            invariant
+                0 <= i <= self.device_room@.len(),
+                self.wf_struct(),
+                forall|j: int| 0 <= j < i ==> self.device_room@[j].0 != gpu,
+            decreases self.device_room@.len() - i,
+        {
+            if self.device_room[i].0 == gpu {
+                proof { lemma_kv_dom_finite(self.device_room@); }
+                return Some(self.device_room[i].1);
+            }
+            i += 1;
+        }
+        proof { lemma_kv_dom_finite(self.device_room@); }
+        None
+    }
+
+    /// Every deployment that may hold storages or reservations on `gpu` under `(procs, lost,
+    /// self.bytes)`, each once; every other deployment holds nothing there (`device_part == 0`).
+    pub(crate) fn device_holders(
+        &self,
+        gpu: LocationId,
+        procs: &Vec<(ProcId, ProcState)>,
+        lost: &Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+        _spec_s: Ghost<DeviceStorageSpec>,
+    ) -> (res: Vec<DeploymentId>)
+        requires
+            self.wf_struct(),
+            kv_unique(procs@),
+            forall|i: int| 0 <= i < procs@.len() ==> procs@[i].1.wf(),
+            kv_unique(lost@),
+            forall|i: int| 0 <= i < lost@.len() ==> slot_map_wf(lost@[i].1@) && lost@[i].1@.len() > 0,
+            _spec_s@.storages == self.spec_view().storages,
+            _spec_s@.procs == Map::new(kv_map(procs@).dom(), |p: ProcId| kv_map(procs@)[p].spec_view()),
+            _spec_s@.lost == Map::new(kv_map(lost@).dom(), |r: Retainer| slot_map_view(kv_map(lost@)[r]@)),
+        ensures
+            seq_unique(res@),
+            forall|d: DeploymentId| !res@.to_set().contains(d) ==> _spec_s@.device_part(d, gpu) == 0,
+    {
+        let mut hs: Vec<DeploymentId> = Vec::new();
+        let mut pi: usize = 0;
+        while pi < procs.len()
+            invariant
+                0 <= pi <= procs@.len(),
+                seq_unique(hs@),
+                forall|j: int| 0 <= j < pi ==> hs@.to_set().contains((#[trigger] procs@[j]).1.identity.deployment),
+            decreases procs@.len() - pi,
+        {
+            set_u32_insert(&mut hs, procs[pi].1.identity.deployment);
+            pi += 1;
+        }
+        let mut li: usize = 0;
+        while li < lost.len()
+            invariant
+                0 <= li <= lost@.len(),
+                seq_unique(hs@),
+                forall|j: int| 0 <= j < procs@.len() ==> hs@.to_set().contains((#[trigger] procs@[j]).1.identity.deployment),
+                forall|j: int| 0 <= j < li ==> hs@.to_set().contains((#[trigger] lost@[j]).0.0),
+            decreases lost@.len() - li,
+        {
+            set_u32_insert(&mut hs, lost[li].0.0);
+            li += 1;
+        }
+        proof {
+            self.bytes.lemma_wf_facts();
+        }
+        let mut bi: usize = 0;
+        while bi < self.bytes.len()
+            invariant
+                self.wf_struct(),
+                0 <= bi <= self.bytes.keys_spec().len(),
+                seq_unique(hs@),
+                forall|j: int| 0 <= j < procs@.len() ==> hs@.to_set().contains((#[trigger] procs@[j]).1.identity.deployment),
+                forall|j: int| 0 <= j < lost@.len() ==> hs@.to_set().contains((#[trigger] lost@[j]).0.0),
+                forall|j: int| 0 <= j < bi && (#[trigger] self.bytes.keys_spec()[j]).1 == gpu ==>
+                    hs@.to_set().contains(self.bytes.keys_spec()[j].0),
+            decreases self.bytes.keys_spec().len() - bi,
+        {
+            let key = *self.bytes.key_at(bi);
+            if key.1 == gpu {
+                set_u32_insert(&mut hs, key.0);
+            }
+            bi += 1;
+        }
+        proof {
+            lemma_kv_dom_finite(procs@);
+            lemma_kv_dom_finite(lost@);
+            self.bytes.lemma_wf_facts();
+            assert forall|d: DeploymentId| !hs@.to_set().contains(d) implies _spec_s@.device_part(d, gpu) == 0 by {
+                // No process of `d` is connected, so it has no process reservation keys.
+                assert(_spec_s@.dep_connected_procs(d) =~= Set::<ProcId>::empty()) by {
+                    assert forall|p: ProcId| !_spec_s@.dep_connected_procs(d).contains(p) by {
+                        if _spec_s@.dep_connected_procs(d).contains(p) {
+                            assert(kv_dom(procs@).contains(p));
+                            let j = choose|j: int| 0 <= j < procs@.len() && procs@[j].0 == p;
+                            assert(procs@[j].1.identity.deployment == d);
+                            assert(hs@.to_set().contains(d));
+                        }
+                    };
+                };
+                // No lost retainer of `d` exists, so it has no lost reservation keys.
+                assert(_spec_s@.dep_lost_retainers(d) =~= Set::<Retainer>::empty()) by {
+                    assert forall|r: Retainer| !_spec_s@.dep_lost_retainers(d).contains(r) by {
+                        if _spec_s@.dep_lost_retainers(d).contains(r) {
+                            assert(kv_dom(lost@).contains(r));
+                            let j = choose|j: int| 0 <= j < lost@.len() && lost@[j].0 == r;
+                            assert(lost@[j].0.0 == d);
+                            assert(hs@.to_set().contains(d));
+                        }
+                    };
+                };
+                assert(_spec_s@.worker_proc_keys(d, gpu) =~= Set::<(ScopeId, EpochId, ItemId)>::empty()) by {
+                    assert(_spec_s@.dep_connected_procs(d).map(|p: ProcId| _spec_s@.proc_res_keys(p, gpu))
+                        =~= Set::<Set<(ScopeId, EpochId, ItemId)>>::empty());
+                };
+                assert(_spec_s@.worker_lost_keys(d, gpu) =~= Set::<(ScopeId, EpochId, ItemId)>::empty()) by {
+                    assert(_spec_s@.dep_lost_retainers(d).map(|r: Retainer| _spec_s@.lost_res_keys(r, gpu))
+                        =~= Set::<Set<(ScopeId, EpochId, ItemId)>>::empty());
+                };
+                assert(_spec_s@.worker_keys(d, gpu) =~= Set::<(ScopeId, EpochId, ItemId)>::empty());
+                lemma_set_sum_empty(|k: (ScopeId, EpochId, ItemId)| _spec_s@.worker_res(d, gpu, k.0, k.1, k.2));
+                // No positive storage counter exists for `(d, gpu)`.
+                assert(!self.bytes.map_view().contains_key((d, gpu))) by {
+                    if self.bytes.map_view().contains_key((d, gpu)) {
+                        assert(self.bytes.dom_spec().contains((d, gpu)));
+                        assert(self.bytes.keys_spec().contains((d, gpu)));
+                        let j = choose|j: int| 0 <= j < self.bytes.keys_spec().len() && self.bytes.keys_spec()[j] == (d, gpu);
+                        assert(hs@.to_set().contains(self.bytes.keys_spec()[j].0));
+                    }
+                };
+                assert(count_of(self.bytes.map_view(), (d, gpu)) == 0);
+                assert(owned_bytes(storages_view(self.storages), d, gpu) == 0);
+                assert(_spec_s@.storages_of(d, gpu) =~= owned(storages_view(self.storages), d, gpu));
+                lemma_set_sum_eq(
+                    _spec_s@.storages_of(d, gpu),
+                    owned(storages_view(self.storages), d, gpu),
+                    |s: StorageId| _spec_s@.storages[s].size,
+                    |s: StorageId| storages_view(self.storages)[s].size,
+                );
+                assert(_spec_s@.storage_bytes(d, gpu) == 0);
+            };
+        }
+        hs
+    }
+
+    /// What one deployment holds on `gpu` under `(procs, lost)`: its storages and all of its
+    /// reservations (inside and outside its quota); `None` past `u64::MAX`.
+    pub(crate) fn device_part_checked(
+        &self,
+        deployment: DeploymentId,
+        gpu: LocationId,
+        procs: &Vec<(ProcId, ProcState)>,
+        lost: &Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+        spec_s: Ghost<DeviceStorageSpec>,
+    ) -> (res: Option<u64>)
+        requires
+            self.wf_struct(),
+            kv_unique(procs@),
+            forall|i: int| 0 <= i < procs@.len() ==> procs@[i].1.wf(),
+            kv_unique(lost@),
+            forall|i: int| 0 <= i < lost@.len() ==> slot_map_wf(lost@[i].1@) && lost@[i].1@.len() > 0,
+            spec_s@.storages == self.spec_view().storages,
+            spec_s@.procs == Map::new(kv_map(procs@).dom(), |p: ProcId| kv_map(procs@)[p].spec_view()),
+            spec_s@.lost == Map::new(kv_map(lost@).dom(), |r: Retainer| slot_map_view(kv_map(lost@)[r]@)),
+            spec_s@.proc_inv(),
+            spec_s@.dep_and_quota_inv(),
+        ensures
+            match res {
+                Some(v) => v as nat == spec_s@.device_part(deployment, gpu),
+                None => spec_s@.device_part(deployment, gpu) > u64::MAX as nat,
+            },
+    {
+        let sb = self.storage_bytes_of(deployment, gpu);
+        proof {
+            assert(spec_s@.storages_of(deployment, gpu) =~= self.spec_view().storages_of(deployment, gpu));
+            lemma_set_sum_eq(
+                spec_s@.storages_of(deployment, gpu),
+                self.spec_view().storages_of(deployment, gpu),
+                |s: StorageId| spec_s@.storages[s].size,
+                |s: StorageId| self.spec_view().storages[s].size,
+            );
+            assert(sb as nat == spec_s@.storage_bytes(deployment, gpu));
+        }
+        let wb = match Self::worker_bytes_checked(procs, lost, spec_s, deployment, gpu, true) {
+            Some(v) => v,
+            None => return None,
+        };
+        sb.checked_add(wb)
+    }
+
+    /// Everything the ledger counts on `gpu` under `(procs, lost, ts_res)`: every deployment's
+    /// storages and reservations (inside its quota and outside it) and the Transfer Server's
+    /// reservations; `None` past `u64::MAX`.
+    pub(crate) fn device_usage_checked_with(
+        &self,
+        gpu: LocationId,
+        procs: &Vec<(ProcId, ProcState)>,
+        lost: &Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+        ts_res: &Vec<((LocationId, ItemId), u64)>,
+        spec_s: Ghost<DeviceStorageSpec>,
+    ) -> (res: Option<u64>)
+        requires
+            self.wf_struct(),
+            self.spec_view().tensor_inv(),
+            kv_unique(procs@),
+            forall|i: int| 0 <= i < procs@.len() ==> procs@[i].1.wf(),
+            kv_unique(lost@),
+            forall|i: int| 0 <= i < lost@.len() ==> slot_map_wf(lost@[i].1@) && lost@[i].1@.len() > 0,
+            slot_map_wf(ts_res@),
+            spec_s@.tensors == self.spec_view().tensors,
+            spec_s@.storages == self.spec_view().storages,
+            spec_s@.procs == Map::new(kv_map(procs@).dom(), |p: ProcId| kv_map(procs@)[p].spec_view()),
+            spec_s@.lost == Map::new(kv_map(lost@).dom(), |r: Retainer| slot_map_view(kv_map(lost@)[r]@)),
+            spec_s@.ts.res == slot_map_view(ts_res@),
+            spec_s@.proc_inv(),
+            spec_s@.dep_and_quota_inv(),
+        ensures
+            match res {
+                Some(u) => u as nat == spec_s@.device_usage(gpu),
+                None => spec_s@.device_usage(gpu) > u64::MAX as nat,
+            },
+    {
+        let hs = self.device_holders(gpu, procs, lost, spec_s);
+        let ghost f = |d: DeploymentId| spec_s@.device_part(d, gpu);
+        proof {
+            lemma_device_holders_sum(spec_s@, hs@.to_set(), gpu, f);
+            assert(hs@.subrange(0, 0).to_set() =~= Set::<DeploymentId>::empty());
+            lemma_set_sum_empty(f);
+        }
+        let mut total: u64 = 0;
+        let mut i: usize = 0;
+        while i < hs.len()
+            invariant
+                self.wf_struct(),
+                kv_unique(procs@),
+                forall|j: int| 0 <= j < procs@.len() ==> procs@[j].1.wf(),
+                kv_unique(lost@),
+                forall|j: int| 0 <= j < lost@.len() ==> slot_map_wf(lost@[j].1@) && lost@[j].1@.len() > 0,
+                spec_s@.storages == self.spec_view().storages,
+                spec_s@.procs == Map::new(kv_map(procs@).dom(), |p: ProcId| kv_map(procs@)[p].spec_view()),
+                spec_s@.lost == Map::new(kv_map(lost@).dom(), |r: Retainer| slot_map_view(kv_map(lost@)[r]@)),
+                spec_s@.proc_inv(),
+                spec_s@.dep_and_quota_inv(),
+                seq_unique(hs@),
+                0 <= i <= hs@.len(),
+                forall|d: DeploymentId| f(d) == spec_s@.device_part(d, gpu),
+                set_sum(hs@.to_set(), f) + spec_s@.ts_bytes(gpu) == spec_s@.device_usage(gpu),
+                total as nat == set_sum(hs@.subrange(0, i as int).to_set(), f),
+            decreases hs@.len() - i,
+        {
+            let d = hs[i];
+            let ghost prev = hs@.subrange(0, i as int).to_set();
+            let ghost next = hs@.subrange(0, i + 1).to_set();
+            proof {
+                assert(hs@.contains(d)) by { assert(hs@[i as int] == d); };
+                assert(!prev.contains(d)) by {
+                    if prev.contains(d) {
+                        let m = choose|m: int| 0 <= m < i && hs@[m] == d;
+                        assert(hs@[m] == hs@[i as int]);
+                    }
+                };
+                assert(hs@.subrange(0, i + 1) =~= hs@.subrange(0, i as int).push(d));
+                assert(next =~= prev.insert(d));
+                lemma_set_sum_insert(prev, d, f);
+            }
+            let part = match self.device_part_checked(d, gpu, procs, lost, spec_s) {
+                Some(v) => v,
+                None => {
+                    proof {
+                        lemma_set_sum_remove(hs@.to_set(), d, f);
+                    }
+                    return None;
+                }
+            };
+            match total.checked_add(part) {
+                Some(sum) => {
+                    total = sum;
+                }
+                None => {
+                    proof {
+                        assert(next.subset_of(hs@.to_set()));
+                        lemma_set_sum_subset(next, hs@.to_set(), f);
+                        assert(set_sum(next, f) == total as nat + part as nat);
+                    }
+                    return None;
+                }
+            }
+            i += 1;
+        }
+        proof {
+            assert(hs@.subrange(0, hs@.len() as int) =~= hs@);
+            assert(total as nat + spec_s@.ts_bytes(gpu) == spec_s@.device_usage(gpu));
+        }
+        let tb = match Self::ts_bytes_checked(ts_res, spec_s, gpu) {
+            Some(v) => v,
+            None => return None,
+        };
+        total.checked_add(tb)
+    }
+
+    /// Whether calibrated GPU `g`'s room holds its usage once a storage of `old` bytes there
+    /// takes `new` (always holds when `g` is not calibrated).
+    pub(crate) fn device_admits(&self, g: LocationId, old: u64, new: u64) -> (res: bool)
+        requires
+            self.wf_struct(),
+            self.spec_view().spec_inv(),
+            old as nat <= self.spec_view().device_usage(g),
+        ensures
+            res && self.spec_view().device_room.contains_key(g) ==>
+                self.spec_view().device_usage(g) - old + new <= self.spec_view().device_room[g],
+    {
+        let room = match self.room_of(g) {
+            Some(r) => r,
+            None => return true,
+        };
+        let usage = match self.device_usage_checked_with(
+            g,
+            &self.procs,
+            &self.lost,
+            &self.ts_reservations,
+            Ghost(self.spec_view()),
+        ) {
+            Some(u) => u,
+            None => return false,
+        };
+        usage - old <= room && new <= room - (usage - old)
     }
 
     /// Computes total quota usage for `(deployment, gpu)` under current state.

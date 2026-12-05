@@ -7,7 +7,8 @@
 (*     Spec => []IndInv                                                    *)
 (*     Spec => [](TypeOK /\ Safety)   (S1 QuotaBound, S2 OneWriter,        *)
 (*                                     S3 ReservedLive, S4 TaskEnd,        *)
-(*                                     S8 Layout, S9 DeriveHidden)         *)
+(*                                     S8 Layout, S9 DeriveHidden,         *)
+(*                                     S10 DeviceBound)                    *)
 (* The step properties (Scoped, SessionScoped, HandsOver, Retired,         *)
 (* PriorityOrder) are StorageAction's.                                     *)
 (***************************************************************************)
@@ -18,10 +19,11 @@ USE Assumptions DEF Design, WellFormed
 LEMMA Stutter ==
   ASSUME IndInv, UNCHANGED vars
   PROVE  IndInv'
-  <1>1. UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+  <1>1. UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs, room>>
     BY DEF vars
   <1> QED
-    BY <1>1, TypeKept, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept, DeriveKept, DepKept DEF IndInv, CoreInv
+    BY <1>1, TypeKept, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept, DeriveKept, DepKept
+    DEF IndInv, CoreInv
 
 (* FreeStorage is a storage number when one is free.                        *)
 LEMMA FreeStorageIn ==
@@ -311,8 +313,10 @@ LEMMA DepInvStep ==
     BY <1>10, DepKept DEF IndInv, vars
   <1>11. CASE \E t \in Tasks, b \in Sizes : DeriveEnd(t, b)
     BY <1>11, DepKept DEF IndInv, DeriveEnd
+  <1>12. CASE \E g \in Gpus, b \in DeviceRooms : Calibrate(g, b)
+    BY <1>12, DepKept DEF IndInv, Calibrate
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11 DEF Next
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 THEOREM Step == IndInv /\ [Next]_vars => IndInv'
   <1> SUFFICES ASSUME IndInv, [Next]_vars PROVE CoreInv'
@@ -372,8 +376,10 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
     BY <1>10, Stutter DEF IndInv
   <1>11. CASE \E t \in Tasks, b \in Sizes : DeriveEnd(t, b)
     BY <1>11, StepDeriveEnd DEF IndInv
+  <1>12. CASE \E g \in Gpus, b \in DeviceRooms : Calibrate(g, b)
+    BY <1>12, StepCalibrate
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11 DEF Next
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 -----------------------------------------------------------------------------
 THEOREM Invariant == Spec => []IndInv
@@ -392,6 +398,12 @@ THEOREM Safe == Spec => [](TypeOK /\ Safety)
 
 THEOREM SafeQuota == Spec => []QuotaBound
   <1>1. (TypeOK /\ Safety) => QuotaBound
+    BY DEF Safety
+  <1> QED
+    BY <1>1, Safe, PTL
+
+THEOREM SafeDevice == Spec => []DeviceBound
+  <1>1. (TypeOK /\ Safety) => DeviceBound
     BY DEF Safety
   <1> QED
     BY <1>1, Safe, PTL

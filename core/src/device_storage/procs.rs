@@ -911,6 +911,130 @@ impl DeviceStorage {
     }
 
 
+    /// Proves a `Reserve` step's invariant and effects from pure spec states.
+    proof fn lemma_do_reserve_step(
+        pre_s: DeviceStorageSpec,
+        cand_spec: DeviceStorageSpec,
+        post_s: DeviceStorageSpec,
+        proc_id: ProcId,
+        d: DeploymentId,
+        gpu: LocationId,
+        g_lim: Option<nat>,
+        g_items: Map<ItemId, nat>,
+        out: Seq<Output>,
+    )
+        requires
+            pre_s.spec_inv(),
+            pre_s.is_connected(proc_id),
+            pre_s.is_current(proc_id),
+            pre_s.procs[proc_id].identity.deployment == d,
+            g_items.dom().finite(),
+            cand_spec.proc_inv(),
+            cand_spec.dep_and_quota_inv(),
+            cand_spec.storages == pre_s.storages,
+            cand_spec.ts == pre_s.ts,
+            cand_spec.device_room == pre_s.device_room,
+            cand_spec.fits(d, gpu),
+            cand_spec.device_fits(gpu),
+            post_s == (DeviceStorageSpec {
+                limits: cand_spec.limits,
+                procs: cand_spec.procs,
+                lost: cand_spec.lost,
+                weights_only: if exists|it: ItemId| #[trigger] g_items.contains_key(it) && g_items[it] > 0 {
+                    pre_s.weights_only.remove((d, pre_s.procs[proc_id].epoch))
+                } else {
+                    pre_s.weights_only
+                },
+                ..pre_s
+            }),
+            cand_spec.limits == match g_lim {
+                Some(lim) if lim > 0 => pre_s.limits.insert((d, gpu, pre_s.procs[proc_id].epoch), lim),
+                _ => pre_s.limits,
+            },
+            cand_spec.procs == pre_s.procs.insert(
+                proc_id,
+                SpecProc {
+                    reservations: apply_slot_updates(pre_s.procs[proc_id].reservations, gpu, g_items),
+                    ..pre_s.procs[proc_id]
+                },
+            ),
+            cand_spec.lost == {
+                let ret = pre_s.retainer_of(proc_id);
+                if pre_s.lost.contains_key(ret) {
+                    let kept = spec_reserve_lost_kept(pre_s.lost[ret], gpu, g_items);
+                    if kept.dom().is_empty() { pre_s.lost.remove(ret) } else { pre_s.lost.insert(ret, kept) }
+                } else {
+                    pre_s.lost
+                }
+            },
+            responses_only(out),
+        ensures
+            post_s.spec_inv(),
+            spec_reserve(pre_s, post_s, proc_id, gpu, g_lim, g_items),
+            spec_effects(pre_s, post_s, out),
+    {
+        assert(post_s.proc_inv());
+        assert(post_s.dep_and_quota_inv());
+        assert(post_s.usage(d, gpu) == cand_spec.usage(d, gpu)) by {
+            assert(post_s.storages_of(d, gpu) =~= cand_spec.storages_of(d, gpu));
+            assert forall|sc: ScopeId, e0: EpochId, it: ItemId|
+                post_s.worker_res_values(d, gpu, sc, e0, it) =~= cand_spec.worker_res_values(d, gpu, sc, e0, it)
+            by {};
+            lemma_same_usage_if_same_res_and_sto(cand_spec, post_s, d, gpu);
+        };
+        assert(post_s.fits(d, gpu));
+        lemma_same_device_usage(cand_spec, post_s, gpu);
+        assert(post_s.device_fits(gpu));
+        assert(spec_reserve(pre_s, post_s, proc_id, gpu, g_lim, g_items));
+        lemma_step_reserve_preserves(pre_s, post_s, proc_id, gpu, g_lim, g_items);
+        lemma_effects_quiet(pre_s, post_s, out);
+    }
+
+    /// Checks the deployment quota and calibrated GPU room for a candidate worker reservation.
+    fn reserve_admits(
+        &self,
+        d: DeploymentId,
+        gpu: LocationId,
+        limits1: &Vec<((DeploymentId, LocationId, EpochId), u64)>,
+        procs1: &Vec<(ProcId, ProcState)>,
+        lost1: &Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+        cand_spec: Ghost<DeviceStorageSpec>,
+    ) -> (res: Option<Refusal>)
+        requires
+            self.wf_struct(),
+            self.spec_view().spec_inv(),
+            kv_unique(limits1@),
+            forall|i: int| 0 <= i < limits1@.len() ==> limits1@[i].1 > 0,
+            kv_unique(procs1@),
+            forall|i: int| 0 <= i < procs1@.len() ==> procs1@[i].1.wf(),
+            kv_unique(lost1@),
+            forall|i: int| 0 <= i < lost1@.len() ==> slot_map_wf(lost1@[i].1@) && lost1@[i].1@.len() > 0,
+            cand_spec@ == (DeviceStorageSpec {
+                limits: Self::spec_limits_map(limits1@),
+                procs: Self::spec_procs_map(procs1@),
+                lost: Self::spec_lost_map(lost1@),
+                ..self.spec_view()
+            }),
+            cand_spec@.proc_inv(),
+            cand_spec@.dep_and_quota_inv(),
+        ensures
+            res is None ==> cand_spec@.fits(d, gpu) && cand_spec@.device_fits(gpu),
+    {
+        if let Some(lim) = Self::limit_in(limits1, d, gpu) {
+            match self.usage_checked_with(d, gpu, procs1, lost1, &self.ts_reservations, cand_spec) {
+                Some(u1) if u1 <= lim => {}
+                _ => return Some(Refusal::QuotaExceeded),
+            }
+        }
+        if let Some(room) = self.room_of(gpu) {
+            match self.device_usage_checked_with(gpu, procs1, lost1, &self.ts_reservations, cand_spec) {
+                Some(du1) if du1 <= room => {}
+                _ => return Some(Refusal::DeviceExceeded),
+            }
+        }
+        None
+    }
+
     pub(crate) fn do_reserve(
         &mut self,
         proc_id: ProcId,
@@ -977,14 +1101,9 @@ impl DeviceStorage {
             assert(cand_spec.dep_and_quota_inv());
         }
 
-        if let Some(lim) = Self::limit_in(&limits1, d, gpu) {
-            match self.usage_checked_with(d, gpu, &procs1, &lost1, &self.ts_reservations, Ghost(cand_spec)) {
-                Some(u1) if u1 <= lim => {}
-                _ => {
-                    self.refuse(Refusal::QuotaExceeded);
-                    return;
-                }
-            }
+        if let Some(reason) = self.reserve_admits(d, gpu, &limits1, &procs1, &lost1, Ghost(cand_spec)) {
+            self.refuse(reason);
+            return;
         }
 
         self.limits = limits1;
@@ -1001,17 +1120,24 @@ impl DeviceStorage {
             assert(post_s.limits =~= cand_spec.limits);
             assert(post_s.procs =~= cand_spec.procs);
             assert(post_s.lost =~= cand_spec.lost);
-            assert(post_s.usage(d, gpu) == cand_spec.usage(d, gpu)) by {
-                assert(post_s.storages_of(d, gpu) =~= cand_spec.storages_of(d, gpu));
-                assert forall|sc: ScopeId, e0: EpochId, it: ItemId|
-                    post_s.worker_res_values(d, gpu, sc, e0, it) =~= cand_spec.worker_res_values(d, gpu, sc, e0, it)
-                by {};
-                lemma_same_usage_if_same_res_and_sto(cand_spec, post_s, d, gpu);
-            };
-            assert(post_s.fits(d, gpu));
-            assert(spec_reserve(pre_s, post_s, proc_id, gpu, g_lim, g_items));
-            lemma_step_reserve_preserves(pre_s, post_s, proc_id, gpu, g_lim, g_items);
-            lemma_effects_quiet(pre_s, post_s, appended(old(self).queued(), self.queued()));
+            assert(post_s =~~= DeviceStorageSpec {
+                limits: cand_spec.limits,
+                procs: cand_spec.procs,
+                lost: cand_spec.lost,
+                weights_only: post_s.weights_only,
+                ..pre_s
+            });
+            Self::lemma_do_reserve_step(
+                pre_s,
+                cand_spec,
+                post_s,
+                proc_id,
+                d,
+                gpu,
+                g_lim,
+                g_items,
+                appended(old(self).queued(), self.queued()),
+            );
         }
     }
 
@@ -1081,9 +1207,115 @@ impl DeviceStorage {
         Some((d, Quota {
             limit: Self::limit_in(&limits1, d, gpu),
             storages: self.storage_bytes_of(d, gpu),
-            reservations: Self::worker_bytes_checked(&procs1, &lost1, Ghost(cand_spec), d, gpu),
+            reservations: Self::worker_bytes_checked(&procs1, &lost1, Ghost(cand_spec), d, gpu, false),
             transfer: Self::ts_bytes_checked(&self.ts_reservations, Ghost(self.spec_view()), gpu),
         }))
+    }
+
+    /// Proves a `TransferServerReserve` step's invariant and effects from pure spec states.
+    proof fn lemma_do_ts_reserve_step(
+        pre_s: DeviceStorageSpec,
+        post_s: DeviceStorageSpec,
+        gpu: LocationId,
+        g_items: Map<ItemId, nat>,
+        out: Seq<Output>,
+    )
+        requires
+            pre_s.spec_inv(),
+            pre_s.tasks == Map::<u64, SpecTask>::empty(),
+            g_items.dom().finite(),
+            post_s.ts.res == apply_slot_updates(pre_s.ts.res, gpu, g_items),
+            !post_s.ts.res.dom().is_empty() ==> post_s.ts.conn,
+            post_s.ts.alive ==> post_s.ts.up,
+            post_s == (DeviceStorageSpec { ts: post_s.ts, ..pre_s }),
+            forall|d: DeploymentId| post_s.fits(d, gpu),
+            post_s.device_fits(gpu),
+            responses_only(out),
+        ensures
+            post_s.spec_inv(),
+            spec_ts_reserve(pre_s, post_s, gpu, g_items),
+            spec_effects(pre_s, post_s, out),
+    {
+        assert(spec_ts_reserve(pre_s, post_s, gpu, g_items));
+        lemma_step_ts_reserve_or_reset_preserves(pre_s, post_s);
+        lemma_effects_quiet(pre_s, post_s, out);
+    }
+
+    /// Checks every deployment's quota and the calibrated GPU room for a candidate Transfer Server
+    /// reservation.
+    fn ts_reserve_admits(
+        &self,
+        gpu: LocationId,
+        ts1: &Vec<((LocationId, ItemId), u64)>,
+        cand_spec: Ghost<DeviceStorageSpec>,
+    ) -> (res: Option<Refusal>)
+        requires
+            self.wf_struct(),
+            self.spec_view().spec_inv(),
+            slot_map_wf(ts1@),
+            cand_spec@ == (DeviceStorageSpec {
+                ts: SpecTs {
+                    up: ts1@.len() > 0,
+                    conn: ts1@.len() > 0,
+                    alive: ts1@.len() > 0,
+                    res: slot_map_view(ts1@),
+                },
+                ..self.spec_view()
+            }),
+            cand_spec@.proc_inv(),
+            cand_spec@.dep_and_quota_inv(),
+        ensures
+            res is None ==> (forall|d: DeploymentId| cand_spec@.fits(d, gpu)) && cand_spec@.device_fits(gpu),
+    {
+        let mut di: usize = 0;
+        while di < self.deployments.len()
+            invariant
+                0 <= di <= self.deployments@.len(),
+                self.wf_struct(),
+                self.spec_view().spec_inv(),
+                slot_map_wf(ts1@),
+                cand_spec@ == (DeviceStorageSpec {
+                    ts: SpecTs {
+                        up: ts1@.len() > 0,
+                        conn: ts1@.len() > 0,
+                        alive: ts1@.len() > 0,
+                        res: slot_map_view(ts1@),
+                    },
+                    ..self.spec_view()
+                }),
+                cand_spec@.proc_inv(),
+                cand_spec@.dep_and_quota_inv(),
+                forall|j: int| 0 <= j < di ==> cand_spec@.fits(self.deployments@[j].0, gpu),
+            decreases self.deployments@.len() - di,
+        {
+            let d = self.deployments[di].0;
+            if let Some(lim) = self.limit(d, gpu) {
+                match self.usage_checked_with(d, gpu, &self.procs, &self.lost, ts1, cand_spec) {
+                    Some(u1) if u1 <= lim => {}
+                    _ => return Some(Refusal::QuotaExceeded),
+                }
+            }
+            di += 1;
+        }
+        if let Some(room) = self.room_of(gpu) {
+            match self.device_usage_checked_with(gpu, &self.procs, &self.lost, ts1, cand_spec) {
+                Some(du1) if du1 <= room => {}
+                _ => return Some(Refusal::DeviceExceeded),
+            }
+        }
+        proof {
+            assert forall|d: DeploymentId| cand_spec@.fits(d, gpu) by {
+                assert forall|e: EpochId|
+                    #[trigger] cand_spec@.limits.contains_key((d, gpu, e))
+                    && cand_spec@.limits[(d, gpu, e)] > 0
+                implies cand_spec@.usage(d, gpu) <= cand_spec@.limits[(d, gpu, e)] by {
+                    assert(self.spec_view().deployments.contains_key(d));
+                    let j = choose|j: int| 0 <= j < self.deployments@.len() && self.deployments@[j].0 == d;
+                    assert(cand_spec@.fits(self.deployments@[j].0, gpu));
+                };
+            };
+        }
+        None
     }
 
     pub(crate) fn do_ts_reserve(&mut self, gpu: LocationId, items_in: &Vec<(ItemId, u64)>)
@@ -1117,77 +1349,28 @@ impl DeviceStorage {
             assert(cand_spec.dep_and_quota_inv());
         }
 
-        let mut di: usize = 0;
-        while di < self.deployments.len()
-            invariant
-                0 <= di <= self.deployments@.len(),
-                self.wf_struct() && self.spec_view().spec_inv(),
-                self.spec_view() == old(self).spec_view(),
-                self.deployments@ == old(self).deployments@,
-                self.procs@ == old(self).procs@,
-                self.lost@ == old(self).lost@,
-                self.tensors == old(self).tensors,
-                self.storages == old(self).storages,
-                self.limits@ == old(self).limits@,
-                self.heads@ == old(self).heads@,
-                self.weights_only@ == old(self).weights_only@,
-                self.ts_reservations@ == old(self).ts_reservations@,
-                self.gpu_locations@ == old(self).gpu_locations@,
-                self.outputs == old(self).outputs,
-                slot_map_wf(ts1@),
-                cand_spec == (DeviceStorageSpec {
-                    ts: SpecTs {
-                        up: ts1@.len() > 0,
-                        conn: ts1@.len() > 0,
-                        alive: ts1@.len() > 0,
-                        res: res1_map,
-                    },
-                    ..old(self).spec_view()
-                }),
-                res1_map == slot_map_view(ts1@),
-                res1_map == apply_slot_updates(old(self).spec_view().ts.res, gpu, item_map_nat_view(items@)),
-                cand_spec.proc_inv(),
-                cand_spec.dep_and_quota_inv(),
-                forall|j: int| 0 <= j < di ==> cand_spec.fits(self.deployments@[j].0, gpu),
-            decreases self.deployments@.len() - di,
-        {
-            let d = self.deployments[di].0;
-            if let Some(lim) = self.limit(d, gpu) {
-                match self.usage_checked_with(d, gpu, &self.procs, &self.lost, &ts1, Ghost(cand_spec)) {
-                    Some(u1) if u1 <= lim => {}
-                    _ => {
-                        self.refuse(Refusal::QuotaExceeded);
-                        return;
-                    }
-                }
-            }
-            di += 1;
+        if let Some(reason) = self.ts_reserve_admits(gpu, &ts1, Ghost(cand_spec)) {
+            self.refuse(reason);
+            return;
         }
         self.ts_reservations = ts1;
         self.respond(Done::Reserved { gpu, deployment: None });
         proof {
-            lemma_kv_dom_finite(self.deployments@);
             lemma_kv_dom_finite(self.ts_reservations@);
             lemma_kv_dom_finite(items@);
             assert(self.spec_view() == cand_spec);
-            assert forall|d: DeploymentId| self.spec_view().fits(d, gpu) by {
-                assert forall|e: EpochId|
-                    #[trigger] self.spec_view().limits.contains_key((d, gpu, e))
-                    && self.spec_view().limits[(d, gpu, e)] > 0
-                implies self.spec_view().usage(d, gpu) <= self.spec_view().limits[(d, gpu, e)] by {
-                    assert(self.spec_view().deployments.contains_key(d));
-                    let j = choose|j: int| 0 <= j < self.deployments@.len() && self.deployments@[j].0 == d;
-                    assert(cand_spec.fits(self.deployments@[j].0, gpu));
-                };
-            };
             assert(res1_map.dom().is_empty() <==> self.ts_reservations@.len() == 0) by {
                 if self.ts_reservations@.len() > 0 {
                     assert(res1_map.dom().contains(self.ts_reservations@[0].0));
                 }
             };
-            assert(spec_ts_reserve(old(self).spec_view(), self.spec_view(), gpu, g_items));
-            lemma_step_ts_reserve_or_reset_preserves(old(self).spec_view(), self.spec_view());
-            lemma_effects_quiet(old(self).spec_view(), self.spec_view(), appended(old(self).queued(), self.queued()));
+            Self::lemma_do_ts_reserve_step(
+                old(self).spec_view(),
+                self.spec_view(),
+                gpu,
+                g_items,
+                appended(old(self).queued(), self.queued()),
+            );
         }
     }
 
@@ -1218,6 +1401,54 @@ impl DeviceStorage {
             ));
             assert(spec_ts_reset(pre_s, post_s));
             lemma_step_ts_reserve_or_reset_preserves(pre_s, post_s);
+            lemma_effects_quiet(pre_s, post_s, appended(old(self).queued(), self.queued()));
+        }
+    }
+
+    pub(crate) fn do_calibrate(&mut self, gpu: LocationId, bytes: u64)
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+        ensures
+            stepped(*old(self), *final(self), Input::Calibrate { gpu, bytes }),
+    {
+        if !set_u32_contains(&self.gpu_locations, gpu) {
+            self.refuse(Refusal::NotAllocated);
+            return;
+        }
+        if self.room_of(gpu).is_some() {
+            self.refuse(Refusal::Repeated);
+            return;
+        }
+        match self.device_usage_checked_with(
+            gpu,
+            &self.procs,
+            &self.lost,
+            &self.ts_reservations,
+            Ghost(self.spec_view()),
+        ) {
+            Some(u) if u <= bytes => {}
+            _ => {
+                self.refuse(Refusal::DeviceExceeded);
+                return;
+            }
+        }
+        let ghost pre_rooms = self.device_room@;
+        let ghost pre_s = self.spec_view();
+        self.device_room.push((gpu, bytes));
+        proof {
+            lemma_kv_dom_finite(pre_rooms);
+            lemma_kv_push_fresh(pre_rooms, gpu, bytes);
+            lemma_kv_dom_finite(self.device_room@);
+            assert(room_view(self.device_room@) =~= pre_s.device_room.insert(gpu, bytes as nat));
+            let post_s = self.spec_view();
+            assert(post_s =~~= DeviceStorageSpec { device_room: pre_s.device_room.insert(gpu, bytes as nat), ..pre_s });
+            assert(spec_calibrate(pre_s, post_s, gpu, bytes as nat));
+            lemma_step_calibrate_preserves(pre_s, post_s, gpu, bytes as nat);
+        }
+        self.respond(Done::Calibrated);
+        proof {
+            let post_s = self.spec_view();
             lemma_effects_quiet(pre_s, post_s, appended(old(self).queued(), self.queued()));
         }
     }
@@ -1839,6 +2070,7 @@ impl DeviceStorage {
                 self.weights_only@ == old(self).weights_only@,
                 self.ts_reservations@ == old(self).ts_reservations@,
                 self.gpu_locations@ == old(self).gpu_locations@,
+                self.device_room@ == old(self).device_room@,
                 self.tensors == old(self).tensors,
                 self.storages == old(self).storages,
             decreases self.heads@.len() - h,

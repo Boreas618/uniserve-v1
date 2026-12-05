@@ -2,11 +2,11 @@
 (***************************************************************************)
 (* The inductive invariant of the Storage Server's device storage design   *)
 (* (no hazard): IndInv holds initially, is kept by every step of Next, and *)
-(* implies TypeOK and Safety (QuotaBound, OneWriter, ReservedLive,         *)
-(* TaskEnd, Layout and DeriveHidden of StorageSafety). The step          *)
-(* properties Scoped, SessionScoped, HandsOver, Retired, PriorityOrder and *)
-(* DeriveComplete hold of every step from IndInv, Scoped also from         *)
-(* StorageAction's SharedInv.                                              *)
+(* implies TypeOK and Safety (QuotaBound, DeviceBound, OneWriter,          *)
+(* ReservedLive, TaskEnd, Layout and DeriveHidden of StorageSafety). The   *)
+(* step properties Scoped, SessionScoped, HandsOver, Retired,              *)
+(* PriorityOrder and DeriveComplete hold of every step from IndInv, Scoped *)
+(* also from StorageAction's SharedInv.                                    *)
 (***************************************************************************)
 EXTENDS StorageSafety
 
@@ -24,10 +24,10 @@ WellFormed ==
     /\ Gpus \subseteq Locs
     /\ Sizes \subseteq Nat
     /\ Storages \subseteq Nat \ {0}
-    /\ WorkerItems \subseteq Items /\ TransferItems \subseteq Items
-    /\ Limits \subseteq Nat /\ Bytes \subseteq Nat /\ Priorities \subseteq Nat
+    /\ WorkerItems \subseteq Items /\ TransferItems \subseteq Items /\ OutsideItems \subseteq WorkerItems
+    /\ Limits \subseteq Nat /\ DeviceRooms \subseteq Nat /\ Bytes \subseteq Nat /\ Priorities \subseteq Nat
     /\ Chunks \in Nat /\ MaxClaims \in Nat /\ MaxRestarts \in Nat /\ MaxTsStarts \in Nat
-    /\ IsFiniteSet(Procs) /\ IsFiniteSet(Scopes) /\ IsFiniteSet(Epochs)
+    /\ IsFiniteSet(Deployments) /\ IsFiniteSet(Procs) /\ IsFiniteSet(Scopes) /\ IsFiniteSet(Epochs)
     /\ IsFiniteSet(Storages) /\ IsFiniteSet(Items)
     /\ None \notin Deployments \cup Heads \cup Procs \cup Locs
     /\ "move" \notin Procs /\ "derive" \notin Procs
@@ -93,6 +93,7 @@ SessType == sess \in [Sessions -> SessRec]
 TsType == ts \in TsRec
 TaskType == task \in [Tasks -> TaskRec]
 RsType == rs \in RsRec
+RoomType == room \in [Gpus -> [on : BOOLEAN, bytes : Nat]]
 
 TypeInv ==
     /\ DepType /\ HconnType /\ ProcType /\ ShotType /\ TenType /\ StoType
@@ -155,6 +156,10 @@ DeriveInv ==
                           => t = u
     /\ \A s \in Storages : (sto[s].on /\ sto[s].holder = "derive") => sto[s].st = "allocating"
 
+(* Every GPU's room is a calibration or none, and holds what the server     *)
+(* counts on the GPU once calibrated.                                       *)
+DeviceInv == RoomType /\ DeviceBound
+
 (* The invariant of everything but the derivations, which StorageStep1 to  *)
 (* StorageStep5 prove kept action by action, and its whole: StorageStep6    *)
 (* proves DeriveInv kept by every step and the derivations' own steps.     *)
@@ -165,6 +170,7 @@ CoreInv ==
     /\ TaskInv
     /\ ReservedLive
     /\ QuotaBound
+    /\ DeviceInv
 
 (* Every deployment's published epochs are among its epochs and every active *)
 (* epoch is disjoint from `disc`, so a published epoch is never private.     *)

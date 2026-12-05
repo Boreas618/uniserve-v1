@@ -454,6 +454,7 @@ pub(crate) open spec fn spec_take(pre: DeviceStorageSpec, post: DeviceStorageSpe
             pre.heads.contains_key(head)
             && spec_close_session(pre, post, head, (pre.heads[head].0, epoch, generation)),
         Input::Session(e) => spec_session_end(pre, post, e.session),
+        Input::Calibrate { gpu, bytes } => spec_calibrate(pre, post, gpu, bytes as nat),
         Input::Prune => exists|ps: Set<ProcId>, hs: Set<HeadId>| spec_prune(pre, post, ps, hs),
     }
 }
@@ -577,6 +578,7 @@ impl DeviceStorage {
             weights_only: Vec::new(),
             ts_reservations: Vec::new(),
             gpu_locations: gpus,
+            device_room: Vec::new(),
             locations,
             sessions: Vec::new(),
             next_storage: 0,
@@ -593,6 +595,7 @@ impl DeviceStorage {
             assert(kv_map(res.procs@) =~= Map::empty());
             assert(kv_map(res.limits@) =~= Map::empty());
             assert(kv_map(res.lost@) =~= Map::empty());
+            assert(kv_map(res.device_room@) =~= Map::empty());
             assert(kv_map(res.sessions@) =~= Map::empty());
             assert(sv.heads =~= Map::empty());
             assert(sv.deployments =~= Map::empty());
@@ -603,6 +606,7 @@ impl DeviceStorage {
             assert(sv.lost =~= Map::empty());
             assert(sv.weights_only =~= Set::empty());
             assert(sv.ts.res =~= Map::empty());
+            assert(sv.device_room =~= Map::empty());
             assert(sv.sessions =~= Map::empty());
             assert(index_view(res.retained) =~= Map::empty());
             assert(index_view(res.refs) =~= Map::empty());
@@ -671,6 +675,7 @@ impl Machine for DeviceStorage {
                 self.do_open_session(head, epoch, generation, token),
             Input::CloseSession { head, epoch, generation } => self.do_close_session(head, epoch, generation),
             Input::Session(e) => self.do_session_end(e),
+            Input::Calibrate { gpu, bytes } => self.do_calibrate(gpu, bytes),
             Input::Prune => self.do_prune(),
         }
     }

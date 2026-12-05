@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::exit;
 
 use hlse_core::device_storage::{
-    Allocate, Close, DeploymentId, DeviceStorage, EpochId, GetMode, HeadId, Image, Input, Kill,
-    LocationId, Move, Open, Output, ProcId, ProcIdentity, ProcLifecycle, Put, Retainer,
-    SessionId, ShootState, StorageId, StorageState, TensorAccess, TensorRecord,
+    Allocate, Close, DeploymentId, DeviceStorage, EpochId, GetMode, HeadId, Image, Input, ItemId,
+    Kill, LocationId, Move, Open, Output, ProcId, ProcIdentity, ProcLifecycle, Put, Retainer,
+    SHADOW_ITEM, ScopeId, SessionId, ShootState, StorageId, StorageState, TensorAccess,
+    TensorRecord,
 };
 use hlse_core::key::Key;
 use hlse_core::machine::{Machine, drain};
@@ -161,8 +162,8 @@ impl Rig {
         self.m.tensor(key(k), location)
     }
 
-    /// QuotaBound (S1), every storage at the size its allocator made it; OneWriter (S2);
-    /// ReservedLive (S3); Layout (S8).
+    /// QuotaBound (S1) and DeviceBound (S10), every storage at the size its allocator made
+    /// it; OneWriter (S2); ReservedLive (S3); Layout (S8).
     fn check_state(&self, img: &Image) {
         let procs: BTreeMap<ProcId, _> = img.procs.iter().map(|(p, st)| (*p, st)).collect();
         for (d, dep) in &img.deployments {
@@ -192,6 +193,7 @@ impl Rig {
                 }
             }
         }
+        self.check_device(img);
         for (p, st) in &img.procs {
             if !st.reservations.is_empty() && st.lifecycle != ProcLifecycle::Connected {
                 violated("ReservedLive", format!("process {p} reserves while {:?}", st.lifecycle));
@@ -229,6 +231,50 @@ impl Rig {
             let holds = img.tensors.iter().any(|(_, t)| t.storage == *s);
             if (st.state == StorageState::Retained) != holds {
                 violated("StorageHeld", format!("storage {s} {:?} holding a tensor: {holds}", st.state));
+            }
+        }
+    }
+
+    /// DeviceBound (S10): every calibrated GPU's room holds `DeviceUsage` of
+    /// `DeviceStorage.tla`, every owner's storages there, every worker reservation there of
+    /// any item (inside its deployment's quota or not), the largest per deployment, scope,
+    /// epoch and item over its connected processes and the reservations lost of them, and
+    /// the Transfer Server's reservations there.
+    fn check_device(&self, img: &Image) {
+        for (g, room) in &img.device_room {
+            let mut bytes: u64 = 0;
+            for (s, st) in &img.storages {
+                if st.location == *g {
+                    bytes += self.made.get(s).copied().unwrap_or(st.size);
+                }
+            }
+
+            // Keyed by (deployment, scope, epoch, item): what `WorkerRes` maximises over.
+            let mut worker: BTreeMap<(DeploymentId, ScopeId, EpochId, ItemId), u64> = BTreeMap::new();
+            for (_, st) in &img.procs {
+                if st.lifecycle != ProcLifecycle::Connected {
+                    continue;
+                }
+                for ((gg, i), b) in &st.reservations {
+                    if gg == g {
+                        let slot = worker.entry((st.identity.deployment, st.identity.scope, st.epoch, *i)).or_default();
+                        *slot = (*slot).max(*b);
+                    }
+                }
+            }
+            for ((d, s, e), slots) in &img.lost {
+                for ((gg, i), b) in slots {
+                    if gg == g {
+                        let slot = worker.entry((*d, *s, *e, *i)).or_default();
+                        *slot = (*slot).max(*b);
+                    }
+                }
+            }
+            bytes += worker.values().sum::<u64>();
+            bytes += img.ts_reservations.iter().filter(|((gg, _), _)| gg == g).map(|(_, b)| b).sum::<u64>();
+
+            if bytes > *room {
+                violated("DeviceBound", format!("GPU {g} holds {bytes} bytes past its room {room}"));
             }
         }
     }
@@ -589,8 +635,22 @@ fn discarded_reuse() {
     r.take(Input::Publish { head: 1, epochs: vec![1] });
 }
 
+/// An allocation past a calibrated GPU's room while within the deployment's quota: refused in the
+/// design.
+fn no_device_admission() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.launch(1, 1, 1, 1, Some(11));
+    r.take(Input::Calibrate { gpu: GPU, bytes: 2 });
+    r.reserve(1, None, vec![(SHADOW_ITEM, 1)]);
+    premise(r.m.device(GPU).room == Some(2), "a room of two bytes stands");
+    premise(r.m.device(GPU).usage() == Some(1), "one outside-quota byte is held");
+    r.allocate(1, GPU, 2);
+}
+
 fn main() {
-    let scenarios: [(&str, fn()); 16] = [
+    let scenarios: [(&str, fn()); 17] = [
         ("ShrinkingLimit", shrinking_limit),
         ("NoAdmission", no_admission),
         ("StatedAdmission", stated_admission),
@@ -607,6 +667,7 @@ fn main() {
         ("ForeignMerge", foreign_merge),
         ("UnclaimedSession", unclaimed_session),
         ("DiscardedReuse", discarded_reuse),
+        ("NoDeviceAdmission", no_device_admission),
     ];
     let only = std::env::args().nth(1);
     for (name, run) in scenarios {

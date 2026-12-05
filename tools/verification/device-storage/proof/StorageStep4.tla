@@ -17,7 +17,7 @@ THEOREM StepTsStart ==
     BY DEF IndInv, CoreInv
   <1>1. /\ ts.st = "down" /\ ~ts.conn
         /\ ts' = [st |-> "up", conn |-> TRUE, alive |-> TRUE, res |-> [x \in Slots |-> 0], starts |-> ts.starts + 1]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, task, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, task, rs, room>>
     BY DEF TsStart
   <1>2. TypeInv'
     <2>1. TsType'
@@ -29,13 +29,15 @@ THEOREM StepTsStart ==
     BY <1>0, <1>1 DEF TaskInv
   <1>4. ReservedLive'
     BY <1>0, <1>1 DEF ReservedLive, Connected
-  <1>5. QuotaBound'
+  <1>5. QuotaBound' /\ DeviceInv'
     <2>1. \A x \in Slots : ts.res[x] = 0
       BY <1>0, <1>1 DEF ReservedLive, TypeInv, TsType, TsRec
     <2>2. \A d \in Deployments, g \in Gpus :
-            Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
+            /\ Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
+            /\ DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost)
       <3> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus
-                   PROVE  Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
+                   PROVE  /\ Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
+                          /\ DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost)
         OBVIOUS
       <3>1. StoragesOf(d, g)' = StoragesOf(d, g) /\ \A s \in StoragesOf(d, g) : sto'[s].size = sto[s].size
         BY <1>1 DEF StoragesOf
@@ -44,12 +46,18 @@ THEOREM StepTsStart ==
         BY <1>1 DEF WorkerRes, Connected
       <3>3. \A i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
         BY <1>1, <2>1 DEF Slots
-      <3>4. Usage(d, g)' = Usage(d, g)
+      <3>4. Usage(d, g)' = Usage(d, g) /\ DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost)
         BY <1>0, <1>2, <3>1, <3>2, <3>3, UsageEq
       <3> QED
         BY <1>1, <3>4 DEF HasLimit, Stated, Limit
-    <2> QED
+    <2>20. \A g \in Gpus, i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
+      BY <1>0, <1>1, <2>1 DEF TypeInv, TsType, TsRec, Slots
+    <2>21. QuotaBound'
       BY <1>0, <2>2 DEF QuotaBound, Fits
+    <2>22. DeviceInv'
+      BY <1>0, <1>2, <1>1, <2>2, <2>20, DeviceSame DEF IndInv, CoreInv
+    <2> QED
+      BY <2>21, <2>22
   <1>6. ProcInv' /\ TensorInv'
     BY <1>1, ProcKept, TensorKept DEF IndInv, CoreInv
   <1> QED
@@ -65,9 +73,10 @@ THEOREM StepTsReserve ==
              res1 == Reserved(ts.res, g, R)
   <1>1. /\ ts.conn
         /\ \A d \in Deployments : HasLimit(d, g) => ~(UsageOf(d, g, res, lost, res1) > Limit(d, g))
+        /\ DeviceHolds(g, res, lost, res1)
         /\ ts' = [ts EXCEPT !.res = res1]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, task, rs>>
-    BY OverrunIff DEF TsReserve
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, task, rs, room>>
+    BY OverrunIff, DesignOff DEF TsReserve
   <1>2. res1 \in [Slots -> Nat]
     <2> SUFFICES ASSUME NEW x \in Slots PROVE res1[x] \in Nat
       BY DEF Reserved
@@ -128,10 +137,41 @@ THEOREM StepTsReserve ==
         BY <1>0, <2>1, <3>2 DEF QuotaBound, Fits
     <2> QED
       BY <2>2, <2>3
+  (* g's room holds the reservations by the step's guard; every other GPU   *)
+  (* counts what it counted.                                               *)
+  <1>8. DeviceInv'
+    <2> SUFFICES ASSUME NEW g0 \in Gpus, room[g0].on PROVE DeviceUsage(g0)' <= room[g0].bytes
+      BY <1>1, DeviceEach DEF IndInv, CoreInv
+    <2>1. CASE g0 = g
+      <3>1. ts'.res = res1
+        BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
+      <3>2. DeviceUsage(g)' = DeviceUsageOf(g, res, lost, res1)
+        BY <1>1, <3>1 DEF DeviceUsage, DeviceUsageOf, DeviceShare, StoragesOf, WorkerRes, Connected
+      <3> QED
+        BY <1>1, <2>1, <3>2 DEF DeviceHolds
+    <2>2. CASE g0 # g
+      <3>1. \A j \in Items : ts'.res[<<g0, j>>] = ts.res[<<g0, j>>]
+        BY <1>0, <1>1, <2>2 DEF Reserved, Slots, TypeInv, TsType, TsRec
+      <3>2. \A d \in Deployments : DeviceShare(d, g0, res, lost)' = DeviceShare(d, g0, res, lost)
+        <4> SUFFICES ASSUME NEW d \in Deployments PROVE DeviceShare(d, g0, res, lost)' = DeviceShare(d, g0, res, lost)
+          OBVIOUS
+        <4>1. StoragesOf(d, g0)' = StoragesOf(d, g0) /\ \A s \in StoragesOf(d, g0) : sto'[s].size = sto[s].size
+          BY <1>1 DEF StoragesOf
+        <4>2. \A s \in Scopes, e0 \in Epochs, j \in Items :
+                WorkerRes(d, s, e0, <<g0, j>>, res, lost)' = WorkerRes(d, s, e0, <<g0, j>>, res, lost)
+          BY <1>1 DEF WorkerRes, Connected
+        <4> QED
+          BY <1>0, <1>3, <3>1, <4>1, <4>2, UsageEq
+      <3>3. DeviceUsage(g0)' = DeviceUsage(g0)
+        BY <1>0, <1>3, <3>1, <3>2, DeviceEq
+      <3> QED
+        BY <1>1, <3>3 DEF IndInv, CoreInv, DeviceInv, DeviceBound, DeviceFits
+    <2> QED
+      BY <2>1, <2>2
   <1>7. ProcInv' /\ TensorInv'
     BY <1>1, ProcKept, TensorKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>3, <1>4, <1>5, <1>6, <1>7 DEF IndInv, CoreInv
+    BY <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepTsDie ==
@@ -141,7 +181,7 @@ THEOREM StepTsDie ==
     BY DEF IndInv, CoreInv
   <1>1. /\ ts' = [ts EXCEPT !.alive = FALSE]
         /\ task' = [t \in Tasks |-> [task[t] EXCEPT !.inflight = FALSE]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs, room>>
     BY DEF TsDie
   <1>2. TypeInv'
     <2>1. TsType'
@@ -174,13 +214,15 @@ THEOREM StepTsDie ==
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
     <2> QED
       BY <1>1, <2>1 DEF IndInv, CoreInv, ReservedLive, Connected
-  <1>5. QuotaBound'
+  <1>5. QuotaBound' /\ DeviceInv'
     <2>1. ts'.res = ts.res
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
     <2>2. \A d \in Deployments, g \in Gpus :
-            Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
+            /\ Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
+            /\ DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost)
       <3> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus
-                   PROVE  Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
+                   PROVE  /\ Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
+                          /\ DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost)
         OBVIOUS
       <3>1. StoragesOf(d, g)' = StoragesOf(d, g) /\ \A s \in StoragesOf(d, g) : sto'[s].size = sto[s].size
         BY <1>1 DEF StoragesOf
@@ -189,12 +231,18 @@ THEOREM StepTsDie ==
         BY <1>1 DEF WorkerRes, Connected
       <3>3. \A i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
         BY <2>1
-      <3>4. Usage(d, g)' = Usage(d, g)
+      <3>4. Usage(d, g)' = Usage(d, g) /\ DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost)
         BY <1>0, <1>2, <3>1, <3>2, <3>3, UsageEq
       <3> QED
         BY <1>1, <3>4 DEF HasLimit, Stated, Limit
-    <2> QED
+    <2>20. \A g \in Gpus, i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
+      BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
+    <2>21. QuotaBound'
       BY <1>0, <2>2 DEF IndInv, CoreInv, QuotaBound, Fits
+    <2>22. DeviceInv'
+      BY <1>0, <1>2, <1>1, <2>2, <2>20, DeviceSame DEF IndInv, CoreInv
+    <2> QED
+      BY <2>21, <2>22
   <1>6. ProcInv' /\ TensorInv'
     BY <1>1, ProcKept, TensorKept DEF IndInv, CoreInv
   <1> QED
@@ -210,7 +258,7 @@ THEOREM StepTsClose ==
         /\ task' = [t \in Tasks |-> IF task[t].st = "run"
                                     THEN [task[t] EXCEPT !.st = "lost", !.reaped = ts.st = "down"]
                                     ELSE task[t]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs, room>>
     BY DesignOff DEF TsClose
   <1>2. TypeInv'
     <2>1. TsType'
@@ -260,11 +308,13 @@ THEOREM StepTsClose ==
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
     <2> QED
       BY <1>0, <1>1, <2>1 DEF ReservedLive, Connected
-  <1>5. QuotaBound'
+  <1>5. QuotaBound' /\ DeviceInv'
     <2>1. \A d \in Deployments, g \in Gpus :
-            Usage(d, g)' <= Usage(d, g) /\ Stated(d, g, limits') \subseteq Stated(d, g, limits)
+            /\ Usage(d, g)' <= Usage(d, g) /\ Stated(d, g, limits') \subseteq Stated(d, g, limits)
+            /\ DeviceShare(d, g, res, lost)' <= DeviceShare(d, g, res, lost)
       <3> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus
-                   PROVE  Usage(d, g)' <= Usage(d, g) /\ Stated(d, g, limits') \subseteq Stated(d, g, limits)
+                   PROVE  /\ Usage(d, g)' <= Usage(d, g) /\ Stated(d, g, limits') \subseteq Stated(d, g, limits)
+                          /\ DeviceShare(d, g, res, lost)' <= DeviceShare(d, g, res, lost)
         OBVIOUS
       <3>1. StoragesOf(d, g)' = StoragesOf(d, g) /\ \A s \in StoragesOf(d, g)' : sto'[s].size <= sto[s].size
         <4>1. StoragesOf(d, g)' = StoragesOf(d, g)
@@ -293,8 +343,10 @@ THEOREM StepTsClose ==
         BY <1>0, <1>1 DEF TypeInv, TsType, TsRec, Slots
       <3> QED
         BY <1>0, <1>2, <1>1, <3>1, <3>2, <3>3, UsageLe
+    <2>20. \A g \in Gpus, i \in Items : ts'.res[<<g, i>>] <= ts.res[<<g, i>>]
+      BY <1>0, <1>1 DEF TypeInv, TsType, TsRec, Slots
     <2> QED
-      BY <1>0, <1>2, <2>1, QuotaMonotone
+      BY <1>0, <1>2, <2>1, <2>20, <1>1, BoundsMonotone DEF IndInv, CoreInv
   <1>6. ProcInv' /\ TensorInv'
     BY <1>1, ProcKept, TensorKept DEF IndInv, CoreInv
   <1> QED
@@ -309,7 +361,7 @@ THEOREM StepTsReap ==
   <1>1. /\ ts.st = "up" /\ ~ts.alive
         /\ ts' = [ts EXCEPT !.st = "down"]
         /\ task' = [t \in Tasks |-> IF task[t].st = "lost" THEN [task[t] EXCEPT !.st = "done"] ELSE task[t]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs, room>>
     BY DEF TsReap
   <1>2. TypeInv'
     <2>1. TsType'
@@ -345,13 +397,15 @@ THEOREM StepTsReap ==
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
     <2> QED
       BY <1>1, <2>1 DEF IndInv, CoreInv, ReservedLive, Connected
-  <1>5. QuotaBound'
+  <1>5. QuotaBound' /\ DeviceInv'
     <2>1. ts'.res = ts.res
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
     <2>2. \A d \in Deployments, g \in Gpus :
-            Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
+            /\ Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
+            /\ DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost)
       <3> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus
-                   PROVE  Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
+                   PROVE  /\ Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
+                          /\ DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost)
         OBVIOUS
       <3>1. StoragesOf(d, g)' = StoragesOf(d, g) /\ \A s \in StoragesOf(d, g) : sto'[s].size = sto[s].size
         BY <1>1 DEF StoragesOf
@@ -360,12 +414,18 @@ THEOREM StepTsReap ==
         BY <1>1 DEF WorkerRes, Connected
       <3>3. \A i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
         BY <2>1
-      <3>4. Usage(d, g)' = Usage(d, g)
+      <3>4. Usage(d, g)' = Usage(d, g) /\ DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost)
         BY <1>0, <1>2, <3>1, <3>2, <3>3, UsageEq
       <3> QED
         BY <1>1, <3>4 DEF HasLimit, Stated, Limit
-    <2> QED
+    <2>20. \A g \in Gpus, i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
+      BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
+    <2>21. QuotaBound'
       BY <1>0, <2>2 DEF IndInv, CoreInv, QuotaBound, Fits
+    <2>22. DeviceInv'
+      BY <1>0, <1>2, <1>1, <2>2, <2>20, DeviceSame DEF IndInv, CoreInv
+    <2> QED
+      BY <2>21, <2>22
   <1>6. ProcInv' /\ TensorInv'
     BY <1>1, ProcKept, TensorKept DEF IndInv, CoreInv
   <1> QED
@@ -379,7 +439,7 @@ THEOREM StepTsSettle ==
     BY DEF IndInv, CoreInv
   <1>1. /\ task' = [t \in Tasks |-> IF task[t].st = "lost" /\ task[t].reaped
                                     THEN [task[t] EXCEPT !.st = "done"] ELSE task[t]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs, room>>
     BY DEF TsSettle
   <1>2. TypeInv'
     <2>1. TaskType'
@@ -410,8 +470,8 @@ THEOREM StepTsSettle ==
         BY <1>1, <3>1 DEF TaskRec
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TaskInv
-  <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
+  <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
+    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
@@ -425,7 +485,7 @@ THEOREM StepSubmit ==
   <1>1. /\ task' = [task EXCEPT ![t] = [st |-> "run", owner |-> c, prio |-> prio, regions |-> srcs \cup dsts,
                                         cancel |-> FALSE, deadline |-> dl, left |-> Chunks, inflight |-> FALSE,
                                         reaped |-> FALSE, dkey |-> None, dsto |-> 0, dst |-> "none"]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs, room>>
     BY DEF Submit
   <1>2. TypeInv'
     <2>1. TaskType'
@@ -439,8 +499,8 @@ THEOREM StepSubmit ==
       BY <1>0, <1>1 DEF TypeInv, TaskType
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TaskInv
-  <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
+  <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
+    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
@@ -451,7 +511,7 @@ THEOREM StepCancel ==
   <1>0. TypeInv /\ TaskInv
     BY DEF IndInv, CoreInv
   <1>1. /\ task' = [task EXCEPT ![t].cancel = TRUE]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs, room>>
     BY DEF Cancel
   <1>2. TypeInv'
     <2>1. TaskType'
@@ -477,8 +537,8 @@ THEOREM StepCancel ==
       BY <1>0, <1>1 DEF TypeInv, TaskType
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF TaskInv
-  <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
+  <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
+    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
@@ -489,7 +549,7 @@ THEOREM StepExpire ==
   <1>0. TypeInv /\ TaskInv
     BY DEF IndInv, CoreInv
   <1>1. /\ task' = [task EXCEPT ![t].cancel = TRUE]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs, room>>
     BY DEF Expire
   <1>2. TypeInv'
     <2>1. TaskType'
@@ -515,8 +575,8 @@ THEOREM StepExpire ==
       BY <1>0, <1>1 DEF TypeInv, TaskType
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF TaskInv
-  <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
+  <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
+    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
@@ -528,7 +588,7 @@ THEOREM StepStartChunk ==
     BY DEF IndInv, CoreInv
   <1>1. /\ ts.alive /\ Queued(t)
         /\ task' = [task EXCEPT ![t].inflight = TRUE]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs, room>>
     BY DEF StartChunk
   <1>2. TypeInv'
     <2>1. TaskType'
@@ -557,8 +617,8 @@ THEOREM StepStartChunk ==
       BY <1>0, <1>1 DEF TypeInv, TaskType
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2, <2>3, <2>4 DEF TaskInv
-  <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
+  <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
+    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
@@ -570,7 +630,7 @@ THEOREM StepEndChunk ==
     BY DEF IndInv, CoreInv
   <1>1. /\ task[t].inflight
         /\ task' = [task EXCEPT ![t].inflight = FALSE, ![t].left = @ - 1]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs, room>>
     BY DEF EndChunk
   <1>2. task[t].left \in Nat /\ task[t].left > 0 /\ task[t].left - 1 \in Nat
     BY <1>0, <1>1 DEF TypeInv, TaskType, TaskRec, TaskInv
@@ -597,8 +657,8 @@ THEOREM StepEndChunk ==
       BY <1>0, <1>1 DEF TypeInv, TaskType
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF TaskInv
-  <1>5. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
+  <1>5. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
+    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
   <1> QED
     BY <1>3, <1>4, <1>5 DEF IndInv, CoreInv
 
@@ -610,7 +670,7 @@ THEOREM StepTsReport ==
     BY DEF IndInv, CoreInv
   <1>1. /\ ~task[t].inflight
         /\ task' = [task EXCEPT ![t].st = "done"]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs, room>>
     BY DEF TsReport
   <1>2. TypeInv'
     <2>1. TaskType'
@@ -635,8 +695,8 @@ THEOREM StepTsReport ==
       BY <1>0, <1>1 DEF TypeInv, TaskType
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF TaskInv
-  <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
+  <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
+    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
@@ -647,13 +707,13 @@ THEOREM StepRestartControl ==
   <1>0. TypeInv
     BY DEF IndInv, CoreInv
   <1>1. /\ RsType'
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, room>>
     BY <1>0 DEF BeginRestart, Agree, GiveUp, TypeInv, RsType, RsRec
   <1>2. TypeInv'
     BY <1>0, <1>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
        LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType
-  <1>3. ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
+  <1>3. ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
+    BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3 DEF IndInv, CoreInv
 
@@ -669,7 +729,7 @@ THEOREM StepHandover ==
         /\ rs' = [st |-> "none", n |-> rs.n + 1, handed |-> rs.handed + 1]
         /\ UNCHANGED carried
     BY DesignOff DEF Handover
-  <1>2. UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly>>
+  <1>2. UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, room>>
     BY <1>1 DEF carried
   <1>3. TypeInv'
     <2>1. TsType'
@@ -703,11 +763,13 @@ THEOREM StepHandover ==
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
     <2> QED
       BY <1>0, <1>2, <2>1 DEF ReservedLive, Connected
-  <1>6. QuotaBound'
+  <1>6. QuotaBound' /\ DeviceInv'
     <2>1. \A d \in Deployments, g \in Gpus :
-            Usage(d, g)' <= Usage(d, g) /\ Stated(d, g, limits') \subseteq Stated(d, g, limits)
+            /\ Usage(d, g)' <= Usage(d, g) /\ Stated(d, g, limits') \subseteq Stated(d, g, limits)
+            /\ DeviceShare(d, g, res, lost)' <= DeviceShare(d, g, res, lost)
       <3> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus
-                   PROVE  Usage(d, g)' <= Usage(d, g) /\ Stated(d, g, limits') \subseteq Stated(d, g, limits)
+                   PROVE  /\ Usage(d, g)' <= Usage(d, g) /\ Stated(d, g, limits') \subseteq Stated(d, g, limits)
+                          /\ DeviceShare(d, g, res, lost)' <= DeviceShare(d, g, res, lost)
         OBVIOUS
       <3>1. StoragesOf(d, g)' = StoragesOf(d, g) /\ \A s \in StoragesOf(d, g)' : sto'[s].size <= sto[s].size
         <4>1. StoragesOf(d, g)' = StoragesOf(d, g)
@@ -736,8 +798,10 @@ THEOREM StepHandover ==
         BY <1>0, <1>1 DEF TypeInv, TsType, TsRec, Slots
       <3> QED
         BY <1>0, <1>3, <1>2, <3>1, <3>2, <3>3, UsageLe
+    <2>20. \A g \in Gpus, i \in Items : ts'.res[<<g, i>>] <= ts.res[<<g, i>>]
+      BY <1>0, <1>1 DEF TypeInv, TsType, TsRec, Slots
     <2> QED
-      BY <1>0, <1>3, <2>1, QuotaMonotone
+      BY <1>0, <1>3, <2>1, <2>20, <1>2, BoundsMonotone DEF IndInv, CoreInv
   <1>7. ProcInv' /\ TensorInv'
     BY <1>2, ProcKept, TensorKept DEF IndInv, CoreInv
   <1> QED

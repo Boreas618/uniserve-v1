@@ -112,6 +112,7 @@ pub(crate) proof fn lemma_derivation_taken(pre: DeviceStorageSpec, mid: DeviceSt
         mid.spec_inv(),
         forall|d: DeploymentId, g: LocationId| #[trigger] mid.storage_bytes(d, g) == pre.storage_bytes(d, g),
         forall|d: DeploymentId, g: LocationId| #[trigger] mid.usage(d, g) == pre.usage(d, g),
+        forall|g: LocationId| #[trigger] mid.device_usage(g) == pre.device_usage(g),
 {
     assert forall|t: StorageId| #[trigger] mid.storages.contains_key(t) implies {
         &&& pre.storages.contains_key(t)
@@ -130,7 +131,12 @@ pub(crate) proof fn lemma_derivation_taken(pre: DeviceStorageSpec, mid: DeviceSt
             |t: StorageId| pre.storages[t].size,
         );
     };
-    assert forall|d: DeploymentId, g: LocationId| #[trigger] mid.usage(d, g) == pre.usage(d, g) by {
+    assert forall|d: DeploymentId, g: LocationId|
+        #![trigger mid.usage(d, g)]
+        #![trigger mid.shrinks_at(pre, d, g)]
+        #![trigger pre.shrinks_at(mid, d, g)]
+        mid.usage(d, g) == pre.usage(d, g) && mid.shrinks_at(pre, d, g) && pre.shrinks_at(mid, d, g)
+    by {
         lemma_usage_storages(pre, mid, d, g);
     };
     assert(mid.dep_and_quota_inv());
@@ -141,6 +147,143 @@ pub(crate) proof fn lemma_derivation_taken(pre: DeviceStorageSpec, mid: DeviceSt
     assert forall|d: DeploymentId, g: LocationId| mid.gpu_locations.contains(g) implies mid.fits(d, g) by {
         assert(pre.fits(d, g));
     };
+    assert forall|g: LocationId| #[trigger] mid.device_usage(g) == pre.device_usage(g) by {
+        lemma_device_usage_le(pre, mid, g);
+        lemma_device_usage_le(mid, pre, g);
+    };
+    lemma_device_kept(pre, mid, None);
+}
+
+/// Proves a `Derive` step's invariant, effects, and `spec_take` from pure spec states.
+proof fn lemma_do_derive_step(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    proc_id: ProcId,
+    d: DeploymentId,
+    s: StorageId,
+    key: TensorKey,
+    location: LocationId,
+    bytes: u64,
+    given_sources: Vec<TensorId>,
+    given_meta: Vec<u8>,
+    tag: u64,
+    q0: Seq<Output>,
+    q1: Seq<Output>,
+)
+    requires
+        pre.spec_inv(),
+        pre.is_connected(proc_id),
+        pre.is_held(proc_id),
+        pre.procs[proc_id].identity.deployment == d,
+        sources_held(pre, given_sources@.to_set(), pre.retainer_of(proc_id), true),
+        !pre.tensors.contains_key((key, location)),
+        !pre.storages.contains_key(s),
+        pre.gpu_locations.contains(location) ==> forall|e: EpochId|
+            #[trigger] pre.limits.contains_key((d, location, e)) && pre.limits[(d, location, e)] > 0
+                ==> pre.usage(d, location) + bytes <= pre.limits[(d, location, e)],
+        pre.device_room.contains_key(location) ==>
+            pre.device_usage(location) + bytes <= pre.device_room[location],
+        post == (DeviceStorageSpec {
+            storages: pre.storages.insert(s, SpecStorage {
+                location,
+                size: bytes as nat,
+                owner: d,
+                state: StorageState::Allocating(StorageHolder::Derive(proc_id)),
+                origin: None,
+                derive: Some((key, given_sources@.to_set())),
+            }),
+            ..pre
+        }),
+        q1 == q0.push(Output::Derive(Derive { storage: s, location, bytes, tag })),
+    ensures
+        post.spec_inv(),
+        grew(q0, q1),
+        spec_effects(pre, post, appended(q0, q1)),
+        spec_take(pre, post, Input::Derive {
+            proc_id,
+            key,
+            location,
+            bytes,
+            sources: given_sources,
+            meta: given_meta,
+            tag,
+        }),
+{
+    let srcs = given_sources@.to_set();
+    let st = SpecStorage {
+        location,
+        size: bytes as nat,
+        owner: d,
+        state: StorageState::Allocating(StorageHolder::Derive(proc_id)),
+        origin: None,
+        derive: Some((key, srcs)),
+    };
+    let out0 = Output::Derive(Derive { storage: s, location, bytes, tag });
+    lemma_storage_fits(pre, post, s, st, 0);
+    assert(spec_derive(pre, post, proc_id, s, key, location, bytes as nat, srcs));
+    lemma_step_derive_preserves(pre, post, proc_id, s, key, location, bytes as nat, srcs);
+    lemma_grew_refl(q0);
+    lemma_grew_push(q0, q0, out0);
+    let out = appended(q0, q1);
+    assert(out =~= seq![out0]);
+    lemma_effects_derive(pre, post, out, Derive { storage: s, location, bytes, tag });
+    lemma_take_derive(pre, post, proc_id, s, key, location, bytes, given_sources, given_meta, tag);
+}
+
+/// Proves that publishing a derivation keeps its quota and calibrated GPU room.
+proof fn lemma_publish_derived_fits(
+    mid: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    s: StorageId,
+    holder: ProcId,
+    owner: DeploymentId,
+    location: LocationId,
+    size: u64,
+    observed: u64,
+    key: TensorKey,
+)
+    requires
+        mid.spec_inv(),
+        mid.storages.contains_key(s),
+        mid.storages[s].location == location,
+        mid.storages[s].owner == owner,
+        mid.storages[s].size == size as nat,
+        mid.gpu_locations.contains(location) ==> forall|e: EpochId|
+            #[trigger] mid.limits.contains_key((owner, location, e))
+            && mid.limits[(owner, location, e)] > 0
+                ==> mid.usage(owner, location) - size + observed
+                    <= mid.limits[(owner, location, e)],
+        mid.device_room.contains_key(location) ==>
+            mid.device_usage(location) - size + observed <= mid.device_room[location],
+        post == (DeviceStorageSpec {
+            tensors: mid.tensors.insert((key, location), spec_derived_tensor(mid, s, holder)),
+            storages: mid.storages.insert(
+                s,
+                SpecStorage { size: observed as nat, state: StorageState::Retained, ..mid.storages[s] },
+            ),
+            ..mid
+        }),
+    ensures
+        spec_fits_at(post, owner, location),
+        post.device_fits(location),
+{
+    let st = SpecStorage { size: observed as nat, state: StorageState::Retained, ..mid.storages[s] };
+    let stored = DeviceStorageSpec { storages: post.storages, ..mid };
+    lemma_storage_fits(mid, stored, s, st, size as nat);
+    lemma_usage_frame(mid, post, owner, location);
+    lemma_usage_storages(mid, stored, owner, location);
+    assert(post.storages_of(owner, location) =~= stored.storages_of(owner, location));
+    lemma_set_sum_eq(
+        post.storages_of(owner, location),
+        stored.storages_of(owner, location),
+        |t: StorageId| post.storages[t].size,
+        |t: StorageId| stored.storages[t].size,
+    );
+    assert(post.storage_bytes(owner, location) == stored.storage_bytes(owner, location));
+    assert(post.usage(owner, location) == stored.usage(owner, location));
+    assert(spec_fits_at(post, owner, location));
+    lemma_same_device_usage(stored, post, location);
+    assert(post.device_fits(location));
 }
 
 impl DeviceStorage {
@@ -261,6 +404,10 @@ impl DeviceStorage {
             self.refuse(Refusal::QuotaExceeded);
             return;
         }
+        if !self.device_admits(location, 0, bytes) {
+            self.refuse(Refusal::DeviceExceeded);
+            return;
+        }
         let s = match self.fresh_storage() {
             Some(s) => s,
             None => {
@@ -278,7 +425,6 @@ impl DeviceStorage {
         let ghost srcs = sources@.to_set();
         let derivation = Derivation { key, sources, meta, tag };
         self.add_storage(s, location, bytes, d, StorageState::Allocating(StorageHolder::Derive(proc_id)), None, Some(derivation));
-        let ghost out0 = Output::Derive(Derive { storage: s, location, bytes, tag });
         self.outputs.push_back(Output::Derive(Derive { storage: s, location, bytes, tag }));
         proof {
             let post = self.spec_view();
@@ -292,15 +438,7 @@ impl DeviceStorage {
             };
             assert(post.storages =~= pre.storages.insert(s, st));
             assert(post == (DeviceStorageSpec { storages: post.storages, ..pre }));
-            lemma_storage_fits(pre, post, s, st, 0);
-            assert(spec_derive(pre, post, proc_id, s, key, location, bytes as nat, srcs));
-            lemma_step_derive_preserves(pre, post, proc_id, s, key, location, bytes as nat, srcs);
-            lemma_grew_refl(q0);
-            lemma_grew_push(q0, q0, out0);
-            let out = appended(q0, self.queued());
-            assert(out =~= seq![out0]);
-            lemma_effects_derive(pre, post, out, Derive { storage: s, location, bytes, tag });
-            lemma_take_derive(pre, post, proc_id, s, key, location, bytes, given_sources, given_meta, tag);
+            lemma_do_derive_step(pre, post, proc_id, d, s, key, location, bytes, given_sources, given_meta, tag, q0, self.queued());
         }
     }
 
@@ -321,6 +459,7 @@ impl DeviceStorage {
             self.wf_struct(),
             self.spec_view().spec_inv(),
             size as nat <= self.spec_view().storage_bytes(owner, location),
+            size as nat <= self.spec_view().device_usage(location),
         ensures
             res is None ==> match bytes {
                 Some(observed) => {
@@ -335,6 +474,8 @@ impl DeviceStorage {
                         #[trigger] self.spec_view().limits.contains_key((owner, location, e))
                         && self.spec_view().limits[(owner, location, e)] > 0
                             ==> self.spec_view().usage(owner, location) - size + observed <= self.spec_view().limits[(owner, location, e)]
+                    &&& self.spec_view().device_room.contains_key(location) ==>
+                        self.spec_view().device_usage(location) - size + observed <= self.spec_view().device_room[location]
                 }
                 None => false,
             },
@@ -373,6 +514,9 @@ impl DeviceStorage {
         }
         if !self.admits(owner, location, size, observed) {
             return Some(Refusal::QuotaExceeded);
+        }
+        if !self.device_admits(location, size, observed) {
+            return Some(Refusal::DeviceExceeded);
         }
         None
     }
@@ -453,6 +597,9 @@ impl DeviceStorage {
                 && old(self).spec_view().limits[(owner, location, e)] > 0
                     ==> old(self).spec_view().usage(owner, location) - size + observed
                         <= old(self).spec_view().limits[(owner, location, e)],
+            old(self).spec_view().device_room.contains_key(location) ==>
+                old(self).spec_view().device_usage(location) - size + observed
+                    <= old(self).spec_view().device_room[location],
         ensures
             final(self).wf_struct(),
             final(self).spec_view() == (DeviceStorageSpec {
@@ -467,6 +614,7 @@ impl DeviceStorage {
                 ..old(self).spec_view()
             }),
             spec_fits_at(final(self).spec_view(), owner, location),
+            final(self).spec_view().device_fits(location),
             grew(old(self).queued(), final(self).queued()),
             appended(old(self).queued(), final(self).queued()) == seq![Output::Done(Done::Derived { tag: derivation.tag })],
     {
@@ -518,21 +666,7 @@ impl DeviceStorage {
             assert(post.storages =~= mid.storages.insert(s, st));
             assert(post.tensors =~= mid.tensors.insert(x, spec_derived_tensor(mid, s, holder)));
             assert(post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..mid }));
-            // The quota reads the storages alone: the derived key's copy adds nothing to it.
-            let stored = DeviceStorageSpec { storages: post.storages, ..mid };
-            lemma_storage_fits(mid, stored, s, st, size as nat);
-            lemma_usage_frame(mid, post, owner, location);
-            lemma_usage_storages(mid, stored, owner, location);
-            assert(post.storages_of(owner, location) =~= stored.storages_of(owner, location));
-            lemma_set_sum_eq(
-                post.storages_of(owner, location),
-                stored.storages_of(owner, location),
-                |t: StorageId| post.storages[t].size,
-                |t: StorageId| stored.storages[t].size,
-            );
-            assert(post.storage_bytes(owner, location) == stored.storage_bytes(owner, location));
-            assert(post.usage(owner, location) == stored.usage(owner, location));
-            assert(spec_fits_at(post, owner, location));
+            lemma_publish_derived_fits(mid, post, s, holder, owner, location, size, observed, x.0);
         }
     }
 
@@ -587,6 +721,7 @@ impl DeviceStorage {
             assert(mid.storages =~= pre.storages.insert(s, SpecStorage { derive: None, ..pre.storages[s] }));
             assert(mid == (DeviceStorageSpec { storages: mid.storages, ..pre }));
             lemma_derivation_taken(pre, mid, s);
+            lemma_storage_device_member(mid, s);
         }
         let refusal = self.derived_refusal(holder, owner, location, size, derivation.key, &derivation.sources, dv.bytes);
         match refusal {

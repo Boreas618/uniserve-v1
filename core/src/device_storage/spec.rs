@@ -298,6 +298,27 @@ pub ghost struct DeviceStorageSpec {
     pub gpu_locations: Set<LocationId>,
     /// Each engine's buffer pool session, with the head that opened it and whether it closes.
     pub sessions: Map<SessionId, (HeadId, bool)>,
+    /// `room` in `DeviceStorage.tla`: the bytes each GPU had free as the server started, the
+    /// only device figure the ledger reads; a GPU it holds none for is not calibrated.
+    pub device_room: Map<LocationId, nat>,
+}
+
+/// The item number of the shadow sandbox's device storage (`Item::Shadow`): the one item that
+/// lies outside its deployment's quota.
+pub const SHADOW_ITEM: ItemId = 4;
+
+/// `OutsideItems` in `DeviceStorage.tla`: whether an item lies outside its deployment's quota on
+/// the device, by its kind alone. A quota counts the items inside it; the device counts both.
+pub open spec fn item_outside(item: ItemId) -> bool {
+    item == SHADOW_ITEM
+}
+
+/// [`item_outside`], computed.
+pub fn item_outside_exec(item: ItemId) -> (res: bool)
+    ensures
+        res == item_outside(item),
+{
+    item == SHADOW_ITEM
 }
 
 /// Whether tensor `t` names `p` as its writer, a standby or a process that wrote it.
@@ -592,8 +613,20 @@ impl DeviceStorageSpec {
         self.worker_proc_keys(d, g).union(self.worker_lost_keys(d, g))
     }
 
-    /// Total worker + lost reservation bytes for `(d, g)`.
+    /// The keys of `worker_keys(d, g)` whose item lies inside the quota.
+    pub open spec fn inside_keys(self, d: DeploymentId, g: LocationId) -> Set<(ScopeId, EpochId, ItemId)> {
+        self.worker_keys(d, g).filter(|k: (ScopeId, EpochId, ItemId)| !item_outside(k.2))
+    }
+
+    /// Total worker + lost reservation bytes for `(d, g)` that its quota counts: the items
+    /// inside it.
     pub open spec fn worker_bytes(self, d: DeploymentId, g: LocationId) -> nat {
+        set_sum(self.inside_keys(d, g), |k: (ScopeId, EpochId, ItemId)|
+            self.worker_res(d, g, k.0, k.1, k.2))
+    }
+
+    /// Total worker + lost reservation bytes for `(d, g)`, inside its quota and outside it.
+    pub open spec fn worker_all_bytes(self, d: DeploymentId, g: LocationId) -> nat {
         set_sum(self.worker_keys(d, g), |k: (ScopeId, EpochId, ItemId)|
             self.worker_res(d, g, k.0, k.1, k.2))
     }
@@ -617,6 +650,32 @@ impl DeviceStorageSpec {
     /// Total quota usage for `(d, g)` matching `Usage(d, g)` in `DeviceStorage.tla`.
     pub open spec fn usage(self, d: DeploymentId, g: LocationId) -> nat {
         self.storage_bytes(d, g) + self.worker_bytes(d, g) + self.ts_bytes(g)
+    }
+
+    /// The deployments that may hold anything on a device: every deployment a process, a lost
+    /// reservation or a storage names. Every other deployment holds nothing on any device.
+    pub open spec fn holders(self) -> Set<DeploymentId> {
+        self.procs.dom().map(|p: ProcId| self.procs[p].identity.deployment)
+            .union(self.lost.dom().map(|r: Retainer| r.0))
+            .union(self.storages.dom().map(|s: StorageId| self.storages[s].owner))
+    }
+
+    /// What deployment `d` holds on `g`, inside its quota and outside it: its storages there
+    /// and its reservations there of every item.
+    pub open spec fn device_part(self, d: DeploymentId, g: LocationId) -> nat {
+        self.storage_bytes(d, g) + self.worker_all_bytes(d, g)
+    }
+
+    /// `DeviceUsage(g)` in `DeviceStorage.tla`: everything the ledger counts on `g`, every
+    /// deployment's storages and reservations of every item, and the Transfer Server's
+    /// reservations.
+    pub open spec fn device_usage(self, g: LocationId) -> nat {
+        set_sum(self.holders(), |d: DeploymentId| self.device_part(d, g)) + self.ts_bytes(g)
+    }
+
+    /// `DeviceFits(g)` in `DeviceStorage.tla`: a calibrated GPU's usage is within its room.
+    pub open spec fn device_fits(self, g: LocationId) -> bool {
+        self.device_room.contains_key(g) ==> self.device_usage(g) <= self.device_room[g]
     }
 
     /// `Fits(d, g)` in `DeviceStorage.tla`: usage <= every positive stated limit for `(d, g)`.
@@ -646,6 +705,20 @@ impl DeviceStorageSpec {
     pub open spec fn quota_bound(self) -> bool {
         forall|d: DeploymentId, g: LocationId|
             self.gpu_locations.contains(g) ==> self.fits(d, g)
+    }
+
+    /// S1 Device (`DeviceBound` in `StorageSafety.tla`): no GPU holds more than the room it
+    /// had as the server started.
+    pub open spec fn device_bound(self) -> bool {
+        forall|g: LocationId| #[trigger] self.device_fits(g)
+    }
+
+    /// Whether, from `pre` to `self`, what `d` holds on `g` and the Transfer Server's
+    /// reservations there did not grow: a step that keeps this at every deployment and GPU,
+    /// and its room, keeps `device_bound`.
+    pub open spec fn shrinks_at(self, pre: DeviceStorageSpec, d: DeploymentId, g: LocationId) -> bool {
+        &&& self.device_part(d, g) <= pre.device_part(d, g)
+        &&& self.ts_bytes(g) <= pre.ts_bytes(g)
     }
 
     /// S2 Exclusive writer uniqueness (`OneWriter` in `StorageSafety.tla`).
@@ -759,6 +832,7 @@ impl DeviceStorageSpec {
         }
         &&& forall|slot: (LocationId, ItemId)| #[trigger] self.ts.res.contains_key(slot) ==>
             self.ts.res[slot] > 0
+        &&& forall|g: LocationId| #[trigger] self.device_room.contains_key(g) ==> self.gpu_locations.contains(g)
     }
 
     /// Full inductive invariant matching `IndInv` in `StorageInductive.tla`.
@@ -769,6 +843,7 @@ impl DeviceStorageSpec {
         &&& self.task_inv()
         &&& self.reserved_live()
         &&& self.quota_bound()
+        &&& self.device_bound()
     }
 }
 

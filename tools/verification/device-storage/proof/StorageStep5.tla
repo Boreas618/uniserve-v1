@@ -1,38 +1,35 @@
 ---------------------------- MODULE StorageStep5 ----------------------------
 (***************************************************************************)
 (* The inductive step of IndInv for the allocations, fences, weight moves, *)
-(* sessions and pruning: Allocate, Allocated, Unallocate, Fenced,          *)
-(* ShootFail, MoveBegin, Relocate, OpenSession, CloseSession, SessionEnd   *)
-(* and Prune; and the quota lemmas of a step that changes storages alone.  *)
+(* sessions, pruning and calibrations: Allocate, Allocated, Unallocate,    *)
+(* Fenced, ShootFail, MoveBegin, Relocate, OpenSession, CloseSession,      *)
+(* SessionEnd, Prune and Calibrate; and the quota and room lemmas of a     *)
+(* step that changes storages alone.                                       *)
 (***************************************************************************)
 EXTENDS StorageProof
 
 USE Assumptions DEF Design, WellFormed
 
 -----------------------------------------------------------------------------
-(* The quotas across a step that changes the storages alone, at most one of *)
-(* which (s) it creates or resizes, at its deployment and location, within *)
-(* what the quota admits; every other storage stays or is freed.           *)
-LEMMA QuotaStorages ==
-  ASSUME TypeInv, TypeInv', QuotaBound, UNCHANGED <<proc, res, lost, ts, limits>>,
-         NEW s \in Storages,
+(* The storages of a quota across a step that changes the storages alone,  *)
+(* at most one of which (s) it creates or resizes; every other storage     *)
+(* stays or is freed: the quota's storages grow by s's bytes after the     *)
+(* step at most, beyond s's bytes before it.                               *)
+LEMMA StoSumSplit ==
+  ASSUME StoType, StoType', NEW s \in Storages,
          \A t \in Storages \ {s} : sto'[t] = sto[t] \/ ~sto'[t].on,
-         sto'[s].on => /\ sto'[s].dep \in Deployments /\ sto'[s].loc \in Locs
-                       /\ (sto[s].on => sto[s].dep = sto'[s].dep /\ sto[s].loc = sto'[s].loc)
-                       /\ (sto'[s].loc \in Gpus /\ HasLimit(sto'[s].dep, sto'[s].loc)) =>
-                            Usage(sto'[s].dep, sto'[s].loc) + sto'[s].size
-                              <= Limit(sto'[s].dep, sto'[s].loc) + (IF sto[s].on THEN sto[s].size ELSE 0)
-  PROVE  QuotaBound'
-  <1> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus PROVE Fits(d, g)'
-    BY DEF QuotaBound
+         NEW d \in Deployments, NEW g \in Gpus
+  PROVE  LET f == [t \in Storages |-> sto[t].size]
+             fP == [t \in Storages |-> sto'[t].size]
+             S == StoragesOf(d, g)
+             SP == StoragesOf(d, g)'
+         IN  /\ SumOf(S, f) \in Nat /\ SumOf(SP, fP) \in Nat
+             /\ (IF s \in S THEN f[s] ELSE 0) \in Nat /\ (IF s \in SP THEN fP[s] ELSE 0) \in Nat
+             /\ SumOf(SP, fP) + (IF s \in S THEN f[s] ELSE 0) <= SumOf(S, f) + (IF s \in SP THEN fP[s] ELSE 0)
   <1> DEFINE f == [t \in Storages |-> sto[t].size]
              fP == [t \in Storages |-> sto'[t].size]
              S == StoragesOf(d, g)
              SP == StoragesOf(d, g)'
-  <1>1. /\ SumOf(S, f) \in Nat /\ SumOf(SP, fP) \in Nat
-        /\ Usage(d, g) \in Nat /\ Usage(d, g)' \in Nat
-        /\ Usage(d, g)' + SumOf(S, f) = Usage(d, g) + SumOf(SP, fP)
-    BY UsageStorages
   <1>2. IsFiniteSet(S) /\ IsFiniteSet(SP) /\ IsFiniteSet(S \ {s}) /\ IsFiniteSet(SP \ {s})
     <2>1. IsFiniteSet(S) /\ IsFiniteSet(SP)
       BY QuotaFiniteness, QuotaFinitenessP
@@ -41,9 +38,9 @@ LEMMA QuotaStorages ==
     <2> QED
       BY <2>1, <2>2, FS_Subset
   <1>3. \A t \in S : f[t] \in Nat
-    BY DEF TypeInv, StoType, StoRec, StoragesOf
+    BY DEF StoType, StoRec, StoragesOf
   <1>4. \A t \in SP : fP[t] \in Nat
-    BY DEF TypeInv, StoType, StoRec, StoragesOf
+    BY DEF StoType, StoRec, StoragesOf
   (* Away from s, the step only frees storages of the quota. *)
   <1>5. SP \ {s} \subseteq S \ {s} /\ \A t \in SP \ {s} : fP[t] = f[t]
     BY DEF StoragesOf
@@ -89,29 +86,54 @@ LEMMA QuotaStorages ==
         BY <3>1, <3>2
     <2> QED
       BY <2>1, <2>2, <2>3
+  <1>8. (IF s \in S THEN f[s] ELSE 0) \in Nat /\ (IF s \in SP THEN fP[s] ELSE 0) \in Nat
+    BY <1>3, <1>4
+  <1> QED
+    BY <1>6, <1>7, <1>8
+
+(* The quotas across a step that changes the storages alone, at most one of *)
+(* which (s) it creates or resizes, at its deployment and location, within *)
+(* what the quota admits; every other storage stays or is freed.           *)
+LEMMA QuotaStorages ==
+  ASSUME TypeInv, TypeInv', QuotaBound, UNCHANGED <<proc, res, lost, ts, limits>>,
+         NEW s \in Storages,
+         \A t \in Storages \ {s} : sto'[t] = sto[t] \/ ~sto'[t].on,
+         sto'[s].on => /\ sto'[s].dep \in Deployments /\ sto'[s].loc \in Locs
+                       /\ (sto[s].on => sto[s].dep = sto'[s].dep /\ sto[s].loc = sto'[s].loc)
+                       /\ (sto'[s].loc \in Gpus /\ HasLimit(sto'[s].dep, sto'[s].loc)) =>
+                            Usage(sto'[s].dep, sto'[s].loc) + sto'[s].size
+                              <= Limit(sto'[s].dep, sto'[s].loc) + (IF sto[s].on THEN sto[s].size ELSE 0)
+  PROVE  QuotaBound'
+  <1> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus PROVE Fits(d, g)'
+    BY DEF QuotaBound
+  <1> DEFINE f == [t \in Storages |-> sto[t].size]
+             fP == [t \in Storages |-> sto'[t].size]
+             S == StoragesOf(d, g)
+             SP == StoragesOf(d, g)'
+             old == IF s \in S THEN f[s] ELSE 0
+             new == IF s \in SP THEN fP[s] ELSE 0
+  <1>1. /\ SumOf(S, f) \in Nat /\ SumOf(SP, fP) \in Nat
+        /\ Usage(d, g) \in Nat /\ Usage(d, g)' \in Nat
+        /\ Usage(d, g)' + SumOf(S, f) = Usage(d, g) + SumOf(SP, fP)
+    BY UsageStorages
+  <1>2. old \in Nat /\ new \in Nat /\ SumOf(SP, fP) + old <= SumOf(S, f) + new
+    BY StoSumSplit DEF TypeInv
+  <1>3. Usage(d, g)' + old <= Usage(d, g) + new
+    <2> HIDE DEF f, fP, S, SP, old, new
+    <2> QED
+      BY <1>1, <1>2
   <1>8. CASE s \in SP
-    <2>1. sto'[s].on /\ sto'[s].dep = d /\ sto'[s].loc = g /\ fP[s] \in Nat
-      BY <1>8, <1>4 DEF StoragesOf
+    <2>1. sto'[s].on /\ sto'[s].dep = d /\ sto'[s].loc = g /\ new = fP[s] /\ fP[s] \in Nat
+      BY <1>8 DEF StoragesOf, TypeInv, StoType, StoRec
     <2>2. (s \in S) <=> sto[s].on
       BY <1>8, <2>1 DEF StoragesOf
-    <2>3. HasLimit(d, g) => Usage(d, g) + fP[s] <= Limit(d, g) + (IF s \in S THEN f[s] ELSE 0)
+    <2>3. HasLimit(d, g) => Usage(d, g) + fP[s] <= Limit(d, g) + old
       BY <2>1, <2>2
-    <2>4. (IF s \in S THEN f[s] ELSE 0) \in Nat
-      BY <1>3
-    <2>5. Usage(d, g)' + (IF s \in S THEN f[s] ELSE 0) <= Usage(d, g) + fP[s]
-      <3>1. SumOf(SP, fP) = fP[s] + SumOf(SP \ {s}, fP)
-        BY <1>7, <1>8
-      <3> HIDE DEF f, fP, S, SP
-      <3> QED
-        BY <1>1, <1>6, <1>7, <2>1, <2>4, <3>1
     <2> QED
-      BY <2>1, <2>3, <2>4, <2>5, FitsAdmitted
+      BY <1>2, <1>3, <2>1, <2>3, FitsAdmitted
   <1>9. CASE s \notin SP
     <2>1. Usage(d, g)' <= Usage(d, g)
-      <3>1. (IF s \in S THEN f[s] ELSE 0) \in Nat
-        BY <1>3
-      <3> QED
-        BY <1>1, <1>6, <1>7, <1>9, <3>1
+      BY <1>1, <1>2, <1>3, <1>9
     <2>2. HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
       BY DEF HasLimit, Limit, Stated
     <2>3. Fits(d, g)
@@ -122,6 +144,111 @@ LEMMA QuotaStorages ==
       BY <1>1, <2>1, <2>2, <2>3, <2>4 DEF Fits
   <1> QED
     BY <1>8, <1>9
+
+(* The rooms across a step that changes the storages alone, at most one of *)
+(* which (s) it creates or resizes, within what its GPU's room admits;     *)
+(* every other storage stays or is freed. Every deployment's share of a    *)
+(* GPU but s's owner's does not grow; s's owner's grows by s's bytes after *)
+(* the step at most, beyond s's bytes before it.                           *)
+LEMMA DeviceStorages ==
+  ASSUME TypeInv, TypeInv', DeviceInv, UNCHANGED <<proc, res, lost, ts, room>>,
+         NEW s \in Storages,
+         \A t \in Storages \ {s} : sto'[t] = sto[t] \/ ~sto'[t].on,
+         sto'[s].on => /\ sto'[s].dep \in Deployments /\ sto'[s].loc \in Locs
+                       /\ (sto[s].on => sto[s].dep = sto'[s].dep /\ sto[s].loc = sto'[s].loc)
+                       /\ (sto'[s].loc \in Gpus /\ room[sto'[s].loc].on) =>
+                            DeviceUsage(sto'[s].loc) + sto'[s].size
+                              <= room[sto'[s].loc].bytes + (IF sto[s].on THEN sto[s].size ELSE 0)
+  PROVE  DeviceInv'
+  <1> SUFFICES ASSUME NEW g \in Gpus, room[g].on PROVE DeviceUsage(g)' <= room[g].bytes
+    BY DeviceEach
+  <1> DEFINE f == [t \in Storages |-> sto[t].size]
+             fP == [t \in Storages |-> sto'[t].size]
+             F == [d \in Deployments |-> DeviceShare(d, g, res, lost)]
+             FP == [d \in Deployments |-> DeviceShare(d, g, res, lost)']
+             T == SumOf(Items, [i \in Items |-> ts.res[<<g, i>>]])
+             old(d) == IF s \in StoragesOf(d, g) THEN f[s] ELSE 0
+             new(d) == IF s \in StoragesOf(d, g)' THEN fP[s] ELSE 0
+  <1>1. \A d \in Deployments : /\ F[d] \in Nat /\ FP[d] \in Nat /\ old(d) \in Nat /\ new(d) \in Nat
+                              /\ FP[d] + old(d) <= F[d] + new(d)
+    <2> SUFFICES ASSUME NEW d \in Deployments
+                 PROVE  /\ F[d] \in Nat /\ FP[d] \in Nat /\ old(d) \in Nat /\ new(d) \in Nat
+                        /\ FP[d] + old(d) <= F[d] + new(d)
+      OBVIOUS
+    <2>1. /\ SumOf(StoragesOf(d, g), f) \in Nat /\ SumOf(StoragesOf(d, g)', fP) \in Nat
+          /\ DeviceShare(d, g, res, lost) \in Nat /\ DeviceShare(d, g, res, lost)' \in Nat
+          /\ DeviceShare(d, g, res, lost)' + SumOf(StoragesOf(d, g), f)
+               = DeviceShare(d, g, res, lost) + SumOf(StoragesOf(d, g)', fP)
+      BY UsageStorages
+    <2>2. /\ old(d) \in Nat /\ new(d) \in Nat
+          /\ SumOf(StoragesOf(d, g)', fP) + old(d) <= SumOf(StoragesOf(d, g), f) + new(d)
+      BY StoSumSplit DEF TypeInv
+    <2> HIDE DEF f, fP, old, new
+    <2> QED
+      BY <2>1, <2>2
+  <1>2. /\ DeviceUsage(g) = SumOf(Deployments, F) + T /\ DeviceUsage(g)' = SumOf(Deployments, FP) + T
+        /\ SumOf(Deployments, F) \in Nat /\ SumOf(Deployments, FP) \in Nat /\ T \in Nat
+    <2>1. SumOf(Items, [i \in Items |-> ts'.res[<<g, i>>]]) = T
+      OBVIOUS
+    <2>2. SumOf(Deployments, F) \in Nat /\ SumOf(Deployments, FP) \in Nat /\ T \in Nat
+      BY DeviceOfNat, DeviceNatP DEF TypeInv, ResType, LostType, TsType, TsRec
+    <2> QED
+      BY <2>1, <2>2 DEF DeviceUsage, DeviceUsageOf
+  <1>3. DeviceUsage(g) <= room[g].bytes /\ room[g].bytes \in Nat
+    BY DEF DeviceInv, DeviceBound, DeviceFits, RoomType
+  <1>4. CASE sto'[s].on /\ sto'[s].loc = g
+    <2>1. PICK d0 \in Deployments : d0 = sto'[s].dep /\ s \in StoragesOf(d0, g)'
+      BY <1>4 DEF StoragesOf
+    <2>2. new(d0) = sto'[s].size /\ old(d0) = (IF sto[s].on THEN sto[s].size ELSE 0)
+      BY <1>4, <2>1 DEF StoragesOf
+    <2>3. \A d \in Deployments \ {d0} : FP[d] <= F[d]
+      <3> SUFFICES ASSUME NEW d \in Deployments \ {d0} PROVE FP[d] <= F[d]
+        OBVIOUS
+      <3>1. new(d) = 0
+        BY <2>1 DEF StoragesOf
+      <3> QED
+        BY <1>1, <3>1
+    <2>4. IsFiniteSet(Deployments \ {d0})
+      BY FS_Subset
+    <2>5. /\ SumOf(Deployments, FP) = FP[d0] + SumOf(Deployments \ {d0}, FP)
+          /\ SumOf(Deployments, F) = F[d0] + SumOf(Deployments \ {d0}, F)
+          /\ SumOf(Deployments \ {d0}, FP) \in Nat /\ SumOf(Deployments \ {d0}, F) \in Nat
+      <3>1. \A d \in Deployments : FP[d] \in Nat /\ F[d] \in Nat
+        BY <1>1
+      <3> HIDE DEF F, FP
+      <3> QED
+        BY <2>1, <2>4, <3>1, SumOfRemove, SumOfNat
+    <2>6. SumOf(Deployments \ {d0}, FP) <= SumOf(Deployments \ {d0}, F)
+      <3>1. \A d \in Deployments \ {d0} : FP[d] \in Nat /\ F[d] \in Nat /\ FP[d] <= F[d]
+        BY <1>1, <2>3
+      <3> HIDE DEF F, FP
+      <3> QED
+        BY <2>4, <3>1, SumOfLe
+    <2>7. DeviceUsage(g) + sto'[s].size <= room[g].bytes + (IF sto[s].on THEN sto[s].size ELSE 0)
+      BY <1>4
+    <2>8. FP[d0] + old(d0) <= F[d0] + new(d0) /\ F[d0] \in Nat /\ FP[d0] \in Nat
+          /\ old(d0) \in Nat /\ new(d0) \in Nat
+      BY <1>1, <2>1
+    <2> HIDE DEF F, FP, T, old, new
+    <2> QED
+      BY <1>2, <1>3, <2>2, <2>5, <2>6, <2>7, <2>8
+  <1>5. CASE ~(sto'[s].on /\ sto'[s].loc = g)
+    <2>1. \A d \in Deployments : FP[d] \in Nat /\ F[d] \in Nat /\ FP[d] <= F[d]
+      <3> SUFFICES ASSUME NEW d \in Deployments PROVE FP[d] \in Nat /\ F[d] \in Nat /\ FP[d] <= F[d]
+        OBVIOUS
+      <3>1. new(d) = 0
+        BY <1>5 DEF StoragesOf
+      <3> QED
+        BY <1>1, <3>1
+    <2>2. SumOf(Deployments, FP) <= SumOf(Deployments, F)
+      <3> HIDE DEF F, FP
+      <3> QED
+        BY <2>1, SumOfLe
+    <2> HIDE DEF F, FP, T
+    <2> QED
+      BY <1>2, <1>3, <2>2
+  <1> QED
+    BY <1>4, <1>5
 
 -----------------------------------------------------------------------------
 (* The tensors' clauses of TensorInv across a step that changes the storages *)
@@ -145,9 +272,10 @@ THEOREM StepAllocate ==
   <1> DEFINE d == Dep(p)
   <1>1. /\ ~sto[s].on
         /\ Admits(d, l, b, 0)
+        /\ DeviceAdmits(l, b, 0)
         /\ sto' = [sto EXCEPT ![s] = [on |-> TRUE, size |-> b, loc |-> l, dep |-> d, st |-> "allocating",
                                       holder |-> p, origin |-> None]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs, room>>
     BY DesignOff DEF Allocate
   <1>2. d \in Deployments /\ b \in Nat
     BY ProcOfTypes
@@ -191,10 +319,21 @@ THEOREM StepAllocate ==
       BY <1>1, <1>2, <1>3 DEF Admits
     <2> QED
       BY <1>0, <1>1, <1>5, <2>1, <2>2, QuotaStorages
+  <1>9. DeviceInv'
+    <2>1. \A t \in Storages \ {s} : sto'[t] = sto[t] \/ ~sto'[t].on
+      BY <1>3
+    <2>2. sto'[s].on => /\ sto'[s].dep \in Deployments /\ sto'[s].loc \in Locs
+                        /\ (sto[s].on => sto[s].dep = sto'[s].dep /\ sto[s].loc = sto'[s].loc)
+                        /\ (sto'[s].loc \in Gpus /\ room[sto'[s].loc].on) =>
+                             DeviceUsage(sto'[s].loc) + sto'[s].size
+                               <= room[sto'[s].loc].bytes + (IF sto[s].on THEN sto[s].size ELSE 0)
+      BY <1>1, <1>2, <1>3 DEF DeviceAdmits
+    <2> QED
+      BY <1>0, <1>1, <1>5, <2>1, <2>2, DeviceStorages DEF IndInv, CoreInv
   <1>8. ProcInv' /\ TaskInv' /\ ReservedLive'
     BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>5, <1>6, <1>7, <1>8 DEF IndInv, CoreInv
+    BY <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepAllocated ==
@@ -204,8 +343,9 @@ THEOREM StepAllocated ==
     BY DEF IndInv, CoreInv
   <1>1. /\ sto[s].on /\ sto[s].st = "allocating"
         /\ Admits(sto[s].dep, sto[s].loc, b, sto[s].size)
+        /\ DeviceAdmits(sto[s].loc, b, sto[s].size)
         /\ sto' = [sto EXCEPT ![s].st = "allocated", ![s].size = b]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs, room>>
     BY DesignOff DEF Allocated
   <1>2. sto[s] \in StoRec /\ b \in Nat /\ sto[s].dep \in Deployments /\ sto[s].loc \in Locs
     BY <1>0, <1>1, Assumptions DEF TypeInv, StoType, TensorInv, WellFormed
@@ -249,10 +389,21 @@ THEOREM StepAllocated ==
       BY <1>1, <1>2, <1>3 DEF Admits
     <2> QED
       BY <1>0, <1>1, <1>5, <2>1, <2>2, QuotaStorages
+  <1>9. DeviceInv'
+    <2>1. \A t \in Storages \ {s} : sto'[t] = sto[t] \/ ~sto'[t].on
+      BY <1>3
+    <2>2. sto'[s].on => /\ sto'[s].dep \in Deployments /\ sto'[s].loc \in Locs
+                        /\ (sto[s].on => sto[s].dep = sto'[s].dep /\ sto[s].loc = sto'[s].loc)
+                        /\ (sto'[s].loc \in Gpus /\ room[sto'[s].loc].on) =>
+                             DeviceUsage(sto'[s].loc) + sto'[s].size
+                               <= room[sto'[s].loc].bytes + (IF sto[s].on THEN sto[s].size ELSE 0)
+      BY <1>1, <1>2, <1>3 DEF DeviceAdmits
+    <2> QED
+      BY <1>0, <1>1, <1>5, <2>1, <2>2, DeviceStorages DEF IndInv, CoreInv
   <1>8. ProcInv' /\ TaskInv' /\ ReservedLive'
     BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>5, <1>6, <1>7, <1>8 DEF IndInv, CoreInv
+    BY <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepUnallocate ==
@@ -262,7 +413,7 @@ THEOREM StepUnallocate ==
     BY DEF IndInv, CoreInv
   <1>1. /\ sto[s].on /\ Pending(s)
         /\ sto' = [sto EXCEPT ![s] = NoStorage]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs, room>>
     BY DEF Unallocate
   <1>3. /\ \A t \in Storages \ {s} : sto'[t] = sto[t]
         /\ sto'[s] = NoStorage /\ ~sto'[s].on
@@ -288,10 +439,15 @@ THEOREM StepUnallocate ==
       BY <1>3
     <2> QED
       BY <1>0, <1>1, <1>3, <1>5, <2>1, QuotaStorages
+  <1>9. DeviceInv'
+    <2>1. \A t \in Storages \ {s} : sto'[t] = sto[t] \/ ~sto'[t].on
+      BY <1>3
+    <2> QED
+      BY <1>0, <1>1, <1>3, <1>5, <2>1, DeviceStorages DEF IndInv, CoreInv
   <1>8. ProcInv' /\ TaskInv' /\ ReservedLive'
     BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>5, <1>6, <1>7, <1>8 DEF IndInv, CoreInv
+    BY <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepFenced ==
@@ -303,7 +459,7 @@ THEOREM StepFenced ==
         /\ proc' = [proc EXCEPT ![p].alive = FALSE]
         /\ shot' = [shot EXCEPT ![p] = "done"]
         /\ ten' = Out(p)
-        /\ UNCHANGED <<sess, dep, hconn, sto, limits, res, lost, wonly, ts, task, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, sto, limits, res, lost, wonly, ts, task, rs, room>>
     BY DEF Fenced
   <1>2. proc[p] \in ProcRec /\ proc[p].st # "idle"
     BY <1>0, <1>1 DEF TypeInv, ProcType, ProcInv
@@ -332,10 +488,24 @@ THEOREM StepFenced ==
       BY <1>0, <1>1, <1>5, <2>1, UsageEq DEF StoragesOf
     <2> QED
       BY <1>0, <1>1, <2>2 DEF QuotaBound, Fits, HasLimit, Stated, Limit
+  <1>10. DeviceInv'
+    <2>1. \A d \in Deployments, g \in Gpus : DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost)
+      <3> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus
+                   PROVE  DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost)
+        OBVIOUS
+      <3>1. \A s \in Scopes, e0 \in Epochs, i \in Items :
+              WorkerRes(d, s, e0, <<g, i>>, res, lost)' = WorkerRes(d, s, e0, <<g, i>>, res, lost)
+        BY <1>1, <1>3 DEF WorkerRes, Connected
+      <3> QED
+        BY <1>0, <1>1, <1>5, <3>1, UsageEq DEF StoragesOf
+    <2>2. \A g \in Gpus, i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
+      BY <1>1
+    <2> QED
+      BY <1>0, <1>1, <1>5, <2>1, <2>2, DeviceSame DEF IndInv, CoreInv
   <1>9. TaskInv'
     BY <1>1, TaskKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
+    BY <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepShootFail ==
@@ -345,15 +515,15 @@ THEOREM StepShootFail ==
     BY DEF IndInv, CoreInv
   <1>1. /\ shot[p] = "killing"
         /\ shot' = [shot EXCEPT ![p] = "failed"]
-        /\ UNCHANGED <<sess, dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs, room>>
     BY DEF ShootFail
   <1>2. TypeInv'
     BY <1>0, <1>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
        LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType, RsType
   <1>3. ProcInv'
     BY <1>0, <1>1 DEF ProcInv, TypeInv, ShotType
-  <1>4. TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
+  <1>4. TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
+    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
@@ -368,14 +538,15 @@ THEOREM StepMoveBegin ==
              x == <<t, src, l, o>>
   <1>1. /\ ~sto[t].on /\ Movable(d, src) /\ sto[src].loc # l
         /\ \A g \in Gpus : Admits(d, g, SumOf({y \in {x} : y[3] = g}, [y \in {x} |-> sto[y[2]].size]), 0)
+        /\ \A g \in Gpus : DeviceAdmits(g, SumOf({y \in {x} : y[3] = g}, [y \in {x} |-> sto[y[2]].size]), 0)
         /\ sto' = [s \in Storages |->
                     IF \E y \in {x} : y[1] = s
                     THEN LET y == CHOOSE z \in {x} : z[1] = s IN
                          [on |-> TRUE, size |-> sto[y[2]].size, loc |-> y[3], dep |-> d, st |-> "allocating",
                           holder |-> "move", origin |-> y[4]]
                     ELSE sto[s]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs>>
-    BY DEF MoveBegin
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs, room>>
+    BY DesignOff DEF MoveBegin
   <1>2. d \in Deployments /\ sto[src] \in StoRec /\ sto[src].size \in Nat
     <2>1. d \in Deployments
       BY Assumptions DEF WellFormed
@@ -407,6 +578,21 @@ THEOREM StepMoveBegin ==
         BY <3>2, SumOfEmpty, <1>2
     <2> QED
       BY <1>1, <2>1, <2>2
+  (* The target's GPU, if its room is calibrated, holds the target beside what it counts. *)
+  <1>14. (l \in Gpus /\ room[l].on) => DeviceUsage(l) + sto[src].size <= room[l].bytes + 0
+    <2> SUFFICES ASSUME l \in Gpus PROVE DeviceAdmits(l, sto[src].size, 0)
+      BY DEF DeviceAdmits
+    <2>1. {y \in {x} : y[3] = l} = {x}
+      OBVIOUS
+    <2>2. SumOf({x}, [y \in {x} |-> sto[y[2]].size]) = sto[src].size
+      <3>1. IsFiniteSet({}) /\ x \notin {}
+        BY FS_EmptySet
+      <3>2. SumOf({} \cup {x}, [y \in {x} |-> sto[y[2]].size]) = sto[src].size + SumOf({}, [y \in {x} |-> sto[y[2]].size])
+        BY <1>2, <3>1, SumOfAdd
+      <3> QED
+        BY <3>2, SumOfEmpty, <1>2
+    <2> QED
+      BY <1>1, <2>1, <2>2
   <1>5. StoType'
     BY <1>0, <1>2, <1>3 DEF TypeInv, StoType, StoRec
   <1>6. TypeInv'
@@ -419,10 +605,12 @@ THEOREM StepMoveBegin ==
       BY <1>0, <1>1, <1>2, <1>3, <2>1, StoragesOnly DEF TensorInv
   <1>8. QuotaBound'
     BY <1>0, <1>1, <1>2, <1>3, <1>4, <1>6, QuotaStorages
+  <1>10. DeviceInv'
+    BY <1>0, <1>1, <1>2, <1>3, <1>14, <1>6, DeviceStorages DEF IndInv, CoreInv
   <1>9. ProcInv' /\ TaskInv' /\ ReservedLive'
     BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
+    BY <1>6, <1>7, <1>8, <1>9, <1>10 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepRelocate ==
@@ -448,6 +636,7 @@ THEOREM StepRelocate ==
         /\ \A id \in Ids : (moved(id) /\ Exists(there(id))) =>
               (ten[there(id)].pub[1] = d /\ ten[there(id)].acc = "ro")
         /\ Admits(d, l, IF kept THEN b ELSE 0, sto[tgt].size)
+        /\ DeviceAdmits(l, IF kept THEN b ELSE 0, sto[tgt].size)
         /\ ten' = tens1
         /\ sto' = [s \in Storages |->
                     IF s = src THEN NoStorage
@@ -455,7 +644,7 @@ THEOREM StepRelocate ==
                          THEN IF kept THEN [sto[tgt] EXCEPT !.size = b, !.st = "retained", !.holder = None]
                               ELSE NoStorage
                     ELSE sto[s]]
-        /\ UNCHANGED <<sess, dep, hconn, proc, shot, limits, res, lost, wonly, ts, task, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, limits, res, lost, wonly, ts, task, rs, room>>
     BY DesignOff DEF Relocate
   <1>2. /\ sto[src] \in StoRec /\ sto[tgt] \in StoRec /\ b \in Nat
         /\ d \in Deployments /\ l \in Locs /\ from \in Locs /\ sto[src].dep = d
@@ -683,10 +872,33 @@ THEOREM StepRelocate ==
         BY <1>1, <1>2, <1>10, <3>1 DEF Admits
     <2> QED
       BY <1>0, <1>1, <1>2, <1>9, <2>1, <2>2, QuotaStorages
+  (* The target's GPU holds the target at its observed size by the action's room guard; the *)
+  (* source, freed, only shrinks what its GPU counts.                                        *)
+  <1>14. DeviceInv'
+    <2>1. \A s \in Storages \ {tgt} : sto'[s] = sto[s] \/ ~sto'[s].on
+      BY <1>1 DEF NoStorage
+    <2>2. sto'[tgt].on => /\ sto'[tgt].dep \in Deployments /\ sto'[tgt].loc \in Locs
+                          /\ sto[tgt].dep = sto'[tgt].dep /\ sto[tgt].loc = sto'[tgt].loc
+                          /\ (sto'[tgt].loc \in Gpus /\ room[sto'[tgt].loc].on) =>
+                               DeviceUsage(sto'[tgt].loc) + sto'[tgt].size
+                                 <= room[sto'[tgt].loc].bytes + sto[tgt].size
+      <3> SUFFICES ASSUME sto'[tgt].on
+                   PROVE  /\ sto'[tgt].dep \in Deployments /\ sto'[tgt].loc \in Locs
+                          /\ sto[tgt].dep = sto'[tgt].dep /\ sto[tgt].loc = sto'[tgt].loc
+                          /\ (sto'[tgt].loc \in Gpus /\ room[sto'[tgt].loc].on) =>
+                               DeviceUsage(sto'[tgt].loc) + sto'[tgt].size
+                                 <= room[sto'[tgt].loc].bytes + sto[tgt].size
+        OBVIOUS
+      <3>1. kept
+        BY <1>1 DEF NoStorage
+      <3> QED
+        BY <1>1, <1>2, <1>10, <3>1 DEF DeviceAdmits
+    <2> QED
+      BY <1>0, <1>1, <1>2, <1>9, <2>1, <2>2, DeviceStorages DEF IndInv, CoreInv
   <1>13. ProcInv' /\ TaskInv' /\ ReservedLive'
     BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>1, <1>9, <1>11, <1>12, <1>13 DEF IndInv, CoreInv
+    BY <1>1, <1>9, <1>11, <1>12, <1>13, <1>14 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepSessions ==
@@ -698,7 +910,7 @@ THEOREM StepSessions ==
   <1>0. TypeInv
     BY DEF IndInv, CoreInv
   <1>1. /\ SessType'
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs, room>>
     <2>1. CASE \E h \in Heads, e \in Epochs, g \in Gens, c \in Nat : OpenSession(h, e, g, c)
       <3>1. PICK h \in Heads, e \in Epochs, g \in Gens, c \in Nat : OpenSession(h, e, g, c)
         BY <2>1
@@ -720,8 +932,8 @@ THEOREM StepSessions ==
   <1>2. TypeInv'
     BY <1>0, <1>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
        LimitsType, ResType, LostType, WonlyType, TsType, TaskType, RsType
-  <1>3. ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
+  <1>3. ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv'
+    BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3 DEF IndInv, CoreInv
 
@@ -733,7 +945,7 @@ THEOREM StepPrune ==
     BY DEF IndInv, CoreInv
   <1>1. /\ ForgettableProc(p)
         /\ proc' = [q \in Procs |-> IF q \in {p} THEN [proc[q] EXCEPT !.st = "gone"] ELSE proc[q]]
-        /\ UNCHANGED <<sess, dep, hconn, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, shot, ten, sto, limits, res, lost, wonly, ts, task, rs, room>>
     BY DEF Prune
   <1>2. proc[p] \in ProcRec /\ proc[p].st = "closed"
     BY <1>0, <1>1 DEF TypeInv, ProcType, ForgettableProc
@@ -797,8 +1009,52 @@ THEOREM StepPrune ==
       BY <1>0, <1>1, <1>4, <2>1, UsageEq DEF StoragesOf
     <2> QED
       BY <1>0, <1>1, <2>2 DEF QuotaBound, Fits, HasLimit, Stated, Limit
+  <1>10. DeviceInv'
+    <2>1. \A d \in Deployments, g \in Gpus : DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost)
+      <3> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus
+                   PROVE  DeviceShare(d, g, res, lost)' = DeviceShare(d, g, res, lost)
+        OBVIOUS
+      <3>1. \A s \in Scopes, e0 \in Epochs, i \in Items :
+              WorkerRes(d, s, e0, <<g, i>>, res, lost)' = WorkerRes(d, s, e0, <<g, i>>, res, lost)
+        BY <1>1, <1>3 DEF WorkerRes
+      <3> QED
+        BY <1>0, <1>1, <1>4, <3>1, UsageEq DEF StoragesOf
+    <2>2. \A g \in Gpus, i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
+      BY <1>1
+    <2> QED
+      BY <1>0, <1>1, <1>4, <2>1, <2>2, DeviceSame DEF IndInv, CoreInv
   <1>9. TaskInv'
     BY <1>1, TaskKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
+    BY <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF IndInv, CoreInv
+-----------------------------------------------------------------------------
+(* A calibration sets one GPU's room, at least what the server counts on   *)
+(* the GPU, and changes nothing else.                                       *)
+THEOREM StepCalibrate ==
+  ASSUME IndInv, NEW g \in Gpus, NEW b \in DeviceRooms, Calibrate(g, b)
+  PROVE  CoreInv'
+  <1>0. TypeInv /\ DeviceInv
+    BY DEF IndInv, CoreInv
+  <1>1. /\ DeviceUsage(g) <= b
+        /\ room' = [room EXCEPT ![g] = [on |-> TRUE, bytes |-> b]]
+        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
+    BY DEF Calibrate
+  <1>2. TypeInv' /\ ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
+    BY <1>1, TypeKept, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
+  <1>3. RoomType'
+    BY <1>0, <1>1 DEF DeviceInv, RoomType
+  <1>4. ASSUME NEW g0 \in Gpus, room'[g0].on PROVE DeviceUsage(g0)' <= room'[g0].bytes
+    <2>1. DeviceUsage(g0)' = DeviceUsage(g0)
+      BY <1>1 DEF DeviceUsage, DeviceUsageOf, DeviceShare, StoragesOf, WorkerRes, Connected
+    <2>2. CASE g0 = g
+      BY <1>0, <1>1, <2>1, <2>2 DEF DeviceInv, RoomType
+    <2>3. CASE g0 # g
+      <3>1. room'[g0] = room[g0]
+        BY <1>0, <1>1, <2>3 DEF DeviceInv, RoomType
+      <3> QED
+        BY <1>0, <1>4, <2>1, <3>1 DEF DeviceInv, DeviceBound, DeviceFits
+    <2> QED
+      BY <2>2, <2>3
+  <1> QED
+    BY <1>2, <1>3, <1>4 DEF CoreInv, DeviceInv, DeviceBound, DeviceFits
 =============================================================================

@@ -126,6 +126,7 @@ fn input(w: &[&str]) -> Input {
         "ts_reset" => Input::TransferServerReset,
         "offload" => Input::Offload { head: num(w[1]), epoch: num(w[2]), host: num(w[3]), tag: num(w[4]) },
         "restore" => Input::Restore { head: num(w[1]), epoch: num(w[2]), tag: num(w[3]) },
+        "calibrate" => Input::Calibrate { gpu: num(w[1]), bytes: num(w[2]) },
         "derive" => Input::Derive {
             proc_id: num(w[1]),
             key: Key([num(w[2]); 32]),

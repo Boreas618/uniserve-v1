@@ -67,12 +67,14 @@ pub(crate) open spec fn count_at(m: DenseMap<LocationId, u64>, g: LocationId) ->
 }
 
 /// Whether the storages of `d` at `g` take `a` more bytes in `pre`: the ledger's counter holds
-/// them, and when `g` is a GPU every limit `d` states there holds its usage with them.
+/// them, when `g` is a GPU every limit `d` states there holds its usage with them, and when `g`
+/// is calibrated its room holds what the ledger counts there with them.
 pub(crate) open spec fn admitted(pre: DeviceStorageSpec, d: DeploymentId, g: LocationId, a: nat) -> bool {
     &&& pre.storage_bytes(d, g) + a <= u64::MAX
     &&& pre.gpu_locations.contains(g) ==> forall|e: EpochId|
         #[trigger] pre.limits.contains_key((d, g, e)) && pre.limits[(d, g, e)] > 0
             ==> pre.usage(d, g) + a <= pre.limits[(d, g, e)]
+    &&& pre.device_room.contains_key(g) ==> pre.device_usage(g) + a <= pre.device_room[g]
 }
 
 /// The storages a move's `targets` create: each the size of its source, pending for the move.
@@ -533,6 +535,81 @@ pub(crate) open spec fn relocation_ok(
     &&& moves && pre.gpu_locations.contains(loc) ==> forall|e: EpochId|
         #[trigger] pre.limits.contains_key((d, loc, e)) && pre.limits[(d, loc, e)] > 0
             ==> pre.usage(d, loc) - tsize + observed <= pre.limits[(d, loc, e)]
+    &&& moves && pre.device_room.contains_key(loc) ==>
+        pre.device_usage(loc) - tsize + observed <= pre.device_room[loc]
+}
+
+/// Proves a `MoveBegin` step's invariant and `spec_take` from pure spec states.
+proof fn lemma_do_move_step(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    head: HeadId,
+    d: DeploymentId,
+    epoch: EpochId,
+    host: Option<LocationId>,
+    tag: u64,
+    plan: Seq<Planned>,
+    next0: u64,
+)
+    requires
+        pre.spec_inv(),
+        pre.is_head(head),
+        pre.heads[head].0 == d,
+        forall|s: StorageId| #[trigger] pre.storages.contains_key(s) ==> s < next0,
+        next0 + plan.len() <= u64::MAX,
+        forall|j: int| 0 <= j < plan.len() ==> planned_ok(pre, d, #[trigger] plan[j]),
+        forall|g: LocationId| admitted(pre, d, g, added_at(plan, plan.len() as int, g)),
+        post == (DeviceStorageSpec { storages: post.storages, ..pre }),
+        post.storages == pre.storages.union_prefer_right(target_storages(
+            pre, d, plan_targets(plan, numbered(next0, plan.len() as int), next0))),
+        post.storages.dom().finite(),
+        forall|g: LocationId| #[trigger] post.storage_bytes(d, g)
+            == pre.storage_bytes(d, g) + added_at(plan, plan.len() as int, g),
+        forall|dd: DeploymentId, g: LocationId| dd != d ==>
+            #[trigger] post.storage_bytes(dd, g) == pre.storage_bytes(dd, g),
+    ensures
+        post.spec_inv(),
+        spec_take(pre, post, move_input(head, epoch, host, tag)),
+{
+    let n = plan.len() as int;
+    let made = numbered(next0, n);
+    let targets = plan_targets(plan, made, next0);
+    assert forall|t: StorageId| #[trigger] targets.contains_key(t) implies {
+        &&& !pre.storages.contains_key(t)
+        &&& spec_movable(pre, d, targets[t].0)
+        &&& pre.storages[targets[t].0].location != targets[t].1
+    } by {
+        assert(made.to_set().contains(t));
+        let j = choose|j: int| 0 <= j < made.len() && made[j] == t;
+        assert(t - next0 == j);
+        assert(planned_ok(pre, d, plan[j]));
+    };
+    assert(post.storages =~= pre.storages.union_prefer_right(Map::new(
+        targets.dom(),
+        |t: StorageId| SpecStorage {
+            location: targets[t].1,
+            size: pre.storages[targets[t].0].size,
+            owner: d,
+            state: StorageState::Allocating(StorageHolder::Move),
+            origin: targets[t].2,
+            derive: None,
+        },
+    )));
+    assert(targets.dom() =~= made.to_set());
+    assert(targets.dom().finite());
+    assert forall|g: LocationId| spec_fits_at(post, d, g) by {
+        lemma_usage_storages(pre, post, d, g);
+        assert(admitted(pre, d, g, added_at(plan, n, g)));
+        assert(post.storage_bytes(d, g) == pre.storage_bytes(d, g) + added_at(plan, n, g));
+    };
+    assert forall|g: LocationId| #[trigger] post.device_fits(g) by {
+        assert(admitted(pre, d, g, added_at(plan, n, g)));
+        assert(post.storage_bytes(d, g) == pre.storage_bytes(d, g) + added_at(plan, n, g));
+        lemma_device_usage_one_dep(pre, post, d, g, 0, added_at(plan, n, g));
+    };
+    assert(spec_move_begin(pre, post, head, targets));
+    lemma_take_move(pre, post, head, epoch, host, tag, targets);
+    lemma_step_move_begin_preserves(pre, post, head, targets);
 }
 
 impl DeviceStorage {
@@ -770,6 +847,9 @@ impl DeviceStorage {
             if !self.admits(d, g, 0, a) {
                 return Some(Refusal::QuotaExceeded);
             }
+            if !self.device_admits(g, 0, a) {
+                return Some(Refusal::DeviceExceeded);
+            }
             j += 1;
         }
         proof {
@@ -782,8 +862,11 @@ impl DeviceStorage {
                     let k = choose|k: int| 0 <= k < adds.keys_spec().len() && adds.keys_spec()[k] == g;
                     adds.lemma_map_view_at(k);
                     assert(admitted(pre, d, adds.keys_spec()[k], adds.vals_spec()[k] as nat));
-                } else if pre.gpu_locations.contains(g) {
-                    assert(pre.fits(d, g));
+                } else {
+                    if pre.gpu_locations.contains(g) {
+                        assert(pre.fits(d, g));
+                    }
+                    assert(pre.device_fits(g));
                 }
             };
         }
@@ -840,43 +923,16 @@ impl DeviceStorage {
             return;
         }
         let ghost next0 = self.next_storage;
+        proof {
+            assert forall|s: StorageId| #[trigger] pre.storages.contains_key(s) implies s < next0 by {
+                assert(storages_view(self.storages).contains_key(s));
+            };
+        }
         self.create_targets(d, &plan, tag, Ghost(pre));
         proof {
             let post = self.spec_view();
-            let n = plan@.len() as int;
-            let made = numbered(next0, n);
-            let targets = plan_targets(plan@, made, next0);
-            assert forall|t: StorageId| #[trigger] targets.contains_key(t) implies {
-                &&& !pre.storages.contains_key(t)
-                &&& spec_movable(pre, d, targets[t].0)
-                &&& pre.storages[targets[t].0].location != targets[t].1
-            } by {
-                assert(made.to_set().contains(t));
-                let j = choose|j: int| 0 <= j < made.len() && made[j] == t;
-                assert(t - next0 == j);
-                assert(planned_ok(pre, d, plan@[j]));
-                assert(post.storages.contains_key(t));
-                assert(storages_view(old(self).storages).contains_key(t) ==> t < next0);
-            };
-            assert(post.storages =~= pre.storages.union_prefer_right(Map::new(
-                targets.dom(),
-                |t: StorageId| SpecStorage {
-                    location: targets[t].1,
-                    size: pre.storages[targets[t].0].size,
-                    owner: d,
-                    state: StorageState::Allocating(StorageHolder::Move),
-                    origin: targets[t].2,
-                    derive: None,
-                },
-            )));
-            assert forall|g: LocationId| spec_fits_at(post, d, g) by {
-                lemma_usage_storages(pre, post, d, g);
-                assert(admitted(pre, d, g, added_at(plan@, n, g)));
-                assert(post.storage_bytes(d, g) == pre.storage_bytes(d, g) + added_at(plan@, n, g));
-            };
-            assert(spec_move_begin(pre, post, head, targets));
-            lemma_take_move(pre, post, head, epoch, host, tag, targets);
-            lemma_step_move_begin_preserves(pre, post, head, targets);
+            self.storages.lemma_wf_facts();
+            lemma_do_move_step(pre, post, head, d, epoch, host, tag, plan@, next0);
         }
     }
 
@@ -903,6 +959,8 @@ impl DeviceStorage {
                 pre, d, plan_targets(plan@, numbered(old(self).next_storage, plan@.len() as int), old(self).next_storage))),
             forall|g: LocationId| #[trigger] final(self).spec_view().storage_bytes(d, g)
                 == pre.storage_bytes(d, g) + added_at(plan@, plan@.len() as int, g),
+            forall|dd: DeploymentId, g: LocationId| dd != d ==>
+                #[trigger] final(self).spec_view().storage_bytes(dd, g) == pre.storage_bytes(dd, g),
             grew(old(self).queued(), final(self).queued()),
             spec_effects(pre, final(self).spec_view(), appended(old(self).queued(), final(self).queued())),
     {
@@ -937,6 +995,8 @@ impl DeviceStorage {
                 self.spec_view().storages == pre.storages.union_prefer_right(target_storages(pre, d, plan_targets(plan@, made, next0))),
                 forall|g: LocationId| #[trigger] self.spec_view().storage_bytes(d, g)
                     == pre.storage_bytes(d, g) + added_at(plan@, k as int, g),
+                forall|dd: DeploymentId, g: LocationId| dd != d ==>
+                    #[trigger] self.spec_view().storage_bytes(dd, g) == pre.storage_bytes(dd, g),
                 grew(q0, self.queued()),
                 appended(q0, self.queued()).len() == k,
                 forall|j: int| 0 <= j < k ==> #[trigger] appended(q0, self.queued())[j] == Output::Move(Move {
@@ -988,6 +1048,14 @@ impl DeviceStorage {
                     assert(pv.storage_bytes(d, g) == pre.storage_bytes(d, g) + added_at(plan@, k as int, g));
                     assert(pv.storages_of(d, g) =~= owned(cur, d, g));
                     assert(now.storages_of(d, g) =~= owned(now.storages, d, g));
+                };
+                assert forall|dd: DeploymentId, g: LocationId| dd != d implies
+                    #[trigger] now.storage_bytes(dd, g) == pre.storage_bytes(dd, g) by {
+                    lemma_owned_bytes_insert(cur, t, st, dd, g);
+                    let pv = DeviceStorageSpec { storages: cur, ..pre };
+                    assert(pv.storage_bytes(dd, g) == pre.storage_bytes(dd, g));
+                    assert(pv.storages_of(dd, g) =~= owned(cur, dd, g));
+                    assert(now.storages_of(dd, g) =~= owned(now.storages, dd, g));
                 };
                 lemma_grew_push(q0, q1, out);
                 assert forall|j: int| 0 <= j < k + 1 implies #[trigger] appended(q0, self.queued())[j] == Output::Move(Move {
@@ -1205,9 +1273,13 @@ impl DeviceStorage {
         if moves {
             proof {
                 lemma_storage_bytes_member(pre, target);
+                lemma_storage_device_member(pre, target);
             }
             if !self.admits(d, loc, tsize, observed) {
                 return Err(Refusal::QuotaExceeded);
+            }
+            if !self.device_admits(loc, tsize, observed) {
+                return Err(Refusal::DeviceExceeded);
             }
         }
         proof {
@@ -1725,50 +1797,11 @@ pub(crate) proof fn lemma_usage_frame(pre: DeviceStorageSpec, post: DeviceStorag
         post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..pre }),
     ensures
         post.usage(d, g) + pre.storage_bytes(d, g) == pre.usage(d, g) + post.storage_bytes(d, g),
+        post.worker_bytes(d, g) == pre.worker_bytes(d, g),
+        post.worker_all_bytes(d, g) == pre.worker_all_bytes(d, g),
+        post.ts_bytes(g) == pre.ts_bytes(g),
 {
-    // The reservations are those before: each reservation's candidates are the same.
-    assert forall|k: (ScopeId, EpochId, ItemId)| post.worker_res(d, g, k.0, k.1, k.2) == pre.worker_res(d, g, k.0, k.1, k.2) by {
-        let slot = (g, k.2);
-        let pre_ps = pre.procs.dom().filter(|p: ProcId|
-            pre.procs[p].lifecycle == ProcLifecycle::Connected
-            && pre.procs[p].identity.deployment == d
-            && pre.procs[p].identity.scope == k.0
-            && pre.procs[p].epoch == k.1
-            && pre.procs[p].reservations.contains_key(slot)
-            && pre.procs[p].reservations[slot] > 0);
-        let post_ps = post.procs.dom().filter(|p: ProcId|
-            post.procs[p].lifecycle == ProcLifecycle::Connected
-            && post.procs[p].identity.deployment == d
-            && post.procs[p].identity.scope == k.0
-            && post.procs[p].epoch == k.1
-            && post.procs[p].reservations.contains_key(slot)
-            && post.procs[p].reservations[slot] > 0);
-        assert(post_ps =~= pre_ps);
-        assert(post_ps.map(|p: ProcId| post.procs[p].reservations[slot])
-            =~= pre_ps.map(|p: ProcId| pre.procs[p].reservations[slot]));
-        assert(post.worker_res_values(d, g, k.0, k.1, k.2) =~= pre.worker_res_values(d, g, k.0, k.1, k.2));
-    };
-    assert(post.worker_keys(d, g) =~= pre.worker_keys(d, g)) by {
-        assert forall|k: (ScopeId, EpochId, ItemId)| post.worker_keys(d, g).contains(k) <==> pre.worker_keys(d, g).contains(k) by {
-            lemma_worker_keys_iff(post, d, g, k);
-            lemma_worker_keys_iff(pre, d, g, k);
-        };
-    };
-    assert(post.ts_bytes(g) == pre.ts_bytes(g)) by {
-        assert(post.ts_keys(g) =~= pre.ts_keys(g)) by {
-            assert(post.ts_key_slots(g) =~= pre.ts_key_slots(g));
-        };
-        lemma_set_sum_eq(post.ts_keys(g), pre.ts_keys(g), |item: ItemId| post.ts.res[(g, item)], |item: ItemId| pre.ts.res[(g, item)]);
-    };
-    assert(post.worker_bytes(d, g) == pre.worker_bytes(d, g)) by {
-        lemma_finite_product_union_worker_keys(pre, d, g);
-        lemma_set_sum_eq(
-            post.worker_keys(d, g),
-            pre.worker_keys(d, g),
-            |k: (ScopeId, EpochId, ItemId)| post.worker_res(d, g, k.0, k.1, k.2),
-            |k: (ScopeId, EpochId, ItemId)| pre.worker_res(d, g, k.0, k.1, k.2),
-        );
-    };
+    lemma_res_unchanged_by_sto(pre, post, d, g);
 }
 
 /// The quota of the target's deployment at its location holds once the copy ended: its usage
@@ -1799,6 +1832,7 @@ pub(crate) proof fn lemma_relocate_fits(
         !moves ==> post.storages == pre.storages.remove(source).remove(target),
     ensures
         spec_fits_at(post, d, loc),
+        post.device_fits(loc),
 {
     let rest = pre.storages.remove(source);
     lemma_owned_bytes_remove(pre.storages, source, d, loc);
@@ -1814,6 +1848,21 @@ pub(crate) proof fn lemma_relocate_fits(
     assert(post.storages_of(d, loc) =~= owned(post.storages, d, loc));
     if pre.gpu_locations.contains(loc) {
         assert(pre.fits(d, loc));
+    }
+    assert forall|dd: DeploymentId| dd != d implies #[trigger] post.storage_bytes(dd, loc) == pre.storage_bytes(dd, loc) by {
+        lemma_owned_bytes_remove(pre.storages, source, dd, loc);
+        lemma_owned_bytes_remove(rest, target, dd, loc);
+        if moves {
+            lemma_owned_bytes_insert(rest.remove(target), target, st, dd, loc);
+        }
+        assert(pre.storages_of(dd, loc) =~= owned(pre.storages, dd, loc));
+        assert(post.storages_of(dd, loc) =~= owned(post.storages, dd, loc));
+    };
+    if moves {
+        lemma_device_usage_one_dep(pre, post, d, loc, tsize, observed);
+    } else {
+        lemma_device_usage_one_dep(pre, post, d, loc, tsize, 0);
+        assert(pre.device_fits(loc));
     }
 }
 

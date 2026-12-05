@@ -4,7 +4,7 @@
 
 Generates behaviours of `model/DeviceStorage.tla` with TLC `-simulate` in each of the
 nine design configurations (`MC_Tasks`, `MC_Quota`, `MC_Restart`, `MC_Foreign`,
-`MC_Claims`, `MC_Moves`, `MC_Merge`, `MC_Sessions`, `MC_Derive`) and replays every step into the
+`MC_Claims`, `MC_Moves`, `MC_Merge`, `MC_Sessions`, `MC_Derive`, `MC_Device`) and replays every step into the
 shipped `hlse_core::device_storage::DeviceStorage`, compiled from
 `core/src/device_storage/` without the `verification` feature, so that the replay can
 only reach the machine through its public API: each step is the input the step names,
@@ -27,8 +27,8 @@ At every step it asserts:
      states: heads, deployments (claim, its token, head, epochs, published,
      discarded, named scopes), processes, tensors (with offsets and lengths),
      storages (location, size, deployment, state and holder, origin), limits, lost
-     reservations, weights kept alone, Transfer Server reservations, sessions, and
-     `DeviceStorage::quota` of every deployment at every location. Storage numbers
+     reservations, weights kept alone, Transfer Server reservations, sessions, the
+     GPUs' rooms, and `DeviceStorage::quota` of every deployment at every location. Storage numbers
      are matched through a bijection the replay builds as storages are created: the
      model reuses a free number, the machine never does.
   3. The machine's invariant: `DeviceStorage::restore(image())`, which checks an
@@ -130,6 +130,7 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Merge",
     "MC_Sessions",
     "MC_Derive",
+    "MC_Device",
 )
 
 # The modules of `core/src/` the machine needs: the machine and its collections, and
@@ -153,7 +154,7 @@ VARIABLE mvsrc
 ASSUME PrintT(<<"META", [deployments |-> Deployments, heads |-> HeadOf, procs |-> ProcOf,
     scopes |-> Scopes, epochs |-> Epochs, claimants |-> Claimants, keys |-> KeyAccess,
     offsets |-> KeyOffset, locs |-> Locs, gpus |-> Gpus, storages |-> Storages, items |-> Items,
-    tasks |-> Tasks, chunks |-> Chunks, gens |-> Gens, env |-> Env]>>)
+    outside |-> OutsideItems, tasks |-> Tasks, chunks |-> Chunks, gens |-> Gens, env |-> Env]>>)
 
 Track(T) ==
     mvsrc' = [t \in Storages |->
@@ -251,6 +252,7 @@ SimTsClose == TRUE /\ TsClose /\ Same
 SimTsReap == TRUE /\ TsReap /\ Same
 SimTsSettle == TRUE /\ TsSettle /\ Same
 SimTsReserve(g, i, b) == TRUE /\ TsReserve(g, {{<<i, b>>}}) /\ Same
+SimCalibrate(g, b) == TRUE /\ Calibrate(g, b) /\ Same
 SimStartChunk(t) == TRUE /\ StartChunk(t) /\ Same
 SimEndChunk(t) == TRUE /\ EndChunk(t) /\ Same
 SimTsReport(t) == TRUE /\ TsReport(t) /\ Same
@@ -393,6 +395,7 @@ SIM_NEXT: tuple[tuple[str, str], ...] = (
         "TsReserve",
         r"\E g \in Gpus, i \in Items, b \in Bytes \cup {0} : SimTsReserve(g, i, b)",
     ),
+    ("Calibrate", r"\E g \in Gpus, b \in DeviceRooms : SimCalibrate(g, b)"),
     ("StartChunk", r"\E t \in Tasks : SimStartChunk(t)"),
     ("EndChunk", r"\E t \in Tasks : SimEndChunk(t)"),
     ("TsReport", r"\E t \in Tasks : SimTsReport(t)"),
@@ -1184,6 +1187,13 @@ class Replay:
         return self.take(
             f"ts_reserve {sym.loc[g]} {sym.item[item]}:{b}"
         ), lambda r: [("Done", "Reserved", sym.loc[g], None)]
+
+    # The rooms: the server's calibration of a GPU at its start, the machine's input.
+
+    def on_calibrate(self, pre: Tla, post: Tla, g: Any, b: int) -> Any:
+        return self.take(f"calibrate {self.sym.loc[g]} {b}"), lambda r: [
+            ("Done", "Calibrated")
+        ]
 
     def on_ts_start(self, pre: Tla, post: Tla) -> Any:
         self.ts.update(

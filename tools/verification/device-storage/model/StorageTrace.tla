@@ -60,7 +60,8 @@ LedgerView ==
      sess |-> [x \in Sessions |-> IF sess[x].on
                                   THEN [on |-> TRUE, opener |-> sess[x].opener, closing |-> sess[x].closing]
                                   ELSE ClosedSession],
-     tsres |-> ts.res]
+     tsres |-> ts.res,
+     room |-> room]
 
 (* The server's state: the ledger's image, its Transfer Server's process    *)
 (* (up from its hello until reaped) and connection, and each task a client  *)
@@ -120,6 +121,8 @@ Take(m) ==
       [] m.in = "Moved" ->
             \/ Relocate(m.src, m.tgt, m.b)
             \/ ~ENABLED Relocate(m.src, m.tgt, m.b) /\ Unallocate(m.tgt)
+      (* A room is a GPU's; the ledger refuses one of a host location. *)
+      [] m.in = "Calibrate" -> m.g \in Gpus /\ Calibrate(m.g, m.b)
       [] m.in = "OpenSession" -> OpenSession(m.h, m.e, m.g, m.c)
       [] m.in = "CloseSession" -> CloseSession(m.h, m.k)
       [] m.in = "SessionEnd" -> SessionEnd(m.k)
