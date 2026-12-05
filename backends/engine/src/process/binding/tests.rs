@@ -362,7 +362,7 @@ fn an_opening_without_the_session_head_restores_and_reserves_nothing() {
             other => panic!("the peer was sent {other:?}"),
         })],
         |binding| {
-            crate::process::epoch::promote(&[], None, binding).unwrap();
+            crate::process::epoch::promote(&[], None, binding, false).unwrap();
         },
     );
     assert_eq!(operated, [Vec::<DataOperation>::new()]);

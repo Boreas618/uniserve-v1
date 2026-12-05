@@ -106,7 +106,10 @@ enum Completed {
     /// ([`shadow::ShadowSandbox::baseline_ready`]).
     Shadowed(Result<()>),
     Suspended(std::result::Result<(), crate::worker::Error>),
-    Opened(Result<()>),
+    /// The start that parks for its promotion was readied before it reports `Parked`
+    /// ([`epoch::ready_promotion`]), or failed to be.
+    Readied(Result<epoch::Opening>),
+    Opened(Result<epoch::Opening>),
     LoadModules {
         generation: u64,
         job: Box<dyn FnOnce() -> Result<()> + Send>,
@@ -1149,6 +1152,9 @@ pub(crate) struct MainProcess {
     /// When the last promotion opened admission (`open_admission`), until the opening ended:
     /// the start of the admission pause `opened` states.
     promoted: Option<Instant>,
+    /// What readying the start for its promotion took, while the start that parked is readied
+    /// and not yet promoted ([`epoch::ready_promotion`]): its promotion resizes and admits alone.
+    readied: Option<epoch::Opening>,
     operations: Sender<Job>,
     /// Persistent worker thread pool for high-frequency `HandleBytes` and `FormatEvents` RPCs,
     /// avoiding per-RPC OS thread creation and stack mmap/munmap overhead.
@@ -1342,6 +1348,7 @@ impl MainProcess {
             grow: false,
             lend: Arc::new(std::sync::Mutex::new(None)),
             promoted: None,
+            readied: None,
             operations,
             work_pool,
             admin_pool,
@@ -2488,6 +2495,7 @@ impl MainProcess {
                     lifecycle::fault(proto::process::FaultKind::Start, reason, None),
                 );
             }
+            Completed::Readied(readied) => self.readied(readied),
             Completed::Opened(opened) => self.opened(opened),
             Completed::LoadModules {
                 generation,
@@ -3025,7 +3033,44 @@ impl MainProcess {
                 Completed::Suspended(binding.suspend_graphs())
             }));
         }
+        // An epoch update's target is readied before it parks: everything its promotion would
+        // do that does not wait for its predecessor's drain, so the promotion only resizes its
+        // regions and admits. On the session's head only; a peer's ranks are readied over their
+        // links.
+        if ranks::beside(&self.launch).is_some()
+            && let Some(engine) = self.engine.as_ref()
+            && let Some(head) = engine.head.clone()
+        {
+            let schedulers = engine.inboxes();
+            let binding = Arc::clone(&engine.binding);
+            return self.serial(Box::new(move || {
+                Completed::Readied(epoch::ready_promotion(&schedulers, &head, &binding))
+            }));
+        }
         self.park();
+    }
+
+    /// The target was readied for its promotion ([`epoch::ready_promotion`]): it parks. A failure
+    /// to ready it fails the start, as a failure of its settle does.
+    fn readied(&mut self, readied: Result<epoch::Opening>) {
+        match readied {
+            Ok(opening) => {
+                tracing::info!(
+                    reserve_ms = opening.reserve_ms,
+                    growth_ms = opening.growth_ms,
+                    "the target was readied for its promotion before it parks"
+                );
+                self.readied = Some(opening);
+                self.park();
+            }
+            Err(error) => {
+                let reason = format!("readying the start for its promotion: {error:#}");
+                self.fail(
+                    reason.clone(),
+                    lifecycle::fault(proto::process::FaultKind::Start, reason, None),
+                );
+            }
+        }
     }
 
     /// The start ends parked. A grow kept during the start waits for the promotion.
@@ -3043,12 +3088,13 @@ impl MainProcess {
         ));
     }
 
-    /// Opens admission: the graph storage restored, what serving holds reserved, the regions
-    /// resized to what the epoch states of them and every scheduler resumed on the operations
-    /// thread; then the warm-up on the first opening, and `Serving`. Every start settled its
+    /// Opens admission on the operations thread ([`epoch::promote`]): a target readied before it
+    /// parked has its regions resized to what the epoch states of them and every scheduler
+    /// resumed; any other engine first has its graph storage restored and what serving holds
+    /// reserved. Then the warm-up on the first opening, and `Serving`. Every start settled its
     /// memory before it parked (`epoch::settle_warm`), an epoch update's target beside its
     /// serving predecessor, so nothing here waits for another epoch: the time from the promotion
-    /// to the admission is the opening's alone, which `opened` states.
+    /// to the admission is the opening's alone, which `opened` states part by part.
     fn open_admission(&mut self) {
         let Some(engine) = self.engine.as_ref() else {
             return;
@@ -3056,21 +3102,42 @@ impl MainProcess {
         let schedulers = engine.inboxes();
         let head = engine.head.clone();
         let binding = Arc::clone(&engine.binding);
-        self.promoted = Some(Instant::now());
+        // A start readied before it parked is promoted once with what readying did; any later
+        // promotion (a rollback's, of the engine a drain parked) does all of it again.
+        let readied = self.readied.take().is_some();
+        let promoted = Instant::now();
+        self.promoted = Some(promoted);
         self.serial(Box::new(move || {
-            let opened = epoch::promote(&schedulers, head.as_deref(), &binding);
+            // The operations thread takes the opening after the jobs queued before it.
+            let queued_ms = promoted.elapsed().as_secs_f64() * 1e3;
+            let opened = epoch::promote(&schedulers, head.as_deref(), &binding, readied);
+            if let Ok(opening) = &opened {
+                tracing::info!(
+                    queued_ms,
+                    readied,
+                    restore_ms = opening.restore_ms,
+                    reserve_ms = opening.reserve_ms,
+                    resize_ms = opening.resize_ms,
+                    growth_ms = opening.growth_ms,
+                    resized_ms = opening.resized_ms,
+                    "the promotion's opening, part by part"
+                );
+            }
             Completed::Opened(opened)
         }));
     }
 
-    fn opened(&mut self, opened: Result<()>) {
-        if let Err(error) = opened {
-            let reason = format!("opening admission: {error:#}");
-            return self.fail(
-                reason.clone(),
-                lifecycle::fault(proto::process::FaultKind::Promote, reason, None),
-            );
-        }
+    fn opened(&mut self, opened: Result<epoch::Opening>) {
+        let opening = match opened {
+            Ok(opening) => opening,
+            Err(error) => {
+                let reason = format!("opening admission: {error:#}");
+                return self.fail(
+                    reason.clone(),
+                    lifecycle::fault(proto::process::FaultKind::Promote, reason, None),
+                );
+            }
+        };
         if !matches!(self.lifecycle, Lifecycle::Starting | Lifecycle::Parked) {
             return;
         }
@@ -3084,13 +3151,17 @@ impl MainProcess {
         state_shared_memory();
         self.lifecycle = Lifecycle::Serving;
         self.announce(true);
-        // The admission pause: from the promotion to the first admission, the opening alone, as
-        // every start settled its memory before it parked.
+        // The admission pause: from the promotion to the moment every scheduler was sent
+        // `Resume`, after which each admits at its next step; the opening alone, as every start
+        // settled its memory before it parked.
         if let Some(promoted) = self.promoted.take() {
+            let resumed = opening.resumed.unwrap_or_else(Instant::now);
             tracing::info!(
                 engine = self.launch.engine,
                 epoch = self.launch.epoch,
-                admission_pause_ms = promoted.elapsed().as_secs_f64() * 1e3,
+                admission_pause_ms =
+                    resumed.saturating_duration_since(promoted).as_secs_f64() * 1e3,
+                opened_ms = promoted.elapsed().as_secs_f64() * 1e3,
                 realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
                 "the engine admits from its promotion"
             );
