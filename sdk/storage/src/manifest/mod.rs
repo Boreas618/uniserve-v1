@@ -39,6 +39,14 @@
 //! 5. Padding the target holds is zeroed ([`Fill`]); regions no source
 //!    holds are reported ([`Missing`]) for the target to load.
 //!
+//! A request's context is described in the same vocabulary ([`pages`]):
+//! each field of each layer one storage whose chunks are its pages, so that
+//! pages of one size map onto pages of another and E4M3 pages, whose
+//! scales are a field of the page, convert to and from the element type the
+//! model computes them in through their canonical form. Weights, a running
+//! request's pages and recurrent states, and a committed block of the
+//! prefix cache thus move by one mapping: the copy manifest.
+//!
 //! Participating workers consume one concrete manifest. [`BoundManifest::spans`]
 //! turns the copies into the spans of a transfer between the chunks the
 //! Storage Server retains ([`crate::protocol::Request::Submit`]), which
@@ -51,6 +59,7 @@ mod compute;
 mod encode;
 pub mod gap;
 pub mod layout;
+pub mod pages;
 mod program;
 pub mod region;
 mod rounds;

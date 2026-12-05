@@ -1374,14 +1374,7 @@ impl<'c, 'r> Draft<'c, 'r> {
                         field.tensor
                     ))
                 })?;
-                let extent = canonical
-                    .shape
-                    .iter()
-                    .zip(&canonical.strides)
-                    .map(|(extent, stride)| extent.saturating_sub(1) * stride)
-                    .sum::<u64>()
-                    + 1;
-                bytes = bytes.max(canonical.offset + extent * canonical.element);
+                bytes = bytes.max(canonical.bytes().end);
                 fields.push(ConversionField {
                     storage: at.storage,
                     field: at.field,

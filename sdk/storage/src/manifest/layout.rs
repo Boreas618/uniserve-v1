@@ -116,6 +116,30 @@ pub struct Canonical {
     pub parameters: serde_json::Value,
 }
 
+impl Canonical {
+    /// The local tensor's element count.
+    pub fn numel(&self) -> u64 {
+        self.shape.iter().product()
+    }
+
+    /// The staging bytes the canonical form spans, from its first element to
+    /// past its last.
+    pub fn bytes(&self) -> Range<u64> {
+        let extent = match self.numel() {
+            0 => 0,
+            _ => {
+                self.shape
+                    .iter()
+                    .zip(&self.strides)
+                    .map(|(extent, stride)| (extent - 1) * stride)
+                    .sum::<u64>()
+                    + 1
+            }
+        };
+        self.offset..self.offset + extent * self.element
+    }
+}
+
 /// One local tensor of a storage.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Field {
