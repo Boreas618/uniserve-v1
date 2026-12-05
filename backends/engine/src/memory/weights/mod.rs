@@ -229,11 +229,9 @@ pub struct WeightStore {
     /// the device when the store was made: the only weights it maps from the server. `None` for a
     /// store that publishes its weights there.
     readonly: Option<BTreeSet<Key>>,
-    /// The built-in package's kernel sources the store's conversions between layouts compile
-    /// from ([`Self::converter`]); `None` for a store that converts nothing on its device.
-    kernel_sources: Option<ops::compute::Sources>,
-    /// The gather of runs on the store's device, compiled at the first conversion.
-    converter: OnceLock<Arc<Converter>>,
+    /// The gather of runs on the store's device that its conversions between layouts launch
+    /// ([`Self::converter`]); `None` for a store that converts nothing on its device.
+    converter: Option<Arc<Converter>>,
     state: Mutex<State>,
 }
 
@@ -263,8 +261,7 @@ impl WeightStore {
             planned_remaining: AtomicU64::new(0),
             offload: OnceLock::new(),
             readonly: None,
-            kernel_sources: None,
-            converter: OnceLock::new(),
+            converter: None,
             state: Mutex::new(State::default()),
         })
     }
@@ -331,31 +328,17 @@ impl WeightStore {
         self
     }
 
-    /// The store, converting weights between layouts on its device with the gather of runs of
-    /// `sources`, the built-in package's kernel sources ([`convert`]).
-    pub(crate) fn with_kernel_sources(mut self, sources: ops::compute::Sources) -> Self {
-        self.kernel_sources = Some(sources);
+    /// The store, converting weights between layouts on its device with `converter`, the
+    /// gather of runs loaded on it ([`convert`]).
+    pub(crate) fn with_converter(mut self, converter: Arc<Converter>) -> Self {
+        self.converter = Some(converter);
         self
     }
 
-    /// The gather of runs on the store's device, compiled through the process's compile cache
-    /// at its first use; `None` for a store given no kernel sources or a process that compiles
-    /// nothing (a start onto the meta device).
-    ///
-    /// # Errors
-    ///
-    /// When the gather does not compile or load.
-    pub(crate) fn converter(&self) -> Result<Option<&Converter>> {
-        let (Some(sources), Some(compiler)) =
-            (&self.kernel_sources, crate::modules::kernels::compiler())
-        else {
-            return Ok(None);
-        };
-        if let Some(converter) = self.converter.get() {
-            return Ok(Some(converter));
-        }
-        let converter = Converter::new(compiler, sources, self.device)?;
-        Ok(Some(self.converter.get_or_init(|| Arc::new(converter))))
+    /// The gather of runs on the store's device; `None` for a store given none (a start onto
+    /// the meta device, or a process that compiles nothing).
+    pub(crate) fn converter(&self) -> Option<&Converter> {
+        self.converter.as_deref()
     }
 
     /// Has the Storage Server derive `tensors`, each on the GPU it states, from the copies
