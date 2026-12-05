@@ -1605,6 +1605,10 @@ impl Scheduler {
             }
             Completion::Freed { pages } => {
                 let answers = self.allocator.freed(&pages);
+                // The freed places count in the allocator's room from now on, so the page
+                // reserve's evictions on their way back count them no more.
+                self.reserve
+                    .arrived(pages.iter().map(|page| (page.arena, page.bytes)));
                 // A shrinking drain gives back, and each bound shrinks its region toward it,
                 // what the freed places leave unheld.
                 self.give_back();
