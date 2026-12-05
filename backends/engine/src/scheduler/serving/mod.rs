@@ -1416,9 +1416,6 @@ impl Scheduler {
                     self.pair.lent(*owner);
                     self.take(lend.taken());
                     self.perform();
-                    if self.lending.is_empty() && self.serving.drained() {
-                        self.give_back();
-                    }
                 }
             }
             (runtime::Request::Lend { owner, .. }, Completion::Refused { cause })

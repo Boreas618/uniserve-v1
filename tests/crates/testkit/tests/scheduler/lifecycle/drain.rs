@@ -1507,3 +1507,52 @@ fn precopy_message_lists_owners_and_replies_on_convergence() {
         "Message::Precopy submitted no Request::Owners"
     );
 }
+
+/// A shrinking lending drain defers flushing cached blocks and giving back tail segments while any
+/// lent owner still stands, avoiding spurious `Kept` evictions and Storage Server `Retain` stalls
+/// during the successor's in-flight `Import`s. Once the importer returns the lend, the drain
+/// flushes, shrinks to zero, and replies.
+#[test]
+fn a_shrinking_lending_drain_defers_give_back_until_its_lends_return() {
+    let mut harness = Deployment::tokens().lease(Duration::from_secs(600)).build();
+
+    // Populate the prefix cache with a completed request before the crossing request starts.
+    let cached = harness.submit(token(1, 2 * BLOCK, 2));
+    harness.run_until(40, |harness| harness.terminal(cached).is_some());
+
+    let crossing = harness.submit(token(2, 2 * BLOCK, BUDGET));
+    harness.run_until(20, |harness| harness.tokens(crossing).len() >= 2);
+
+    let before_drain = harness.taken().len();
+    let replied = harness.drain_lending(Instant::now());
+    harness.run_until(50, |harness| harness.terminal(crossing).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Drain,
+        lend: Some(lend),
+        ..
+    }) = harness.terminal(crossing)
+    else {
+        panic!("{:?}", harness.events(crossing));
+    };
+
+    assert!(
+        !replied_within(&mut harness, &replied, 20),
+        "the drain replied while its lend stood"
+    );
+    let while_lent = &harness.taken()[before_drain..];
+    assert!(
+        !while_lent
+            .iter()
+            .any(|req| matches!(req, Request::Evict { .. } | Request::Resize { .. })),
+        "a shrinking lending drain must not evict or resize while lends stand: {while_lent:?}"
+    );
+
+    assert!(harness.pool.give_back(lend.session, OwnerId(lend.owner)));
+    assert!(replied_within(&mut harness, &replied, 20));
+    assert!(
+        harness.taken()[before_drain..]
+            .iter()
+            .any(|req| matches!(req, Request::Resize { bytes: 0, .. })),
+        "returning the lend did not trigger the final shrink to zero"
+    );
+}

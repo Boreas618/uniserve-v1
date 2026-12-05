@@ -1684,11 +1684,17 @@ impl Scheduler {
         if drain.shrinking.is_some() {
             return;
         }
-        // While a lending drain still has requests running or lends in flight, let those lends
-        // reach the buffer pool before flushing cached blocks so bulk evictions never queue ahead
-        // of the crossing requests' handoff. Once every lend stands, give_back flushes and
-        // shrinks unused tail units normally while the lends remain open.
-        if drain.lend && (!self.serving.drained() || !self.lending.is_empty()) {
+        // While a lending drain still has requests running, lends in flight, or lent owners not
+        // yet returned by its successor, do not flush cached blocks or give back tail segments:
+        // lent owners still pin blocks across the arena (leaving little tail to reclaim), while
+        // evicting their keys emits spurious `Kept` replies and releasing even one segment runs
+        // `Request::Retain` across every rank on the Storage Server's single main thread, stalling
+        // the successor's in-flight `Import` completions. Once every lend returns
+        // (`Completion::Returned`), `respond_to_drain` flushes and shrinks the entire arena to
+        // zero in one pass.
+        if drain.lend
+            && (!self.serving.drained() || !self.lending.is_empty() || !drain.lent.is_empty())
+        {
             return;
         }
         self.flush();
