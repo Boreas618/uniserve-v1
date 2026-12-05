@@ -1057,3 +1057,480 @@ async fn a_failed_description_refuses_the_change_naming_its_host() {
         "{refused:?}"
     );
 }
+
+/// The launch numbers of the engine of the previous epoch and of the update's target in
+/// [`a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_late`].
+const PREDECESSOR: u64 = 4;
+const SUCCESSOR: u64 = 9;
+
+/// The tokens each request generates before the previous epoch drains, and in all.
+const BEFORE_DRAIN: usize = 3;
+const GENERATED: usize = 8;
+
+/// What the test's engines state they serve: room for every request the test sends at once.
+fn wire_info() -> proto::request::wire::EngineInfo {
+    let info = crate::test_support::engine_info();
+    proto::request::wire::EngineInfo {
+        limits: Some((&info.limits).into()),
+        schedulers: 1,
+        capacity: Some(proto::request::wire::BatchCapacity {
+            max_batch: 8,
+            max_num_batched_tokens: 1024,
+            max_running_requests: 8,
+        }),
+        stats_period_ms: 1000,
+        ..proto::request::wire::EngineInfo::default()
+    }
+}
+
+/// Writes `kind` to an engine's end of its request link.
+fn send(link: &mut service::Connection, kind: proto::request::wire::from_engine::Kind) {
+    link.deliver(&proto::request::wire::FromEngine { kind: Some(kind) })
+        .expect("the engine writes to its request link");
+}
+
+/// Writes request `id`'s `events`, one frame each, as an engine states them.
+fn send_events(
+    link: &mut service::Connection,
+    id: proto::request::RequestId,
+    events: Vec<proto::request::Event>,
+) {
+    for event in events {
+        let (event, _) = event.to_wire(id);
+        send(link, proto::request::wire::from_engine::Kind::Event(event));
+    }
+}
+
+/// The `count` tokens a request generates from position `from` on.
+fn tokens(from: usize, count: usize) -> Vec<proto::request::Event> {
+    (from..from + count)
+        .map(|position| proto::request::Event::TextToken {
+            id: u32::from(b'a') + (position as u32 % 26),
+            logprob: None,
+        })
+        .collect()
+}
+
+/// The scheduling of a request that found nothing cached.
+fn scheduled() -> proto::request::Event {
+    proto::request::Event::Scheduled {
+        queued_at: 1.0,
+        scheduled_at: 2.0,
+        cached_tokens: 0,
+    }
+}
+
+/// The submission `frame` carries, if it carries one. A route the deployment's schedule asks of
+/// the engine is answered with the last slot it offers, as the engine's routing module may; every
+/// other frame needs no answer of the test's engines.
+fn submitted(
+    link: &mut service::Connection,
+    frame: proto::request::wire::ToEngine,
+) -> Option<proto::request::wire::Submit> {
+    use proto::request::wire::{self, engine_command, from_engine, to_engine};
+
+    match frame.kind? {
+        to_engine::Kind::Submit(submit) => Some(submit),
+        to_engine::Kind::Engine(wire::EngineCommand {
+            kind: Some(engine_command::Kind::Route(route)),
+        }) => {
+            let last = u32::try_from(route.slots.len())
+                .ok()
+                .and_then(|slots| slots.checked_sub(1));
+            let routed = wire::Operated {
+                id: route.id,
+                error: String::new(),
+                reports: Some(wire::operated::Reports::Routed(wire::Routed {
+                    prefill_slot: last,
+                    decode_slot: last,
+                })),
+            };
+            send(link, from_engine::Kind::Operated(routed));
+            None
+        }
+        _ => None,
+    }
+}
+
+/// The engine of the previous epoch, at its end of `link`: it accepts each of the `requests`
+/// requests it is given, schedules it and generates [`BEFORE_DRAIN`] tokens, and says so on
+/// `accepted` once it holds them all. When `drain` says it drains it ends each request
+/// migratable, as an engine does at its next step boundary, says on `ended` that those ends are
+/// written, and reads its link on until it closes.
+fn draining_engine(
+    mut link: service::Connection,
+    requests: usize,
+    accepted: std::sync::mpsc::Sender<()>,
+    drain: std::sync::mpsc::Receiver<()>,
+    ended: std::sync::mpsc::Sender<()>,
+) {
+    use proto::request::wire::from_engine;
+
+    let mut held = Vec::new();
+    while held.len() < requests {
+        let Ok(frame) = link.recv_next::<proto::request::wire::ToEngine>() else {
+            return;
+        };
+        let Some(submit) = submitted(&mut link, frame) else {
+            continue;
+        };
+        for request in submit.requests {
+            let id = proto::request::RequestId(request.id);
+            let accepted = proto::request::wire::Accepted {
+                request: id.0,
+                scheduler: 0,
+                engine_request: id.0,
+            };
+            send(&mut link, from_engine::Kind::Accepted(accepted));
+            let mut events = vec![scheduled()];
+            events.extend(tokens(0, BEFORE_DRAIN));
+            send_events(&mut link, id, events);
+            held.push(id);
+        }
+    }
+    let _ = accepted.send(());
+
+    if drain.recv().is_err() {
+        return;
+    }
+    for id in held {
+        let migratable = proto::request::Event::Migratable {
+            cause: proto::request::MigrationCause::Drain,
+            denoised_steps: 0,
+            stored_layout: Vec::new(),
+            lend: None,
+        };
+        send_events(&mut link, id, vec![migratable]);
+    }
+    let _ = ended.send(());
+    while link.recv_next::<proto::request::wire::ToEngine>().is_ok() {}
+}
+
+/// The update's target engine `engine`: dials the request socket `requests` as an engine does,
+/// states that it parked, and once `serving` says it was promoted states that it serves. It runs
+/// each request it is given on to [`GENERATED`] tokens and finishes it.
+fn target_engine(
+    requests: std::path::PathBuf,
+    engine: u64,
+    serving: std::sync::mpsc::Receiver<()>,
+) {
+    use proto::request::wire::{self, from_engine};
+
+    let Ok(mut link) = service::Connection::connect(&service::Endpoint::unix(&requests)) else {
+        return;
+    };
+    link.deliver(&wire::Hello {
+        oldest: proto::ENGINE_INTERFACE.oldest(),
+        newest: proto::ENGINE_INTERFACE.newest(),
+        build: proto::BUILD.to_owned(),
+        engine,
+        interface: proto::process::Interface::Requests as i32,
+    })
+    .expect("the target says hello");
+    if !matches!(
+        link.recv::<wire::Welcome>(Duration::from_secs(60)),
+        Ok(Some(_))
+    ) {
+        return;
+    }
+    let state = |state: wire::EngineState| {
+        from_engine::Kind::State(wire::State {
+            state: state as i32,
+            info: Some(wire_info()),
+            error: String::new(),
+        })
+    };
+    send(&mut link, state(wire::EngineState::Parked));
+
+    // No request reaches the target before it serves, so its two writers never interleave.
+    let mut promoted = link.writer().expect("a write half of the target's link");
+    std::thread::spawn(move || {
+        if serving.recv().is_ok() {
+            send(&mut promoted, state(wire::EngineState::Serving));
+        }
+    });
+
+    while let Ok(frame) = link.recv_next::<wire::ToEngine>() {
+        let Some(submit) = submitted(&mut link, frame) else {
+            continue;
+        };
+        for request in submit.requests {
+            let id = proto::request::RequestId(request.id);
+            let Ok(proto::request::Request::Generation(request)) =
+                proto::request::Request::from_wire(request)
+            else {
+                continue;
+            };
+            send(
+                &mut link,
+                from_engine::Kind::Accepted(wire::Accepted {
+                    request: id.0,
+                    scheduler: 0,
+                    engine_request: id.0,
+                }),
+            );
+            let already = request.generated_token_ids.len();
+            let mut events = vec![scheduled()];
+            events.extend(tokens(
+                already,
+                request.max_und_tokens.saturating_sub(already),
+            ));
+            events.push(proto::request::Event::Finished {
+                reason: proto::request::FinishReason::MaxTokens,
+                stop_reason: None,
+                prompt_tokens: 4,
+                completion_tokens: request.max_und_tokens,
+            });
+            send_events(&mut link, id, events);
+        }
+    }
+}
+
+/// A request of a four-token prompt that generates [`GENERATED`] tokens.
+fn generating() -> proto::request::Request {
+    proto::request::Request::Generation(Box::new(proto::request::GenerationRequest {
+        trace: 0,
+        request_id: Default::default(),
+        prompt_token_ids: vec![1, 2, 3, 4],
+        multimodal_inputs: Default::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: GENERATED,
+        priority: 0,
+        cache: Default::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+    }))
+}
+
+/// An epoch update with no trial commits as soon as the previous epoch reported that it drained,
+/// while the migratable ends of that epoch's requests are still on their way over its TCP request
+/// link (here held in the network). Each of those requests still continues on the target and
+/// finishes whole: none ends with an error because the update ended first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_late() {
+    const REQUESTS: usize = 3;
+    const BUILD: &str = "2.0.0+target";
+
+    let options = Config {
+        served_model_name: Some(crate::test_support::SERVED_MODEL.to_owned()),
+        logging_config: crate::config::LoggingConfig {
+            log_requests: false,
+            log_stats: false,
+            ..crate::config::LoggingConfig::default()
+        },
+        ..Config::default()
+    };
+    let host = crate::config::leader_host(&options);
+
+    // The updater, over the engines' and nodes' fakes at the process interface.
+    let epochs = Arc::new(crate::epoch::Epochs::default());
+    let (mut engines, link) =
+        crate::test_support::Engines::link(testkit::process::Refusals::default());
+    engines.serve(PREDECESSOR);
+    let processes = crate::supervision::processes::Processes::new(
+        Arc::clone(&epochs),
+        "deployment".to_owned(),
+        link,
+        crate::test_support::recorder(),
+    );
+    let updater = Arc::new(crate::updates::Updater::new(Arc::clone(&epochs), processes));
+    let serving = Epoch::of(options.clone()).expect("the configuration resolves");
+    let recorded = epochs.record(
+        1,
+        crate::epoch::EpochRecord {
+            config: serving.engine.clone(),
+            previous: None,
+            status: proto::admin::EpochState::Serving,
+            generation: Some(1),
+        },
+    );
+    updater.adopt_records(Vec::new());
+
+    // The previous epoch's engine, whose request link crosses the network.
+    let (daemon_end, engine_end, network) = crate::test_support::DelayedLink::open();
+    let writer = daemon_end
+        .writer()
+        .expect("a write half of the request link");
+    let predecessor = EngineClient::new(
+        daemon_end,
+        writer,
+        1,
+        crate::engine::client::EngineInfo::try_from(wire_info()).expect("a whole report"),
+        crate::engine::client::EngineState::Serving,
+        Box::new(|_| {}),
+        crate::test_support::unsupervised(PREDECESSOR),
+    )
+    .expect("a client");
+    let (accepted, all_accepted) = std::sync::mpsc::channel();
+    let (drain, drained) = std::sync::mpsc::channel();
+    let (ended, all_ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || draining_engine(engine_end, REQUESTS, accepted, drained, ended));
+
+    let leader = Leader::new_optional(
+        vec![Some(Arc::new(predecessor))],
+        &options,
+        crate::config::ModelKind::Chat,
+        Arc::new(Observer::new(observe_span(&options.update_config))),
+        crate::test_support::recorder(),
+        Arc::clone(&updater),
+        Arc::clone(&epochs),
+    )
+    .expect("a leader");
+
+    let mut streams = Vec::new();
+    for _ in 0..REQUESTS {
+        let (events, _) = leader.submit(generating()).await.expect("submitted");
+        streams.push(events);
+    }
+    tokio::task::block_in_place(|| all_accepted.recv_timeout(Duration::from_secs(60)))
+        .expect("the previous epoch holds every request");
+
+    // The previous epoch drains: its requests' migratable ends are written, and held in the
+    // network, before it reports that it drained.
+    network.hold();
+    drain.send(()).expect("the engine drains");
+    tokio::task::block_in_place(|| all_ended.recv_timeout(Duration::from_secs(60)))
+        .expect("the engine wrote its requests' ends");
+
+    // An epoch update to a target on this host, with no trial.
+    let mut target = serving.clone();
+    target.engine.package = Some(proto::config::Package {
+        directory: "/deployment".to_owned(),
+        digest: "next".to_owned(),
+        kernels: proto::config::Kernels::new(),
+    });
+    let mut launch = proto::config::EngineArgs::new(target.engine.clone());
+    launch.epoch = 2;
+    launch.host = host.clone();
+    launch.engine = SUCCESSOR;
+    launch.predecessor = Some(proto::request::wire::Predecessor {
+        epoch: 1,
+        lent: 0.0,
+    });
+    let mut record = epochs.get(1).expect("the serving record");
+    record.generation = None;
+    let nodes = vec![Node::new(
+        host.clone(),
+        0,
+        PREDECESSOR,
+        PREDECESSOR,
+        vec![proto::process::Scope {
+            group: "model".to_owned(),
+            rank: 0,
+        }],
+        target.engine.layout(),
+        1,
+    )];
+    let switch = EpochSwitch {
+        epoch: 2,
+        record,
+        launches: vec![(launch.clone(), Vec::new())],
+        keeps: proto::admin::PreviousEpoch::Weights,
+        recompute: false,
+        complete: false,
+        share: core::WHOLE,
+        relaunch: false,
+        target_layouts: vec![target.engine.layout()],
+        bystanders: Vec::new(),
+    };
+    let update = Update::epoch(
+        1,
+        target,
+        recorded,
+        "engine".to_owned(),
+        nodes,
+        switch,
+        Duration::ZERO,
+    );
+    updater.apply(update).expect("no update is in flight");
+
+    let directory = tempfile::tempdir().unwrap();
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+    let control = Arc::new(
+        EngineControl::new(
+            &directory.path().join("requests.sock"),
+            supervision.endpoint.to_string(),
+            host.clone(),
+            "deployment".to_owned(),
+        )
+        .unwrap(),
+    );
+    let (promote, promoted) = std::sync::mpsc::channel();
+    let requests = directory.path().join("requests.sock");
+    std::thread::spawn(move || target_engine(requests, SUCCESSOR, promoted));
+
+    let epoch_target = EpochTarget {
+        control,
+        targets: vec![(launch, vec![(host, SUCCESSOR)])],
+        moved: vec![0],
+        config: Box::new(options.clone()),
+        epoch: 2,
+        keep: false,
+        raised_fractions: Vec::new(),
+    };
+    let (registry, first, follower, update_options) = (
+        Arc::clone(&leader.replicas),
+        Arc::clone(&leader.replicas()[0]),
+        Arc::clone(&updater),
+        options.update_config.clone(),
+    );
+    let mut following = tokio::spawn(async move {
+        Box::pin(registry.follow_epoch(&first, &follower, 1, &update_options, epoch_target)).await;
+    });
+
+    // The fakes take the update on: the target parks and is promoted, the previous epoch
+    // reports that it drained, and the update, with no trial, commits.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut promote = Some(promote);
+    loop {
+        tokio::task::block_in_place(|| engines.run(&updater, BUILD));
+        if let Some(promote) = promote.take_if(|_| {
+            updater
+                .phase_of(1)
+                .is_some_and(|phase| phase != Phase::Preparing)
+        }) {
+            let _ = promote.send(());
+        }
+        if let Ok(followed) = tokio::time::timeout(Duration::from_millis(20), &mut following).await
+        {
+            followed.expect("the follower ends");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the update ends");
+    }
+    assert_eq!(
+        updater.phase_of(1),
+        Some(Phase::Committed),
+        "the update committed"
+    );
+
+    // The previous epoch's requests' ends arrive after the update ended.
+    network.release();
+    for mut events in streams {
+        let mut generated = 0;
+        let end = loop {
+            let event = tokio::time::timeout(Duration::from_secs(60), events.recv())
+                .await
+                .expect("the request ends");
+            match event {
+                Some(proto::request::Event::TextToken { .. }) => generated += 1,
+                Some(event) if event.is_terminal() => break event,
+                Some(_) => {}
+                None => panic!("the request ended without a terminal event"),
+            }
+        };
+        assert!(
+            matches!(
+                end,
+                proto::request::Event::Finished {
+                    completion_tokens: GENERATED,
+                    ..
+                }
+            ),
+            "the request finishes whole on the target: {end:?}"
+        );
+        assert_eq!(generated, GENERATED, "every token reaches the request");
+    }
+}
