@@ -145,7 +145,7 @@ LEMMA BeginClaimsR ==
   ASSUME NEW b, NEW w, WorldR(w, b), w.d.active, U(w).phase # "trial", NEW steps, NEW f, FinishOK(f), f.k \in FinishKinds, NEW stopped,
          f.k = "rollback" => /\ EpochOn(w.d) /\ stopped = Leaving(U(w)) /\ Unproven(U(w), stopped) = {}
                             /\ ~Preparing(w.d) /\ U(w).trelaunchDue = {} /\ U(w).back /\ U(w).tdraining
-                            /\ (DOMAIN steps = {} => U(w).tstaying \subseteq b.u.tstaying \cup U(w).texited),
+                            /\ (U(w).tstaying # {} => DOMAIN steps # {}),
          f.k = "prepare" => U(w).phase \in {"preparing", "abandoned"}
   PROVE  WorldR(BeginClaims(w, steps, f, stopped), b)
   \* Every target proven ended is one in `texited`: no target is launched where a serving engine
@@ -154,13 +154,39 @@ LEMMA BeginClaimsR ==
     BY ProvenTargets DEF WorldR, EpochOn, U
   <1>2. Ticket(w) # 0
     BY DEF WorldR, RollD, BaseOK, KindsOK, GensOK, DueOK, PhaseOK, SafeOK, DeadOK, CommitOK, Ticket, U
+  \* Steps go out as claims of the steps as they are kept, on the same hosts: a rollback that
+  \* keeps a target has a claim in flight.
+  <1>3. \A k, s : DOMAIN k = DOMAIN steps =>
+                    WorldR(ClaimAsk(SetCont(w, ClaimsCont(k, 1, FALSE, f, Ticket(w), stopped, {})), s), b)
+    <2> SUFFICES ASSUME NEW k, NEW s, DOMAIN k = DOMAIN steps
+                 PROVE  WorldR(ClaimAsk(SetCont(w, ClaimsCont(k, 1, FALSE, f, Ticket(w), stopped, {})), s), b)
+      OBVIOUS
+    <2> DEFINE c == ClaimsCont(k, 1, FALSE, f, Ticket(w), stopped, {})
+    <2>1. /\ ContOK(c) /\ c.k = "claims" /\ c.finish = f /\ c.ticket = Ticket(w) /\ c.stopped = stopped
+          /\ c.awaiting = {} /\ c.steps = k
+      BY ClaimsContOK DEF ClaimsCont, NoCont
+    <2>2. WorldR(SetCont(w, c), b)
+      <3> HIDE DEF c
+      <3> QED
+        BY <1>1, <1>2, <2>1, SetContR
+    <2> HIDE DEF c
+    <2> QED
+      BY <2>2, ClaimAskR DEF c
+  \* No step: the claims end at once, and a rollback then keeps no target.
+  <1>4. DOMAIN steps = {} => WorldR(ClaimsEnd(w, f, stopped, FALSE, FALSE), b)
+    <2> SUFFICES ASSUME DOMAIN steps = {} PROVE WorldR(ClaimsEnd(w, f, stopped, FALSE, FALSE), b)
+      OBVIOUS
+    <2>1. f.k = "rollback" => U(w).tstaying = {}
+      OBVIOUS
+    <2> QED
+      BY <1>1, <2>1, ClaimsEndR
   <1> QED
-    BY <1>1, <1>2, ClaimAskR, SetContR, ContKinds, ClaimsContOK, ClaimsEndR DEF BeginClaims, BeginWith, ClaimsCont, NoCont
+    BY <1>3, <1>4, IsSeqEmpty DEF BeginClaims, BeginWith
 
 LEMMA StartClaimsR ==
   ASSUME NEW b, NEW w, WorldR(w, b), w.d.active, U(w).phase # "trial", NEW steps, NEW f, FinishOK(f), f.k \in FinishKinds, NEW stopped,
          f.k = "rollback" => EpochOn(w.d) /\ stopped = Leaving(U(w)) /\ ~Preparing(w.d) /\ U(w).trelaunchDue = {}
-                            /\ U(w).back /\ U(w).tdraining /\ (DOMAIN steps = {} => U(w).tstaying \subseteq b.u.tstaying \cup U(w).texited),
+                            /\ U(w).back /\ U(w).tdraining /\ (U(w).tstaying # {} => DOMAIN steps # {}),
          f.k = "prepare" => U(w).phase \in {"preparing", "abandoned"}
   PROVE  WorldR(StartClaims(w, steps, f, stopped), b)
   <1>0. Hazards = {}
@@ -170,7 +196,7 @@ LEMMA StartClaimsR ==
   \* With engines still awaited the claims wait for them, every one of them awaited.
   <1> DEFINE c == ClaimsCont(steps, 1, FALSE, f, 0, stopped, Unproven(U(w), stopped))
   <1>2. /\ ContOK(c) /\ c.k = "claims" /\ c.finish = f /\ c.ticket = 0 /\ c.stopped = stopped
-        /\ c.awaiting = Unproven(U(w), stopped)
+        /\ c.awaiting = Unproven(U(w), stopped) /\ c.steps = steps
     BY ClaimsContOK DEF ClaimsCont, NoCont
   <1>3. WorldR(SetCont(w, c), b)
     <2> HIDE DEF c
@@ -218,11 +244,10 @@ LEMMA ResolveStopsR ==
       \* Claims go with an active update (`BaseOK`) not on trial (`PhaseOK`).
       <3>4. w.d.active /\ U(w).phase # "trial"
         BY <1>b DEF WorldR, RollD, BaseOK, PhaseOK, U
-      \* Claims with no step end at once. A rollback's claims run once its targets drain, so the
-      \* input keeps serving no target it did not keep before: only a relaunch's end keeps one, and
-      \* only while the targets do not drain (`ServeOn`).
-      <3>5. c.finish.k = "rollback" /\ DOMAIN c.steps = {} => U(w).tstaying \subseteq b.u.tstaying \cup U(w).texited
-        PROOF OMITTED
+      \* A rollback's claims that keep a target have a step (`StayOK`), so they do not end as
+      \* they begin: their first claim goes out.
+      <3>5. c.finish.k = "rollback" => (U(w).tstaying # {} => DOMAIN c.steps # {})
+        BY <1>b DEF WorldR, RollD, StayOK, U
       <3> QED
         BY <2>1, <2>3, <3>1, <3>2, <3>3, <3>4, <3>5, BeginClaimsR DEF EpochOn, U
     <2> QED
@@ -583,10 +608,37 @@ LEMMA ProgressRollbackR ==
         BY <2>1, <2>2a, <3>1, <3>2, StopAllR
     <2>3. FinishOK(f) /\ f.k = "rollback"
       BY NoFinishOK DEF FinishOK, FFields, NoFinish
-    \* The claims with a target serving on keep its scopes on every host of the update, so they
-    \* have a step; with none serving on, nothing new serves on in this input.
-    <2>4. DOMAIN steps = {} => U(w2).tstaying \subseteq b.u.tstaying \cup U(w2).texited
-      PROOF OMITTED
+    \* The claims with a target serving on keep its scopes on every host of the update, of which
+    \* there is one at least (`StayOK`: an update that keeps a target has targets), so they have
+    \* a step.
+    <2>4. U(w2).tstaying # {} => DOMAIN steps # {}
+      <3> SUFFICES ASSUME u.tstaying # {} PROVE DOMAIN steps # {}
+        BY <2>2
+      <3> DEFINE hs == Sorted(Hosts(u))
+      <3>1. DOMAIN u.targets # {} /\ IsSeq(u.nodes)
+        BY WorldFactsR DEF WorldR, RollD, StayOK, U
+      <3>2. IsFiniteSet(Hosts(u)) /\ Hosts(u) # {}
+        BY <1>2, <3>1, HostsFinite DEF Hosts, NodeHosts
+      <3>3. IsSeq(hs) /\ Len(hs) \in Nat \ {0}
+        BY <3>2, SortedNonEmpty
+      <3>4. kept = ClaimSteps(hs, u.te, staying, {}, leaving, Cardinality(PreviousEpochs(u)))
+        OBVIOUS
+      <3>5. IsSeq(kept) /\ Len(kept) = Len(hs)
+        <4>1. ClaimSteps(hs, u.te, staying, {}, leaving, Cardinality(PreviousEpochs(u)))
+                = [j \in 1..Len(hs) |-> ClaimSteps(hs, u.te, staying, {}, leaving, Cardinality(PreviousEpochs(u)))[j]]
+          BY DEF ClaimSteps
+        <4> HIDE DEF hs, kept, staying, leaving
+        <4> QED
+          BY <3>3, <3>4, <4>1, IsSeqFn
+      <3>6. IsSeq(RetireSteps(w2, retire))
+        BY <2>2, RetireStepsSeqR
+      <3>7. IsSeq(steps) /\ Len(steps) = Len(RetireSteps(w2, retire)) + Len(kept)
+        <4> HIDE DEF kept, w2, retire
+        <4> QED
+          BY <3>5, <3>6, IsSeqConcat
+      <3> HIDE DEF steps, kept, w2, retire, hs
+      <3> QED
+        BY <3>3, <3>5, <3>6, <3>7, IsSeqLen
     <2>5. TargetsGone(U(w1)) = DOMAIN u.targets /\ U(w1).trelaunchDue = {} => WorldR(StartClaims(w2, steps, f, stopped), b)
       <3> SUFFICES ASSUME TargetsGone(U(w1)) = DOMAIN u.targets, U(w1).trelaunchDue = {}
                    PROVE  WorldR(StartClaims(w2, steps, f, stopped), b)
@@ -1142,6 +1194,9 @@ LEMMA TargetReportR ==
     BY SetUR, StopR DEF UFields, SeqUFields, TrackedU
   <1>8. ~GenOn(w.d) \/ u.form # "epoch"
     BY DEF GenOn, GenForm, U
+  \* A serving report with another generation rolls back without setting `incorrect`.
+  <1>8a. u.form = "epoch" /\ u.phase \in {"switching", "trial"} => WorldR(RollBack(w, j), b)
+    BY <1>8, RollBackR DEF U
   <1>9. u.form = "epoch" /\ u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsOn(w, r), j), b)
     <2>1. {"phase", "form", "program"} \subseteq UFields \ {"incorrect"}
       BY DEF UFields
@@ -1151,7 +1206,7 @@ LEMMA TargetReportR ==
     BY AskR
   <1> HIDE DEF t, v
   <1> QED
-    BY <1>3, <1>5, <1>6, <1>7, <1>9, <1>10, RefuseRoomR, AbandonR DEF TargetReport, t, v
+    BY <1>3, <1>5, <1>6, <1>7, <1>8a, <1>9, <1>10, RefuseRoomR, AbandonR DEF TargetReport, t, v
 
 LEMMA PreviousReportR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW i, NEW r, U(w).form = "epoch"
@@ -1772,7 +1827,8 @@ LEMMA ClaimedR ==
          w.d.cont.k = "none", w.d.active, U(w).phase # "trial",
          c.finish.k = "rollback" => EpochOn(w.d) /\ c.stopped = Leaving(U(w)) /\ Leaving(U(w)) \subseteq U(w).texited
                                     /\ U(w).trelaunchDue = {} /\ U(w).back /\ U(w).tdraining
-                                    /\ U(w).tstaying \subseteq b.u.tstaying \cup U(w).texited,
+                                    /\ U(w).tstaying \subseteq b.u.tstaying \cup U(w).texited
+                                    /\ (U(w).tstaying # {} => DOMAIN c.steps # {}),
          c.finish.k = "prepare" => U(w).phase \in {"preparing", "abandoned"}
   PROVE  WorldR(Claimed(w, c, ok), b)
   <1>1. FinishOK(c.finish) /\ c.finish.k \in FinishKinds
@@ -1789,7 +1845,7 @@ LEMMA ClaimedR ==
       OBVIOUS
     <2> DEFINE c2 == ClaimsCont(c.steps, cursor, err, c.finish, Ticket(w), c.stopped, {})
     <2>1. /\ ContOK(c2) /\ c2.k = "claims" /\ c2.finish = c.finish /\ c2.ticket = Ticket(w)
-          /\ c2.stopped = c.stopped
+          /\ c2.stopped = c.stopped /\ c2.steps = c.steps
       BY <1>1, ClaimsContOK DEF ClaimsCont, NoCont
     <2>2. WorldR(SetCont(w, c2), b)
       <3> HIDE DEF c2
@@ -1817,8 +1873,10 @@ LEMMA ClaimedR ==
   <1> QED
     BY <1>6, <1>7 DEF Claimed, batch, after, cursor, err
 
+(* An end of an effect is an input of its own, so the world it is taken in *)
+(* keeps serving the targets the base keeps.                                *)
 LEMMA ReplyR ==
-  ASSUME NEW b, NEW w, WorldR(w, b), NEW ticket, NEW effect, NEW outcome
+  ASSUME NEW b, NEW w, WorldR(w, b), U(w).tstaying \subseteq b.u.tstaying, NEW ticket, NEW effect, NEW outcome
   PROVE  WorldR(Reply(w, ticket, effect, outcome), b)
   <1> DEFINE c == w.d.cont
              w0 == SetCont(w, NoCont)
@@ -1833,10 +1891,12 @@ LEMMA ReplyR ==
              /\ U(w).trelaunchDue = {} /\ U(w).back /\ U(w).tdraining
         /\ c.k = "claims" /\ c.finish.k = "prepare" => U(w).phase \in {"preparing", "abandoned"}
     BY DEF WorldR, RollD, BaseOK, KindsOK, GensOK, DueOK, PhaseOK, SafeOK, DeadOK, CommitOK, Preparing, U
-  \* A claim answered ends a rollback's claims asked in an earlier input, once its targets
-  \* drained: the input keeps serving no target it did not keep before (`ServeOn`).
-  <1>4a. c.k = "claims" /\ c.ticket # 0 /\ c.finish.k = "rollback" => U(w).tstaying \subseteq b.u.tstaying \cup U(w).texited
-    PROOF OMITTED
+  \* A claim answered may end a rollback's claims: the input, an end of its own, keeps serving no
+  \* target the base did not keep, and claims that keep a target have steps (`StayOK`).
+  <1>4a. c.k = "claims" /\ c.ticket # 0 /\ c.finish.k = "rollback" =>
+           /\ U(w).tstaying \subseteq b.u.tstaying \cup U(w).texited
+           /\ U(w).tstaying # {} => DOMAIN c.steps # {}
+    BY DEF WorldR, RollD, StayOK, U
   <1>5. EpochOn(w0.d) = EpochOn(w.d)
     BY <1>1 DEF EpochOn, U
   \* Claims in flight go with an active update (`BaseOK`) that is not on trial (`PhaseOK`).
@@ -2059,15 +2119,26 @@ LEMMA RelaunchedR ==
                        ELSE x1
       <3>1. /\ WorldR(x1, b)
             /\ U(x1).tstaying = u.tstaying /\ U(x1).tdraining = u.tdraining /\ U(x1).phase = u.phase
-        <4>1. "acked" \in UFields \ {"tstaying", "tdraining", "phase"}
-              /\ "relaunchDue" \in UFields \ {"tstaying", "tdraining", "phase"}
+            /\ U(x1).targets = u.targets
+        <4>1. {"tstaying", "tdraining", "phase", "targets"} \subseteq UFields \ {"acked", "relaunchDue"}
           BY DEF UFields
+        <4>2. /\ U(SetU(w, "relaunchDue", u.relaunchDue \ {i})).targets = u.targets
+              /\ \A g \in UFields \ {"relaunchDue"} : U(SetU(w, "relaunchDue", u.relaunchDue \ {i}))[g] = u[g]
+          BY <3>0, SetUR
+        <4>3. /\ WorldR(x1, b)
+              /\ \A g \in UFields \ {"acked"} : U(x1)[g] = U(SetU(w, "relaunchDue", u.relaunchDue \ {i}))[g]
+          BY <3>a, <3>b, SetUAckedR
         <4> QED
-          BY <3>0, <3>a, <3>b, <4>1, SetUR, SetUAckedR
-      \* The targets kept serving the replica do not drain yet (`ServeOn`) and the update switches
-      \* back: the targets the rollback stops are fewer.
+          BY <4>1, <4>2, <4>3
+      \* The targets kept serving the replica are targets that do not drain yet (`ServeOn`) and the
+      \* update switches back: the targets the rollback stops are fewer.
       <3>2. kept => WorldR(SetU(x1, "tstaying", u.tstaying \cup outcome.beside), b)
-        BY <1>b, <3>1, SetUTstayingR DEF ServeOn
+        <4> SUFFICES ASSUME kept PROVE WorldR(SetU(x1, "tstaying", u.tstaying \cup outcome.beside), b)
+          OBVIOUS
+        <4>1. DOMAIN U(x1).targets # {}
+          BY <3>1 DEF ServeOn
+        <4> QED
+          BY <1>b, <3>1, <4>1, SetUTstayingR DEF ServeOn
       <3>3. WorldR(x2, b)
         BY <3>1, <3>2, SetRecR
       <3> HIDE DEF x1, x2, kept
@@ -2133,9 +2204,12 @@ LEMMA HandleDoneR ==
     <2> QED
       BY <1>1, <2>1, RelaunchedR
   <1> HIDE DEF w0
+  \* The end of a copy, spawn or claim is taken in the base's update.
+  <1>6. WorldR(Reply(w0, t, e, o), b)
+    BY <1>1, ReplyR
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, RecoveryRestartDoneR, RecoveryRoomMadeR, RecoveryPublishedR,
-       RetentionKeptR, RetentionStoppedR, ReplyR, RoomMadeR, ProgramDoneR
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, RecoveryRestartDoneR, RecoveryRoomMadeR, RecoveryPublishedR,
+       RetentionKeptR, RetentionStoppedR, RoomMadeR, ProgramDoneR
     DEF HandleDone, w0, DoneKinds
 
 LEMMA CommitUpdateR ==

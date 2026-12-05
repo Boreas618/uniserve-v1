@@ -2487,15 +2487,25 @@ LEMMA RelaunchedS ==
                   ELSE x1
         IN WorldS(Settle(Progress(x2)))
     <2> DEFINE x1 == SetU(SetU(w, "relaunchDue", u.relaunchDue \ {i}), "acked", u.acked \cup {i})
+               x2 == IF ~u.incorrect /\ ServeOn(u, outcome.beside)
+                     THEN SetRec(SetU(x1, "tstaying", u.tstaying \cup outcome.beside), u.te, "status", "serving")
+                     ELSE x1
     <2>0. {"relaunchDue", "acked", "tstaying"} \subseteq UFields \ (SeqUFields \cup RouteUFields)
       BY DEF UFields, SeqUFields, RouteUFields
     <2>1. WorldS(x1)
       BY <2>0, SetUS
     <2>2. WorldS(SetRec(SetU(x1, "tstaying", u.tstaying \cup outcome.beside), u.te, "status", "serving"))
       BY <2>0, <2>1, SetUS, SetRecS
-    <2> HIDE DEF x1
+    <2>3. WorldS(x2)
+      <3> HIDE DEF x1
+      <3> QED
+        BY <2>1, <2>2
+    <2>4. WorldS(Settle(Progress(x2)))
+      <3> HIDE DEF x1, x2
+      <3> QED
+        BY <2>3, ProgressS, SettleS
     <2> QED
-      BY <2>1, <2>2, ProgressS, SettleS
+      BY <2>4
   <1>t. LET jt == IF u.form = "epoch" THEN FirstIndex(u.targets, LAMBDA t : t.launch = previous) ELSE 0
         IN jt # 0 => WorldS(TargetRelaunched(w, jt, previous, outcome))
     <2> DEFINE PT(t) == t.launch = previous
