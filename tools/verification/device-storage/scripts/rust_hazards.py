@@ -179,9 +179,15 @@ HAZARDS: tuple[Hazard, ...] = (
             mutation(
                 "tensors/puts.rs",
                 """                    let held = match rec.state {
-                        StorageState::Allocated(StorageHolder::Proc(q)) => q == p,""",
+                        StorageState::Allocated(StorageHolder::Proc(q)) => q == p,
+                        _ => false,
+                    };
+                    if !held || rec.owner != d || t.offset > rec.size || t.len > rec.size - t.offset {""",
                 """                    let held = match rec.state {
-                        StorageState::Allocated(StorageHolder::Proc(q)) | StorageState::Allocating(StorageHolder::Proc(q)) => q == p,""",
+                        StorageState::Allocated(StorageHolder::Proc(q)) | StorageState::Allocating(StorageHolder::Proc(q)) => q == p,
+                        _ => false,
+                    };
+                    if !held || rec.owner != d || t.offset > rec.size || t.len > rec.size - t.offset {""",
             ),
         ),
     ),
