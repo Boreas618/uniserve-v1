@@ -123,7 +123,8 @@ pub(crate) fn derive(
         return Ok(outcome);
     }
 
-    let fingerprints = manifest::fingerprints(targets.iter().map(|(key, ..)| *key));
+    let stated = manifest::fingerprints(targets.iter().map(|(key, ..)| *key));
+    let fingerprints = manifest::view(&stated);
     // Reading a manifest's host bytes retains them for the rank's epoch; that retention ends
     // with the derivation.
     let mut manifests = BTreeSet::new();

@@ -79,6 +79,12 @@ pub struct Transfer {
     pub manifest: super::Manifest,
 }
 
+/// A model's tensors, each by the identifier a manifest's fields name it by, with its
+/// fingerprint in hex, as a manifest states them; what [`sources`] selects storages by. It
+/// borrows the reader's own strings: a model of one module an expert states over a million of
+/// them, and a lookup of each field of every retained storage hashes its identifier once.
+pub type Fingerprints<'a> = HashMap<&'a str, &'a str>;
+
 /// The weights the selected `epochs` of `deployment` retain on the host `listing`
 /// lists, for a model whose tensors have the digests `fingerprints` (hex,
 /// by tensor name, as a manifest states them).
@@ -105,7 +111,7 @@ pub fn sources<E>(
     listing: &Listing,
     deployment: &str,
     epochs: Option<&[u64]>,
-    fingerprints: &BTreeMap<String, String>,
+    fingerprints: &Fingerprints<'_>,
     read: impl FnMut(Key) -> Result<Option<String>, E>,
 ) -> Result<Option<Sources>, E> {
     Ok(Retained::read(listing, deployment, epochs, read)?.sources(fingerprints))
@@ -162,7 +168,7 @@ impl Retained {
 
     /// The source epoch of a model whose tensors have the digests `fingerprints`, as
     /// [`sources`] states it; `None` when no manifest names a storage of it.
-    pub fn sources(&self, fingerprints: &BTreeMap<String, String>) -> Option<Sources> {
+    pub fn sources(&self, fingerprints: &Fingerprints<'_>) -> Option<Sources> {
         let ranks = select(&self.held, &self.manifests, fingerprints, None);
         (!ranks.is_empty()).then(|| Sources {
             epoch: Epoch { ranks },
@@ -186,7 +192,7 @@ pub fn peer_sources(
     weights: &RetainedWeights,
     deployment: &str,
     epochs: Option<&[u64]>,
-    fingerprints: &BTreeMap<String, String>,
+    fingerprints: &Fingerprints<'_>,
 ) -> Option<Epoch> {
     let manifests: HashMap<Key, &str> = weights
         .manifests
@@ -266,7 +272,7 @@ pub fn merge_peers<E>(
     target_gpus: &[Gpu],
     weight_peers: &[String],
     (deployment, epochs): (&str, Option<&[u64]>),
-    fingerprints: &BTreeMap<String, String>,
+    fingerprints: &Fingerprints<'_>,
     mut fetch_peer: impl FnMut(&str) -> Result<RetainedWeights, E>,
 ) -> Result<Option<Sources>, E> {
     let mut ranks: Vec<Rank> = Vec::new();
@@ -413,7 +419,7 @@ fn parse<E>(
 fn select(
     held: &Held,
     manifests: &[Read],
-    fingerprints: &BTreeMap<String, String>,
+    fingerprints: &Fingerprints<'_>,
     remote_endpoint: Option<&str>,
 ) -> Vec<Rank> {
     let selected: Vec<Vec<(Gpu, Vec<u8>, Storage)>> = std::thread::scope(|scope| {
@@ -449,7 +455,7 @@ fn select(
 fn select_one(
     held: &Held,
     manifest: &Read,
-    fingerprints: &BTreeMap<String, String>,
+    fingerprints: &Fingerprints<'_>,
     remote_endpoint: Option<&str>,
 ) -> Vec<(Gpu, Vec<u8>, Storage)> {
     let mut selected = Vec::new();
@@ -475,9 +481,9 @@ fn select_one(
         let mut source = storage.storage.clone();
         source.layout.fields.retain(|field| {
             field.tensor.rsplit_once('/').is_some_and(|(tensor, _)| {
-                fingerprints
-                    .get(tensor)
-                    .is_some_and(|wanted| manifest.fingerprints.get(tensor) == Some(wanted))
+                fingerprints.get(tensor).is_some_and(|wanted| {
+                    manifest.fingerprints.get(tensor).map(String::as_str) == Some(*wanted)
+                })
             })
         });
         if source.layout.fields.is_empty() {

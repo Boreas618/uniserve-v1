@@ -22,7 +22,7 @@ use std::time::Instant;
 use anyhow::{Context as _, Result, anyhow, bail};
 use platform::DeviceId;
 use proto::config::{Describing, Description};
-use storage::manifest::weights::Retained;
+use storage::manifest::weights::{Fingerprints, Retained};
 use storage::manifest::{Epoch, Manifest, Rank, Request, Storage};
 
 use crate::memory::manifest;
@@ -36,8 +36,9 @@ use crate::process::ranks::ModelRunner;
 /// The description sits on every placed update's path, so its two halves run at once: the
 /// host's retained weights manifests are read and parsed on a thread of their own
 /// ([`read_retained`]) while the model opens on the meta device and each rank's weights are
-/// planned and laid out, each rank on a thread of its own ([`plan`]). The model's fingerprints
-/// then select the retained storages, and the costs follow.
+/// planned and laid out, each rank on a thread of its own ([`plan`]), and the model's
+/// fingerprints are gathered from the ranks' storages. The fingerprints then select the retained
+/// storages, and the costs follow.
 ///
 /// # Errors
 ///
@@ -46,78 +47,89 @@ use crate::process::ranks::ModelRunner;
 /// costs cannot be computed.
 pub(crate) fn describe(describing: &Describing) -> Result<Description> {
     let began = Instant::now();
-    let (planned, read) = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let reading = scope.spawn(|| read_retained(describing));
-        let planned = plan(describing);
-        let read = reading
+        let (plan, mut phases) = plan(describing)?;
+        // The fingerprints are read from the ranks' storages, whose fields name each tensor by
+        // its fingerprint, so no weight is hashed twice; they borrow the fields' names, over a
+        // million for a checkpoint of one module an expert, while the manifests may still be
+        // read.
+        let fingerprints: Fingerprints = plan
+            .ranks
+            .iter()
+            .flatten()
+            .flat_map(manifest::stated_fingerprints)
+            .collect();
+        phases.ended("fingerprints");
+        let (retained, read_phases) = reading
             .join()
-            .unwrap_or_else(|_| Err(anyhow!("reading the host's retained weights panicked")));
-        (planned, read)
-    });
-    let (plan, mut phases) = planned?;
-    let (retained, read_phases) = read?;
-    phases.ended("joined");
+            .unwrap_or_else(|_| Err(anyhow!("reading the host's retained weights panicked")))?;
+        phases.ended("joined");
 
-    let rows = plan.ranks.len();
-    let unplaced = |devices: Vec<u32>| Description {
-        local: vec![vec![0; devices.len()]; rows],
-        seconds: vec![vec![0.0; devices.len()]; rows],
-        devices,
-    };
-    let sources = retained
-        .as_ref()
-        .and_then(|retained| retained.sources(&plan.fingerprints));
-    phases.ended("sources");
-    let Some(sources) = sources else {
-        tracing::info!("no epoch of this host retains weights the target reads");
+        let rows = plan.ranks.len();
+        let unplaced = |devices: Vec<u32>| Description {
+            local: vec![vec![0; devices.len()]; rows],
+            seconds: vec![vec![0.0; devices.len()]; rows],
+            devices,
+        };
+        let sources = retained
+            .as_ref()
+            .and_then(|retained| retained.sources(&fingerprints));
+        // The ranks' storages move into the request below; the fingerprints that borrow them
+        // end here.
+        drop(fingerprints);
+        phases.ended("sources");
+        let Some(sources) = sources else {
+            tracing::info!("no epoch of this host retains weights the target reads");
+            phases.log(began, &read_phases);
+            release((retained, plan.ranks));
+            return Ok(unplaced(plan.devices));
+        };
+
+        // The GPUs the launch gives the host's ranks, by the identities the Storage Server names
+        // them by.
+        let mut gpus = Vec::with_capacity(plan.devices.len());
+        for ordinal in &plan.devices {
+            let device = DeviceId(i32::try_from(*ordinal).context("a CUDA ordinal past i32")?);
+            let uuid = device
+                .uuid()
+                .with_context(|| format!("reading the identity of {device}"))?;
+            gpus.push(uuid.0);
+        }
+        phases.ended("identities");
+        let request = Request {
+            source: sources.epoch,
+            target: Epoch {
+                ranks: plan
+                    .ranks
+                    .into_iter()
+                    .map(|storages| Rank {
+                        gpu: None,
+                        storages,
+                    })
+                    .collect(),
+            },
+            gpus,
+            links: sources.links,
+            ends: sources.ends,
+            task_ns: sources.task_ns,
+        };
+        let costs = Manifest::costs(&request)
+            .map_err(|error| anyhow!("the costs of placing the target's ranks: {error}"));
+        phases.ended("costs");
+        release((retained, request));
+        let costs = costs?;
         phases.log(began, &read_phases);
-        release((retained, plan.ranks, plan.fingerprints));
-        return Ok(unplaced(plan.devices));
-    };
-
-    // The GPUs the launch gives the host's ranks, by the identities the Storage Server names
-    // them by.
-    let mut gpus = Vec::with_capacity(plan.devices.len());
-    for ordinal in &plan.devices {
-        let device = DeviceId(i32::try_from(*ordinal).context("a CUDA ordinal past i32")?);
-        let uuid = device
-            .uuid()
-            .with_context(|| format!("reading the identity of {device}"))?;
-        gpus.push(uuid.0);
-    }
-    phases.ended("identities");
-    let request = Request {
-        source: sources.epoch,
-        target: Epoch {
-            ranks: plan
-                .ranks
-                .into_iter()
-                .map(|storages| Rank {
-                    gpu: None,
-                    storages,
-                })
-                .collect(),
-        },
-        gpus,
-        links: sources.links,
-        ends: sources.ends,
-        task_ns: sources.task_ns,
-    };
-    let costs = Manifest::costs(&request)
-        .map_err(|error| anyhow!("the costs of placing the target's ranks: {error}"));
-    phases.ended("costs");
-    release((retained, request, plan.fingerprints));
-    let costs = costs?;
-    phases.log(began, &read_phases);
-    tracing::info!(
-        devices = ?plan.devices,
-        local = ?costs.local,
-        "described the target's ranks on this host"
-    );
-    Ok(Description {
-        devices: plan.devices,
-        local: costs.local,
-        seconds: costs.seconds,
+        tracing::info!(
+            devices = ?plan.devices,
+            local = ?costs.local,
+            "described the target's ranks on this host"
+        );
+        Ok(Description {
+            devices: plan.devices,
+            local: costs.local,
+            seconds: costs.seconds,
+        })
     })
 }
 
@@ -137,19 +149,17 @@ fn release<T: Send + 'static>(working: T) {
 }
 
 /// The target's ranks on this host as a description needs them: each rank's GPU in rank order,
-/// each rank's weights as copy-manifest storages, and the fingerprints of every tensor they
-/// hold.
+/// and each rank's weights as copy-manifest storages, whose fields name each tensor by its
+/// fingerprint.
 struct Plan {
     devices: Vec<u32>,
     ranks: Vec<Vec<Storage>>,
-    fingerprints: BTreeMap<String, String>,
 }
 
 /// Opens the target's model on the meta device for each of the host's ranks, as a rank's start
 /// does before it loads (no GPU memory, no share of a quota, no claim), and states each rank's
 /// weights as the copy manifest's storages, the ranks on threads of their own: each rank's load
-/// is planned apart from the others'. The fingerprints are read from the storages' fields,
-/// which name each tensor by its fingerprint, so no weight is hashed twice.
+/// is planned apart from the others'.
 fn plan(describing: &Describing) -> Result<(Plan, Phases)> {
     let launch = &describing.launch;
     let mut phases = Phases::new();
@@ -193,20 +203,7 @@ fn plan(describing: &Describing) -> Result<(Plan, Phases)> {
             .collect::<Result<Vec<_>>>()
     })?;
     phases.ended("ranks");
-    let fingerprints = ranks
-        .iter()
-        .flatten()
-        .flat_map(manifest::stated_fingerprints)
-        .collect();
-    phases.ended("fingerprints");
-    Ok((
-        Plan {
-            devices,
-            ranks,
-            fingerprints,
-        },
-        phases,
-    ))
+    Ok((Plan { devices, ranks }, phases))
 }
 
 /// The weights of `runner`'s rank as a load of them on its device asks for them, each once, as
