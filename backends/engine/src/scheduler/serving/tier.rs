@@ -1,9 +1,10 @@
 //! Host-tier prefix caching: listing, loading, storing, demotion, and tail-copy completion.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use hlse_core::contexts::KeyForm;
-use hlse_core::serving::{Input, Load, Store};
+use hlse_core::serving::{Catalogue, Input, Load, Store};
 use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
@@ -13,16 +14,23 @@ use super::{Loading, StoreEnd};
 
 impl Scheduler {
     /// The pool's listing of the blocks it holds, the answer to the oldest `List` submitted.
+    /// Returns whether waiting arrivals may be admitted now.
     ///
     /// A bound's listing ([`Listing::Shrunk`]) follows a shrink that evicted the cached blocks
     /// past the arena's new end: each group's machine forgets the blocks the listing no longer
     /// holds there ([`Scheduler::forget_unlisted`]), and no arrival is admitted by it.
     ///
+    /// The catalogue's listing ([`Listing::Catalogue`]) is learned by every group's machine with
+    /// no request waiting (`Catalogue`): the blocks another engine published in the regions the
+    /// scheduler shares and those the host tier holds, each as an arrival's listing states it.
+    /// One asked as the scheduler serves again after a hold also has each group forget the
+    /// blocks the pool no longer holds there.
+    ///
     /// An arrival's listing is the machine's: the blocks usable in that list's group, each by the
-    /// identity the scheduler names
-    /// its key by, its context and its key's form (a snapshot of an overwritten class, a tail
-    /// where it holds fewer positions than a block, else by content or by prefix as its context
-    /// is declared). A refusal lists nothing; the request is admitted either way.
+    /// identity the scheduler names its key by, its context and its key's form (a snapshot of an
+    /// overwritten class, a tail where it holds fewer positions than a block, else by content or
+    /// by prefix as its context is declared). A refusal lists nothing; the request is admitted
+    /// either way.
     ///
     /// The listing of a scheduler that serves again after a drain ([`Scheduler::lists_first`])
     /// also corrects what the machine knows: each block of the group the machine knows and the
@@ -37,63 +45,132 @@ impl Scheduler {
                 self.forget_shrunk(completion);
                 return false;
             }
+            Some(Listing::Catalogue { forget, asked }) => {
+                self.catalogued(completion, forget, asked);
+                return false;
+            }
             None => return false,
         };
         let relist = std::mem::take(&mut self.relist);
+        let listing = matches!(completion, Completion::Listing { .. });
+        let group = list.group();
+        let (blocks, tiered, held_keys) = match completion {
+            Completion::Listing { keys } => self.catalogue_of(&keys, group),
+            _ => Default::default(),
+        };
+        if relist && listing {
+            self.forget_unlisted(group as usize, &held_keys);
+        }
+        self.take(list.listed(blocks, tiered));
+        self.perform();
+        relist
+    }
+
+    /// The catalogue's listing ([`Listing::Catalogue`]), asked at `asked`: every group's machine
+    /// learns the blocks the pool holds there and those its host tier can load into it, and
+    /// with `forget` first forgets the blocks it knows that the pool no longer holds there. A
+    /// refusal teaches nothing.
+    fn catalogued(&mut self, completion: Completion, forget: bool, asked: Instant) {
+        let Completion::Listing { keys } = completion else {
+            tracing::warn!(
+                scheduler = self.index,
+                ?completion,
+                "the buffer pool did not list its catalogue: the scheduler's groups know only \
+                 the blocks they publish"
+            );
+            return;
+        };
+
+        let mut learned = 0;
+        for index in 0..self.groups.len() {
+            let Ok(group) = u32::try_from(index) else {
+                break;
+            };
+            let (blocks, tiered, held_keys) = self.catalogue_of(&keys, group);
+            if forget {
+                self.forget_unlisted(index, &held_keys);
+            }
+            learned += blocks.len() + tiered.len();
+            self.take(Catalogue::learned(group, blocks, tiered));
+        }
+        self.perform();
+        tracing::info!(
+            scheduler = self.index,
+            listed = keys.len(),
+            learned,
+            forget,
+            ms = asked.elapsed().as_secs_f64() * 1e3,
+            "the scheduler learned the buffer pool's catalogue"
+        );
+    }
+
+    /// The blocks of the pool's listing `keys` usable in group `group`: the shared blocks its
+    /// device holds, `(identity, digest, context, form)` each, with the keys of every block it
+    /// holds there; and the blocks the host tier holds that it can load, `(digest, context,
+    /// form)` each. A block the host tier holds and the group can load, of a class with a host
+    /// tier, is learned as the tier's whether or not the group's device holds it too: once the
+    /// device copy leaves, the host copy still serves the prefix. A tail is never stored there,
+    /// and a host copy is not offered for storing again.
+    #[allow(clippy::type_complexity)]
+    fn catalogue_of(
+        &mut self,
+        keys: &[(Key, u8, u16, u8, runtime::Groups, runtime::Groups)],
+        group: u32,
+    ) -> (
+        Vec<(usize, hlse_core::key::Key, usize, KeyForm)>,
+        Vec<(hlse_core::key::Key, usize, KeyForm)>,
+        HashSet<Key>,
+    ) {
+        let bit = 1u64.checked_shl(group).unwrap_or(0);
+        let decls = self.serving.contexts().decls().to_vec();
         let mut blocks = Vec::new();
         let mut tiered = Vec::new();
-        let mut held_keys = std::collections::HashSet::new();
-        let listing = matches!(completion, Completion::Listing { .. });
-        if let Completion::Listing { keys } = completion {
-            let bit = 1u64.checked_shl(list.group()).unwrap_or(0);
-            let decls = self.serving.contexts().decls().to_vec();
-            for (key, class, tokens, _, held, hosts) in keys {
-                // A block the host tier holds and the group can load, of a class with a host
-                // tier, is learned as the tier's, whether or not the group's device holds it
-                // too: once the device copy leaves, the host copy still serves the prefix. A
-                // tail is never stored there. A host copy is not offered for storing again.
-                let loadable = hosts & bit != 0
-                    && self.hosted.contains(&class)
-                    && usize::from(tokens) >= self.block_size;
-                if let (true, Some(context)) =
-                    (loadable, self.contexts.iter().position(|of| *of == class))
-                {
-                    let form = if decls.get(context).is_some_and(|decl| decl.by_content) {
-                        KeyForm::Content
-                    } else {
-                        KeyForm::Prefix
-                    };
-                    tiered.push((hlse_core::key::Key(key.0), context, form));
-                    self.offered.insert(key);
-                }
-                if held & bit == 0 {
-                    continue;
-                }
-                held_keys.insert(key);
-                let Some(context) = self.contexts.iter().position(|of| *of == class) else {
-                    continue;
-                };
-                let form = if self.overwritten.contains(&class) {
-                    KeyForm::Snapshot
-                } else if usize::from(tokens) < self.block_size {
-                    KeyForm::Tail
-                } else if decls.get(context).is_some_and(|decl| decl.by_content) {
+        let mut held_keys = HashSet::new();
+        for &(key, class, tokens, _, held, hosts) in keys {
+            let loadable = hosts & bit != 0
+                && self.hosted.contains(&class)
+                && usize::from(tokens) >= self.block_size;
+            if let (true, Some(context)) =
+                (loadable, self.contexts.iter().position(|of| *of == class))
+            {
+                let form = if decls.get(context).is_some_and(|decl| decl.by_content) {
                     KeyForm::Content
                 } else {
                     KeyForm::Prefix
                 };
-                let digest = hlse_core::key::Key(key.0);
-                blocks.push((self.blocks.identity(key, class), digest, context, form));
+                tiered.push((hlse_core::key::Key(key.0), context, form));
+                self.offered.insert(key);
             }
+            if held & bit == 0 {
+                continue;
+            }
+            held_keys.insert(key);
+            let Some(context) = self.contexts.iter().position(|of| *of == class) else {
+                continue;
+            };
+            let form = if self.overwritten.contains(&class) {
+                KeyForm::Snapshot
+            } else if usize::from(tokens) < self.block_size {
+                KeyForm::Tail
+            } else if decls.get(context).is_some_and(|decl| decl.by_content) {
+                KeyForm::Content
+            } else {
+                KeyForm::Prefix
+            };
+            let digest = hlse_core::key::Key(key.0);
+            blocks.push((self.blocks.identity(key, class), digest, context, form));
         }
-        if relist && listing {
-            self.forget_unlisted(list.group() as usize, &held_keys);
-        }
-        let first = !self.listed_once || relist;
-        self.listed_once = true;
-        self.take(list.listed(blocks, tiered));
-        self.perform();
-        first
+        (blocks, tiered, held_keys)
+    }
+
+    /// Asks the pool for its catalogue ([`Listing::Catalogue`]); with `forget`, its answer also
+    /// has each group forget the blocks the pool no longer holds there.
+    pub(in crate::scheduler) fn list_catalogue(&mut self, forget: bool) {
+        self.pair.submit(runtime::Request::List);
+        self.listing.push_back(Listing::Catalogue {
+            forget,
+            asked: Instant::now(),
+        });
     }
 
     /// A bound's listing ([`Listing::Shrunk`]): every group forgets the blocks the listing no
@@ -168,11 +245,11 @@ impl Scheduler {
         }
     }
 
-    /// Whether an arrival asks the pool for its catalogue before any other does: with a host
-    /// tier, which outlives the engines, until the scheduler first learned the catalogue; and
-    /// after a drain, until the scheduler learned the catalogue again.
+    /// Whether an arrival asks the pool for its catalogue before any other does: after a drain,
+    /// until the scheduler learned the catalogue again. A scheduler learns it before its first
+    /// arrival ([`Scheduler::learn_catalogue`]), so no other arrival waits for a listing.
     pub(super) fn lists_first(&self) -> bool {
-        self.relist || (!self.hosted.is_empty() && !self.listed_once)
+        self.relist
     }
 
     /// `Load`: the host tier's blocks a waiting request's start reaches are copied into its

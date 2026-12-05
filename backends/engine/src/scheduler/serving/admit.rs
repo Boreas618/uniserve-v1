@@ -312,9 +312,9 @@ impl Scheduler {
     /// below its slots, and encoding images for a request with images. A request whose prompt no
     /// group serving it can ever hold ends rejected ([`Scheduler::exceeds_capacity`]).
     fn enter(&mut self, id: RequestId, named: Option<usize>) -> Entering {
-        // With a host tier, the first arrival asks the pool for its catalogue
-        // (`Arrival::continues`); the others wait for that answer, so that each finds what an
-        // engine before this one left on the host.
+        // After a drain, the first arrival asks the pool for its catalogue
+        // (`Arrival::continues`); the others wait for that answer, so that none maps a block
+        // another session evicted while this scheduler did not serve.
         if self.lists_first() && !self.listing.is_empty() {
             return Entering::Waits;
         }
@@ -389,9 +389,8 @@ impl Scheduler {
             // caches no prefixes, publishes nothing it commits.
             no_write: !entry.writes,
             // A migrated request's prompt holds what another engine generated: its blocks
-            // are in the pool, published through that engine's catalogue.
-            // Until the scheduler first learned the pool's catalogue, a request's blocks may
-            // lie on the host tier from an engine before this one, which it outlives.
+            // are in the pool, published through that engine's catalogue after this scheduler
+            // learned it (`Scheduler::learn_catalogue`).
             continues: !input.generated_token_ids.is_empty() || self.lists_first(),
             // P/D: a request whose prompt a prefill replica computed imports the positions
             // its lend holds.

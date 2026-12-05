@@ -162,6 +162,66 @@ fn a_continuation_learns_the_pools_blocks_and_clones_its_predecessors_tail() {
     assert_eq!(view.map(|v| v.computed), Some(9));
 }
 
+/// The full blocks an engine published for `prompt`, each with its digest and form, in block
+/// order: its machine computes the prompt in one step and commits it.
+fn published_blocks(prompt: &[Token]) -> Vec<(Key, KeyForm)> {
+    let mut first = serving(2);
+    let out = arrive(&mut first, 7, prompt, 8);
+    let _ = answer_next(&mut first, out, prompt.len() as u32);
+    let out = decide(&mut first, &[(7, prompt.len() as u32)]);
+    let mut out = place(&mut first, out);
+    let launch = launches(&mut out).pop_front().expect("the prompt launches");
+    let out = finish(&mut first, launch, &[&[10]]);
+    out.iter()
+        .filter_map(|output| match output {
+            Output::Publish(publish) => Some(publish.blocks()),
+            _ => None,
+        })
+        .flatten()
+        .map(|(_, _, key)| (key.digest, key.form))
+        .collect()
+}
+
+/// A request that continues no record maps the blocks another engine published once its
+/// group's catalogue learned them with no request waiting (a scheduler that starts beside a
+/// predecessor of the same layout), at the deepest prefix they reach and without asking the pool
+/// for a listing; a machine whose catalogue never learned them computes the whole prompt.
+#[test]
+fn a_fresh_request_maps_the_blocks_its_catalogue_learned_from_another_engine() {
+    let prompt: Vec<Token> = (1..=9).collect();
+    let keys = published_blocks(&prompt);
+    assert_eq!(keys.len(), 2, "two full blocks of the nine positions");
+
+    let mut unaware = serving(2);
+    let out = arrive(&mut unaware, 8, &prompt, 8);
+    let computed = out.iter().find_map(|o| match o {
+        Output::Next(next) => Some(next.view().computed),
+        _ => None,
+    });
+    assert_eq!(computed, Some(0));
+
+    let mut next = serving(2);
+    let blocks = keys
+        .iter()
+        .enumerate()
+        .map(|(id, (digest, form))| (id, *digest, 0, *form))
+        .collect();
+    next.take(Catalogue::learned(0, blocks, Vec::new()));
+    assert!(settled(&mut next).is_empty(), "learning asks and tells nothing");
+
+    let out = arrive(&mut next, 8, &prompt, 8);
+    assert!(!contains(&out, |o| matches!(o, Output::List(_))));
+    let map = out
+        .iter()
+        .find_map(|o| match o {
+            Output::Map(map) => Some(map),
+            _ => None,
+        })
+        .expect("the request maps the learned blocks");
+    assert_eq!(map.prefix(), 8);
+    assert_eq!(map.blocks(), &vec![(0, 0, keys[0].0), (0, 1, keys[1].0)]);
+}
+
 /// A continuation whose blocks another engine published and its pool's host tier holds, its
 /// group holding none: once the pool listed them as the tier's, the request waits for their
 /// load ([`Load`]), naming the cell each maps, and is admitted mapping them once loaded.
