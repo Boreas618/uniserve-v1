@@ -354,7 +354,6 @@ mod tests {
 
         let serving = proto::request::wire::State {
             state: proto::request::wire::EngineState::Serving as i32,
-            held: false,
             info: None,
             error: String::new(),
         };

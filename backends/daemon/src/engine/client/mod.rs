@@ -35,7 +35,6 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::{ENGINE_GROUP, ProcessSocket};
 use crate::observation::{Cursor, Store};
 
-
 pub use super::protocol::*;
 
 /// The seeds of the state the requests migrating out of epoch `epoch` continue with,
@@ -100,11 +99,6 @@ struct Shared {
     /// Notified whenever the last request in flight ends ([`EngineClient::drained`]).
     drained: tokio::sync::Notify,
     state: watch::Sender<EngineState>,
-    /// Whether the engine serves with its schedulers held, as its last announced state said
-    /// (`wire::State::held`): an epoch update's target from its promotion until it settled its
-    /// memory and admits, whatever version the link agreed on. False for every other state, and
-    /// for an engine of a build that knows no hold, which states none.
-    held: watch::Sender<bool>,
     next_id: AtomicU64,
     /// The engine commands awaiting their response, by identity.
     responses: Mutex<HashMap<u64, Responder>>,
@@ -326,7 +320,6 @@ impl EngineClient {
             requests: Mutex::default(),
             drained: tokio::sync::Notify::new(),
             state,
-            held: watch::channel(false).0,
             next_id: AtomicU64::new(1),
             responses: Mutex::default(),
             epoch,
@@ -488,13 +481,6 @@ impl EngineClient {
     /// The engine's state, observed as it changes.
     pub fn states(&self) -> watch::Receiver<EngineState> {
         self.shared.state.subscribe()
-    }
-
-    /// Whether the engine serves with its schedulers held, observed as it changes: an epoch
-    /// update's target from its promotion until it settled its memory, when it admits. An
-    /// update's trial waits for every target to admit before it commits.
-    pub fn held(&self) -> watch::Receiver<bool> {
-        self.shared.held.subscribe()
     }
 
     /// Whether the engine's end is proven, observed as it changes: `None` while its link is read,
@@ -1379,17 +1365,11 @@ fn apply_announced_state(shared: &Shared, state: wire::State) -> Result<(), Stri
             ));
         }
     };
-    let held = announced == EngineState::Serving && state.held;
     shared.state.send_if_modified(|current| {
         let changes = *current != announced;
         if changes {
             *current = announced;
         }
-        changes
-    });
-    shared.held.send_if_modified(|current| {
-        let changes = *current != held;
-        *current = held;
         changes
     });
     Ok(())
@@ -1770,7 +1750,6 @@ impl Drop for EventStream {
         self.cancel();
     }
 }
-
 
 #[cfg(test)]
 mod tests;

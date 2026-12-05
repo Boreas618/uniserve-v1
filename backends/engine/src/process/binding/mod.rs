@@ -1952,9 +1952,6 @@ impl WeightBinding {
             Op::DeviceRooms { groups, region } => {
                 service::msgpack::encode(&self.device_rooms(&groups, region)?)
             }
-            Op::PredecessorGpus { epoch } => {
-                service::msgpack::encode(&self.predecessor_gpus_here(epoch)?)
-            }
             Op::WarmRooms { regions } => service::msgpack::encode(&self.warm_rooms_here(&regions)?),
             Op::LoweredLimits { fractions } => {
                 service::msgpack::encode(&self.lowered_here(&fractions)?)

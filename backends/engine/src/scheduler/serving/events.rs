@@ -176,6 +176,16 @@ impl Scheduler {
             return Vec::new();
         };
         let tokens = std::mem::take(&mut entry.unsent);
+        // The first tokens a lent request's continuation commits here end the handoff: an epoch
+        // switch's timeline reads it as the target's first step of the request.
+        if entry.sent == 0 && !tokens.is_empty() && entry.input.lend.is_some() {
+            tracing::info!(
+                request = id.0,
+                tokens = tokens.len(),
+                realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
+                "a lent request's continuation sent its first tokens"
+            );
+        }
         let count = entry.input.sampling.n_logprobs;
         let scored = entry.input.sampling.generated_logprobs_requested();
         let mut events = Vec::with_capacity(tokens.len());

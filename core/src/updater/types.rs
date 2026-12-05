@@ -210,7 +210,6 @@ pub struct EpochPlan {
     pub launches: Vec<TargetLaunch>,
     pub keeps: KeepPrevious,
     pub recompute: bool,
-    pub drain_ms: u64,
     /// The thousandths of new requests the targets take while the previous epoch serves the
     /// rest beside them ([`WHOLE`]: every one, the previous epoch draining once every target
     /// serves). Below [`WHOLE`] the previous epoch serves on into the trial and drains once the
@@ -372,13 +371,16 @@ pub enum EngineCommand {
         recompute: bool,
         grow: bool,
     },
+    /// The engine stops at its next step boundary: it admits nothing more, and the requests it
+    /// runs end as migratable once their steps in flight landed, or, with `complete`, run to
+    /// their end.
     Drain {
         epoch: u64,
-        deadline_ms: u64,
         shrink: bool,
-        /// The replica that serves next shares no regions with this one and the update keeps
-        /// the state of the requests in flight (no `recompute`): a request still running at the
-        /// deadline lends its pages for its continuation to import instead of being evicted.
+        /// The update keeps the state of the requests in flight (no `recompute`): a running
+        /// request is not evicted but lends its committed positions, which its continuation
+        /// finds by key where the replica that serves next shares the regions and imports past
+        /// that where it does not.
         lend: bool,
         complete: bool,
     },
@@ -665,13 +667,12 @@ pub enum Input {
         hosts: Vec<String>,
     },
     /// The step options of the epoch update in flight change: what the previous epoch keeps,
-    /// how migrated requests continue, the drain's deadline, and the thousandths of new requests
+    /// how migrated requests continue, and the thousandths of new requests
     /// the targets take, which change until the previous epoch drains ([`EpochPlan::share`]).
     /// Any other update, and one that turned back or ended, is left as it is.
     Steer {
         keeps: KeepPrevious,
         recompute: bool,
-        drain_ms: u64,
         share: u32,
         now_ns: u64,
     },
@@ -703,7 +704,6 @@ pub struct UpdateSnapshot {
     pub kept: Option<KeepPrevious>,
     pub host_refused: Vec<String>,
     pub moved_bytes: u64,
-    pub drain_ms: u64,
     pub build: Option<String>,
     /// The engines the update could not return to serving, by launch, each with why: their
     /// replicas serve nothing. A recovery names the replicas whose start failed, by ordinal.

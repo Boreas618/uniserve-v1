@@ -107,9 +107,6 @@ enum Completed {
     Shadowed(Result<()>),
     Suspended(std::result::Result<(), crate::worker::Error>),
     Opened(Result<()>),
-    /// An epoch update's target, which serves from its promotion with its schedulers held,
-    /// settled its memory once its predecessor exited and admits (`epoch::settle`).
-    Settled(Result<()>),
     LoadModules {
         generation: u64,
         job: Box<dyn FnOnce() -> Result<()> + Send>,
@@ -625,7 +622,6 @@ pub fn run(launch: EngineArgs) -> Result<()> {
                 state: wire::EngineState::Failed as i32,
                 info: None,
                 error: format!("{error:#}"),
-                held: false,
             };
             let _ = daemon::send(&mut requests, from_engine::Kind::State(failed), None);
             return Err(error);
@@ -1147,9 +1143,12 @@ pub(crate) struct MainProcess {
     /// start, while it is parked, or during a drain; applied once a promotion makes the engine
     /// serve.
     grow: bool,
-    /// The lend an epoch update's target kept past its admission (`epoch::Lend`), which a grow
+    /// The lend an epoch update's target holds from its start (`epoch::Lend`), which a grow
     /// returns once its predecessor's storage is retired; the operations thread clears it then.
     lend: Arc<std::sync::Mutex<Option<epoch::Lend>>>,
+    /// When the last promotion opened admission (`open_admission`), until the opening ended:
+    /// the start of the admission pause `opened` states.
+    promoted: Option<Instant>,
     operations: Sender<Job>,
     /// Persistent worker thread pool for high-frequency `HandleBytes` and `FormatEvents` RPCs,
     /// avoiding per-RPC OS thread creation and stack mmap/munmap overhead.
@@ -1342,6 +1341,7 @@ impl MainProcess {
             warmed: false,
             grow: false,
             lend: Arc::new(std::sync::Mutex::new(None)),
+            promoted: None,
             operations,
             work_pool,
             admin_pool,
@@ -2489,7 +2489,6 @@ impl MainProcess {
                 );
             }
             Completed::Opened(opened) => self.opened(opened),
-            Completed::Settled(settled) => self.settled(settled),
             Completed::LoadModules {
                 generation,
                 job,
@@ -2857,7 +2856,6 @@ impl MainProcess {
     /// its orderly close after a failure, handing the engine to the caller as it is, since a
     /// device or a collective may hold every rank ([`Failed`]).
     fn end(mut self, ending: Result<()>) -> std::result::Result<(), Failed> {
-        self.abandon_settle();
         // The shadow sandbox ends with the engine, whatever way it ends, and before the engine
         // reports `Stopped`, after which its daemon ends the engine's session by signal: closed
         // explicitly, as a starting sandbox's thread still holds the handle, the sandbox is
@@ -2921,7 +2919,6 @@ impl MainProcess {
             state: wire::EngineState::Draining as i32,
             info: None,
             error: String::new(),
-            held: false,
         }));
         let Some(engine) = self.engine.as_ref() else {
             return;
@@ -2952,7 +2949,7 @@ impl MainProcess {
 
     /// The start ended: the engine is installed, and parks or opens admission.
     fn started(&mut self, started: Result<Engine>) {
-        let engine = match started {
+        let mut engine = match started {
             Ok(engine) => engine,
             Err(error) => {
                 let reason = format!("{error:#}");
@@ -2970,6 +2967,9 @@ impl MainProcess {
             });
             worker.on_fault(&faulted);
         }
+        // The lend an epoch update's target settled under is the main process's from here on: a
+        // grow returns it once the commit retired the predecessor's storage.
+        *lock(&self.lend) = engine.lend.take();
         self.engine = Some(engine);
         // The start formed every communicator of the epoch, those the packages open included.
         state_shared_memory();
@@ -3045,7 +3045,10 @@ impl MainProcess {
 
     /// Opens admission: the graph storage restored, what serving holds reserved, the regions
     /// resized to what the epoch states of them and every scheduler resumed on the operations
-    /// thread; then the warm-up on the first opening, and `Serving`.
+    /// thread; then the warm-up on the first opening, and `Serving`. Every start settled its
+    /// memory before it parked (`epoch::settle_warm`), an epoch update's target beside its
+    /// serving predecessor, so nothing here waits for another epoch: the time from the promotion
+    /// to the admission is the opening's alone, which `opened` states.
     fn open_admission(&mut self) {
         let Some(engine) = self.engine.as_ref() else {
             return;
@@ -3053,67 +3056,11 @@ impl MainProcess {
         let schedulers = engine.inboxes();
         let head = engine.head.clone();
         let binding = Arc::clone(&engine.binding);
-        let Some(settle) = engine.settle.clone() else {
-            self.serial(Box::new(move || {
-                let opened = epoch::promote(&schedulers, head.as_deref(), &binding, None);
-                Completed::Opened(opened)
-            }));
-            return;
-        };
-
-        // An epoch update's target serves from its promotion with its schedulers held: the update
-        // drains and stops its predecessor only once every target serves. The operations thread
-        // waits for that exit and settles the target's memory (`epoch::settle`); every job queued
-        // after it, a grow among them, runs once the target settled. The requests routed to the
-        // target meanwhile wait in its schedulers, and those a draining predecessor lent import
-        // into the segments the target created at its start.
-        epoch::hold(&schedulers);
+        self.promoted = Some(Instant::now());
         self.serial(Box::new(move || {
-            let settled = epoch::promote(
-                &schedulers,
-                head.as_deref(),
-                &binding,
-                Some(settle.as_ref()),
-            );
-            Completed::Settled(settled)
+            let opened = epoch::promote(&schedulers, head.as_deref(), &binding);
+            Completed::Opened(opened)
         }));
-        self.opened(Ok(()));
-    }
-
-    /// The settle of an epoch update's target ended ([`Self::open_admission`]): the target admits,
-    /// or fails with the reason it could not settle.
-    fn settled(&mut self, settled: Result<()>) {
-        let Some(engine) = self.engine.as_mut() else {
-            return;
-        };
-        let settle = engine.settle.take();
-        if let Err(error) = settled {
-            let reason = format!("settling the target's memory: {error:#}");
-            return self.fail(
-                reason.clone(),
-                lifecycle::fault(proto::process::FaultKind::Promote, reason, None),
-            );
-        }
-        *lock(&self.lend) = settle.and_then(|settle| settle.kept_lend());
-        if matches!(self.lifecycle, Lifecycle::Serving) {
-            // The target admits: it states that it serves without its hold, which the update's
-            // trial waits for before it commits.
-            self.announce(false);
-            // A standby's sandbox is no target's: the target's shadow starts once it settled.
-            self.spawn_shadow();
-        }
-    }
-
-    /// Ends the wait of a target that has not settled for its predecessor's exit: it drains or
-    /// ends first, and settles nothing.
-    fn abandon_settle(&self) {
-        if let Some(settle) = self
-            .engine
-            .as_ref()
-            .and_then(|engine| engine.settle.as_ref())
-        {
-            settle.abandon();
-        }
     }
 
     fn opened(&mut self, opened: Result<()>) {
@@ -3137,6 +3084,17 @@ impl MainProcess {
         state_shared_memory();
         self.lifecycle = Lifecycle::Serving;
         self.announce(true);
+        // The admission pause: from the promotion to the first admission, the opening alone, as
+        // every start settled its memory before it parked.
+        if let Some(promoted) = self.promoted.take() {
+            tracing::info!(
+                engine = self.launch.engine,
+                epoch = self.launch.epoch,
+                admission_pause_ms = promoted.elapsed().as_secs_f64() * 1e3,
+                realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
+                "the engine admits from its promotion"
+            );
+        }
         self.report(lifecycle::serving(self.launch.engine, self.generation));
         // An epoch update ends for this engine once it serves; its predecessor's release follows
         // on the daemon's side, which the next update's line counts.
@@ -3146,14 +3104,8 @@ impl MainProcess {
 
         // A standby that parked without its device memory starts its sandbox now, beside the
         // requests it serves: its baseline suite waits until no request runs or waits, or
-        // until an update needs it. A target that has not settled starts it once it settled.
-        if self
-            .engine
-            .as_ref()
-            .is_none_or(|engine| engine.settle.is_none())
-        {
-            self.spawn_shadow();
-        }
+        // until an update needs it.
+        self.spawn_shadow();
     }
 
     /// Starts the resident shadow sandbox, where every later generation update is verified
@@ -4289,9 +4241,6 @@ impl MainProcess {
             Ok(false) => return,
             Err(report) => return self.report(report),
         }
-        // A target drained before its predecessor exited (a rollback) settles nothing: its
-        // drain runs on the operations thread once the wait ended.
-        self.abandon_settle();
         if let Some(generation) = lifecycle::discarded_by_drain(&mut self.update) {
             self.discard(generation);
             let reason =
@@ -4306,11 +4255,19 @@ impl MainProcess {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
-        // A complete drain has no deadline: its requests continue nowhere else.
-        let deadline =
-            (!drain.complete).then(|| Instant::now() + Duration::from_millis(drain.deadline_ms));
+        // The drain stops the requests at the next step boundary; a complete drain has no
+        // deadline, its requests continuing nowhere else.
+        let deadline = (!drain.complete).then(Instant::now);
         // A complete drain lends nothing: its requests continue nowhere else.
         let lend = drain.lend && !drain.complete;
+        tracing::info!(
+            epoch = drain.epoch,
+            lend,
+            shrink = drain.shrink,
+            complete = drain.complete,
+            realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
+            "the engine drains at its next step boundary"
+        );
         let schedulers = engine.inboxes();
         let (epoch, shrink) = (drain.epoch, drain.shrink);
         self.serial(Box::new(move || {
@@ -4398,7 +4355,17 @@ impl MainProcess {
             let kept = lock(&lend).clone();
             if let Some(kept) = kept {
                 match epoch::return_lend(&schedulers, &head, &binding, &kept, wait) {
-                    Ok(true) => *lock(&lend) = None,
+                    Ok(true) => {
+                        *lock(&lend) = None;
+                        // The predecessor's storage is retired: it publishes nothing more into
+                        // the regions the target shared with it, so each scheduler learns the
+                        // pool's catalogue again (the blocks it committed while it drained, less
+                        // those it evicted), no request waiting for the listing. A scheduler
+                        // that stopped reports its own failure.
+                        for scheduler in &schedulers {
+                            let _ = scheduler.send(crate::scheduler::Message::Relist);
+                        }
+                    }
                     Ok(false) => {}
                     Err(error) => tracing::warn!(
                         error = %format!("{error:#}"),

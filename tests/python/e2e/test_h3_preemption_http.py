@@ -15,8 +15,7 @@ deployment's buffer pool under the trajectory's key, and later restores it
 - by an epoch change whose denoising computes the same (a change of the
   room of the main process's media pool, ``worker_config.host_queue_depth``,
   which starts a new epoch, applied with ``hlse serve`` run again): the
-  switch promotes the target and drains the serving engine with the deadline of
-  zero its package states (``update_config.drain_s``), which ends the
+  switch promotes the target and drains the serving engine, which ends the
   request in flight at its next step boundary with its trajectory saved; the
   daemon resubmits it to the target, which restores it and continues.
   A FastH3 request denoises in seconds while a
@@ -98,11 +97,11 @@ SECONDS = 4.0
 FRAMES = 107
 SEED = 4242
 
-# How every deployment of the module changes: a drain of no deadline, at
-# which the serving engine ends its running request as migratable at the
-# request's next denoising step boundary, and a short trial, after which a
-# change commits by itself once the case read what it observes.
-UPDATES = {"update_config": {"drain_s": 0.0, "trial": "5s"}}
+# How every deployment of the module changes: a short trial, after which a
+# change commits by itself once the case read what it observes. The switch's
+# drain ends the running request as migratable at the request's next
+# denoising step boundary.
+UPDATES = {"update_config": {"trial": "5s"}}
 
 # The model group's queue depth, which bounds a request's denoising steps in
 # flight (module documentation).

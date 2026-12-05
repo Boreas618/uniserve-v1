@@ -1423,6 +1423,7 @@ impl Scheduler {
                             blocks,
                             waited_ms,
                             elapsed_ms,
+                            realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
                             "a handoff's import landed"
                         );
                         self.count_import(Some(blocks));

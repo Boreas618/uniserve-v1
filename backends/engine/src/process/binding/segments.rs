@@ -526,52 +526,6 @@ impl WeightBinding {
         Ok(fitting)
     }
 
-    /// The GPUs of this process's ranks and every peer's on which processes of epoch `epoch` still
-    /// hold their own reservations (`Item::Process`, `Item::GraphPool`): an epoch update's
-    /// predecessor that has not exited there. The Storage Server ends a process's reservations
-    /// once the process exited and no GPU lists it any more, so an empty answer means every
-    /// predecessor process left the target's GPUs and its graphs' executables with it
-    /// (`crate::process::epoch::settle`).
-    ///
-    /// # Errors
-    ///
-    /// When a rank's quota cannot be read, here or on a peer's host.
-    pub(crate) fn predecessor_gpus(&self, epoch: u64) -> Result<Vec<[u8; 16]>> {
-        let responses = self.ask_peers(None, || DataOperation::PredecessorGpus { epoch })?;
-        let here = self.predecessor_gpus_here(epoch);
-        let peers = collect_replies(responses, |reply| match reply {
-            OperatedReply::Gpus(gpus) => Ok(gpus),
-            other => Err(other),
-        });
-        let (mut gpus, peers) = both(here, peers)?;
-        gpus.extend(peers.into_iter().flatten());
-        Ok(gpus)
-    }
-
-    /// [`Self::predecessor_gpus`] of this process's ranks, each GPU once.
-    ///
-    /// # Errors
-    ///
-    /// When a rank's quota or device cannot be read.
-    pub(super) fn predecessor_gpus_here(&self, epoch: u64) -> Result<Vec<[u8; 16]>> {
-        let mut devices: BTreeMap<DeviceId, Arc<StorageClient>> = BTreeMap::new();
-        for rank in &self.ranks {
-            let rank = lock(rank);
-            devices
-                .entry(rank.device)
-                .or_insert_with(|| Arc::clone(&rank.client));
-        }
-
-        let mut gpus = Vec::new();
-        for (device, client) in devices {
-            let (quota, _) = client.usage(device)?;
-            if division::held_by_processes_of(&quota, epoch) > 0 {
-                gpus.push(device.uuid()?.0);
-            }
-        }
-        Ok(gpus)
-    }
-
     /// Whether epoch `epoch` still takes part in any reservation of the quota of a GPU of this
     /// process's ranks (`division::held_by`): until the claim that retires it, the KV segments it
     /// shares with its successor count in the quota however few of them the successor maps. The

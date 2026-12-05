@@ -793,7 +793,6 @@ fn apply_spec(v: &JVal) -> UpdateSpec {
             launches: v.get("launches").as_arr().iter().map(parse_launch).collect(),
             keeps: parse_keeps(v.get("keeps").as_str()),
             recompute: v.get("recompute").as_bool(),
-            drain_ms: 1000,
             complete: v.get("complete").as_bool(),
             // A plan that states no share gives the targets every new request.
             share: v.try_get("share").map_or(WHOLE, |share| share.as_u64() as u32),
@@ -912,7 +911,6 @@ fn input_of(v: &JVal, backend: &mut Backend, number: u64, now: u64, ctx: &str) -
         "steer" => Input::Steer {
             keeps: parse_keeps(v.get("keeps").as_str()),
             recompute: v.get("recompute").as_bool(),
-            drain_ms: 1000,
             share: v.get("share").as_u64() as u32,
             now_ns: now,
         },

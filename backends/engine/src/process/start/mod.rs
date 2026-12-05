@@ -27,9 +27,9 @@
 //!    rest back, every rank reserves its warm process in its GPU's quota, and each region then
 //!    creates what its quota holds, which the head grants; a stated arena
 //!    (`kv_cache_config.arena_bytes`) is refused by name when it does not fit beside the warm
-//!    processes. An epoch update's target settles so only at its promotion, once its predecessor
-//!    exited (`crate::process::epoch::settle`), having loaded and warmed beside the serving epoch
-//!    in the memory the update lent the quota;
+//!    processes. An epoch update's target settles so beside the serving epoch, in the memory the
+//!    update lent the quota, before it reports `Parked`, so its promotion admits at once
+//!    (`crate::process::epoch::settle_warm`);
 //! 6. the schedulers are built over the workers, sizing no region: each region keeps the units
 //!    the buffer pool holds for it until the engine is promoted
 //!    ([`crate::process::epoch::promote`]), when its scheduler grows the KV regions into the
@@ -76,7 +76,7 @@ use storage::runtime::{GroupId, Open, Opened, Segments};
 
 use super::ranks::{
     Backing, FIRST_GENERATION, Keys, LoadedRank, Meeting, ModelRunner, Place, Placing, Resolved,
-    beside, bind, capacities, group_numbers, layout, load_ranks, open_ranks, served, spawn,
+    beside, bind, capacities, group_numbers, layout, lent, load_ranks, open_ranks, served, spawn,
     standby,
 };
 use super::shapes::{lowered, step_budget};
@@ -147,11 +147,10 @@ pub struct Engine {
     /// (`Parked.shares_regions`). `None` on a peer, which opens no session: its world's scheduler
     /// node states it.
     pub(crate) shares_regions: Option<bool>,
-    /// On the scheduler node of an epoch update's target, what it settles once its predecessor
-    /// exited (`epoch::settle`), which its first promotion waits for on the operations thread.
-    /// `None` once settled, for a start of no predecessor, which settled at its start, for a
-    /// standby and on a peer.
-    pub(crate) settle: Option<Arc<epoch::Settle>>,
+    /// On the scheduler node of an epoch update's target, the lend it holds from its start until
+    /// its first grow after the commit (`epoch::Lend`), which the main process takes over once
+    /// the start ended. `None` for every other start, on a peer, and once taken.
+    pub(crate) lend: Option<epoch::Lend>,
 }
 
 /// One scheduler of an [`Engine`] and how the control thread reaches it.
@@ -391,7 +390,7 @@ impl Engine {
             counters: Arc::new(Mutex::new(None)),
             streams: Arc::new(Vec::new()),
             shares_regions: None,
-            settle: None,
+            lend: None,
         })
     }
 
@@ -452,7 +451,7 @@ impl Engine {
             served: _,
             numerics: _,
             shares_regions: _,
-            settle: _,
+            lend: _,
         } = self;
         let mut result: Result<()> = Ok(());
 
@@ -793,31 +792,34 @@ pub(crate) fn start(
     // peer. A standby commits nothing until it is promoted. A peer kept its media groups' slots
     // before it responded.
     let binding = weight_binding(launch, &model_runner, &ranks, &workers, remotes.clone())?;
-    // A start of no predecessor settles its memory now: its graphs are instantiated before the KV
-    // cache takes the quota past its fewest segments, its warm processes are reserved, and the
-    // rest of the cache is created (`epoch::settle_warm`). An epoch update's target settles at its
-    // promotion, once its predecessor exited (`epoch::settle`): until then it holds what it loaded
-    // and warmed in the device memory the leader lent the quota for the update. A standby keeps
-    // what it maps of its predecessor and settles nothing.
+    // Every start but a standby settles its memory now, before it reports `Parked`, so its
+    // promotion admits at once: its graphs are instantiated before the KV cache takes the quota
+    // past its fewest segments, its warm processes are reserved, and the rest of the cache is
+    // created (`epoch::settle_warm`). An epoch update's target settles beside its serving
+    // predecessor, in the device memory the leader lent the quota for the update, and holds that
+    // lend until its first grow after the commit (`epoch::Lend`). A standby keeps what it maps of
+    // its predecessor and settles nothing.
     let arena = launch
         .engine_config
         .kv_cache
         .arena_bytes
         .map(NonZeroU64::get);
-    let settle = match beside(launch) {
-        Some(predecessor) => Some(Arc::new(epoch::Settle {
-            predecessor,
-            fractions: super::reports::device_fractions(&launch.engine_config)?,
+    let lend = if standby(launch) {
+        None
+    } else {
+        let predecessor = beside(launch);
+        epoch::settle_warm(
+            &mut head,
+            &binding,
+            (room.as_ref(), predecessor.is_none()),
             arena,
-            room: Arc::clone(&room),
-            abandoned: std::sync::atomic::AtomicBool::new(false),
-            keeps_lend: std::sync::atomic::AtomicBool::new(false),
-        })),
-        None => {
-            if !standby(launch) {
-                epoch::settle_warm(&mut head, &binding, (room.as_ref(), true), arena)?;
-            }
-            None
+        )?;
+        match predecessor {
+            Some(predecessor) if lent(launch) > 0.0 => Some(epoch::Lend {
+                predecessor,
+                fractions: super::reports::device_fractions(&launch.engine_config)?,
+            }),
+            _ => None,
         }
     };
 
@@ -889,7 +891,7 @@ pub(crate) fn start(
     engine.streams = Arc::new(streams);
     engine.head = Some(head);
     engine.shares_regions = shares_regions;
-    engine.settle = settle;
+    engine.lend = lend;
     if !remotes.is_empty() {
         engine.liveness = Some(liveness);
     }
@@ -1117,7 +1119,7 @@ fn start_peer(
         binding,
         head: None,
         shares_regions: None,
-        settle: None,
+        lend: None,
         remotes: Vec::new(),
         upstream: Some(upstream),
         peer_modules: Some(peer_modules),

@@ -35,7 +35,6 @@ enum ReplyKind {
     Devices,
     Tables,
     Places,
-    Gpus,
     Reach,
     DeviceRooms,
     WarmRooms,
@@ -56,7 +55,6 @@ impl ReplyKind {
             | DataOperation::Sleep => Self::Tables,
             DataOperation::Places { .. } => Self::Places,
             DataOperation::FittingSegments { .. } => Self::Reach,
-            DataOperation::PredecessorGpus { .. } => Self::Gpus,
             DataOperation::DeviceRooms { .. } => Self::DeviceRooms,
             DataOperation::WarmRooms { .. } => Self::WarmRooms,
             DataOperation::UpdateRoom { .. } => Self::UpdateRooms,
@@ -95,9 +93,6 @@ impl ReplyKind {
                 .map_err(decode_err),
             Self::Places => service::msgpack::decode(bytes)
                 .map(OperatedReply::Places)
-                .map_err(decode_err),
-            Self::Gpus => service::msgpack::decode(bytes)
-                .map(OperatedReply::Gpus)
                 .map_err(decode_err),
             Self::Reach => service::msgpack::decode(bytes)
                 .map(OperatedReply::Reach)
@@ -1039,8 +1034,8 @@ mod tests {
             let operate: Operate = Box::new(move |operation| {
                 lock(&log).push(operation.clone());
                 match operation {
-                    DataOperation::PredecessorGpus { epoch } => {
-                        service::msgpack::encode(&vec![[u8::try_from(epoch).unwrap_or(0); 16]])
+                    DataOperation::AwaitModules { generation } => {
+                        service::msgpack::encode(&(generation % 2 == 1))
                             .map_err(|error| error.to_string())
                     }
                     _ => Err("this peer refuses the operation".to_owned()),
@@ -1062,10 +1057,10 @@ mod tests {
         });
 
         let sent = [
-            DataOperation::PredecessorGpus { epoch: 3 },
+            DataOperation::AwaitModules { generation: 3 },
             DataOperation::Sleep,
-            DataOperation::PredecessorGpus { epoch: 1 },
-            DataOperation::PredecessorGpus { epoch: 2 },
+            DataOperation::AwaitModules { generation: 1 },
+            DataOperation::AwaitModules { generation: 2 },
         ];
         let responses: Vec<PendingResponse> = sent
             .iter()
@@ -1081,7 +1076,7 @@ mod tests {
             .iter()
             .map(|response| operated(1, response).map_err(|error| error.to_string()))
             .collect();
-        assert_eq!(replies[0], Ok(OperatedReply::Gpus(vec![[3; 16]])));
+        assert_eq!(replies[0], Ok(OperatedReply::Bool(true)));
         assert!(
             replies[1]
                 .as_ref()
@@ -1089,8 +1084,8 @@ mod tests {
             "{:?}",
             replies[1]
         );
-        assert_eq!(replies[2], Ok(OperatedReply::Gpus(vec![[1; 16]])));
-        assert_eq!(replies[3], Ok(OperatedReply::Gpus(vec![[2; 16]])));
+        assert_eq!(replies[2], Ok(OperatedReply::Bool(true)));
+        assert_eq!(replies[3], Ok(OperatedReply::Bool(false)));
         assert_eq!(*lock(&operated_log), sent);
 
         remote.close();

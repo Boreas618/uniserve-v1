@@ -306,7 +306,7 @@ pub(crate) fn state_growth(
 /// room for, every rank up to the same segment ([`WeightBinding::grow_segments`]), and the head
 /// grants them. A start creates only its regions' fewest segments before its warm-up, so what it
 /// creates here, once its graphs are instantiated and its warm processes reserved
-/// ([`settle`]), is the rest of its cache; a relaunch, which created none past the memory its
+/// ([`settle_warm`]), is the rest of its cache; a relaunch, which created none past the memory its
 /// lost predecessor left, creates here what its quota holds past it once its warm process has
 /// taken that predecessor's reservation over.
 ///
@@ -352,42 +352,18 @@ pub(crate) fn create_fitting(
     Ok(created)
 }
 
-/// What an epoch update's target settles once its predecessor exited ([`settle`]): the
-/// target loads, divides its GPUs and warms up beside the serving epoch, in the device memory the
-/// leader lends the deployment's quota for the update (`Predecessor::lent`), and defers to its
-/// promotion everything a GPU's quota would otherwise have to make room for. It keeps the lend
-/// until its KV cache fits its own share ([`Lend`]).
+/// The lend an epoch update's target holds past its start, and what returns it.
 ///
-/// The target serves from its promotion with its schedulers held ([`hold`]): the update drains
-/// and stops the predecessor only once every target serves, so the target waits for that exit
-/// on its operations thread, after it reported that it serves.
-pub(crate) struct Settle {
-    /// The epoch of the engine the target succeeds.
-    pub(crate) predecessor: u64,
-    /// Each rank's fraction of its GPU in the deployment's own share, by the rank's number: the
-    /// limit the target states once its KV cache fits it, the lent fraction returned.
-    pub(crate) fractions: std::collections::BTreeMap<u32, f64>,
-    /// The bytes a stated arena takes on each rank (`kv_cache_config.arena_bytes`).
-    pub(crate) arena: Option<u64>,
-    /// Where the warm processes ask for room their quotas lack ([`ask_warm_room`]).
-    pub(crate) room: std::sync::Arc<dyn RoomAsk>,
-    /// Set once the target drains or ends before its predecessor exited (a rollback, a stop):
-    /// the wait ends, and the target settles nothing.
-    pub(crate) abandoned: std::sync::atomic::AtomicBool,
-    /// Set by [`settle`] when the target admits still holding the lend: its KV cache holds more
-    /// than its own share beside its warm processes ([`Lend`]).
-    pub(crate) keeps_lend: std::sync::atomic::AtomicBool,
-}
-
-/// The lend an epoch update's target keeps past its admission, and what returns it.
-///
-/// A target of its predecessor's layout maps the predecessor's whole KV cache, which was sized
-/// beside the predecessor's warm process; its own warm process may be larger. Its settle reserves
-/// that process under the limit it started with, its share with the lend, which always holds it.
-/// The KV segments it shares with its predecessor count in the quota until the commit's claim
-/// retires the predecessor's epoch, so a give-back before then frees nothing: the target admits
-/// with the lend, and its first grow once the predecessor's storage is retired gives back the
-/// cache's tail past its share ([`return_lend`]) and states its share alone before it grows.
+/// A target settles its memory beside its serving predecessor before it reports `Parked`
+/// ([`settle_warm`]): it reserves its warm processes under the limit it started with, its share
+/// with the lend (`Predecessor::lent`), while the predecessor's warm processes and its KV cache
+/// still fill the share. A target of its predecessor's layout maps the predecessor's whole KV
+/// cache, sized beside the predecessor's warm process. The KV segments the two epochs share and
+/// the predecessor's kept weights count in the quota until the commit's claim retires the
+/// predecessor's epoch, so no give-back frees the quota before then: the target holds the lend
+/// through the switch and the trial, and its first grow once the predecessor's storage is
+/// retired gives back the cache's tail past its share ([`return_lend`]) and states its share
+/// alone before it grows.
 #[derive(Clone, Debug)]
 pub(crate) struct Lend {
     /// The epoch whose retirement lets the target's give-back free the quota.
@@ -396,47 +372,26 @@ pub(crate) struct Lend {
     pub(crate) fractions: std::collections::BTreeMap<u32, f64>,
 }
 
-impl Settle {
-    /// The lend the target keeps past its settle, if it kept one ([`Lend`]).
-    pub(crate) fn kept_lend(&self) -> Option<Lend> {
-        self.keeps_lend
-            .load(std::sync::atomic::Ordering::Acquire)
-            .then(|| Lend {
-                predecessor: self.predecessor,
-                fractions: self.fractions.clone(),
-            })
-    }
-
-    /// Ends the wait for the predecessor's exit: the target drains or ends unsettled.
-    pub(crate) fn abandon(&self) {
-        self.abandoned
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    fn abandoned(&self) -> bool {
-        self.abandoned.load(std::sync::atomic::Ordering::Acquire)
-    }
-}
-
-/// How often a target polls its GPUs' quotas for the exit of its predecessor: the switch pause
-/// is that exit to the first admission, so the poll bounds what it adds to the pause.
-const PREDECESSOR_POLL: Duration = Duration::from_millis(20);
-
 /// Settles a start's memory once its ranks are warm, here and on every peer: the ranks
 /// instantiate their graphs, the warm processes are reserved in their GPUs' quotas, and only then
 /// does the KV cache take the quota past the fewest segments the start created before its
-/// warm-up (`ModelRunner::divide`). No segment of another epoch is given back while the start
-/// instantiates: an epoch update's target settles only once its predecessor exited.
+/// warm-up (`ModelRunner::divide`). Every start settles before it reports `Parked` or serves,
+/// so its promotion admits at once.
+///
+/// An epoch update's target settles beside its serving predecessor, whose warm processes, graph
+/// pools and KV cache keep their memory throughout: no segment of either epoch is given back
+/// while the target instantiates. It reserves under its share with the lend (`Rank::lent`), which
+/// holds its warm processes beside the predecessor's, and creates the segments its share holds
+/// past what it maps: none while the predecessor's cache fills the share, as no KV cache takes
+/// the lend. The lend stays until its first grow after the commit ([`Lend`]). What its quota does
+/// not hold is asked of `room` ([`ask_warm_room`]), which refuses a target: the target's start
+/// fails, and the update is abandoned while the predecessor serves on.
 ///
 /// A start of no predecessor (`recovers`) may map more than the fewest segments: a relaunch maps
 /// the KV cache its lost engine left, sized beside that engine's warm process. Its regions hold
 /// no request before its promotion, so a warm process its quota does not hold beside them first
 /// takes their tail back ([`give_back_for_warm`]), and only what that leaves lacking is asked of
-/// `room` ([`ask_warm_room`]), which only a recovery is given. A target reserves under its share
-/// with the lend (`Rank::lent`), which holds its warm process, and gives back nothing here.
-///
-/// A start of no predecessor settles at its start; an epoch update's target settles at its
-/// promotion ([`settle`]), once its predecessor exited.
+/// `room`, which only a recovery is given.
 ///
 /// # Errors
 ///
@@ -552,108 +507,7 @@ fn give_back_for_warm(head: &mut StorageClient, binding: &WeightBinding) -> Resu
     Ok(())
 }
 
-/// Settles an epoch update's target at its promotion (`Promote`), before it admits: waits until
-/// its predecessor's processes exited on every GPU of the target, here and on every peer
-/// (`WeightBinding::predecessor_gpus`), and settles the target's memory ([`settle_warm`]) under
-/// the limit it started with, its share with the lend: its graphs are instantiated, its warm
-/// processes reserved and its KV cache created within its share in what the predecessor left.
-/// Then, when every GPU's KV cache fits the target's own share, the target states that share
-/// alone (`settle.fractions`), returning the lend; otherwise it keeps the lend
-/// ([`Settle::kept_lend`]) until its first grow once the predecessor's storage is retired
-/// ([`return_lend`]). Returns when the predecessor's exit was seen.
-///
-/// So no graph of the target is instantiated while its predecessor's memory is given back: the
-/// predecessor's KV segments, its graph pools and its graphs' executables were all released
-/// before the first instantiation. `None` when the target was abandoned first
-/// ([`Settle::abandon`]): nothing is settled then.
-///
-/// # Errors
-///
-/// A quota that cannot be read, here or on a peer, or a failure of [`settle_warm`].
-pub(crate) fn settle(
-    head: &Mutex<StorageClient>,
-    binding: &WeightBinding,
-    settle: &Settle,
-) -> Result<Option<Instant>> {
-    let began = Instant::now();
-    let mut told = None::<Instant>;
-    loop {
-        if settle.abandoned() {
-            tracing::info!(
-                predecessor = settle.predecessor,
-                waited_ms = began.elapsed().as_millis() as u64,
-                "the target ends before its predecessor exited and settles nothing"
-            );
-            return Ok(None);
-        }
-        let held = binding
-            .predecessor_gpus(settle.predecessor)
-            .context("reading the predecessor's reservations in the target's GPUs' quotas")?;
-        if held.is_empty() {
-            break;
-        }
-        // One line as the wait begins and one a minute after: the predecessor exits once it
-        // drained and the update stopped it, which may take the drain's deadline.
-        if told.is_none_or(|told| told.elapsed() >= Duration::from_secs(60)) {
-            let gpus: Vec<String> = held.iter().map(storage::protocol::gpu_name).collect();
-            tracing::info!(
-                predecessor = settle.predecessor,
-                waited_ms = began.elapsed().as_millis() as u64,
-                gpus = %gpus.join(", "),
-                "the target waits for its predecessor's exit before it instantiates its graphs"
-            );
-            told = Some(Instant::now());
-        }
-        std::thread::sleep(PREDECESSOR_POLL);
-    }
-    let exited = Instant::now();
-
-    let mut head = lock(head);
-    settle_warm(
-        &mut head,
-        binding,
-        (settle.room.as_ref(), false),
-        settle.arena,
-    )?;
-    if owes_share(&head, binding)? {
-        settle
-            .keeps_lend
-            .store(true, std::sync::atomic::Ordering::Release);
-        tracing::info!(
-            predecessor = settle.predecessor,
-            "the target admits with the lend: its KV cache holds more than its share beside its \
-             warm processes, and gives the rest back once its predecessor's storage is retired"
-        );
-    } else {
-        binding
-            .set_fractions(&settle.fractions, 0.0)
-            .context("stating the deployment's own share, the lend returned")?;
-        tracing::info!(
-            predecessor = settle.predecessor,
-            "the target returned the lend as it settled: its KV cache fits its share"
-        );
-    }
-    Ok(Some(exited))
-}
-
-/// Whether the KV cache of any GPU of the session's KV regions holds more than the share of the
-/// GPU the deployment states, beside everything else the quota reserves: what it must give back
-/// before an epoch update's lend can be returned (`Rank::lent`, `Room::quota_deficit`).
-///
-/// # Errors
-///
-/// A rank's quota or device that cannot be read, here or on a peer.
-fn owes_share(head: &StorageClient, binding: &WeightBinding) -> Result<bool> {
-    for (_, number, _, groups) in device_regions(head)? {
-        let rooms = binding.device_rooms(&groups, number)?;
-        if rooms.iter().any(|(_, room, _)| room.quota_deficit > 0) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Returns the lend an epoch update's target kept past its admission ([`Lend`]), once the claim
+/// Returns the lend an epoch update's target holds ([`Lend`]), once the claim
 /// that retires its predecessor's epoch released the storage the two shared: the KV cache gives
 /// back its tail until it fits the target's share ([`operations::set_shares`], whose requests
 /// are waited for within `wait`, none of them yielding), and every rank then states its share
@@ -792,19 +646,16 @@ fn whole(
 }
 
 /// Opens admission on an engine a drain or its start parked (`docs/architecture.md`, `Promote`):
-/// an epoch update's target first settles its memory once its predecessor exited (`settling`,
-/// [`settle`]), the graph pools a parked engine gave back are restored at the addresses the
-/// graphs hold, what the ranks' processes hold beside their pools is reserved in their GPUs'
-/// quotas once, the
-/// session's head (`head`, none on a peer, whose regions the scheduler node's head states) has
-/// every scheduler resize its regions to the units the session states of them
-/// ([`grow_regions`]), and every scheduler admits again. The regions a drain shrank grow by
-/// [`grow`].
+/// the graph pools a parked engine gave back are restored at the addresses the graphs hold, what
+/// the ranks' processes hold beside their pools is reserved in their GPUs' quotas once (an epoch
+/// update's target reserved at its start, [`settle_warm`]), the session's head (`head`, none on a
+/// peer, whose regions the scheduler node's head states) has every scheduler resize its regions
+/// to the units the session states of them ([`grow_regions`]), and every scheduler admits again.
+/// The regions a drain shrank grow by [`grow`].
 ///
 /// A peer's opening (no `head`) restores and reserves nothing itself: the scheduler node's
 /// opening does both on every peer's ranks over their links ([`WeightBinding::restore_graphs`],
-/// [`WeightBinding::reserve_serving`]), and a target's settle instantiates and reserves every
-/// peer's warm process the same way.
+/// [`WeightBinding::reserve_serving`]).
 ///
 /// The resize is where the epoch's sizes take effect: the start resizes no region, and a parked
 /// engine grows none ([`crate::process::lifecycle::grow`]), so the regions a target of the same
@@ -825,23 +676,10 @@ pub(crate) fn promote(
     schedulers: &[Sender<Message>],
     head: Option<&Mutex<StorageClient>>,
     binding: &WeightBinding,
-    settling: Option<&Settle>,
 ) -> Result<()> {
     let Some(head) = head else {
         resume(schedulers);
         return Ok(());
-    };
-
-    // An epoch update's target settles first, once its predecessor exited: its schedulers hold
-    // the requests routed to it from its promotion (`began`) until the admission below.
-    let began = Instant::now();
-    let exited = match settling {
-        Some(settling) => match settle(head, binding, settling)? {
-            Some(exited) => Some(exited),
-            // Abandoned: the drain or the end that abandoned it owns the schedulers now.
-            None => return Ok(()),
-        },
-        None => None,
     };
 
     binding
@@ -858,15 +696,6 @@ pub(crate) fn promote(
     state_growth(schedulers, head, binding, false)
         .context("stating the promoted engine's growth outstanding")?;
     resume(schedulers);
-    if let (Some(exited), Some(settling)) = (exited, settling) {
-        tracing::info!(
-            predecessor = settling.predecessor,
-            admission_pause_ms = began.elapsed().as_millis() as u64,
-            settle_ms = exited.elapsed().as_millis() as u64,
-            "the target admits: its requests waited from its promotion through the \
-             predecessor's drain and exit, and its settle from that exit"
-        );
-    }
     Ok(())
 }
 
@@ -1224,14 +1053,6 @@ pub(super) fn every(replies: Vec<Result<(), scheduler::Error>>, what: &str) -> R
         reply.map_err(|error| anyhow!("scheduler {index} refused {what}: {error}"))?;
     }
     Ok(())
-}
-
-/// Sends `Hold` to every scheduler: each admits its arrivals, whose imports start, and forms no
-/// batch until its `Resume` ([`promote`]).
-pub(crate) fn hold(schedulers: &[Sender<Message>]) {
-    for inbox in schedulers {
-        let _ = inbox.send(Message::Hold);
-    }
 }
 
 /// Sends `Resume` to every scheduler: each forms batches again from its next step, and one a

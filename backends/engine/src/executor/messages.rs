@@ -237,9 +237,6 @@ pub enum DataOperation {
     /// Responds to the room of the device of every rank of `groups` whose memory of device region
     /// `region` is split.
     DeviceRooms { groups: Vec<GroupId>, region: u8 },
-    /// Responds to the GPUs of the process's ranks on which processes of epoch `epoch` still hold
-    /// reservations: an epoch update's predecessor that has not exited there.
-    PredecessorGpus { epoch: u64 },
     /// Responds to the room each GPU of the ranks that hold `regions` (each region's worker groups
     /// and number) must hold for the process's warm process beside its own segments past each
     /// region's first (`WeightBinding::warm_rooms`).
@@ -404,8 +401,6 @@ pub(crate) enum OperatedReply {
     /// Per rank whose units the scheduler node states, its host's Storage Server endpoint and
     /// where it keeps its part of its arena's units (`Places`).
     Places(Vec<(String, Place)>),
-    /// GPUs by their identities (`PredecessorGpus`).
-    Gpus(Vec<[u8; 16]>),
     /// What a region's ranks hold and have room for (`FittingSegments`).
     Reach(Option<SegmentReach>),
     /// Per-rank GPU UUID, room, and unit bytes (`DeviceRooms`).
@@ -435,7 +430,6 @@ impl OperatedReply {
             Self::Devices(_) => "devices",
             Self::Tables(_) => "tables",
             Self::Places(_) => "places",
-            Self::Gpus(_) => "gpus",
             Self::Reach(_) => "reach",
             Self::DeviceRooms(_) => "device_rooms",
             Self::WarmRooms(_) => "warm_rooms",
@@ -879,7 +873,6 @@ mod link_tests {
                 groups: groups.clone(),
                 region: 5,
             },
-            DataOperation::PredecessorGpus { epoch: 4 },
             DataOperation::DeviceRooms { groups, region: 5 },
             DataOperation::Sleep,
             DataOperation::SuspendGraphs,
@@ -998,9 +991,6 @@ mod link_tests {
             },
             MainProcessResponse::Operated {
                 reply: OperatedReply::Bool(true),
-            },
-            MainProcessResponse::Operated {
-                reply: OperatedReply::Gpus(vec![[4; 16]]),
             },
             MainProcessResponse::Operated {
                 reply: OperatedReply::Rank(RankReports::None),

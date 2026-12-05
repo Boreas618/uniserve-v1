@@ -1435,11 +1435,11 @@ impl Phases {
 
     /// The step options of the epoch update in flight change (`Updater.tla` `SteerUpdate`) while
     /// it has not ended or turned back: what the previous epoch keeps, how migrated requests
-    /// continue, the drain's deadline, and the share of new requests its targets take, which
+    /// continue, and the share of new requests its targets take, which
     /// changes until the previous epoch drains. A share that changes while a target serves is
     /// routed at once; a whole share drains the previous epoch. Any other update is left as it
     /// is.
-    pub(super) fn steer(&mut self, keeps: KeepPrevious, recompute: bool, drain_ms: u64, share: u32, now_ns: u64)
+    pub(super) fn steer(&mut self, keeps: KeepPrevious, recompute: bool, share: u32, now_ns: u64)
         requires
             old(self).wf(),
         ensures
@@ -1459,7 +1459,6 @@ impl Phases {
                     }
                     t.plan.keeps = keeps;
                     t.plan.recompute = recompute;
-                    t.plan.drain_ms = drain_ms;
                     t.plan.share = share;
                     steered = true;
                     u.form = ActiveForm::Epoch(t);

@@ -11,7 +11,7 @@ use proto::process::{self, command};
 use proto::report::SchedulerStats;
 use testkit::process::Refusals;
 
-use crate::config::{Config, UpdateConfig};
+use crate::config::Config;
 use crate::epoch::{Epoch, EpochId, EpochRecord, Epochs};
 use crate::supervision::processes::Processes;
 use crate::test_support::{Engines, Seen};
@@ -215,7 +215,6 @@ impl Deployment {
             launches,
             keeps: PreviousEpoch::Weights,
             recompute: false,
-            drain: Duration::from_secs_f64(UpdateConfig::default().drain_s),
             complete: false,
             share: hlse_core::updater::WHOLE,
             relaunch: false,
@@ -931,7 +930,7 @@ fn an_engine_lost_on_trial_rolls_the_record_back() {
 
 /// An epoch update to model files that process requests otherwise drains the serving engine
 /// completely: its `Drain` states `complete`, so every request it holds runs there to its end and
-/// none migrates to the target, whatever `update_config.drain_s` states.
+/// none migrates to the target.
 #[test]
 fn a_switch_to_files_that_process_requests_otherwise_drains_completely() {
     let mut deployment = Deployment::new(Refusals::default());
@@ -959,10 +958,9 @@ fn a_switch_to_files_that_process_requests_otherwise_drains_completely() {
         deployment.engines.received(PREVIOUS),
         [command::Kind::Drain(process::Drain {
             epoch: SERVING,
-            deadline_ms: 5_000,
             shrink: false,
             complete: true,
-            lend: false,
+            lend: true,
         })]
     );
 }
@@ -970,9 +968,10 @@ fn a_switch_to_files_that_process_requests_otherwise_drains_completely() {
 /// An epoch update starts the target from a launch file that states the
 /// epoch's module set and the engine it succeeds, and switches once it
 /// parked: the target is promoted first, and new requests go to it from its
-/// `Serving`; then the serving engine drains beside it, with the deadline
-/// `update_config.drain_s` states. The trial stops the previous epoch once it
-/// drained and keeps its weights, and a commit retires its storage.
+/// `Serving`; then the serving engine drains at its next step boundary, lending
+/// its running requests to their continuations on the target. The trial stops
+/// the previous epoch once it drained and keeps its weights, and a commit
+/// retires its storage.
 #[test]
 fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
     let mut deployment = Deployment::new(Refusals::default());
@@ -1022,10 +1021,9 @@ fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
         deployment.engines.received(PREVIOUS),
         [command::Kind::Drain(process::Drain {
             epoch: SERVING,
-            deadline_ms: 5_000,
             shrink: false,
             complete: false,
-            lend: false,
+            lend: true,
         })]
     );
 
@@ -1057,17 +1055,12 @@ fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
     );
 }
 
-/// The drain states the deadline `update_config.drain_s` sets, and when the
-/// target's layout differs the serving engines give their device memory
-/// back as they drain while the targets grow into it. The option's default
-/// is five seconds.
+/// When the target's layout differs the serving engines give their device memory back as they
+/// drain while the targets grow into it.
 #[test]
-fn the_drain_states_its_deadline_and_shrinks_across_layouts() {
-    assert_eq!(UpdateConfig::default().drain_s, 5.0);
-
+fn the_drain_shrinks_across_layouts() {
     let mut deployment = Deployment::new(Refusals::default());
     let mut switch = deployment.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
-    switch.drain = Duration::from_millis(2_500);
     deployment.across_layouts(&mut switch);
     let nodes = deployment.nodes(1);
     let update = deployment.epoch_over(1, nodes, switch, LONG);
@@ -1077,7 +1070,6 @@ fn the_drain_states_its_deadline_and_shrinks_across_layouts() {
         deployment.engines.received(PREVIOUS),
         [command::Kind::Drain(process::Drain {
             epoch: SERVING,
-            deadline_ms: 2_500,
             shrink: true,
             complete: false,
             lend: true,
@@ -1090,23 +1082,20 @@ fn the_drain_states_its_deadline_and_shrinks_across_layouts() {
             grow: true,
         })]
     );
-    let status = deployment.status();
-    assert_eq!(
-        (status["drain_s"].as_f64(), status["shrink"].as_bool()),
-        (Some(2.5), Some(true))
-    );
+    assert_eq!(deployment.status()["shrink"].as_bool(), Some(true));
 }
 
-/// A drain lends the requests it still runs at its deadline only to a target that holds its
-/// pages in regions of its own and keeps the state of the requests in flight: across layouts it
-/// lends unless the update recomputes them, and to a target of the serving engine's regions it
-/// never lends (its requests continue from the blocks they published).
+/// A drain lends the requests it runs to a target that keeps the state of the requests in
+/// flight, whether the target shares the serving engine's regions (its continuation finds the full
+/// blocks by key and imports the rest) or holds its pages in regions of its own; it lends nothing
+/// when the update recomputes them.
 #[test]
-fn a_drain_lends_only_to_a_target_of_other_regions_that_keeps_the_state() {
+fn a_drain_lends_to_a_target_that_keeps_the_state() {
     for (across, recompute, lend) in [
         (true, false, true),
         (true, true, false),
-        (false, false, false),
+        (false, false, true),
+        (false, true, false),
     ] {
         let case = format!("across layouts: {across}, recompute: {recompute}");
         let mut deployment = Deployment::new(Refusals::default());
@@ -1123,7 +1112,6 @@ fn a_drain_lends_only_to_a_target_of_other_regions_that_keeps_the_state() {
             deployment.engines.received(PREVIOUS),
             [command::Kind::Drain(process::Drain {
                 epoch: SERVING,
-                deadline_ms: 5_000,
                 shrink: across,
                 complete: false,
                 lend,
@@ -1888,7 +1876,6 @@ fn a_generation_updates_report_names_the_replicas_it_left_unserved() {
         kept: None,
         host_refused: Vec::new(),
         moved_bytes: 0,
-        drain_ms: 0,
         build: None,
         unserved: vec![(SECOND, "its rollback did not reach it".to_owned())],
         storage_kept: vec!["epoch 1: no reply".to_owned()],

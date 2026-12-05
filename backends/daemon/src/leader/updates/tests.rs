@@ -158,7 +158,7 @@ fn the_daemons_own_step_options_send_no_step_values() {
         changed(&|target| {
             target.server_config.request_timeout = Some(Duration::from_secs(45));
         }),
-        changed(&|target| target.update_config.drain_s = 12.0),
+        changed(&|target| target.update_config.share = 0.5),
         changed(&|target| target.migration_config.max_migrations = 8),
     ] {
         assert_eq!(

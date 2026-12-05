@@ -367,10 +367,9 @@ fn a_change_of_the_replica_count_moves_every_replica() {
                     deployment.engines.received(*engine),
                     [command::Kind::Drain(process::Drain {
                         epoch: SERVING,
-                        deadline_ms: 5_000,
                         shrink: false,
                         complete,
-                        lend: false,
+                        lend: true,
                     })],
                     "{case}: engine {engine}"
                 );
@@ -533,10 +532,9 @@ fn a_replica_added_beside_a_kept_layout_moves_no_memory_of_it() {
         deployment.engines.received(PREVIOUS),
         [command::Kind::Drain(process::Drain {
             epoch: SERVING,
-            deadline_ms: 5_000,
             shrink: false,
             complete: false,
-            lend: false,
+            lend: true,
         })]
     );
     assert_eq!(deployment.status()["shrink"].as_bool(), Some(false));
@@ -770,10 +768,9 @@ fn a_target_of_the_same_layout_takes_the_memory_only_when_its_regions_are_its_ow
             deployment.engines.received(PREVIOUS),
             [command::Kind::Drain(process::Drain {
                 epoch: SERVING,
-                deadline_ms: 5_000,
                 shrink: moves,
                 complete: false,
-                lend: moves,
+                lend: true,
             })],
             "{shares:?}"
         );
@@ -898,10 +895,9 @@ fn a_rollback_while_switching_promotes_the_previous_epoch_before_the_target_drai
         deployment.engines.received(SPAWNED)[1],
         command::Kind::Drain(process::Drain {
             epoch: TARGET,
-            deadline_ms: 5_000,
             shrink: false,
             complete: false,
-            lend: false,
+            lend: true,
         })
     );
     assert_eq!(deployment.entered(), ["trial", "switching", "rolled_back"]);
@@ -1751,7 +1747,7 @@ fn a_part_share_keeps_the_previous_epoch_serving_until_it_is_whole() {
 
     deployment
         .updater
-        .steer(PreviousEpoch::Weights, false, Duration::from_secs(1), WHOLE);
+        .steer(PreviousEpoch::Weights, false, WHOLE);
     deployment.run();
     assert_eq!(*deployment.epochs.share().borrow(), WHOLE);
     assert_eq!(names(&deployment.engines.received(PREVIOUS)), ["drain"]);

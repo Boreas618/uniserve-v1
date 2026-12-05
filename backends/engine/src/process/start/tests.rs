@@ -91,16 +91,9 @@ fn no_room() -> Arc<dyn crate::memory::room::RoomAsk> {
 
 /// Opens admission on `engine` as its process does when the engine is promoted: once its start
 /// ends unparked, and at each `Promote` that finds it parked, a rollback's included
-/// (`MainProcess::open_admission`). A target settles first; on the meta device its ranks hold no
-/// GPU its predecessor could hold, so it settles at once.
+/// (`MainProcess::open_admission`). Every start settled its memory before it parked.
 fn open_admission(engine: &Engine) {
-    promote(
-        &engine.inboxes(),
-        engine.head.as_deref(),
-        &engine.binding,
-        engine.settle.as_deref(),
-    )
-    .unwrap();
+    promote(&engine.inboxes(), engine.head.as_deref(), &engine.binding).unwrap();
 }
 
 /// Drains `engine` beside an epoch of the same layout, which keeps the regions the two share

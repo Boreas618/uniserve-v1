@@ -1035,15 +1035,13 @@ impl Updater {
     }
 
     /// Steers the epoch update in flight while it has not ended or turned back (`Input::Steer`):
-    /// what the previous epoch keeps, how migrated requests continue, the drain's deadline, and
-    /// the thousandths of new requests the targets take, which change until the previous epoch
+    /// what the previous epoch keeps, how migrated requests continue, and the thousandths of new requests the targets take, which change until the previous epoch
     /// drains. Returns the update's number when it is such an update; any other update, and none,
     /// is left as it is and gives `None`.
     pub(crate) fn steer(
         &self,
         keeps: proto::admin::PreviousEpoch,
         recompute: bool,
-        drain: Duration,
         share: u32,
     ) -> Option<u64> {
         let mut state = self.lock();
@@ -1059,7 +1057,6 @@ impl Updater {
             core::Input::Steer {
                 keeps,
                 recompute,
-                drain_ms: u64::try_from(drain.as_millis()).unwrap_or(u64::MAX),
                 share,
                 now_ns,
             },
@@ -1451,14 +1448,6 @@ impl Updater {
     pub(crate) fn ends(&self, number: u64) -> Option<Instant> {
         let ends_ns = self.lock().core.trial_ends_ns(number)?;
         self.origin.checked_add(Duration::from_nanos(ends_ns))
-    }
-
-    /// How long update `number`'s trial runs, while it stands on trial.
-    pub(crate) fn trial_length(&self, number: u64) -> Option<Duration> {
-        let state = self.lock();
-        let snapshot = state.core.snapshot()?;
-        (snapshot.number == number && snapshot.stage == core::Stage::Trial)
-            .then(|| Duration::from_nanos(snapshot.trial_ns))
     }
 
     /// Commits update `number` once its trial reached its end with nothing rolling it back.

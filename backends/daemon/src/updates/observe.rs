@@ -193,10 +193,12 @@ fn nanoseconds(span: Duration) -> u64 {
 
 /// The span an observer keeps for a deployment whose updates `options` configure: the longest a
 /// reader reads back from a report's arrival. A trial's baseline is the `baseline` before the
-/// switch began, read once the switch's drain ended; the transfers' control reads its `baseline`
-/// before the preparation began.
+/// switch began, read once the switch's drain ended: the drain stops at the previous epoch's next
+/// step boundary and ends once the lends it made ended, at most the lend's lease later
+/// (`kv_cache_config.lease`, [`proto::config::DEFAULT_LEASE`] unless stated). The transfers'
+/// control reads its `baseline` before the preparation began.
 pub(crate) fn span(options: &crate::config::UpdateConfig) -> Duration {
-    options.baseline + Duration::from_secs_f64(options.drain_s)
+    options.baseline + proto::config::DEFAULT_LEASE
 }
 
 /// Waits for the next record of any of `records`; never when there is none to wait on, or once
@@ -283,10 +285,6 @@ pub(crate) fn controller_options(
     if let Some(in_flight) = serde_json::to_value(update.in_flight).ok().and_then(named) {
         extra.insert("update_config.in_flight".to_owned(), in_flight);
     }
-    extra.insert(
-        "update_config.drain_s".to_owned(),
-        update.drain_s.to_string(),
-    );
     extra.insert("update_config.share".to_owned(), update.share.to_string());
     if let Some(side) = side {
         extra.insert("trial.side".to_owned(), side.to_owned());
@@ -320,7 +318,7 @@ pub(crate) fn controller_options(
 /// An answer the configuration cannot state, naming the option: a count of `0` of an option
 /// that must be stated (`max_running_requests`, the parallel sizes), or a change of an extra
 /// option other than the update's step options (`update_config.share`, `previous_epoch`,
-/// `in_flight`, `drain_s`), such as the trial's side.
+/// `in_flight`), such as the trial's side.
 pub(crate) fn tuned_config(
     config: &crate::config::Config,
     read: &hlse::options::Options,
@@ -381,9 +379,6 @@ pub(crate) fn tuned_config(
         match (key.as_str(), value) {
             ("update_config.share", Some(value)) => {
                 next.update_config.share = number(key, value)?;
-            }
-            ("update_config.drain_s", Some(value)) => {
-                next.update_config.drain_s = number(key, value)?;
             }
             ("update_config.previous_epoch", Some(value)) => {
                 next.update_config.previous_epoch = named(key, value)?;
@@ -727,7 +722,7 @@ mod tests {
         proposed.max_num_batched_tokens = 4096;
         proposed
             .extra
-            .insert("update_config.drain_s".to_owned(), "2.5".to_owned());
+            .insert("update_config.share".to_owned(), "0.5".to_owned());
         let next = tuned_config(&serving, &read, &proposed).unwrap();
 
         assert_eq!(
@@ -735,7 +730,7 @@ mod tests {
             std::num::NonZeroUsize::new(512)
         );
         assert_eq!(next.max_num_batched_tokens, std::num::NonZeroUsize::new(4096));
-        assert!((next.update_config.drain_s - 2.5).abs() < f64::EPSILON);
+        assert!((next.update_config.share - 0.5).abs() < f64::EPSILON);
         assert_eq!(next.max_running_requests.get(), 64);
         assert_eq!(next.tensor_parallel_size, serving.tensor_parallel_size);
         assert_eq!(next.model, serving.model);

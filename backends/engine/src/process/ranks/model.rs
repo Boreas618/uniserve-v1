@@ -1075,9 +1075,9 @@ pub(crate) fn standby(launch: &EngineArgs) -> bool {
 
 /// The epoch of the engine `launch` starts beside when it starts an epoch update's target: one
 /// that succeeds an engine of another epoch, which serves until the switch and exits once it
-/// drained. Such a target loads and warms beside its predecessor and settles its memory once the
-/// predecessor exited (`crate::process::epoch::settle`). `None` for a start of no predecessor and
-/// for a standby ([`standby`]).
+/// drained. Such a target loads, warms and settles its memory beside its predecessor before it
+/// reports `Parked` (`crate::process::epoch::settle_warm`). `None` for a start of no predecessor
+/// and for a standby ([`standby`]).
 pub(crate) fn beside(launch: &EngineArgs) -> Option<u64> {
     launch
         .predecessor
