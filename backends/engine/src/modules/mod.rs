@@ -972,16 +972,23 @@ pub(crate) fn slices(
 
 /// The numerics a generation of the packages `builtins` and `package`, whose modules' device
 /// slices are `slices` ([`slices`]), computes with on this process's devices: their device
-/// slices, the kernel sources they record and the build the process compiles its kernels for
-/// ([`kernels::build`]).
+/// slices, the kernel sources they record, the build the process compiles its kernels for
+/// ([`kernels::build`]), and the weights digest of a separate drafter checkpoint (`drafter`) when
+/// one is active.
 pub(crate) fn numerics(
     (builtins, package): (&proto::config::Package, Option<&proto::config::Package>),
     (built, deployed): &(String, Option<String>),
+    drafter: Option<&storage::Key>,
 ) -> crate::batch::Numerics {
     let deployment = package
         .zip(deployed.as_deref())
         .map(|(package, slice)| (slice, &package.kernels));
-    crate::batch::Numerics::of(&kernels::build(), (built, &builtins.kernels), deployment)
+    crate::batch::Numerics::with_drafter(
+        &kernels::build(),
+        (built, &builtins.kernels),
+        deployment,
+        drafter,
+    )
 }
 
 /// Whether a generation of the packages `target` (the built-in packages and the deployment's)

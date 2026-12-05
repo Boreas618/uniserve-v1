@@ -3599,6 +3599,7 @@ impl MainProcess {
             .as_ref()
             .map_or(&self.options, |(_, shaped)| &shaped.options);
         let (builtins, package) = (stated.builtins.clone(), stated.package.clone());
+        let (next_drafts, next_drafter) = (stated.num_draft_tokens, stated.drafter.clone());
         let serving_options = self.options.clone();
         let engine_config = self.launch.engine_config.clone();
 
@@ -3753,7 +3754,16 @@ impl MainProcess {
                 let schedule = generation::schedule(&builtins, package.as_ref())?;
                 let slices = crate::modules::slices(&builtins, package.as_ref())
                     .context("building the generation's device slices")?;
-                let numerics = crate::modules::numerics((&builtins, package.as_ref()), &slices);
+                let drafter = ranks::drafter_identity(
+                    next_drafts,
+                    next_drafter.as_deref().map(std::path::Path::new),
+                    &engine_config.load.format,
+                )?;
+                let numerics = crate::modules::numerics(
+                    (&builtins, package.as_ref()),
+                    &slices,
+                    drafter.as_ref(),
+                );
                 generation::ready_first(route.as_ref(), &workers, generation)?;
                 charge().context("charging what the preparation grew the process by")?;
                 let opens = verified_opens + (binding.opens() - opened_before);

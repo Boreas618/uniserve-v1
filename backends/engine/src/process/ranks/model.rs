@@ -804,6 +804,36 @@ pub(crate) fn member(rank: usize, ranks: usize) -> (u64, u64) {
     }
 }
 
+/// The weights identity of the separate drafter checkpoint (`speculative.model_dir`) when the
+/// deployment speculates (`drafts > 0`), or `None` when no separate drafter is active (no drafts
+/// or a model that drafts with its own checkpoint's drafter).
+///
+/// The digest covers the drafter directory's root configuration sidecars and every shard file's
+/// [`nn::FileIdentity`] (`nn::Checkpoint::fingerprint`), reading only shard headers under normal
+/// load formats and `config.json` alone under `load_format = "dummy"`. Binding it into
+/// [`crate::batch::Numerics`] keeps cached draft blocks isolated when a generation update replaces
+/// only `speculative.model` / `speculative.model_dir`, in both forward and rollback directions.
+///
+/// # Errors
+///
+/// A separate drafter checkpoint that does not open.
+pub(crate) fn drafter_identity(
+    drafts: u32,
+    drafter: Option<&Path>,
+    load_format: &str,
+) -> Result<Option<storage::Key>> {
+    let Some(directory) = drafter.filter(|_| drafts > 0) else {
+        return Ok(None);
+    };
+    let checkpoint = if load_format == "dummy" {
+        nn::Checkpoint::config_only(directory)
+    } else {
+        nn::Checkpoint::open(directory)
+            .with_context(|| format!("opening the drafter checkpoint {}", directory.display()))?
+    };
+    Ok(Some(storage::Key(checkpoint.fingerprint())))
+}
+
 /// The checkpoint the model of a deployment of `config` reads: its model's checkpoint
 /// (`model.model`, continuing `model.base` where it states one), with the drafter
 /// `speculative.model_dir` states as a checkpoint of its own composed as its `drafter` component

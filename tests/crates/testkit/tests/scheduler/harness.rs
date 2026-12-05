@@ -149,6 +149,8 @@ pub(crate) struct Deployment {
     /// The name of the weights every rank serves, which the page seed of each cache class is
     /// computed from (`Capacity::seeds`), as an engine's ranks key their pages by their weights.
     weights: &'static str,
+    /// The numerics the scheduler starts with (`None`: `testkit::numerics()`).
+    numerics: Option<engine::batch::Numerics>,
 }
 
 impl Deployment {
@@ -187,6 +189,7 @@ impl Deployment {
             media: false,
             encoder_identity: String::new(),
             weights: "testkit-weights",
+            numerics: None,
         }
     }
 
@@ -306,6 +309,12 @@ impl Deployment {
 
     pub(crate) fn kv_units(mut self, units: u32) -> Self {
         self.kv_units = units;
+        self
+    }
+
+    /// The numerics the scheduler starts keying its blocks by (default: `testkit::numerics()`).
+    pub(crate) fn numerics(mut self, numerics: engine::batch::Numerics) -> Self {
+        self.numerics = Some(numerics);
         self
     }
 
@@ -485,7 +494,7 @@ impl Deployment {
             (
                 builtins().clone(),
                 self.schedule.clone(),
-                testkit::numerics(),
+                self.numerics.unwrap_or_else(testkit::numerics),
             ),
             Box::new(fake.clone()),
             output,

@@ -1,16 +1,19 @@
 //! The identity of the numerics a kernel generation computes with.
 //!
 //! The bytes a forward writes into a request's contexts follow from three things beside the
-//! request's tokens: the weights (the page identity, `crate::memory::pool::host::page_identities`),
-//! the layout of a page (the same), and the code that computes them. [`Numerics`] names the code:
-//! the device-side code of every package the generation's model computes with (each module's
-//! device slice, `registry::Module::slice`, which leaves out the host code of schedules,
-//! handlers and controllers), the kernel sources those packages name (data a module reads by
-//! path and never holds, `proto::config::Package::kernels`), and the toolchain and device the
-//! kernels are compiled for (`compile::Build`). A shared block's key is rooted at its cache
-//! group's page seed bound to these numerics ([`Numerics::key`]), so a block written by one
-//! generation's kernels is never found by a request another generation computes, while two
-//! epochs (or two restarts) of the same packages, sources and toolchain key their blocks alike.
+//! request's tokens: the weights (the page identity, `crate::memory::pool::host::page_identities`,
+//! and, for a separate drafter checkpoint that a kernel generation can replace within one epoch,
+//! the drafter's weights digest), the layout of a page (the same), and the code that computes
+//! them. [`Numerics`] names what can change across kernel generations within an epoch: the
+//! device-side code of every package the generation's model computes with (each module's device
+//! slice, `registry::Module::slice`, which leaves out the host code of schedules, handlers and
+//! controllers), the kernel sources those packages name (data a module reads by path and never
+//! holds, `proto::config::Package::kernels`), the toolchain and device the kernels are compiled
+//! for (`compile::Build`), and the weights digest of a separate drafter checkpoint when one is
+//! active. A shared block's key is rooted at its cache group's page seed bound to these numerics
+//! ([`Numerics::key`]), so a block written by one generation's kernels or drafter is never found
+//! by a request another generation computes, while two epochs (or two restarts) of the same
+//! packages, sources, toolchain and drafter key their blocks alike.
 
 use compile::Build;
 use proto::config::Kernels;
@@ -32,6 +35,23 @@ impl Numerics {
     /// packages', and `deployment`, the deployment's root package's (`None` for a deployment
     /// that computes with the built-in packages alone).
     pub fn of(build: &Build, builtins: Computed<'_>, deployment: Option<Computed<'_>>) -> Self {
+        Self::with_drafter(build, builtins, deployment, None)
+    }
+
+    /// As [`Self::of`], also binding `drafter`, the weights identity of an active separate
+    /// drafter checkpoint (`speculative_config.model` / `speculative_config.model_dir`, `None`
+    /// when no separate drafter is active).
+    ///
+    /// A kernel generation can replace a separate drafter within one epoch without changing the
+    /// epoch's startup page seeds or package code, so including the drafter's weights identity
+    /// ensures two drafters (and any trial between them) never share cached block keys, in both
+    /// forward and rollback directions.
+    pub fn with_drafter(
+        build: &Build,
+        builtins: Computed<'_>,
+        deployment: Option<Computed<'_>>,
+        drafter: Option<&Key>,
+    ) -> Self {
         let mut digest = Digest::new(b"hlse-numerics");
         digest.text(&build.toolchain);
         digest.text(&build.target);
@@ -56,6 +76,13 @@ impl Numerics {
                     digest.text(file);
                 }
             }
+        }
+
+        // Fixed two-package prefix above makes appending `(1, drafter)` self-delimiting while
+        // preserving the exact `Numerics::of` digest when no separate drafter is active.
+        if let Some(drafter) = drafter {
+            digest.number(1);
+            digest.bytes(&drafter.0);
         }
 
         Self(digest.key())
@@ -142,5 +169,39 @@ mod tests {
         let seed = Key([7; 32]);
         assert_ne!(trial.key(&seed), kept.key(&seed));
         assert_ne!(trial.key(&seed), next.key(&seed));
+    }
+
+    #[test]
+    fn changing_only_the_drafter_changes_the_numerics_and_trial_isolation() {
+        let kernels = sources("dspark.cu", "aa");
+        let drafter_a = Key([1; 32]);
+        let drafter_b = Key([2; 32]);
+
+        let none = Numerics::of(&build("t1"), ("slice", &kernels), None);
+        let with_a =
+            Numerics::with_drafter(&build("t1"), ("slice", &kernels), None, Some(&drafter_a));
+        let with_b =
+            Numerics::with_drafter(&build("t1"), ("slice", &kernels), None, Some(&drafter_b));
+
+        assert_eq!(
+            Numerics::with_drafter(&build("t1"), ("slice", &kernels), None, None),
+            none
+        );
+        assert_eq!(
+            Numerics::with_drafter(&build("t1"), ("slice", &kernels), None, Some(&drafter_a)),
+            with_a
+        );
+        assert_ne!(with_a, none);
+        assert_ne!(with_b, none);
+        assert_ne!(with_a, with_b);
+
+        let trial = Numerics::trial(with_a, with_b);
+        assert_ne!(trial, with_a);
+        assert_ne!(trial, with_b);
+
+        let draft_seed = Key([9; 32]);
+        assert_ne!(with_a.key(&draft_seed), with_b.key(&draft_seed));
+        assert_ne!(trial.key(&draft_seed), with_a.key(&draft_seed));
+        assert_ne!(trial.key(&draft_seed), with_b.key(&draft_seed));
     }
 }
