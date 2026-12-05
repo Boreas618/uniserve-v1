@@ -236,8 +236,9 @@ impl Bridge {
         let trace = crate::observation::spans::next_trace();
         let received = service::span::now();
 
-        // No engine serves now (between two epochs, or while a crashed engine is replaced): the
-        // node answers by itself.
+        // No engine serves now (while a crashed engine is replaced, or after a rollback could not
+        // start the previous epoch again; an epoch update moves the hold from one epoch's engine
+        // to the next directly, so its switch leaves no such interval): the node answers by itself.
         let Some(client) = self.serving_client(None) else {
             return service_unavailable(&self.connections, conn_id, &bytes);
         };
@@ -826,13 +827,13 @@ fn request_path_prefix(bytes: &[u8]) -> Option<&str> {
 }
 
 /// The `Retry-After` delay-seconds (RFC 9110, section 10.2.3) of the node's own `503`: how soon a
-/// client asks again while no engine of the deployment serves, an engine's start or the switch
-/// between two epochs being seconds away.
+/// client asks again while no engine of the deployment serves, an engine's start or a lost
+/// engine's replacement being seconds away.
 const RETRY_AFTER: u64 = 1;
 
 /// The node's own answer to `bytes`, the unread bytes of connection `conn_id` of `connections`,
-/// while no engine of its deployment serves them: as the deployment comes up, between two epochs
-/// and as it comes down.
+/// while no engine of its deployment serves them: as the deployment comes up, while a lost engine
+/// is replaced, after a rollback could not start the previous epoch again, and as it comes down.
 ///
 /// Every response comes from a package of the deployment (the client API's from its protocol
 /// packages, `/admin/query`'s from its query package, `sql-query`), which only a serving engine
