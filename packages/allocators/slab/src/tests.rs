@@ -1,7 +1,7 @@
 //! The slab allocator through its interface, over a test base that states the arena, the pages
 //! it holds and the request records.
 
-use hlse::allocator::{Allocator, Arena, Demand, Location, Medium, Page, Room};
+use hlse::allocator::{Allocator, Arena, Demand, Location, Medium, Page, Room, Vacancy};
 use hlse::request::{Request, RequestId};
 use hlse_testing::{Base, Record};
 
@@ -650,6 +650,52 @@ fn a_size_short_of_room_is_given_the_cells_a_compaction_empties() {
     base.run(|| slabs.deallocate(&sources));
     let state = [demand(2, 1, CHECKPOINT, 64)];
     assert_eq!(base.run(|| slabs.allocate(&state)), [Some(CELL)]);
+}
+
+/// The vacancy of each size states where its arena's free memory lies: free cells, which a run of
+/// any size takes, apart from the vacant slots of the size's own runs, which only its pages take;
+/// and the cells a compaction is emptying apart from both. Asking it places and moves nothing,
+/// so the room counted after it is the room counted before.
+#[test]
+fn vacancy_states_free_cells_apart_from_each_sizes_vacant_slots() {
+    let mut base = celled(4);
+    let mut slabs = Slabs::new(64);
+    let sizes = [(0, KV, 256), (0, CHECKPOINT, 256), (1, KV, 256)];
+    let pages = place(&mut slabs, &mut base, KV, 4 * 99);
+
+    // Cells 0 to 3 keep 50, 10, 60 and 99 of their 99 KV pages: no cell is free, and the KV
+    // runs hold 49 + 89 + 39 vacant slots, which no checkpoint page takes.
+    let leaving: Vec<Page> = pages
+        .chunks(99)
+        .zip([50, 10, 60, 99])
+        .flat_map(|(cell, kept)| cell[kept..].to_vec())
+        .collect();
+    base.run(|| slabs.deallocate(&leaving));
+    let room = fit(&mut slabs, &mut base, CHECKPOINT);
+    let vacancy = base.run(|| slabs.vacancy(&sizes));
+    let kv = Vacancy {
+        cells: 0,
+        closing: 0,
+        span: 1,
+        slots: 49 + 89 + 39,
+    };
+    let checkpoint = Vacancy { slots: 0, ..kv };
+    assert_eq!(vacancy, [kv, checkpoint, Vacancy::default()]);
+    assert_eq!(fit(&mut slabs, &mut base, CHECKPOINT), room);
+
+    // The compaction for the checkpoint empties cell 1: its ten pages move to ten of the vacant
+    // slots of cells 0 and 2, and the cell is closing until the moves end, its own vacant slots
+    // no longer the size's.
+    assert_eq!(base.run(|| slabs.migrate(&[])).len(), 10);
+    let vacancy = base.run(|| slabs.vacancy(&sizes[..1]));
+    assert_eq!(
+        vacancy,
+        [Vacancy {
+            closing: 1,
+            slots: 49 + 39 - 10,
+            ..kv
+        }]
+    );
 }
 
 /// The sizes of one `room` call share the arena's cells: a free cell counted as a run of one

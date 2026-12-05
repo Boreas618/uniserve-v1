@@ -1,6 +1,6 @@
 //! Host-tier prefix caching: listing, loading, storing, demotion, and tail-copy completion.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Instant;
 
 use hlse_core::contexts::KeyForm;
@@ -402,7 +402,7 @@ impl Scheduler {
                 id,
                 group,
                 top,
-                HashMap::new(),
+                super::Places::default(),
                 "short of room for a host load",
             );
         }

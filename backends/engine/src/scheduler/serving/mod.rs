@@ -74,7 +74,7 @@ use super::probes::BlockEvent;
 use super::types::{Error, GrowItem};
 use super::{Listing, Scheduler, WorkerGroup};
 
-pub(super) use reserve::Reserve;
+pub(super) use reserve::{Places, Reserve};
 
 /// The serving schedule's fault for a value the serving machine refused, stated as the
 /// router states the same value of a request it routes.
