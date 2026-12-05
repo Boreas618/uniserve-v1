@@ -23,6 +23,8 @@ hlse.workspace = true
 hlse-core = { workspace = true, features = ["serde"] }
 # NIXL's C API library, which the Transfer Server opens at run time (`transfer::nixl`).
 libloading.workspace = true
+# The version header of an exec's state, read without walking the state (`server::exec`).
+rmp.workspace = true
 rmp-serde.workspace = true
 serde_bytes.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "mm", "net", "param", "pipe", "process", "rand", "system", "time"] }
@@ -38,8 +40,6 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-# The master's event batches, as the tests' publishers encode them.
-rmp.workspace = true
 # The integration tests replay the traces their servers record (`buffer_pool::replay`).
 storage-server = { path = ".", features = ["verification"] }
 tempfile.workspace = true

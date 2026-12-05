@@ -72,11 +72,9 @@ impl Handoff {
     ///
     /// Why this build does not go on with the state.
     pub fn speaks(state: &[u8]) -> Result<(), String> {
-        // Decode only the version header, skipping the ledger and the session tables so the
-        // pre-exec compatibility probe never allocates or copies tens of thousands of entries.
-        let image: ImageHeader = ::storage::protocol::decode(state)
+        let header = ImageHeader::read(state)
             .map_err(|error| format!("the storage server's state does not read: {error}"))?;
-        speaks(&image.protocol, &image.runtime, image.format)
+        speaks(&header.protocol, &header.runtime, header.format)
     }
 
     /// The highest epoch number recorded in `state` for `deployment` across its claimed,
@@ -110,14 +108,54 @@ impl Handoff {
     }
 }
 
-/// Version-only prefix of [`Image`] decoded by [`Handoff::speaks`] without materializing `State`.
-#[derive(Debug, Deserialize)]
+/// The versions an [`Image`] leads with, which [`Handoff::speaks`] checks.
 struct ImageHeader {
     protocol: Vec<u32>,
     runtime: Vec<u32>,
     format: u32,
-    #[serde(default)]
-    _handoff: serde::de::IgnoredAny,
+}
+
+impl ImageHeader {
+    /// Reads the versions at the head of the encoded [`Image`] `state`, in time independent of
+    /// the state's size: the image is a map with named fields written in declaration order, so
+    /// its first three entries are `protocol`, `runtime` and `format`, and the reader stops
+    /// there without walking the ledger, the storages and the pools' images behind them.
+    fn read(mut state: &[u8]) -> Result<Self, String> {
+        let entries = rmp::decode::read_map_len(&mut state).map_err(|error| error.to_string())?;
+        if entries < 3 {
+            return Err(format!(
+                "the image has {entries} fields, fewer than its versions"
+            ));
+        }
+        let mut key = [0_u8; 16];
+        let mut versions = |state: &mut &[u8], name: &str| -> Result<Vec<u32>, String> {
+            let read = rmp::decode::read_str(state, &mut key).map_err(|error| error.to_string())?;
+            if read != name {
+                return Err(format!(
+                    "the image leads with {read:?} where {name:?} stands"
+                ));
+            }
+            let count = rmp::decode::read_array_len(state).map_err(|error| error.to_string())?;
+            (0..count)
+                .map(|_| rmp::decode::read_int(state).map_err(|error| error.to_string()))
+                .collect()
+        };
+        let protocol = versions(&mut state, "protocol")?;
+        let runtime = versions(&mut state, "runtime")?;
+        let read =
+            rmp::decode::read_str(&mut state, &mut key).map_err(|error| error.to_string())?;
+        if read != "format" {
+            return Err(format!(
+                "the image leads with {read:?} where \"format\" stands"
+            ));
+        }
+        let format = rmp::decode::read_int(&mut state).map_err(|error| error.to_string())?;
+        Ok(Self {
+            protocol,
+            runtime,
+            format,
+        })
+    }
 }
 
 /// The versions the server's state is written in, beside the state: the image that reads it
@@ -768,6 +806,16 @@ mod tests {
         });
         assert!(matches!(reserved, super::super::ledger::Answer::Done(_)));
         let handoff = server.freeze(settings, lock.hand_over()).unwrap();
+
+        // The state's version header reads as this build's, and a state whose connections
+        // agreed on a protocol version this build does not speak is refused naming it.
+        assert_eq!(Handoff::speaks(&handoff.state), Ok(()));
+        let mut image: Image = ::storage::protocol::decode(&handoff.state).unwrap();
+        let unspoken = VERSIONS.newest() + 1;
+        image.protocol = vec![unspoken];
+        let reason = Handoff::speaks(&::storage::protocol::encode(&image).unwrap()).unwrap_err();
+        assert!(reason.contains(&format!("protocol {unspoken}")), "{reason}");
+
         let (server, _lock) = Server::thaw(handoff, "node".to_owned(), None).unwrap();
         assert_eq!(server.socket().unwrap(), path);
         let control = Arc::new(Control::new().unwrap());
