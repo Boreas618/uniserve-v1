@@ -20,8 +20,10 @@
 //! out every function only host code reaches. Two modules of equal slices compute alike on the
 //! devices: an edit of host code alone changes the module and keeps its slice.
 
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use compile::child::{Outcome, Sink};
@@ -83,23 +85,53 @@ fi
 exec \"$rustc\" \"$@\"
 ";
 
+/// The wrapper installations this process started, which name their temporary files apart.
+static WRAPPER_INSTALLS: AtomicU64 = AtomicU64::new(0);
+
 /// Ensures the constant [`RUSTC_REMAP_WRAPPER`] script exists in `target` without rewriting its
 /// mtime when already up to date, and returns the `--config build.rustc-wrapper=...` argument.
+///
+/// Builds of one target directory may run at once, in one process or several, and each may find
+/// the script missing. Each installation therefore writes the script into a temporary file of its
+/// own, created exclusively and named by the process and the installation, and renames it over
+/// the script: a build sees the whole script or none, and no installation moves away a file
+/// another is still writing. A failed installation removes its temporary file.
 fn rustc_wrapper_config(target: &Path) -> Result<String> {
     let path = target.join(".hlse-rustc-remap.sh");
     let up_to_date = std::fs::read_to_string(&path).is_ok_and(|cur| cur == RUSTC_REMAP_WRAPPER);
     if !up_to_date {
-        let tmp = target.join(format!(".hlse-rustc-remap.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, RUSTC_REMAP_WRAPPER)
-            .map_err(|error| Error::Load(format!("writing {}: {error}", tmp.display())))?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-            .map_err(|error| Error::Load(format!("chmod {}: {error}", tmp.display())))?;
-        std::fs::rename(&tmp, &path)
-            .map_err(|error| Error::Load(format!("installing {}: {error}", path.display())))?;
+        let install = WRAPPER_INSTALLS.fetch_add(1, Ordering::Relaxed);
+        let tmp = target.join(format!(
+            ".hlse-rustc-remap.{}.{install}.tmp",
+            std::process::id()
+        ));
+        let installed = install_wrapper(&tmp, &path);
+        if installed.is_err() {
+            // The file may not exist (its creation failed): nothing is left to remove then.
+            let _ = std::fs::remove_file(&tmp);
+        }
+        installed?;
     }
     let canonical = path.canonicalize().unwrap_or(path);
     let encoded = toml::Value::String(canonical.to_string_lossy().into_owned());
     Ok(format!("build.rustc-wrapper={encoded}"))
+}
+
+/// Writes [`RUSTC_REMAP_WRAPPER`] into the new file `tmp`, which must not exist, makes it
+/// executable and renames it to `path`.
+fn install_wrapper(tmp: &Path, path: &Path) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+        .map_err(|error| Error::Load(format!("creating {}: {error}", tmp.display())))?;
+    file.write_all(RUSTC_REMAP_WRAPPER.as_bytes())
+        .map_err(|error| Error::Load(format!("writing {}: {error}", tmp.display())))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o755))
+        .map_err(|error| Error::Load(format!("chmod {}: {error}", tmp.display())))?;
+    drop(file);
+    std::fs::rename(tmp, path)
+        .map_err(|error| Error::Load(format!("installing {}: {error}", path.display())))
 }
 
 /// Builds the constant Cargo `--config` `target.wasm32-unknown-unknown.rustflags=[...]` argument
@@ -837,5 +869,58 @@ mod tests {
             digest_a,
             "a real source edit must still change the sections digest"
         );
+    }
+
+    /// Builds of several root crates that start at once in one process, into one target
+    /// directory that holds no rustc wrapper yet, all succeed: each installs the wrapper without
+    /// disturbing another's installation.
+    #[test]
+    fn builds_at_once_into_one_new_target_all_succeed() {
+        let crate_at = |root: &std::path::Path, name: &str| {
+            let app = root.join(name);
+            std::fs::create_dir_all(app.join("src")).unwrap();
+            std::fs::write(
+                app.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+                     [workspace]\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+            app
+        };
+
+        // The installations race only within the moments the builds start, so eight builds start
+        // together, over a few rounds, each into a target directory no build installed into yet.
+        for round in 0..4 {
+            let root = tempfile::tempdir().unwrap();
+            let apps: Vec<_> = (0..8)
+                .map(|index| crate_at(root.path(), &format!("app{index}")))
+                .collect();
+            let target = root.path().join("target");
+            let start = std::sync::Barrier::new(apps.len());
+
+            std::thread::scope(|scope| {
+                let builds: Vec<_> = apps
+                    .iter()
+                    .map(|app| {
+                        scope.spawn(|| {
+                            start.wait();
+                            super::binary(app, &target, super::Image::Module)
+                        })
+                    })
+                    .collect();
+                for (app, build) in apps.iter().zip(builds) {
+                    let built = build.join().expect("the build's thread");
+                    assert!(
+                        built.is_ok(),
+                        "round {round}: {} fails to build: {:?}",
+                        app.display(),
+                        built.err()
+                    );
+                }
+            });
+        }
     }
 }
