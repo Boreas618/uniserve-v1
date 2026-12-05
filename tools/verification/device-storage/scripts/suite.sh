@@ -18,7 +18,7 @@ results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design, each searched completely, with the TLC
 # workers each takes.
-design="MC_Tasks:8 MC_Quota:32 MC_Restart:8 MC_Foreign:8 MC_Claims:48 MC_Moves:8 MC_Merge:8 MC_Sessions:4 MC_Derive:32 MC_Device:8"
+design="MC_Tasks:8 MC_Quota:32 MC_Restart:8 MC_Foreign:8 MC_Claims:48 MC_Moves:8 MC_Merge:8 MC_Sessions:4 MC_Derive:32 MC_Device:8 MC_Reclaim:4"
 
 # configuration, hazard switched on, the invariants one of which is reported.
 hazards="
@@ -43,6 +43,9 @@ MC_Sessions UnclaimedSession SessionScoped
 MC_Derive EarlyPublish DeriveHidden
 MC_Claims DiscardedReuse PublishedReadable
 MC_Device NoDeviceAdmission DeviceBound
+MC_Reclaim NoDeadline PendingFinality|Temporal
+MC_Reclaim DropDemandOnDeath Safety
+MC_Reclaim NoWindowExclusion Safety
 "
 
 # configuration and the witnesses it must violate.
@@ -67,7 +70,7 @@ for part in $parts; do
         hazards)
             while read -r config hazard expected; do
                 [ -n "$config" ] || continue
-                if [ "$config" = MC_Finality ]; then
+                if [ "$config" = MC_Finality ] || [ "$config" = MC_Reclaim ]; then
                     TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard tlc_expect "$results" "$config $hazard" "$config" "$expected" &
                 else
                     TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard ONLY="$expected" tlc_expect "$results" "$config $hazard" "$config" "$expected" &

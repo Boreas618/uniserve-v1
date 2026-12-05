@@ -21,6 +21,7 @@ verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/device-storage}/ver
     --verify-module device_storage::moves \
     --verify-module device_storage::procs \
     --verify-module device_storage::queries \
+    --verify-module device_storage::reclaim \
     --verify-module device_storage::retention \
     --verify-module device_storage::sessions \
     --verify-module device_storage::tensors \
