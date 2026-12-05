@@ -710,7 +710,12 @@ class Run:
             else:
                 ((phase, who),) = state.items()
                 st = phase.lower()
-                holder = "move" if who == "Move" else self.proc(who["Proc"])
+                if who == "Move":
+                    holder = "move"
+                elif "Derive" in who:
+                    holder = "derive"
+                else:
+                    holder = self.proc(who["Proc"])
             sto.append(
                 (
                     self.sto(s),
