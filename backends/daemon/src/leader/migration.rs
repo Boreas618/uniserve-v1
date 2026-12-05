@@ -31,7 +31,9 @@
 //! `CacheResume` names): it computes again only the positions below the record's that it
 //! finds no block for, and counts them (`hlse_request_recomputed_tokens_total`). A record
 //! crosses the daemon's exec with its response (`node::handoff::StreamHandoff::record`), and
-//! the next image's stream migrates from it as this one would have. The request's consumer reads one stream throughout
+//! the next image's stream migrates from it as this one would have, with what the stream carries
+//! beside it ([`Continuity`]): a migration whose continuation was not submitted yet, which the
+//! next image submits, and what the consumer read. The request's consumer reads one stream throughout
 //! ([`RequestEvents`]): the new engine continues after the last token it
 //! received and charges the request's whole usage, or continues the
 //! trajectory from the stored step, and the daemon's detokenizer,
@@ -80,7 +82,9 @@ use std::time::Instant;
 
 use proto::request::{
     CachePolicy, CacheResume, Event, GenerationRequest, Lend, MigrationCause, Request, RequestId,
+    wire,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::engine::client::{EventStream, StateSeeds, StreamCancelCause, SubmitError};
 use crate::engine::hold::RequestHold;
@@ -171,12 +175,12 @@ impl Migrator {
         let record = request.clone();
         let (stream, scheduler) = self.hold.submit(request, scheduler).await?;
         let events = RequestEvents {
-            stream,
+            stream: Some(stream),
             request: Some(record),
             num_computed_tokens: 0,
             hold: Some(Arc::clone(&self.hold)),
             routes: self.routes.clone(),
-            decode,
+            decode: decode.map(|next| (next.replica, next.scheduler)),
             max_migrations: self.max_migrations.load(Ordering::Relaxed),
             counted: 0,
             pending: None,
@@ -287,19 +291,98 @@ fn reach_cache(cache: &mut CachePolicy, provenance: Option<CacheResume>, num_com
     }
 }
 
-/// Why a request left its engine, and what the engine stored of it
-/// (`Event::Migratable`).
+/// Why a request left its engine, what the engine stored of it (`Event::Migratable`), and the
+/// engine it left.
+#[derive(Clone)]
 struct Migration {
+    /// The migratable event as the engine stated it, which a handoff carries
+    /// ([`Continuity::migratable`]).
+    event: Event,
     cause: MigrationCause,
     /// The KV a prefill replica lent at a handoff, which the continuation
     /// imports.
     lend: Option<Lend>,
+    /// The epoch of the engine the request left, from which a drain's continuation moves.
+    epoch: u64,
+    /// The private pages the request's life on that engine computed (`EventStream::cache_resume`);
+    /// `None` for an engine that did not admit it, or once the record names them (a migration an
+    /// exec handed over: the handed record states them).
+    provenance: Option<CacheResume>,
 }
 
-/// What the next `recv` or `migrate_pending` carries out.
-enum Pending {
-    /// The request left its engine.
-    Migration(Migration),
+impl Migration {
+    /// The migration `event` states, for a request that left the engine of epoch `epoch`, whose
+    /// life there computed the private pages `provenance` names; `None` for any other event.
+    fn of(event: &Event, epoch: u64, provenance: Option<CacheResume>) -> Option<Self> {
+        match event {
+            Event::Migratable { cause, lend, .. } => Some(Self {
+                event: event.clone(),
+                cause: *cause,
+                lend: lend.clone(),
+                epoch,
+                provenance,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// What a request's events carry across a daemon exec beside the engine stream they read and the
+/// request's record ([`RequestEvents::hand_over`], [`Migrator::take_over`]): the migration the
+/// request left its engine for and whose continuation is not submitted yet, and what its consumer
+/// read. Every field defaults to what an image that wrote none of them meant.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Continuity {
+    /// The migratable event the request left its engine with, prost-encoded (`wire::Event`),
+    /// while its continuation is not submitted: the next image submits it, and takes no engine
+    /// stream over, the engine having ended the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) migratable: Option<Vec<u8>>,
+    /// The epoch of the engine that event came from, from which a drain's continuation moves.
+    #[serde(default)]
+    pub(crate) epoch: u64,
+    /// Whether the consumer received the request's scheduling event; `None` from an image that
+    /// stated none, which meant that it did once it consumed an event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scheduled: Option<bool>,
+    /// The route's coordinates of the decode replica a handoff continues the request on: the
+    /// replica and its scheduler's index in its engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) decode: Option<(u32, u32)>,
+}
+
+impl Continuity {
+    /// The migration the handoff carries.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the carried event is no migratable event this build reads.
+    fn migration(&self) -> Result<Option<Migration>, SubmitError> {
+        let Some(encoded) = &self.migratable else {
+            return Ok(None);
+        };
+        let refused =
+            |error: String| SubmitError::Unavailable(format!("the handed migration: {error}"));
+        let wire: wire::Event = prost::Message::decode(encoded.as_slice())
+            .map_err(|error| refused(error.to_string()))?;
+        let (_, event) =
+            Event::from_wire(wire, None).map_err(|error| refused(error.to_string()))?;
+        Migration::of(&event, self.epoch, None)
+            .map(Some)
+            .ok_or_else(|| refused("not a migratable event".to_owned()))
+    }
+}
+
+/// A request's events as an exec hands them to the next image ([`RequestEvents::hand_over`]).
+pub(crate) struct Handed {
+    /// The engine's identity of the request whose stream the next image takes over; `None` while
+    /// a migration is pending, whose continuation the next image submits instead.
+    pub(crate) engine_request: Option<RequestId>,
+    /// The events the consumer took from that stream.
+    pub(crate) consumed: u64,
+    /// The request's record, the request interface's message (`hlse.request.Request`).
+    pub(crate) record: Option<Vec<u8>>,
+    pub(crate) continuity: Continuity,
 }
 
 /// One request's events across the engines that serve it.
@@ -310,8 +393,9 @@ enum Pending {
 /// `Event::Error` when the request does not migrate. Dropping it before its
 /// terminal event cancels the request on the engine that serves it.
 pub struct RequestEvents {
-    /// The events of the engine that serves the request now.
-    stream: EventStream,
+    /// The events of the engine that serves the request now; `None` for a request an exec handed
+    /// over while its migration was pending, until that migration submits it.
+    stream: Option<EventStream>,
     /// The request's record: the request as last submitted, with the tokens it committed or the
     /// trajectory steps an engine stored; `None` for a request that does not resume, and once
     /// the request ended or was cancelled.
@@ -327,15 +411,18 @@ pub struct RequestEvents {
     hold: Option<Arc<RequestHold>>,
     /// The deployment's replicas, whose routing places a continuation a loss or a handoff moves.
     routes: Option<Weak<dyn Router>>,
-    /// The decode replica a handoff continues the request on.
-    decode: Option<Next>,
+    /// The route's coordinates of the decode replica a handoff continues the request on: the
+    /// replica and its scheduler's index in its engine (`Next`).
+    decode: Option<(u32, u32)>,
     max_migrations: u32,
     /// Migrations counted against `max_migrations` so far: those caused by
     /// losses and by failed transfers.
     counted: u32,
-    /// A migration or a refusal `poll_step` met, which the next `recv` or
-    /// `migrate_pending` carries out.
-    pending: Option<Pending>,
+    /// The migration the request left its engine for, which the next `recv` or
+    /// `migrate_pending` carries out. It stays here until its continuation is submitted or
+    /// refused: a caller may drop the future carrying it out (a keep-alive's timeout, an exec's
+    /// pause), and the next `recv`, or the next image, carries it out again from the start.
+    pending: Option<Migration>,
     /// Whether the stream resumed on another engine, whose scheduling event
     /// repeats one the consumer received. A migration that happened *before*
     /// the consumer received any scheduling event leaves this false: the
@@ -364,36 +451,51 @@ pub struct RequestEvents {
 impl Migrator {
     /// The events of a request this process takes over from the image before its exec: the
     /// engine's stream `stream`, which goes on after the `consumed` events the previous
-    /// consumer reached, with the request's `record` that image held. A request with its
-    /// record migrates through this migrator's hold as one submitted here does; one without it
-    /// (an image that passed none over) ends with its engine.
+    /// consumer reached, with the request's `record` that image held and what its events carried
+    /// (`continuity`). A request with its record migrates through this migrator's hold as one
+    /// submitted here does; one without it (an image that passed none over) ends with its engine.
+    /// A request handed over with its migration pending has no stream (`None`): its next `recv`
+    /// carries the migration out.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the handed migration is no migratable event this build reads.
     pub(crate) fn take_over(
         &self,
-        stream: EventStream,
+        stream: Option<EventStream>,
         consumed: u64,
         record: Option<Request>,
-    ) -> RequestEvents {
+        continuity: &Continuity,
+    ) -> Result<RequestEvents, SubmitError> {
         let num_computed_tokens = record
             .as_ref()
             .and_then(|record| record.cache().resume)
             .map_or(0, |resume| resume.num_computed_tokens);
-        RequestEvents {
+        let pending = continuity.migration()?;
+        if let Some(migration) = &pending {
+            tracing::info!(
+                cause = ?migration.cause,
+                "a request handed over with its migration pending continues from its record"
+            );
+        }
+        let scheduled = continuity.scheduled.unwrap_or(consumed > 0);
+        Ok(RequestEvents {
             stream,
             hold: record.as_ref().map(|_| Arc::clone(&self.hold)),
             routes: self.routes.clone(),
             request: record,
             num_computed_tokens,
-            decode: None,
+            decode: continuity.decode,
             max_migrations: self.max_migrations.load(Ordering::Relaxed),
             counted: 0,
-            pending: None,
-            resumed: consumed > 0,
-            scheduled: consumed > 0,
+            pending,
+            resumed: scheduled,
+            scheduled,
             prompt_positions: 0,
             repeated_positions: 0,
             migrated_at: None,
             open: true,
-        }
+        })
     }
 }
 
@@ -402,13 +504,16 @@ impl RequestEvents {
     /// `None` once the request ended.
     async fn next_event(&mut self) -> Option<Event> {
         loop {
-            if let Some(pending) = self.pending.take() {
-                match self.carry_out(pending).await {
+            if self.pending.is_some() {
+                match self.carry_out().await {
                     Ok(()) => continue,
                     Err(event) => return self.deliver(Some(event)),
                 }
             }
-            match self.stream.recv().await {
+            let Some(stream) = self.stream.as_mut() else {
+                return self.deliver(None);
+            };
+            match stream.recv().await {
                 Some(event) => {
                     if let Some(event) = self.pends(event) {
                         return self.deliver(Some(event));
@@ -425,8 +530,12 @@ impl RequestEvents {
         match event {
             // A media request's continuation finds its trajectory by key: the stored steps
             // the event states are not part of its record.
-            Event::Migratable { cause, lend, .. } => {
-                self.pending = Some(Pending::Migration(Migration { cause, lend }));
+            Event::Migratable { .. } => {
+                let (epoch, provenance) = self
+                    .stream
+                    .as_ref()
+                    .map_or((0, None), |stream| (stream.epoch(), stream.cache_resume()));
+                self.pending = Migration::of(&event, epoch, provenance);
                 None
             }
             // The record's alone: its consumer reads tokens and scores.
@@ -440,11 +549,15 @@ impl RequestEvents {
         }
     }
 
-    /// Carries out `pending`.
-    async fn carry_out(&mut self, pending: Pending) -> Result<(), Event> {
-        match pending {
-            Pending::Migration(migration) => self.migrate(migration).await,
-        }
+    /// Carries out the pending migration, which stays pending until its continuation is
+    /// submitted or refused: dropping this future leaves it for the next call.
+    async fn carry_out(&mut self) -> Result<(), Event> {
+        let Some(migration) = self.pending.clone() else {
+            return Ok(());
+        };
+        let carried = self.migrate(migration).await;
+        self.pending = None;
+        carried
     }
 
     /// What the consumer receives of `event`, less what it received from an
@@ -471,7 +584,7 @@ impl RequestEvents {
     /// request from here on, which scores again every prompt position the
     /// consumer received (`repeated_positions`).
     fn continue_on(&mut self, stream: EventStream) {
-        self.stream = stream;
+        self.stream = Some(stream);
         self.repeated_positions = self.prompt_positions;
     }
 
@@ -529,12 +642,22 @@ impl RequestEvents {
     fn close(&mut self, cause: StreamCancelCause) {
         self.open = false;
         self.request = None;
-        self.stream.cancel_at_consumed_prefix(cause);
+        self.pending = None;
+        if let Some(stream) = &mut self.stream {
+            stream.cancel_at_consumed_prefix(cause);
+        }
     }
 
     /// Submits the request again, with its generated tokens or the
     /// trajectory steps the engine stored, to the engine that serves next,
     /// and goes on with that engine's events.
+    ///
+    /// Nothing of the request's events changes before the continuation is submitted: the record
+    /// the continuation is made from, the hold and decode replica a route names, and the count of
+    /// migrations against `max_migrations` follow the submission. A caller that drops this future
+    /// at any of its awaits (the hold's readiness, the route, the submission, which cancels a
+    /// continuation its engine has not accepted) therefore leaves the request as the migratable
+    /// event left it, and the migration is carried out again from the start.
     ///
     /// # Errors
     ///
@@ -546,7 +669,7 @@ impl RequestEvents {
         let started = Instant::now();
         tracing::info!(
             ?cause,
-            request = self.stream.id().0,
+            request = self.stream.as_ref().map(|stream| stream.id().0),
             "a response migrates to the engine that serves it now"
         );
         let failed = |message: String| Event::Error { message };
@@ -555,21 +678,21 @@ impl RequestEvents {
                 "the request was cancelled while it migrated".to_owned(),
             ));
         }
-        let (Some(request), Some(hold)) = (&mut self.request, &mut self.hold) else {
+        let (Some(record), Some(hold)) = (&self.request, &self.hold) else {
             return Err(failed(
                 "the request's engine stopped serving it, and it does not migrate".to_owned(),
             ));
         };
+        let mut record = record.clone();
+        let hold = Arc::clone(hold);
         // A loss and a failed transfer are failures the next attempt may meet
         // again; a drain and a handoff are the deployment's own decisions.
-        if matches!(cause, MigrationCause::Loss | MigrationCause::Transfer) {
-            if self.counted >= self.max_migrations {
-                return Err(failed(format!(
-                    "the request's workers were lost or its transfers failed {} times",
-                    self.counted + 1
-                )));
-            }
-            self.counted += 1;
+        let counted = matches!(cause, MigrationCause::Loss | MigrationCause::Transfer);
+        if counted && self.counted >= self.max_migrations {
+            return Err(failed(format!(
+                "the request's workers were lost or its transfers failed {} times",
+                self.counted + 1
+            )));
         }
         // Admission resolves the current owner first. After a daemon handoff that owner supplies
         // both the engine and the continuation's state. The request waits as every held
@@ -577,85 +700,93 @@ impl RequestEvents {
         // takes to start one (a relaunch captures every graph again), or until no engine will
         // serve, which fails it with the reason. Its client bounds the wait too: a disconnect
         // drops these events and cancels it.
-        let (client, continuation, scheduler) = match cause {
-            // A drain and a failed transfer are the serving replica's own: its engine, or the
-            // one of the epoch it moves to, serves the request next. The continuation names no
-            // scheduler: the next engine's are of another epoch, not the ones the routing program
-            // chose among, and its least loaded takes it.
-            MigrationCause::Drain | MigrationCause::Transfer => {
-                // A request an epoch change moves to an epoch computing other numerics
-                // continues with the state it reached (`in_flight = keep`).
-                let previous_epoch = (cause == MigrationCause::Drain).then(|| self.stream.epoch());
-                let (client, kept) = hold
-                    .ready(previous_epoch)
-                    .await
-                    .map_err(|error| failed(format!("the request could not migrate: {error}")))?;
-                let continuation = continuation(
-                    request,
-                    &migration,
-                    kept,
-                    self.stream.cache_resume(),
-                    self.num_computed_tokens,
-                );
-                (client, continuation, None)
-            }
-            // A loss and a handoff are routed by the deployment's schedule over the replicas
-            // serving then: a handoff to the decode replica its route named while that one
-            // serves, a loss wherever the schedule places it. A replica that lost its engine
-            // serves nothing until its replacement does, so its requests continue on the replicas
-            // that serve rather than wait for a relaunch that may never serve; with no replica
-            // serving, the route waits until one does.
-            MigrationCause::Loss | MigrationCause::Handoff => {
-                let named = match (cause, self.decode.take()) {
-                    (MigrationCause::Handoff, Some(next)) => Some((next.replica, next.scheduler)),
-                    _ => None,
-                };
-                let mut continuation = continuation(
-                    request,
-                    &migration,
-                    None,
-                    self.stream.cache_resume(),
-                    self.num_computed_tokens,
-                );
-                let routes = self
-                    .routes
-                    .as_ref()
-                    .and_then(Weak::upgrade)
-                    .ok_or_else(|| {
-                        failed(
-                            "the request could not migrate: the deployment serves no more"
-                                .to_owned(),
-                        )
-                    })?;
-                let target = routes
-                    .route(&continuation, named)
-                    .await
-                    .map_err(|error| failed(format!("the request could not migrate: {error}")))?;
-                drop(routes);
-                // A continuation the schedule routes as a new request (one lost before its first
-                // token) hands its KV off as a new request does when its route names a decode
-                // replica; a continuation carrying tokens or a lend is generated where admitted.
-                let transfer = target.decode.is_some();
-                // A media request is never a handoff's: it carries no KV to hand off.
-                if let Request::Generation(record) = request {
-                    record.transfer = transfer;
-                }
-                if let Request::Generation(submitted) = &mut continuation {
-                    submitted.transfer = transfer;
-                }
-                *hold = Arc::clone(&target.first.hold);
-                self.decode = target.decode;
-                let (client, _) =
-                    target.first.hold.ready(None).await.map_err(|error| {
+        let (client, continuation, scheduler, routed) =
+            match cause {
+                // A drain and a failed transfer are the serving replica's own: its engine, or the
+                // one of the epoch it moves to, serves the request next. The continuation names no
+                // scheduler: the next engine's are of another epoch, not the ones the routing program
+                // chose among, and its least loaded takes it.
+                MigrationCause::Drain | MigrationCause::Transfer => {
+                    // A request an epoch change moves to an epoch computing other numerics
+                    // continues with the state it reached (`in_flight = keep`).
+                    let previous_epoch =
+                        (cause == MigrationCause::Drain).then_some(migration.epoch);
+                    let (client, kept) = hold.ready(previous_epoch).await.map_err(|error| {
                         failed(format!("the request could not migrate: {error}"))
                     })?;
-                (client, continuation, Some(target.first.scheduler))
-            }
-        };
+                    let continuation = continuation(
+                        &mut record,
+                        &migration,
+                        kept,
+                        migration.provenance,
+                        self.num_computed_tokens,
+                    );
+                    (client, continuation, None, None)
+                }
+                // A loss and a handoff are routed by the deployment's schedule over the replicas
+                // serving then: a handoff to the decode replica its route named while that one
+                // serves, a loss wherever the schedule places it. A replica that lost its engine
+                // serves nothing until its replacement does, so its requests continue on the replicas
+                // that serve rather than wait for a relaunch that may never serve; with no replica
+                // serving, the route waits until one does.
+                MigrationCause::Loss | MigrationCause::Handoff => {
+                    let named = match cause {
+                        MigrationCause::Handoff => self.decode,
+                        _ => None,
+                    };
+                    let mut continuation = continuation(
+                        &mut record,
+                        &migration,
+                        None,
+                        migration.provenance,
+                        self.num_computed_tokens,
+                    );
+                    let routes = self
+                        .routes
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .ok_or_else(|| {
+                            failed(
+                                "the request could not migrate: the deployment serves no more"
+                                    .to_owned(),
+                            )
+                        })?;
+                    let target = routes.route(&continuation, named).await.map_err(|error| {
+                        failed(format!("the request could not migrate: {error}"))
+                    })?;
+                    drop(routes);
+                    // A continuation the schedule routes as a new request (one lost before its first
+                    // token) hands its KV off as a new request does when its route names a decode
+                    // replica; a continuation carrying tokens or a lend is generated where admitted.
+                    let transfer = target.decode.is_some();
+                    // A media request is never a handoff's: it carries no KV to hand off.
+                    if let Request::Generation(record) = &mut record {
+                        record.transfer = transfer;
+                    }
+                    if let Request::Generation(submitted) = &mut continuation {
+                        submitted.transfer = transfer;
+                    }
+                    let (client, _) = target.first.hold.ready(None).await.map_err(|error| {
+                        failed(format!("the request could not migrate: {error}"))
+                    })?;
+                    let scheduler = Some(target.first.scheduler);
+                    (client, continuation, scheduler, Some(target))
+                }
+            };
         let (stream, _scheduler) = client
             .submit(continuation, scheduler)
             .await
             .map_err(|error| failed(format!("the request could not migrate: {error}")))?;
+        // The continuation is submitted: the record, the replica a route chose and the count
+        // follow it.
+        self.request = Some(record);
+        if counted {
+            self.counted += 1;
+        }
+        if let Some(target) = routed {
+            self.hold = Some(target.first.hold);
+            self.decode = target.decode.map(|next| (next.replica, next.scheduler));
+        }
         // The previous engine's stream ended with its migratable event.
         self.continue_on(stream);
         // Whether the next engine's scheduling repeats one the consumer read
@@ -681,7 +812,11 @@ impl RequestEvents {
             if self.pending.is_some() {
                 return Poll::Ready(Step::Migrate);
             }
-            match ready!(self.stream.poll_recv(cx)) {
+            let Some(stream) = self.stream.as_mut() else {
+                self.finish();
+                return Poll::Ready(Step::Ended);
+            };
+            match ready!(stream.poll_recv(cx)) {
                 Some(event) => {
                     if let Some(event) = self.pends(event) {
                         self.observe(&event);
@@ -697,6 +832,9 @@ impl RequestEvents {
     }
 
     /// Receives the next event, transparently migrating across engine boundaries.
+    ///
+    /// Waiting is cancel-safe: a migration in progress stays pending when the future is
+    /// dropped, and the next call carries it out.
     pub async fn recv(&mut self) -> Option<Event> {
         self.next_event().await
     }
@@ -711,7 +849,7 @@ impl RequestEvents {
             if self.pending.is_some() {
                 return None;
             }
-            let event = self.stream.same_step()?;
+            let event = self.stream.as_mut()?.same_step()?;
             if let Some(event) = self.pends(event) {
                 self.observe(&event);
                 return Some(event);
@@ -721,10 +859,7 @@ impl RequestEvents {
 
     /// Executes a pending migration discovered by [`Self::poll_step`].
     pub async fn migrate_pending(&mut self) -> Result<(), Event> {
-        match self.pending.take() {
-            Some(pending) => self.carry_out(pending).await,
-            None => Ok(()),
-        }
+        self.carry_out().await
     }
 
     /// Cancels the stream on consumer disconnect or early handler completion.
@@ -732,37 +867,56 @@ impl RequestEvents {
         self.close(StreamCancelCause::DroppedStream);
     }
 
-    /// Detaches the stream for daemon hot-restart handoff.
-    pub fn hand_over(&mut self) {
+    /// Detaches the request for a daemon exec and states what the next image goes on from
+    /// ([`Migrator::take_over`]): the engine stream it takes over, at the events the consumer
+    /// took, the request's record, and what its events carry; `None` for a request that ended,
+    /// or that an engine dropped before admitting it.
+    ///
+    /// A request whose migration is pending names no stream: the engine ended it with the
+    /// migratable event the handoff carries, and the next image submits its continuation.
+    pub(crate) fn hand_over(&mut self) -> Option<Handed> {
+        if !self.open {
+            return None;
+        }
+        let engine_request = match &self.pending {
+            Some(_) => None,
+            None => Some(self.stream.as_ref()?.engine_id()?),
+        };
+        let migratable = self.pending.as_ref().map(|migration| {
+            let (event, _) = migration.event.to_wire(RequestId(0));
+            prost::Message::encode_to_vec(&event)
+        });
+        let handed = Handed {
+            engine_request,
+            consumed: self.stream.as_ref().map_or(0, EventStream::consumed),
+            record: self.record(),
+            continuity: Continuity {
+                migratable,
+                epoch: self.pending.as_ref().map_or(0, |migration| migration.epoch),
+                scheduled: Some(self.scheduled),
+                decode: self.decode,
+            },
+        };
         self.open = false;
         self.request = None;
-        self.stream.hand_over();
+        self.pending = None;
+        if let Some(stream) = &mut self.stream {
+            stream.hand_over();
+        }
+        Some(handed)
     }
 
-    /// Returns the active engine request identifier if still open.
-    pub fn engine_request_id(&self) -> Option<RequestId> {
-        self.open.then(|| self.stream.engine_id()).flatten()
-    }
-
-    /// Returns `(consumed_events, generated_tokens)`.
-    pub fn progress(&self) -> (u64, u64) {
-        let tokens = match &self.request {
-            Some(Request::Generation(generation)) => generation.generated_token_ids.len() as u64,
-            Some(Request::Media(_)) | None => 0,
-        };
-        (self.stream.consumed(), tokens)
-    }
-
-    /// Encodes the resumable request record for handoff.
-    pub fn record(&self) -> Option<Vec<u8>> {
-        // The record is the request interface's own message, the one the handoff schema names
-        // (`hlse.request.Request`), stating the private pages and the position reached.
+    /// The resumable request record a handoff carries: the request interface's own message, the
+    /// one the handoff schema names (`hlse.request.Request`), stating the private pages the
+    /// request's life computed (those of the engine a pending migration left) and the position
+    /// reached.
+    fn record(&self) -> Option<Vec<u8>> {
         let mut record = self.request.clone()?;
-        reach_cache(
-            record.cache_mut(),
-            self.stream.cache_resume(),
-            self.num_computed_tokens,
-        );
+        let provenance = match &self.pending {
+            Some(migration) => migration.provenance,
+            None => self.stream.as_ref().and_then(EventStream::cache_resume),
+        };
+        reach_cache(record.cache_mut(), provenance, self.num_computed_tokens);
         Some(prost::Message::encode_to_vec(&record.to_wire()))
     }
 }
@@ -1221,7 +1375,9 @@ mod tests {
         });
         let stream = client.take_over(RequestId(5), 0).unwrap();
         let migrator = Migrator::new(Arc::new(RequestHold::new()), 0, None);
-        let mut events = migrator.take_over(stream, 0, None);
+        let mut events = migrator
+            .take_over(Some(stream), 0, None, &Continuity::default())
+            .unwrap();
         assert!(matches!(events.recv().await, Some(Event::Error { .. })));
     }
 
@@ -1321,7 +1477,14 @@ mod tests {
         });
         let hold = Arc::new(RequestHold::new());
         let migrator = Migrator::new(Arc::clone(&hold), 0, None);
-        let mut events = migrator.take_over(stream, 1, Some(Request::Generation(Box::new(record))));
+        let mut events = migrator
+            .take_over(
+                Some(stream),
+                1,
+                Some(Request::Generation(Box::new(record))),
+                &Continuity::default(),
+            )
+            .unwrap();
         let (next, next_engine) = scripted_client(2, |_| vec![finished(2)]);
         hold.set_target(HoldTarget::Engine(Arc::new(next)));
 
@@ -1417,6 +1580,190 @@ mod tests {
         assert_eq!(continued.generated_token_ids, [u32::from(b'a')]);
     }
 
+    /// The events the next image of a daemon exec goes on with: `events` handed over as a
+    /// response's choice crosses the exec, encoded and decoded as the handoff carries it
+    /// (`node::choices::ChoiceHandoff`), and taken over on `leader`'s replica `replica`.
+    fn across_exec(
+        leader: &crate::leader::Leader,
+        replica: usize,
+        events: &mut RequestEvents,
+    ) -> RequestEvents {
+        use crate::node::choices::ChoiceHandoff;
+
+        let handed = events.hand_over().expect("an open request is handed over");
+        let handoff = ChoiceHandoff {
+            replica,
+            engine_request: handed.engine_request.map_or(0, |id| id.0),
+            consumed: handed.consumed,
+            record: handed.record,
+            ended: false,
+            continuity: handed.continuity,
+        };
+        let encoded = service::msgpack::encode(&handoff).unwrap();
+        let handoff: ChoiceHandoff = service::msgpack::decode_lenient(&encoded).unwrap();
+        let record = handoff
+            .record
+            .as_deref()
+            .map(|bytes| Request::from_wire(prost::Message::decode(bytes).unwrap()).unwrap());
+        leader
+            .take_over(
+                handoff.replica,
+                RequestId(handoff.engine_request),
+                handoff.consumed,
+                record,
+                &handoff.continuity,
+            )
+            .unwrap()
+    }
+
+    /// The tokens `events` delivers until its terminal event, which it returns, reading each step
+    /// as a response does (`node::responses`): its first event, then the rest of its unit. Fails
+    /// when the request ends without a terminal event or delivers nothing for five seconds.
+    async fn read_to_end(events: &mut RequestEvents, tokens: &mut Vec<u32>) -> Event {
+        let mut take = |event: Event| match event {
+            Event::TextToken { id, .. } => {
+                tokens.push(id);
+                None
+            }
+            event if event.is_terminal() => Some(event),
+            _ => None,
+        };
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("the request goes on")
+                .expect("the request ends with a terminal event");
+            if let Some(end) = take(event) {
+                return end;
+            }
+            while let Some(event) = events.same_step() {
+                if let Some(end) = take(event) {
+                    return end;
+                }
+            }
+        }
+    }
+
+    /// A drained request whose continuation waits for the next epoch's engine while the
+    /// response's keep-alive expires, which drops the receive carrying the migration out, goes
+    /// on when the response receives again: the migration stays pending, and the consumer reads
+    /// every token once and the finish.
+    #[tokio::test]
+    async fn a_migration_whose_receive_is_dropped_goes_on_at_the_next_receive() {
+        let hold = Arc::new(RequestHold::new());
+        let (first, _) = scripted_client(1, |_| {
+            let token = |letter: u8| Event::TextToken {
+                id: u32::from(letter),
+                logprob: None,
+            };
+            vec![
+                scheduling(),
+                token(b'a'),
+                token(b'b'),
+                migratable(MigrationCause::Drain, 0, &[]),
+            ]
+        });
+        // Held to the test's end, as a replica holds the client it serves through ([`deployment`]).
+        let first = Arc::new(first);
+        hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
+        let migrator = Migrator::new(Arc::clone(&hold), 0, None);
+        let (mut events, _) = migrator
+            .submit(Request::Generation(Box::new(request(4))), None, None)
+            .await
+            .unwrap();
+        // The epoch the engine drains to has no engine yet: the continuation waits for one.
+        hold.set_target(HoldTarget::Holding);
+
+        // The response waits its keep-alive (`NextEvent::Idle`) while the continuation waits,
+        // which drops the receive.
+        let mut tokens = Vec::new();
+        while let Ok(event) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await
+        {
+            match event {
+                Some(Event::TextToken { id, .. }) => tokens.push(id),
+                Some(event) if event.is_terminal() => panic!("{event:?}"),
+                Some(_) => {}
+                None => panic!("the request ended before its engine drained"),
+            }
+        }
+        assert_eq!(tokens, b"ab".map(u32::from));
+
+        hold.set_target(HoldTarget::Engine(client()));
+        let end = read_to_end(&mut events, &mut tokens).await;
+        assert!(matches!(end, Event::Finished { .. }), "{end:?}");
+        assert_eq!(tokens, b"abcd".map(u32::from));
+    }
+
+    /// An exec whose pause reaches a response right after the step of a prefill replica's first
+    /// token, whose unit ends with the handoff's migratable event, hands the pending handoff
+    /// over: the next image submits the continuation to the decode replica with the lend and
+    /// the token, and its consumer reads every token once and the finish.
+    #[tokio::test]
+    async fn an_exec_after_a_handoff_step_continues_on_the_decode_replica() {
+        let token = |letter: u8| Event::TextToken {
+            id: u32::from(letter),
+            logprob: None,
+        };
+        // The prefill replica's first token and its handoff are one step; its journal holds
+        // nothing past them.
+        let (first, _) =
+            crate::test_support::scripted_steps_client(1, move |arrival| match arrival {
+                Arrival::Submitted(_) => vec![
+                    vec![scheduling()],
+                    vec![
+                        token(b'a'),
+                        Event::Migratable {
+                            cause: MigrationCause::Handoff,
+                            denoised_steps: 0,
+                            stored_layout: Vec::new(),
+                            lend: Some(lend()),
+                        },
+                    ],
+                ],
+                Arrival::TakenOver(_) => Vec::new(),
+            });
+        let (second, second_engine) = scripted_client(1, move |_| {
+            vec![scheduling(), token(b'b'), token(b'c'), finished(3)]
+        });
+        let leader = crate::test_support::leader_over(
+            "sim-model".into(),
+            vec![Arc::new(first), Arc::new(second)],
+        );
+        let (mut events, _) = leader
+            .submit_routed(
+                Request::Generation(Box::new(request(3))),
+                Some((0, 0)),
+                Some((1, 0)),
+            )
+            .await
+            .unwrap();
+
+        // The response reads the step of the first token whole, and its loop's next turn meets
+        // the exec's pause.
+        let mut tokens = Vec::new();
+        while tokens.is_empty() {
+            let event = events.recv().await.expect("the prefill replica serves");
+            for event in std::iter::once(event).chain(std::iter::from_fn(|| events.same_step())) {
+                match event {
+                    Event::TextToken { id, .. } => tokens.push(id),
+                    event if event.is_terminal() => panic!("{event:?}"),
+                    _ => {}
+                }
+            }
+        }
+        let mut next = across_exec(&leader, 0, &mut events);
+        drop(events);
+
+        let end = read_to_end(&mut next, &mut tokens).await;
+        assert!(matches!(end, Event::Finished { .. }), "{end:?}");
+        assert_eq!(tokens, b"abc".map(u32::from));
+        let Ok(Request::Generation(continued)) = second_engine.submitted.try_recv() else {
+            panic!("the decode replica took no token request");
+        };
+        assert_eq!(continued.lend, Some(lend()));
+        assert_eq!(continued.generated_token_ids, [u32::from(b'a')]);
+    }
+
     /// A media request continues from the calls its previous life computed, its pages named by
     /// the provenance its engine stated, and never from fewer calls than an earlier life
     /// reached.
@@ -1430,10 +1777,7 @@ mod tests {
             cache: CachePolicy::default(),
             containers: Vec::new(),
         }));
-        let drained = Migration {
-            cause: MigrationCause::Drain,
-            lend: None,
-        };
+        let drained = Migration::of(&migratable(MigrationCause::Drain, 0, &[]), 4, None).unwrap();
         let provenance = CacheResume {
             epoch: 4,
             request_id: 17,

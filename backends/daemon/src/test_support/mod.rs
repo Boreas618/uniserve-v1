@@ -294,6 +294,16 @@ pub(crate) fn scripted_client(
     scripted_client_with(epoch, engine_info(), SCRIPTED_PERIOD, script)
 }
 
+/// A client of a serving engine of epoch `epoch` driven by `script`, which states the request's
+/// events in the units an engine writes each step's events in ([`proto::STEP_EVENTS`]): each
+/// inner list is one frame, which the daemon reads as one step (`EventStream::same_step`).
+pub(crate) fn scripted_steps_client(
+    epoch: u64,
+    script: impl Fn(Arrival<'_>) -> Vec<Vec<Event>> + Send + 'static,
+) -> (EngineClient, ScriptedEngine) {
+    scripted_units(epoch, engine_info(), SCRIPTED_PERIOD, script)
+}
+
 /// A client of a serving engine of epoch `epoch`, serving `info`, whose controllers are due
 /// every `controller_period`, driven by `script`.
 pub(crate) fn scripted_client_with(
@@ -301,6 +311,23 @@ pub(crate) fn scripted_client_with(
     info: EngineInfo,
     controller_period: std::time::Duration,
     script: impl Fn(Arrival<'_>) -> Vec<Event> + Send + 'static,
+) -> (EngineClient, ScriptedEngine) {
+    // Each event is a step of its own, as an engine that states its events one at a time.
+    scripted_units(epoch, info, controller_period, move |arrival| {
+        script(arrival)
+            .into_iter()
+            .map(|event| vec![event])
+            .collect()
+    })
+}
+
+/// [`scripted_client_with`] for a `script` that states its events in step units
+/// ([`scripted_steps_client`]).
+fn scripted_units(
+    epoch: u64,
+    info: EngineInfo,
+    controller_period: std::time::Duration,
+    script: impl Fn(Arrival<'_>) -> Vec<Vec<Event>> + Send + 'static,
 ) -> (EngineClient, ScriptedEngine) {
     let (daemon, engine) = UnixStream::pair().expect("a socket pair");
     let reader = Connection::new(daemon).expect("the daemon's end of the request link");
@@ -326,7 +353,7 @@ pub(crate) fn scripted_client_with(
             // engine's `lose_requests` states `Draining` and its failure states `Failed` first:
             // the daemon then holds a lost request's continuation until another engine serves,
             // instead of submitting it to this one again.
-            let events = |engine: &mut Connection, id: RequestId, events: Vec<Event>| {
+            let event_frames = |engine: &mut Connection, id: RequestId, events: Vec<Event>| {
                 events.into_iter().try_for_each(|event| {
                     if matches!(
                         event,
@@ -357,6 +384,29 @@ pub(crate) fn scripted_client_with(
                             })?;
                     }
                     write(engine, wire::from_engine::Kind::Event(event))
+                })
+            };
+            // A unit of several events is one frame; such a step carries no media.
+            let events = |engine: &mut Connection, id: RequestId, units: Vec<Vec<Event>>| {
+                units.into_iter().try_for_each(|unit| {
+                    if unit.len() < 2 {
+                        return event_frames(engine, id, unit);
+                    }
+                    let events = unit
+                        .iter()
+                        .map(|event| {
+                            let (event, media) = event.to_wire(id);
+                            assert!(
+                                media.is_none(),
+                                "a scripted step of several events carries no media"
+                            );
+                            event
+                        })
+                        .collect();
+                    write(
+                        engine,
+                        wire::from_engine::Kind::Events(wire::Events { events }),
+                    )
                 })
             };
             while let Ok((frame, descriptors)) = engine.recv_next_with::<wire::ToEngine>() {
@@ -408,7 +458,7 @@ pub(crate) fn scripted_client_with(
                             Some(named) => {
                                 events(&mut engine, id, script(Arrival::TakenOver(named)))
                             }
-                            None if cancelled => events(
+                            None if cancelled => event_frames(
                                 &mut engine,
                                 id,
                                 vec![Event::Finished {

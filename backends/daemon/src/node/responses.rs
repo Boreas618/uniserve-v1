@@ -998,6 +998,7 @@ pub(super) async fn resume_compute_request(
             consumed: stream.consumed,
             record: stream.record.clone(),
             ended: false,
+            continuity: stream.continuity.clone(),
         }]
     } else {
         stream.choices.clone()
@@ -1022,6 +1023,7 @@ pub(super) async fn resume_compute_request(
             RequestId(handoff.engine_request),
             handoff.consumed,
             record,
+            &handoff.continuity,
         ) {
             Ok(events) => {
                 // The previous image handed the request over unrecorded; this one records it.
@@ -1152,6 +1154,7 @@ async fn run_compute_loop(
             engine_request: first.engine_request,
             consumed: first.consumed,
             record: first.record,
+            continuity: first.continuity,
             session,
             streamed,
             return_logprobs,
@@ -1462,6 +1465,7 @@ mod tests {
             engine_request: 7,
             consumed: 3,
             record: None,
+            continuity: Default::default(),
             session: b"session".to_vec(),
             streamed: true,
             return_logprobs: false,

@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::Leader;
-use super::migration::RequestEvents;
+use super::migration::{Continuity, RequestEvents};
 
 /// Where a running job's driver stopped its request's event stream for an exec, as a change
 /// stream's resume token (MongoDB's `resumeToken`) names where a consumer goes on: the engine
@@ -48,6 +48,9 @@ pub(crate) struct ResumeToken {
     pub(crate) engine_request: u64,
     pub(crate) consumed: u64,
     pub(crate) record: Option<Vec<u8>>,
+    /// What the request's events carry across the exec beside its stream and record.
+    #[serde(default)]
+    pub(crate) continuity: Continuity,
 }
 
 /// A job as an exec hands it to the next image, as a save hands a suspended domain's state to
@@ -554,15 +557,15 @@ pub(crate) async fn drive(
                     pause = None;
                     continue;
                 };
-                let stream = events.engine_request_id().map(|engine_request| ResumeToken {
+                let stream = events.hand_over().map(|handed| ResumeToken {
                     replica,
-                    engine_request: engine_request.0,
-                    consumed: events.progress().0,
-                    record: events.record(),
+                    engine_request: handed.engine_request.map_or(0, |id| id.0),
+                    consumed: handed.consumed,
+                    record: handed.record,
+                    continuity: handed.continuity,
                 });
                 match stream {
                     Some(stream) => {
-                        events.hand_over();
                         let _ = reply.send(stream);
                         info!(job = %id, "a job's request is handed over at the daemon's restart");
                         return;
@@ -671,6 +674,7 @@ pub(crate) fn resume(leader: &Arc<Leader>) {
             proto::request::RequestId(stream.engine_request),
             stream.consumed,
             record,
+            &stream.continuity,
         );
         let limits = leader.server_config().video_jobs;
         match taken {
