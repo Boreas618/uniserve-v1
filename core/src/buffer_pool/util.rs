@@ -1473,6 +1473,94 @@ pub(crate) fn str_eq(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether the bytes `a[a_from..a_to]` equal `b[b_from..b_to]`.
+fn bytes_range_eq(
+    a: &[u8],
+    a_from: usize,
+    a_to: usize,
+    b: &[u8],
+    b_from: usize,
+    b_to: usize,
+) -> bool
+    requires
+        a_from <= a_to <= a@.len(),
+        b_from <= b_to <= b@.len(),
+{
+    if a_to - a_from != b_to - b_from {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a_to - a_from
+        invariant
+            a_from <= a_to <= a@.len(),
+            b_from <= b_to <= b@.len(),
+            a_to - a_from == b_to - b_from,
+            0 <= i <= a_to - a_from,
+        decreases a_to - a_from - i,
+    {
+        if a[a_from + i] != b[b_from + i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// The end of the entry of a comma-separated list `s` that starts at `from`: the index of the
+/// next comma at or after `from`, or the list's length.
+fn entry_end(s: &[u8], from: usize) -> (end: usize)
+    requires
+        from <= s@.len(),
+    ensures
+        from <= end <= s@.len(),
+{
+    let mut end = from;
+    while end < s.len() && s[end] != b','
+        invariant
+            from <= end <= s@.len(),
+        decreases s@.len() - end,
+    {
+        end = end + 1;
+    }
+    end
+}
+
+/// Whether two device memories share a device. A device memory is named by the devices its
+/// group's ranks address, as a comma-separated list of `host/device` entries (the engine's
+/// worker group); two memories of different parallel configurations over the same GPUs (a TP4
+/// group and a TP2 group on two of its four GPUs) have different names and share devices.
+/// Empty entries name no device.
+pub(crate) fn devices_meet(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            0 <= i <= a@.len(),
+        decreases a@.len() - i,
+    {
+        let i_end = entry_end(a, i);
+        if i_end > i {
+            let mut k: usize = 0;
+            while k < b.len()
+                invariant
+                    0 <= k <= b@.len(),
+                    i < i_end <= a@.len(),
+                decreases b@.len() - k,
+            {
+                let k_end = entry_end(b, k);
+                if k_end > k && bytes_range_eq(a, i, i_end, b, k, k_end) {
+                    return true;
+                }
+                // Past the entry and its comma; the last entry ends the list.
+                k = if k_end < b.len() { k_end + 1 } else { k_end };
+            }
+        }
+        i = if i_end < a.len() { i_end + 1 } else { i_end };
+    }
+    false
+}
+
 /// Equality test on memory descriptor `(name, Option<part>)`.
 pub(crate) fn memory_desc_eq(a: &(String, Option<u32>), b: &(String, Option<u32>)) -> bool {
     str_eq(a.0.as_str(), b.0.as_str()) && a.1 == b.1
