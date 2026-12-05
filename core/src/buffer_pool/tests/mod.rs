@@ -348,6 +348,9 @@ impl Fixture {
                     }
                     continue;
                 }
+                // The fixture's allocator moves nothing on its own, so fixity changes none of
+                // its answers.
+                Output::Fixed { .. } => continue,
                 other => panic!("the fixture's allocator carries out no {other:?}"),
             };
             crate::machine::Machine::take(&mut self.pool, input);

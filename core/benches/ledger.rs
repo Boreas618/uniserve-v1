@@ -112,6 +112,7 @@ impl Bench {
         self.next_block += blocks;
         self.arenas.take(Input::Step {
             stamp: self.stamp(self.launched),
+            queue: OWNER,
             demands,
         });
         self.drain()
@@ -288,6 +289,7 @@ fn main() {
     let s = b.stamp(b.launched);
     b.arenas.take(Input::Step {
         stamp: s,
+        queue: OWNER,
         demands: vec![big],
     });
     let question = allocate(b.drain()).expect("an allocate question");

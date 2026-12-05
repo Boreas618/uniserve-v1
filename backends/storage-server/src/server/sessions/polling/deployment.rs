@@ -577,7 +577,7 @@ struct Carry<'a> {
 impl Carry<'_> {
     /// Carries out an output that goes to a queue pair: a completion, a question or a move for
     /// its allocator, held until its reply ([`Outstanding::take`]), and places the allocator
-    /// learns are free, each written to the queue pair's pending records under its request's
+    /// learns are free or fixed, each written to the queue pair's pending records under its request's
     /// number (0 for what responds to no request); and the values a ledger refused, counted.
     /// What was for a closed session's queue pair is gone with it. Returns any other output.
     fn carry(&mut self, output: Output) -> Option<Output> {

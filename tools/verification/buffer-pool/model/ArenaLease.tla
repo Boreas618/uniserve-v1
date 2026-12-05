@@ -11,17 +11,22 @@
 (* standby after the serving engine, a target at its switch, the previous *)
 (* epoch at a rollback). Only the lessee's allocator answers: a step of   *)
 (* any principal that maps the arena asks the ledger, which asks the       *)
-(* lessee's allocator, and a block a step of another principal asks pages *)
-(* for is unmovable, since that principal's tables name its pages (the    *)
-(* previous lessee steps its running requests while it drains). `Lease`   *)
-(* revokes the previous lessee's loan: its                                 *)
-(* open question is withdrawn (its demands end short, a later answer to it *)
-(* names no question open), and every block live at that moment becomes  *)
-(* unmovable: another principal's tables may name its pages, and only the *)
-(* workers of the lessee repoint tables when a move ends. A block is      *)
-(* released by the principal that owns it, whoever holds the lease, and   *)
-(* the close of a session releases its blocks; a closed lessee holds the  *)
-(* lease until another principal opens the arena or takes it.             *)
+(* lessee's allocator. The ledger keeps names: the principals whose       *)
+(* tables name a block's pages. A block is fixed while a principal other   *)
+(* than the lessee names it, and no move of a fixed block starts: only the *)
+(* workers of the lessee repoint tables when a move ends. A step of       *)
+(* another principal names the block it asks pages for (the previous      *)
+(* lessee steps its running requests while it drains). `Lease` revokes    *)
+(* the previous lessee's loan: its open question is withdrawn (its        *)
+(* demands end short, a later answer to it names no question open), and,  *)
+(* while its session is open, the previous lessee names every block live  *)
+(* at that moment, since its tables may name their pages. The close of a  *)
+(* session takes its names away. A block is released by the principal    *)
+(* that owns it, whoever holds the lease, and the close of a session      *)
+(* releases its blocks; a closed lessee holds the lease until another     *)
+(* principal opens the arena or takes it. The ledger keeps the names of a *)
+(* released page set, whose number no step uses again; the model, whose   *)
+(* blocks are used again, drops them with the block's last reference.     *)
 (*                                                                         *)
 (* The ledger's own checks are those of `Arena`: every offset against I1,  *)
 (* retired bytes until their readers' stamp, a move's destination until   *)
@@ -30,27 +35,26 @@
 (*                   its lease gets a ledger of its own over the same      *)
 (*                   bytes: its steps ask its own allocator, whose offsets *)
 (*                   are checked against its own blocks alone;             *)
-(*   "ForeignMove"   the lessee may move the page of a block that was live *)
-(*                   when it took the lease;                               *)
+(*   "ForeignMove"   the lessee may move the page of a fixed block;        *)
 (*   "KeepQuestion"  `Lease` leaves the previous lessee's question open,   *)
 (*                   and the previous lessee's allocator may still answer  *)
 (*                   it;                                                   *)
-(*   "ForeignStep"   a block a step of a principal that does not hold the  *)
-(*                   lease asks pages for is not made unmovable;           *)
+(*   "ForeignStep"   a step of a principal that does not hold the lease    *)
+(*                   does not name the block it asks pages for;            *)
 (*   "ResumeToLessee" a pool resumed from its image hands the token of     *)
 (*                   every move in flight to the lessee, not to the        *)
 (*                   principal whose allocator named it;                   *)
-(*   "PinMovable"    a block a principal that does not hold the lease      *)
-(*                   pins is not made unmovable;                           *)
+(*   "PinMovable"    a principal that does not hold the lease does not     *)
+(*                   name the block it pins;                               *)
 (*   "PinMoving"     a principal pins a block a page of which another      *)
 (*                   principal's workers move.                             *)
 (*                                                                         *)
 (* A principal pins a live block (a prefix hit of a key another session,  *)
 (* or itself, published): its tables name the block's pages, and the     *)
 (* block lives until its owner and every pinning principal let it go. A   *)
-(* block a principal that does not hold the lease pins is unmovable from  *)
-(* then on, and no principal pins a block whose page another principal's  *)
-(* workers move: only the moving principal's tables are repointed.        *)
+(* principal that does not hold the lease names the block it pins, and no *)
+(* principal pins a block whose page another principal's workers move:    *)
+(* only the moving principal's tables are repointed.                      *)
 (*                                                                         *)
 (* A move is carried out by the workers of the principal whose allocator  *)
 (* named it (`by`): they hold its token, copy the page, repoint their     *)
@@ -67,12 +71,12 @@ VARIABLES lessee,     \* the principal whose allocator answers, or NONE before a
           opened,     \* the principals whose sessions are open and name the arena
           ownerOf,    \* each block's principal: whose tables name its pages
           named,      \* per principal, the <<block, place>> pairs its tables name
-          unmovable,  \* the blocks live when the lessee took the lease
+          names,      \* per block, the principals whose tables name its pages, as the ledger keeps them
           asker,      \* the principal whose step asked the open question
           answerer,   \* the principal whose allocator answers the open question
           pinned      \* per principal, the <<block, place>> pairs its tables name for blocks it pins
 
-leaseVars == <<lessee, opened, ownerOf, named, unmovable, asker, answerer, pinned>>
+leaseVars == <<lessee, opened, ownerOf, named, names, asker, answerer, pinned>>
 allVars == <<vars, leaseVars>>
 
 LTypeOK ==
@@ -80,7 +84,7 @@ LTypeOK ==
     /\ lessee \in Principals \cup {NONE}
     /\ opened \subseteq Principals
     /\ ownerOf \in [Blocks -> Principals \cup {NONE}]
-    /\ unmovable \subseteq Blocks
+    /\ names \in [Blocks -> SUBSET Principals]
     /\ asker \in Principals \cup {NONE}
     /\ answerer \in Principals \cup {NONE}
 
@@ -90,7 +94,7 @@ LInit ==
     /\ opened = {}
     /\ ownerOf = [b \in Blocks |-> NONE]
     /\ named = [p \in Principals |-> {}]
-    /\ unmovable = {}
+    /\ names = [b \in Blocks |-> {}]
     /\ asker = NONE
     /\ answerer = NONE
     /\ pinned = [p \in Principals |-> {}]
@@ -113,6 +117,12 @@ DroppedHeld(b, after) ==
 DroppedFlights(b, after) ==
     {IF f.block = b /\ f.released = Unreleased THEN [f EXCEPT !.released = after] ELSE f : f \in flights}
 
+(* Block `b` is fixed: a principal other than the lessee names it.        *)
+Fixed(b) == \E q \in names[b] : q # lessee
+
+(* Principal `p` names block `b` from now on.                              *)
+Named(b, p) == [names EXCEPT ![b] = @ \cup {p}]
+
 (* The pages the answer `offs` places, as `Accepted` states them, checked *)
 (* against `against[a]` in each arena `a`.                                 *)
 RECURSIVE AcceptedIn(_, _, _, _)
@@ -129,10 +139,13 @@ AcceptedIn(pages, offs, i, against) ==
 
 (* The lease passes to `p`: the previous lessee's open question is         *)
 (* withdrawn, its demands short (an answer to it names no question open   *)
-(* from now on), and every block live now is unmovable from now on.       *)
+(* from now on), and while its session is open the previous lessee names  *)
+(* every block live now.                                                   *)
 Handover(p) ==
     /\ lessee' = p
-    /\ unmovable' = {b \in Blocks : LiveOf(b) # {}}
+    /\ names' = IF lessee \in opened
+                THEN [b \in Blocks |-> IF LiveOf(b) # {} THEN names[b] \cup {lessee} ELSE names[b]]
+                ELSE names
     /\ IF "KeepQuestion" \in Hazards
        THEN UNCHANGED <<question, asker, answerer>>
        ELSE /\ question' = Idle
@@ -147,7 +160,7 @@ Open(p) ==
     /\ opened' = opened \cup {p}
     /\ IF lessee = NONE \/ lessee \notin opened
        THEN Handover(p)
-       ELSE UNCHANGED <<lessee, unmovable, question, asker, answerer>>
+       ELSE UNCHANGED <<lessee, names, question, asker, answerer>>
     /\ freed' = {}
     /\ UNCHANGED <<held, completed, writers, flights, nextId, size, reached, ownerOf, named, pinned, copying>>
 
@@ -168,6 +181,10 @@ Lease(p) ==
 (* and its source is retired when its block is released, now or before,  *)
 (* and kept otherwise. A lessee that closes keeps the lease, which no      *)
 (* allocator answers until another principal opens the arena or takes it. *)
+(* Its names go, and so do those of each block released. A question its   *)
+(* step asked stays open to the lessee's allocator, but the pool waits for *)
+(* its pages no more: they are no session's (a principal that opens again *)
+(* is a new session).                                                      *)
 Close(p) ==
     /\ p \in opened
     /\ opened' = opened \ {p}
@@ -196,16 +213,17 @@ Close(p) ==
                                pages |-> question.pages, second |-> TRUE]
                          ELSE question
           /\ ownerOf' = [b \in Blocks |-> IF b \in mine THEN NONE ELSE ownerOf[b]]
-          /\ unmovable' = unmovable \ last
+          /\ names' = [b \in Blocks |-> IF b \in last THEN {} ELSE names[b] \ {p}]
     /\ named' = [named EXCEPT ![p] = {}]
     /\ pinned' = [pinned EXCEPT ![p] = {}]
-    /\ UNCHANGED <<completed, writers, nextId, size, reached, lessee, asker, answerer, copying>>
+    /\ asker' = IF asker = p THEN NONE ELSE asker
+    /\ UNCHANGED <<completed, writers, nextId, size, reached, lessee, answerer, copying>>
 
 (* A step of principal `p`'s group: its batch writes its pages, and it    *)
 (* asks pages for a block when no question is open. The ledger asks the   *)
-(* lessee's allocator; a block of another principal's step is unmovable   *)
-(* from now on. With "SecondLedger", a principal that does not hold the   *)
-(* lease asks its own allocator.                                           *)
+(* lessee's allocator; another principal names the block of its step from *)
+(* now on. With "SecondLedger", a principal that does not hold the lease  *)
+(* asks its own allocator.                                                 *)
 LStep(p) ==
     /\ p \in opened
     /\ Step
@@ -213,17 +231,19 @@ LStep(p) ==
        THEN /\ asker' = p
             /\ answerer' = IF "SecondLedger" \in Hazards THEN p ELSE lessee
             /\ \A b \in Blocks : question'.block = b => ownerOf[b] \in {NONE, p}
-            /\ unmovable' = IF p # lessee /\ "ForeignStep" \notin Hazards /\ "SecondLedger" \notin Hazards
-                            THEN unmovable \cup {question'.block}
-                            ELSE unmovable
-       ELSE UNCHANGED <<asker, answerer, unmovable>>
+            /\ names' = IF p # lessee /\ "ForeignStep" \notin Hazards /\ "SecondLedger" \notin Hazards
+                        THEN Named(question'.block, p)
+                        ELSE names
+       ELSE UNCHANGED <<asker, answerer, names>>
     /\ UNCHANGED <<lessee, opened, ownerOf, named, pinned>>
 
 (* The allocator of the principal the open question was asked of answers  *)
 (* it, while that principal's session is open. Its offsets are checked     *)
 (* against the arena's ledger, which holds every principal's ranges; with *)
 (* "SecondLedger", the asker's own ledger holds its own ranges alone. The  *)
-(* placed block is the asker's: its tables name the new pages.             *)
+(* placed block is the asker's, whose tables name the new pages; the pages *)
+(* of a question whose asker closed are named by no table (the pool waits *)
+(* for no such page set).                                                  *)
 LAnswer ==
     /\ question.kind = "allocate"
     /\ answerer \in opened
@@ -240,8 +260,10 @@ LAnswer ==
                                {Range(x[2].off, x[2].len, Live(b)) : x \in {y \in acc : y[1] = a}}]
                        ELSE held
             /\ freed' = IF whole THEN {} ELSE places
-            /\ ownerOf' = IF whole THEN [ownerOf EXCEPT ![b] = asker] ELSE ownerOf
-            /\ named' = IF whole THEN [named EXCEPT ![asker] = @ \cup {<<b, pl>> : pl \in places}] ELSE named
+            /\ ownerOf' = IF whole /\ asker \in opened THEN [ownerOf EXCEPT ![b] = asker] ELSE ownerOf
+            /\ named' = IF whole /\ asker \in opened
+                        THEN [named EXCEPT ![asker] = @ \cup {<<b, pl>> : pl \in places}]
+                        ELSE named
             /\ IF whole \/ question.second
                THEN /\ question' = Idle /\ UNCHANGED nextId
                     /\ asker' = NONE /\ answerer' = NONE
@@ -250,11 +272,11 @@ LAnswer ==
                                     pages |-> question.pages]
                     /\ nextId' = nextId + 1
                     /\ UNCHANGED <<asker, answerer>>
-    /\ UNCHANGED <<completed, writers, flights, size, reached, lessee, opened, unmovable, pinned, copying>>
+    /\ UNCHANGED <<completed, writers, flights, size, reached, lessee, opened, names, pinned, copying>>
 
 (* The lessee's allocator answers the open `migrate` question with at most *)
-(* one move of a live page that does not move and is not unmovable (with  *)
-(* "ForeignMove", of any live page). The move is carried out by the       *)
+(* one move of a live page that does not move, of a block that is not     *)
+(* fixed (with "ForeignMove", of any live page). The move is carried out by the       *)
 (* workers of the principal that answered: they repoint its tables.       *)
 LMigrated ==
     /\ question.kind = "migrate"
@@ -273,7 +295,7 @@ LMigrated ==
                   to \in (Arenas \X (0 .. Cells - 1)) \cup {<<"tier", 0>>} :
                  /\ r \in held[src]
                  /\ r.hold.kind = "live"
-                 /\ "ForeignMove" \in Hazards \/ r.hold.block \notin unmovable
+                 /\ "ForeignMove" \in Hazards \/ ~Fixed(r.hold.block)
                  /\ Place(src, r.off, r.len) \notin Sources
                  /\ to[1] # "tier" => Within(to[1], to[2], r.len) /\ Free(to[1], to[2], r.len, {})
                  /\ LET f == [id |-> nextId, block |-> r.hold.block,
@@ -290,7 +312,7 @@ LMigrated ==
                                     pages |-> question.pages, flight |-> nextId]
                     /\ UNCHANGED <<asker, answerer>>
     /\ freed' = {}
-    /\ UNCHANGED <<completed, writers, size, reached, lessee, opened, ownerOf, named, unmovable, pinned, copying>>
+    /\ UNCHANGED <<completed, writers, size, reached, lessee, opened, ownerOf, named, names, pinned, copying>>
 
 (* A move ends: the workers of the principal that carries it, whose       *)
 (* session is open, report its end by its number, and repoint their own  *)
@@ -311,11 +333,12 @@ LFinish ==
                THEN UNCHANGED <<named, pinned>>
                ELSE /\ named' = [named EXCEPT ![f.by] = repoint(@)]
                     /\ pinned' = [pinned EXCEPT ![f.by] = repoint(@)]
-    /\ UNCHANGED <<lessee, opened, ownerOf, unmovable, asker, answerer>>
+    /\ UNCHANGED <<lessee, opened, ownerOf, names, asker, answerer>>
 
 (* The principal that owns a block lets it go, whoever holds the lease:   *)
-(* its tables name its pages no more. The block's pages are released when *)
-(* no principal pins it, and stay its live pages otherwise.               *)
+(* its tables name its pages no more. The block's pages are released, and *)
+(* its names go, when no principal pins it; they stay its live pages      *)
+(* otherwise.                                                              *)
 LRelease ==
     /\ \E b \in Blocks, after \in writers .. MaxStamp :
          /\ LiveOf(b) # {}
@@ -325,17 +348,17 @@ LRelease ==
          /\ IF Pinners(b) = {}
             THEN /\ held' = DroppedHeld(b, after)
                  /\ flights' = DroppedFlights(b, after)
-                 /\ unmovable' = unmovable \ {b}
-            ELSE UNCHANGED <<held, flights, unmovable>>
+                 /\ names' = [names EXCEPT ![b] = {}]
+            ELSE UNCHANGED <<held, flights, names>>
     /\ freed' = {}
     /\ UNCHANGED <<completed, writers, question, nextId, size, reached, lessee, opened, asker, answerer, pinned,
                    copying>>
 
 (* Principal `q` pins a live block that the owner or a pin still holds:   *)
-(* its tables name the block's pages as they are. A block a principal     *)
-(* that does not hold the lease pins is unmovable from now on (with       *)
-(* "PinMovable", it stays movable), and no page of the block moves by     *)
-(* another principal's workers (with "PinMoving", one may).               *)
+(* its tables name the block's pages as they are. A principal that does   *)
+(* not hold the lease names the block from now on (with "PinMovable", it  *)
+(* does not), and no page of the block moves by another principal's       *)
+(* workers (with "PinMoving", one may).                                   *)
 Pin(q) ==
     /\ q \in opened
     /\ \E b \in Blocks :
@@ -343,13 +366,14 @@ Pin(q) ==
          /\ ownerOf[b] # NONE \/ Pinners(b) # {}
          /\ "PinMoving" \in Hazards \/ \A f \in flights : f.block = b => f.by = q
          /\ pinned' = [pinned EXCEPT ![q] = @ \cup {<<b, PlaceOf(x[1], x[2])>> : x \in LiveOf(b)}]
-         /\ unmovable' = IF q # lessee /\ "PinMovable" \notin Hazards THEN unmovable \cup {b} ELSE unmovable
+         /\ names' = IF q # lessee /\ "PinMovable" \notin Hazards THEN Named(b, q) ELSE names
     /\ freed' = {}
     /\ UNCHANGED <<held, completed, writers, flights, question, nextId, size, reached,
                    lessee, opened, ownerOf, named, asker, answerer, copying>>
 
 (* Principal `q` lets a block it pins go: its tables name it no more. The *)
-(* block's pages are released when no owner and no other pin holds it.    *)
+(* block's pages are released, and its names go, when no owner and no     *)
+(* other pin holds it.                                                     *)
 Unpin(q) ==
     /\ \E b \in Blocks, after \in writers .. MaxStamp :
          /\ \E x \in pinned[q] : x[1] = b
@@ -357,8 +381,8 @@ Unpin(q) ==
          /\ IF ownerOf[b] = NONE /\ Pinners(b) = {q}
             THEN /\ held' = DroppedHeld(b, after)
                  /\ flights' = DroppedFlights(b, after)
-                 /\ unmovable' = unmovable \ {b}
-            ELSE UNCHANGED <<held, flights, unmovable>>
+                 /\ names' = [names EXCEPT ![b] = {}]
+            ELSE UNCHANGED <<held, flights, names>>
     /\ freed' = {}
     /\ UNCHANGED <<completed, writers, question, nextId, size, reached, lessee, opened, ownerOf, named,
                    asker, answerer, copying>>
@@ -380,7 +404,7 @@ LAdvance ==
             /\ asker' = lessee
             /\ answerer' = lessee
        ELSE UNCHANGED <<question, nextId, asker, answerer>>
-    /\ UNCHANGED <<writers, flights, size, reached, lessee, opened, ownerOf, named, unmovable, pinned,
+    /\ UNCHANGED <<writers, flights, size, reached, lessee, opened, ownerOf, named, names, pinned,
                    copying>>
 
 LResize ==
@@ -433,10 +457,13 @@ OneTable ==
     \A p, q \in Principals : \A x \in named[p] :
         p # q => \A y \in named[q] : x[1] # y[1]
 
-(* A move of a live page is carried by the principal whose tables name    *)
-(* its source: only that principal's workers repoint them at its end.     *)
+(* A move of a live page that a principal's tables name is carried by a   *)
+(* principal whose tables name its source: only that principal's workers  *)
+(* repoint them at its end.                                                *)
 MovedByTables ==
-    \A f \in flights : f.released = Unreleased => <<f.block, f.from>> \in Tables(f.by)
+    \A f \in flights :
+        f.released = Unreleased /\ (\E p \in Principals : <<f.block, f.from>> \in Tables(p))
+            => <<f.block, f.from>> \in Tables(f.by)
 
 (* Every move in flight is carried by a principal whose session is open:  *)
 (* its end can reach the ledger, and its destination is released or       *)
@@ -447,4 +474,9 @@ MovedByOpen ==
 (* Only the lessee's allocator answers a question the ledger has open.     *)
 AnsweredByLessee ==
     question.kind \in {"allocate", "migrate"} => answerer = lessee
+
+(* No move starts for a fixed block: a flight under a new number is of a  *)
+(* block that was not fixed.                                               *)
+NoFixedMove ==
+    [][\A f \in flights' : f.id \notin {g.id : g \in flights} => ~Fixed(f.block)]_allVars
 =============================================================================

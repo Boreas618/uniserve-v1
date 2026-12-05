@@ -159,6 +159,10 @@ pub enum Output {
     Move(Move),
     /// Places the allocator of queue pair `queue` learns are free ([`Completion::Freed`]).
     Freed { queue: QueueId, pages: Vec<Page> },
+    /// Places of the allocator of queue pair `queue` whose blocks another queue pair's tables
+    /// name, which no move may leave (`fixed`), or which may move again (`!fixed`)
+    /// ([`Completion::Fixed`]). It reaches the allocator before any question that follows it.
+    Fixed { queue: QueueId, pages: Vec<Page>, fixed: bool },
     /// Values a ledger refused of the allocator of queue pair `queue`: offsets and moves that
     /// break its invariants, and answers or ends of nothing it asked
     /// (`hlse_allocator_refusals_total`).

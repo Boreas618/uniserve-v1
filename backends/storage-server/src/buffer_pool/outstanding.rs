@@ -33,7 +33,8 @@ pub(crate) struct Outstanding {
 impl Outstanding {
     /// Takes an output the pool gave for a queue pair's allocator and returns the completion
     /// that states it to that queue pair, under request number 0: a question or a move, whose
-    /// token is held until its reply, or places the allocator learns are free. Any other output
+    /// token is held until its reply, places the allocator learns are free, or places whose
+    /// fixity it learns. Any other output
     /// is returned as it is, boxed.
     pub(crate) fn take(&mut self, output: Output) -> Result<(QueueId, Completion), Box<Output>> {
         match output {
@@ -55,6 +56,11 @@ impl Outstanding {
                 Ok((queue, stated))
             }
             Output::Freed { queue, pages } => Ok((queue, Completion::Freed { pages })),
+            Output::Fixed {
+                queue,
+                pages,
+                fixed,
+            } => Ok((queue, Completion::Fixed { pages, fixed })),
             other => Err(Box::new(other)),
         }
     }
