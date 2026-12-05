@@ -290,6 +290,7 @@ int32_t map_storage(Transport& transport, const HlseGroup* group, char* error) {
       std::free(records);
       return driver_refusal(error, "cuMemMap", status);
     }
+    transport.mapped = true;
   }
   std::free(records);
   CUmemAccessDesc access{};
@@ -300,7 +301,6 @@ int32_t map_storage(Transport& transport, const HlseGroup* group, char* error) {
   if (status != CUDA_SUCCESS) {
     return driver_refusal(error, "cuMemSetAccess", status);
   }
-  transport.mapped = true;
 
   // A peer's first flag must land in zeroed storage, so no rank writes before
   // every rank cleared its own.
@@ -319,18 +319,24 @@ int32_t map_storage(Transport& transport, const HlseGroup* group, char* error) {
 }
 
 /// Unmaps every rank's storage and gives this rank's back, keeping the addresses.
+/// Safe to invoke on a partially mapped transport after a mid-`map_storage` error.
 void unmap_storage(Transport& transport) {
-  if (!transport.mapped) {
-    return;
+  if (transport.mapped) {
+    for (int rank = 0; rank < transport.ranks; ++rank) {
+      cuMemUnmap(transport.base + rank * transport.window, transport.window);
+    }
+    transport.mapped = false;
   }
   for (int rank = 0; rank < transport.ranks; ++rank) {
-    cuMemUnmap(transport.base + rank * transport.window, transport.window);
-    if (rank != transport.rank) {
+    if (rank != transport.rank && transport.imported[rank] != 0) {
       cuMemRelease(transport.imported[rank]);
+      transport.imported[rank] = 0;
     }
   }
-  cuMemRelease(transport.own);
-  transport.mapped = false;
+  if (transport.own != 0) {
+    cuMemRelease(transport.own);
+    transport.own = 0;
+  }
 }
 
 /// A flag as every rank of the group sees it: peers on other devices and nodes

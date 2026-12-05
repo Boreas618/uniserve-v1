@@ -52,8 +52,8 @@ use std::ffi::{c_char, c_void};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use platform::Stream;
-use platform::{DevicePtr, DeviceRange, Lender};
+use platform::private::{self, NvmlPresence, PrivateAllocation, PrivateReservation};
+use platform::{DeviceId, DevicePtr, DeviceRange, Lender, Stream};
 use tensor::DType;
 
 use crate::Generation;
@@ -340,6 +340,8 @@ impl TransportShape {
             device: i64::from(self.device),
             capacity: 0,
             attention_ranks: i64::from(self.attention_ranks),
+            private_storage: std::ptr::null_mut(),
+            private_bytes: 0,
             error: [0; MESSAGE],
         })
     }
@@ -367,6 +369,11 @@ pub struct Lifecycle {
     pub capacity: i64,
     /// Leading ranks that hold no experts; zero when every rank holds some.
     pub attention_ranks: i64,
+    /// Ledger-backed private device storage carved from `platform::private` for transport buffers
+    /// (used by DeepEP so it issues zero off-ledger `cudaMalloc` calls; null when unused).
+    pub private_storage: *mut c_void,
+    /// Byte length of `private_storage` (zero when unused).
+    pub private_bytes: i64,
     /// The entry's message on a nonzero return.
     pub error: [c_char; MESSAGE],
 }
@@ -468,6 +475,12 @@ pub struct Transport {
     /// holds one. Retains both the loaded native module and the owned host group until the last
     /// lease drops.
     lender: Lender,
+    /// Ledger-backed private VMM allocation backing DeepEP's 11 transport buffers (kept alive
+    /// alongside `lender` until after `hlse_expert_exchange_release`).
+    _private: Option<Arc<PrivateAllocation>>,
+    /// Ledger reservation covering `alltoall`'s locally created VMM window; dropped in
+    /// [`Self::release`] after `hlse_expert_exchange_release` returns.
+    _reservation: Option<PrivateReservation>,
 }
 
 // SAFETY: a transport is created and driven on its device's thread, and moves there with its runner.
@@ -496,9 +509,29 @@ impl Transport {
                 kernel.native_symbol::<LifecycleEntry>("hlse_expert_exchange_release")?,
             )
         };
+        let device = DeviceId(shape.device);
+        let footprint = Self::footprint(&kernel, &shape)?;
         let group_ptr = group.as_ptr();
         let retained_group = Arc::new(Mutex::new(group));
         let mut call = shape.lifecycle(group_ptr)?;
+
+        let (private_alloc, reservation) = match shape.kind() {
+            Kind::DeepEp => {
+                let bytes = usize::try_from(footprint)
+                    .map_err(|_| Error::Shape("exchange private storage overflows usize".into()))?;
+                let alloc = Arc::new(private::allocate(device, bytes).map_err(Error::Platform)?);
+                call.private_storage = alloc.address() as *mut c_void;
+                call.private_bytes = i64::try_from(footprint)
+                    .map_err(|_| Error::Shape("exchange private storage overflows i64".into()))?;
+                (Some(alloc), None)
+            }
+            Kind::Alltoall => {
+                let res = private::reserve(device, footprint, NvmlPresence::Counted)
+                    .map_err(Error::Platform)?;
+                (None, Some(res))
+            }
+        };
+
         let handle = stream.raw() as *mut std::ffi::c_void;
         // The entry allocates the transport's device memory and exchanges its handles on the
         // device the calling thread holds current, as the CUDA runtime it calls reads it
@@ -512,7 +545,14 @@ impl Transport {
             })
             .map_err(Error::Platform)?;
         check(status, "create", &call.error)?;
-        let lender = Lender::keeping((Arc::clone(&kernel), Arc::clone(&retained_group)));
+        if let Some(ref res) = reservation {
+            res.mark_nvml_live();
+        }
+        let lender = Lender::keeping((
+            Arc::clone(&kernel),
+            Arc::clone(&retained_group),
+            private_alloc.clone(),
+        ));
         Ok(Self {
             _kernel: kernel,
             _group: retained_group,
@@ -523,6 +563,8 @@ impl Transport {
             shape,
             stream: stream.clone(),
             lender,
+            _private: private_alloc,
+            _reservation: reservation,
         })
     }
 
@@ -561,7 +603,12 @@ impl Transport {
                 unsafe { release(call, handle) }
             })
             .map_err(Error::Platform)?;
-        check(status, "release", &call.error)
+        let checked = check(status, "release", &call.error);
+        // Drop `_reservation` and `_private` only after the native `release` entry finishes
+        // unmapping/releasing physical memory.
+        drop(self._reservation.take());
+        drop(self._private.take());
+        checked
     }
 
     /// The device bytes a transport of `shape` takes once `kernel` creates it, as the

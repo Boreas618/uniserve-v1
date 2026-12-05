@@ -22,11 +22,12 @@ use std::time::{Duration, Instant};
 use super::UniqueId;
 use crate::driver::{CuResult, Driver, driver, in_context, reserve_addresses};
 use crate::memory::copy::{memset_d8, memset_d16, memset_d32};
+use crate::memory::private::{self, NvmlPresence, PrivateAllocation, PrivateReservation};
 use crate::memory::vmm::{OwnedAllocationHandle, ReservedAddress};
 use crate::sys::cuda as sys;
 use crate::{
-    DeviceAllocation, DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Lease, Lender,
-    PrimaryContext, Result, Stream, lock, reclaim,
+    DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Lease, Lender, PrimaryContext,
+    Result, Stream, lock, reclaim,
 };
 
 /// Upper bound a rank waits for peers in [`rendezvous`] before the communicator goes without a
@@ -190,6 +191,9 @@ struct DeviceSlice {
     uc_addr: u64,
     /// The multicast object's address range on this rank's device, 0 until mapped.
     mc_addr: u64,
+    /// Ledger reservation covering `phys_handle`; dropped in `MulticastBuffer::drop` after
+    /// `cuMemRelease` completes.
+    _reservation: PrivateReservation,
 }
 
 /// One NVSwitch multicast object backed by per-rank physical memory on every
@@ -317,49 +321,68 @@ impl MulticastBuffer {
         // parallel so setup latency scales as 1 GPU instead of N GPUs serially. Each physical
         // allocation is wrapped in `OwnedAllocationHandle` at creation so any partial failure
         // across devices releases every unbound allocation automatically on drop.
-        let created: Vec<Result<(PrimaryContext, i32, OwnedAllocationHandle)>> =
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = devices
-                    .iter()
-                    .zip(&dev_handles)
-                    .map(|(&device, &dev_handle)| {
-                        scope.spawn(
-                            move || -> Result<(PrimaryContext, i32, OwnedAllocationHandle)> {
-                                let context = PrimaryContext::retain(device)?;
-                                let _guard = context.enter()?;
-                                let alloc_prop = sys::CUmemAllocationProp::device(
-                                    dev_handle,
-                                    sys::CU_MEM_HANDLE_TYPE_NONE,
-                                );
-                                let mut phys_handle = 0u64;
-                                driver.check(
-                                    // SAFETY: driver creates a `bytes`-sized physical allocation on `device`.
-                                    unsafe {
-                                        (driver.mem_create)(&mut phys_handle, bytes, &alloc_prop, 0)
-                                    },
-                                    "cuMemCreate",
-                                )?;
-                                // SAFETY: `cuMemCreate` returned a fresh handle owned exclusively here.
-                                let owned = unsafe { OwnedAllocationHandle::from_raw(phys_handle) };
-                                Ok((context, dev_handle, owned))
-                            },
-                        )
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle
-                            .join()
-                            .map_err(|_| Error::invalid("multicast allocation thread panicked"))?
-                    })
-                    .collect()
-            });
+        let created: Vec<
+            Result<(
+                PrimaryContext,
+                i32,
+                OwnedAllocationHandle,
+                PrivateReservation,
+            )>,
+        > = std::thread::scope(|scope| {
+            let handles: Vec<_> = devices
+                .iter()
+                .zip(&dev_handles)
+                .map(|(&device, &dev_handle)| {
+                    scope.spawn(
+                        move || -> Result<(
+                            PrimaryContext,
+                            i32,
+                            OwnedAllocationHandle,
+                            PrivateReservation,
+                        )> {
+                            let reservation =
+                                private::reserve(device, bytes as u64, NvmlPresence::Counted)?;
+                            let _window = private::lock_device_window(device);
+                            let context = PrimaryContext::retain(device)?;
+                            let _guard = context.enter()?;
+                            let alloc_prop = sys::CUmemAllocationProp::device(
+                                dev_handle,
+                                sys::CU_MEM_HANDLE_TYPE_NONE,
+                            );
+                            let mut phys_handle = 0u64;
+                            driver.check(
+                                // SAFETY: driver creates a `bytes`-sized physical allocation on `device`.
+                                unsafe {
+                                    (driver.mem_create)(&mut phys_handle, bytes, &alloc_prop, 0)
+                                },
+                                "cuMemCreate",
+                            )?;
+                            // SAFETY: `cuMemCreate` returned a fresh handle owned exclusively here.
+                            let owned = unsafe { OwnedAllocationHandle::from_raw(phys_handle) };
+                            reservation.mark_nvml_live();
+                            Ok((context, dev_handle, owned, reservation))
+                        },
+                    )
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| Error::invalid("multicast allocation thread panicked"))?
+                })
+                .collect()
+        });
 
-        let phys_allocs: Vec<(PrimaryContext, i32, OwnedAllocationHandle)> =
-            created.into_iter().collect::<Result<Vec<_>>>()?;
+        let phys_allocs: Vec<(
+            PrimaryContext,
+            i32,
+            OwnedAllocationHandle,
+            PrivateReservation,
+        )> = created.into_iter().collect::<Result<Vec<_>>>()?;
 
-        for (context, dev_handle, phys_handle) in phys_allocs {
+        for (context, dev_handle, phys_handle, reservation) in phys_allocs {
             in_context(context.raw(), |driver| {
                 driver.check(
                     // SAFETY: all devices were added above; `bytes` meets granularity.
@@ -373,6 +396,7 @@ impl MulticastBuffer {
                 phys_handle: phys_handle.into_raw(),
                 uc_addr: 0,
                 mc_addr: 0,
+                _reservation: reservation,
             });
         }
 
@@ -537,6 +561,9 @@ impl Drop for MulticastBuffer {
                 result = result
                     .and(driver.check(unsafe { (driver.mem_release)(mc_handle) }, "cuMemRelease"));
             }
+            // Drop `slices` (and their `PrivateReservation` guards) after every `cuMemRelease`
+            // has executed so `Item::Private` lowers only after HBM returns to the driver.
+            drop(slices);
             result
         });
     }
@@ -548,7 +575,7 @@ struct Made {
     reservation: Reservation,
     region: MulticastBuffer,
     /// Each rank's zeroed local memory, `None` where the reservation asked none.
-    locals: Vec<Option<DeviceAllocation>>,
+    locals: Vec<Option<PrivateAllocation>>,
     /// Per rank, what every lease of a window of the buffer holds ([`SymmetricHeap::window`]):
     /// the buffer is leased on a rank while the mark lives.
     marks: Vec<Weak<()>>,
@@ -572,7 +599,7 @@ impl Made {
 /// while the communicator lives.
 struct Spare {
     region: MulticastBuffer,
-    locals: Vec<Option<DeviceAllocation>>,
+    locals: Vec<Option<PrivateAllocation>>,
     local_bytes: usize,
 }
 
@@ -747,7 +774,7 @@ impl Team {
             }
             let local = match kept.as_mut().and_then(|kept| kept[rank].take()) {
                 Some(local) => local,
-                None => DeviceAllocation::linear(device, reservation.local_bytes)?,
+                None => private::allocate(device, reservation.local_bytes)?,
             };
             let stream = Stream::new(device)?;
             // SAFETY: the allocation belongs to this buffer alone and no kernel addresses it yet.
@@ -921,7 +948,7 @@ impl SymmetricHeap {
         let slice = &region.slices[self.rank];
         let ranks = region.slices.len();
         let local = made.locals[self.rank].as_ref();
-        let local_addr = local.map_or(0, DeviceAllocation::address);
+        let local_addr = local.map_or(0, PrivateAllocation::address);
         let local_bytes = made.reservation.local_bytes;
 
         let mark = made.marks[self.rank].upgrade().unwrap_or_else(|| {

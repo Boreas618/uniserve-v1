@@ -155,6 +155,14 @@ impl Error {
     pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self::InvalidArgument(message.into())
     }
+
+    /// Whether this failure is a CUDA driver out-of-memory error (`CUDA_ERROR_OUT_OF_MEMORY`).
+    pub const fn is_out_of_memory(&self) -> bool {
+        matches!(
+            self,
+            Self::Driver { code, .. } if *code == crate::sys::cuda::CUDA_ERROR_OUT_OF_MEMORY as i32
+        )
+    }
 }
 
 #[cfg(test)]

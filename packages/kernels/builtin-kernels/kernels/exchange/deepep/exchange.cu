@@ -146,6 +146,7 @@ struct Transport {
   int64_t device;
   ncclComm_t comm;
   ncclDevComm_t dev_comm;
+  bool dev_comm_created;
   ncclWindow_t window;
   void* raw_window;
   void* workspace;
@@ -229,12 +230,45 @@ std::array<Allocation, 11> allocations(Transport& transport) {
   }};
 }
 
-/// What creating the transport takes of the device beyond its window and its allocations: NCCL's
-/// communicator and device communicator, and NCCL's rounding of the window to its allocation
-/// granularity. NCCL sizes them itself, from its configuration and the topology it finds, so this is
-/// a measured bound: creating the transport over three ranks at 512 rows took 1.65 GB of the
-/// device with NCCL 2.30.4, of which 32 MB were the window and the allocations.
-constexpr int64_t kCommunicatorBytes = 2ll << 30;
+/// Sub-allocation alignment within the caller-supplied private VMM region.
+constexpr size_t kPrivateAlign = 256;
+
+/// Exact byte length required in `call->private_storage` for all 11 transport buffers beside the
+/// NCCL symmetric window (each 256-byte aligned).
+size_t private_storage_bytes() {
+  Transport sized{};
+  size_t total = 0;
+  for (const Allocation& allocation : allocations(sized)) {
+    total += (allocation.bytes + kPrivateAlign - 1) / kPrivateAlign * kPrivateAlign;
+  }
+  return total;
+}
+
+/// Releases every NCCL and host resource acquired by `transport` (safe on partially initialized
+/// transports after a mid-`open` failure).
+void cleanup_transport(Transport& transport) {
+  if (transport.window != nullptr && transport.comm != nullptr) {
+    ncclCommWindowDeregister(transport.comm, transport.window);
+    transport.window = nullptr;
+  }
+  if (transport.raw_window != nullptr) {
+    ncclMemFree(transport.raw_window);
+    transport.raw_window = nullptr;
+  }
+  if (transport.dev_comm_created && transport.comm != nullptr) {
+    ncclDevCommDestroy(transport.comm, &transport.dev_comm);
+    transport.dev_comm_created = false;
+  }
+  if (transport.comm != nullptr) {
+    ncclCommAbort(transport.comm);
+    transport.comm = nullptr;
+  }
+  if (transport.host_workspace != nullptr) {
+    cudaFreeHost(transport.host_workspace);
+    transport.host_workspace = nullptr;
+    transport.mapped_host_workspace = nullptr;
+  }
+}
 
 /// Launches `kernel` with DeepEP's launch attributes.
 template <typename Kernel, typename... Arguments>
@@ -354,6 +388,25 @@ int32_t open(Transport& transport, const hlse_exchange_lifecycle* call, Message&
   transport.rank = static_cast<int32_t>(call->rank);
   transport.device = call->device;
 
+  const size_t private_needed = private_storage_bytes();
+  if (call->private_storage == nullptr || call->private_bytes < 0 ||
+      static_cast<size_t>(call->private_bytes) < private_needed) {
+    return refuse(error,
+                  "expert_exchange's deepep create requires ledger-backed private_storage");
+  }
+  // Carve all 11 transport buffers at 256-byte aligned offsets from the caller's private VMM
+  // region (no off-ledger cudaMalloc).
+  auto* base = static_cast<char*>(call->private_storage);
+  size_t cursor = 0;
+  for (const Allocation& allocation : allocations(transport)) {
+    *allocation.where = base + cursor;
+    cursor += (allocation.bytes + kPrivateAlign - 1) / kPrivateAlign * kPrivateAlign;
+  }
+  cudaError_t cuda = cudaMemset(call->private_storage, 0, private_needed);
+  if (cuda != cudaSuccess) {
+    return cuda_refusal(error, "clearing the transport's private storage", cuda);
+  }
+
   // Rank 0's id is the group's, and it travels over the host channel.
   ncclUniqueId mine{};
   if (call->rank == 0) {
@@ -375,6 +428,7 @@ int32_t open(Transport& transport, const hlse_exchange_lifecycle* call, Message&
   if (status != ncclSuccess) {
     return nccl_refusal(error, "ncclDevCommCreate", status);
   }
+  transport.dev_comm_created = true;
   if (transport.dev_comm.lsaSize != kRanks || transport.dev_comm.lsaRank != transport.rank) {
     return refuse(error,
                   "expert_exchange's deepep backend serves one NVLink domain, and these ranks "
@@ -396,7 +450,7 @@ int32_t open(Transport& transport, const hlse_exchange_lifecycle* call, Message&
   }
   transport.buffer = static_cast<char*>(transport.workspace) + workspace_bytes;
 
-  cudaError_t cuda = cudaMemset(transport.workspace, 0, workspace_bytes);
+  cuda = cudaMemset(transport.workspace, 0, workspace_bytes);
   if (cuda == cudaSuccess) {
     cuda = cudaHostAlloc(&transport.host_workspace, workspace_bytes, cudaHostAllocMapped);
   }
@@ -408,16 +462,6 @@ int32_t open(Transport& transport, const hlse_exchange_lifecycle* call, Message&
   }
   std::memset(transport.host_workspace, 0, workspace_bytes);
 
-  for (const Allocation& allocation : allocations(transport)) {
-    cuda = cudaMalloc(allocation.where, allocation.bytes);
-    if (cuda != cudaSuccess) {
-      return cuda_refusal(error, "the transport's storage", cuda);
-    }
-    cuda = cudaMemset(*allocation.where, 0, allocation.bytes);
-    if (cuda != cudaSuccess) {
-      return cuda_refusal(error, "clearing the transport's storage", cuda);
-    }
-  }
   cuda = cudaDeviceSynchronize();
   if (cuda != cudaSuccess) {
     return cuda_refusal(error, "the transport's setup", cuda);
@@ -470,8 +514,7 @@ extern "C" int32_t hlse_expert_exchange_create(hlse_exchange_lifecycle* call,
   }
   const int32_t opened = open(*transport, call, call->error);
   if (opened != 0) {
-    // A failed creation leaves the peers without this rank, so the process ends and
-    // the driver takes the rest back.
+    cleanup_transport(*transport);
     std::free(transport);
     return opened;
   }
@@ -484,13 +527,10 @@ extern "C" int32_t hlse_expert_exchange_footprint(hlse_exchange_lifecycle* call,
   if (call == nullptr || bytes == nullptr || check_shape(call) != 0) {
     return 1;
   }
-  // The sizes of the allocations do not depend on the record they fill.
-  Transport sized{};
-  size_t allocated = window_bytes();
-  for (const Allocation& allocation : allocations(sized)) {
-    allocated += allocation.bytes;
-  }
-  *bytes = static_cast<int64_t>(allocated) + kCommunicatorBytes;
+  // Exact 256-byte-aligned sum of the 11 private buffers carved from `call->private_storage`.
+  // NCCL communicator and symmetric window bytes are measured directly via NVML rather than
+  // estimated.
+  *bytes = static_cast<int64_t>(private_storage_bytes());
   return 0;
 }
 
@@ -529,18 +569,7 @@ extern "C" int32_t hlse_expert_exchange_release(hlse_exchange_lifecycle* call,
   if (call->group != nullptr) {
     call->group->barrier(call->group->handle);
   }
-  ncclCommWindowDeregister(transport->comm, transport->window);
-  ncclMemFree(transport->raw_window);
-  ncclDevCommDestroy(transport->comm, &transport->dev_comm);
-  ncclCommAbort(transport->comm);
-  cudaFreeHost(transport->host_workspace);
-  void* owned[] = {transport->routes,      transport->received, transport->slots,
-                   transport->rank_sums,   transport->expert_sums, transport->metadata,
-                   transport->states,      transport->ids,      transport->weights,
-                   transport->combined,    transport->live};
-  for (void* allocation : owned) {
-    cudaFree(allocation);
-  }
+  cleanup_transport(*transport);
   std::free(transport);
   call->transport = nullptr;
   return 0;
