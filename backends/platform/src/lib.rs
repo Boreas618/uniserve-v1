@@ -84,12 +84,14 @@ pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping, Pi
 pub use memory::allocator::{Allocator, Buffer};
 pub use memory::copy::{
     CopyBatch, Pitched, PitchedBatch, Recording, copy, copy_from_host, copy_to_host, fill_rows_u8,
-    fill_rows_u32, fill_u8, fill_u32,
+    fill_rows_u32, fill_u8, fill_u32, write_copy, write_copy_from_host, write_fill_u8,
+    write_fill_u32,
 };
-pub use memory::lease::{Behind, Issued, Keeper, Lease, Lender, Memory, WeakLease};
+pub use memory::lease::{Behind, Issued, Keeper, Lease, Lender, Memory, WeakLease, WriteLease};
 pub use memory::pool::{Budget, PoolKind, VirtualPool};
 pub use memory::vmm::{
-    HandleType, PhysicalAllocation, Protection, SegmentedMapping, ShareableHandle, created_bytes,
+    DualMapping, GuardHole, HandleType, PhysicalAllocation, Protection, SegmentKind,
+    SegmentedMapping, ShareableHandle, created_bytes,
 };
 pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory, Traffic, UtilizationSample};
@@ -136,6 +138,9 @@ mod tests {
         shared::<PeerMapping>();
         shared::<PinnedBuffer>();
         shared::<HostRegistration>();
+        shared::<DualMapping>();
+        shared::<GuardHole>();
+        shared::<WriteLease>();
         shared::<Nvml>();
         movable::<nccl::Communicator>();
     }
