@@ -50,6 +50,7 @@ mod compute;
 pub mod layout;
 mod program;
 pub mod region;
+mod rounds;
 mod sources;
 mod tasks;
 #[cfg(test)]
@@ -567,6 +568,12 @@ pub struct Manifest {
     /// Conversions of source groups to canonical, before the copies.
     pub encodes: Vec<Conversion>,
     pub copies: Vec<Copy>,
+    /// The rounds the copies run in, in their order ([`crate::transfer::Rounds`], over the
+    /// copies): permutation rounds of the copies between GPUs, each GPU sending to one GPU and
+    /// receiving from one in a round, the other copies cut across the rounds by their durations
+    /// ([`rounds`]).
+    #[serde(default)]
+    pub rounds: crate::transfer::Rounds,
     /// Conversions of target groups from canonical, after the copies.
     pub decodes: Vec<Conversion>,
     pub fills: Vec<Fill>,
@@ -596,6 +603,9 @@ pub struct Planning {
     pub assignment_seconds: f64,
     /// Dividing the blocks among their sources: the linear programs of [`sources`].
     pub sources_seconds: f64,
+    /// Decomposing the copies between GPUs into permutation rounds ([`rounds`]).
+    #[serde(default)]
+    pub rounds_seconds: f64,
     /// The whole computation, from the request to the digest.
     pub seconds: f64,
 }
@@ -625,6 +635,7 @@ impl Manifest {
             &self.stagings,
             &self.encodes,
             &self.copies,
+            &self.rounds,
             &self.decodes,
             &self.fills,
             &self.missing,
