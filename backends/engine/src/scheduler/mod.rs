@@ -220,6 +220,8 @@ struct Drain {
     lent: HashSet<OwnerId>,
     /// Whether the drain gives the arenas' memory back.
     shrink: bool,
+    /// Whether the drain lends running requests to its successor at its deadline.
+    lend: bool,
     /// Guard against re-entering `respond_to_drain` via `flush() -> perform()`.
     flushing: bool,
     /// Set if a `flush()` inside `respond_to_drain` found no reclaimable published blocks; cleared
@@ -1115,6 +1117,7 @@ impl Scheduler {
                     cause,
                     lent: HashSet::new(),
                     shrink,
+                    lend,
                     flushing: false,
                     flushed_published: false,
                     flushed_aside: false,
@@ -1679,6 +1682,13 @@ impl Scheduler {
             return;
         };
         if drain.shrinking.is_some() {
+            return;
+        }
+        // While a lending drain still has requests running or lends in flight, let those lends
+        // reach the buffer pool before flushing cached blocks so bulk evictions never queue ahead
+        // of the crossing requests' handoff. Once every lend stands, give_back flushes and
+        // shrinks unused tail units normally while the lends remain open.
+        if drain.lend && (!self.serving.drained() || !self.lending.is_empty()) {
             return;
         }
         self.flush();

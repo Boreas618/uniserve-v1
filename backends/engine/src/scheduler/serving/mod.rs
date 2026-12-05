@@ -1416,6 +1416,9 @@ impl Scheduler {
                     self.pair.lent(*owner);
                     self.take(lend.taken());
                     self.perform();
+                    if self.lending.is_empty() && self.serving.drained() {
+                        self.give_back();
+                    }
                 }
             }
             (runtime::Request::Lend { owner, .. }, Completion::Refused { cause })
@@ -1433,6 +1436,9 @@ impl Scheduler {
                     }
                     self.take(lend.refused());
                     self.perform();
+                    if self.lending.is_empty() && self.serving.drained() {
+                        self.give_back();
+                    }
                 }
             }
             // The import placed and filled the lent positions: the prefill replica's step lands

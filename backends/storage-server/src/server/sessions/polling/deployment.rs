@@ -711,12 +711,18 @@ impl Carry<'_> {
     }
 }
 
+/// Maximum requests taken from one queue pair in a single turn before advancing to the next
+/// queue pair and flushing completions and transfer notices. Keeps a bulk eviction flush on one
+/// session from head-of-line blocking a sibling session's handoff requests or delaying
+/// `StartTask` notices on the shared buffer-pool thread.
+const MAX_REQUESTS_PER_QUEUE_PER_TURN: usize = 4;
+
 /// Where a turn is in giving the pool its inputs: the `completed` words of each queue pair in
-/// turn, then the requests of each, then the clock.
+/// turn, then a bounded slice of requests from each, then the clock.
 #[derive(Clone, Copy)]
 enum Phase {
     Registers { queue: usize, group: usize },
-    Requests { queue: usize },
+    Requests { queue: usize, taken: usize },
     Clock,
     Done,
 }
@@ -1026,15 +1032,24 @@ impl Turn<'_> {
                             group: 0,
                         }
                     } else {
-                        Phase::Requests { queue: 0 }
+                        Phase::Requests { queue: 0, taken: 0 }
                     };
                 }
-                Phase::Requests { queue } => {
-                    if let Some(input) = self.request(queue) {
+                Phase::Requests { queue, taken } => {
+                    if taken < MAX_REQUESTS_PER_QUEUE_PER_TURN
+                        && let Some(input) = self.request(queue)
+                    {
+                        self.phase = Phase::Requests {
+                            queue,
+                            taken: taken + 1,
+                        };
                         return Some(input);
                     }
-                    self.phase = if queue < self.order.len() {
-                        Phase::Requests { queue: queue + 1 }
+                    self.phase = if queue + 1 < self.order.len() {
+                        Phase::Requests {
+                            queue: queue + 1,
+                            taken: 0,
+                        }
                     } else {
                         Phase::Clock
                     };
