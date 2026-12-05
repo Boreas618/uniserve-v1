@@ -93,6 +93,7 @@ impl Phases {
                     targets_exited: Vec::new(),
                     relaunching: Vec::new(),
                     lost: Vec::new(),
+                    staying: Vec::new(),
                 }))
             }
         };
@@ -164,6 +165,7 @@ impl Phases {
             uncompared: Vec::new(),
             claim_failed: None,
             unserved: Vec::new(),
+            on_target: Vec::new(),
             storage_kept: Vec::new(),
             publish_failed: Vec::new(),
             program,

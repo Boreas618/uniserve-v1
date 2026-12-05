@@ -117,6 +117,11 @@ pub struct UpdateReport {
     /// serving in either form, or a recovery's start that failed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unserved: Vec<String>,
+    /// The replicas a rollback left serving the update's target epoch, each naming the launch
+    /// generation of its previous engine, which did not start again, why, and the target engines
+    /// that serve it: they keep serving the replica rather than leave it serving nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_target: Vec<String>,
     /// The storage the update left held because the end of the engines that used it was not
     /// proven, each naming its epoch and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

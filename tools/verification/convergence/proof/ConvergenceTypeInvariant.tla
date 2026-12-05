@@ -240,11 +240,10 @@ LEMMA EndsOfEnv ==
       BY <1>0, <2>1 DEF End, EndEnvs
   <1>6. CASE m.k = "relaunch"
     <2>1. e \in {End(Started(Relaunch[m.launch]), [env EXCEPT !.eng[Relaunch[m.launch]].life = "serving"])}
-                \cup IfEnd([k |-> "relaunch", launch |-> m.launch] \in Refusals, "failed", env)
-                \cup IfEnd(TRUE, "failed", env)
+                \cup {End(Unstarted(m.launch), env)}
       BY <1>6 DEF EndsOf
     <2> QED
-      BY <1>0, <2>1 DEF End, EndEnvs
+      BY <2>1 DEF End, EndEnvs
   <1>7. CASE m.k = "restart"
     <2>1. e \in {End(Started(Restarts[m.replica]), Restarted(env, Restarts[m.replica]))}
                 \cup IfEnd([k |-> "restart", replica |-> m.replica] \in Refusals, "failed", env)

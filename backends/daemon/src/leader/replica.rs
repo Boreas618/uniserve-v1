@@ -413,11 +413,6 @@ impl Replica {
         });
     }
 
-    /// Closes this replica's hold with `reason`.
-    pub(super) fn close_hold(&self, reason: String) {
-        self.hold.set_target(HoldTarget::Closed(reason));
-    }
-
     /// Replaces this replica's served launch arguments (clearing them on `None`).
     pub(super) fn replace_served(&self, args: Option<proto::config::EngineArgs>) {
         *service::lock(&self.served) = args;
@@ -1406,25 +1401,23 @@ impl Replica {
         }
     }
 
-    /// Starts the engine of a replica whose engine was lost, its end proven, after a rollback
-    /// was decided ([`EngineHandoff::relaunch`]), and watches it as any serving engine. Requests
-    /// wait in the hold meanwhile; a launch that fails closes the hold with why, as a relaunch
-    /// of a lost engine does.
+    /// Starts the engine of a replica whose engine was lost, its end proven, from the arguments
+    /// the replica serves, and watches it as any serving engine: one lost after a rollback was
+    /// decided ([`EngineHandoff::relaunch`]), or the previous engine a rollback could not start
+    /// again while no target serves the replica. Requests wait in the hold meanwhile, and a
+    /// launch that fails leaves them waiting rather than refused: the replica is not closed.
     pub(crate) fn relaunch_lost(self: &Arc<Self>) {
         self.hold.set_target(HoldTarget::Holding);
         let replica = Arc::clone(self);
         tokio::spawn(async move {
             let _replacing = replica.replacing.lock().await;
-            tracing::info!("the engine lost after the rollback was decided starts again");
+            tracing::info!("the replica's lost engine starts again");
             match replica.recover(None).await {
                 Ok(_) => replica.monitor(),
                 Err(error) => {
-                    let reason = format!(
-                        "the engine lost after the rollback was decided did not start again: \
-                         {error:#}"
-                    );
-                    tracing::error!(%reason, "no engine serves requests");
-                    replica.hold.set_target(HoldTarget::Closed(reason));
+                    let reason =
+                        format!("the replica's lost engine did not start again: {error:#}");
+                    tracing::error!(%reason, "requests wait in the replica's hold");
                 }
             }
         });

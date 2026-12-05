@@ -1063,7 +1063,7 @@ LEMMA DrainNodesS ==
 LEMMA DrainTargetsS ==
   ASSUME NEW w, WorldS(w)
   PROVE  WorldS(DrainTargets(w))
-  <1> DEFINE Op(x, j) == IF j \in U(x).tleft THEN x
+  <1> DEFINE Op(x, j) == IF j \in U(x).tleft \/ U(x).targets[j].launch \in U(x).tstaying THEN x
                          ELSE DrainCmd(x, U(x).targets[j], U(x).te, GrowsAcross(U(x), U(x).targets[j]))
   <1>1. Len(U(w).targets) \in Nat
     BY WorldFactsS, IsSeqLen
@@ -1153,17 +1153,22 @@ LEMMA ProgressRollbackS ==
     BY SetUS, DrainTargetsS DEF UFields, SeqUFields, RouteUFields
   <1>4. WorldS(Settle(Enter(w1, "rolled_back")))
     BY <1>3, EnterS, SettleS
-  <1> DEFINE w2 == StopAll(SetU(w1, "retire", {}), u.targets)
-             f == [NoFinish EXCEPT !.k = "rollback", !.growHosts = NodeHosts(u.targets)]
+  <1> DEFINE leaving == Filter(u.targets, LAMBDA t : t.launch \notin u.tstaying)
+             w2 == StopAll(SetU(w1, "retire", {}), leaving)
+             f == [NoFinish EXCEPT !.k = "rollback", !.growHosts = NodeHosts(leaving)]
+  <1>4a. IsSeq(leaving)
+    <2> HIDE DEF u
+    <2> QED
+      BY ONLY <1>1, FilterSeq, IsaM("blast")
   <1>5. WorldS(w2)
-    BY <1>1, <1>3, SetUS, StopAllS DEF UFields, SeqUFields, RouteUFields
+    BY <1>3, <1>4a, SetUS, StopAllS DEF UFields, SeqUFields, RouteUFields
   <1>6. FinishOK(f) /\ f.k \in FinishKinds
     BY NoFinishOK DEF FinishOK, FFields, FinishKinds
   <1>7. \A steps, stopped : WorldS(StartClaims(w2, steps, f, stopped))
     BY <1>5, <1>6, StartClaimsS
-  <1> HIDE DEF w1, w2, f
+  <1> HIDE DEF w1, w2, f, leaving
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>7 DEF ProgressRollback, w1, w2, f
+    BY <1>2, <1>3, <1>4, <1>7 DEF ProgressRollback, w1, w2, f, leaving
 
 LEMMA MarkSwappedS ==
   ASSUME NEW w, WorldS(w), NEW i, NEW add
@@ -1642,6 +1647,11 @@ LEMMA ProgressS ==
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4 DEF Progress
 
+LEMMA FailsOnS ==
+  ASSUME NEW w, WorldS(w), NEW r
+  PROVE  WorldS(FailsOn(w, r)) /\ WorldS(AbandonsOn(w, r))
+  BY SetUS DEF FailsOn, AbandonsOn, UFields, SeqUFields, RouteUFields
+
 LEMMA GenerationReportS ==
   ASSUME NEW w, WorldS(w), NEW i, NEW r
   PROVE  WorldS(GenerationReport(w, i, r))
@@ -1674,7 +1684,7 @@ LEMMA GenerationReportS ==
     BY AskS
   <1> HIDE DEF v
   <1> QED
-    BY <1>3, <1>4, <1>5, RefuseRoomS, AbandonS, RollBackS DEF GenerationReport, v
+    BY <1>3, <1>4, <1>5, RefuseRoomS, AbandonS, RollBackS, FailsOnS DEF GenerationReport, v
 
 LEMMA TargetReportS ==
   ASSUME NEW w, WorldS(w), NEW j, NEW r,
@@ -1730,7 +1740,7 @@ LEMMA TargetReportS ==
     BY AskS
   <1> HIDE DEF t, v
   <1> QED
-    BY <1>3, <1>5, <1>6, <1>7, <1>8, RefuseRoomS, AbandonS, RollBackS DEF TargetReport, t, v
+    BY <1>3, <1>5, <1>6, <1>7, <1>8, RefuseRoomS, AbandonS, RollBackS, FailsOnS DEF TargetReport, t, v
 
 LEMMA PreviousReportS ==
   ASSUME NEW w, WorldS(w), NEW i \in DOMAIN U(w).nodes, NEW r
@@ -1745,7 +1755,7 @@ LEMMA PreviousReportS ==
   <1>3. WorldS(SetU(w, "drained", u.drained \cup {i})) /\ U(SetU(w, "drained", u.drained \cup {i})).nodes = u.nodes
     BY SetUS DEF UFields, SeqUFields, RouteUFields
   <1> QED
-    BY <1>2, <1>3, PromotePreviousS, PreviousServesS, GrowOnS, AbandonS, RollBackS DEF PreviousReport
+    BY <1>2, <1>3, PromotePreviousS, PreviousServesS, GrowOnS, AbandonS, RollBackS, FailsOnS DEF PreviousReport
 
 LEMMA ReportArrivedS ==
   ASSUME NEW w, WorldS(w), NEW host, NEW launch, NEW r, r.k = "serving" => Launched(launch)
@@ -2470,8 +2480,22 @@ LEMMA RelaunchedS ==
       BY <2>3, PreviousServesS, ProgressS, SettleS
     <2> QED
       BY <2>4
-  <1>c. WorldS(Settle(Progress(SetU(SetU(w, "relaunchDue", u.relaunchDue \ {i}), "acked", u.acked \cup {i}))))
-    BY SetUS, ProgressS, SettleS DEF UFields, SeqUFields, RouteUFields
+  \* A relaunch that did not start: the targets kept serving its replica, if any, route nothing new.
+  <1>c. LET x1 == SetU(SetU(w, "relaunchDue", u.relaunchDue \ {i}), "acked", u.acked \cup {i})
+            x2 == IF ~u.incorrect /\ ServeOn(u, outcome.beside)
+                  THEN SetRec(SetU(x1, "tstaying", u.tstaying \cup outcome.beside), u.te, "status", "serving")
+                  ELSE x1
+        IN WorldS(Settle(Progress(x2)))
+    <2> DEFINE x1 == SetU(SetU(w, "relaunchDue", u.relaunchDue \ {i}), "acked", u.acked \cup {i})
+    <2>0. {"relaunchDue", "acked", "tstaying"} \subseteq UFields \ (SeqUFields \cup RouteUFields)
+      BY DEF UFields, SeqUFields, RouteUFields
+    <2>1. WorldS(x1)
+      BY <2>0, SetUS
+    <2>2. WorldS(SetRec(SetU(x1, "tstaying", u.tstaying \cup outcome.beside), u.te, "status", "serving"))
+      BY <2>0, <2>1, SetUS, SetRecS
+    <2> HIDE DEF x1
+    <2> QED
+      BY <2>1, <2>2, ProgressS, SettleS
   <1>t. LET jt == IF u.form = "epoch" THEN FirstIndex(u.targets, LAMBDA t : t.launch = previous) ELSE 0
         IN jt # 0 => WorldS(TargetRelaunched(w, jt, previous, outcome))
     <2> DEFINE PT(t) == t.launch = previous

@@ -833,7 +833,8 @@ const RETRY_AFTER: u64 = 1;
 
 /// The node's own answer to `bytes`, the unread bytes of connection `conn_id` of `connections`,
 /// while no engine of its deployment serves them: as the deployment comes up, while a lost engine
-/// is replaced, after a rollback could not start the previous epoch again, and as it comes down.
+/// is replaced, after a rollback could not start the previous epoch again and kept no target
+/// serving, and as it comes down.
 ///
 /// Every response comes from a package of the deployment (the client API's from its protocol
 /// packages, `/admin/query`'s from its query package, `sql-query`), which only a serving engine

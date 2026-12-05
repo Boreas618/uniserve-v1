@@ -93,6 +93,9 @@ pub enum FailureKind {
     StaleModules,
     ProcessExit,
     Fault,
+    /// A target computed a wrong value (non-finite logits, a device fault, corrupt weights): no
+    /// replica may go on serving a target of the update.
+    Incorrect,
     Threshold,
     Decision,
 }
@@ -571,6 +574,9 @@ pub enum Outcome {
     Started(u64),
     /// The effect did not take place, for the reason stated.
     Failed(String),
+    /// The previous engine a rollback asked to start again did not start, for `reason`, while
+    /// the target engines of launches `targets`, which serve the same replica, still serve.
+    FailedBeside { reason: String, targets: Vec<u64> },
     /// Whether the effect took place is unknown (no reply in time, a node lost): it is not taken
     /// as done.
     Unknown(String),
@@ -681,6 +687,9 @@ pub struct UpdateSnapshot {
     /// The engines the update could not return to serving, by launch, each with why: their
     /// replicas serve nothing. A recovery names the replicas whose start failed, by ordinal.
     pub unserved: Vec<(u64, String)>,
+    /// The replicas a rollback left serving the target epoch, each by the launch of its previous
+    /// engine, which did not start again, with why and which target engines serve it.
+    pub on_target: Vec<(u64, String)>,
     /// The storage the update left held because the end of the engines that used it was not
     /// proven, each naming the epoch and why.
     pub storage_kept: Vec<String>,
@@ -721,6 +730,16 @@ pub enum Output {
     /// began and is started again in its place ([`Relaunch`]): the update goes on, and the
     /// deployment's controllers read the loss.
     TargetLost { update: u64, launch: u64, epoch: u64 },
+    /// Notify that the targets of launches `targets`, of update `update` at epoch `epoch`, keep
+    /// serving the replica whose previous engine of launch `previous` a rollback could not start
+    /// again: the replica stays on the target epoch, the rollback neither drains nor stops them,
+    /// and the epoch stays serving.
+    TargetServes {
+        update: u64,
+        previous: u64,
+        targets: Vec<u64>,
+        epoch: u64,
+    },
     Claim(Claim),
     Publish(Publish),
     KeepWeights(KeepWeights),
@@ -795,6 +814,10 @@ pub(super) struct EpochTrial {
     /// The launches of the targets lost on trial that no started engine replaced yet: each is
     /// being started again while the trial goes on (`Updater.tla` `tlost`).
     pub(super) lost: Vec<u64>,
+    /// The launches of the targets that keep serving a replica whose previous engine a rollback
+    /// could not start again (`Updater.tla` `tstaying`): the rollback neither drains nor stops
+    /// them, and retires the target epoch only when none is left.
+    pub(super) staying: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -875,6 +898,9 @@ pub(super) struct ActiveUpdate {
     pub(super) claim_failed: Option<String>,
     /// The engines the update could not return to serving, by launch, each with why.
     pub(super) unserved: Vec<(u64, String)>,
+    /// The replicas a rollback left on the target epoch, by the launch of their previous engine,
+    /// each with why and which targets serve it.
+    pub(super) on_target: Vec<(u64, String)>,
     /// The storage the update left held for want of a proven end of its engines.
     pub(super) storage_kept: Vec<String>,
     /// The hosts that did not publish the committed epoch, each with why.
@@ -1018,6 +1044,9 @@ pub struct ActiveModel {
     pub stage: Stage,
     pub back: bool,
     pub failed: bool,
+    /// Whether the update's failure is a wrong value a target computed
+    /// ([`FailureKind::Incorrect`], `u.incorrect`).
+    pub incorrect: bool,
     pub commit_asked: bool,
     pub rollback_asked: bool,
     pub trial_began: bool,
@@ -1155,6 +1184,8 @@ pub struct ActiveEpochModel {
     pub bystanders: Vec<Node>,
     /// The launches of the targets proven ended.
     pub targets_exited: Vec<u64>,
+    /// The launches of the targets that keep serving a replica the rollback could not return.
+    pub staying: Vec<u64>,
 }
 
 /// The indices of the targets whose launch is among `launches`.
@@ -1275,6 +1306,7 @@ impl Updater {
                 retire: t.retire.clone(),
                 bystanders: t.plan.bystanders.clone(),
                 targets_exited: t.targets_exited.clone(),
+                staying: t.staying.clone(),
             }),
         };
         let program = u.program.as_ref().map(|swap| ProgramModel {
@@ -1291,6 +1323,10 @@ impl Updater {
             stage: u.stage,
             back: u.back,
             failed: u.failure.is_some(),
+            incorrect: u
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.kind == FailureKind::Incorrect),
             commit_asked: u.commit_asked,
             rollback_asked: u.rollback_asked.is_some(),
             trial_began: u.trial_began_ns.is_some(),

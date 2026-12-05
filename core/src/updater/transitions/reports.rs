@@ -1236,9 +1236,16 @@ impl Phases {
     /// The end of a start the updater asked for of the engine of launch `previous`: a target lost
     /// once the switch began ([`Self::target_relaunched`]), or the previous epoch's engine a
     /// rollback asked to start again, which serves again at launch `launch`, or did not start
-    /// again for the reason stated: its replica is then reported as unserved, and the rollback
-    /// goes on without it.
-    pub(super) fn handle_relaunched(&mut self, previous: u64, started: Result<u64, String>, now_ns: u64)
+    /// again for the reason stated (`Updater.tla` `Relaunched`).
+    ///
+    /// An engine that did not start leaves its replica to the targets of launches `beside`, which
+    /// the backend states still serve it, unless the update failed on a wrong value a target
+    /// computed ([`FailureKind::Incorrect`]) or one of them is not a live target of the update
+    /// ([`Self::serve_on`]): those targets then keep serving the replica on the target epoch,
+    /// the rollback neither drains nor stops them, and the target epoch's record is serving
+    /// again ([`Output::TargetServes`]). Otherwise the replica is reported unserved, and the
+    /// rollback goes on without it.
+    pub(super) fn handle_relaunched(&mut self, previous: u64, started: Result<u64, String>, beside: Vec<u64>, now_ns: u64)
         requires
             old(self).wf(),
         ensures
@@ -1275,6 +1282,9 @@ impl Phases {
         }
         let mut adopt: Option<(usize, String, String, u32, u64)> = None;
         let mut failed = false;
+        // The update, target epoch, generation and build of the targets that keep serving the
+        // replica of an engine that did not start again.
+        let mut kept: Option<(u64, u64, Option<u64>, Option<String>)> = None;
         if let Some(mut u) = self.active.take() {
             if stage_eq(u.stage, Stage::Switching) && u.back {
                 let mut found: Option<usize> = None;
@@ -1325,16 +1335,42 @@ impl Phases {
                             ));
                         }
                         Err(reason) => {
-                            // The engine did not start: nothing serves its replica, and the
-                            // rollback goes on without it.
+                            // The engine did not start. A wrong value a target computed leaves
+                            // no target serving; otherwise the replica's live targets go on
+                            // serving it, and nothing serves it only when it has none.
+                            let incorrect = match &u.failure {
+                                Some(failure) => match failure.kind {
+                                    FailureKind::Incorrect => true,
+                                    _ => false,
+                                },
+                                None => false,
+                            };
                             if let ActiveForm::Epoch(mut t) = u.form {
                                 let ghost nlen = u.nodes@.len();
                                 let _ = idx_set_remove(&mut t.relaunch_due, idx, Ghost(nlen));
+                                if !incorrect && Self::serve_on(&t, beside.as_slice()) {
+                                    let mut bi: usize = 0;
+                                    while bi < beside.len()
+                                        invariant
+                                            0 <= bi <= beside@.len(),
+                                        decreases beside@.len() - bi,
+                                    {
+                                        if !u64_vec_contains(&t.staying, beside[bi]) {
+                                            t.staying.push(beside[bi]);
+                                        }
+                                        bi = bi + 1;
+                                    }
+                                    kept = Some((u.number, t.plan.epoch, t.generation, clone_opt_string(&t.build)));
+                                }
                                 u.form = ActiveForm::Epoch(t);
                             }
                             let ghost nlen = u.nodes@.len();
                             let _ = idx_set_insert(&mut u.acknowledged, idx, Ghost(nlen));
-                            u.unserved.push((previous, reason));
+                            if kept.is_some() {
+                                u.on_target.push((previous, fmt_kept_on_target(reason.as_str(), beside.as_slice())));
+                            } else {
+                                u.unserved.push((previous, reason));
+                            }
                             failed = true;
                         }
                     }
@@ -1354,10 +1390,70 @@ impl Phases {
             self.progress(now_ns);
             self.finish_if_ended(now_ns);
         } else if failed {
+            // The target epoch serves the kept replica: its record, which the rollback released,
+            // serves again, so no later update retires the storage its targets execute from.
+            if let Some((update, epoch, generation, build)) = kept {
+                if let Some(ridx) = records_find(&self.records, epoch) {
+                    let mut rec = clone_epoch_record(&self.records[ridx].1);
+                    rec.status = EpochStatus::Serving;
+                    records_insert(&mut self.records, epoch, rec);
+                }
+                self.emit(Output::EpochRecorded {
+                    epoch,
+                    status: EpochStatus::Serving,
+                    generation,
+                    build,
+                });
+                self.emit(Output::TargetServes {
+                    update,
+                    previous,
+                    targets: beside,
+                    epoch,
+                });
+            }
             self.progress(now_ns);
             self.finish_if_ended(now_ns);
         }
         proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// Whether the targets of launches `targets` may keep serving the replica whose previous
+    /// engine did not start again: there is one at least, the targets are not draining yet, and
+    /// each is a target of the update that has not left, ended, or been lost.
+    fn serve_on(t: &EpochTrial, targets: &[u64]) -> bool {
+        if targets.len() == 0 || t.targets_draining {
+            return false;
+        }
+        let mut bi: usize = 0;
+        while bi < targets.len()
+            invariant
+                0 <= bi <= targets@.len(),
+            decreases targets@.len() - bi,
+        {
+            let launch = targets[bi];
+            let mut live = false;
+            let mut j: usize = 0;
+            while j < t.targets.len()
+                invariant
+                    0 <= j <= t.targets@.len(),
+                decreases t.targets@.len() - j,
+            {
+                if t.targets[j].launch == launch {
+                    live = !idx_set_contains(&t.target_left, j);
+                    break;
+                }
+                j = j + 1;
+            }
+            if !live
+                || u64_vec_contains(&t.targets_exited, launch)
+                || u64_vec_contains(&t.relaunching, launch)
+                || u64_vec_contains(&t.lost, launch)
+            {
+                return false;
+            }
+            bi = bi + 1;
+        }
+        true
     }
 
     /// The step options of the epoch update in flight change (`Updater.tla` `SteerUpdate`) while

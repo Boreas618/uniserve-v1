@@ -1551,6 +1551,145 @@ fn a_previous_epoch_that_does_not_start_again_is_reported_unserved() {
     assert_ne!(*deployment.epochs.served().borrow(), SERVING);
 }
 
+/// A rollback at the operator's decision whose previous engine does not start again leaves the
+/// replica to the target that still serves it: the target is neither drained nor stopped, the
+/// update still ends rolled back, the status names the replica kept on the target epoch, and the
+/// target epoch stays serving, its storage never retired.
+#[test]
+fn a_replica_whose_previous_engine_does_not_start_again_stays_on_its_target() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, LONG);
+    deployment.apply(update);
+    deployment.engines.exit(HOST, PREVIOUS, "exit status: 0");
+    deployment.run();
+    deployment
+        .updater
+        .rollback(decision("worse"))
+        .expect("an update is on trial");
+    deployment.run();
+
+    let refusal = "the GPUs the epoch ran on are held by another deployment";
+    for relaunch in deployment.updater.relaunches() {
+        assert!(
+            deployment
+                .updater
+                .relaunch_failed(relaunch, refusal.to_owned(), vec![SPAWNED]),
+            "the target keeps serving the replica"
+        );
+    }
+    deployment.run();
+
+    let status = deployment.status();
+    assert_eq!(status["phase"], "rolled_back");
+    assert!(status.get("unserved").is_none(), "{status}");
+    let kept = status["on_target"]
+        .as_array()
+        .expect("the status names the replicas kept on the target epoch");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let entry = kept[0].as_str().expect("an entry states its launch");
+    assert!(
+        entry.starts_with(&format!("launch generation {PREVIOUS}: {refusal}"))
+            && entry.contains(&SPAWNED.to_string()),
+        "{entry}"
+    );
+    assert_eq!(names(&deployment.engines.received(SPAWNED)), ["promote"]);
+    assert!(!deployment.stopped().contains(&Some(SPAWNED)));
+    assert_eq!(deployment.record(TARGET).status, EpochState::Serving);
+    assert!(
+        deployment
+            .engines
+            .claims()
+            .iter()
+            .all(|claim| !claim.retire.contains(&TARGET)),
+        "the epoch a replica serves is retired"
+    );
+}
+
+/// A rollback for a wrong value a target computed keeps no replica on a target: the replica whose
+/// previous engine does not start again serves nothing, although its own target still serves,
+/// and that target is drained and stopped with the target that faulted.
+#[test]
+fn a_rollback_for_a_wrong_value_keeps_no_replica_on_a_target() {
+    let mut deployment = Deployment::new(Refusals::default());
+    deployment.engines.serve(SECOND);
+    // Two replicas, each one engine: the first moves from launch PREVIOUS to SPAWNED, the second
+    // from SECOND to SPAWNED_PEER.
+    let nodes = vec![
+        Node::new(
+            HOST.to_owned(),
+            0,
+            PREVIOUS,
+            PREVIOUS,
+            scopes(0..1),
+            deployment.layout(),
+            SERVING,
+        ),
+        Node::new(
+            HOST.to_owned(),
+            1,
+            SECOND,
+            SECOND,
+            scopes(1..2),
+            deployment.layout(),
+            SERVING,
+        ),
+    ];
+    let mut switch = deployment.switch(vec![
+        (target_launch(HOST, 0, SPAWNED), Vec::new()),
+        (target_launch(HOST, 1, SPAWNED_PEER), Vec::new()),
+    ]);
+    switch.target_layouts = vec![deployment.layout(), deployment.layout()];
+    let update = deployment.epoch_over(1, nodes, switch, LONG);
+    deployment.apply(update);
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
+    deployment.engines.exit(HOST, SECOND, "exit status: 0");
+    deployment.run();
+
+    // The first replica's target faults on its device: the update rolls back for a wrong value.
+    let fault = deployment
+        .engines
+        .engine(SPAWNED)
+        .fault("an illegal address");
+    deployment.engines.report(SPAWNED, fault);
+    deployment.run();
+    assert_eq!(deployment.status()["failure"]["kind"], "device_fault");
+
+    let refusal = "the GPUs the epoch ran on are held by another deployment";
+    for relaunch in deployment.updater.relaunches() {
+        assert_eq!(relaunch.launch(), SECOND);
+        assert!(
+            !deployment
+                .updater
+                .relaunch_failed(relaunch, refusal.to_owned(), vec![SPAWNED_PEER]),
+            "a target serves on after a wrong value"
+        );
+    }
+    deployment.run();
+
+    let status = deployment.status();
+    assert_eq!(status["phase"], "rolled_back");
+    assert!(status.get("on_target").is_none(), "{status}");
+    let unserved = status["unserved"]
+        .as_array()
+        .expect("the status names the replicas left unserved");
+    assert_eq!(unserved.len(), 1, "{unserved:?}");
+    let entry = unserved[0].as_str().expect("an entry states its launch");
+    assert!(
+        entry.contains(&format!("launch generation {SECOND}")) && entry.ends_with(refusal),
+        "{entry}"
+    );
+    assert_eq!(
+        names(&deployment.engines.received(SPAWNED_PEER)),
+        ["promote", "drain"]
+    );
+    let stopped = deployment.stopped();
+    assert!(
+        stopped.contains(&Some(SPAWNED)) && stopped.contains(&Some(SPAWNED_PEER)),
+        "{stopped:?}"
+    );
+    assert_eq!(deployment.record(TARGET).status, EpochState::Released);
+}
+
 /// A relaunch stated started at the launch it replaces is no start: the replica serves nothing,
 /// and the previous epoch is not stated to serve again.
 #[test]

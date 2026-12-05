@@ -665,6 +665,9 @@ struct EpochEnv {
     route: BTreeMap<u64, u64>,
     role: BTreeMap<u64, &'static str>,
     served: u64,
+    /// The targets a rollback keeps serving a replica whose previous engine did not start again
+    /// (`Output::TargetServes`): the rollback does not roll them back.
+    staying: BTreeSet<u64>,
     rolled_targets: BTreeSet<u64>,
     misread: bool,
     late: bool,
@@ -769,6 +772,7 @@ impl EpochEnv {
             route,
             role,
             served: 0,
+            staying: BTreeSet::new(),
             rolled_targets: BTreeSet::new(),
             misread: false,
             late: false,
@@ -821,12 +825,15 @@ impl EpochEnv {
                 Seen::Other(Output::Route { epoch, .. }) => {
                     self.served = epoch;
                 }
+                Seen::Other(Output::TargetServes { targets, .. }) => {
+                    self.staying.extend(targets);
+                }
                 Seen::Other(Output::UpdateEnded {
                     stage: Stage::RolledBack,
                     ..
                 }) => {
                     for (&l, &ep) in &self.eng_epoch {
-                        if ep == 2 {
+                        if ep == 2 && !self.staying.contains(&l) {
                             self.rolled_targets.insert(l);
                         }
                     }

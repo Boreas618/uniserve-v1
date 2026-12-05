@@ -106,13 +106,13 @@ NoProgram == [on |-> FALSE, replicas |-> << >>, swapped |-> << >>, switched |-> 
 
 NoUpdate ==
     [n |-> 0, form |-> "generation", digest |-> "", se |-> 0, phase |-> "committed", back |-> FALSE,
-     failed |-> FALSE, commitAsked |-> FALSE, rollbackAsked |-> FALSE, trialBegan |-> FALSE,
+     failed |-> FALSE, incorrect |-> FALSE, commitAsked |-> FALSE, rollbackAsked |-> FALSE, trialBegan |-> FALSE,
      switchBegan |-> FALSE, nodes |-> << >>, acked |-> {}, tmods |-> "", source |-> FALSE, te |-> 0,
      launches |-> << >>, targets |-> << >>, build |-> "", parked |-> {}, tserving |-> {},
      draining |-> FALSE, drained |-> {}, tdraining |-> FALSE, tleft |-> {}, texited |-> {},
      prevExited |-> {}, relaunchDue |-> {},
      claimed |-> FALSE, recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
-     share |-> Whole, relaunch |-> FALSE, tlost |-> {}, trelaunchDue |-> {},
+     share |-> Whole, relaunch |-> FALSE, tlost |-> {}, trelaunchDue |-> {}, tstaying |-> {},
      retire |-> {}, bystanders |-> << >>, program |-> NoProgram, replicas |-> << >>, rhosts |-> << >>,
      started |-> {}, rfailed |-> FALSE]
 
@@ -456,10 +456,15 @@ DrainNodes(w) ==
                 IF i \in U(x).drained THEN x
                 ELSE DrainCmd(x, U(x).nodes[i], U(x).nodes[i].epoch, DrainsAcross(U(x), U(x).nodes[i])))
 
+\* A target that keeps serving a replica the rollback could not return (`tstaying`) is not
+\* drained.
 DrainTargets(w) ==
     FoldRange(Len(U(w).targets), w, LAMBDA x, j :
-                IF j \in U(x).tleft THEN x
+                IF j \in U(x).tleft \/ U(x).targets[j].launch \in U(x).tstaying THEN x
                 ELSE DrainCmd(x, U(x).targets[j], U(x).te, GrowsAcross(U(x), U(x).targets[j])))
+
+\* The targets of `u` that left or keep serving a replica: those the rollback awaits no more.
+TargetsGone(u) == {j \in DOMAIN u.targets : j \in u.tleft \/ u.targets[j].launch \in u.tstaying}
 
 ProgressRollback(w) ==
     LET u == U(w)
@@ -473,15 +478,22 @@ ProgressRollback(w) ==
                               "rolled_back"))
             ELSE LET w1 == IF ~u.tdraining THEN DrainTargets(SetU(w, "tdraining", TRUE)) ELSE w
                  \* A target being started again ends first: its engine is stopped with the rest.
-                 IN IF U(w1).tleft # DOMAIN u.targets \/ U(w1).trelaunchDue # {}
+                 IN IF TargetsGone(U(w1)) # DOMAIN u.targets \/ U(w1).trelaunchDue # {}
                     THEN (IF early THEN Settle(Enter(w1, "rolled_back")) ELSE w1)
-                    \* Every target left: each is stopped, and the target epoch's storage is
-                    \* reclaimed once they are proven ended.
-                    ELSE LET retire == U(w1).retire \cup {u.te}
-                             w2 == StopAll(SetU(w1, "retire", {}), u.targets)
-                         IN StartClaims(w2, RetireSteps(w2, retire),
-                                        [NoFinish EXCEPT !.k = "rollback", !.growHosts = NodeHosts(u.targets)],
-                                        {u.targets[j].launch : j \in DOMAIN u.targets})
+                    \* Every target left or serves on: each that left is stopped, and its storage
+                    \* is reclaimed once they are proven ended. The target epoch is retired only
+                    \* when no target serves on; else its claims keep the scopes of those that do
+                    \* and release those of the ones that left, after the previous epochs'.
+                    ELSE LET leaving == Filter(u.targets, LAMBDA t : t.launch \notin u.tstaying)
+                             staying == Filter(u.targets, LAMBDA t : t.launch \in u.tstaying)
+                             retire == IF u.tstaying = {} THEN U(w1).retire \cup {u.te} ELSE U(w1).retire
+                             w2 == StopAll(SetU(w1, "retire", {}), leaving)
+                             kept == IF u.tstaying = {} THEN << >>
+                                     ELSE ClaimSteps(Sorted(Hosts(u)), u.te, staying, {}, leaving,
+                                                     Cardinality(PreviousEpochs(u)))
+                         IN StartClaims(w2, RetireSteps(w2, retire) \o kept,
+                                        [NoFinish EXCEPT !.k = "rollback", !.growHosts = NodeHosts(leaving)],
+                                        {u.targets[j].launch : j \in DOMAIN u.targets} \ u.tstaying)
 
 (***************************************************************************)
 (* A program update (`UpdateForm::Program`): once every host of its       *)
@@ -729,7 +741,15 @@ NodeOf(u, host, launch) ==
         n == FirstIndex(u.nodes, LAMBDA x : x.host = host /\ x.launch = launch)
     IN IF t # 0 THEN [i |-> t, target |-> TRUE] ELSE [i |-> n, target |-> FALSE]
 
-IsFailure(r) == r.k \in {"fault"}
+\* A fault an engine reports: `incorrect` when it states a wrong value the engine computed
+\* (non-finite logits, a device fault, corrupt weights; `FailureKind::Incorrect`), else `fault`.
+IsFailure(r) == r.k \in {"fault", "incorrect"}
+
+\* The update fails on report `r` (`roll_back` keeps the first failure): whether its failure is a
+\* wrong value a target computed is that of the first.
+FailsOn(w, r) == IF ~U(w).failed THEN SetU(w, "incorrect", r.k = "incorrect") ELSE w
+\* The update is abandoned on report `r`, which is its failure (`abandon` states it).
+AbandonsOn(w, r) == SetU(w, "incorrect", r.k = "incorrect")
 
 \* The reports of a generation's preparation, switch and rollback, which name the update whose
 \* command caused them.
@@ -768,12 +788,13 @@ GenerationReport(w, i, r) ==
        ELSE IF u.phase = "preparing" THEN
           IF r.k = "prepared"
           THEN SetU(SetU(w, "nodes", [u.nodes EXCEPT ![i].gen = r.g]), "acked", u.acked \cup {i})
-          ELSE IF r.k = "prepare_failed" \/ IsFailure(r) THEN Abandon(w) ELSE w
+          ELSE IF r.k = "prepare_failed" \/ IsFailure(r) THEN Abandon(AbandonsOn(w, r)) ELSE w
        ELSE IF u.phase = "switching" /\ ~u.back /\ r.k = "switched" THEN SetU(w, "acked", u.acked \cup {i})
        ELSE IF (u.phase = "switching" /\ ~u.back /\ r.k = "rolled_back") \/ (u.phase = "trial" /\ r.k = "rolled_back")
             THEN RollBack(w, i)
        ELSE IF u.phase = "switching" /\ u.back /\ r.k = "rolled_back" THEN SetU(w, "acked", u.acked \cup {i})
-       ELSE IF ((u.phase = "switching" /\ ~u.back) \/ u.phase = "trial") /\ IsFailure(r) THEN RollBack(w, 0)
+       ELSE IF ((u.phase = "switching" /\ ~u.back) \/ u.phase = "trial") /\ IsFailure(r)
+            THEN RollBack(FailsOn(w, r), 0)
        ELSE w
 
 TargetReport(w, j, r) ==
@@ -795,7 +816,8 @@ TargetReport(w, j, r) ==
             THEN GrowOn(w, {r.host}, Filter(u.nodes, LAMBDA n : DrainsAcross(u, n)))
        ELSE IF u.phase = "switching" /\ u.back
             THEN IF IsFailure(r) /\ j \notin u.tleft THEN Stop(SetU(w, "tleft", u.tleft \cup {j}), t.launch) ELSE w
-       ELSE IF ((u.phase = "switching" /\ ~u.back) \/ u.phase = "trial") /\ IsFailure(r) THEN RollBack(w, j)
+       ELSE IF ((u.phase = "switching" /\ ~u.back) \/ u.phase = "trial") /\ IsFailure(r)
+            THEN RollBack(FailsOn(w, r), j)
        ELSE w
 
 PreviousReport(w, i, r) ==
@@ -811,8 +833,8 @@ PreviousReport(w, i, r) ==
        \* before it, as a target's fault does: it cannot be told apart from one the target's
        \* writes into the shared regions caused. One of regions no target maps changes nothing.
        ELSE IF IsFailure(r) /\ ~DrainsAcross(u, u.nodes[i])
-            THEN IF u.phase = "preparing" THEN Abandon(w)
-                 ELSE IF (u.phase = "switching" /\ ~u.back) \/ u.phase = "trial" THEN RollBack(w, 0)
+            THEN IF u.phase = "preparing" THEN Abandon(AbandonsOn(w, r))
+                 ELSE IF (u.phase = "switching" /\ ~u.back) \/ u.phase = "trial" THEN RollBack(FailsOn(w, r), 0)
                  ELSE w
        ELSE w
 
@@ -1163,8 +1185,11 @@ Reply(w, ticket, effect, outcome) ==
        ELSE w
 
 \* `handle_relaunched`: the previous epoch's engine a rollback asked to start again serves at the
-\* launch it started at, or did not start: its replica then serves nothing, and the rollback
-\* goes on without it.
+\* launch it started at, or did not start. One that did not start leaves its replica to the
+\* targets the outcome names still serving it (`beside`), when the update did not fail on a wrong
+\* value a target computed and each is a live target that is not draining yet (`ServeOn`): they
+\* keep serving it (`tstaying`) and the target epoch's record serves again. Otherwise the replica
+\* serves nothing, and the rollback goes on without it.
 \* `target_relaunched`: the target `j` lost on trial serves again at the launch it started at, in
 \* its place; on the way back it is stopped with the other targets. One that did not start rolls
 \* the trial back.
@@ -1184,6 +1209,14 @@ TargetRelaunched(w, j, previous, outcome) ==
        ELSE IF u.back \/ "RelaunchFailedServes" \in Hazards THEN Settle(Progress(w1))
        ELSE Settle(RollBack(w1, 0))
 
+\* `serve_on`: the targets of launches `ls` may keep serving a replica: there is one at least,
+\* the targets are not draining yet, and each is a target that has not left, ended or been lost.
+ServeOn(u, ls) ==
+    /\ u.form = "epoch" /\ ls # {} /\ ~u.tdraining
+    /\ \A l \in ls : /\ \E j \in DOMAIN u.targets : u.targets[j].launch = l /\ j \notin u.tleft
+                     /\ l \notin u.texited
+                     /\ ~\E j \in u.trelaunchDue \cup u.tlost : u.targets[j].launch = l
+
 Relaunched(w, previous, outcome) ==
     LET u == U(w)
         i == FirstIndex(u.nodes, LAMBDA n : n.launch = previous)
@@ -1197,7 +1230,11 @@ Relaunched(w, previous, outcome) ==
                                                !.head = IF @ = previous THEN launch ELSE @]]
                 w1 == SetU(SetU(w, "nodes", nodes), "relaunchDue", u.relaunchDue \ {i})
             IN Settle(Progress(PreviousServes(w1, i)))
-       ELSE Settle(Progress(SetU(SetU(w, "relaunchDue", u.relaunchDue \ {i}), "acked", u.acked \cup {i})))
+       ELSE LET w1 == SetU(SetU(w, "relaunchDue", u.relaunchDue \ {i}), "acked", u.acked \cup {i})
+                w2 == IF ~u.incorrect /\ ServeOn(u, outcome.beside)
+                      THEN SetRec(SetU(w1, "tstaying", u.tstaying \cup outcome.beside), u.te, "status", "serving")
+                      ELSE w1
+            IN Settle(Progress(w2))
 
 \* `handle_revoked`: a target whose stop ended without proof was revoked: no replica routes to its
 \* epoch and its storage's leases are revoked, so nothing it computes reaches a client or the

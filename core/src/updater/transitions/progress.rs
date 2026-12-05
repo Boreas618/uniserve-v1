@@ -895,7 +895,11 @@ impl Phases {
                             0 <= index <= t.targets@.len(),
                         decreases t.targets@.len() - index,
                     {
-                        if !idx_set_contains(&t.target_left, index) {
+                        // A target that serves a replica the rollback could not return serves
+                        // on: it is not drained.
+                        if !idx_set_contains(&t.target_left, index)
+                            && !u64_vec_contains(&t.staying, t.targets[index].launch)
+                        {
                             let target = &t.targets[index];
                             let shrink = grows_across(target, t.targets.as_slice(), u.nodes.as_slice());
                             // A migrated request lends its committed positions unless it
@@ -916,7 +920,24 @@ impl Phases {
                     }
                 }
                 // A target being started again ends first: its engine is stopped with the rest.
-                all_left = t.target_left.len() == t.targets.len() && t.relaunching.len() == 0;
+                // A target that keeps serving a replica never leaves, and the rollback goes on
+                // once every other one left.
+                let mut gone: usize = 0;
+                let mut gi: usize = 0;
+                while gi < t.targets.len()
+                    invariant
+                        0 <= gi <= t.targets@.len(),
+                        gone <= gi,
+                    decreases t.targets@.len() - gi,
+                {
+                    if idx_set_contains(&t.target_left, gi)
+                        || u64_vec_contains(&t.staying, t.targets[gi].launch)
+                    {
+                        gone = gone + 1;
+                    }
+                    gi = gi + 1;
+                }
+                all_left = gone == t.targets.len() && t.relaunching.len() == 0;
                 u.form = ActiveForm::Epoch(t);
             }
             self.active = Some(u);
@@ -955,13 +976,17 @@ impl Phases {
             return;
         }
 
-        let mut extracted: Option<(String, Vec<u64>, Vec<u64>, Vec<String>)> = None;
+        // The targets that left are stopped and their storage released. The target epoch is
+        // retired only when no target serves on; otherwise its claims keep the scopes of the
+        // targets that serve on and release those of the targets that left, as a commit keeps a
+        // shared previous epoch's.
+        let mut extracted: Option<(String, Vec<u64>, Vec<u64>, Vec<String>, Vec<ClaimStep>)> = None;
         if let Some(mut u) = self.active.take() {
+            let hosts = Self::hosts(&u);
+            let batch = Self::previous_epochs(&u).len();
             if let ActiveForm::Epoch(mut t) = u.form {
-                t.retire.push(t.plan.epoch);
-                let retire = clone_u64_vec(t.retire.as_slice());
-                t.retire.clear();
-                let released = Self::node_hosts(t.targets.as_slice());
+                let mut staying: Vec<Node> = Vec::new();
+                let mut leaving: Vec<Node> = Vec::new();
                 let mut stops: Vec<u64> = Vec::new();
                 let mut ti: usize = 0;
                 while ti < t.targets.len()
@@ -969,15 +994,36 @@ impl Phases {
                         0 <= ti <= t.targets@.len(),
                     decreases t.targets@.len() - ti,
                 {
-                    stops.push(t.targets[ti].launch);
+                    if u64_vec_contains(&t.staying, t.targets[ti].launch) {
+                        staying.push(clone_node(&t.targets[ti]));
+                    } else {
+                        stops.push(t.targets[ti].launch);
+                        leaving.push(clone_node(&t.targets[ti]));
+                    }
                     ti = ti + 1;
                 }
-                extracted = Some((clone_string(&u.group), stops, retire, released));
+                let mut kept_steps: Vec<ClaimStep> = Vec::new();
+                if staying.len() == 0 {
+                    t.retire.push(t.plan.epoch);
+                } else {
+                    kept_steps = Self::build_claim_steps(
+                        hosts.as_slice(),
+                        t.plan.epoch,
+                        staying.as_slice(),
+                        &[],
+                        leaving.as_slice(),
+                        batch,
+                    );
+                }
+                let retire = clone_u64_vec(t.retire.as_slice());
+                t.retire.clear();
+                let released = Self::node_hosts(leaving.as_slice());
+                extracted = Some((clone_string(&u.group), stops, retire, released, kept_steps));
                 u.form = ActiveForm::Epoch(t);
             }
             self.active = Some(u);
         }
-        let (group, stop_launches, retire, released_hosts) = match extracted {
+        let (group, stop_launches, retire, released_hosts, kept_steps) = match extracted {
             Some(v) => v,
             None => return,
         };
@@ -1007,7 +1053,8 @@ impl Phases {
             sli = sli + 1;
         }
         // The target epoch's storage is reclaimed once its targets are proven ended.
-        let steps = self.retire_everywhere_steps(retire.as_slice());
+        let mut steps = self.retire_everywhere_steps(retire.as_slice());
+        Self::append_claim_steps(&mut steps, kept_steps);
         self.start_claim_seq(
             steps,
             ClaimFinish::Rollback {

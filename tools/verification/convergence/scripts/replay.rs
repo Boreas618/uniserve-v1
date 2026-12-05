@@ -224,6 +224,7 @@ fn active(m: &ActiveModel) -> J {
         ("phase", s(m.stage.name())),
         ("back", J::Bool(m.back)),
         ("failed", J::Bool(m.failed)),
+        ("incorrect", J::Bool(m.incorrect)),
         ("commitAsked", J::Bool(m.commit_asked)),
         ("rollbackAsked", J::Bool(m.rollback_asked)),
         ("trialBegan", J::Bool(m.trial_began)),
@@ -275,6 +276,7 @@ fn active(m: &ActiveModel) -> J {
             ("relaunch", J::Bool(ep.relaunch)),
             ("tlost", indices(ep.lost.iter().copied())),
             ("trelaunchDue", indices(ep.relaunching.iter().copied())),
+            ("tstaying", int_set(&ep.staying)),
             ("tlayouts", str_set(&ep.target_layouts)),
             ("retire", int_set(&ep.retire)),
             ("bystanders", nodes(&ep.bystanders)),
@@ -300,6 +302,7 @@ fn active(m: &ActiveModel) -> J {
             ("relaunch", J::Bool(false)),
             ("tlost", J::Arr(Vec::new())),
             ("trelaunchDue", J::Arr(Vec::new())),
+            ("tstaying", J::Arr(Vec::new())),
             ("tlayouts", J::Arr(Vec::new())),
             ("retire", J::Arr(Vec::new())),
             ("bystanders", J::Arr(Vec::new())),
@@ -697,7 +700,20 @@ impl Backend {
             (Held::Keep(kw), "kept") => kw.kept(0, String::new(), now),
             (Held::Keep(kw), _) => kw.failed(reason(), now),
             (Held::Relaunch(r), "started") => r.started(outcome.get("launch").as_u64(), now),
-            (Held::Relaunch(r), _) => r.failed(reason(), now),
+            // A start that failed while targets still serve the engine's replica names them.
+            (Held::Relaunch(r), _) => {
+                let beside: Vec<u64> = outcome
+                    .get("beside")
+                    .as_arr()
+                    .iter()
+                    .map(JVal::as_u64)
+                    .collect();
+                if beside.is_empty() {
+                    r.failed(reason(), now)
+                } else {
+                    r.failed_beside(reason(), beside, now)
+                }
+            }
             (Held::Revoke(r), "done") => r.revoked(now),
             (Held::Revoke(r), _) => r.failed(reason(), now),
             (Held::Room(r), "done") => r.made(now),
@@ -862,6 +878,10 @@ fn parse_event(v: &JVal) -> EngineEvent {
                     devices: Vec::new(),
                 },
                 "fault" => EngineReport::Fault(Failure::new(FailureKind::Fault, "fault".to_owned())),
+                "incorrect" => EngineReport::Fault(Failure::new(
+                    FailureKind::Incorrect,
+                    "incorrect".to_owned(),
+                )),
                 other => panic!("unknown report {other:?}"),
             };
             EngineEvent::Report { host, launch, report }

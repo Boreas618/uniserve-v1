@@ -383,9 +383,11 @@ pub(crate) fn scope_to_core(scope: &process::Scope) -> core::Scope {
     }
 }
 
-pub(crate) fn failure_to_core(failure: Failure) -> core::Failure {
-    let tag = failure.kind.name();
-    let kind = match failure.kind {
+/// The updater's kind of a failure of kind `kind`. A wrong value an engine computed (non-finite
+/// logits, a device fault, corrupt weights) is [`core::FailureKind::Incorrect`], which leaves no
+/// replica on a target of the update; every other engine fault is [`core::FailureKind::Fault`].
+pub(crate) fn kind_to_core(kind: FailureKind) -> core::FailureKind {
+    match kind {
         FailureKind::PrepareFailed => core::FailureKind::PrepareFailed,
         FailureKind::SpawnFailed => core::FailureKind::SpawnFailed,
         FailureKind::ClaimFailed => core::FailureKind::ClaimFailed,
@@ -395,14 +397,23 @@ pub(crate) fn failure_to_core(failure: Failure) -> core::Failure {
         FailureKind::ProcessExit => core::FailureKind::ProcessExit,
         FailureKind::Decision => core::FailureKind::Decision,
         FailureKind::Deadline => core::FailureKind::Threshold,
-        FailureKind::Fault(_)
-        | FailureKind::Stalled
-        | FailureKind::NonFiniteLogits
-        | FailureKind::ScheduleRolledBack => core::FailureKind::Fault,
-    };
-    core::Failure::with_tag(kind, failure.reason, tag)
+        FailureKind::NonFiniteLogits
+        | FailureKind::Fault(
+            proto::process::FaultKind::Device | proto::process::FaultKind::Weights,
+        ) => core::FailureKind::Incorrect,
+        FailureKind::Fault(_) | FailureKind::Stalled | FailureKind::ScheduleRolledBack => {
+            core::FailureKind::Fault
+        }
+    }
 }
 
+pub(crate) fn failure_to_core(failure: Failure) -> core::Failure {
+    let tag = failure.kind.name();
+    core::Failure::with_tag(kind_to_core(failure.kind), failure.reason, tag)
+}
+
+/// The admin failure of `failure`: the kind its tag names, which [`failure_to_core`] keeps, or
+/// else the kind its updater kind stands for, which maps back to the same updater kind.
 pub(crate) fn failure_from_core(failure: core::Failure) -> Failure {
     let kind = failure
         .tag
@@ -421,6 +432,7 @@ pub(crate) fn failure_from_core(failure: core::Failure) -> Failure {
             // (`Decision`): the deadline is the one failure it gives the updater as a threshold.
             core::FailureKind::Threshold => FailureKind::Deadline,
             core::FailureKind::Fault => FailureKind::Fault(proto::process::FaultKind::Unspecified),
+            core::FailureKind::Incorrect => FailureKind::NonFiniteLogits,
         });
     Failure::new(kind, failure.reason)
 }
@@ -563,6 +575,11 @@ pub(crate) fn snapshot_to_report(
             }
         })
         .collect();
+    let on_target = snap
+        .on_target
+        .iter()
+        .map(|(engine, reason)| format!("launch generation {engine}: {reason}"))
+        .collect();
     let epoch_form = snap.is_epoch.then(|| EpochSwitchReport {
         build: snap.build.clone().or(build_fallback).unwrap_or_default(),
         engines: EngineCounts {
@@ -602,6 +619,7 @@ pub(crate) fn snapshot_to_report(
         claim_failed: snap.claim_failed.clone(),
         generation: snap.generation,
         unserved,
+        on_target,
         storage_kept: snap.storage_kept.clone(),
         publish_failed: snap.publish_failed.clone(),
         epoch_form,
@@ -787,6 +805,7 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
         "phase": m.stage.name(),
         "back": m.back,
         "failed": m.failed,
+        "incorrect": m.incorrect,
         "commitAsked": m.commit_asked,
         "rollbackAsked": m.rollback_asked,
         "trialBegan": m.trial_began,
@@ -807,7 +826,7 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
         "prevExited": [], "relaunchDue": [],
         "claimed": false, "recompute": false, "complete": false,
         "share": core::WHOLE, "relaunch": false, "tlost": [], "trelaunchDue": [],
-        "tlayouts": [], "retire": [], "bystanders": [],
+        "tstaying": [], "tlayouts": [], "retire": [], "bystanders": [],
         "replicas": [], "rhosts": [], "started": [], "rfailed": false,
     });
     if let Value::Object(unset) = unset {
@@ -869,6 +888,7 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
             ("relaunch", json!(ep.relaunch)),
             ("tlost", json!(indices_json(&ep.lost))),
             ("trelaunchDue", json!(indices_json(&ep.relaunching))),
+            ("tstaying", json!(sorted(&ep.staying))),
             ("tlayouts", json!(sorted(&ep.target_layouts))),
             ("retire", json!(sorted(&ep.retire))),
             (
@@ -1089,17 +1109,19 @@ pub(crate) fn done_json(input: &core::Input) -> Value {
         }
         core::Effect::Restart { replica } => json!({"k": "restart", "replica": replica}),
     };
-    // Every outcome names a launch, the one an engine started at or 0, so that the model's
-    // outcomes are one record shape.
-    let (kind, launch) = match done.outcome() {
-        core::Outcome::Done => ("done", 0),
-        core::Outcome::Kept { .. } => ("kept", 0),
-        core::Outcome::Started(launch) => ("started", *launch),
-        core::Outcome::Failed(_) => ("failed", 0),
-        core::Outcome::Unknown(_) => ("unknown", 0),
-        core::Outcome::Declined => ("declined", 0),
+    // Every outcome names a launch, the one an engine started at or 0, and the targets that
+    // still serve the replica of an engine that did not start again, or none, so that the
+    // model's outcomes are one record shape.
+    let (kind, launch, targets) = match done.outcome() {
+        core::Outcome::Done => ("done", 0, Vec::new()),
+        core::Outcome::Kept { .. } => ("kept", 0, Vec::new()),
+        core::Outcome::Started(launch) => ("started", *launch, Vec::new()),
+        core::Outcome::Failed(_) => ("failed", 0, Vec::new()),
+        core::Outcome::FailedBeside { targets, .. } => ("failed", 0, sorted(targets)),
+        core::Outcome::Unknown(_) => ("unknown", 0, Vec::new()),
+        core::Outcome::Declined => ("declined", 0, Vec::new()),
     };
-    let outcome = json!({"k": kind, "launch": launch});
+    let outcome = json!({"k": kind, "launch": launch, "beside": targets});
     json!({"k": "done", "ticket": done.ticket(), "effect": effect, "outcome": outcome})
 }
 
