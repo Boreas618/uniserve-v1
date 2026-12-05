@@ -31,6 +31,10 @@
 (*   range's current mapping; a lease returns only when every use that     *)
 (*   held it ended; an owner unmaps a range only when no lease of it is    *)
 (*   live;                                                                 *)
+(* - remap: an owner replaces a mapped direct range's backing in place     *)
+(*   (a suspend or restore of its storage, a rebind of a weight) only once *)
+(*   every use of the range ended; its leases stay live, since the         *)
+(*   addresses they name stay valid;                                       *)
 (* - address: a range is mapped again (a new mapping at the same address)  *)
 (*   only once it was unmapped, so only after every lease of the previous  *)
 (*   mapping returned;                                                     *)
@@ -97,10 +101,11 @@ VARIABLES
     dtbl,       \* dtbl[e]: what entry e holds on the device, as the device passed table writes
     twrites,    \* every table write issued, by number: entry, unit, mapping
     stamp,      \* stamp[u]: the last use issued while an entry named u (0 for none)
-    fault       \* whether the device passed a step over an entry naming an unheld unit
+    fault,      \* whether the device passed a step over an entry naming an unheld unit
+    remapped    \* remapped[x]: the uses issued when x's backing was last replaced in place (0 for none)
 
 vars == <<items, passed, lost, uses, points, horizon, observed, reported, leases, mapping, epoch,
-          written, held, grown, tbl, dtbl, twrites, stamp, fault>>
+          written, held, grown, tbl, dtbl, twrites, stamp, fault, remapped>>
 tables == <<held, grown, tbl, dtbl, twrites, stamp, fault>>
 
 Pages == Ranges \ Direct
@@ -158,6 +163,7 @@ Init ==
     /\ twrites = <<>>
     /\ stamp = [u \in Units |-> 0]
     /\ fault = FALSE
+    /\ remapped = [x \in Ranges |-> 0]
 
 (***************************************************************************)
 (* Issue: the backend enqueues a use of range x on stream s, for batch b   *)
@@ -193,6 +199,7 @@ Issue(s, r, b, x, w, f, m, l, E) ==
                      THEN [written EXCEPT ![x] = Len(uses) + 1] ELSE written
     /\ UNCHANGED <<passed, lost, points, horizon, observed, reported, leases, mapping, epoch>>
     /\ UNCHANGED tables
+    /\ UNCHANGED remapped
 
 (* Record: a fresh point on stream s, after everything issued on it. *)
 Record(s) ==
@@ -204,6 +211,7 @@ Record(s) ==
     /\ items' = [items EXCEPT ![s] = Append(@, [kind |-> "record", id |-> Len(points) + 1])]
     /\ UNCHANGED <<passed, lost, uses, horizon, observed, reported, leases, mapping, epoch, written>>
     /\ UNCHANGED tables
+    /\ UNCHANGED remapped
 
 (* Wait: stream s waits point p of another stream. *)
 Wait(s, p) ==
@@ -214,6 +222,7 @@ Wait(s, p) ==
     /\ items' = [items EXCEPT ![s] = Append(@, [kind |-> "wait", id |-> p])]
     /\ UNCHANGED <<passed, lost, uses, points, observed, reported, leases, mapping, epoch, written>>
     /\ UNCHANGED tables
+    /\ UNCHANGED remapped
 
 (* Pass: the device passes the next item of stream s. *)
 Pass(s) ==
@@ -234,7 +243,7 @@ Pass(s) ==
                                /\ dtbl[e].unit # NoUnit
                                /\ ~held[dtbl[e].unit] \/ grown[dtbl[e].unit] # dtbl[e].grown
     /\ UNCHANGED <<items, lost, uses, points, horizon, observed, reported, leases, mapping, epoch, written>>
-    /\ UNCHANGED <<held, grown, tbl, twrites, stamp>>
+    /\ UNCHANGED <<held, grown, tbl, twrites, stamp, remapped>>
 
 (* Lose: the device of stream s met a sticky error; s passes nothing more. *)
 Lose(s) ==
@@ -242,6 +251,7 @@ Lose(s) ==
     /\ lost' = lost \cup {s}
     /\ UNCHANGED <<items, passed, uses, points, horizon, observed, reported, leases, mapping, epoch, written>>
     /\ UNCHANGED tables
+    /\ UNCHANGED remapped
 
 (* Observe: the host sees the device passed point p (a query or a synchronize). *)
 Observe(p) ==
@@ -250,6 +260,7 @@ Observe(p) ==
     /\ observed' = [t \in Streams |-> Max(observed[t], points[p].cover[t])]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, reported, leases, mapping, epoch, written>>
     /\ UNCHANGED tables
+    /\ UNCHANGED remapped
 
 (***************************************************************************)
 (* Report: rank r states every batch up to n ended. The completion rule:   *)
@@ -269,6 +280,7 @@ Report(r, n) ==
     /\ reported' = [reported EXCEPT ![r] = n]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, leases, mapping, epoch, written>>
     /\ UNCHANGED tables
+    /\ UNCHANGED remapped
 
 (* Grant: the owner of direct range x lends a lease of its current mapping. *)
 Grant(x) ==
@@ -278,6 +290,7 @@ Grant(x) ==
     /\ leases' = Append(leases, [range |-> x, epoch |-> epoch[x], live |-> TRUE])
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, mapping, epoch, written>>
     /\ UNCHANGED tables
+    /\ UNCHANGED remapped
 
 (* Return: lease l comes back once every use that held it ended. EarlyReturn takes a drop for that. *)
 Return(l) ==
@@ -287,6 +300,7 @@ Return(l) ==
     /\ leases' = [leases EXCEPT ![l].live = FALSE]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, mapping, epoch, written>>
     /\ UNCHANGED tables
+    /\ UNCHANGED remapped
 
 (* Map: the owner maps direct range x again. ReissueLive gives out a retiring range's address. *)
 Map(x) ==
@@ -298,6 +312,7 @@ Map(x) ==
     /\ written' = [written EXCEPT ![x] = 0]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases>>
     /\ UNCHANGED tables
+    /\ UNCHANGED remapped
 
 (***************************************************************************)
 (* Place: page x is given to a new holder (the buffer pool places a block *)
@@ -312,6 +327,7 @@ Place(x) ==
     /\ written' = IF "StaleContents" \in Hazards THEN written ELSE [written EXCEPT ![x] = 0]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, mapping>>
     /\ UNCHANGED tables
+    /\ UNCHANGED remapped
 
 (* Release: the owner gives direct range x up; it is unmapped once unleased. *)
 Release(x) ==
@@ -320,6 +336,7 @@ Release(x) ==
     /\ mapping' = [mapping EXCEPT ![x] = "retiring"]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, epoch, written>>
     /\ UNCHANGED tables
+    /\ UNCHANGED remapped
 
 (* Unmap: a retiring range with no live lease is unmapped. ReleaseOnMessage unmaps regardless. *)
 Unmap(x) ==
@@ -328,6 +345,29 @@ Unmap(x) ==
     /\ "ReleaseOnMessage" \in Hazards \/ \A l \in LeaseIds : leases[l].range = x => ~leases[l].live
     /\ mapping' = [mapping EXCEPT ![x] = "free"]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, epoch, written>>
+    /\ UNCHANGED tables
+    /\ UNCHANGED remapped
+
+(***************************************************************************)
+(* Remap: the owner of direct range x replaces its backing storage at its  *)
+(* unchanged addresses: a suspend gives the storage back keeping the bytes *)
+(* on the host, a restore maps new storage there with those bytes, a      *)
+(* rebind maps another, already written allocation there. It writes every  *)
+(* byte of the range at once, so it is taken only once every use of x      *)
+(* ended (RemapUnobserved leaves this out); the leases of x stay live, as  *)
+(* the graphs that captured its addresses may replay over the new storage. *)
+(* The contents stay initialised (`written` is kept) in both kinds: the    *)
+(* new storage holds the saved bytes or a published allocation's, each     *)
+(* written whole before the remap. A use issued before the remap names    *)
+(* the old storage, which `remapped` records.                             *)
+(***************************************************************************)
+Remap(x) ==
+    /\ x \in Direct
+    /\ mapping[x] = "owned"
+    /\ "RemapUnobserved" \in Hazards \/ \A u \in UseIds : uses[u].range = x => Ended(u)
+    /\ remapped' = [remapped EXCEPT ![x] = Len(uses)]
+    /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, mapping,
+                   epoch, written>>
     /\ UNCHANGED tables
 
 (***************************************************************************)
@@ -346,7 +386,7 @@ SetEntry(e, u) ==
     /\ stamp' = IF tbl[e].unit # NoUnit /\ tbl[e].unit # u
                     THEN [stamp EXCEPT ![tbl[e].unit] = Len(uses)] ELSE stamp
     /\ UNCHANGED <<passed, lost, uses, points, horizon, observed, reported, leases, mapping, epoch,
-                   written, held, grown, dtbl, fault>>
+                   written, held, grown, dtbl, fault, remapped>>
 
 (***************************************************************************)
 (* GiveBack: the pool gives unit u back to the device (an arena give-back  *)
@@ -360,7 +400,7 @@ GiveBack(u) ==
     /\ "UnmapEarly" \in Hazards \/ \A a \in UseIds : (a <= stamp[u] /\ uses[a].entries # {}) => Ended(a)
     /\ held' = [held EXCEPT ![u] = FALSE]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, mapping,
-                   epoch, written, grown, tbl, dtbl, twrites, stamp, fault>>
+                   epoch, written, grown, tbl, dtbl, twrites, stamp, fault, remapped>>
 
 (***************************************************************************)
 (* Grow: the pool maps unit u again (an arena grow re-creates its segment) *)
@@ -374,7 +414,7 @@ Grow(u) ==
     /\ held' = [held EXCEPT ![u] = TRUE]
     /\ grown' = [grown EXCEPT ![u] = @ + 1]
     /\ UNCHANGED <<items, passed, lost, uses, points, horizon, observed, reported, leases, mapping,
-                   epoch, written, tbl, dtbl, twrites, stamp, fault>>
+                   epoch, written, tbl, dtbl, twrites, stamp, fault, remapped>>
 
 Next ==
     \/ \E s \in Streams, r \in Ranks \cup {NoRank}, b \in 0..MaxBatch, x \in Ranges,
@@ -384,7 +424,7 @@ Next ==
     \/ \E s \in Streams, p \in PointIds : Wait(s, p)
     \/ \E p \in PointIds : Observe(p)
     \/ \E r \in Ranks, n \in 1..MaxBatch : Report(r, n)
-    \/ \E x \in Ranges : Grant(x) \/ Map(x) \/ Release(x) \/ Unmap(x) \/ Place(x)
+    \/ \E x \in Ranges : Grant(x) \/ Map(x) \/ Release(x) \/ Unmap(x) \/ Place(x) \/ Remap(x)
     \/ \E l \in LeaseIds : Return(l)
     \/ \E e \in Entries, u \in Units \cup {NoUnit} : SetEntry(e, u)
     \/ \E u \in Units : GiveBack(u) \/ Grow(u)
