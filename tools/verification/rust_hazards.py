@@ -586,11 +586,6 @@ GUARD_COMMIT_TOKENS = """            || self.records.entries[pos].1.steps.is_emp
         {
             self.reject("head step is not context-committed");"""
 
-LOSE_ENGINE_CLEAR = """            self.records.entries[i].1.mounted = false;
-            self.records.entries[i].1.ctx_committed = 0;
-            self.records.entries[i].1.steps = Vec::new();"""
-
-
 def _requests(old: str, new: str, count: int = 1) -> Mutation:
     return Mutation(rel_path="core/src/requests/handlers.rs", old=old, new=new, count=count)
 
@@ -622,7 +617,6 @@ REQUESTS_MODEL = ModelSpec(
         }
         if self.records.entries[pos].1.steps.is_empty() {
             self.records.entries[pos].1.steps.push(ActiveStep {
-                engine_gen: self.engine_gen,
                 bound: 1,
                 ranks_done: RankSet::new(),
                 context_committed: true,
@@ -640,10 +634,10 @@ REQUESTS_MODEL = ModelSpec(
             expected_prop="Q1_TokenFromCompletedStep",
             mutations=(
                 _requests(
-                    """                engine_gen: step.engine_gen,
+                    """TokenOrigin {
                 request,
                 ranks: ranks_copy,""",
-                    """                engine_gen: step.engine_gen,
+                    """TokenOrigin {
                 request: request.wrapping_add(1),
                 ranks: ranks_copy,""",
                 ),
@@ -680,47 +674,6 @@ REQUESTS_MODEL = ModelSpec(
             self.records.entries[pos].1.steps[0].bound
         };""",
                     count=2,
-                ),
-            ),
-        ),
-        HazardSpec(
-            name="DropSeedOnLoss",
-            expected_prop="Q4_ResumableAfterLoss",
-            mutations=(
-                _requests(LOSE_ENGINE_CLEAR, LOSE_ENGINE_CLEAR + "\n            self.records.entries[i].1.seed = 0;"),
-            ),
-        ),
-        HazardSpec(
-            name="DropBlocksOnLoss",
-            expected_prop="Q3_PositionCommitted|Q4_ResumableAfterLoss",
-            mutations=(
-                _requests(
-                    LOSE_ENGINE_CLEAR,
-                    LOSE_ENGINE_CLEAR + "\n            self.records.entries[i].1.durable_pos = 0;",
-                ),
-            ),
-        ),
-        HazardSpec(
-            name="KeepStepOnLoss",
-            expected_prop="Q4_ResumableAfterLoss",
-            mutations=(
-                _requests(
-                    LOSE_ENGINE_CLEAR,
-                    """            self.records.entries[i].1.mounted = false;
-            self.records.entries[i].1.ctx_committed = 0;""",
-                ),
-            ),
-        ),
-        HazardSpec(
-            name="TruncateTokensOnLoss",
-            expected_prop="Q2_TokensAppendOnly|Q4_ResumableAfterLoss",
-            mutations=(
-                _requests(
-                    LOSE_ENGINE_CLEAR,
-                    LOSE_ENGINE_CLEAR
-                    + """
-            self.records.entries[i].1.generated.clear();
-            self.records.entries[i].1.origins.clear();""",
                 ),
             ),
         ),

@@ -335,7 +335,7 @@ fn fault_injection_preserves_contexts_requests_connections_and_executor() {
     assert_eq!(ctx.requests()[0].n, 2);
     ctx.check().unwrap();
 
-    // 2. Requests survive engine loss + restart with Q1-Q4 intact.
+    // 2. Requests survive the loss of a step with the group computing it, invariants intact.
     let mut reqs = Requests::new([0, 1], 2);
     reqs.take(ReqInput::Admit {
         request: 1,
@@ -357,13 +357,12 @@ fn fault_injection_preserves_contexts_requests_connections_and_executor() {
         request: 1,
         rank: 0,
     });
-    // Inject engine loss BEFORE rank 1 finishes: partial step must NOT enter committed record!
-    reqs.take(ReqInput::LoseEngine);
-    reqs.take(ReqInput::RestartEngine);
+    // Lose the step before rank 1 finishes it: the partial step never enters the record.
+    reqs.take(ReqInput::Lose { request: 1 });
     reqs.check().unwrap();
     assert!(
         reqs.records()[&1].generated.is_empty(),
-        "Q1: token from incomplete step before engine loss must never enter record"
+        "Q1: token from a step lost before every rank finished it must never enter the record"
     );
 
     // 3. Connections survive daemon exec + engine loss, rejecting stale engine commits.

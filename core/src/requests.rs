@@ -9,9 +9,10 @@
 //!
 //! Holds every request's immutable prompt tokens, RNG seed and stop facts, its append-only
 //! committed generated tokens, its committed context position, its durable block watermark, and
-//! named per-request model outputs (such as logprobs or reward values). When an engine process is
-//! lost, volatile mount/step state clears while every running request's record stays resumable by
-//! a replacement engine from its durable committed position.
+//! named per-request model outputs (such as logprobs or reward values). The machine lives and ends
+//! with the engine process that holds it: a request whose steps were lost with the group computing
+//! them ([`Input::Lose`]) or whose contexts were preempted ([`Input::Preempt`]) is mounted again
+//! from its record within the same machine.
 //!
 //! The stop facts ([`Stop`]) are values the protocol package stated for the request when it
 //! rendered it: the most and fewest tokens it generates, its end-of-sequence tokens, and whether
@@ -28,8 +29,6 @@
 //!   grow strictly at the tail.
 //! - Q3 (`q3_position_committed`): `rec_pos <= durable_pos`, and for a mounted request
 //!   `rec_pos <= ctx_committed` (and `rec_pos == ctx_committed` outside a committed pending step).
-//! - Q4 (`q4_resumable_after_loss`): after engine loss, every running request retains its prompt,
-//!   seed, committed tokens, and durable position (`rec_pos <= durable_pos`), with no stale step.
 //! - Q5 (`q5_running_meets_no_stop`, `q5_ends_once`): a record ends exactly once, by a stop fact,
 //!   by `Discard`, or by its final step (`RecordFinish`): a running record holds no committed
 //!   token that meets a stop fact, an ended record never runs again, and only an ended record is
@@ -593,15 +592,13 @@ impl NamedOutputs {
 /// Provenance recorded for each committed generated token (Q1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenOrigin {
-    pub engine_gen: u64,
     pub request: RequestId,
     pub ranks: RankSet,
 }
 
-/// Volatile in-flight step state held by the active engine.
+/// Volatile in-flight step state held by the engine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveStep {
-    pub engine_gen: u64,
     /// Maximum position advance reserved when this step was launched (`>= 1`).
     pub bound: usize,
     pub ranks_done: RankSet,
@@ -783,11 +780,11 @@ pub struct RequestRecord {
     pub origins: Vec<TokenOrigin>,
     /// Named per-request outputs emitted by models (logprobs, values, embeddings).
     pub named_outputs: NamedOutputs,
-    /// Volatile: whether the current engine mounted this request.
+    /// Volatile: whether the engine mounted this request.
     pub mounted: bool,
-    /// Volatile: committed position in the current engine's context.
+    /// Volatile: committed position in the engine's context.
     pub ctx_committed: usize,
-    /// Volatile: FIFO queue of in-flight steps on the current engine.
+    /// Volatile: FIFO queue of in-flight steps on the engine.
     pub steps: Vec<ActiveStep>,
 }
 
@@ -1357,7 +1354,7 @@ pub enum Input {
         seed: u64,
         stop: Stop,
     },
-    /// Mount running request `request` onto the live engine from its durable record.
+    /// Mount running request `request` onto the engine from its durable record.
     Mount { request: RequestId },
     /// The context layer found the record's first `prefix` positions cached: they are committed
     /// with no step (`rec_pos < prefix < total_len`, nothing in flight).
@@ -1395,11 +1392,6 @@ pub enum Input {
     Lose { request: RequestId },
     /// An ended request's record leaves the machine, so its id may be admitted again.
     Forget { request: RequestId },
-    /// Active engine process was lost: clear volatile mount/step state while preserving durable
-    /// request records.
-    LoseEngine,
-    /// Replacement engine process started; running requests may now be mounted again.
-    RestartEngine,
 }
 
 /// Every action emitted by [`Requests`].
@@ -1412,7 +1404,6 @@ pub enum Output {
     Mounted {
         request: RequestId,
         resume_pos: usize,
-        after_loss: bool,
     },
     /// A cached prefix of the record was committed: the record reached `pos`.
     Mapped {
@@ -1421,7 +1412,6 @@ pub enum Output {
     },
     Launched {
         request: RequestId,
-        engine_gen: u64,
         bound: usize,
     },
     ContextCommitted {
@@ -1436,12 +1426,10 @@ pub enum Output {
         request: RequestId,
         tokens: Vec<Token>,
         pos: usize,
-        after_loss: bool,
     },
     Finished {
         request: RequestId,
         pos: usize,
-        after_loss: bool,
     },
     Discarded {
         request: RequestId,
@@ -1462,18 +1450,10 @@ pub enum Output {
     Stopped {
         request: RequestId,
         pos: usize,
-        after_loss: bool,
     },
     /// An ended record left the machine.
     Forgotten {
         request: RequestId,
-    },
-    EngineLost {
-        resumable: Vec<RequestId>,
-    },
-    EngineRestarted {
-        engine_gen: u64,
-        resumable: Vec<RequestId>,
     },
     Rejected {
         reason: &'static str,
@@ -1485,9 +1465,6 @@ pub enum Output {
 pub struct Requests {
     ranks: RankSet,
     max_in_flight: usize,
-    engine_alive: bool,
-    engine_gen: u64,
-    loss_count: u64,
     records: RecordMap,
     outputs: FifoQueue<Output>,
 }
@@ -1501,21 +1478,6 @@ impl Requests {
     /// Spec view of maximum concurrent in-flight steps per request.
     pub closed spec fn max_in_flight_spec(&self) -> nat {
         self.max_in_flight as nat
-    }
-
-    /// Spec view of `engineAlive`.
-    pub closed spec fn engine_alive_spec(&self) -> bool {
-        self.engine_alive
-    }
-
-    /// Spec view of `engineGen`.
-    pub closed spec fn engine_gen_spec(&self) -> u64 {
-        self.engine_gen
-    }
-
-    /// Spec view of `lossCount`.
-    pub closed spec fn loss_count_spec(&self) -> u64 {
-        self.loss_count
     }
 
     /// Spec view of all admitted request records.
@@ -1582,8 +1544,6 @@ impl Machine for Requests {
             Input::Preempt { request } => self.take_preempt(request),
             Input::Lose { request } => self.take_lose(request),
             Input::Forget { request } => self.take_forget(request),
-            Input::LoseEngine => self.take_lose_engine(),
-            Input::RestartEngine => self.take_restart_engine(),
         }
     }
 
@@ -1659,8 +1619,6 @@ impl Clone for Input {
             Self::Preempt { request } => Self::Preempt { request: *request },
             Self::Lose { request } => Self::Lose { request: *request },
             Self::Forget { request } => Self::Forget { request: *request },
-            Self::LoseEngine => Self::LoseEngine,
-            Self::RestartEngine => Self::RestartEngine,
         }
     }
 }
@@ -1675,19 +1633,12 @@ impl Clone for Output {
             Self::Mounted {
                 request,
                 resume_pos,
-                after_loss,
             } => Self::Mounted {
                 request: *request,
                 resume_pos: *resume_pos,
-                after_loss: *after_loss,
             },
-            Self::Launched {
-                request,
-                engine_gen,
-                bound,
-            } => Self::Launched {
+            Self::Launched { request, bound } => Self::Launched {
                 request: *request,
-                engine_gen: *engine_gen,
                 bound: *bound,
             },
             Self::ContextCommitted { request, pos } => Self::ContextCommitted {
@@ -1702,21 +1653,14 @@ impl Clone for Output {
                 request,
                 tokens,
                 pos,
-                after_loss,
             } => Self::TokensCommitted {
                 request: *request,
                 tokens: tokens.clone(),
                 pos: *pos,
-                after_loss: *after_loss,
             },
-            Self::Finished {
-                request,
-                pos,
-                after_loss,
-            } => Self::Finished {
+            Self::Finished { request, pos } => Self::Finished {
                 request: *request,
                 pos: *pos,
-                after_loss: *after_loss,
             },
             Self::Discarded { request, pos } => Self::Discarded {
                 request: *request,
@@ -1734,26 +1678,11 @@ impl Clone for Output {
                 request: *request,
                 pos: *pos,
             },
-            Self::Stopped {
-                request,
-                pos,
-                after_loss,
-            } => Self::Stopped {
+            Self::Stopped { request, pos } => Self::Stopped {
                 request: *request,
                 pos: *pos,
-                after_loss: *after_loss,
             },
             Self::Forgotten { request } => Self::Forgotten { request: *request },
-            Self::EngineLost { resumable } => Self::EngineLost {
-                resumable: resumable.clone(),
-            },
-            Self::EngineRestarted {
-                engine_gen,
-                resumable,
-            } => Self::EngineRestarted {
-                engine_gen: *engine_gen,
-                resumable: resumable.clone(),
-            },
             Self::Rejected { reason } => Self::Rejected { reason },
         }
     }
@@ -1814,7 +1743,8 @@ impl Requests {
         Self::from_ranks(ranks_vec, max_in_flight)
     }
 
-    /// Verifies invariants Q1–Q5 and multi-in-flight step queue invariants on the current state.
+    /// Verifies invariants Q1–Q3 and Q5 and multi-in-flight step queue invariants on the current
+    /// state.
     ///
     /// # Errors
     ///
@@ -1862,13 +1792,6 @@ impl Requests {
                     "request {id} rec_pos {} > total_len {} (Q3)",
                     rec.rec_pos,
                     rec.total_len()
-                ));
-            }
-            if !self.engine_alive
-                && (rec.mounted || !rec.steps.is_empty() || rec.ctx_committed != 0)
-            {
-                return Err(format!(
-                    "request {id} retains volatile engine state while engine dead (Q4)"
                 ));
             }
             if rec.steps.len() > self.max_in_flight {

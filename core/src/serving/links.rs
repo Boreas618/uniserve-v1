@@ -223,7 +223,6 @@ impl Serving {
         &&& forall|id: RequestId| #[trigger] self.scheduler.spec_requests_map().dom().contains(id)
             ==> self.ids.map_view().dom().contains(id)
         &&& self.requests.ranks_spec() =~= Set::<u32>::empty().insert(0)
-        &&& self.requests.engine_alive_spec()
     }
 
     /// The agreements for every slot, the slots of `lagged` counted out one step by the

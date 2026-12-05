@@ -13,7 +13,7 @@ parts=${*:-design hazards witnesses liveness verus trace bidirectional rust-haza
 mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
-safety="Q1_TokenFromCompletedStep Q3_PositionCommitted Q4_ResumableAfterLoss Q5_RunningMeetsNoStop"
+safety="Q1_TokenFromCompletedStep Q3_PositionCommitted Q5_RunningMeetsNoStop"
 
 hazards="
 MC_Decode PartialRankCommit Q1_TokenFromCompletedStep
@@ -21,20 +21,16 @@ MC_Decode UnlaunchedToken Q1_TokenFromCompletedStep
 MC_MultiReq WrongRequestToken Q1_TokenFromCompletedStep
 MC_Decode OverwriteToken Q2_TokensAppendOnly
 MC_Decode RecordBeforeContext Q1_TokenFromCompletedStep|Q3_PositionCommitted
-MC_Loss DropSeedOnLoss Q4_ResumableAfterLoss
-MC_Loss DropBlocksOnLoss Q3_PositionCommitted|Q4_ResumableAfterLoss
-MC_Loss KeepStepOnLoss Q4_ResumableAfterLoss
-MC_Loss TruncateTokensOnLoss Q2_TokensAppendOnly|Q4_ResumableAfterLoss
 MC_Decode IgnoreStop Q5_RunningMeetsNoStop
 MC_Decode ForgetRunning Q5_EndsOnce
-MC_Preempt PreemptKeepsPos Q3_PositionCommitted|Q4_ResumableAfterLoss
-MC_Loss LoseDropsBlocks Q3_PositionCommitted|Q4_ResumableAfterLoss
+MC_Preempt PreemptKeepsPos Q3_PositionCommitted
+MC_Loss LoseDropsBlocks Q3_PositionCommitted
 MC_Decode CommitOutOfOrder Q3_PositionCommitted
 "
 
 witnesses="
 MC_Decode NoAdmitted NoMounted NoLaunched NoRankDone NoCtxCommitted NoPosCommitted NoTokenCommitted NoRequestDone NoStopped NoMapped NoDiscarded NoForgotten NoPipelined NoSpeculativeCommit
-MC_Loss NoEngineLost NoEngineRestarted NoResumedAfterLoss NoTokenAfterLoss NoDoneAfterLoss NoLost
+MC_Loss NoLost
 MC_Preempt NoPreempted NoRemounted NoTokenAfterPreempt
 "
 

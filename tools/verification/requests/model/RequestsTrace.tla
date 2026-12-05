@@ -8,7 +8,7 @@
 (* `Output::Rejected` maps to `Same` with the corresponding model action   *)
 (* disabled. A `RecordCommitTokens` input is the model's                   *)
 (* `RecordCommitTokens` or, when a token meets a stop fact, `RecordStop`.  *)
-(* TLC checks `Safety` (Q1, Q3, Q4, Q5), `Q2_TokensAppendOnly`, and        *)
+(* TLC checks `Safety` (Q1, Q3, Q5), `Q2_TokensAppendOnly`, and            *)
 (* postcondition `Accepted`.                                               *)
 (***************************************************************************)
 EXTENDS Requests, RequestsSafety, Sequences, TLC
@@ -29,9 +29,6 @@ View ==
      recPos |-> recPos,
      durablePos |-> durablePos,
      tokenOrigin |-> tokenOrigin,
-     engineAlive |-> engineAlive,
-     engineGen |-> engineGen,
-     lossCount |-> lossCount,
      mounted |-> mounted,
      ctxCommitted |-> ctxCommitted,
      steps |-> steps]
@@ -85,10 +82,6 @@ Act(m) ==
       [] m.act = "Lose" -> Lose(m.q)
       [] m.act = "LoseRefused" ->
             (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED Lose(m.q)) /\ Same
-      [] m.act = "LoseEngine" -> LoseEngine
-      [] m.act = "LoseEngineRefused" -> ~ENABLED LoseEngine /\ Same
-      [] m.act = "RestartEngine" -> RestartEngine
-      [] m.act = "RestartEngineRefused" -> ~ENABLED RestartEngine /\ Same
       [] m.act = "Same" -> Same
 
 TraceNext ==

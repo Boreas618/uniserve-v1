@@ -77,7 +77,6 @@ pub(crate) struct Drained {
 pub(crate) open spec fn spec_same_links(pre: Serving, post: Serving) -> bool {
     &&& post.requests.records_spec() == pre.requests.records_spec()
     &&& post.requests.ranks_spec() == pre.requests.ranks_spec()
-    &&& post.requests.engine_alive_spec() == pre.requests.engine_alive_spec()
     &&& post.contexts.reqs@ == pre.contexts.reqs@
     &&& post.scheduler.spec_requests_map() == pre.scheduler.spec_requests_map()
     &&& post.entries@ == pre.entries@
@@ -131,7 +130,6 @@ proof fn lemma_same_marks(pre: Serving, post: Serving, l: Set<int>)
         spec_same_marks(pre, post),
         post.requests.records_spec() == pre.requests.records_spec(),
         post.requests.ranks_spec() == pre.requests.ranks_spec(),
-        post.requests.engine_alive_spec() == pre.requests.engine_alive_spec(),
         post.contexts.reqs@ == pre.contexts.reqs@,
         post.scheduler.spec_requests_map() == pre.scheduler.spec_requests_map(),
         post.ids.map_view() == pre.ids.map_view(),

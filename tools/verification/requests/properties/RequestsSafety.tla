@@ -1,14 +1,12 @@
 --------------------------- MODULE RequestsSafety ---------------------------
 (***************************************************************************)
-(* Safety properties Q1 to Q5 of Requests.                                 *)
+(* Safety properties Q1, Q2, Q3 and Q5 of Requests.                        *)
 (*                                                                         *)
 (* - Q1: every token in a request's record came from a step launched by    *)
 (*   the scheduler for that request that completed on every rank.          *)
 (* - Q2: tokens in a request's record are only ever appended at the end.   *)
 (* - Q3: the position the record says the request reached is committed in  *)
 (*   its context and durable blocks.                                       *)
-(* - Q4: after engine loss, every running request's record is a valid      *)
-(*   continuation record from which a replacement engine can resume.       *)
 (* - Q5: a record ends exactly once, by a stop fact, by `Discard`, or by   *)
 (*   its final step: a running record holds no committed token that meets  *)
 (*   a stop fact, an ended record never runs again, and only an ended      *)
@@ -25,8 +23,6 @@ TypeOK ==
     /\ recPos \in [Requests -> Nat]
     /\ durablePos \in [Requests -> Nat]
     /\ tokenOrigin \in [Requests -> Seq(OriginRecs)]
-    /\ engineAlive \in BOOLEAN
-    /\ engineGen \in Nat
     /\ lossCount \in Nat
     /\ mounted \in [Requests -> BOOLEAN]
     /\ ctxCommitted \in [Requests -> Nat]
@@ -64,17 +60,6 @@ Q3_PositionCommitted ==
                    /\ ctxCommitted[q] <= durablePos[q]
                    /\ (steps[q] = <<>> \/ ~Head(steps[q]).ctxDone) => recPos[q] = ctxCommitted[q]
 
-\* Q4: Every running request has a complete, consistent continuation record;
-\* when the engine is lost, no volatile mount or in-flight step remains attached.
-Q4_ResumableAfterLoss ==
-    \A q \in Requests :
-        rstate[q] = "running" =>
-            /\ Len(prompt[q]) = PromptLen[q]
-            /\ seed[q] \in Seeds
-            /\ recPos[q] <= TotalLen(q)
-            /\ recPos[q] <= durablePos[q]
-            /\ (~engineAlive => ~mounted[q] /\ steps[q] = <<>>)
-
 \* Q5: a running record holds no committed token that meets a stop fact.
 Q5_RunningMeetsNoStop ==
     \A q \in Requests :
@@ -91,6 +76,5 @@ Q5_EndsOnce == [][EndsOnceAction]_vars
 Safety ==
     /\ Q1_TokenFromCompletedStep
     /\ Q3_PositionCommitted
-    /\ Q4_ResumableAfterLoss
     /\ Q5_RunningMeetsNoStop
 =============================================================================

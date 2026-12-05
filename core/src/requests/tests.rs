@@ -123,8 +123,10 @@ fn a_preempted_record_is_mounted_again_at_its_mapped_prefix() {
     reqs.check().expect("invariant holds");
 }
 
+/// The group computing a step is lost before every rank finished it: the step never reaches the
+/// record, which is mounted again at the position it committed and ends there.
 #[test]
-fn engine_loss_preserves_running_record_and_resumes_cleanly() {
+fn a_lost_step_leaves_the_record_resumable_at_its_committed_position() {
     let mut reqs = Requests::new([0, 1], 2);
     reqs.take(Input::Admit {
         request: 1,
@@ -168,7 +170,7 @@ fn engine_loss_preserves_running_record_and_resumes_cleanly() {
     let _ = drain(&mut reqs);
     assert!(reqs.check().is_ok());
 
-    // Start a decode step, then lose engine mid-step before commit!
+    // A decode step that only rank 0 finished is lost with its group.
     reqs.take(Input::Launch {
         request: 1,
         bound: 1,
@@ -177,16 +179,19 @@ fn engine_loss_preserves_running_record_and_resumes_cleanly() {
         request: 1,
         rank: 0,
     });
-    reqs.take(Input::LoseEngine);
-    let lost_out = drain(&mut reqs);
-    assert!(matches!(
-        lost_out.last(),
-        Some(Output::EngineLost { resumable }) if resumable == &[1]
-    ));
+    reqs.take(Input::Lose { request: 1 });
+    assert_eq!(
+        drain(&mut reqs).last(),
+        Some(&Output::Lost { request: 1, pos: 3 })
+    );
+    let record = reqs.get(1).unwrap();
+    assert_eq!(
+        (record.mounted, record.in_flight(), record.generated.clone()),
+        (false, 0, vec![99])
+    );
     assert!(reqs.check().is_ok());
 
-    // Restart engine, remount at committed pos 3, finish token 99 and end.
-    reqs.take(Input::RestartEngine);
+    // Mounted again at committed position 3, it computes token 99 and ends.
     reqs.take(Input::Mount { request: 1 });
     let out = drain(&mut reqs);
     assert!(matches!(
@@ -194,7 +199,6 @@ fn engine_loss_preserves_running_record_and_resumes_cleanly() {
         Some(Output::Mounted {
             request: 1,
             resume_pos: 3,
-            after_loss: true,
         })
     ));
     reqs.take(Input::Launch {
@@ -220,11 +224,7 @@ fn engine_loss_preserves_running_record_and_resumes_cleanly() {
     let end_out = drain(&mut reqs);
     assert!(matches!(
         end_out.last(),
-        Some(Output::Finished {
-            request: 1,
-            pos: 4,
-            after_loss: true,
-        })
+        Some(Output::Finished { request: 1, pos: 4 })
     ));
     assert!(reqs.check().is_ok());
 }
@@ -315,7 +315,6 @@ fn multi_in_flight_speculative_and_discard() {
             request: 1,
             tokens,
             pos: 5,
-            after_loss: false,
         }] if tokens == &[100, 101, 102]
     ));
     assert_eq!(reqs.get(1).unwrap().computed(), 5);
@@ -340,7 +339,7 @@ fn multi_in_flight_speculative_and_discard() {
 }
 
 #[test]
-fn shared_harness_enumerates_requests_preserving_q1_to_q5() {
+fn shared_harness_enumerates_requests_preserving_their_invariants() {
     let mut start = Requests::new([0, 1], 2);
     start.take(Input::Admit {
         request: 1,
@@ -411,8 +410,7 @@ fn shared_harness_enumerates_requests_preserving_q1_to_q5() {
         },
         Input::Discard { request: 1 },
         Input::Forget { request: 1 },
-        Input::LoseEngine,
-        Input::RestartEngine,
+        Input::Lose { request: 1 },
     ];
 
     let report = harness::enumerate(
@@ -422,7 +420,7 @@ fn shared_harness_enumerates_requests_preserving_q1_to_q5() {
         |s, _| s.clone(),
         |s| {
             let Some(r) = s.get(1) else {
-                return format!("forgotten|{}", s.engine_alive);
+                return "forgotten".to_owned();
             };
             let steps_sig: Vec<(usize, usize, bool, usize)> = r
                 .steps
@@ -437,14 +435,13 @@ fn shared_harness_enumerates_requests_preserving_q1_to_q5() {
                 })
                 .collect();
             format!(
-                "{:?}|{:?}|{}|{}|{}|{}|{}|{:?}",
+                "{:?}|{:?}|{}|{}|{}|{}|{:?}",
                 r.state,
                 r.generated,
                 r.rec_pos,
                 r.durable_pos,
                 r.mounted,
                 r.ctx_committed,
-                s.engine_alive,
                 steps_sig,
             )
         },
@@ -503,8 +500,8 @@ fn a_committed_token_that_meets_a_stop_fact_ends_the_record_there() {
     assert!(matches!(
         drain(&mut reqs).as_slice(),
         [
-            Output::TokensCommitted { request: 1, tokens, pos: 4, after_loss: false },
-            Output::Stopped { request: 1, pos: 4, after_loss: false },
+            Output::TokensCommitted { request: 1, tokens, pos: 4 },
+            Output::Stopped { request: 1, pos: 4 },
         ] if tokens == &[7, 0]
     ));
     let record = reqs.get(1).unwrap();
@@ -556,11 +553,7 @@ fn the_length_bound_ends_the_record_and_ignore_eos_lets_eos_pass() {
     });
     assert!(matches!(
         drain(&mut reqs).last(),
-        Some(Output::Stopped {
-            request: 1,
-            pos: 2,
-            after_loss: false
-        })
+        Some(Output::Stopped { request: 1, pos: 2 })
     ));
     assert_eq!(reqs.get(1).unwrap().generated, vec![0, 4]);
     assert!(reqs.check().is_ok());

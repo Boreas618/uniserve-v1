@@ -1,7 +1,7 @@
 -------------------------- MODULE RequestsLiveness --------------------------
 (***************************************************************************)
-(* Liveness properties of Requests under weak fairness of recovery,        *)
-(* mounting, step execution, and commit actions (checked without symmetry).*)
+(* Liveness properties of Requests under weak fairness of mounting, step   *)
+(* execution, and commit actions (checked without symmetry).               *)
 (***************************************************************************)
 EXTENDS RequestsSafety
 
@@ -16,13 +16,10 @@ StepProgress(q) ==
 
 FairSpec ==
     /\ Spec
-    /\ WF_vars(RestartEngine)
     /\ \A q \in Requests : WF_vars(StepProgress(q))
 
-\* Every running request eventually finishes, including across engine losses (Q4 progress).
+\* Every running request eventually finishes, including across preemptions and step losses.
 RequestsFinish ==
     \A q \in Requests : (rstate[q] = "running") ~> (rstate[q] = "done")
 
-\* A lost engine eventually restarts.
-EngineRecovers == (~engineAlive) ~> engineAlive
 =============================================================================

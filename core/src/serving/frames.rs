@@ -41,7 +41,6 @@ pub(crate) open spec fn spec_frame(pre: Serving, post: Serving, slot: int, id: R
         &&& spec_counted(post.spec_scheduled(x), pre.spec_scheduled(x))
     }
     &&& post.requests.ranks_spec() == pre.requests.ranks_spec()
-    &&& post.requests.engine_alive_spec() == pre.requests.engine_alive_spec()
 }
 
 pub(crate) proof fn lemma_frame_refl(a: Serving, slot: int, id: RequestId)
@@ -76,8 +75,7 @@ pub(crate) proof fn lemma_tla_eq_trans(a: crate::requests::RequestRecord, b: cra
         assert(crate::requests::step_tla_eq(b.steps@[i], c.steps@[i]));
     };
     assert forall|i: int| 0 <= i < a.origins@.len() implies (
-        a.origins@[i].engine_gen == c.origins@[i].engine_gen
-        && a.origins@[i].request == c.origins@[i].request
+        a.origins@[i].request == c.origins@[i].request
         && a.origins@[i].ranks.set_view() =~= c.origins@[i].ranks.set_view()
     ) by {};
 }
@@ -274,7 +272,6 @@ pub(crate) proof fn lemma_ctx_frame(pre: Serving, post: Serving, slot: int, id: 
         forall|s: int| 0 <= s < pre.contexts.reqs@.len() && s != slot ==> #[trigger] post.contexts.reqs@[s] == pre.contexts.reqs@[s],
         post.requests.records_spec() == pre.requests.records_spec(),
         post.requests.ranks_spec() == pre.requests.ranks_spec(),
-        post.requests.engine_alive_spec() == pre.requests.engine_alive_spec(),
         post.scheduler.spec_requests_map() == pre.scheduler.spec_requests_map(),
         post.entries@ == pre.entries@,
         post.ids.map_view() == pre.ids.map_view(),
@@ -290,7 +287,6 @@ pub(crate) proof fn lemma_req_frame(pre: Serving, post: Serving, slot: int, id: 
     requires
         crate::requests::other_records_unchanged(pre.requests, post.requests, id),
         post.requests.ranks_spec() == pre.requests.ranks_spec(),
-        post.requests.engine_alive_spec() == pre.requests.engine_alive_spec(),
         post.contexts.reqs@ == pre.contexts.reqs@,
         post.scheduler.spec_requests_map() == pre.scheduler.spec_requests_map(),
         post.entries@ == pre.entries@,
@@ -307,7 +303,6 @@ pub(crate) proof fn lemma_sched_frame(pre: Serving, post: Serving, slot: int, id
         forall|x: RequestId| x != id ==> spec_counted(#[trigger] post.spec_scheduled(x), pre.spec_scheduled(x)),
         post.requests.records_spec() == pre.requests.records_spec(),
         post.requests.ranks_spec() == pre.requests.ranks_spec(),
-        post.requests.engine_alive_spec() == pre.requests.engine_alive_spec(),
         post.contexts.reqs@ == pre.contexts.reqs@,
         post.entries@ == pre.entries@,
         post.ids.map_view() == pre.ids.map_view(),
@@ -322,7 +317,6 @@ pub(crate) proof fn lemma_same_frame(pre: Serving, post: Serving, slot: int, id:
     requires
         post.requests.records_spec() == pre.requests.records_spec(),
         post.requests.ranks_spec() == pre.requests.ranks_spec(),
-        post.requests.engine_alive_spec() == pre.requests.engine_alive_spec(),
         post.contexts.reqs@ == pre.contexts.reqs@,
         post.scheduler.spec_requests_map() == pre.scheduler.spec_requests_map(),
         post.ids.map_view() == pre.ids.map_view(),

@@ -41,10 +41,8 @@ LEMMA InitInv == Init => IndInv
     BY EmptySeq
   <1>1. TypeOK
     BY <1>0, Assumptions DEF Init, TypeOK, Sizes, ReqStates, StopRecs, NoStop
-  <1>2. Q1_TokenFromCompletedStep /\ Q3_PositionCommitted /\ Q4_ResumableAfterLoss
-        /\ Q5_RunningMeetsNoStop
-    BY DEF Init, Q1_TokenFromCompletedStep, Q3_PositionCommitted, Q4_ResumableAfterLoss,
-           Q5_RunningMeetsNoStop
+  <1>2. Q1_TokenFromCompletedStep /\ Q3_PositionCommitted /\ Q5_RunningMeetsNoStop
+    BY DEF Init, Q1_TokenFromCompletedStep, Q3_PositionCommitted, Q5_RunningMeetsNoStop
   <1>3. StepInv /\ RecordInv
     BY Assumptions DEF Init, StepInv, RecordInv, Sizes
   <1> QED
