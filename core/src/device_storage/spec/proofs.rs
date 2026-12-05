@@ -722,10 +722,11 @@ pub(crate) proof fn lemma_step_put_preserves(
     post: DeviceStorageSpec,
     proc_id: ProcId,
     puts: Map<(TensorKey, LocationId), SpecPut>,
+    named: Set<StorageId>,
 )
     requires
         pre.spec_inv(),
-        spec_put(pre, post, proc_id, puts),
+        spec_put(pre, post, proc_id, puts, named),
     ensures
         post.spec_inv(),
         spec_scoped_step(pre, post),
@@ -733,7 +734,7 @@ pub(crate) proof fn lemma_step_put_preserves(
 {
     let d = pre.procs[proc_id].identity.deployment;
     let ret = pre.retainer_of(proc_id);
-    let ps = spec_put_storages(pre.storages, puts);
+    let ps = spec_put_storages(pre.storages, puts, named);
 
     // A put's storage is an allocation pending for `proc_id`, so no copy lay in it before.
     assert forall|id: (TensorKey, LocationId), id2: (TensorKey, LocationId)|
@@ -772,6 +773,12 @@ pub(crate) proof fn lemma_step_put_preserves(
             assert(pre.storages[t.storage].state == StorageState::Retained);
             assert forall|id2: (TensorKey, LocationId)| #[trigger] puts.contains_key(id2) implies
                 puts[id2].storage != t.storage by {};
+            // A storage the put names besides is a pending allocation, not this retained one.
+            assert(!named.contains(t.storage)) by {
+                if named.contains(t.storage) {
+                    assert(spec_put_names(pre, proc_id, t.storage));
+                }
+            };
             assert(ps[t.storage] == pre.storages[t.storage]);
         }
         assert(ps.contains_key(t.storage));
@@ -1292,9 +1299,12 @@ pub proof fn lemma_spec_next_preserves_inv_and_safety(
     } else if exists|p: ProcId| spec_disconnect_proc(pre, post, p) {
         let p = choose|p: ProcId| spec_disconnect_proc(pre, post, p);
         lemma_step_disconnect_preserves(pre, post, p);
-    } else if exists|p: ProcId, puts: Map<(TensorKey, LocationId), SpecPut>| spec_put(pre, post, p, puts) {
-        let (p, puts) = choose|p: ProcId, puts: Map<(TensorKey, LocationId), SpecPut>| spec_put(pre, post, p, puts);
-        lemma_step_put_preserves(pre, post, p, puts);
+    } else if exists|p: ProcId, puts: Map<(TensorKey, LocationId), SpecPut>, named: Set<StorageId>|
+        spec_put(pre, post, p, puts, named)
+    {
+        let (p, puts, named) = choose|p: ProcId, puts: Map<(TensorKey, LocationId), SpecPut>, named: Set<StorageId>|
+            spec_put(pre, post, p, puts, named);
+        lemma_step_put_preserves(pre, post, p, puts, named);
     } else if (exists|p: ProcId, ks: Set<(TensorKey, LocationId)>, m: GetMode| spec_get(pre, post, p, ks, m))
         || (exists|p: ProcId, ids: Set<(TensorKey, LocationId)>| spec_promote(pre, post, p, ids))
         || (exists|p: ProcId, ks: Set<TensorKey>| spec_release_write(pre, post, p, ks))

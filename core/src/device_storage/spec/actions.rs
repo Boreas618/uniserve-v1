@@ -702,15 +702,24 @@ pub open spec fn spec_put_tensors(
     )
 }
 
-/// The storages a put names, retained from then on (the settle that follows drops those no
-/// tensor lies in).
+/// Whether storage `s`, which a put of `p` names, is an allocation `p` holds and has not put
+/// yet, owned by `p`'s deployment.
+pub open spec fn spec_put_names(pre: DeviceStorageSpec, p: ProcId, s: StorageId) -> bool {
+    &&& pre.storages.contains_key(s)
+    &&& pre.storages[s].state == StorageState::Allocated(StorageHolder::Proc(p))
+    &&& pre.storages[s].owner == pre.procs[p].identity.deployment
+}
+
+/// The storages a put names, retained from then on: those its tensors lie in and those it
+/// names besides (`named`). The settle that follows drops those no tensor lies in.
 pub open spec fn spec_put_storages(
     storages: Map<StorageId, SpecStorage>,
     puts: Map<(TensorKey, LocationId), SpecPut>,
+    named: Set<StorageId>,
 ) -> Map<StorageId, SpecStorage> {
     Map::new(
         storages.dom(),
-        |s: StorageId| if exists|id: (TensorKey, LocationId)| #[trigger] puts.contains_key(id) && puts[id].storage == s {
+        |s: StorageId| if named.contains(s) || exists|id: (TensorKey, LocationId)| #[trigger] puts.contains_key(id) && puts[id].storage == s {
             SpecStorage { state: StorageState::Retained, ..storages[s] }
         } else {
             storages[s]
@@ -726,10 +735,12 @@ pub open spec fn spec_put(
     post: DeviceStorageSpec,
     proc_id: ProcId,
     puts: Map<(TensorKey, LocationId), SpecPut>,
+    named: Set<StorageId>,
 ) -> bool {
     &&& pre.is_connected(proc_id)
     &&& pre.is_held(proc_id)
     &&& puts.dom().finite()
+    &&& forall|s: StorageId| #[trigger] named.contains(s) ==> spec_put_names(pre, proc_id, s)
     &&& forall|id: (TensorKey, LocationId)| #[trigger] puts.contains_key(id) ==>
         spec_put_fits(pre, proc_id, id, puts[id])
     &&& forall|id: (TensorKey, LocationId)| #[trigger] puts.contains_key(id) && pre.tensors.contains_key(id) ==> (
@@ -741,7 +752,7 @@ pub open spec fn spec_put(
         #[trigger] puts.contains_key(id) && #[trigger] puts.contains_key(id2) && id != id2
         && puts[id].access == TensorAccess::Private ==> puts[id2].storage != puts[id].storage
     &&& post.tensors == spec_put_tensors(pre, proc_id, puts)
-    &&& spec_settled(spec_put_storages(pre.storages, puts), post.tensors, post.storages)
+    &&& spec_settled(spec_put_storages(pre.storages, puts, named), post.tensors, post.storages)
     &&& post.heads == pre.heads
     &&& post.deployments == pre.deployments
     &&& post.procs == pre.procs
@@ -1798,7 +1809,8 @@ pub open spec fn spec_next(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> b
     ||| exists|p: ProcId| spec_disconnect_proc(pre, post, p)
     ||| exists|p: ProcId| spec_proc_died(pre, post, p)
     ||| exists|p: ProcId| spec_shoot_done(pre, post, p)
-    ||| exists|p: ProcId, puts: Map<(TensorKey, LocationId), SpecPut>| spec_put(pre, post, p, puts)
+    ||| exists|p: ProcId, puts: Map<(TensorKey, LocationId), SpecPut>, named: Set<StorageId>|
+            spec_put(pre, post, p, puts, named)
     ||| exists|p: ProcId, ks: Set<(TensorKey, LocationId)>| spec_get_wait(pre, post, p, ks)
     ||| exists|p: ProcId, ks: Set<(TensorKey, LocationId)>, m: GetMode|
             spec_get(pre, post, p, ks, m)

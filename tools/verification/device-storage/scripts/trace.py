@@ -503,6 +503,8 @@ class Run:
                 self.put_access(put["key"], put["access"])
                 self.storages.add(put["storage"])
                 self.bytes += [put["offset"], put["len"]]
+            for storage in m["storages"]:
+                self.storages.add(storage)
         elif name in ("Reserve", "TransferServerReserve"):
             self.locs.add(self.loc(m["gpu"]))
             if m.get("limit") is not None:
@@ -1021,7 +1023,9 @@ class Run:
                 )
                 for put in m["tensors"]
             )
-            return step("Put", p=p, puts=puts)
+            # The storages the put names besides its tensors': one no tensor lies in is freed.
+            named = frozenset(self.sto(storage) for storage in m["storages"])
+            return step("Put", p=p, puts=puts, named=named)
         if name == "Get":
             return step(
                 "Get",

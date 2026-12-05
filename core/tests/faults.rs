@@ -513,6 +513,7 @@ fn fault_injection_preserves_contexts_requests_connections_and_executor() {
             len: 40,
             meta: Vec::new(),
         }],
+        storages: Vec::new(),
     });
     assert_eq!(ds.next(), Some(DsOutput::Done(DsDone::Put)));
     ds.take(DsInput::Get {

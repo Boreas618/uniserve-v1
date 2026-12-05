@@ -58,13 +58,15 @@ pub(crate) open spec fn put_tensor_value(pre: DeviceStorageSpec, p: ProcId, id: 
 /// What checking the puts `given` of `p` (deployment `d`) in `sv` established: `ids[j]` is the
 /// id of `given[j]`, each once, each put fits an allocation `p` holds, an existing id is a
 /// read-only copy of `d` put read-only that `p` sees or a discarded epoch published, an
-/// exclusive tensor is alone in its allocation, and
-/// `named` lists each storage the puts name once.
+/// exclusive tensor is alone in its allocation, each storage of `listed`, which the put names
+/// besides its tensors' storages, is an allocation `p` holds and has not put yet, and `named`
+/// lists once each storage the puts lie in or `listed` names.
 pub(crate) open spec fn puts_checked(
     sv: DeviceStorageSpec,
     p: ProcId,
     d: DeploymentId,
     given: Seq<Put>,
+    listed: Seq<StorageId>,
     ids: Seq<TensorId>,
     named: Seq<StorageId>,
 ) -> bool {
@@ -82,7 +84,9 @@ pub(crate) open spec fn puts_checked(
         #![trigger given[j], given[m]]
         0 <= j < given.len() && 0 <= m < given.len() && j != m && given[j].storage == given[m].storage
             ==> given[j].access == TensorAccess::Shared && given[m].access == TensorAccess::Shared
-    &&& forall|s: StorageId| #[trigger] named.contains(s) <==> exists|j: int| 0 <= j < given.len() && given[j].storage == s
+    &&& forall|s: StorageId| #[trigger] listed.contains(s) ==> spec_put_names(sv, p, s)
+    &&& forall|s: StorageId| #[trigger] named.contains(s) <==>
+        (listed.contains(s) || exists|j: int| 0 <= j < given.len() && given[j].storage == s)
 }
 
 /// The puts of `given` as the spec reads them (`puts_view`): one per id, each the put of its
@@ -92,11 +96,12 @@ pub(crate) proof fn lemma_puts_view(
     p: ProcId,
     d: DeploymentId,
     given: Seq<Put>,
+    listed: Seq<StorageId>,
     ids: Seq<TensorId>,
     named: Seq<StorageId>,
 )
     requires
-        puts_checked(pre, p, d, given, ids, named),
+        puts_checked(pre, p, d, given, listed, ids, named),
         pre.procs.contains_key(p),
         d == pre.procs[p].identity.deployment,
     ensures
@@ -176,16 +181,18 @@ pub(crate) proof fn lemma_put_tensors(
 }
 
 /// The facts about the storages of a put the settling of its storages keeps: `target` is
-/// `spec_put_storages`, the named storages are allocations becoming retained, and the
-/// storages replaced copies left are retained storages none of the puts names.
+/// `spec_put_storages` of the puts and the storages `listed` names besides, the named storages
+/// are allocations becoming retained, and the storages replaced copies left are retained
+/// storages the put does not name.
 pub(crate) open spec fn put_storages_facts(
     pre: DeviceStorageSpec,
     puts: Map<TensorId, SpecPut>,
+    listed: Set<StorageId>,
     target: Map<StorageId, SpecStorage>,
     named: Seq<StorageId>,
     vacated: Seq<StorageId>,
 ) -> bool {
-    &&& target == spec_put_storages(pre.storages, puts)
+    &&& target == spec_put_storages(pre.storages, puts, listed)
     &&& target.dom() == pre.storages.dom()
     &&& forall|s: StorageId| #[trigger] named.contains(s) ==> (
         pre.storages.contains_key(s)
@@ -204,25 +211,34 @@ pub(crate) proof fn lemma_put_storages(
     p: ProcId,
     d: DeploymentId,
     given: Seq<Put>,
+    listed: Seq<StorageId>,
     ids: Seq<TensorId>,
     named: Seq<StorageId>,
     vacated: Seq<StorageId>,
 )
     requires
         pre.spec_inv(),
-        puts_checked(pre, p, d, given, ids, named),
+        puts_checked(pre, p, d, given, listed, ids, named),
         puts_view(pre, given).dom() == ids.to_set(),
         forall|j: int| 0 <= j < ids.len() ==> #[trigger] puts_view(pre, given)[ids[j]] == put_spec(given[j]),
         forall|s: StorageId| #[trigger] vacated.contains(s) ==> exists|y: TensorId|
             #[trigger] pre.tensors.contains_key(y) && pre.tensors[y].storage == s,
     ensures
-        put_storages_facts(pre, puts_view(pre, given), spec_put_storages(pre.storages, puts_view(pre, given)), named, vacated),
+        put_storages_facts(
+            pre,
+            puts_view(pre, given),
+            listed.to_set(),
+            spec_put_storages(pre.storages, puts_view(pre, given), listed.to_set()),
+            named,
+            vacated,
+        ),
 {
     let puts = puts_view(pre, given);
-    let target = spec_put_storages(pre.storages, puts);
-    // A storage is named exactly when a put of `puts` lies in it.
-    assert forall|s: StorageId| named.contains(s) <==> exists|id: TensorId| #[trigger] puts.contains_key(id) && puts[id].storage == s by {
-        if named.contains(s) {
+    let target = spec_put_storages(pre.storages, puts, listed.to_set());
+    // A storage is named exactly when the put lists it or a put of `puts` lies in it.
+    assert forall|s: StorageId| named.contains(s) <==> (listed.to_set().contains(s)
+        || exists|id: TensorId| #[trigger] puts.contains_key(id) && puts[id].storage == s) by {
+        if named.contains(s) && !listed.contains(s) {
             let j = choose|j: int| 0 <= j < given.len() && given[j].storage == s;
             assert(puts.contains_key(ids[j]));
             assert(puts[ids[j]] == put_spec(given[j]));
@@ -240,16 +256,22 @@ pub(crate) proof fn lemma_put_storages(
         pre.storages.contains_key(s)
         && pre.storages[s].pending()
         && target[s] == (SpecStorage { state: StorageState::Retained, ..pre.storages[s] })) by {
-        let j = choose|j: int| 0 <= j < given.len() && given[j].storage == s;
-        assert(spec_put_fits(pre, p, ids[j], put_spec(given[j])));
-        assert(puts.contains_key(ids[j]) && puts[ids[j]].storage == s);
+        if listed.contains(s) {
+            assert(spec_put_names(pre, p, s));
+        } else {
+            let j = choose|j: int| 0 <= j < given.len() && given[j].storage == s;
+            assert(spec_put_fits(pre, p, ids[j], put_spec(given[j])));
+            assert(puts.contains_key(ids[j]) && puts[ids[j]].storage == s);
+        }
     };
     assert forall|s: StorageId| #[trigger] vacated.contains(s) implies (
         pre.storages.contains_key(s)
         && pre.storages[s].state == StorageState::Retained
         && !named.contains(s)) by {
         let y = choose|y: TensorId| #[trigger] pre.tensors.contains_key(y) && pre.tensors[y].storage == s;
-        if named.contains(s) {
+        if listed.contains(s) {
+            assert(spec_put_names(pre, p, s));
+        } else if named.contains(s) {
             let j = choose|j: int| 0 <= j < given.len() && given[j].storage == s;
             assert(spec_put_fits(pre, p, ids[j], put_spec(given[j])));
         }
@@ -391,14 +413,20 @@ impl DeviceStorage {
     /// that exists is a read-only copy of `d` put read-only again, which `p` sees or a discarded
     /// epoch published ([`Refusal::HiddenCopy`] otherwise); an exclusive tensor is alone in its
     /// allocation. Returns the ids in order and the storages the puts name, each once.
-    pub(crate) fn check_puts(&self, p: ProcId, d: DeploymentId, tensors: &Vec<Put>) -> (res: Result<(Vec<TensorId>, Vec<StorageId>), Refusal>)
+    pub(crate) fn check_puts(
+        &self,
+        p: ProcId,
+        d: DeploymentId,
+        tensors: &Vec<Put>,
+        storages: &Vec<StorageId>,
+    ) -> (res: Result<(Vec<TensorId>, Vec<StorageId>), Refusal>)
         requires
             self.wf_struct(),
             self.spec_view().procs.contains_key(p),
             d == self.spec_view().procs[p].identity.deployment,
         ensures
             match res {
-                Ok((ids, named)) => puts_checked(self.spec_view(), p, d, tensors@, ids@, named@),
+                Ok((ids, named)) => puts_checked(self.spec_view(), p, d, tensors@, storages@, ids@, named@),
                 Err(_) => true,
             },
     {
@@ -584,6 +612,103 @@ impl DeviceStorage {
             }
             i += 1;
         }
+
+        // The storages the put names besides its tensors' are allocations the caller holds and
+        // has not put yet, of its deployment, as its tensors' are; each joins `named` once, and
+        // one no tensor lies in is freed with the put's other empty storages ([`Self::do_put`]).
+        let ghost from_tensors = named@;
+        let mut k: usize = 0;
+        while k < storages.len()
+            invariant
+                self.wf_struct(),
+                sv == self.spec_view(),
+                sv.procs.contains_key(p),
+                d == sv.procs[p].identity.deployment,
+                0 <= k <= storages@.len(),
+                first.wf(),
+                seq_unique(named@),
+                first.dom_spec() =~= named@.to_set(),
+                forall|s: StorageId| #[trigger] from_tensors.contains(s) <==>
+                    exists|j: int| 0 <= j < tensors@.len() && tensors@[j].storage == s,
+                forall|s: StorageId| #[trigger] named@.contains(s) <==>
+                    (from_tensors.contains(s) || storages@.subrange(0, k as int).contains(s)),
+                forall|s: StorageId| #[trigger] storages@.subrange(0, k as int).contains(s) ==> spec_put_names(sv, p, s),
+            decreases storages@.len() - k,
+        {
+            let s = storages[k];
+            proof {
+                assert(self.storages.map_view().dom() =~= self.storages.dom_spec());
+            }
+            match self.storages.get(&s) {
+                Some(rec) => {
+                    let held = match rec.state {
+                        StorageState::Allocated(StorageHolder::Proc(q)) => q == p,
+                        _ => false,
+                    };
+                    if !held || rec.owner != d {
+                        return Err(Refusal::NotAllocated);
+                    }
+                }
+                None => {
+                    return Err(Refusal::NotAllocated);
+                }
+            }
+            proof {
+                assert(first.map_view().dom() =~= first.dom_spec());
+            }
+            let ghost named0 = named@;
+            if !first.contains_key(&s) {
+                first.insert(s, k);
+                named.push(s);
+                proof {
+                    assert(first.map_view().dom() =~= first.dom_spec());
+                    assert(!named0.contains(s)) by {
+                        assert(!named0.to_set().contains(s));
+                    };
+                    assert forall|a: int, b: int| 0 <= a < named@.len() && 0 <= b < named@.len() && a != b
+                        implies named@[a] != named@[b] by {
+                        if a == named0.len() {
+                            assert(named0.contains(named@[b]));
+                        } else if b == named0.len() {
+                            assert(named0.contains(named@[a]));
+                        }
+                    };
+                }
+            } else {
+                proof {
+                    assert(named0.to_set().contains(s));
+                }
+            }
+            proof {
+                assert(storages@.subrange(0, k + 1) =~= storages@.subrange(0, k as int).push(s));
+                assert(spec_put_names(sv, p, s));
+                assert forall|t: StorageId| #[trigger] named@.contains(t) <==>
+                    (from_tensors.contains(t) || storages@.subrange(0, k + 1).contains(t)) by {
+                    if named@.contains(t) && !named0.contains(t) {
+                        assert(t == s);
+                        assert(storages@.subrange(0, k + 1)[k as int] == s);
+                    }
+                    if storages@.subrange(0, k + 1).contains(t) && !storages@.subrange(0, k as int).contains(t) {
+                        let m = choose|m: int| 0 <= m < k + 1 && #[trigger] storages@.subrange(0, k + 1)[m] == t;
+                        if m < k {
+                            assert(storages@.subrange(0, k as int)[m] == t);
+                        }
+                        assert(t == s);
+                        assert(named0.contains(s) || named@.contains(s));
+                    }
+                };
+                assert forall|t: StorageId| #[trigger] storages@.subrange(0, k + 1).contains(t) implies spec_put_names(sv, p, t) by {
+                    let m = choose|m: int| 0 <= m < k + 1 && #[trigger] storages@.subrange(0, k + 1)[m] == t;
+                    if m < k {
+                        assert(storages@.subrange(0, k as int)[m] == t);
+                    }
+                };
+            }
+            k += 1;
+        }
+        proof {
+            assert(storages@.subrange(0, storages@.len() as int) =~= storages@);
+        }
         Ok((ids, named))
     }
 
@@ -765,12 +890,12 @@ impl DeviceStorage {
         }
     }
 
-    pub(crate) fn do_put(&mut self, proc_id: ProcId, tensors: Vec<Put>)
+    pub(crate) fn do_put(&mut self, proc_id: ProcId, tensors: Vec<Put>, storages: Vec<StorageId>)
         requires
             old(self).wf_struct(),
             old(self).spec_view().spec_inv(),
         ensures
-            stepped(*old(self), *final(self), Input::Put { proc_id, tensors }),
+            stepped(*old(self), *final(self), Input::Put { proc_id, tensors, storages }),
     {
         let ghost given = tensors@;
         if !self.is_connected(proc_id) {
@@ -798,16 +923,17 @@ impl DeviceStorage {
             assert(pre.procs[proc_id].epoch == ep);
             assert(pre.retainer_of(proc_id) == ret);
         }
-        let (ids, named) = match self.check_puts(proc_id, d, &tensors) {
+        let ghost listed = storages@.to_set();
+        let (ids, named) = match self.check_puts(proc_id, d, &tensors, &storages) {
             Ok(checked) => checked,
             Err(reason) => {
                 self.refuse(reason);
                 return;
             }
         };
-        let ghost target = spec_put_storages(pre.storages, puts);
+        let ghost target = spec_put_storages(pre.storages, puts, listed);
         proof {
-            lemma_puts_view(pre, proc_id, d, given, ids@, named@);
+            lemma_puts_view(pre, proc_id, d, given, storages@, ids@, named@);
             assert(ids@.subrange(0, 0) =~= Seq::<TensorId>::empty());
             assert(ids@.subrange(0, 0).to_set() =~= Set::<TensorId>::empty());
         }
@@ -826,7 +952,7 @@ impl DeviceStorage {
                 pre.spec_inv(),
                 given == tensors@,
                 puts == puts_view(pre, given),
-                puts_checked(pre, proc_id, d, given, ids@, named@),
+                puts_checked(pre, proc_id, d, given, storages@, ids@, named@),
                 puts.dom() == ids@.to_set(),
                 forall|j: int| 0 <= j < ids@.len() ==> #[trigger] puts[ids@[j]] == put_spec(given[j]),
                 pre.procs.contains_key(proc_id),
@@ -956,10 +1082,11 @@ impl DeviceStorage {
                     && pre.tensors.contains_key(y) && !pre.sees(proc_id, pre.tensors[y]) && pre.tensors[y].storage == s;
                 assert(pre.tensors.contains_key(y));
             };
-            lemma_put_storages(pre, proc_id, d, given, ids@, named@, vacated@);
+            lemma_put_storages(pre, proc_id, d, given, storages@, ids@, named@, vacated@);
             assert(named@.subrange(0, 0).to_set() =~= Set::<StorageId>::empty());
         }
-        // The allocations the puts name are retained from now on; one no tensor lies in goes.
+        // The allocations the put names, its tensors' and those it lists, are retained from now
+        // on; one no tensor lies in goes.
         let mut released: Vec<StorageId> = Vec::new();
         let ghost mut settled: Set<StorageId> = Set::empty();
         proof {
@@ -974,7 +1101,7 @@ impl DeviceStorage {
                 self.spec_view() == (DeviceStorageSpec { storages: self.spec_view().storages, ..mid }),
                 mid.tensors == spec_put_tensors(pre, proc_id, puts),
                 mid == (DeviceStorageSpec { tensors: mid.tensors, ..pre }),
-                put_storages_facts(pre, puts, target, named@, vacated@),
+                put_storages_facts(pre, puts, listed, target, named@, vacated@),
                 0 <= n <= named@.len(),
                 seq_unique(named@),
                 settled == named@.subrange(0, n as int).to_set(),
@@ -1080,7 +1207,7 @@ impl DeviceStorage {
                 pre == old(self).spec_view(),
                 self.spec_view() == (DeviceStorageSpec { storages: self.spec_view().storages, ..mid }),
                 mid.tensors == spec_put_tensors(pre, proc_id, puts),
-                put_storages_facts(pre, puts, target, named@, vacated@),
+                put_storages_facts(pre, puts, listed, target, named@, vacated@),
                 0 <= v <= vacated@.len(),
                 seq_unique(vacated@),
                 released_ok(pre, self.spec_view(), released@, 0),
@@ -1147,8 +1274,11 @@ impl DeviceStorage {
             let post = self.spec_view();
             assert(vacated@.subrange(vacated@.len() as int, vacated@.len() as int) =~= Seq::<StorageId>::empty());
             lemma_put_settled(pre, mid.tensors, target, post.storages);
-            assert(spec_put(pre, post, proc_id, puts));
-            lemma_step_put_preserves(pre, post, proc_id, puts);
+            assert forall|t: StorageId| #[trigger] listed.contains(t) implies spec_put_names(pre, proc_id, t) by {
+                assert(storages@.contains(t));
+            };
+            assert(spec_put(pre, post, proc_id, puts, listed));
+            lemma_step_put_preserves(pre, post, proc_id, puts, listed);
             lemma_effects_released(pre, post, pre, rel, appended(old(self).queued(), self.queued()));
         }
     }

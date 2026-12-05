@@ -852,6 +852,58 @@ fn a_refused_request_changes_nothing() {
     assert_eq!(quota_of(&mut head).usage(), usage);
 }
 
+/// A put frees each storage it names that no tensor lies in once it is taken: a worker that
+/// names an allocation and puts nothing in it gives the allocation back and the quota stops
+/// counting it, while the allocation it put a tensor in stays. A put that names a storage its
+/// caller does not hold pending (the freed one, another worker's) is refused and changes
+/// nothing.
+#[test]
+fn a_put_frees_a_named_storage_no_tensor_lies_in() {
+    let server = with_stand_in();
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(
+            Claimant::Head,
+            1,
+            vec![scope("text", 0), scope("text", 1)],
+            Vec::new(),
+        )
+        .unwrap();
+    let mut first = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    let mut second = epoch_worker(&server.socket, scope("text", 1), 1, claim);
+    let (scratch, _, _) = first.allocate(device(20, None).location, 20, None).unwrap();
+    let (weights, _, _) = first.allocate(device(30, None).location, 30, None).unwrap();
+    let (other, _, _) = second
+        .allocate(device(40, None).location, 40, None)
+        .unwrap();
+    assert_eq!(quota_of(&mut head).usage(), 90);
+
+    // Named with no tensor: the scratch allocation is freed.
+    first.put(vec![scratch], Vec::new()).unwrap();
+    assert_eq!(quota_of(&mut head).usage(), 70);
+
+    // Neither the freed storage nor another worker's pending one is the caller's to name.
+    for named in [scratch, other] {
+        let refused = first.put(
+            vec![weights, named],
+            vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
+        );
+        assert_eq!(server_error(refused), ErrorKind::Invalid);
+        assert!(head.list().unwrap().tensors.is_empty());
+        assert_eq!(quota_of(&mut head).usage(), 70);
+    }
+
+    // The weights stay in the storage the tensor lies in.
+    first
+        .put(
+            vec![weights],
+            vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
+        )
+        .unwrap();
+    assert_eq!(head.list().unwrap().tensors.len(), 1);
+    assert_eq!(quota_of(&mut head).usage(), 70);
+}
+
 /// Device storage outlives the head that claimed its deployment and an exec of the
 /// state-holding process: a new head of the deployment that names the storage's scope finds it
 /// retained at the size its creator made it, its quota counting it once, and after an exec the

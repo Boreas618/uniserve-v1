@@ -286,9 +286,13 @@ pub enum Input {
     },
     /// An allocation ended: [`Allocate::done`] or [`Allocate::failed`].
     Allocated(Allocated),
+    /// `proc_id` publishes `tensors` in allocations it was granted and has not put yet. The put
+    /// names `storages` besides the storages its tensors lie in: each is such an allocation, and
+    /// a named allocation no tensor lies in once the put is taken is freed.
     Put {
         proc_id: ProcId,
         tensors: Vec<Put>,
+        storages: Vec<StorageId>,
     },
     /// The copies of `keys` at the locations `at` lists (every location when empty).
     Get {

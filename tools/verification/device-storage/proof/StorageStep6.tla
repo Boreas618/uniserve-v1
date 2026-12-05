@@ -487,7 +487,7 @@ LEMMA DeriveStorageSteps ==
                /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
          \/ \E p \in Procs, l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
          \/ \E p \in Procs, s \in Storages, C \in SUBSET Keys :
-               C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
          \/ \E s \in Storages :
                \/ "unallocate" \in Env /\ Unallocate(s)
                \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
@@ -534,17 +534,15 @@ LEMMA DeriveStorageSteps ==
     <2> QED
       BY <1>0, <2>2, <2>3, <2>4 DEF TypeInv, StoType
   <1>3. CASE \E p \in Procs, s \in Storages, C \in SUBSET Keys :
-               C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
     <2>1. PICK p \in Procs, s0 \in Storages, C \in SUBSET Keys :
-               C # {} /\ sto[s0].on /\ Put(p, {<<k, sto[s0].loc, s0, KeyOffset[k], 1>> : k \in C})
+               sto[s0].on /\ Put(p, {<<k, sto[s0].loc, s0, KeyOffset[k], 1>> : k \in C}, {s0})
       BY <1>3
     <2> DEFINE puts == {<<k, sto[s0].loc, s0, KeyOffset[k], 1>> : k \in C}
     (* The one storage the put names is an allocation p holds: s0. *)
-    <2>2. \E pt \in puts : pt[3] = s0
-      BY <2>1
     <2>3. /\ sto[s0].st = "allocated" /\ sto[s0].holder = p
           /\ UNCHANGED task
-      BY <2>1, <2>2, DesignOff DEF Put
+      BY <2>1, DesignOff DEF Put
     <2>4. \A s \in Storages : s # s0 =>
             /\ sto'[s] = NoStorage \/ sto'[s] = sto[s]
             /\ (sto[s].on /\ sto[s].st # "retained") => sto'[s] = sto[s]
@@ -769,9 +767,9 @@ THEOREM DeriveInvStep ==
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
                \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
                \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
@@ -791,9 +789,9 @@ THEOREM DeriveInvStep ==
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
                \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
                \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
@@ -806,7 +804,7 @@ THEOREM DeriveInvStep ==
     <2>2. CASE Disconnect(p)
       BY <2>2, DeriveDisconnect
     <2>3. CASE UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                 ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                 ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
       BY <2>3, DesignOff
     <2>4. CASE \E t \in Tasks, src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
       <3>1. PICK t \in Tasks, src \in Ids, dst \in Ids, prio \in Priorities, dl \in BOOLEAN :
@@ -841,7 +839,7 @@ THEOREM DeriveInvStep ==
       BY <2>7, DeriveSettleSteps
     <2>8. CASE \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
                \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
       BY <2>8, DeriveStorageSteps
     <2>9. CASE \E t \in Tasks : Cancel(p, t)
       BY <2>9, DeriveTaskSteps

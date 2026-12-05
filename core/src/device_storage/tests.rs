@@ -135,6 +135,7 @@ fn put_shared(m: &mut DeviceStorage, keys: std::ops::Range<u64>, size: u64) -> V
         m.take(Input::Put {
             proc_id: 10,
             tensors: vec![put(key(i), TensorAccess::Shared, s, 0, size)],
+            storages: Vec::new(),
         });
         assert_eq!(outputs(m), vec![Output::Done(Done::Put)]);
         s
@@ -204,6 +205,7 @@ fn quota_counts_the_size_the_allocator_observed() {
     m.take(Input::Put {
         proc_id: 10,
         tensors: vec![put(key(1), TensorAccess::Shared, s, 0, 10)],
+        storages: Vec::new(),
     });
     assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
     assert_eq!(m.quota(1, 0).storages, 70);
@@ -223,6 +225,88 @@ fn quota_counts_the_size_the_allocator_observed() {
 }
 
 #[test]
+fn a_put_frees_an_allocation_it_names_and_puts_nothing_in() {
+    let mut m = claimed();
+    limit(&mut m, 1000);
+    let scratch = allocate(&mut m, 10, 0, 64, 64).expect("granted");
+    let weight = allocate(&mut m, 10, 0, 100, 100).expect("granted");
+    assert_eq!(m.quota(1, 0).storages, 164);
+
+    // A put that names a storage and places no tensor in it frees it: its descriptor closes and
+    // the quota stops counting it.
+    m.take(Input::Put {
+        proc_id: 10,
+        tensors: Vec::new(),
+        storages: vec![scratch],
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![
+            Output::Done(Done::Put),
+            Output::Release(Release {
+                storages: vec![scratch]
+            }),
+        ]
+    );
+    assert_eq!(m.quota(1, 0).storages, 100);
+    assert!(m.storage(scratch).is_none());
+
+    // Beside a tensor's storage, a named storage without a tensor goes and the other stays.
+    let spare = allocate(&mut m, 10, 0, 32, 32).expect("granted");
+    m.take(Input::Put {
+        proc_id: 10,
+        tensors: vec![put(key(1), TensorAccess::Shared, weight, 0, 100)],
+        storages: vec![weight, spare],
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![
+            Output::Done(Done::Put),
+            Output::Release(Release {
+                storages: vec![spare]
+            }),
+        ]
+    );
+    assert_eq!(m.quota(1, 0).storages, 100);
+    assert_eq!(m.storage(weight).map(|st| st.size), Some(100));
+}
+
+#[test]
+fn a_put_naming_storage_its_process_does_not_hold_pending_is_refused() {
+    let mut m = claimed();
+    limit(&mut m, 1000);
+    launch(&mut m, 11, 2);
+    let own = allocate(&mut m, 10, 0, 50, 50).expect("granted");
+    let other = allocate(&mut m, 11, 0, 30, 30).expect("granted");
+    let put_already = allocate(&mut m, 10, 0, 20, 20).expect("granted");
+    m.take(Input::Put {
+        proc_id: 10,
+        tensors: vec![put(key(1), TensorAccess::Shared, put_already, 0, 20)],
+        storages: Vec::new(),
+    });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
+    let before = m.image();
+
+    // Another process's allocation, a storage put already, and one the ledger does not hold:
+    // each refuses the whole put, which frees nothing, its own allocation among it.
+    for named in [other, put_already, 12345] {
+        m.take(Input::Put {
+            proc_id: 10,
+            tensors: Vec::new(),
+            storages: vec![own, named],
+        });
+        assert_eq!(
+            outputs(&mut m),
+            vec![Output::Refused {
+                reason: Refusal::NotAllocated
+            }]
+        );
+        assert_eq!(m.image(), before);
+    }
+    assert_eq!(m.quota(1, 0).storages, 100);
+}
+
+#[test]
 fn a_refused_input_changes_nothing() {
     let mut m = claimed();
     limit(&mut m, 1000);
@@ -230,6 +314,7 @@ fn a_refused_input_changes_nothing() {
     m.take(Input::Put {
         proc_id: 10,
         tensors: vec![put(key(1), TensorAccess::Private, s, 0, 100)],
+        storages: Vec::new(),
     });
     assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
     let before = m.image();
@@ -266,6 +351,7 @@ fn a_refused_input_changes_nothing() {
             Input::Put {
                 proc_id: 10,
                 tensors: vec![put(key(2), TensorAccess::Shared, s, 0, 10)],
+                storages: Vec::new(),
             },
             Refusal::NotAllocated,
         ),
@@ -311,6 +397,7 @@ fn a_writer_is_admitted_only_after_the_previous_writers_fence() {
     m.take(Input::Put {
         proc_id: 10,
         tensors: vec![put(key(1), TensorAccess::Private, s, 0, 64)],
+        storages: Vec::new(),
     });
     assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
     assert_eq!(m.tensor(key(1), 0).map(|t| t.writer), Some(Some(10)));
@@ -362,6 +449,7 @@ fn a_failed_fence_refuses_the_writer() {
     m.take(Input::Put {
         proc_id: 10,
         tensors: vec![put(key(1), TensorAccess::Private, s, 0, 64)],
+        storages: Vec::new(),
     });
     assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
     launch(&mut m, 11, 2);
@@ -485,6 +573,7 @@ fn image_restores_the_machine() {
     m.take(Input::Put {
         proc_id: 10,
         tensors: vec![put(key(9), TensorAccess::Private, s, 0, 64)],
+        storages: Vec::new(),
     });
     assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
     // A pending allocation, a session and the Transfer Server's reservation are carried too.
@@ -603,6 +692,7 @@ fn pruning_forgets_what_nothing_refers_to() {
     m.take(Input::Put {
         proc_id: 10,
         tensors: vec![put(key(1), TensorAccess::Private, s, 0, 8)],
+        storages: Vec::new(),
     });
     m.take(Input::DisconnectProc { proc_id: 10 });
     let _ = outputs(&mut m);
@@ -657,6 +747,7 @@ fn packed_puts_lie_at_their_offsets_and_an_exclusive_tensor_lies_alone() {
         m.take(Input::Put {
             proc_id: 10,
             tensors,
+            storages: Vec::new(),
         });
         assert!(matches!(outputs(&mut m)[..], [Output::Refused { .. }]));
         assert_eq!(m.image(), before);
@@ -669,6 +760,7 @@ fn packed_puts_lie_at_their_offsets_and_an_exclusive_tensor_lies_alone() {
             put(key(1), TensorAccess::Shared, s, 0, 40),
             put(key(2), TensorAccess::Shared, s, 40, 60),
         ],
+        storages: Vec::new(),
     });
     assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
     m.take(Input::Get {
@@ -696,6 +788,7 @@ fn packed_puts_lie_at_their_offsets_and_an_exclusive_tensor_lies_alone() {
     m.take(Input::Put {
         proc_id: 10,
         tensors: vec![put(key(4), TensorAccess::Private, x, 0, 100)],
+        storages: Vec::new(),
     });
     assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
     assert_eq!(
@@ -1003,6 +1096,7 @@ fn a_derivation_is_refused_without_a_retained_read_only_source() {
     m.take(Input::Put {
         proc_id: 10,
         tensors: vec![put(key(9), TensorAccess::Shared, s, 0, 64)],
+        storages: Vec::new(),
     });
     outputs(&mut m);
     assert_eq!(
@@ -1160,6 +1254,7 @@ fn a_put_that_meets_a_held_epochs_unpublished_copy_is_refused_and_frees_nothing(
     m.take(Input::Put {
         proc_id: 20,
         tensors: vec![put(key(0), TensorAccess::Shared, republished, 0, 32)],
+        storages: Vec::new(),
     });
 
     assert_eq!(
@@ -1219,6 +1314,7 @@ fn a_restore_that_meets_a_held_epochs_unpublished_copy_merges_nothing() {
     m.take(Input::Put {
         proc_id: 20,
         tensors: vec![put(key(0), TensorAccess::Shared, trial, 0, 32)],
+        storages: Vec::new(),
     });
     assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
     let retainers = m.tensor(key(0), 0).map(|t| t.retainers.clone());

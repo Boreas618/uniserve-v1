@@ -600,9 +600,11 @@ Get(p, K, mode) ==
 (* published then takes p's storage, and one an epoch held and not        *)
 (* published still reads is refused, its retainers left on the storage its *)
 (* processes map. An exclusive one, or one of another deployment, is        *)
-(* refused. An exclusive tensor lies alone in its storage. An allocation    *)
-(* the put names and no tensor lies in afterwards is freed.                 *)
-Put(p, puts) ==
+(* refused. An exclusive tensor lies alone in its storage. The put names   *)
+(* the storages N besides its tensors' storages, each an allocation p was  *)
+(* granted and has not put yet; an allocation the put names and no tensor  *)
+(* lies in afterwards is freed.                                             *)
+Put(p, puts, N) ==
     LET d == Dep(p)
         r == Retainer(p)
         idOf(pt) == <<pt[1], pt[2]>>
@@ -627,10 +629,11 @@ Put(p, puts) ==
                                               !.off = pt[4], !.len = pt[5]]
                          ELSE [ten[id] EXCEPT !.ret = @ \cup {r}]
                     ELSE ten[id]]
-        named(s) == \E pt \in puts : pt[3] = s
+        named(s) == s \in N \/ \E pt \in puts : pt[3] = s
         lies(s) == \E id \in Ids : tens1[id].on /\ tens1[id].sto = s
     IN
     /\ Connected(p) /\ Held(p)
+    /\ \A s \in N : sto[s].on /\ sto[s].st = "allocated" /\ sto[s].holder = p /\ sto[s].dep = d
     /\ \A pt \in puts : fits(pt) \/ brought(pt)
     /\ \A pt, q \in puts : idOf(pt) = idOf(q) => pt = q
     /\ \A pt \in puts : Exists(idOf(pt)) => (ten[idOf(pt)].acc = "ro" /\ KeyAccess[pt[1]] = "ro")
@@ -1119,10 +1122,11 @@ Next ==
               \/ Retain(p, K) \/ GetWait(p, K)
               \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
         \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
+        \* A put names the storage its tensors lie in; with no tensor it frees that storage.
         \/ \E s \in Storages, C \in SUBSET Keys :
-              C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+              sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
         \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-              ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+              ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
         \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
         \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
               Reserve(p, g, lim, {<<i, b>>})

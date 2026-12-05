@@ -104,9 +104,9 @@ THEOREM StepPriority ==
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
                \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
                \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
@@ -126,9 +126,9 @@ THEOREM StepPriority ==
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
                \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
                \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
@@ -174,9 +174,9 @@ THEOREM StepPriority ==
       <3> QED
         BY <1>1, <3>1
     <2>5. CASE \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
       <3>1. UNCHANGED task
         BY <2>5 DEF Put
       <3> QED
@@ -378,9 +378,9 @@ THEOREM StepRetired ==
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
                \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
                \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
@@ -400,9 +400,9 @@ THEOREM StepRetired ==
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
                \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
                \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
@@ -438,9 +438,9 @@ THEOREM StepRetired ==
       <3> QED
         BY <1>1, <3>1
     <2>4. CASE \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
       <3>1. UNCHANGED dep
         BY <2>4 DEF Put
       <3> QED
@@ -578,9 +578,9 @@ THEOREM StepSessionScoped ==
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
                \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
                \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
@@ -600,9 +600,9 @@ THEOREM StepSessionScoped ==
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
                \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
                \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
@@ -638,9 +638,9 @@ THEOREM StepSessionScoped ==
       <3> QED
         BY <1>1, <3>1
     <2>4. CASE \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
       <3>1. UNCHANGED sess
         BY <2>4 DEF Put
       <3> QED
@@ -1070,9 +1070,9 @@ THEOREM StepScoped ==
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
                \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
                \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
@@ -1092,9 +1092,9 @@ THEOREM StepScoped ==
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
                \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
                \/ \E s \in Storages, C \in SUBSET Keys :
-                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                     sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
                \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
@@ -1211,13 +1211,13 @@ THEOREM StepScoped ==
       <3> QED
         BY <1>0, <3>2, <3>3, <3>4 DEF ScopedStep, TypeInv, ResType
     <2>5. CASE \E s \in Storages, C \in SUBSET Keys :
-                 C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+                 sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
       <3>1. PICK s \in Storages, C \in SUBSET Keys :
-              C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+              sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}, {s})
         BY <2>5
       <3> DEFINE puts == {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}
                  idOf(pt) == <<pt[1], pt[2]>>
-      <3>2. Put(p, puts)
+      <3>2. Put(p, puts, {s})
         BY <3>1
       <3>3. Holds(p) /\ UNCHANGED <<res, task>>
         BY <3>2, HeldIffHolds DEF Put
@@ -1324,7 +1324,7 @@ THEOREM StepScoped ==
       <3> QED
         BY <1>0, <3>3, <3>6, <3>7 DEF ScopedStep, TypeInv, ResType
     <2>6. CASE UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
-                 ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+                 ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>}, {})
       BY <2>6, DesignOff
     (* A promotion makes p the writer of exclusive tensors it reads. *)
     <2>7. CASE \E I \in SUBSET Ids : I # {} /\ Promote(p, I)

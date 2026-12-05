@@ -640,9 +640,12 @@ impl Server {
                 meta: Meta::of(tensor).encode(),
             });
         }
+        // Every storage the request names goes to the ledger, a storage no tensor lies in among
+        // them: the put frees it.
         match self.take(Input::Put {
             proc_id: id,
             tensors: puts,
+            storages: storages.to_vec(),
         }) {
             Answer::Done(Done::Put) => Ok(Handling::Response(Response::Put, Vec::new())),
             Answer::Refused(reason) => Err(refused(reason, "putting tensors")),

@@ -232,7 +232,7 @@ StandbyCopies(p, Ks) ==
 Covers(p, Ks) == \A k \in Ks : \E id \in StandbyCopies(p, Ks) : id[1] = k
 SimPromoteWait(p, Ks) == Covers(p, Ks) /\ PromoteWait(p, StandbyCopies(p, Ks)) /\ Same
 SimPromote(p, Ks) == Covers(p, Ks) /\ Promote(p, StandbyCopies(p, Ks)) /\ Same
-SimPut(p, s, C) == sto[s].on /\ Put(p, {{<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}}) /\ Same
+SimPut(p, s, C) == sto[s].on /\ Put(p, {{<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}}, {{s}}) /\ Same
 SimReleaseWrite(p, k) == (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {{k}}) /\ Same
 SimReserve(p, g, lim, i, b) == TRUE /\ Reserve(p, g, lim, {{<<i, b>>}}) /\ Same
 SimCancel(p, t) == TRUE /\ Cancel(p, t) /\ Same
@@ -354,7 +354,7 @@ SIM_NEXT: tuple[tuple[str, str], ...] = (
     ),
     (
         "Put",
-        r"\E p \in Procs, s \in Storages, C \in (SUBSET Keys) \ {{}} : SimPut(p, s, C)",
+        r"\E p \in Procs, s \in Storages, C \in SUBSET Keys : SimPut(p, s, C)",
     ),
     ("ReleaseWrite", r"\E p \in Procs, k \in Keys : SimReleaseWrite(p, k)"),
     (
@@ -1144,11 +1144,13 @@ class Replay:
     def on_put(self, pre: Tla, post: Tla, p: Any, s: int, keys: Any) -> Any:
         sym = self.sym
         acc = {"ro": "r", "x": "x"}
+        # The put names its storage whether or not a tensor lies in it: with no tensor, the put
+        # frees it.
         puts = ",".join(
             f"{sym.key[k]}:{acc[sym.key_access[k]]}:{self.smap[s]}:{sym.offset[k]}:1"
             for k in sorted(keys)
-        )
-        return self.take(f"put {sym.proc[p]} {puts}"), lambda r: [
+        ) or "-"
+        return self.take(f"put {sym.proc[p]} {puts} {self.smap[s]}"), lambda r: [
             ("Done", "Put"),
             *self.released(pre, post),
         ]
