@@ -13742,7 +13742,8 @@ impl BufferPool {
             .holds(self.parts(client, group, class))
     }
 
-    /// The one device region of a group for a class whose blocks have one run.
+    /// The primary writable device region of a group for a class (the single arena in single-arena
+    /// mode, or `arena_rw` at index 0 in dual-arena `[arena_rw, arena_ro]` mode).
     pub(crate) fn region(&self, client: ClientId, group: GroupId, class: u8) -> (res: Result<u8, Cause>)
         requires
             self.groups.wf(),
@@ -13757,10 +13758,35 @@ impl BufferPool {
             self.groups.lemma_map_view_at(gidx as int);
         }
         let regs = &self.groups.val_at(gidx).regions;
-        if (class as usize) < regs.len() && regs[class as usize].len() == 1 {
+        if (class as usize) < regs.len()
+            && (regs[class as usize].len() == 1 || regs[class as usize].len() == 2)
+        {
             Ok(regs[class as usize][0])
         } else {
             Err(Cause::Class)
+        }
+    }
+
+    /// The immutable read-only device region (`arena_ro`, index 1) of a group for a class when
+    /// opened in dual-arena mode (`[arena_rw, arena_ro]`), or `None` in single-arena mode.
+    pub fn immutable_region(
+        &self,
+        client: ClientId,
+        group: GroupId,
+        class: u8,
+    ) -> (res: Option<u8>)
+        requires
+            self.inv(),
+    {
+        let gidx = match self.groups_find(client, group) {
+            Some(i) => i,
+            None => return None,
+        };
+        let regs = &self.groups.val_at(gidx).regions;
+        if (class as usize) < regs.len() && regs[class as usize].len() == 2 {
+            Some(regs[class as usize][1])
+        } else {
+            None
         }
     }
 

@@ -2155,32 +2155,44 @@ impl BufferPool {
                             decreases open.classes@.len() - c,
                         {
                             if open.classes[c].context.is_some() {
-                                if c >= group.regions.len() || group.regions[c].len() != 1 {
-                                    let mut msg = "a context class has no single region on group ".to_owned();
+                                if c >= group.regions.len()
+                                    || group.regions[c].len() == 0
+                                    || group.regions[c].len() > 2
+                                {
+                                    let mut msg = "a context class has no single or dual region on group ".to_owned();
                                     push_u64(&mut msg, group.id.0 as u64);
                                     return Err(msg);
                                 }
-                                let region = group.regions[c][0];
-                                let mut known = false;
-                                let mut a: usize = 0;
-                                while a < arenas.len()
+                                let regs = &group.regions[c];
+                                let mut r: usize = 0;
+                                while r < regs.len()
                                     invariant
-                                        0 <= a <= arenas@.len(),
-                                    decreases arenas@.len() - a,
+                                        0 <= r <= regs@.len(),
+                                    decreases regs@.len() - r,
                                 {
-                                    if arenas[a].0 == region {
-                                        if arenas[a].1 != s as u16 {
-                                            let mut msg = "arena region ".to_owned();
-                                            push_u64(&mut msg, region as u64);
-                                            msg.push_str(" is named by two schedulers");
-                                            return Err(msg);
+                                    let region = regs[r];
+                                    let mut known = false;
+                                    let mut a: usize = 0;
+                                    while a < arenas.len()
+                                        invariant
+                                            0 <= a <= arenas@.len(),
+                                        decreases arenas@.len() - a,
+                                    {
+                                        if arenas[a].0 == region {
+                                            if arenas[a].1 != s as u16 {
+                                                let mut msg = "arena region ".to_owned();
+                                                push_u64(&mut msg, region as u64);
+                                                msg.push_str(" is named by two schedulers");
+                                                return Err(msg);
+                                            }
+                                            known = true;
                                         }
-                                        known = true;
+                                        a = a + 1;
                                     }
-                                    a = a + 1;
-                                }
-                                if !known {
-                                    arenas.push((region, s as u16));
+                                    if !known {
+                                        arenas.push((region, s as u16));
+                                    }
+                                    r = r + 1;
                                 }
                             }
                             c = c + 1;
