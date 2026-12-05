@@ -541,6 +541,36 @@ impl Server {
             ),
         )
     }
+
+    /// The refusal of a request doing `what` that would take what the ledger counts on `location`
+    /// past its calibrated room, naming the GPU's room, its counted usage and every quota on it.
+    pub(super) fn device_refusal(&self, location: LocationId, what: &str) -> (ErrorKind, String) {
+        let Some(gpu) = self.names.gpu(location) else {
+            return refused(Refusal::DeviceExceeded, what);
+        };
+        let device = self.ledger.device(location);
+        let room = device
+            .room
+            .map_or_else(String::new, |room| format!(" of {room} bytes"));
+        let usage = device
+            .usage()
+            .map_or_else(|| "overflow".to_owned(), |usage| format!("{usage} bytes"));
+        let quotas = self.quotas_of(&[gpu], None);
+        let described: Vec<String> = quotas.iter().map(Quota::describe).collect();
+        let details = if described.is_empty() {
+            String::new()
+        } else {
+            format!(":\n{}", described.join("\n"))
+        };
+        (
+            ErrorKind::Quota,
+            format!(
+                "{what} would take the usage of GPU {} ({usage} counted) past its calibrated \
+                 room{room}{details}",
+                ::storage::protocol::gpu_name(&gpu),
+            ),
+        )
+    }
 }
 
 /// Whether `quota` leaves less than `context` bytes beside its usage within its limit: the room

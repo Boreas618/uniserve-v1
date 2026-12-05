@@ -254,7 +254,10 @@ impl Server {
     ) -> Result<Handling, (ErrorKind, String)> {
         let allowed = |item: &Item| match &reserver {
             Reserver::Worker { .. } => {
-                matches!(item, Item::GraphPool | Item::Process | Item::Staging)
+                matches!(
+                    item,
+                    Item::GraphPool | Item::Process | Item::Staging | Item::Shadow
+                )
             }
             Reserver::Transfer => matches!(item, Item::Staging | Item::TransferContext),
         };
@@ -325,6 +328,7 @@ impl Server {
                 }
                 Err(refusal)
             }
+            Answer::Refused(Refusal::DeviceExceeded) => Err(self.device_refusal(location, &what)),
             Answer::Refused(reason) => Err(refused(reason, &what)),
             _ => Err(unanswered(&what)),
         }
@@ -434,6 +438,9 @@ impl Server {
                 let deployment = self.deployment_of_proc(id);
                 return Err(self.quota_refusal(&deployment, location_id, &what));
             }
+            Answer::Refused(Refusal::DeviceExceeded) => {
+                return Err(self.device_refusal(location_id, &what));
+            }
             Answer::Refused(reason) => return Err(refused(reason, &what)),
             _ => return Err(unanswered(&what)),
         };
@@ -528,6 +535,10 @@ impl Server {
                             None => refused(reason, what),
                         }
                     }
+                    Refusal::DeviceExceeded => match self.names.find_location(&location) {
+                        Some(location) => self.device_refusal(location, what),
+                        None => refused(reason, what),
+                    },
                     reason => refused(reason, what),
                 };
                 Handling::Response(Response::Error { kind, message }, Vec::new())

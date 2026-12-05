@@ -439,16 +439,19 @@ pub enum Request {
     /// left out keeps its reservation. A worker reserves [`Item::GraphPool`],
     /// [`Item::Process`] and [`Item::Staging`] against its deployment's quota
     /// under its scope and epoch, and states `limit`, `⌊total × fraction⌋`
-    /// for its configured fraction. The processes of one scope and epoch (a
-    /// rank, and the relaunch or standby that replaces it) serve in turn, so
-    /// the larger of their reservations of an item counts. The Transfer
-    /// Server reserves [`Item::Staging`] and [`Item::TransferContext`] against
-    /// every quota of the GPU, stating no limit: its context before it
-    /// retains it, which a quota without room refuses. A process that ends in
-    /// order releases its reservations first; a worker's process that is lost
-    /// leaves them reserved for its relaunch. Refused, reserving nothing,
-    /// when it would take a GPU's usage past its limit; responded with the
-    /// quotas of the GPU the caller reserves against ([`Response::Usage`]).
+    /// for its configured fraction; it reserves [`Item::Shadow`] outside its
+    /// deployment's quota, counted only against the GPU's calibrated room. The
+    /// processes of one scope and epoch (a rank, and the relaunch or standby
+    /// that replaces it) serve in turn, so the larger of their reservations of
+    /// an item counts. The Transfer Server reserves [`Item::Staging`] and
+    /// [`Item::TransferContext`] against every quota of the GPU, stating no
+    /// limit: its context before it retains it, which a quota without room
+    /// refuses. A process that ends in order releases its reservations first;
+    /// a worker's process that is lost leaves them reserved for its relaunch.
+    /// Refused, reserving nothing, when it would take a GPU's usage past its
+    /// deployment's quota limit or past the GPU's calibrated room; responded
+    /// with the quotas of the GPU the caller reserves against
+    /// ([`Response::Usage`]).
     Quota {
         gpu: [u8; 16],
         total: u64,

@@ -34,6 +34,10 @@ pub enum Item {
     /// the Transfer Server before it retains the context on the GPU, which it holds only while it
     /// has work there, and ended when it released it.
     TransferContext,
+    /// Device storage a shadow sandbox holds outside its deployment's quota: counted against the
+    /// GPU's calibrated whole-device room, never against its deployment's quota limit. Reserved
+    /// by the worker.
+    Shadow,
 }
 
 impl Item {
@@ -43,8 +47,14 @@ impl Item {
     pub fn of_process(self) -> bool {
         matches!(
             self,
-            Self::GraphPool | Self::Process | Self::Staging | Self::TransferContext
+            Self::GraphPool | Self::Process | Self::Staging | Self::TransferContext | Self::Shadow
         )
+    }
+
+    /// Whether the item counts against its deployment's quota limit on the GPU. [`Item::Shadow`]
+    /// lies outside the deployment's quota and counts only against the GPU's calibrated room.
+    pub fn in_quota(self) -> bool {
+        !matches!(self, Self::Shadow)
     }
 
     /// The item's name, as listings print it.
@@ -57,6 +67,7 @@ impl Item {
             Self::Process => "process",
             Self::Staging => "staging",
             Self::TransferContext => "transfer_context",
+            Self::Shadow => "shadow",
         }
     }
 }
@@ -129,9 +140,10 @@ pub struct Reservation {
 }
 
 impl Quota {
-    /// The bytes every reservation takes.
+    /// The bytes every reservation inside the deployment's quota takes: what its quota limit
+    /// holds (every item except [`Item::Shadow`]).
     pub fn usage(&self) -> u64 {
-        self.bytes(|_| true)
+        self.bytes(|reservation| reservation.item.in_quota())
     }
 
     /// The bytes of the entries `select` picks.
