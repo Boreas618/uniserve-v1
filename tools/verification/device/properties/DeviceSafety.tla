@@ -4,8 +4,9 @@
 (*                                                                         *)
 (* What the device does (the outcomes every rule exists for):              *)
 (* - NoUnmappedUse: a use the device has not passed names a range that is  *)
-(*   mapped, by the mapping it was issued under (no unmapped or reissued   *)
-(*   address under work in flight).                                        *)
+(*   mapped, by the mapping it was issued under, and whose backing was not *)
+(*   replaced in place since it was issued (no unmapped, reissued or       *)
+(*   remapped address under work in flight).                               *)
 (* - ReportCovers: every use of a batch a rank reported ended has been     *)
 (*   passed by the device (a reported end is a device end).                *)
 (* - NoRace: of two uses on two streams that touch one range, one writing, *)
@@ -47,6 +48,7 @@ TypeOK ==
     /\ twrites \in Seq(TableWrite)
     /\ stamp \in [Units -> Nat]
     /\ fault \in BOOLEAN
+    /\ remapped \in [Ranges -> Nat]
     /\ \A s \in Streams : passed[s] <= Len(items[s])
 
 NoUnmappedUse ==
@@ -54,6 +56,7 @@ NoUnmappedUse ==
         (uses[u].range \in Direct /\ ~UsePassed(u))
             => /\ mapping[uses[u].range] # "free"
                /\ epoch[uses[u].range] = uses[u].epoch
+               /\ u > remapped[uses[u].range]
 
 ReportCovers ==
     \A u \in UseIds :

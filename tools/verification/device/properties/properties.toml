@@ -3,12 +3,12 @@
 [[property]]
 id = "NoUnmappedUse"
 file = "DeviceSafety.tla"
-name = "No unmapped or reissued address under work in flight"
+name = "No unmapped, reissued or remapped address under work in flight"
 kind = "safety"
 statement = """A use the device has not passed names a range that is mapped, by the mapping it was \
-issued under."""
+issued under, and whose backing was not replaced in place since it was issued."""
 formulas = ["NoUnmappedUse", "LeaseRule"]
-violated_by = ["EarlyReturn", "ReleaseOnMessage", "ReissueLive"]
+violated_by = ["EarlyReturn", "ReleaseOnMessage", "ReissueLive", "RemapUnobserved"]
 status = "verified_in_place_checked"
 configurations = ["MC_Lease"]
 

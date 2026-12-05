@@ -14,6 +14,10 @@ NoMoveReported ==
 \* A range that a lease was granted on was unmapped and mapped again.
 NoRemap == \A x \in Direct : epoch[x] <= 1 \/ \A l \in LeaseIds : leases[l].range # x
 
+\* A range's backing was replaced in place while a lease of it was live.
+NoLeasedRemap ==
+    ~\E x \in Direct : remapped[x] > 0 /\ \E l \in LeaseIds : leases[l].range = x /\ leases[l].live
+
 \* A use on one stream followed a conflicting use on another, ordered by a wait.
 NoOrderedByWait ==
     ~\E a, b \in UseIds :

@@ -188,6 +188,15 @@ IndInv ==
     /\ EntriesSafe
     /\ NoStaleEntry
 
+(* A use whose range's backing was replaced in place since it was issued
+   ended: the remap rule. Kept beside `IndInv` (`Ind`), so the action
+   lemmas that leave `uses`, `observed` and `remapped` alone need no step for it. *)
+IssuedAfterRemap ==
+    /\ \A x \in Ranges : remapped[x] \in 0..Len(uses)
+    /\ \A u \in UseIds : (uses[u].range \in Direct /\ ~Ended(u)) => u > remapped[uses[u].range]
+
+Ind == IndInv /\ IssuedAfterRemap
+
 (***************************************************************************)
 (* Helper Lemmas for IsWaitMax and IsTblAt.                                *)
 (***************************************************************************)
@@ -240,14 +249,19 @@ LEMMA InitImpliesInd == Init => IndInv
     <1> QED
         BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF IndInv
 
-LEMMA IndImpliesSafety == IndInv => Safety
-    <1> SUFFICES ASSUME IndInv PROVE Safety
-        OBVIOUS
+LEMMA InitImpliesRemapped == Init => IssuedAfterRemap
+    BY DEF Init, IssuedAfterRemap, UseIds
+
+LEMMA IndImpliesSafety == Ind => Safety
+    <1> SUFFICES ASSUME IndInv, IssuedAfterRemap PROVE Safety
+        BY DEF Ind
     <1>1. TypeOK /\ Rules /\ NoStaleEntry
         BY DEF IndInv, Rules
     <1>2. NoUnmappedUse
         <2> SUFFICES ASSUME NEW u \in UseIds, uses[u].range \in Direct, ~UsePassed(u)
-                     PROVE  mapping[uses[u].range] # "free" /\ epoch[uses[u].range] = uses[u].epoch
+                     PROVE  /\ mapping[uses[u].range] # "free"
+                            /\ epoch[uses[u].range] = uses[u].epoch
+                            /\ u > remapped[uses[u].range]
             BY DEF NoUnmappedUse
         <2>1. ~Ended(u)
             BY DEF IndInv, TypeOK, Truth, UsePassed, Ended, Use, UseIds
@@ -257,8 +271,10 @@ LEMMA IndImpliesSafety == IndInv => Safety
                  /\ leases[l].epoch = uses[u].epoch
                  /\ leases[l].live
             BY <2>1 DEF IndInv, LeaseRule
+        <2>3. u > remapped[uses[u].range]
+            BY <2>1 DEF IssuedAfterRemap
         <2> QED
-            BY <2>2 DEF IndInv, LeaseRule
+            BY <2>2, <2>3 DEF IndInv, LeaseRule
     <1>3. ReportCovers
         <2> SUFFICES ASSUME NEW u \in UseIds, uses[u].rank # NoRank,
                             uses[u].batch <= reported[uses[u].rank]

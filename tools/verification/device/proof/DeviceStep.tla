@@ -110,7 +110,7 @@ LEMMA StreamAppendPreserves ==
         BY <1>2, <1>3, <1>4
 
 (***************************************************************************)
-(* Action Lemmas (16 actions of `Device.tla`).                             *)
+(* Action Lemmas (17 actions of `Device.tla`).                             *)
 (***************************************************************************)
 
 LEMMA StepLose ==
@@ -428,6 +428,26 @@ LEMMA StepUnmap ==
                UseIds, UsePassed, Ended, Conflict, IsTblAt, Unmap, tables
     <1> QED
         BY <1>3, <1>4, <1>5, <1>6 DEF IndInv
+
+LEMMA StepRemap ==
+    ASSUME IndInv, NEW x \in Ranges, Remap(x)
+    PROVE  IndInv'
+    <1>1. Len(uses) \in Nat
+        BY LenProperties DEF IndInv, TypeOK
+    <1>2. TypeOK'
+        BY <1>1 DEF IndInv, TypeOK, Remap, tables
+    <1>3. ItemsNamed' /\ UsesPlaced' /\ UsesValid' /\ PointsPlaced' /\ RangesValid'
+          /\ CoversRecorded' /\ Horizons' /\ WaitsPassed' /\ CoversPassed' /\ Truth'
+        BY DEF IndInv, ItemsNamed, UsesPlaced, UsesValid, PointsPlaced, RangesValid,
+               CoversRecorded, Horizons, WaitsPassed, CoversPassed, Truth,
+               UseIds, PointIds, LeaseIds, PointPassed, IsWaitMax, Remap, tables
+    <1>4. Ordered' /\ CompletionRule' /\ LeaseRule' /\ Sourced' /\ StreamOrdered'
+          /\ TblCurrent' /\ DtblPassed' /\ TblHeld' /\ EntriesSafe' /\ NoStaleEntry'
+        BY DEF IndInv, Ordered, CompletionRule, LeaseRule, Sourced, StreamOrdered,
+               TblCurrent, DtblPassed, TblHeld, EntriesSafe, NoStaleEntry,
+               UseIds, LeaseIds, UsePassed, Ended, Conflict, IsTblAt, Remap, tables
+    <1> QED
+        BY <1>2, <1>3, <1>4 DEF IndInv
 
 LEMMA StepGiveBack ==
     ASSUME IndInv, NEW u \in Units, GiveBack(u)
@@ -1598,8 +1618,8 @@ LEMMA NextPreservesInd == IndInv /\ [Next]_vars => IndInv'
             BY <2>4, StepObserve
         <2>5. CASE \E r \in Ranks, n \in 1..MaxBatch : Report(r, n)
             BY <2>5, StepReport
-        <2>6. CASE \E x \in Ranges : Grant(x) \/ Map(x) \/ Release(x) \/ Unmap(x) \/ Place(x)
-            BY <2>6, StepGrant, StepMap, StepRelease, StepUnmap, StepPlace
+        <2>6. CASE \E x \in Ranges : Grant(x) \/ Map(x) \/ Release(x) \/ Unmap(x) \/ Place(x) \/ Remap(x)
+            BY <2>6, StepGrant, StepMap, StepRelease, StepUnmap, StepPlace, StepRemap
         <2>7. CASE \E l \in LeaseIds : Return(l)
             BY <2>7, StepReturn
         <2>8. CASE \E e \in Entries, u \in Units \cup {NoUnit} : SetEntry(e, u)
@@ -1626,9 +1646,116 @@ LEMMA NextPreservesInd == IndInv /\ [Next]_vars => IndInv'
     <1> QED
         BY <1>1, <1>2
 
+(* The remap rule's conjunct: only `Issue`, `Observe` and `Remap` change what it reads. *)
+LEMMA RemappedStep == IndInv /\ IssuedAfterRemap /\ [Next]_vars => IssuedAfterRemap'
+    <1> SUFFICES ASSUME IndInv, IssuedAfterRemap, [Next]_vars PROVE IssuedAfterRemap'
+        OBVIOUS
+    <1>1. CASE uses' = uses /\ observed' = observed /\ remapped' = remapped
+        BY <1>1 DEF IssuedAfterRemap, UseIds, Ended
+    <1>2. CASE \E s \in Streams, r \in Ranks \cup {NoRank}, b \in 0..MaxBatch, x \in Ranges,
+                  w \in BOOLEAN, f \in BOOLEAN, m \in BOOLEAN, l \in 0..MaxLeases,
+                  E \in SUBSET Entries :
+                  Issue(s, r, b, x, w, f, m, l, E)
+        <2>1. PICK s \in Streams, r \in Ranks \cup {NoRank}, b \in 0..MaxBatch, x \in Ranges,
+                   w \in BOOLEAN, f \in BOOLEAN, m \in BOOLEAN, l \in 0..MaxLeases,
+                   E \in SUBSET Entries :
+                   Issue(s, r, b, x, w, f, m, l, E)
+            BY <1>2
+        <2> DEFINE nu == [stream |-> s, rank |-> r, batch |-> b, range |-> x, write |-> w,
+                          fill |-> f, moved |-> m, lease |-> l, epoch |-> epoch[x],
+                          pos |-> Len(items[s]),
+                          source |-> IF w THEN 0 ELSE written[x], entries |-> E]
+        <2>2. /\ Len(uses) \in Nat
+              /\ Len(uses') = Len(uses) + 1
+              /\ \A a \in UseIds : uses'[a] = uses[a]
+              /\ uses'[Len(uses) + 1] = nu
+              /\ observed' = observed /\ remapped' = remapped
+            BY <2>1, AppendProps DEF IndInv, TypeOK, Issue, UseIds, nu
+        <2>3. \A y \in Ranges : remapped'[y] \in 0..Len(uses')
+            BY <2>2 DEF IssuedAfterRemap
+        <2>4. \A u \in UseIds' : (uses'[u].range \in Direct /\ ~Ended(u)') => u > remapped'[uses'[u].range]
+            <3> SUFFICES ASSUME NEW u \in UseIds', uses'[u].range \in Direct, ~Ended(u)'
+                         PROVE  u > remapped'[uses'[u].range]
+                OBVIOUS
+            <3>1. CASE u \in UseIds
+                BY <2>2, <3>1 DEF IssuedAfterRemap, Ended
+            <3>2. CASE u = Len(uses) + 1
+                <4>1. remapped[x] \in 0..Len(uses)
+                    BY DEF IssuedAfterRemap
+                <4> QED
+                    BY <2>2, <3>2, <4>1 DEF nu
+            <3> QED
+                BY <2>2, <3>1, <3>2 DEF UseIds
+        <2> QED
+            BY <2>3, <2>4 DEF IssuedAfterRemap
+    <1>3. CASE \E p \in PointIds : Observe(p)
+        <2>1. PICK p \in PointIds : Observe(p)
+            BY <1>3
+        <2>2. \A u \in UseIds : Ended(u) => Ended(u)'
+            <3> SUFFICES ASSUME NEW u \in UseIds, Ended(u) PROVE Ended(u)'
+                OBVIOUS
+            <3>1. uses[u].stream \in Streams /\ uses[u].pos \in Nat
+                  /\ observed[uses[u].stream] \in Nat
+                  /\ points[p].cover[uses[u].stream] \in Nat
+                BY DEF IndInv, TypeOK, Use, UseIds, Point, PointIds
+            <3>2. observed'[uses[u].stream] \in Nat
+                  /\ observed[uses[u].stream] <= observed'[uses[u].stream]
+                BY <2>1, <3>1 DEF Observe, Max
+            <3> QED
+                BY <2>1, <3>1, <3>2 DEF Ended, Observe
+        <2> QED
+            BY <2>1, <2>2 DEF IssuedAfterRemap, Observe, UseIds
+    <1>4. CASE \E x \in Ranges : Remap(x)
+        <2>1. PICK x \in Ranges : Remap(x)
+            BY <1>4
+        <2>2. ~("RemapUnobserved" \in Hazards)
+            BY Assumptions DEF Design
+        <2>3. Len(uses) \in Nat
+            BY LenProperties DEF IndInv, TypeOK
+        <2>4. \A y \in Ranges : remapped'[y] \in 0..Len(uses')
+            BY <2>1, <2>3 DEF IssuedAfterRemap, Remap, IndInv, TypeOK
+        <2>5. \A u \in UseIds' : (uses'[u].range \in Direct /\ ~Ended(u)') => u > remapped'[uses'[u].range]
+            <3> SUFFICES ASSUME NEW u \in UseIds, uses[u].range \in Direct, ~Ended(u)
+                         PROVE  u > remapped'[uses[u].range]
+                BY <2>1 DEF Remap, UseIds, Ended
+            \* The guard ended every use of x, so an unended use names another range.
+            <3>1. uses[u].range # x
+                BY <2>1, <2>2 DEF Remap
+            <3>2. uses[u].range \in Ranges
+                BY DEF IndInv, TypeOK, Use, UseIds
+            <3>3. remapped'[uses[u].range] = remapped[uses[u].range]
+                BY <2>1, <3>1, <3>2 DEF Remap, IndInv, TypeOK
+            <3> QED
+                BY <3>3 DEF IssuedAfterRemap
+        <2> QED
+            BY <2>4, <2>5 DEF IssuedAfterRemap
+    <1>5. CASE \E s \in Streams : Record(s) \/ Pass(s) \/ Lose(s)
+        BY <1>1, <1>5 DEF Record, Pass, Lose
+    <1>6. CASE \E s \in Streams, p \in PointIds : Wait(s, p)
+        BY <1>1, <1>6 DEF Wait
+    <1>7. CASE \E r \in Ranks, n \in 1..MaxBatch : Report(r, n)
+        BY <1>1, <1>7 DEF Report
+    <1>8. CASE \E x \in Ranges : Grant(x) \/ Map(x) \/ Release(x) \/ Unmap(x) \/ Place(x)
+        BY <1>1, <1>8 DEF Grant, Map, Release, Unmap, Place
+    <1>9. CASE \E l \in LeaseIds : Return(l)
+        BY <1>1, <1>9 DEF Return
+    <1>10. CASE \E e \in Entries, u \in Units \cup {NoUnit} : SetEntry(e, u)
+        BY <1>1, <1>10 DEF SetEntry
+    <1>11. CASE \E u \in Units : GiveBack(u) \/ Grow(u)
+        BY <1>1, <1>11 DEF GiveBack, Grow
+    <1>12. CASE UNCHANGED vars
+        BY <1>1, <1>12 DEF vars
+    <1> QED
+        BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
+
 THEOREM Safe == Spec => []Safety
-    <1>1. Spec => []IndInv
-        BY InitImpliesInd, NextPreservesInd, PTL DEF Spec
+    <1>1. Spec => []Ind
+        <2>1. Init => Ind
+            BY InitImpliesInd, InitImpliesRemapped DEF Ind
+        <2>2. Ind /\ [Next]_vars => Ind'
+            BY NextPreservesInd, RemappedStep DEF Ind
+        <2> QED
+            BY <2>1, <2>2, PTL DEF Spec
     <1> QED
         BY <1>1, IndImpliesSafety, PTL
 

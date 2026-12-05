@@ -28,6 +28,7 @@ Act(st) ==
       [] st.a = "release" -> Release(st.x)
       [] st.a = "unmap"   -> Unmap(st.x)
       [] st.a = "place"   -> Place(st.x)
+      [] st.a = "remap"   -> Remap(st.x)
       [] st.a = "entry"   -> SetEntry(st.e, st.u)
       [] st.a = "giveback" -> GiveBack(st.u)
       [] st.a = "grow"    -> Grow(st.u)

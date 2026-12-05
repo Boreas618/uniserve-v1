@@ -66,7 +66,7 @@ def parse(path, limit):
             step.update(p=int(args[0]) + 1)
         elif kind == "report":
             step.update(r=int(args[0]), b=int(args[1]))
-        elif kind in ("grant", "map", "release", "unmap", "place"):
+        elif kind in ("grant", "map", "release", "unmap", "place", "remap"):
             step.update(x=int(args[0]))
         elif kind == "return":
             step.update(l=int(args[0]) + 1)

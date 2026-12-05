@@ -24,6 +24,7 @@ MC_Order UnorderedReuse NoRace
 MC_Lease EarlyReturn NoUnmappedUse
 MC_Lease ReleaseOnMessage NoUnmappedUse
 MC_Lease ReissueLive NoUnmappedUse
+MC_Lease RemapUnobserved NoUnmappedUse
 MC_Contents ReadUnwritten NoUninitRead
 MC_Contents StaleContents NoUninitRead
 MC_Contents PartialFill NoUninitRead
@@ -46,7 +47,7 @@ MC_Ownership EarlyLeaseDrop InFlightLeased
 
 witnesses="
 MC_Order NoMoveReported NoOrderedByWait NoReuseByStamp NoLostWork
-MC_Lease NoRemap NoReturn
+MC_Lease NoRemap NoReturn NoLeasedRemap
 MC_Contents NoPlacedRead
 MC_Tables NoRegrownRead
 MC_Ownership NoRollbackWitness NoParkedDrainWitness
