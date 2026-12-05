@@ -3384,6 +3384,72 @@ impl BufferPool {
         false
     }
 
+    /// Has every ledger state the fixity of each of its live pages to its lessee's allocator
+    /// ([`arena::Arenas::restate_fixity`]): the pool restored from an image whose writer stated
+    /// none ([`super::image::format_13`]). Only statements of fixity are queued for the backend;
+    /// nothing else changes.
+    pub(crate) fn restate_fixity(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+    {
+        let mut every: Vec<QueueId> = Vec::new();
+        let mut q: usize = 0;
+        while q < self.ledgers.len()
+            invariant
+                self.inv(),
+                0 <= q,
+            decreases self.ledgers.keys_spec().len() - q,
+        {
+            every.push(*self.ledgers.key_at(q));
+            q = q + 1;
+        }
+        let mut e: usize = 0;
+        while e < every.len()
+            invariant
+                self.inv(),
+                keeps_outputs(*old(self), *self),
+                0 <= e <= every@.len(),
+            decreases every@.len() - e,
+        {
+            let queue = every[e];
+            if self.ledger_find(queue).is_some() {
+                let ghost before = *self;
+                if let Some(mut ledger) = self.ledgers.remove(&queue) {
+                    proof {
+                        assert(before.ledgers.dom_spec().contains(queue));
+                        assert(ledger == before.ledgers.map_view()[queue]);
+                    }
+                    ledger.restate_fixity();
+                    let mut outputs = ledger.drain();
+                    let lessee = ledger.lessee();
+                    let _ = self.ledgers.insert(queue, ledger);
+                    proof {
+                        assert forall|q: QueueId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
+                            if q != queue {
+                                assert(before.ledgers.dom_spec().contains(q));
+                            }
+                        };
+                    }
+                    let mut forward: Vec<Output> = Vec::new();
+                    while outputs.len() > 0
+                        decreases outputs@.len(),
+                    {
+                        // A restatement queues statements of fixity alone.
+                        if let arena::Output::Fixed(f) = outputs.remove(0) {
+                            let (pages, fixed) = f.into_parts();
+                            forward.push(Output::Fixed { queue: lessee, pages, fixed });
+                        }
+                    }
+                    self.ask(forward);
+                }
+            }
+            e = e + 1;
+        }
+    }
+
     /// The ledgers that leave: of a closed session, or of `client` as its session closes, each
     /// once it holds nothing and no other open session maps its arenas. A closed session's
     /// ledger outlives it while blocks of its arenas are held (cached or pinned by other

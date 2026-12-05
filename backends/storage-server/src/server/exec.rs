@@ -477,11 +477,19 @@ impl Server {
     ) -> io::Result<(Self, SocketLock)> {
         let image: Image = ::storage::protocol::decode(&handoff.state)?;
         speaks(&image.protocol, &image.runtime, image.format).map_err(io::Error::other)?;
-        Self::rebuild(image.handoff, handoff.descriptors, node, program)
+        Self::rebuild(
+            image.handoff,
+            image.format,
+            handoff.descriptors,
+            node,
+            program,
+        )
     }
 
+    /// Goes on with the server state `handoff`, whose buffer pools' image is of format `format`.
     fn rebuild(
         mut handoff: State,
+        format: u32,
         descriptors: Vec<OwnedFd>,
         node: String,
         program: Option<Program>,
@@ -590,7 +598,8 @@ impl Server {
         let queues = (0..handoff.sessions.queues)
             .map(|_| next())
             .collect::<io::Result<Vec<_>>>()?;
-        let sessions = Sessions::resume(handoff.sessions, queues, &handoff.settings.server)?;
+        let sessions =
+            Sessions::resume(handoff.sessions, format, queues, &handoff.settings.server)?;
         let shootdowns = ShootDowns::new(handoff.settings.server.shoot_down())?;
         let children = program
             .map(|program| {

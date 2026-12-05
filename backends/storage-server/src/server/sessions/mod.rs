@@ -683,13 +683,14 @@ impl Sessions {
     }
 
     /// The sessions a predecessor passed on, the buffer pool's thread
-    /// going on with its pools and queue pairs.
+    /// going on with its pools, whose image is of format `format`, and queue pairs.
     pub(crate) fn resume(
         handoff: SessionsHandoff,
+        format: u32,
         queues: Vec<OwnedFd>,
         settings: &ServerSettings,
     ) -> io::Result<Self> {
-        let image = Some((handoff.image, queues));
+        let image = Some((handoff.image, format, queues));
         let limits = crate::buffer_pool::limits(settings);
         let thread = polling::Thread::start(limits, image)?;
         let mut sessions = Self::with(thread, settings)?;

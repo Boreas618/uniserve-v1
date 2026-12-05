@@ -28,7 +28,7 @@
 //! | Outputs | Every `Place` names live pages of its block; every `Deallocate` names free bytes; a question is the one open | `emitted_one` |
 //! | Refusals | An offset that breaks I1 is refused and counted, and changes no range: the allocator's mistake costs room, never a page | `spec_counts`, `kept_one` |
 //! | Unasked | An answer to no open question, or the end of no move in flight, changes nothing but the refusal count | `unasked`, `ignored` |
-//! | Fixity | No move starts for a fixed block, one a queue pair other than the lessee names; names change only as `Step`, `Pin`, `Lease` and `Close` state; every `Fixed` states the fixity of live pages | `fixed`, `migrating`, `spec_frame`, `emitted_one` |
+//! | Fixity | No move starts for a fixed block, one a queue pair other than the lessee, or [`UNSTATED`], names; names change only as `Step`, `Pin`, `Lease` and `Close` state, and no close removes `UNSTATED`'s; every `Fixed` states the fixity of live pages | `fixed`, `fixes`, `survives_close`, `migrating`, `spec_frame`, `emitted_one`, `fixity_stated` |
 //!
 //! The invariant also keeps every retired range's retirement and every moving range's move in
 //! the ledger, so that no range is held for ever. The same rules are modelled in TLA+ as the arena
@@ -210,7 +210,10 @@
 //! allocator ([`Output::Fixed`]) rather than learned from refusals: a fixed page it never proposes
 //! to move costs no refused move. A move it proposed before it was told is dropped without a
 //! refusal ([`Arenas::migrated`]), and its destination returns to the allocator as a refused
-//! move's does.
+//! move's does. A ledger restored from an image of format 13, which kept fixed blocks without
+//! their namers, names each of them for [`UNSTATED`], whose name fixes it whoever holds the lease
+//! and outlives every close, and states every page's fixity to the lessee's allocator once
+//! ([`Arenas::restate_fixity`]).
 //!
 //! Its outputs: [`Output::Place`] becomes the pool's placement completion for the block's owner
 //! table; [`Output::Repointed`] repoints the pool's record of the block's pages; [`Output::Fixed`]
@@ -1165,7 +1168,8 @@ pub enum Input {
     Pin { queue: QueueId, block: BlockId },
     /// The session of `client` closed: the tables of its queue pairs are gone, and they name no
     /// block any more. A block no other queue pair than the lessee names is movable again; when
-    /// `client` is the lessee's, a later lease adds no name for it.
+    /// `client` is the lessee's, a later lease adds no name for it. The names of [`UNSTATED`]
+    /// stay.
     Close { client: ClientId },
     /// The arena numbered `arena` takes `bytes` from now on: its quota changed. It grows freely
     /// and shrinks only once no range it holds reaches past its new end; otherwise it keeps its
@@ -1534,10 +1538,33 @@ pub open spec fn named(v: ArenasView, b: BlockId, q: QueueId) -> bool {
     names_has(v.names, b, q)
 }
 
-/// Block `b` is fixed under the names `names` and the lessee `lessee`: a queue pair other than the
-/// lessee names it.
+/// The namer of the blocks an image of format 13 states unmovable ([`super::image::format_13`]).
+/// That format kept a block's fixity without the queue pairs that name it: a previous lessee's
+/// tables, a pin's or another session's step may name it, and the image cannot tell which, nor
+/// whether that session is still open. So the restored ledger names each such block for this
+/// queue pair, whose name fixes the block whoever holds the lease ([`fixes`]) and survives every
+/// close ([`survives_close`]): the block stays fixed for the ledger's life, as it did under the
+/// build that wrote the image. Client 0 is no session's (the Storage Server numbers its clients
+/// from 1), so no session's queue pair shares it; one that did would only keep its blocks fixed.
+pub const UNSTATED: QueueId = (0, 0xffff);
+
+/// The name of queue pair `q` fixes a block while `lessee` holds the lease: `q` is not the
+/// lessee, whose workers alone repoint tables at a move's end, or `q` is [`UNSTATED`], which
+/// stands for queue pairs the image did not state.
+pub open spec fn fixes(q: QueueId, lessee: QueueId) -> bool {
+    q != lessee || q == UNSTATED
+}
+
+/// The name of queue pair `q` stays when the session of `client` closes: `q` is not one of its
+/// queue pairs, or `q` is [`UNSTATED`], whose sessions the image did not state.
+pub open spec fn survives_close(q: QueueId, client: ClientId) -> bool {
+    q.0 != client || q == UNSTATED
+}
+
+/// Block `b` is fixed under the names `names` and the lessee `lessee`: a queue pair whose name
+/// fixes it while `lessee` holds the lease names it ([`fixes`]).
 pub open spec fn fixed_by(names: Map<BlockId, Vec<QueueId>>, lessee: QueueId, b: BlockId) -> bool {
-    exists|q: QueueId| #[trigger] names_has(names, b, q) && q != lessee
+    exists|q: QueueId| #[trigger] names_has(names, b, q) && fixes(q, lessee)
 }
 
 /// Block `b` is fixed in the ledger `v`: a queue pair other than the lessee names its pages, and
@@ -1813,10 +1840,11 @@ pub open spec fn lease_named(pre: ArenasView, post: ArenasView) -> bool {
         && live_block(pre, b))
 }
 
-/// The names after the session of `client` closed: exactly those of its queue pairs are gone.
+/// The names after the session of `client` closed: exactly those of its queue pairs are gone
+/// ([`survives_close`]).
 #[verifier::opaque]
 pub open spec fn close_named(pre: ArenasView, post: ArenasView, client: ClientId) -> bool {
-    forall|b: BlockId, q: QueueId| #[trigger] named(post, b, q) <==> (named(pre, b, q) && q.0 != client)
+    forall|b: BlockId, q: QueueId| #[trigger] named(post, b, q) <==> (named(pre, b, q) && survives_close(q, client))
 }
 
 /// What a step leaves as it was, or only lets grow.
@@ -6396,7 +6424,7 @@ proof fn lemma_fixed_kept(pre: Map<BlockId, Vec<QueueId>>, post: Map<BlockId, Ve
     ensures
         fixed_by(post, lessee, b),
 {
-    let q = choose|q: QueueId| #[trigger] names_has(pre, b, q) && q != lessee;
+    let q = choose|q: QueueId| #[trigger] names_has(pre, b, q) && fixes(q, lessee);
     assert(names_has(post, b, q));
 }
 
@@ -6591,8 +6619,8 @@ fn contains_queue(queues: &Vec<QueueId>, queue: QueueId) -> (yes: bool)
     false
 }
 
-/// Whether a queue pair other than `lessee` names block `b` in `names` ([`fixed_by`]): O(1) for
-/// the block, then the few queue pairs that name it.
+/// Whether a queue pair whose name fixes block `b` while `lessee` holds the lease names it in
+/// `names` ([`fixed_by`]): O(1) for the block, then the few queue pairs that name it.
 fn fixed_in(names: &DenseMap<BlockId, Vec<QueueId>>, lessee: QueueId, b: BlockId) -> (yes: bool)
     requires
         names.wf(),
@@ -6609,11 +6637,11 @@ fn fixed_in(names: &DenseMap<BlockId, Vec<QueueId>>, lessee: QueueId, b: BlockId
                     names.wf(),
                     names.dom_spec().contains(b),
                     *queues == names.map_view()[b],
-                    forall|j: int| 0 <= j < i ==> queues@[j] == lessee,
+                    forall|j: int| 0 <= j < i ==> !fixes(queues@[j], lessee),
                 decreases queues@.len() - i,
             {
                 let q = queues[i];
-                if q.0 != lessee.0 || q.1 != lessee.1 {
+                if q.0 != lessee.0 || q.1 != lessee.1 || (q.0 == UNSTATED.0 && q.1 == UNSTATED.1) {
                     proof {
                         assert(queues@[i as int] == q);
                         assert(queues@.contains(q));
@@ -6625,7 +6653,7 @@ fn fixed_in(names: &DenseMap<BlockId, Vec<QueueId>>, lessee: QueueId, b: BlockId
                 i = i + 1;
             }
             proof {
-                assert forall|q: QueueId| #[trigger] names_has(names.map_view(), b, q) implies q == lessee by {
+                assert forall|q: QueueId| #[trigger] names_has(names.map_view(), b, q) implies !fixes(q, lessee) by {
                     let j = choose|j: int| 0 <= j < queues@.len() && queues@[j] == q;
                 };
             }
@@ -6703,14 +6731,14 @@ fn name_block(names: &mut DenseMap<BlockId, Vec<QueueId>>, block: BlockId, queue
     }
 }
 
-/// The names of `names` but those of the queue pairs of `client`.
+/// The names of `names` but those of the queue pairs of `client` ([`survives_close`]).
 fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (kept: DenseMap<BlockId, Vec<QueueId>>)
     requires
         names.wf(),
     ensures
         kept.wf(),
         forall|b: BlockId, q: QueueId| #[trigger] names_has(kept.map_view(), b, q) <==> (names_has(names.map_view(), b, q)
-            && q.0 != client),
+            && survives_close(q, client)),
 {
     let mut kept: DenseMap<BlockId, Vec<QueueId>> = DenseMap::new();
     proof {
@@ -6727,10 +6755,10 @@ fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (
                 0 <= x < names.keys_spec().len() && 0 <= y < names.keys_spec().len() && x != y ==> names.keys_spec()[x]
                     != names.keys_spec()[y],
             forall|b: BlockId, q: QueueId| #[trigger] names_has(kept.map_view(), b, q) ==> names_has(names.map_view(), b, q)
-                && q.0 != client,
+                && (q.0 != client || q == UNSTATED),
             forall|j: int, q: QueueId|
                 #![trigger names.vals_spec()[j]@.contains(q)]
-                0 <= j < i && names.vals_spec()[j]@.contains(q) && q.0 != client ==> names_has(
+                0 <= j < i && names.vals_spec()[j]@.contains(q) && (q.0 != client || q == UNSTATED) ==> names_has(
                     kept.map_view(),
                     names.keys_spec()[j],
                     q,
@@ -6749,17 +6777,20 @@ fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (
         while k < queues.len()
             invariant
                 0 <= k <= queues@.len(),
-                forall|q: QueueId| left@.contains(q) <==> (exists|j: int| 0 <= j < k && queues@[j] == q) && q.0 != client,
+                forall|q: QueueId| left@.contains(q) <==> (exists|j: int| 0 <= j < k && queues@[j] == q) && (q.0 != client || q == UNSTATED),
             decreases queues@.len() - k,
         {
             let q = queues[k];
             let ghost before = left@;
-            if q.0 != client {
+            let keep = q.0 != client || (q.0 == UNSTATED.0 && q.1 == UNSTATED.1);
+            proof {
+                assert(keep == (q.0 != client || q == UNSTATED));
+            }
+            if keep {
                 left.push(q);
             }
             proof {
-                assert forall|x: QueueId| left@.contains(x) <==> (exists|j: int| 0 <= j < k + 1 && queues@[j] == x) && x.0
-                    != client by {
+                assert forall|x: QueueId| left@.contains(x) <==> (exists|j: int| 0 <= j < k + 1 && queues@[j] == x) && (x.0 != client || x == UNSTATED) by {
                     if left@.contains(x) && !before.contains(x) {
                         let j = choose|j: int| 0 <= j < left@.len() && left@[j] == x;
                         assert(j == before.len());
@@ -6769,7 +6800,7 @@ fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (
                         let j = choose|j: int| 0 <= j < before.len() && before[j] == x;
                         assert(left@[j] == x);
                     }
-                    if (exists|j: int| 0 <= j < k + 1 && queues@[j] == x) && x.0 != client {
+                    if (exists|j: int| 0 <= j < k + 1 && queues@[j] == x) && (x.0 != client || x == UNSTATED) {
                         let j = choose|j: int| 0 <= j < k + 1 && queues@[j] == x;
                         if j == k {
                             assert(left@[left@.len() - 1] == x);
@@ -6784,14 +6815,14 @@ fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (
             k = k + 1;
         }
         proof {
-            assert forall|q: QueueId| left@.contains(q) <==> (queues@.contains(q) && q.0 != client) by {
+            assert forall|q: QueueId| left@.contains(q) <==> (queues@.contains(q) && (q.0 != client || q == UNSTATED)) by {
                 if queues@.contains(q) {
                     let j = choose|j: int| 0 <= j < queues@.len() && queues@[j] == q;
                 }
             };
             assert(names.map_view()[b] == *queues);
             assert(names.map_view().dom().contains(b));
-            assert forall|q: QueueId| left@.contains(q) implies names_has(names.map_view(), b, q) && q.0 != client by {};
+            assert forall|q: QueueId| left@.contains(q) implies names_has(names.map_view(), b, q) && (q.0 != client || q == UNSTATED) by {};
         }
         if left.len() > 0 {
             let ghost before = kept.map_view();
@@ -6802,7 +6833,7 @@ fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (
                 assert(m == before.insert(b, m[b]));
                 assert(m[b]@ == listed);
                 assert forall|c: BlockId, q: QueueId| #[trigger] names_has(m, c, q) implies names_has(names.map_view(), c, q)
-                    && q.0 != client by {
+                    && (q.0 != client || q == UNSTATED) by {
                     if c != b {
                         assert(names_has(before, c, q));
                     }
@@ -6816,8 +6847,8 @@ fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (
             }
         } else {
             proof {
-                assert forall|q: QueueId| !(queues@.contains(q) && q.0 != client) by {
-                    if queues@.contains(q) && q.0 != client {
+                assert forall|q: QueueId| !(queues@.contains(q) && (q.0 != client || q == UNSTATED)) by {
+                    if queues@.contains(q) && (q.0 != client || q == UNSTATED) {
                         assert(left@.contains(q));
                     }
                 };
@@ -6826,7 +6857,7 @@ fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (
         i = i + 1;
     }
     proof {
-        assert forall|b: BlockId, q: QueueId| names_has(names.map_view(), b, q) && q.0 != client implies #[trigger] names_has(
+        assert forall|b: BlockId, q: QueueId| names_has(names.map_view(), b, q) && (q.0 != client || q == UNSTATED) implies #[trigger] names_has(
             kept.map_view(),
             b,
             q,
@@ -9386,6 +9417,31 @@ impl Arenas {
             lemma_records_same(pre, post, input);
             lemma_inv_kept(pre, post);
             lemma_fixity_emitted(s1, post, s1, pre, post, input);
+        }
+    }
+
+    /// States the fixity of every live page to the lessee's allocator, the fixed pages first and
+    /// then the movable ones, as a lease does; nothing else changes. A ledger restored from an
+    /// image whose writer stated no fixity to its allocator ([`super::image::format_13`]) states
+    /// it once, so that the allocator knows which of its places it may not move.
+    pub fn restate_fixity(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).view() == (ArenasView { outputs: final(self).view().outputs, ..old(self).view() }),
+            fixity_stated(old(self).view(), final(self).view(), old(self).view()),
+    {
+        let ghost pre = self.view();
+        let live = self.live_pages();
+        let (fixed_pages, movable) = self.fixity_of(&live);
+        self.state_fixity(fixed_pages, true, Ghost(pre));
+        let ghost s1 = self.view();
+        self.state_fixity(movable, false, Ghost(pre));
+        proof {
+            let post = self.view();
+            lemma_fixity_chain(pre, s1, post, pre);
+            lemma_inv_kept(pre, post);
         }
     }
 

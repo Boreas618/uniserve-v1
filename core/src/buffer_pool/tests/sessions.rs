@@ -963,6 +963,177 @@ fn a_step_answered_after_its_session_closed_leaves_no_page_held() {
     assert_eq!(fixture.allocate(1, 1, 1), [2]);
 }
 
+/// The image of format 13 a Storage Server of that format makes of the pool `image` states: every
+/// ledger with `unmovable` of format 13 in place of its names, the block of each of `fixed`'s
+/// places, in arena `UNITS`, unmovable.
+fn format_13_of(
+    image: crate::buffer_pool::image::PoolImage,
+    fixed: &[u64],
+) -> crate::buffer_pool::image::format_13::PoolImage {
+    use crate::buffer_pool::arena::Hold;
+    use crate::buffer_pool::image::format_13;
+
+    let ledgers = image
+        .ledgers
+        .into_iter()
+        .map(|ledger| {
+            let unmovable = ledger
+                .arenas
+                .iter()
+                .filter(|arena| arena.index == u32::from(UNITS))
+                .flat_map(|arena| arena.held.iter())
+                .filter_map(|held| match held.hold {
+                    Hold::Live(block) if fixed.contains(&held.offset) => Some(block),
+                    _ => None,
+                })
+                .collect();
+            format_13::ImageLedger {
+                owner: ledger.owner,
+                lessee: ledger.lessee,
+                unmovable,
+                arenas: ledger.arenas,
+                completed: ledger.completed,
+                writers: ledger.writers,
+                retirements: ledger.retirements,
+                flights: ledger.flights,
+                question: ledger.question,
+                pending: ledger.pending,
+                fresh: ledger.fresh,
+                next_id: ledger.next_id,
+                refusals: ledger.refusals,
+            }
+        })
+        .collect();
+    format_13::PoolImage {
+        classes: image.classes,
+        regions: image.regions,
+        spaces: image.spaces,
+        memories: image.memories,
+        quota: image.quota,
+        segments: image.segments,
+        blocks: image.blocks,
+        cache: image.cache,
+        owners: image.owners,
+        groups: image.groups,
+        copies: image.copies,
+        responses: image.responses,
+        sessions: image.sessions,
+        trial: image.trial,
+        numbers: image.numbers,
+        limits: image.limits,
+        now: image.now,
+        completions: image.completions,
+        started: image.started,
+        stopped: image.stopped,
+        holds: image.holds,
+        lends: image.lends,
+        imports: image.imports,
+        borrows: image.borrows,
+        ledgers,
+        placing: image.placing,
+        places: image.places,
+        next_set: image.next_set,
+    }
+}
+
+/// The lessee's allocator's answer to a `migrate` question of moves `moves`, as the ledger takes
+/// it: the pages it moves, by the queue pair whose workers carry each move, and the count of
+/// moves it refuses.
+fn migrated(fixture: &mut Fixture, moves: Vec<(Page, Location)>) -> (Vec<(QueueId, Page)>, u64) {
+    let Some(Output::Migrate(question)) = fixture.pool.next_asked() else {
+        panic!("a batch's end asks the lessee for its moves")
+    };
+    crate::machine::Machine::take(&mut fixture.pool, question.answer(moves));
+    let mut moved = Vec::new();
+    let mut refused = 0;
+    while let Some(output) = fixture.pool.next_asked() {
+        match output {
+            Output::Move(token) => moved.push((token.owner(), token.page())),
+            Output::Refused { count, .. } => refused += count,
+            other => panic!("{other:?}"),
+        }
+    }
+    (moved, refused)
+}
+
+/// A Storage Server whose pools' images are of format 13 passes itself on in place: a block its
+/// ledger stated unmovable, whichever queue pair named it, stays fixed for the ledger's life, and
+/// the lessee's allocator, which that build told no fixity, learns it as the pool resumes. A block
+/// another session pins after the resume is fixed while that session is open, and movable again
+/// once it closes.
+#[test]
+fn a_block_an_image_of_format_13_states_unmovable_stays_fixed_and_later_names_end_at_close() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    // Two steps, so that each block is a page set of its own.
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    assert_eq!(fixture.allocate(1, 1, 1), [2]);
+    assert_eq!(
+        fixture.commit(1, 1, 8, Vec::new()),
+        Some(Completion::Committed)
+    );
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let target = (2, 0);
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.submit(target, attach);
+
+    // The ledger of format 13 states the block of page 1 unmovable.
+    let image = format_13_of(fixture.pool.to_image().unwrap(), &[PAGE]);
+    let (pool, outstanding) = BufferPool::resume_format_13(image).unwrap();
+    assert!(outstanding.is_empty());
+    fixture.pool = pool;
+    assert!(
+        matches!(fixture.pool.next_asked(), Some(Output::Fixed { queue, pages, fixed: true }) if queue == QUEUE && pages == [page(1)])
+    );
+    assert!(
+        matches!(fixture.pool.next_asked(), Some(Output::Fixed { queue, pages, fixed: false }) if queue == QUEUE && pages == [page(2)])
+    );
+    assert!(fixture.pool.next_asked().is_none());
+
+    // The target pins the block of key 8, which is fixed while its session is open.
+    fixture.number += 1;
+    let pin = RequestId(fixture.number);
+    fixture.pool.take(
+        target,
+        pin,
+        Request::Pin {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            keys: vec![key(8)],
+        },
+    );
+    assert!(
+        matches!(fixture.pool.next_asked(), Some(Output::Fixed { queue, pages, fixed: true }) if queue == QUEUE && pages == [page(2)])
+    );
+    assert_eq!(
+        fixture.response(pin),
+        Some(Completion::Pinned {
+            blocks: vec![vec![page(2)]],
+            host: 0
+        })
+    );
+    fixture.pool.advance(SERVING, GroupId(0), 1);
+    let moves = vec![
+        (page(1), Location::Page(page(3))),
+        (page(2), Location::Page(page(4))),
+    ];
+    assert_eq!(migrated(&mut fixture, moves.clone()), (Vec::new(), 2));
+
+    // The target's session closes: the block it pinned is movable again, the unmovable one stays
+    // fixed.
+    fixture.pool.close(2);
+    assert!(
+        matches!(fixture.pool.next_asked(), Some(Output::Fixed { queue, pages, fixed: false }) if queue == QUEUE && pages == [page(2)])
+    );
+    assert!(fixture.pool.next_asked().is_none());
+    fixture.pool.advance(SERVING, GroupId(0), 2);
+    assert_eq!(migrated(&mut fixture, moves), (vec![(QUEUE, page(2))], 1));
+}
+
 /// A move the serving queue pair's allocator named before the lease passed is carried out by the
 /// serving workers, whose tables name the page: a pool resumed from its image (a Storage Server
 /// passing itself on) holds the move's token for them, not for the new lessee, and their end of

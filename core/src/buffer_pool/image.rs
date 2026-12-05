@@ -9,7 +9,9 @@
 //! are not a pool's, and the pool it restores holds the representation invariant
 //! [`BufferPool::inv`] and has the image's state ([`PoolImage::state`], [`BufferPool::state`]).
 //!
-//! An image is in the newest format of the build that wrote it ([`FORMATS`]).
+//! An image is in the newest format of the build that wrote it ([`FORMATS`]). This build writes
+//! format 14 and reads formats 13 and 14: an image of format 13 reads as one of format 14
+//! ([`format_13`]), so that a Storage Server of an earlier build passes itself on in place.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -43,7 +45,9 @@ use super::{
 };
 
 /// The formats of the images this build reads, of which it writes the newest.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::one(14);
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(13, 14);
+
+pub mod format_13;
 
 verus! {
 
