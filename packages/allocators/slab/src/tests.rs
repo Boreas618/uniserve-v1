@@ -723,3 +723,137 @@ fn a_move_not_carried_out_opens_its_run_again() {
     assert_eq!(fit(&mut slabs, &mut base, KV).0, vacant);
     assert_eq!(fit(&mut slabs, &mut base, CHECKPOINT), (0, 4));
 }
+
+/// An arena of four cells of KV pages, of which cells 0 to 3 keep 50, 10, 60 and 99 of their 99
+/// pages: 49 + 89 + 39 vacant slots fill one run, so a compaction can empty one cell, and the
+/// checkpoint size, which finds no free cell, is short of it. Returns every page placed, by
+/// cell, the ones given back included.
+fn kv_cells(slabs: &mut Slabs, base: &mut Base) -> Vec<Page> {
+    let pages = place(slabs, base, KV, 4 * 99);
+    let leaving: Vec<Page> = pages
+        .chunks(99)
+        .zip([50, 10, 60, 99])
+        .flat_map(|(cell, kept)| cell[kept..].to_vec())
+        .collect();
+    base.run(|| slabs.deallocate(&leaving));
+
+    pages
+}
+
+/// The sources of `moves`, each a move within the arena whose destination lies outside the cell
+/// `emptied` it empties.
+fn sources(moves: &[hlse::allocator::Move], emptied: u64) -> Vec<Page> {
+    moves
+        .iter()
+        .map(|planned| {
+            let Location::Page(to) = &planned.to else {
+                panic!("a move within the arena");
+            };
+            assert_ne!(to.offset / CELL, emptied, "a destination outside the cell");
+            planned.page
+        })
+        .collect()
+}
+
+/// The base refuses to move a fixed page, so no move the allocator chooses names one: a
+/// compaction for a size short of room passes over the emptiest run, cell 1, while it holds a
+/// fixed page, and empties cell 0, the next emptiest, which the room it counted still holds; a
+/// shortage's migration empties no window that holds the fixed page either.
+#[test]
+fn no_move_is_chosen_of_a_run_that_holds_a_fixed_page() {
+    let mut base = celled(4);
+    let mut slabs = Slabs::new(64);
+    let pages = kv_cells(&mut slabs, &mut base);
+    base.run(|| slabs.fix(&[pages[99]], true));
+
+    assert_eq!(fit(&mut slabs, &mut base, CHECKPOINT), (0, 4));
+    let moves = base.run(|| slabs.migrate(&[]));
+    assert_eq!(sources(&moves, 0), pages[..50]);
+
+    // The same arena, short of a checkpoint page now.
+    let mut base = celled(4);
+    let mut slabs = Slabs::new(64);
+    let pages = kv_cells(&mut slabs, &mut base);
+    base.run(|| slabs.fix(&[pages[99]], true));
+
+    let moves = base.run(|| slabs.migrate(&[demand(2, 1, CHECKPOINT, 64)]));
+    assert_eq!(sources(&moves, 0), pages[..50]);
+}
+
+/// While every run that a compaction could empty holds a fixed page, `room` counts no room a
+/// compaction makes, and the next `migrate` with nothing unplaced moves nothing. Once the base
+/// states a page movable again, its run counts as room again and the compaction empties it.
+#[test]
+fn a_fixed_page_counts_no_room_until_it_is_movable_again() {
+    let mut base = celled(4);
+    let mut slabs = Slabs::new(64);
+    let pages = kv_cells(&mut slabs, &mut base);
+    let one_in_each = [pages[0], pages[99], pages[2 * 99], pages[3 * 99]];
+    base.run(|| slabs.fix(&one_in_each, true));
+
+    assert_eq!(fit(&mut slabs, &mut base, CHECKPOINT), (0, 0));
+    assert!(base.run(|| slabs.migrate(&[])).is_empty());
+
+    base.run(|| slabs.fix(&[pages[99]], false));
+    assert_eq!(fit(&mut slabs, &mut base, CHECKPOINT), (0, 4));
+    let moves = base.run(|| slabs.migrate(&[]));
+    assert_eq!(sources(&moves, 1), pages[99..109]);
+}
+
+/// A fixed page the base gives up is fixed no longer: once cell 1's two fixed pages left, its
+/// run is a compaction's again, the emptiest, and the allocator counts and empties it as it
+/// does in the same arena whose pages were never fixed.
+#[test]
+fn a_fixed_page_given_up_leaves_its_run_movable() {
+    let mut base = celled(4);
+    let mut slabs = Slabs::new(64);
+    let pages = kv_cells(&mut slabs, &mut base);
+    base.run(|| slabs.fix(&pages[99..101], true));
+
+    let mut unfixed_base = celled(4);
+    let mut unfixed = Slabs::new(64);
+    assert_eq!(kv_cells(&mut unfixed, &mut unfixed_base), pages);
+
+    base.run(|| slabs.deallocate(&pages[99..101]));
+    unfixed_base.run(|| unfixed.deallocate(&pages[99..101]));
+    // The checkpoint size last: the sizes of the last `room` are those the next `migrate`
+    // compacts for.
+    for bytes in [KV, CHECKPOINT] {
+        assert_eq!(
+            fit(&mut slabs, &mut base, bytes),
+            fit(&mut unfixed, &mut unfixed_base, bytes)
+        );
+    }
+    let moves = base.run(|| slabs.migrate(&[]));
+    assert_eq!(sources(&moves, 1), pages[101..109]);
+}
+
+/// The sizes of one `room` call count each run a compaction may empty once: of the four KV
+/// runs, whose vacant slots fill two runs, three hold a fixed page, so one run can be emptied.
+/// The checkpoint size, asked first, is given it; the convolution size asked with it is given
+/// none, though asked alone it is given that run.
+#[test]
+fn the_sizes_of_one_room_call_count_each_movable_run_once() {
+    let mut base = celled(4);
+    let mut slabs = Slabs::new(64);
+    let pages = place(&mut slabs, &mut base, KV, 4 * 99);
+    let leaving: Vec<Page> = pages
+        .chunks(99)
+        .zip([10, 10, 10, 99])
+        .flat_map(|(cell, kept)| cell[kept..].to_vec())
+        .collect();
+    base.run(|| slabs.deallocate(&leaving));
+    base.run(|| slabs.fix(&[pages[0], pages[99], pages[2 * 99]], true));
+
+    let asked = |bytes, enough| Room {
+        arena: 0,
+        bytes,
+        align: 256,
+        enough,
+    };
+    let fits = base.run(|| slabs.room(&[asked(CHECKPOINT, 4), asked(CONV, 992)]));
+    assert_eq!((fits[0].now, fits[0].after_moves), (0, 4));
+    assert_eq!((fits[1].now, fits[1].after_moves), (0, 0));
+
+    assert_eq!(fit(&mut slabs, &mut base, CONV), (0, 992));
+}

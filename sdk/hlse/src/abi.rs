@@ -127,6 +127,8 @@ pub mod allocator {
     pub const MIGRATE: u32 = 2;
     /// [`crate::allocator::Allocator::room`].
     pub const ROOM: u32 = 3;
+    /// [`crate::allocator::Allocator::fix`].
+    pub const FIX: u32 = 4;
 }
 
 /// The function a registration names to dispatch the base's calls to its implementation in wasm32:

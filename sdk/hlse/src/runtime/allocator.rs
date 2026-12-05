@@ -189,6 +189,19 @@ pub trait Allocator {
         let _ = sizes;
         Vec::new()
     }
+
+    /// Pages the base refuses to move (`fixed`), or moves again (not `fixed`): pages whose blocks
+    /// another engine's tables name as well, such as every page live when the arena's lease
+    /// passed to this engine, a page another session pins, or one a step of an engine without
+    /// the lease placed. From the call that fixes a page until the call that releases it or the
+    /// `deallocate` that names it, `migrate` chooses no move of it, and `room` counts no place
+    /// that moving it would free; places fixed are stated before any call that follows them, so
+    /// an allocator that keeps to this never has a move refused for it. A new instance is told
+    /// every page fixed before it answers. The default ignores them, which leaves the base to
+    /// refuse the moves it chooses of fixed pages.
+    fn fix(&mut self, pages: &[Page], fixed: bool) {
+        let _ = (pages, fixed);
+    }
 }
 
 /// Every arena of the host, by its number.
@@ -258,6 +271,7 @@ mod tests {
     #[derive(Default)]
     struct Echo {
         deallocated: Vec<Page>,
+        fixed: Vec<(Page, bool)>,
     }
 
     impl Allocator for Echo {
@@ -284,6 +298,10 @@ mod tests {
                     to: Location::Tier("mooncake".to_owned()),
                 })
                 .collect()
+        }
+
+        fn fix(&mut self, pages: &[Page], fixed: bool) {
+            self.fixed.extend(pages.iter().map(|page| (*page, fixed)));
         }
     }
 
@@ -343,6 +361,15 @@ mod tests {
             abi::allocator::DEALLOCATE,
             abi::encode(&(vec![page],)).unwrap(),
         );
+        call(
+            abi::allocator::FIX,
+            abi::encode(&(vec![page], true)).unwrap(),
+        );
+        call(
+            abi::allocator::FIX,
+            abi::encode(&(vec![page], false)).unwrap(),
+        );
         assert_eq!(echo.deallocated, [page]);
+        assert_eq!(echo.fixed, [(page, true), (page, false)]);
     }
 }
