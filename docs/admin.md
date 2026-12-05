@@ -12,7 +12,7 @@ A deployment changes one way: `hlse serve <address>` run again while the package
 
 An error's body is `{"error": {"code": "...", "message": "..."}}`. `/admin` paths resolve only on the admin socket (the client listener answers them `404`); the admin socket also answers the client API's routes, `/v1/*` under `server_config.api_key`.
 
-`/admin/query` is served by the built-in query package (`packages/protocols/sql-query`) in a serving engine. While no engine of the deployment serves (as it comes up, between two epochs, and as it comes down) the daemon answers every request of the admin socket itself, at once: `503 Service Unavailable` with `Retry-After: 1` and an error naming the reason, then closes the connection. A client asks again after the `Retry-After` delay.
+`/admin/query` is served by the built-in query package (`packages/protocols/sql-query`) in a serving engine. While no engine of the deployment serves (as it comes up, while a lost engine is replaced, after a rollback could not start the previous epoch again, and as it comes down; an epoch update hands its replicas from one epoch's engines to the next with no such interval) the daemon answers every request of the admin socket itself, at once: `503 Service Unavailable` with `Retry-After: 1` and an error naming the reason, then closes the connection. A client asks again after the `Retry-After` delay.
 
 ## Packages
 
@@ -292,7 +292,7 @@ Computing with a slot's adapter is a kernel package's job, and this repository h
 
 `hlse serve ADDRESS` starts a node for the package's deployment, which it brings up at once and lives as long as. A node is the entry of the package's `hosts` that resolves to an address of its own; one no single entry resolves to (several nodes sharing a machine, an address translation) is started as `hlse serve ADDRESS --node ENTRY` ([Nodes](configuration.md#nodes)). The entry is the `host` label of the node's records.
 
-- **Client API.** While no engine serves (coming up, between two epochs, coming down) each request is answered at once with `503 Service Unavailable`, the error code `no_deployment` and `Retry-After: 1`, and the connection closes.
+- **Client API.** While no engine serves (coming up, while a lost engine is replaced, after a rollback could not start the previous epoch again, coming down; never across an epoch update's switch, whose holds move from one epoch's engine to the next directly) each request is answered at once with `503 Service Unavailable`, the error code `no_deployment` and `Retry-After: 1`, and the connection closes.
 - **Admin API.** It answers through the deployment's whole life ([Endpoints](#endpoints)); the deployment's life is its `node` events ([Status](#status)).
 - **Several nodes.** The leader is the first entry of `hosts`; it binds the join listener and serves once every node joined. A deployment started as one node binds it in the daemon's exec of the update that lists several `hosts`; an epoch's start on a node that has not joined waits up to 90 seconds and is then refused, naming the node. Other nodes run the deployment's processes under `admin_config.node_lease`.
 - **Moving the leader.** A package that lists another joined node first in `hosts` hands it the leadership and the API address without restarting its engines or Storage Server; the outgoing leader stops its processes and exits.
