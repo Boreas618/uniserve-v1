@@ -89,6 +89,7 @@ pub use memory::copy::{
 };
 pub use memory::lease::{Behind, Issued, Keeper, Lease, Lender, Memory, WeakLease, WriteLease};
 pub use memory::pool::{Budget, PoolKind, VirtualPool};
+pub use memory::private;
 pub use memory::vmm::{
     DualMapping, GuardHole, HandleType, PhysicalAllocation, Protection, SegmentKind,
     SegmentedMapping, ShareableHandle, created_bytes,

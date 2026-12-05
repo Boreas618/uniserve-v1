@@ -360,6 +360,10 @@ pub(crate) struct VirtualRange {
     /// handles are owned by this range; decremented in the reclaimer closure
     /// after `cuMemRelease` runs so [`created_bytes`] stays aligned with NVML.
     created_bytes: usize,
+    /// Pre-booked private-ledger reservations owned by this range; dropped in the
+    /// reclaimer closure immediately after `cuMemRelease` completes so `Item::Private`
+    /// lowers only once physical HBM has returned to the driver.
+    private_reservations: Vec<crate::private::PrivateReservation>,
 }
 
 impl VirtualRange {
@@ -372,6 +376,7 @@ impl VirtualRange {
             mapped: Vec::new(),
             handles: Vec::new(),
             created_bytes: 0,
+            private_reservations: Vec::new(),
         }
     }
 
@@ -414,6 +419,15 @@ impl VirtualRange {
     /// this range releases its handles (does not increment [`CREATED`]).
     pub(crate) fn track_created(&mut self, bytes: usize) {
         self.created_bytes = self.created_bytes.saturating_add(bytes);
+    }
+
+    /// Attaches a private-ledger reservation to be dropped on the reclaimer thread immediately
+    /// after this range's `cuMemRelease` calls complete.
+    pub(crate) fn defer_private_reservation(
+        &mut self,
+        reservation: crate::private::PrivateReservation,
+    ) {
+        self.private_reservations.push(reservation);
     }
 
     pub(crate) fn reserve(&mut self, bytes: usize, alignment: usize) -> Result<()> {
@@ -608,14 +622,20 @@ impl Drop for VirtualRange {
         let mapped = std::mem::take(&mut self.mapped);
         let handles = std::mem::take(&mut self.handles);
         let created_bytes = std::mem::take(&mut self.created_bytes);
-        if (address == 0 && handles.is_empty() && created_bytes == 0) || reclaim::discarding() {
+        let private_reservations = std::mem::take(&mut self.private_reservations);
+        if (address == 0
+            && handles.is_empty()
+            && created_bytes == 0
+            && private_reservations.is_empty())
+            || reclaim::discarding()
+        {
             return;
         }
         reclaim::defer(move || {
             if reclaim::discarding() {
                 return Ok(());
             }
-            in_context(context.raw(), |driver| {
+            let result = in_context(context.raw(), |driver| {
                 // Every step runs even after a failure so that as much as
                 // possible is released; the first failure is reported. Stop
                 // immediately if the process began context reset for exit.
@@ -650,7 +670,9 @@ impl Drop for VirtualRange {
                     count_created(device, created_bytes, false);
                 }
                 result
-            })
+            });
+            drop(private_reservations);
+            result
         });
     }
 }
@@ -687,6 +709,9 @@ pub struct SegmentedMapping {
     /// Each segment's creating handle while this mapping created it and
     /// keeps it mapped, with the fabric handle it exports when it has one.
     created: Vec<Option<Arc<PhysicalAllocation>>>,
+    /// Pre-booked private-ledger reservation for each locally created segment (`create` /
+    /// `create_within`), dropped only after `cuMemRelease` completes.
+    private_reservations: Vec<Option<crate::private::PrivateReservation>>,
     // Declared last so that the fields above stay valid until teardown.
     range: VirtualRange,
 }
@@ -955,6 +980,7 @@ impl SegmentedMapping {
             access: devices,
             protection: Protection::ReadWrite,
             created: segments.iter().map(|_| None).collect(),
+            private_reservations: segments.iter().map(|_| None).collect(),
             reserved: lengths.to_vec(),
             segments,
             range,
@@ -1002,10 +1028,20 @@ impl SegmentedMapping {
     /// Fails when the segment is mapped already or the driver refuses.
     pub fn create(&mut self, index: usize) -> Result<OwnedFd> {
         let (_, bytes) = self.unmapped(index)?;
-        // A failed import drops `created`, which releases the storage.
+        // Pre-book exact physical bytes in `Item::Private` before `cuMemCreate`.
+        // `PhysicalAllocation::create` already accounts these pages in `created_bytes`, so use
+        // `NvmlPresence::Excluded` to avoid subtracting them twice from NVML.
+        let reservation = crate::private::reserve(
+            self.device,
+            bytes as u64,
+            crate::private::NvmlPresence::Excluded,
+        )?;
+        let _window = crate::private::lock_device_window(self.device);
+        // A failed import drops `created` and `reservation`, releasing both storage and budget.
         let (created, descriptor) = PhysicalAllocation::create(self.device, bytes)?;
         self.import(index, &descriptor)?;
         self.created[index] = Some(Arc::new(created));
+        self.private_reservations[index] = Some(reservation);
         Ok(descriptor)
     }
 
@@ -1266,11 +1302,12 @@ impl SegmentedMapping {
             // Unmapped, the segment holds its reserved length again.
             *bytes = self.reserved[index];
             let created = self.created[index].take();
-            to_release.push((address, mapped, handle, created));
+            let reservation = self.private_reservations[index].take();
+            to_release.push((address, mapped, handle, created, reservation));
         }
 
         let mut result = Ok(());
-        for (address, bytes, handle, created) in to_release {
+        for (address, bytes, handle, created, reservation) in to_release {
             // SAFETY: the segment was mapped by this mapping.
             let unmapped =
                 driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap");
@@ -1304,6 +1341,9 @@ impl SegmentedMapping {
                     drop(unique);
                 }
             }
+            // Drop reservation after `cuMemRelease` completes so `Item::Private` lowers after HBM
+            // returns to the driver.
+            drop(reservation);
         }
         result
     }
@@ -1439,6 +1479,9 @@ impl Drop for SegmentedMapping {
                 if created_bytes > 0 {
                     self.range.track_created(created_bytes);
                 }
+            }
+            if let Some(reservation) = self.private_reservations[index].take() {
+                self.range.defer_private_reservation(reservation);
             }
         }
     }
@@ -1663,6 +1706,9 @@ struct DualSegment {
     kind: SegmentKind,
     kernel_protection: Protection,
     backing: Option<SegmentBacking>,
+    /// Pre-booked private-ledger reservation for locally created segments (`create_segment_local`,
+    /// `create_segment_within`), dropped only after `cuMemRelease` completes.
+    reservation: Option<crate::private::PrivateReservation>,
 }
 
 /// Pure span resolver translating `[kernel_offset, kernel_offset + bytes)` into an `rw_range`
@@ -1858,6 +1904,7 @@ impl DualMapping {
                     SegmentKind::DualReadOnly | SegmentKind::Guard => Protection::ReadOnly,
                 },
                 backing: None,
+                reservation: None,
             })
             .collect();
 
@@ -2062,10 +2109,19 @@ impl DualMapping {
     /// Consumes no POSIX file descriptor.
     pub fn create_segment_local(&mut self, index: usize) -> Result<()> {
         let bytes = self.require_unmapped_mappable(index)?;
+        let reservation = crate::private::reserve(
+            self.device,
+            bytes as u64,
+            crate::private::NvmlPresence::Counted,
+        )?;
+        let _window = crate::private::lock_device_window(self.device);
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
         let handle = create_local_allocation(self.device, bytes)?;
-        self.map_segment(index, bytes, SegmentBacking::Owned(Arc::new(handle)))
+        reservation.mark_nvml_live();
+        self.map_segment(index, bytes, SegmentBacking::Owned(Arc::new(handle)))?;
+        self.segments[index].reservation = Some(reservation);
+        Ok(())
     }
 
     /// Creates `bytes` of process-local physical storage at the start of segment `index` (leaving
@@ -2079,10 +2135,19 @@ impl DualMapping {
                  the {granularity}-byte granularity"
             )));
         }
+        let reservation = crate::private::reserve(
+            self.device,
+            bytes as u64,
+            crate::private::NvmlPresence::Counted,
+        )?;
+        let _window = crate::private::lock_device_window(self.device);
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
         let handle = create_local_allocation(self.device, bytes)?;
-        self.map_segment(index, bytes, SegmentBacking::Owned(Arc::new(handle)))
+        reservation.mark_nvml_live();
+        self.map_segment(index, bytes, SegmentBacking::Owned(Arc::new(handle)))?;
+        self.segments[index].reservation = Some(reservation);
+        Ok(())
     }
 
     /// Imports an existing physical allocation from `descriptor` into segment `index` using a
@@ -2272,11 +2337,12 @@ impl DualMapping {
                 .and_then(|off| self.rw_address.map(|base| base + off as u64));
             let mapped = seg.mapped;
             seg.mapped = seg.reserved;
-            to_release.push((kernel_addr, rw_addr, mapped, backing));
+            let reservation = seg.reservation.take();
+            to_release.push((kernel_addr, rw_addr, mapped, backing, reservation));
         }
 
         let mut result = Ok(());
-        for (kernel_addr, rw_addr, bytes, backing) in to_release {
+        for (kernel_addr, rw_addr, bytes, backing, reservation) in to_release {
             if let Some(rw_addr) = rw_addr {
                 // SAFETY: `rw_addr` was mapped by this mapping for `bytes`.
                 let unmapped_rw =
@@ -2325,6 +2391,9 @@ impl DualMapping {
                     }
                 }
             }
+            // Drop reservation after `cuMemRelease` so `Item::Private` and `nvml_counted_bytes`
+            // lower only after physical HBM returns to the driver.
+            drop(reservation);
         }
         result
     }
@@ -2356,19 +2425,20 @@ impl DualMapping {
         let _guard = context.enter()?;
         let driver = driver()?;
 
-        let (kernel_addr, rw_addr, bytes, backing) = {
+        let (kernel_addr, rw_addr, bytes, backing, reservation) = {
             let src = &mut self.segments[from];
             let backing = src
                 .backing
                 .take()
                 .ok_or_else(|| Error::invalid(format!("segment {from} is not mapped")))?;
+            let reservation = src.reservation.take();
             let kernel_addr = self.kernel_address + src.kernel_offset as u64;
             let rw_addr = src
                 .rw_offset
                 .and_then(|off| self.rw_address.map(|base| base + off as u64));
             let mapped = src.mapped;
             src.mapped = src.reserved;
-            (kernel_addr, rw_addr, mapped, backing)
+            (kernel_addr, rw_addr, mapped, backing, reservation)
         };
 
         if let Some(rw_addr) = rw_addr {
@@ -2385,7 +2455,9 @@ impl DualMapping {
         crate::trace::release(crate::trace::Range::Address(kernel_addr));
         crate::trace::unmap(crate::trace::Range::Address(kernel_addr));
 
-        self.map_segment(to, bytes, backing)
+        self.map_segment(to, bytes, backing)?;
+        self.segments[to].reservation = reservation;
+        Ok(())
     }
 
     /// Changes the kernel-facing access protection of a mapped [`SegmentKind::ReadWrite`] segment
@@ -2715,6 +2787,9 @@ impl Drop for DualMapping {
                     }
                 }
             }
+            if let Some(reservation) = seg.reservation.take() {
+                self.kernel_range.defer_private_reservation(reservation);
+            }
         }
     }
 }
@@ -2869,6 +2944,7 @@ mod tests {
                 kind: p.kind,
                 kernel_protection: Protection::ReadOnly,
                 backing: (p.kind != SegmentKind::Guard).then(fake_mapped).flatten(),
+                reservation: None,
             })
             .collect();
 

@@ -109,6 +109,11 @@ struct hlse_exchange_lifecycle {
   int64_t capacity;
   /// Leading ranks that hold no experts; zero when every rank holds some.
   int64_t attention_ranks;
+  /// Ledger-backed private device storage carved from `platform::private` for transport buffers
+  /// (used by DeepEP so it issues zero off-ledger `cudaMalloc` calls; null when unused).
+  void *private_storage;
+  /// Byte length of `private_storage` (zero when unused).
+  int64_t private_bytes;
   /// The entry's message on a nonzero return.
   char error[HLSE_MESSAGE];
 };
@@ -163,7 +168,7 @@ static_assert(offsetof(HlseGroup, device) == 32, "the operator crate's layout of
 static_assert(offsetof(HlseGroup, all_gather) == 40, "the operator crate's layout of HlseGroup");
 static_assert(offsetof(HlseGroup, barrier) == 48, "the operator crate's layout of HlseGroup");
 static_assert(offsetof(HlseGroup, error) == 56, "the operator crate's layout of HlseGroup");
-static_assert(sizeof(hlse_exchange_lifecycle) == 608, "the operator crate's layout of hlse_exchange_lifecycle");
+static_assert(sizeof(hlse_exchange_lifecycle) == 624, "the operator crate's layout of hlse_exchange_lifecycle");
 static_assert(offsetof(hlse_exchange_lifecycle, transport) == 0, "the operator crate's layout of hlse_exchange_lifecycle");
 static_assert(offsetof(hlse_exchange_lifecycle, group) == 8, "the operator crate's layout of hlse_exchange_lifecycle");
 static_assert(offsetof(hlse_exchange_lifecycle, ranks) == 16, "the operator crate's layout of hlse_exchange_lifecycle");
@@ -176,7 +181,9 @@ static_assert(offsetof(hlse_exchange_lifecycle, dtype) == 64, "the operator crat
 static_assert(offsetof(hlse_exchange_lifecycle, device) == 72, "the operator crate's layout of hlse_exchange_lifecycle");
 static_assert(offsetof(hlse_exchange_lifecycle, capacity) == 80, "the operator crate's layout of hlse_exchange_lifecycle");
 static_assert(offsetof(hlse_exchange_lifecycle, attention_ranks) == 88, "the operator crate's layout of hlse_exchange_lifecycle");
-static_assert(offsetof(hlse_exchange_lifecycle, error) == 96, "the operator crate's layout of hlse_exchange_lifecycle");
+static_assert(offsetof(hlse_exchange_lifecycle, private_storage) == 96, "the operator crate's layout of hlse_exchange_lifecycle");
+static_assert(offsetof(hlse_exchange_lifecycle, private_bytes) == 104, "the operator crate's layout of hlse_exchange_lifecycle");
+static_assert(offsetof(hlse_exchange_lifecycle, error) == 112, "the operator crate's layout of hlse_exchange_lifecycle");
 static_assert(sizeof(hlse_exchange_info) == 616, "the operator crate's layout of hlse_exchange_info");
 static_assert(offsetof(hlse_exchange_info, transport) == 0, "the operator crate's layout of hlse_exchange_info");
 static_assert(offsetof(hlse_exchange_info, states) == 8, "the operator crate's layout of hlse_exchange_info");

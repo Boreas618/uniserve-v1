@@ -361,6 +361,8 @@ fn lifecycle(transport: &Transport, shape: &TransportShape, group: *const HostGr
         device: i64::from(shape.device),
         capacity: 0,
         attention_ranks: i64::from(shape.attention_ranks),
+        private_storage: std::ptr::null_mut(),
+        private_bytes: 0,
         error: [0; MESSAGE],
     }
 }
