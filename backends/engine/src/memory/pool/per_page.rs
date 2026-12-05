@@ -1076,21 +1076,20 @@ impl PerPage {
         }
 
         let granularity = DualMapping::granularity(taken.device)?;
-        let strategy = select_per_page_strategy(
-            0,
-            indices,
-            appended.align,
-            positions,
-            granularity,
-            caps,
-        );
+        let strategy =
+            select_per_page_strategy(0, indices, appended.align, positions, granularity, caps);
         let scaled_parts: Vec<bool> = appended.parts.iter().map(|part| part.scaled()).collect();
 
         // The fills span each storage's `indices` entries; the caller drains the stream before a
-        // reader addresses them, and each fill holds its storage until then.
-        let written = Storage::linear(taken.device, indices.max(1))?;
-        let flags = written.lease().slice(0, indices as u64)?;
-        drop(platform::fill_u8(&flags, 0, taken.stream)?);
+        // reader addresses them, and each fill holds its storage until then. State an earlier
+        // epoch of the region created keeps its pages' flags and scales.
+        let (written, created) = taken.owner.exclusive(&[probe])?.pop().ok_or_else(|| {
+            Error::Invariant("a class's written flags' storage is missing".into())
+        })?;
+        if created {
+            let flags = written.lease().slice(0, indices as u64)?;
+            drop(platform::fill_u8(&flags, 0, taken.stream)?);
+        }
 
         let mut scales = Vec::with_capacity(appended.parts.len());
         let mut scale_keys = Vec::with_capacity(appended.parts.len());
@@ -1217,7 +1216,9 @@ impl PerPage {
                             .map(|storage| {
                                 let entries = storage.lease().slice(0, 4 * *indices as u64)?;
                                 // SAFETY: `entries` spans `indices` F32 entries owned by `storage`.
-                                Ok(unsafe { ops::external(&entries, &[*indices], DType::F32, &dev) }?)
+                                Ok(unsafe {
+                                    ops::external(&entries, &[*indices], DType::F32, &dev)
+                                }?)
                             })
                             .transpose()
                     })
