@@ -2002,3 +2002,73 @@ fn attach_host_refuses_to_overwrite_existing_steady_state_host_tier() {
         "unexpected error: {err}"
     );
 }
+
+/// A context class naming two device regions (`[arena_rw, arena_ro]`) opens both arenas inside one
+/// scheduler ledger, exposes `arena_rw` via `region()` and `arena_ro` via `immutable_region()`,
+/// and allows `Lease` and `Resize` on both regions independently without rewriting allocators.
+#[test]
+fn dual_arena_context_class_opens_both_regions_in_one_ledger_and_resizes_independently() {
+    let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    let mut ro = layout.regions[0].clone();
+    ro.name = "kv-ro".into();
+    ro.space = "kv-ro".into();
+    ro.reserved = 0;
+    ro.units = 5;
+    ro.limit = 5;
+    let ro_idx = layout.regions.len() as u8;
+    layout.regions.push(ro);
+    layout.groups[0].regions[0].push(ro_idx);
+
+    let mut pool = BufferPool::new((1000, 1000));
+    let opened = pool
+        .admit(SERVING, &layout)
+        .expect("dual-arena context class admits cleanly");
+    assert_eq!(opened.len(), layout.regions.len());
+    let rw_num = opened[0].0;
+    let ro_num = opened[usize::from(ro_idx)].0;
+    assert_eq!(pool.region(SERVING, GroupId(0), 0), Ok(rw_num));
+    assert_eq!(pool.immutable_region(SERVING, GroupId(0), 0), Some(ro_num));
+
+    // Both arenas belong to the same ledger and accept independent Resize bounds (e.g. dynamic
+    // 2 MiB physical segment migration between arena_ro and arena_rw).
+    let q = (SERVING, 0);
+    pool.take(
+        q,
+        RequestId(1),
+        Request::Lease {
+            arena: u32::from(rw_num),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, RequestId(1), Completion::Done))
+    );
+
+    let ro_bytes = 3 * PAGE;
+    pool.take(
+        q,
+        RequestId(2),
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: ro_bytes,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, RequestId(2), Completion::Resized { bytes: ro_bytes }))
+    );
+
+    let rw_bytes = 2 * PAGE;
+    pool.take(
+        q,
+        RequestId(3),
+        Request::Resize {
+            arena: u32::from(rw_num),
+            bytes: rw_bytes,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, RequestId(3), Completion::Resized { bytes: rw_bytes }))
+    );
+}

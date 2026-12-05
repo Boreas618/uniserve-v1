@@ -2437,7 +2437,10 @@ impl BufferPool {
                         0 <= c,
                     decreases classes@.len() - c,
                 {
-                    if classes[c].context.is_some() && group.regions[c].len() == 1 && group.regions[c][0] == region {
+                    if classes[c].context.is_some()
+                        && (group.regions[c].len() == 1 || group.regions[c].len() == 2)
+                        && super::util::contains_u8(group.regions[c].as_slice(), region)
+                    {
                         return true;
                     }
                     c = c + 1;
