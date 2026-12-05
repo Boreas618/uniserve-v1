@@ -63,9 +63,23 @@ fn an_epoch_update_moves_a_deployment_to_another_host_and_retires_the_old_host()
         retired,
         vec![
             (HOST.to_owned(), Vec::new()),
-            (OTHER.to_owned(), scopes(0..2)),
+            (OTHER.to_owned(), target_scopes(0..2)),
         ]
     );
+}
+
+/// The storage scopes a target engine claims on a host holding `ranks` of `model`: each rank's
+/// model scope followed by the host's shadow baseline scope at its first rank.
+fn target_scopes(ranks: std::ops::Range<u32>) -> Vec<process::Scope> {
+    let first = ranks.start;
+    let mut claimed = scopes(ranks);
+    if !claimed.is_empty() {
+        claimed.push(process::Scope {
+            group: proto::SHADOW_BASELINE_GROUP.to_owned(),
+            rank: first,
+        });
+    }
+    claimed
 }
 
 /// The epoch form covers every node of both epochs: a target whose world
@@ -166,8 +180,8 @@ fn an_epoch_update_covers_every_node_of_both_epochs() {
     assert_eq!(
         retired,
         [
-            (HOST.to_owned(), scopes(0..2)),
-            (OTHER.to_owned(), scopes(2..4))
+            (HOST.to_owned(), target_scopes(0..2)),
+            (OTHER.to_owned(), target_scopes(2..4))
         ]
     );
 }
