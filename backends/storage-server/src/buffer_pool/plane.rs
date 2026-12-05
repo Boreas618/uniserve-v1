@@ -25,8 +25,9 @@ use serde_json::{Value, json};
 use storage::runtime::{Medium, Request};
 
 use super::BufferPool;
-use super::replay::{SessionNames, apply, frames, stated_input};
-use super::trace::{CLOCK, HOLDINGS, Input};
+use super::log::{Held, apply};
+use super::replay::{SessionNames, stated_input};
+use super::trace::{CLOCK, HOLDINGS, Input, frames};
 
 /// A block's name: its runs.
 /// Projects `pool`'s snapshot into the JSON entries the data-plane model compares.
@@ -186,7 +187,7 @@ fn real_time(clock: Option<(u64, u64)>, now: u64) -> Option<u64> {
 pub fn observe(inputs: &Path, out: &mut dyn Write) -> Result<u64, String> {
     let bytes = std::fs::read(inputs).map_err(|error| format!("{}: {error}", inputs.display()))?;
     let mut pool = BufferPool::new((0, 0));
-    let mut held = super::replay::Held::default();
+    let mut held = Held::default();
     let mut names = SessionNames::default();
     let mut before: BTreeMap<&'static str, BTreeMap<String, String>> = BTreeMap::new();
     // The real-time clock the last clock record states, against the pool's clock it states.

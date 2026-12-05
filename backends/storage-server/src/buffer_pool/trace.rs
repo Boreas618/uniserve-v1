@@ -23,12 +23,14 @@
 //! and the body: little-endian fields, a request or a completion as the
 //! record of [`storage::runtime`] it arrived or left as, and an `Open` and a
 //! pool's image in MessagePack. The replay reads it back (`super::replay`, with
-//! the crate's `verification` feature).
+//! the crate's `verification` feature); an exec's successor reads the same records from the
+//! pool's log (`super::log`).
 
 #[cfg(feature = "verification")]
 use std::fs::{File, OpenOptions};
 #[cfg(feature = "verification")]
-use std::io::{self, BufWriter, Write};
+use std::io::BufWriter;
+use std::io::{self, Write};
 #[cfg(feature = "verification")]
 use std::path::{Path, PathBuf};
 #[cfg(feature = "verification")]
@@ -47,45 +49,27 @@ use super::{ClientId, QueueId};
 pub(super) type Task = (QueueId, RequestId);
 
 // The kinds of the records of a trace's inputs.
-#[cfg(feature = "verification")]
 pub(super) const IMAGE: u8 = 0;
-#[cfg(feature = "verification")]
 pub(super) const CLOSE: u8 = 2;
-#[cfg(feature = "verification")]
 pub(super) const REQUEST: u8 = 3;
-#[cfg(feature = "verification")]
 pub(super) const COMPLETED: u8 = 4;
-#[cfg(feature = "verification")]
 pub(super) const TICK: u8 = 5;
-#[cfg(feature = "verification")]
 pub(super) const START: u8 = 6;
-#[cfg(feature = "verification")]
 pub(super) const DONE: u8 = 7;
-#[cfg(feature = "verification")]
 pub(super) const ENDED: u8 = 8;
-#[cfg(feature = "verification")]
 pub(super) const PUBLISH: u8 = 10;
-#[cfg(feature = "verification")]
 pub(super) const ROLL_BACK: u8 = 11;
-#[cfg(feature = "verification")]
 pub(super) const HOLD: u8 = 12;
-#[cfg(feature = "verification")]
 pub(super) const RELEASE_HOLDS: u8 = 13;
 /// The kind of the records of the completions beside the inputs.
 #[cfg(feature = "verification")]
 pub(super) const COMPLETION: u8 = 16;
-#[cfg(feature = "verification")]
 pub(super) const BORROW: u8 = 18;
-#[cfg(feature = "verification")]
 pub(super) const GIVE_BACK: u8 = 19;
-#[cfg(feature = "verification")]
 pub(super) const RELEASE_BORROWS: u8 = 20;
 // An `Open`, a grant and a withdrawal with the pool's response.
-#[cfg(feature = "verification")]
 pub(super) const OPEN: u8 = 21;
-#[cfg(feature = "verification")]
 pub(super) const GRANT: u8 = 22;
-#[cfg(feature = "verification")]
 pub(super) const WITHDRAW: u8 = 23;
 /// The kind of the records that state the host's real-time clock beside the pool's monotonic
 /// one: no input, but what places a trace's inputs on one time line with other hosts' traces and
@@ -97,25 +81,14 @@ pub(super) const CLOCK: u8 = 24;
 /// plane's model reads it as the node's report of the state its pool is in there.
 #[cfg(feature = "verification")]
 pub(super) const HOLDINGS: u8 = 25;
-#[cfg(feature = "verification")]
 pub(super) const LOST: u8 = 26;
 /// The kind of the records of a peer's connection that closed, whose borrows the pool holds
 /// for their revocation from then on, and of the answer to one of those revocations.
-#[cfg(feature = "verification")]
 pub(super) const BORROWER_GONE: u8 = 27;
-#[cfg(feature = "verification")]
 pub(super) const REVOKED: u8 = 28;
-#[cfg(feature = "verification")]
 pub(super) const RETIRE_REGION: u8 = 29;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
-#[cfg_attr(
-    not(feature = "verification"),
-    allow(
-        dead_code,
-        reason = "only encoded when the verification feature is enabled"
-    )
-)]
 pub(crate) enum Input {
     /// The pool the trace goes on from, as its image.
     Image(Vec<u8>),
@@ -140,9 +113,7 @@ pub(crate) enum Input {
     Publish(u64),
     RollBack(u64),
     /// A move of the KV program, by its holder number, holds host copies, or lets go of them.
-    #[allow(dead_code, reason = "decoded by buffer pool trace replay and tests")]
     Hold(u64, Vec<Key>),
-    #[allow(dead_code, reason = "decoded by buffer pool trace replay and tests")]
     ReleaseHolds(u64),
     /// A run of consecutive segments of a region, by the region's name,
     /// granted from its first unit with each segment's units, or a segment
@@ -173,172 +144,330 @@ pub fn node_directory(directory: &std::path::Path, node: &str) -> std::path::Pat
     directory.join(node)
 }
 
+impl Input {
+    /// The kind and the body of the input's record.
+    pub(super) fn encode(&self) -> io::Result<(u8, Vec<u8>)> {
+        let mut body = Vec::new();
+        let kind = match self {
+            Self::Image(image) => {
+                body.extend_from_slice(image);
+                IMAGE
+            }
+            Self::Open(client, open, response) => {
+                body.extend_from_slice(&client.to_le_bytes());
+                responded(&mut body, response)?;
+                body.extend(rmp_serde::to_vec(open).map_err(io::Error::other)?);
+                OPEN
+            }
+            Self::Close(client) => {
+                body.extend_from_slice(&client.to_le_bytes());
+                CLOSE
+            }
+            Self::Request(queue, record) => {
+                queued(&mut body, *queue);
+                body.extend_from_slice(record);
+                REQUEST
+            }
+            Self::Completed(client, group, value) => {
+                body.extend_from_slice(&client.to_le_bytes());
+                body.push(group.0);
+                body.extend_from_slice(&value.to_le_bytes());
+                COMPLETED
+            }
+            Self::Tick(now) => {
+                body.extend_from_slice(&now.to_le_bytes());
+                TICK
+            }
+            Self::Start(task) => {
+                tasked(&mut body, *task);
+                START
+            }
+            Self::Done(task, tokens) => {
+                tasked(&mut body, *task);
+                body.extend_from_slice(&tokens.to_le_bytes());
+                DONE
+            }
+            Self::Ended(task, ok) => {
+                tasked(&mut body, *task);
+                body.push(u8::from(*ok));
+                ENDED
+            }
+            Self::Lost(task) => {
+                tasked(&mut body, *task);
+                LOST
+            }
+            Self::Publish(epoch) | Self::RollBack(epoch) => {
+                body.extend_from_slice(&epoch.to_le_bytes());
+                if matches!(self, Self::Publish(_)) {
+                    PUBLISH
+                } else {
+                    ROLL_BACK
+                }
+            }
+            Self::Hold(holder, keys) => {
+                body.extend_from_slice(&holder.to_le_bytes());
+                keys.iter().for_each(|key| body.extend_from_slice(&key.0));
+                HOLD
+            }
+            Self::ReleaseHolds(holder) => {
+                body.extend_from_slice(&holder.to_le_bytes());
+                RELEASE_HOLDS
+            }
+            // The first unit, the run's length as a `u32`, each segment with its units.
+            Self::Grant(region, first, run, response) => {
+                let length = u32::try_from(run.len()).map_err(io::Error::other)?;
+                body.extend_from_slice(&first.to_le_bytes());
+                body.extend_from_slice(&length.to_le_bytes());
+                for &(segment, units) in run {
+                    segmented(&mut body, segment);
+                    body.extend_from_slice(&units.to_le_bytes());
+                }
+                responded(&mut body, response)?;
+                body.extend_from_slice(region.as_bytes());
+                GRANT
+            }
+            Self::Withdraw(region, segment, response) => {
+                segmented(&mut body, *segment);
+                responded(&mut body, response)?;
+                body.extend_from_slice(region.as_bytes());
+                WITHDRAW
+            }
+            Self::Borrow(peer, client, owner) => {
+                body.extend_from_slice(&peer.to_le_bytes());
+                body.extend_from_slice(&client.to_le_bytes());
+                body.extend_from_slice(&owner.0.to_le_bytes());
+                BORROW
+            }
+            Self::GiveBack(client, owner) => {
+                body.extend_from_slice(&client.to_le_bytes());
+                body.extend_from_slice(&owner.0.to_le_bytes());
+                GIVE_BACK
+            }
+            Self::ReleaseBorrows(peer, (client, owner)) => {
+                body.extend_from_slice(&peer.to_le_bytes());
+                body.extend_from_slice(&client.to_le_bytes());
+                body.extend_from_slice(&owner.0.to_le_bytes());
+                RELEASE_BORROWS
+            }
+            Self::BorrowerGone(peer) => {
+                body.extend_from_slice(&peer.to_le_bytes());
+                BORROWER_GONE
+            }
+            Self::Revoked(peer, (client, owner)) => {
+                body.extend_from_slice(&peer.to_le_bytes());
+                body.extend_from_slice(&client.to_le_bytes());
+                body.extend_from_slice(&owner.0.to_le_bytes());
+                REVOKED
+            }
+            Self::RetireRegion(region) => {
+                body.extend_from_slice(region.as_bytes());
+                RETIRE_REGION
+            }
+        };
+        Ok((kind, body))
+    }
+}
+
+fn queued(body: &mut Vec<u8>, queue: QueueId) {
+    body.extend_from_slice(&queue.0.to_le_bytes());
+    body.extend_from_slice(&queue.1.to_le_bytes());
+}
+
+fn tasked(body: &mut Vec<u8>, task: Task) {
+    queued(body, task.0);
+    body.extend_from_slice(&task.1.0.to_le_bytes());
+}
+
+/// The pool's response to an input: a byte, 0 when it admitted it, else 1
+/// followed by the refusal's length as a little-endian `u32` and its UTF-8 text.
+fn responded(body: &mut Vec<u8>, response: &Result<(), String>) -> io::Result<()> {
+    match response {
+        Ok(()) => body.push(0),
+        Err(refusal) => {
+            let length = u32::try_from(refusal.len()).map_err(io::Error::other)?;
+            body.push(1);
+            body.extend_from_slice(&length.to_le_bytes());
+            body.extend_from_slice(refusal.as_bytes());
+        }
+    }
+    Ok(())
+}
+
+fn segmented(body: &mut Vec<u8>, segment: Segment) {
+    body.extend_from_slice(&segment.epoch.to_le_bytes());
+    body.extend_from_slice(&segment.ordinal.to_le_bytes());
+}
+
+/// Appends a record; returns its bytes.
+pub(super) fn frame(file: &mut impl Write, kind: u8, body: &[u8]) -> io::Result<u64> {
+    let length = u32::try_from(body.len()).map_err(io::Error::other)?;
+    file.write_all(&[kind])?;
+    file.write_all(&length.to_le_bytes())?;
+    file.write_all(body)?;
+    Ok(5 + u64::from(length))
+}
+
+impl Input {
+    /// The input of a record of the kind `kind` with the body `body`.
+    pub(super) fn decode(kind: u8, mut body: &[u8]) -> Result<Self, String> {
+        let body = &mut body;
+        let input = match kind {
+            IMAGE => Self::Image(rest(body)),
+            OPEN => {
+                let client = u32::from_le_bytes(field(body)?);
+                let response = response(body)?;
+                let open = rmp_serde::from_slice(&rest(body)).map_err(|error| error.to_string())?;
+                Self::Open(client, open, response)
+            }
+            CLOSE => Self::Close(u32::from_le_bytes(field(body)?)),
+            REQUEST => Self::Request(queue(body)?, rest(body)),
+            COMPLETED => Self::Completed(
+                u32::from_le_bytes(field(body)?),
+                GroupId(u8::from_le_bytes(field(body)?)),
+                u64::from_le_bytes(field(body)?),
+            ),
+            TICK => Self::Tick(u64::from_le_bytes(field(body)?)),
+            START => Self::Start(task(body)?),
+            DONE => Self::Done(task(body)?, u16::from_le_bytes(field(body)?)),
+            ENDED => Self::Ended(task(body)?, field::<1>(body)? != [0]),
+            LOST => Self::Lost(task(body)?),
+            PUBLISH => Self::Publish(u64::from_le_bytes(field(body)?)),
+            ROLL_BACK => Self::RollBack(u64::from_le_bytes(field(body)?)),
+            HOLD => {
+                let holder = u64::from_le_bytes(field(body)?);
+                let mut keys = Vec::new();
+                while !body.is_empty() {
+                    keys.push(Key(field(body)?));
+                }
+                Self::Hold(holder, keys)
+            }
+            RELEASE_HOLDS => Self::ReleaseHolds(u64::from_le_bytes(field(body)?)),
+            GRANT => {
+                let first = u32::from_le_bytes(field(body)?);
+                let length = u32::from_le_bytes(field(body)?);
+                let mut run = Vec::new();
+                for _ in 0..length {
+                    run.push((segment(body)?, u32::from_le_bytes(field(body)?)));
+                }
+                let response = response(body)?;
+                Self::Grant(named(body)?, first, run, response)
+            }
+            WITHDRAW => {
+                let segment = segment(body)?;
+                let response = response(body)?;
+                Self::Withdraw(named(body)?, segment, response)
+            }
+            BORROW => Self::Borrow(
+                u64::from_le_bytes(field(body)?),
+                u32::from_le_bytes(field(body)?),
+                OwnerId(u64::from_le_bytes(field(body)?)),
+            ),
+            GIVE_BACK => Self::GiveBack(
+                u32::from_le_bytes(field(body)?),
+                OwnerId(u64::from_le_bytes(field(body)?)),
+            ),
+            RELEASE_BORROWS | REVOKED => {
+                let peer = u64::from_le_bytes(field(body)?);
+                let lend = (
+                    u32::from_le_bytes(field(body)?),
+                    OwnerId(u64::from_le_bytes(field(body)?)),
+                );
+                if kind == REVOKED {
+                    Self::Revoked(peer, lend)
+                } else {
+                    Self::ReleaseBorrows(peer, lend)
+                }
+            }
+            BORROWER_GONE => Self::BorrowerGone(u64::from_le_bytes(field(body)?)),
+            RETIRE_REGION => Self::RetireRegion(named(body)?),
+            other => return Err(format!("no input is of the kind {other}")),
+        };
+        if body.is_empty() {
+            Ok(input)
+        } else {
+            Err("a record has bytes after its last field".into())
+        }
+    }
+}
+
+/// The next `N` bytes of a body.
+fn field<const N: usize>(body: &mut &[u8]) -> Result<[u8; N], String> {
+    let (head, tail) = body
+        .split_first_chunk::<N>()
+        .ok_or("a record ends inside a field")?;
+    *body = tail;
+    Ok(*head)
+}
+
+/// The bytes left of a body.
+fn rest(body: &mut &[u8]) -> Vec<u8> {
+    std::mem::take(body).to_vec()
+}
+
+pub(super) fn queue(body: &mut &[u8]) -> Result<QueueId, String> {
+    Ok((
+        u32::from_le_bytes(field(body)?),
+        u16::from_le_bytes(field(body)?),
+    ))
+}
+
+fn task(body: &mut &[u8]) -> Result<Task, String> {
+    Ok((queue(body)?, RequestId(u64::from_le_bytes(field(body)?))))
+}
+
+fn segment(body: &mut &[u8]) -> Result<Segment, String> {
+    Ok(Segment {
+        epoch: u64::from_le_bytes(field(body)?),
+        ordinal: u32::from_le_bytes(field(body)?),
+    })
+}
+
+/// The pool's response a record states (`super::trace`'s `responded`).
+fn response(body: &mut &[u8]) -> Result<Result<(), String>, String> {
+    match field::<1>(body)? {
+        [0] => Ok(Ok(())),
+        [1] => {
+            let length = u32::from_le_bytes(field(body)?) as usize;
+            if body.len() < length {
+                return Err("a record ends inside a refusal".into());
+            }
+            let (text, tail) = body.split_at(length);
+            *body = tail;
+            let refusal = String::from_utf8(text.to_vec()).map_err(|error| error.to_string())?;
+            Ok(Err(refusal))
+        }
+        [other] => Err(format!("a response of the kind {other}")),
+    }
+}
+
+fn named(body: &mut &[u8]) -> Result<String, String> {
+    String::from_utf8(rest(body)).map_err(|error| error.to_string())
+}
+
+/// A record of a file: where it begins, in bytes, its kind and its body.
+pub(super) type Record<'a> = (u64, u8, &'a [u8]);
+
+/// The records of a file.
+pub(super) fn frames(bytes: &[u8]) -> Result<Vec<Record<'_>>, String> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let length = bytes.get(at + 1..at + 5).map(|length| {
+            u32::from_le_bytes([length[0], length[1], length[2], length[3]]) as usize
+        });
+        let body = length.and_then(|length| bytes.get(at + 5..at + 5 + length));
+        let Some(body) = body else {
+            return Err(format!("the record at byte {at} ends early"));
+        };
+        found.push((at as u64, bytes[at], body));
+        at += 5 + body.len();
+    }
+    Ok(found)
+}
+
 #[cfg(feature = "verification")]
 mod recording {
     use super::*;
-
-    impl Input {
-        /// The kind and the body of the input's record.
-        fn encode(&self) -> io::Result<(u8, Vec<u8>)> {
-            let mut body = Vec::new();
-            let kind = match self {
-                Self::Image(image) => {
-                    body.extend_from_slice(image);
-                    IMAGE
-                }
-                Self::Open(client, open, response) => {
-                    body.extend_from_slice(&client.to_le_bytes());
-                    responded(&mut body, response)?;
-                    body.extend(rmp_serde::to_vec(open).map_err(io::Error::other)?);
-                    OPEN
-                }
-                Self::Close(client) => {
-                    body.extend_from_slice(&client.to_le_bytes());
-                    CLOSE
-                }
-                Self::Request(queue, record) => {
-                    queued(&mut body, *queue);
-                    body.extend_from_slice(record);
-                    REQUEST
-                }
-                Self::Completed(client, group, value) => {
-                    body.extend_from_slice(&client.to_le_bytes());
-                    body.push(group.0);
-                    body.extend_from_slice(&value.to_le_bytes());
-                    COMPLETED
-                }
-                Self::Tick(now) => {
-                    body.extend_from_slice(&now.to_le_bytes());
-                    TICK
-                }
-                Self::Start(task) => {
-                    tasked(&mut body, *task);
-                    START
-                }
-                Self::Done(task, tokens) => {
-                    tasked(&mut body, *task);
-                    body.extend_from_slice(&tokens.to_le_bytes());
-                    DONE
-                }
-                Self::Ended(task, ok) => {
-                    tasked(&mut body, *task);
-                    body.push(u8::from(*ok));
-                    ENDED
-                }
-                Self::Lost(task) => {
-                    tasked(&mut body, *task);
-                    LOST
-                }
-                Self::Publish(epoch) | Self::RollBack(epoch) => {
-                    body.extend_from_slice(&epoch.to_le_bytes());
-                    if matches!(self, Self::Publish(_)) {
-                        PUBLISH
-                    } else {
-                        ROLL_BACK
-                    }
-                }
-                Self::Hold(holder, keys) => {
-                    body.extend_from_slice(&holder.to_le_bytes());
-                    keys.iter().for_each(|key| body.extend_from_slice(&key.0));
-                    HOLD
-                }
-                Self::ReleaseHolds(holder) => {
-                    body.extend_from_slice(&holder.to_le_bytes());
-                    RELEASE_HOLDS
-                }
-                // The first unit, the run's length as a `u32`, each segment with its units.
-                Self::Grant(region, first, run, response) => {
-                    let length = u32::try_from(run.len()).map_err(io::Error::other)?;
-                    body.extend_from_slice(&first.to_le_bytes());
-                    body.extend_from_slice(&length.to_le_bytes());
-                    for &(segment, units) in run {
-                        segmented(&mut body, segment);
-                        body.extend_from_slice(&units.to_le_bytes());
-                    }
-                    responded(&mut body, response)?;
-                    body.extend_from_slice(region.as_bytes());
-                    GRANT
-                }
-                Self::Withdraw(region, segment, response) => {
-                    segmented(&mut body, *segment);
-                    responded(&mut body, response)?;
-                    body.extend_from_slice(region.as_bytes());
-                    WITHDRAW
-                }
-                Self::Borrow(peer, client, owner) => {
-                    body.extend_from_slice(&peer.to_le_bytes());
-                    body.extend_from_slice(&client.to_le_bytes());
-                    body.extend_from_slice(&owner.0.to_le_bytes());
-                    BORROW
-                }
-                Self::GiveBack(client, owner) => {
-                    body.extend_from_slice(&client.to_le_bytes());
-                    body.extend_from_slice(&owner.0.to_le_bytes());
-                    GIVE_BACK
-                }
-                Self::ReleaseBorrows(peer, (client, owner)) => {
-                    body.extend_from_slice(&peer.to_le_bytes());
-                    body.extend_from_slice(&client.to_le_bytes());
-                    body.extend_from_slice(&owner.0.to_le_bytes());
-                    RELEASE_BORROWS
-                }
-                Self::BorrowerGone(peer) => {
-                    body.extend_from_slice(&peer.to_le_bytes());
-                    BORROWER_GONE
-                }
-                Self::Revoked(peer, (client, owner)) => {
-                    body.extend_from_slice(&peer.to_le_bytes());
-                    body.extend_from_slice(&client.to_le_bytes());
-                    body.extend_from_slice(&owner.0.to_le_bytes());
-                    REVOKED
-                }
-                Self::RetireRegion(region) => {
-                    body.extend_from_slice(region.as_bytes());
-                    RETIRE_REGION
-                }
-            };
-            Ok((kind, body))
-        }
-    }
-
-    fn queued(body: &mut Vec<u8>, queue: QueueId) {
-        body.extend_from_slice(&queue.0.to_le_bytes());
-        body.extend_from_slice(&queue.1.to_le_bytes());
-    }
-
-    fn tasked(body: &mut Vec<u8>, task: Task) {
-        queued(body, task.0);
-        body.extend_from_slice(&task.1.0.to_le_bytes());
-    }
-
-    /// The pool's response to an input: a byte, 0 when it admitted it, else 1
-    /// followed by the refusal's length as a little-endian `u32` and its UTF-8 text.
-    fn responded(body: &mut Vec<u8>, response: &Result<(), String>) -> io::Result<()> {
-        match response {
-            Ok(()) => body.push(0),
-            Err(refusal) => {
-                let length = u32::try_from(refusal.len()).map_err(io::Error::other)?;
-                body.push(1);
-                body.extend_from_slice(&length.to_le_bytes());
-                body.extend_from_slice(refusal.as_bytes());
-            }
-        }
-        Ok(())
-    }
-
-    fn segmented(body: &mut Vec<u8>, segment: Segment) {
-        body.extend_from_slice(&segment.epoch.to_le_bytes());
-        body.extend_from_slice(&segment.ordinal.to_le_bytes());
-    }
-
-    /// Appends a record; returns its bytes.
-    fn frame(file: &mut impl Write, kind: u8, body: &[u8]) -> io::Result<u64> {
-        let length = u32::try_from(body.len()).map_err(io::Error::other)?;
-        file.write_all(&[kind])?;
-        file.write_all(&length.to_le_bytes())?;
-        file.write_all(body)?;
-        Ok(5 + u64::from(length))
-    }
 
     /// The files of the trace of `deployment` in `directory`: its inputs, and
     /// the completions beside them. A character of the deployment's name that a
@@ -490,86 +619,86 @@ mod recording {
             self.completions.flush()
         }
     }
-
-    #[cfg(test)]
-    mod tests {
-        use storage::protocol::{Key, Segment};
-        use storage::runtime::{GroupId, Open, OwnerId, RequestId, VERSIONS};
-
-        use super::Input;
-
-        /// Every kind of input reads back from its record as it was written,
-        /// so a replay acts on what the buffer pool's thread acted on.
-        #[test]
-        fn every_kind_of_input_reads_back_as_it_was_recorded() {
-            let task = ((1, 2), RequestId(3));
-            let segment = Segment {
-                epoch: 4,
-                ordinal: 5,
-            };
-            let open = Open {
-                oldest: VERSIONS.oldest(),
-                newest: Some(VERSIONS.newest()),
-                epoch: 6,
-                trial: true,
-                regions: Vec::new(),
-                classes: Vec::new(),
-                trajectory: 0,
-                groups: Vec::new(),
-                schedulers: vec![vec![GroupId(0)]],
-            };
-            let inputs = [
-                Input::Image(vec![1, 2, 3]),
-                Input::Open(1, open.clone(), Ok(())),
-                Input::Open(2, open, Err("a name stated twice".into())),
-                Input::Close(1),
-                Input::Request((1, 0), vec![9; 12]),
-                Input::Completed(1, GroupId(2), 7),
-                Input::Tick(8),
-                Input::Start(task),
-                Input::Done(task, 64),
-                Input::Ended(task, true),
-                Input::Lost(task),
-                Input::Publish(12),
-                Input::RollBack(13),
-                Input::Hold(14, vec![Key([1; 32]), Key([2; 32])]),
-                Input::ReleaseHolds(15),
-                Input::Grant(
-                    "units".into(),
-                    16,
-                    vec![(segment, 17), (segment, 2)],
-                    Ok(()),
-                ),
-                Input::Grant(
-                    "units".into(),
-                    16,
-                    vec![(segment, 17)],
-                    Err("in the table".into()),
-                ),
-                Input::Withdraw("units".into(), segment, Ok(())),
-                Input::Withdraw("units".into(), segment, Err("a unit is in a region".into())),
-                Input::Borrow(20, 2, OwnerId(21)),
-                Input::GiveBack(2, OwnerId(21)),
-                Input::ReleaseBorrows(20, (2, OwnerId(21))),
-                Input::BorrowerGone(20),
-                Input::Revoked(20, (2, OwnerId(21))),
-                Input::RetireRegion("host kv 0 0123456789abcdef".into()),
-            ];
-            let mut kinds = std::collections::BTreeMap::new();
-            for input in inputs {
-                let (kind, body) = input.encode().unwrap();
-                let read = Input::decode(kind, &body).unwrap();
-                assert_eq!(read.encode().unwrap(), (kind, body));
-                kinds.insert(kind, std::mem::discriminant(&input));
-            }
-            // Each input has a kind of its own: no two kinds read back as one.
-            let distinct: std::collections::HashSet<_> = kinds.values().collect();
-            assert_eq!(distinct.len(), kinds.len(), "{kinds:?}");
-        }
-    }
 }
 
 #[cfg(feature = "verification")]
 pub(crate) use recording::Trace;
 #[cfg(feature = "verification")]
 pub use recording::files;
+
+#[cfg(test)]
+mod tests {
+    use storage::protocol::{Key, Segment};
+    use storage::runtime::{GroupId, Open, OwnerId, RequestId, VERSIONS};
+
+    use super::Input;
+
+    /// Every kind of input reads back from its record as it was written, so a replay and an
+    /// exec's successor act on what the buffer pool's thread acted on.
+    #[test]
+    fn every_kind_of_input_reads_back_as_it_was_recorded() {
+        let task = ((1, 2), RequestId(3));
+        let segment = Segment {
+            epoch: 4,
+            ordinal: 5,
+        };
+        let open = Open {
+            oldest: VERSIONS.oldest(),
+            newest: Some(VERSIONS.newest()),
+            epoch: 6,
+            trial: true,
+            regions: Vec::new(),
+            classes: Vec::new(),
+            trajectory: 0,
+            groups: Vec::new(),
+            schedulers: vec![vec![GroupId(0)]],
+        };
+        let inputs = [
+            Input::Image(vec![1, 2, 3]),
+            Input::Open(1, open.clone(), Ok(())),
+            Input::Open(2, open, Err("a name stated twice".into())),
+            Input::Close(1),
+            Input::Request((1, 0), vec![9; 12]),
+            Input::Completed(1, GroupId(2), 7),
+            Input::Tick(8),
+            Input::Start(task),
+            Input::Done(task, 64),
+            Input::Ended(task, true),
+            Input::Lost(task),
+            Input::Publish(12),
+            Input::RollBack(13),
+            Input::Hold(14, vec![Key([1; 32]), Key([2; 32])]),
+            Input::ReleaseHolds(15),
+            Input::Grant(
+                "units".into(),
+                16,
+                vec![(segment, 17), (segment, 2)],
+                Ok(()),
+            ),
+            Input::Grant(
+                "units".into(),
+                16,
+                vec![(segment, 17)],
+                Err("in the table".into()),
+            ),
+            Input::Withdraw("units".into(), segment, Ok(())),
+            Input::Withdraw("units".into(), segment, Err("a unit is in a region".into())),
+            Input::Borrow(20, 2, OwnerId(21)),
+            Input::GiveBack(2, OwnerId(21)),
+            Input::ReleaseBorrows(20, (2, OwnerId(21))),
+            Input::BorrowerGone(20),
+            Input::Revoked(20, (2, OwnerId(21))),
+            Input::RetireRegion("host kv 0 0123456789abcdef".into()),
+        ];
+        let mut kinds = std::collections::BTreeMap::new();
+        for input in inputs {
+            let (kind, body) = input.encode().unwrap();
+            let read = Input::decode(kind, &body).unwrap();
+            assert_eq!(read.encode().unwrap(), (kind, body));
+            kinds.insert(kind, std::mem::discriminant(&input));
+        }
+        // Each input has a kind of its own: no two kinds read back as one.
+        let distinct: std::collections::HashSet<_> = kinds.values().collect();
+        assert_eq!(distinct.len(), kinds.len(), "{kinds:?}");
+    }
+}
