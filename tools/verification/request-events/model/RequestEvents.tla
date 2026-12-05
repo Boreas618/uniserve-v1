@@ -107,8 +107,10 @@ CommitOf(e) ==
       [] e.k = "Tok" -> PromptLen + e.a - 1
       [] OTHER -> 0
 
-RECURSIVE MaxCommit(_)
-MaxCommit(evs) == IF evs = <<>> THEN 0 ELSE Max2(CommitOf(Head(evs)), MaxCommit(Tail(evs)))
+\* The furthest position the events `evs` commit, 0 for none.
+MaxCommit(evs) ==
+    CHOOSE m \in {0} \cup {CommitOf(evs[i]) : i \in DOMAIN evs} :
+        \A i \in DOMAIN evs : CommitOf(evs[i]) <= m
 
 \* A life writes `evs` as one unit; `drained` counts an engine-caused end. The action states the
 \* life's own update.
