@@ -1012,13 +1012,14 @@ extern "C" int32_t hlse_plan(HlseMxfp8GemmCall* call, struct hlse_plan* plan, vo
                            static_cast<uint64_t>(call->out_row_stride) * HLSE_OUTPUT_BYTES);
   void* workspace_ptr = scratch.take(static_cast<uint64_t>(call->workspace_bytes));
   if (!scratch.fits()) {
-    return fail(call,
-                "planning the MXFP8 GEMM m=%lld n=%lld k=%lld groups=%lld needs %llu bytes of "
-                "scratch and the plan holds %llu",
-                static_cast<long long>(call->m), static_cast<long long>(call->n),
-                static_cast<long long>(call->k), static_cast<long long>(call->groups),
-                static_cast<unsigned long long>(scratch.needed()),
-                static_cast<unsigned long long>(scratch.held()));
+    fail(call,
+         "planning the MXFP8 GEMM m=%lld n=%lld k=%lld groups=%lld needs %llu bytes of "
+         "scratch and the plan holds %llu",
+         static_cast<long long>(call->m), static_cast<long long>(call->n),
+         static_cast<long long>(call->k), static_cast<long long>(call->groups),
+         static_cast<unsigned long long>(scratch.needed()),
+         static_cast<unsigned long long>(scratch.held()));
+    return scratch.request_more(plan);
   }
 
   // The products read the codes and the scales as values, so they read zeros rather than

@@ -197,6 +197,19 @@ pub fn launch(module: &Module, grid: Grid, arguments: &mut [Arg<'_>]) -> Result<
     base::launch(module.id, grid.extents(), &listed(arguments))
 }
 
+/// Whether the forward computing now loads modules on a device: a launching forward's, and a
+/// planning walk's, whose module calls reach the modules the device loaded. A forward over
+/// extents alone (a profile's, a meta model's) loads none, and [`plan`] has no device to answer
+/// on there: a layer asks this before it asks [`plan`], and sizes nothing for such a forward,
+/// whose allocations are counted by the device's planning walk instead.
+///
+/// # Errors
+///
+/// The base's refusal.
+pub fn loads_modules() -> Result<bool> {
+    base::loads_modules()
+}
+
 /// What a native module's plan entry states of one call before its launch ([`plan`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Planned {

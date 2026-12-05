@@ -425,7 +425,12 @@ impl KvCacheMemory {
             // SAFETY: the arena owns the workspace for as long as it lives, and only the forwards
             // of the runner that holds the arena, one at a time, address it.
             Some(storage) => unsafe { storage.external(0, shape.as_slice(), DType::U8) },
-            None => Ok(ops::meta_at(0, shape.as_slice(), DType::U8)?),
+            // Non-null aligned meta address so planning walks satisfy native `hlse_plan` checks.
+            None => Ok(ops::meta_at(
+                ops::allocator::ALIGNMENT,
+                shape.as_slice(),
+                DType::U8,
+            )?),
         }
     }
 

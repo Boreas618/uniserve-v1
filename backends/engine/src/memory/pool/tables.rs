@@ -1183,7 +1183,12 @@ impl PageTables {
     fn slot_tensor(&self, slot: usize, offset: usize, shape: &[usize]) -> Result<Tensor> {
         match &self.ring {
             Some(ring) => ring.ro_tensor(slot, offset, shape, DType::U32),
-            None => Ok(ops::meta_at(0, shape, DType::U32)?),
+            // Non-null aligned meta address so planning walks satisfy native `hlse_plan` checks.
+            None => Ok(ops::meta_at(
+                ops::allocator::ALIGNMENT + offset as u64,
+                shape,
+                DType::U32,
+            )?),
         }
     }
 

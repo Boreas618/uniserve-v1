@@ -556,7 +556,8 @@ extern "C" int32_t hlse_plan(const hlse_paged_attention_call* call, struct hlse_
                   "planning paged_attention needs %llu bytes of scratch and the plan holds %llu",
                   static_cast<unsigned long long>(scratch.needed()),
                   static_cast<unsigned long long>(scratch.held()));
-    return refuse_call(message);
+    refuse_call(message);
+    return scratch.request_more(plan);
   }
 
   const auto run_stream = reinterpret_cast<cudaStream_t>(stream);

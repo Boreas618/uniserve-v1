@@ -361,6 +361,19 @@ fn plan(context: &context::Context, module: &Module, arguments: &mut [Arg<'_>]) 
     image.plan(planner, arguments)
 }
 
+/// Whether the forward under the installed context loads modules on a device: a launching
+/// context's, and a planning context's, whose native calls reach their modules' plan entries
+/// ([`crate::plan`]). A forward that loads none (a profile's, a meta model's) computes over
+/// extents alone, and [`workspace`] has no device to answer on there.
+///
+/// # Errors
+///
+/// [`Error::NoContext`] when no context is installed.
+pub fn loads_modules() -> Result<bool> {
+    let context = context::current("asking whether a forward loads modules")?;
+    Ok(context.stream().is_some() || context.planner().is_some())
+}
+
 /// The bytes of device workspace a launch of the native call in `arguments` takes, which the
 /// module's plan entry states for the call's shape on the installed context's device
 /// ([`crate::plan`]); zero for a cubin and a module that exports no plan entry. The entry runs

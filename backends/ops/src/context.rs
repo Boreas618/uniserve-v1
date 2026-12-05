@@ -328,17 +328,24 @@ impl Context {
     }
 
     /// A planning context of this launching context ([`crate::plan`]): a meta context of the
-    /// same kernels and splits, whose allocations take addresses in `region`, which hands each
-    /// native call of a forward run under it to its module's plan entry. The entries' runs are
-    /// ordered on `stream` and write in `region`, whose bytes nothing else reads. Like any meta
-    /// context it launches no kernel, issues no copy and meets no other rank: a forward under
-    /// it walks the calls a capture of it would record and puts nothing on the device but the
-    /// runs a module needs once.
+    /// same kernels and splits, whose allocations take addresses from `base` on, which no memory
+    /// backs and no bound limits, and which hands each native call of a forward run under it to
+    /// its module's plan entry. The entries' runs are ordered on `stream` and write in the
+    /// memory `scratch` lends, whose bytes nothing else reads. Like any meta context it launches
+    /// no kernel, issues no copy and meets no other rank: a forward under it walks the calls a
+    /// capture of it would record and puts nothing on the device but the runs a module needs
+    /// once, and what it reached of its addresses ([`Context::reached`]) is what a launch of the
+    /// forward allocates, the workspaces its plan entries state included.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] for a meta context.
-    pub fn planning(&self, stream: Stream, region: Lease) -> Result<Self> {
+    pub fn planning(
+        &self,
+        stream: Stream,
+        base: u64,
+        scratch: Arc<dyn crate::plan::Scratch>,
+    ) -> Result<Self> {
         if self.device.is_none() {
             return Err(Error::Unsupported {
                 operation: "a planning context",
@@ -362,11 +369,17 @@ impl Context {
             state
         };
 
+        // The walk's addresses are values no entry reads (`crate::plan`), so they run on past any
+        // memory: a quarter of the address space bounds no forward.
+        let allocator = Arc::new(Allocator::new(
+            base.next_multiple_of(ALIGNMENT),
+            u64::MAX / 4,
+        ));
         Ok(Self {
             device: None,
-            allocator: Arc::new(addresses(region.range())),
+            allocator,
             state: Arc::new(Mutex::new(state)),
-            planner: Some(Planner::new(stream, region)),
+            planner: Some(Planner::new(stream, scratch)),
             recording: Arc::default(),
             branch: Arc::default(),
         })

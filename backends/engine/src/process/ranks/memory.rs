@@ -49,9 +49,17 @@ use super::model::ModelRunner;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Peaks {
     /// The runner's region of the graph pool: its input tensors and its forwards' peak
-    /// (`Graphs::peak`); for a media runner, one call's activations and its captured state, the
-    /// region every request slot's `buffers` are added to.
+    /// (`Graphs::peak`), at least `widest`; for a media runner, one call's activations and its
+    /// captured state, the region every request slot's `buffers` are added to. A served text
+    /// rank's load replaces the profiled peaks of its captured buckets by what their planning
+    /// walks reached (`Profiles::plan_peaks`) before the division sizes the pool by it.
     pub(crate) graph: u64,
+    /// The region the profiled forwards of the widest buckets the deployment's options allow
+    /// take, when the runner's own buckets are not those (`model::ModelRunner::widest`): the
+    /// least `graph` holds, so a generation of other buckets within those options computes in
+    /// the region it serves in. Zero when the runner's buckets are the widest, and for a media
+    /// runner.
+    pub(crate) widest: u64,
     /// The bytes of host values one replay copies (`Graphs::input_peak`); for a media runner,
     /// the host values one call copies to the device.
     pub(crate) inputs: u64,

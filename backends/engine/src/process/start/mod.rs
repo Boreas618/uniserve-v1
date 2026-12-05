@@ -1185,11 +1185,10 @@ fn start_peer(
 }
 
 /// Captures every bucket of every worker's runners, each worker's on its capture thread, and
-/// waits for each. The workers first plan every bucket, all at once, each on its device, and
-/// capture only once every worker planned ([`crate::worker::Plans`]): a first use of a
-/// kernel, and a plan a native module builds for a shape, waits for its device under a lock of
-/// the whole process, so each happens while no capture of the process is open. A planning walk meets
-/// no other rank, so no worker's planning walks wait for another's.
+/// waits for each. Every bucket was planned by its rank's load before any worker started
+/// (`crate::process::ranks::load`): a first use of a kernel, and a plan a native module builds
+/// for a shape, waits for its device under a lock of the whole process, so each happened while
+/// no capture of the process was open, and the warm-up only captures.
 ///
 /// The start creates only the fewest segments of each KV region before the warm-up
 /// (`ModelRunner::divide`), so what the warm-up and the graphs' instantiation add to a process
@@ -1213,14 +1212,7 @@ fn warm_up(workers: &[Arc<Worker>]) -> Result<()> {
         })
         .collect();
     let began = std::time::Instant::now();
-    // Every worker plans every bucket at once with the others, and captures once every
-    // worker of the process planned (`crate::worker::Plans`).
-    let plans = crate::worker::Plans::new(workers.len());
-    let submissions: Vec<_> = workers
-        .iter()
-        .enumerate()
-        .map(|(index, worker)| worker.warm_up(plans.part(index)))
-        .collect();
+    let submissions: Vec<_> = workers.iter().map(|worker| worker.warm_up()).collect();
 
     for (index, submission) in submissions.into_iter().enumerate() {
         match submission?.wait() {

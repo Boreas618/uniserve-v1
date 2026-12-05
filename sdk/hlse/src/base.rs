@@ -492,6 +492,11 @@ pub fn properties() -> Result<Properties> {
     Proxy::<dyn DeviceObject>::startup()?.properties()
 }
 
+/// Whether the forward loads modules on a device (`compute::loads_modules`).
+pub fn loads_modules() -> Result<bool> {
+    Proxy::<dyn DeviceObject>::startup()?.loads_modules()
+}
+
 /// The handles of field `name` of layer `layer` of the overwritten context whose present half
 /// is `present` (`context::Field`), and its page and span.
 pub fn context_field(present: u32, layer: usize, name: &str) -> Result<(Vec<u32>, Vec<u64>)> {

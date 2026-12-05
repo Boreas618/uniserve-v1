@@ -445,7 +445,8 @@ int plan(Call* call, hlse_plan* plan, void* stream) {
                   "planning the routed product needs %llu bytes of scratch and the plan holds %llu",
                   static_cast<unsigned long long>(scratch.needed()),
                   static_cast<unsigned long long>(scratch.held()));
-    return refuse(call, message);
+    refuse(call, message);
+    return scratch.request_more(plan);
   }
 
   cudaStream_t const order = reinterpret_cast<cudaStream_t>(stream);

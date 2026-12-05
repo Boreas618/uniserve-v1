@@ -11,7 +11,7 @@ use platform::cupti::blocking::{Calls, Watched};
 use platform::{DeviceId, Done, Pending};
 use storage::runtime::{Request, RequestId};
 
-use super::capture::{self, Capturer, Key, PlanPart, Readiness, Work};
+use super::capture::{self, Capturer, Key, Readiness, Work};
 use super::completion::{Status, Waker, add_stamp};
 use super::queue::{Entry, Queue};
 use super::{
@@ -512,8 +512,8 @@ impl Thread {
                 BatchOutput::default(),
                 self.stamp(requests)?,
             )))),
-            Job::Capture(plan_part) => {
-                self.capture(plan_part)?;
+            Job::Capture => {
+                self.capture()?;
                 Ok(done)
             }
             Job::Prepare(next, change) => {
@@ -1145,10 +1145,9 @@ impl Thread {
     /// captures of the communicator's other graphs, which another thread ends meanwhile. So the
     /// capture thread captures such a runner's buckets alone, one after the other.
     ///
-    /// The capture thread plans every bucket as `plan_part` before it captures any
-    /// ([`super::capture::Plans`]); a warm-up that fails before it hands them drops the
-    /// part, which ends it as failed.
-    fn capture(&mut self, plan_part: PlanPart) -> Result<()> {
+    /// Every bucket was planned by the rank's load, before any worker of the process started, so
+    /// the capture thread captures them without a planning walk.
+    fn capture(&mut self) -> Result<()> {
         let kernels = self.serving()?;
         let number = kernels.number();
 
@@ -1198,7 +1197,6 @@ impl Thread {
             None,
             buckets,
             (capture::Instances::new(), extra_capturers, false),
-            Some(plan_part),
         )
         .inspect_err(|error| self.readiness.fail(number, error.to_string()))
     }
@@ -1397,7 +1395,6 @@ impl Thread {
             buckets,
             retargets,
             (capture::Instances::new(), BTreeMap::new(), false),
-            None,
         )
     }
 
@@ -1509,21 +1506,18 @@ impl Thread {
             serving,
             buckets,
             (instances, BTreeMap::new(), recapture),
-            None,
         )
     }
 
-    /// [`Self::hand`] with the extra capture instances of a warm-up and its part in the
-    /// process's planning walks (`None` beside serving).
+    /// [`Self::hand`] with the extra capture instances of a warm-up.
     fn hand_with_extra(
         &mut self,
         kernels: Arc<Generation>,
         serving: Option<Arc<Generation>>,
         buckets: Vec<capture::Handed>,
         extra: CaptureExtras,
-        plan_part: Option<PlanPart>,
     ) -> Result<()> {
-        self.hand_with_retargets(kernels, serving, buckets, Vec::new(), extra, plan_part)
+        self.hand_with_retargets(kernels, serving, buckets, Vec::new(), extra)
     }
 
     fn hand_with_retargets(
@@ -1533,7 +1527,6 @@ impl Thread {
         buckets: Vec<capture::Handed>,
         retargets: Vec<(Key, crate::runner::graphs::RetargetPlan)>,
         (instances, extra_capturers, recapture): CaptureExtras,
-        plan_part: Option<PlanPart>,
     ) -> Result<()> {
         let number = kernels.number();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1580,7 +1573,6 @@ impl Thread {
             recapture,
             resident,
             cancelled,
-            plan_part,
         })
     }
 

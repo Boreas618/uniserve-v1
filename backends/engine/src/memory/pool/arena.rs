@@ -1096,7 +1096,13 @@ impl View {
                 ))
             })?;
         let elements = (self.bytes / size) as usize;
-        self.tensor(self.address, &[elements], &[1], dtype)
+        // Meta views carry a non-null aligned address so planning walks over a meta arena satisfy
+        // native `hlse_plan` non-null/alignment checks without reading any address.
+        let address = match self.device {
+            Some(_) => self.address,
+            None => ops::allocator::ALIGNMENT,
+        };
+        self.tensor(address, &[elements], &[1], dtype)
     }
 
     /// `shape` elements of `dtype` from byte `offset`, `strides` elements apart: one field of
@@ -1112,9 +1118,11 @@ impl View {
         strides: &[usize],
         dtype: DType,
     ) -> Result<Tensor> {
+        // Meta views start at one alignment unit so planning walks over a meta arena satisfy
+        // native `hlse_plan` non-null/alignment checks while preserving each field's offset.
         let address = match self.device {
             Some(_) => self.address + offset,
-            None => 0,
+            None => ops::allocator::ALIGNMENT + offset,
         };
         // The caller computed the shape from the view's bytes, so the strides reach no byte past
         // it.

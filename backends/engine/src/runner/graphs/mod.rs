@@ -105,7 +105,7 @@ use self::update::{
     needs_generation_capture, same_launches, shadowed, split_region,
 };
 pub use self::update::{Graph, Launches};
-pub(crate) use self::update::{RetargetPlan, Retargeted};
+pub(crate) use self::update::{PlanningRegion, RetargetPlan, Retargeted};
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -158,6 +158,27 @@ pub struct Profiles {
     input_peak: u64,
 }
 
+impl Profiles {
+    /// Takes the furthest byte each bucket's planning walk reached ([`PlanCost::reached`]) as
+    /// that bucket's peak, in place of its profiled forward's: a walk's forward allocates what a
+    /// launch of it does, the workspaces its plan entries state included, which a meta forward
+    /// cannot size. A bucket no walk planned (an eager one) keeps its profiled peak, and the
+    /// runner's peak is the furthest any bucket reached.
+    pub fn plan_peaks(&mut self, reached: &std::collections::HashMap<Bucket, u64>) {
+        for (bucket, bytes) in reached {
+            self.peaks.insert(bucket.clone(), *bytes);
+        }
+        self.peak = self.peaks.values().copied().max().unwrap_or(0);
+    }
+
+    /// The bytes of the region a runner of `inputs` bytes of input tensors takes for these
+    /// profiles: one alignment unit for an unaligned start, the input tensors, and the furthest
+    /// byte any bucket's forward reached (`Graphs::peak`).
+    pub fn region_bytes(&self, inputs: u64) -> u64 {
+        ALIGNMENT + inputs.next_multiple_of(ALIGNMENT) + self.peak
+    }
+}
+
 /// The device's native kernels whose first use a planning walk planned ([`Graphs::plan`]), keyed
 /// by the image's address: a native entry's first use on a device (such as creating its cuBLASLt
 /// handle, or building a trtllm-gen runner) is host work a capture cannot record, which its plan
@@ -165,6 +186,21 @@ pub struct Profiles {
 /// reference keeps the address of an image the process released from naming another, and states
 /// that it was released.
 pub type FirstUses = std::collections::HashMap<usize, std::sync::Weak<ops::Image>>;
+
+/// What a served rank's load planning pass did on its device (`Graphs::load_planning`): the
+/// planning region its walks grew, settled, the native kernels whose first use it planned and
+/// the buckets it walked, every bucket the serving runner captures. The serving runner's graphs
+/// hold it from the rank's opening ([`Graphs::hold_planning`]), and the rank's worker starts its
+/// capture thread from it ([`Graphs::take_load_plan`]), so the warm-up captures without planning.
+pub(crate) struct LoadPlan {
+    /// The planning region: the standing update room's, measured with the process when the
+    /// division of the GPU's quota counted it.
+    pub(crate) region: Arc<update::PlanningRegion>,
+    /// The native kernels whose first use the pass planned on the device.
+    pub(crate) used: FirstUses,
+    /// The buckets the pass planned.
+    pub(crate) buckets: Vec<Bucket>,
+}
 
 /// The axes of a forward's partition as [`Graphs::set_axes`] takes them: per axis its group and
 /// this rank's place in it.
@@ -264,14 +300,19 @@ pub struct Costs {
     pub kernel_nodes: u64,
 }
 
-/// What one planning walk of a bucket cost ([`Graphs::plan`]): its host time and what its plan
-/// entries did. Zero for graphs that hold no device.
+/// What one planning walk of a bucket cost ([`Graphs::plan`]): its host time, what its plan
+/// entries did, and the furthest byte of its allocator's addresses its forward reached. Zero for
+/// graphs that hold no device.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlanCost {
     /// The host time of the walk, the plan entries' runs and the waits for them included.
     pub walk: Duration,
     /// The plan entries the walk called, the runs they enqueued and the time of those runs.
     pub planned: ops::plan::Planned,
+    /// The furthest byte of the allocator's addresses the forward reached: what a launch of the
+    /// bucket allocates, the workspaces its plan entries stated included, which a meta forward
+    /// does not size.
+    pub reached: u64,
 }
 
 /// The captured graphs of one runner, the context its forwards compute under, and the
@@ -511,9 +552,10 @@ impl Graphs {
         Ok(graphs)
     }
 
-    /// The runner's planning region (`update::PlanningRegion`): made once, by the first
-    /// planning graphs of these graphs (the worker's, before its warm-up), as large as a
-    /// planning of any bucket of `captured` needs ([`Graphs::planning_peak`]), and shared by
+    /// The runner's planning region (`update::PlanningRegion`): the one the rank's load planning
+    /// pass grew ([`Graphs::hold_planning`]), or else made once, by the first planning graphs of
+    /// these graphs, as large as a planning of any bucket of `captured` needs
+    /// ([`Graphs::planning_peak`]); shared by
     /// every later one, so no generation that plans within it allocates or releases it beside
     /// the serving graphs (the standing update room's planning region,
     /// `docs/configuration.md`). Graphs of a shape hold theirs from [`Graphs::over`] on.
@@ -550,6 +592,104 @@ impl Graphs {
         Ok(region)
     }
 
+    /// Graphs of a rank's load planning pass, over `stream` with `kernels`, for a forward
+    /// instance of the rank's runner whose input tensors take `inputs` bytes, after the start's
+    /// one profile pass (`profiles`) and before the division of the GPU's quota: each bucket the
+    /// runner captures is walked under a planning context ([`Graphs::plan`]) in a planning region
+    /// made here growing, as large as the input tensors to begin with, which grows on demand to
+    /// the exact byte count any plan entry requests (`ops::plan::NEED_SCRATCH`,
+    /// `update::PlanningRegion`) and covers the captured buckets' measured forward peak
+    /// (`Graphs::planning_peak`) before settling, with no rounding or margin. What the walks
+    /// reached sizes the runner's region ([`Profiles::plan_peaks`]),
+    /// and the region they grew is the planning region the rank's worker keeps
+    /// ([`Graphs::hold_planning`]), measured with the process when the quota is divided. `region`
+    /// is a region an earlier pass of the rank grew and settled, which the walks take instead of a
+    /// new one: a rank whose division chose fewer request slots plans its runner of those again
+    /// within it.
+    ///
+    /// # Errors
+    ///
+    /// When the stream's device names no GPU ordinal, or the page-locked input buffer or the
+    /// region cannot be allocated.
+    pub(crate) fn load_planning(
+        stream: Stream,
+        kernels: Arc<Generation>,
+        inputs: u64,
+        profiles: &Profiles,
+        region: Option<Arc<update::PlanningRegion>>,
+    ) -> Result<Self> {
+        let device = stream.device();
+        let ordinal = usize::try_from(device.0)
+            .map_err(|_| Error::Invalid(format!("{device} names no GPU ordinal")))?;
+
+        let region = match region {
+            Some(region) => region,
+            None => {
+                let bytes = ALIGNMENT + inputs.next_multiple_of(ALIGNMENT);
+                Arc::new(update::PlanningRegion::growing(
+                    device,
+                    usize::try_from(bytes)
+                        .map_err(|_| Error::Invalid("a region past the address space".into()))?,
+                )?)
+            }
+        };
+
+        // The launching context launches nothing: it holds the runner's splits and groups, which
+        // each walk's planning context takes, over no memory of its own.
+        let buffer = InputBuffer::pinned(device, inputs, profiles.input_peak, 1)?;
+        let mut cuda = Self::build_cuda(
+            Context::new(
+                ordinal,
+                stream.clone(),
+                Arc::clone(&kernels),
+                Lease::empty(),
+            ),
+            stream.clone(),
+            stream,
+            region.lease(),
+        );
+        cuda.load_planning = true;
+        *cuda.planning.borrow_mut() = Some(region);
+        let graphs = Self {
+            device: Some(cuda),
+            profile: Context::meta(None),
+            preparing: Context::meta(None),
+            inputs,
+            slots: 1,
+            input_block: RefCell::new(None),
+            launch_barrier: RefCell::new(None),
+            eager_staging: RefCell::new(None),
+            arena: RefCell::new(None),
+            state: RefCell::new(State::new(kernels, Some(buffer))),
+        };
+        graphs.adopt_profiles(profiles);
+        Ok(graphs)
+    }
+
+    /// The planning region these graphs hold: a load planning pass's
+    /// ([`Graphs::load_planning`]) as its walks grew it so far. `None` for graphs that hold none.
+    pub(crate) fn planning_held(&self) -> Option<Arc<update::PlanningRegion>> {
+        self.device.as_ref()?.planning.borrow().clone()
+    }
+
+    /// Makes `plan`, what the rank's load planning pass did, these serving graphs': its region
+    /// is the runner's planning region from here on, which every planning graphs of these graphs
+    /// share ([`Graphs::planning`]), and its kernels and buckets wait for the worker's capture
+    /// thread ([`Graphs::take_load_plan`]). Graphs that hold no device hold none.
+    pub(crate) fn hold_planning(&self, plan: LoadPlan) {
+        if let Some(cuda) = &self.device {
+            *cuda.planning.borrow_mut() = Some(plan.region);
+            *cuda.load_plan.borrow_mut() = Some((plan.used, plan.buckets));
+        }
+    }
+
+    /// Takes what the rank's load planning pass planned on the device, the native kernels whose
+    /// first use it planned and the buckets it walked ([`Graphs::hold_planning`]): `None` once
+    /// taken, and for graphs that never held it.
+    pub(crate) fn take_load_plan(&self) -> Option<(FirstUses, Vec<Bucket>)> {
+        self.device.as_ref()?.load_plan.borrow_mut().take()
+    }
+
     /// The bytes of planning region a planning walk of any bucket of `captured` walks in
     /// ([`Graphs::plan`]), whose addresses its forward takes and whose memory its runs write: one
     /// alignment unit for an unaligned start, the input tensors, and the furthest byte of the allocator's region the profiled forward of any of them reached.
@@ -579,7 +719,7 @@ impl Graphs {
             cuda.planning
                 .borrow()
                 .as_ref()
-                .map_or(0, |held| held.memory.len() as u64)
+                .map_or(0, |held| held.bytes())
         })
     }
 
@@ -644,7 +784,7 @@ impl Graphs {
             .planning
             .borrow()
             .as_ref()
-            .filter(|held| held.memory.len() as u64 >= planning)
+            .filter(|held| held.bytes() >= planning)
             .map(Arc::clone);
         let standing = match held {
             Some(held) => Some(held),
@@ -733,6 +873,14 @@ impl Graphs {
         Ok(())
     }
 
+    /// Whether these graphs serve or capture forwards on a device: `true` for serving, capture
+    /// and beside-serving graphs, `false` for meta graphs ([`Graphs::meta`]) and load-planning
+    /// graphs ([`Graphs::load_planning`]), whose launching context holds no region and which only
+    /// walk forwards under a planning context.
+    pub(crate) fn serves_device(&self) -> bool {
+        self.device.as_ref().is_some_and(|cuda| !cuda.load_planning)
+    }
+
     /// The device a runner makes its tensors on: the GPU these graphs issue on, or the meta
     /// device for graphs that hold none.
     pub(crate) fn device(&self) -> Device {
@@ -756,7 +904,7 @@ impl Graphs {
 
         let block = self.input_block.borrow();
         let (Some(_), Some(block)) = (&self.device, block.as_ref()) else {
-            return Ok(ops::meta_at(0, shape, dtype)?);
+            return Ok(ops::meta_at(ALIGNMENT + offset, shape, dtype)?);
         };
         let bytes = (shape.elem_count() as u64)
             * ops::abi::bytes(dtype).ok_or_else(|| {
@@ -1285,7 +1433,9 @@ impl Graphs {
             region,
             done: Event::new(EventFlags::default()),
             planning: RefCell::new(None),
+            load_plan: RefCell::new(None),
             load: RefCell::new(None),
+            load_planning: false,
         }
     }
 
@@ -1455,14 +1605,22 @@ impl Graphs {
         // The region is this walk's until the device passed the runs it wrote there, which each
         // entry that ran something waits for (`ops::plan::Planner`).
         let _turn = service::lock(&region.turn);
-        let memory = region.memory.lease();
+        // The walk's input tensors lie at the region's start and its allocations follow them,
+        // unbounded: no entry reads an address of the walk (`ops::plan`), and the scratch its
+        // runs write is the region, which grows to what the walk reached while it grows.
+        let memory = region.lease();
         let (block, allocator) = split_region(&memory, self.inputs)?;
         *self.input_block.borrow_mut() = Some(block);
+        let scratch = Arc::new(update::WalkScratch {
+            region: Arc::clone(&region),
+        });
 
         // The forward computes its host values from the columns of an idle step, lent as a meta
         // forward's are; the walk copies none of them to the device.
         let slot = self.fill_slot(|columns| runner.idle_inputs(bucket, columns))?;
-        let planning = cuda.launching.planning(cuda.stream.clone(), allocator)?;
+        let planning =
+            cuda.launching
+                .planning(cuda.stream.clone(), allocator.address(), scratch)?;
         planning.set_kernels(Arc::clone(kernels));
         let lent = self.lend_values(&planning, slot);
 
@@ -1472,6 +1630,9 @@ impl Graphs {
             })
         });
         let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
+        // The input tensors lie in the region as it stood: a region grown since is the one the
+        // next walk takes.
+        *self.input_block.borrow_mut() = None;
         walked?;
         released?;
 
@@ -1482,6 +1643,7 @@ impl Graphs {
         Ok(PlanCost {
             walk: began.elapsed(),
             planned,
+            reached: planning.reached(),
         })
     }
 

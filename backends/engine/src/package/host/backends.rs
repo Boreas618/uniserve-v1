@@ -512,6 +512,7 @@ impl InterfaceBackend for DeviceBackend {
                 let (axis,): (u32,) = hlse::abi::decode(input)?;
                 reply(host.symmetric_ranks(axis))
             }
+            15 => reply(ops::compute::loads_modules().map_err(|error| error.to_string())),
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }

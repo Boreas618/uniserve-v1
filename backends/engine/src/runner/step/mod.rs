@@ -667,8 +667,9 @@ impl StepRunner {
     ///
     /// - `graphs` are made for [`StepRunner::input_bytes`] bytes of input tensors.
     /// - `stream` is the stream `graphs` replay on, on which the runner issues the slot
-    ///   state's writes; `None` for graphs that hold no device (`Graphs::meta`), whose runner
-    ///   computes over meta tensors.
+    ///   state's writes; `None` for graphs that serve no device (`Graphs::meta` and
+    ///   `Graphs::load_planning`), whose runner holds meta slot, cache and state tensors and
+    ///   allocates no serving device state.
     /// - `cache` is the model's appended contexts, in class order, as the rank's arena lends
     ///   them: each one's page tables `[layers, slots + 1, width]` U32, row `slot - 1` holding
     ///   the pages of the request on that slot and the last row naming no page, with their
@@ -698,9 +699,9 @@ impl StepRunner {
         }
         let (buckets, layout) = stated(&config)?;
 
-        if graphs.enter().is_ok() != stream.is_some() {
+        if graphs.serves_device() != stream.is_some() {
             return Err(Error::Invalid(
-                "a causal runner takes the stream of its graphs, and none for graphs that hold \
+                "a causal runner takes the stream of its graphs, and none for graphs that serve \
                  no device"
                     .into(),
             ));
