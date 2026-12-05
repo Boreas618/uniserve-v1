@@ -99,10 +99,18 @@ pub struct Calibration {
     pub remote: Vec<RemoteCost>,
     /// The platform the host's hardware plugin describes; `None` for a host whose GPUs no plugin
     /// describes, and for one calibrated without GPUs.
+    ///
+    /// This and the next two default to none: the calibration a previous image's Transfer Server
+    /// copied by crosses the daemon's exec in the server's state (`crate::server::exec`), and one
+    /// of an earlier format states none of them. A record file is told stale by its format before
+    /// it is read whole ([`Calibration::current`]), so no record of an earlier format is read so.
+    #[serde(default)]
     pub platform: Option<Platform>,
     /// The rate of each pool of links the plugin states, every link of the pool copying at once.
+    #[serde(default)]
     pub pools: Vec<PoolBandwidth>,
     /// The rate of pitched copies on one link of each class, at the plugin's row widths.
+    #[serde(default)]
     pub rows: Vec<RowBandwidth>,
 }
 
@@ -1282,6 +1290,25 @@ mod tests {
         ] {
             assert!(refused.check().is_err(), "{refused:?} was not refused");
         }
+    }
+
+    /// The calibration a previous image of the earlier format copied by, which crosses the
+    /// daemon's exec in the server's state, is read by this image: it states no platform, pool or
+    /// row rate, and holds together.
+    #[test]
+    fn a_running_calibration_of_the_earlier_format_crosses_the_exec() {
+        let mut earlier = serde_json::to_value(calibration()).unwrap();
+        let fields = earlier.as_object_mut().unwrap();
+        for added in ["platform", "pools", "rows"] {
+            fields.remove(added);
+        }
+        fields.insert("format".into(), 3.into());
+        let running: Calibration = serde_json::from_value(earlier).unwrap();
+        assert_eq!(
+            (running.platform, running.pools, running.rows),
+            (None, vec![], vec![])
+        );
+        assert_eq!(running.links, calibration().links);
     }
 
     /// A calibration that timed NIXL READs into an end states their rates for copy manifests
