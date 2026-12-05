@@ -18,6 +18,7 @@
 //! | `Pin` of a paged block's key, or the `Clone` that copies it | [`arena::Input::Pin`] of its page set to the ledger that holds it, whose queue pair then names it, which fixes it unless the queue pair holds the lease; neither takes a block a page of which another queue pair's workers move ([`arena::Arenas::isolated`]) |
 //! | an answer made by consuming [`Allocate`] or [`Migrate`], a move's end by consuming [`Move`] | the ledger's own [`arena::Allocate::answer`], [`arena::Migrate::answer`], [`arena::Move::finished`] |
 //! | the drop of a paged block's last reference ([`BufferPool::reclaim`]) | [`arena::Input::Release`] of its pages, its readers having ended |
+//! | a placement of a page set the pool no longer waits for (its session closed while the allocator was asked) | [`arena::Input::Release`] of the set's pages: no table names them and no step of the closed session runs |
 //! | `Advance` of any group | [`arena::Input::Advance`] to every ledger: a shared page's readers may be of another session |
 //! | the end of an input that gives up pages (a request, a tick, a task's end, a borrow's end, a roll-back, a session's end) | [`arena::Input::Advance`] of the pool's first group's word again, or with no group open of each ledger's own first word ([`BufferPool::return_due`]): the pages given up under stamps already reached return to the allocator before the next input |
 //! | `Instance` | [`arena::Input::Instance`] to the ledger the queue pair holds the lease of |
@@ -134,8 +135,8 @@ pub(crate) enum Continuation {
 /// What a ledger's output asks of the pool itself: the outputs the pool carries out are
 /// forwarded to its backend as they leave the ledger.
 pub(crate) enum Effect {
-    /// The page set `set` is placed at `pages`, in demand order.
-    Placed { set: usize, pages: Vec<Page> },
+    /// The page set `set` is placed at `pages`, in demand order, by the ledger of `ledger`.
+    Placed { ledger: QueueId, set: usize, pages: Vec<Page> },
     /// A page of page set `set` moved from `from` to `to`.
     Repointed { set: usize, from: Page, to: Location },
     /// The page sets of `demands` found no room.
@@ -808,7 +809,7 @@ impl BufferPool {
                 }
                 arena::Output::Place(pl) => {
                     let (set, pages) = pl.into_parts();
-                    effects.push(Effect::Placed { set, pages });
+                    effects.push(Effect::Placed { ledger: queue, set, pages });
                 }
                 arena::Output::Repointed(r) => {
                     let (set, from, to) = r.into_parts();
@@ -909,17 +910,24 @@ impl BufferPool {
             decreases rest@.len(),
         {
             match rest.remove(0) {
-                Effect::Placed { set, pages } => self.placed(set, pages),
+                Effect::Placed { ledger, set, pages } => self.placed(ledger, set, pages),
                 Effect::Repointed { set, from, to } => self.repointed(set, from, to),
                 Effect::Short { demands } => self.short(demands),
             }
         }
     }
 
-    /// The page set `set` is placed: each of its blocks takes its pages, in demand order, and
-    /// the set's request is completed with the blocks its owner still holds. A set the pool does
-    /// not wait for is ignored.
-    fn placed(&mut self, set: usize, pages: Vec<Page>)
+    /// The page set `set` is placed by the ledger of `ledger`: each of its blocks takes its
+    /// pages, in demand order, and the set's request is completed with the blocks its owner still
+    /// holds.
+    ///
+    /// A set the pool does not wait for any more was given up with its session, which closed
+    /// while the allocator was asked ([`Self::close_ledgers`]): its blocks are gone and no table
+    /// names its pages, so the ledger takes them back at once. No batch reads or writes them: the
+    /// closed session's batches all ended at its close, and only a `Place` completion, which the
+    /// set no longer has a request for, would tell a batch where they are. The caller's input
+    /// returns them to the allocator ([`Self::return_due`]).
+    fn placed(&mut self, ledger: QueueId, set: usize, pages: Vec<Page>)
         requires
             old(self).inv(),
         ensures
@@ -938,7 +946,16 @@ impl BufferPool {
     {
         let placing = match self.placing_remove(set as u64) {
             Some(p) => p,
-            None => return,
+            None => {
+                if pages.len() > 0 {
+                    // A release makes no placement, move end or shortage.
+                    let _ = self.ledger_take(
+                        ledger,
+                        arena::Input::Release { block: set as BlockId, pages, after: Vec::new() },
+                    );
+                }
+                return;
+            }
         };
         let ghost after_rm = self.ghost_held@;
         proof {
