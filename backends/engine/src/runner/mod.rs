@@ -30,8 +30,12 @@
 //!    order they were queued. Copies start only with a batch the engine numbered and that every
 //!    rank of the group runs; never with an expert join, or a batch one rank runs alone.
 //! 3. [`Runner::execute`] with the batch and the tables.
-//! 4. [`Runner::wait_copies`] on every runner that was passed copies in step 2, once the batch's
-//!    runner returned.
+//!
+//! Each of these returns the device work it issued as [`platform::Pending`] work: the leases it
+//! holds and a point behind it on each stream it was issued on, and [`Runner::execute`] the
+//! observed end of the batch's own work ([`platform::Done`]). The worker joins them, with the
+//! copies of the page moves the batch carries, and observes them once: that observation is the
+//! batch's end ([`crate::worker`]), and nothing ends a batch but it.
 //!
 //! ## Which runner runs a copy
 //!
@@ -69,11 +73,12 @@
 //! - A batch writes only entries [`BlockTables::writable`] states writable; a row that would write
 //!   a read-only entry, or a position without an entry, is refused before anything is launched.
 //! - [`Runner::copy`] issues each copy from its first run to its second on the rank's copy stream,
-//!   and writes nothing but the second run. The end of the batch the copies start with covers
-//!   them: [`Runner::wait_copies`] returns only once the device has completed the copies the
-//!   runner issued, also when `copy` failed after issuing part of them.
-//! - [`Runner::execute`] returns only once the device has completed the batch: the worker counts
-//!   the batch as ended, and lets the buffer pool reuse what it addressed, on its return.
+//!   and writes nothing but the second run. It returns the pending work of every copy it issued,
+//!   also when it failed after issuing part of them, so the end of the batch the copies start
+//!   with covers them.
+//! - [`Runner::execute`] returns the observed end of the batch's work on the runner's streams:
+//!   the worker counts the batch as ended, and lets the buffer pool reuse what it addressed, only
+//!   once it observed that end joined with the batch's other pending work.
 
 //!
 //! ## The runners
@@ -93,10 +98,7 @@ pub mod model;
 pub(crate) mod policy;
 pub mod step;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use platform::{Issued, Lease, Stream};
+use platform::{Done, Issued, Lease, Pending, Stream};
 use tensor::Tensor;
 
 pub use step::StepRunner;
@@ -111,61 +113,6 @@ use crate::memory::tables::{BlockCopy, BlockTables, Change};
 pub use crate::error::RunnerId;
 
 pub use self::graphs::Forward;
-
-/// An asynchronous completion handle for device/host copies started with a batch.
-///
-/// Wrapped in an `Arc` and shared between the runner's in-flight set (for `settle()` barriers)
-/// and an overlapping batch's lander thread so the device worker thread never blocks on
-/// `cuEventSynchronize` and never drains a later pipelined batch's copy events.
-pub struct CopyWait {
-    /// The copies behind their point until a wait observed it.
-    copies: std::sync::Mutex<Option<platform::Behind>>,
-    done: AtomicBool,
-}
-
-impl CopyWait {
-    /// A wait for `copies`, issued copies behind the point recorded after them.
-    pub fn new(copies: platform::Behind) -> Self {
-        Self {
-            copies: std::sync::Mutex::new(Some(copies)),
-            done: AtomicBool::new(false),
-        }
-    }
-
-    /// Blocks until the device passed the copies, returning immediately if an earlier caller
-    /// already observed it; the copies' leases return then.
-    ///
-    /// # Errors
-    ///
-    /// A device fault reported for the copies, to the caller that observed it and to every
-    /// later one.
-    pub fn wait(&self) -> Result<()> {
-        if self.done.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        // The lock is held across the wait, so a second caller returns only once the copies
-        // were observed.
-        let mut copies = service::lock(&self.copies);
-        if self.done.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        match copies.take() {
-            Some(pending) => pending.wait()?,
-            None => {
-                return Err(crate::error::Error::State(
-                    "the wait for a batch's copies failed before",
-                ));
-            }
-        }
-        self.done.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    /// Reports whether this wait has already completed.
-    pub fn is_done(&self) -> bool {
-        self.done.load(Ordering::Acquire)
-    }
-}
 
 /// A runner's two forward instances on its worker's capture thread: the capture instance over
 /// graphs beside the runner's and the planning instance over a planning walk's graphs
@@ -530,7 +477,9 @@ pub trait Runner: Forward {
     fn prepare_inputs(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Bucket>;
 
     /// One step: prepare the inputs from `batch` and `tables`, run the bucket's graph, read the
-    /// outputs. It returns once the device has completed the step.
+    /// outputs. Returns the outputs with the observed end of the step's work on every stream of
+    /// the runner it was issued on: the outputs are read on the host only once the device
+    /// completed the step.
     ///
     /// For a batch whose work [`Runner::start`] started, it is called once that work ended: it
     /// writes what host work produced into the memory `start` found the batch's blocks at, or
@@ -540,7 +489,7 @@ pub trait Runner: Forward {
     /// # Errors
     ///
     /// As [`Runner::prepare_inputs`], or the device's failure.
-    fn execute(&mut self, batch: &Batch, tables: &BlockTables) -> Result<BatchOutput>;
+    fn execute(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Done<BatchOutput>>;
 
     /// Starts the work of `batch`, a batch with rows, that runs on beyond this call, and returns
     /// whether it started any: host work on a thread that is not the worker's, whose reads of
@@ -551,6 +500,10 @@ pub trait Runner: Forward {
     /// with the same batch; it performs other jobs in between, the next batch's start
     /// included, so a device runner issues the next step behind this one on its stream.
     ///
+    /// `copies` is the pending work of the copies that started with the batch: a runner that
+    /// starts work takes it, observes it on the thread that lands the batch, and joins its end
+    /// into the end [`Runner::execute`] returns; one that starts none leaves it to the worker.
+    ///
     /// # Errors
     ///
     /// What refuses the batch; no work of it is left running then. The default starts none: the
@@ -559,10 +512,10 @@ pub trait Runner: Forward {
         &mut self,
         batch: &std::sync::Arc<Batch>,
         tables: &BlockTables,
-        copy_waits: &mut Vec<Arc<CopyWait>>,
+        copies: &mut Option<Pending<()>>,
         resume: Waker,
     ) -> Result<bool> {
-        let _ = (batch, tables, copy_waits, resume);
+        let _ = (batch, tables, copies, resume);
         Ok(false)
     }
 
@@ -581,15 +534,17 @@ pub trait Runner: Forward {
     /// run's units are new to their owner and must be reset before a forward reads them. Called
     /// on every runner of the rank before the forward of every batch, with every change until every runner wrote it: after a failed write the same changes, and
     /// those made since, are passed again, so writing a change twice must leave what writing it
-    /// once does.
+    /// once does. Returns the pending work of the writes and resets it issued, which the end of
+    /// the batch they precede covers.
     ///
     /// # Errors
     ///
-    /// What writing the device's table fails with; the batch then fails. The default keeps no
-    /// device table and accepts every change.
-    fn write_tables(&mut self, changes: &[Change]) -> Result<()> {
+    /// What writing the device's table fails with; the batch then fails, and its failure observes
+    /// the device before anything is given up. The default keeps no device table, accepts every
+    /// change and issues nothing.
+    fn write_tables(&mut self, changes: &[Change]) -> Result<Pending<()>> {
         let _ = changes;
-        Ok(())
+        Ok(Pending::new((), Vec::new(), Vec::new()))
     }
 
     /// Copies each page of `moves` to its new place, `(from, to)`, both in memory the runner holds
@@ -628,57 +583,36 @@ pub trait Runner: Forward {
 
     /// Issues `copies`, whose runs all lie in regions the runner maps ([`Runner::maps`]), on the
     /// rank's copy stream, each from its first run to its second, ahead of the batch the
-    /// worker runs next, whose end covers them ([`Runner::wait_copies`]).
+    /// worker runs next, whose end covers them. Returns the pending work of every copy issued,
+    /// whose value states whether all of `copies` were: when one could not be issued, the worker
+    /// reports every one of `copies` failed (`Finish { ok: false }`) and still runs the batch,
+    /// whose end covers whatever was issued.
     ///
-    /// # Errors
-    ///
-    /// When a copy cannot be issued. The worker then reports every one of `copies` failed
-    /// (`Finish { ok: false }`) and still runs the batch, whose end covers whatever was issued.
     /// The default refuses every copy: a runner that maps no region is passed none.
-    fn copy(&mut self, copies: &[BlockCopy]) -> Result<()> {
-        match copies.first() {
+    fn copy(&mut self, copies: &[BlockCopy]) -> Pending<Result<()>> {
+        let issued = match copies.first() {
             Some(copy) => Err(crate::error::Error::Unsupported(format!(
                 "this runner holds no request memory to run the copies of request {}",
                 copy.request.0
             ))),
             None => Ok(()),
-        }
-    }
-
-    /// Takes the per-batch asynchronous copy wait handles produced by the immediately preceding
-    /// [`Runner::copy`] call, when every copy it issued is covered by those handles alone.
-    ///
-    /// Returns `None` for runners that require synchronous [`Runner::wait_copies`] at batch end.
-    fn take_copy_waits(&mut self) -> Option<Vec<Arc<CopyWait>>> {
-        None
-    }
-
-    /// Returns once the device has completed every copy [`Runner::copy`] issued, also when
-    /// another runner serves the batch the copies started with. The worker calls it on each
-    /// runner it passed copies to once the batch's runner returned, and on every runner before
-    /// a job that needs nothing in flight on the device.
-    ///
-    /// # Errors
-    ///
-    /// The device's failure; whether the copies ended is then unknown. The default waits for
-    /// nothing: a runner that maps no region issues no copy.
-    fn wait_copies(&mut self) -> Result<()> {
-        Ok(())
+        };
+        Pending::new(issued, Vec::new(), Vec::new())
     }
 
     /// Makes request slot `slot`'s live blocks hold the state the request continues from,
     /// before they leave the runner (a lend of the request to another engine): a runner that
     /// keeps a request's recurrent state in other pages of its own returns it to the live blocks
-    /// behind every step launched before, and returns once the device has done so, so a copy of
-    /// the live blocks that follows reads it. The default keeps the state in the live blocks
-    /// always, and does nothing.
+    /// behind every step launched before, and returns the pending work of that return, which the
+    /// worker observes before a copy of the live blocks reads them. The default keeps the state
+    /// in the live blocks always, and issues nothing.
     ///
     /// # Errors
     ///
-    /// A slot outside the runner's; the device's failure.
-    fn settle_slot(&mut self, slot: u32) -> Result<()> {
+    /// A slot outside the runner's; the driver's refusal.
+    fn settle_slot(&mut self, slot: u32) -> Result<Pending<()>> {
         let _ = slot;
-        Ok(())
+        Ok(Pending::new((), Vec::new(), Vec::new()))
     }
 }
 

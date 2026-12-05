@@ -119,7 +119,6 @@ struct LoggingRunner {
     /// test states fewer.
     regions: Vec<u8>,
     /// Whether the runner issued copies that no wait has covered yet.
-    copying: bool,
     /// Where a runner that serves its batches as steps in flight hands the test each batch it
     /// launched with what wakes the worker for its landing, which the test calls when the
     /// batch's device work ends; `None` for a runner that serves a batch in one turn.
@@ -165,7 +164,6 @@ impl LoggingRunner {
             log: Arc::clone(log),
             held: None,
             regions: vec![DEVICE, HOST, PRODUCTS[0], PRODUCTS[1]],
-            copying: false,
             in_flight: None,
             launched: Vec::new(),
             writes: None,
@@ -229,7 +227,6 @@ impl Runner for LoggingRunner {
             log: Arc::clone(&self.log),
             held: None,
             regions: self.regions.clone(),
-            copying: false,
             in_flight: None,
             launched: Vec::new(),
             writes: None,
@@ -256,7 +253,7 @@ impl Runner for LoggingRunner {
         &mut self,
         batch: &Arc<Batch>,
         tables: &BlockTables,
-        _copy_waits: &mut Vec<Arc<crate::runner::CopyWait>>,
+        _copies: &mut Option<platform::Pending<()>>,
         resume: Waker,
     ) -> Result<bool> {
         let _ = tables;
@@ -270,7 +267,11 @@ impl Runner for LoggingRunner {
         Ok(true)
     }
 
-    fn execute(&mut self, batch: &Batch, tables: &BlockTables) -> Result<BatchOutput> {
+    fn execute(
+        &mut self,
+        batch: &Batch,
+        tables: &BlockTables,
+    ) -> Result<platform::Done<BatchOutput>> {
         // The landing of a batch `start` launched, once its device work ended.
         if let Some(at) = self.launched.iter().position(|id| *id == batch.id.0) {
             self.launched.remove(at);
@@ -278,7 +279,7 @@ impl Runner for LoggingRunner {
             if batch.id.0 == REFUSED {
                 return Err(Error::Invalid("the runner refuses this batch".into()));
             }
-            return Ok(BatchOutput {
+            return issued_nothing(BatchOutput {
                 calls: batch
                     .requests
                     .iter()
@@ -316,7 +317,7 @@ impl Runner for LoggingRunner {
             self.graphs.generation()
         ));
 
-        Ok(BatchOutput {
+        issued_nothing(BatchOutput {
             calls: batch
                 .requests
                 .iter()
@@ -332,9 +333,12 @@ impl Runner for LoggingRunner {
     }
 
     /// States each position a write is passed, refusing the writes the test asked it to.
-    fn write_tables(&mut self, changes: &[crate::memory::tables::Change]) -> Result<()> {
+    fn write_tables(
+        &mut self,
+        changes: &[crate::memory::tables::Change],
+    ) -> Result<platform::Pending<()>> {
         let Some(refusing) = self.writes.as_mut() else {
-            return Ok(());
+            return Ok(platform::Pending::new((), Vec::new(), Vec::new()));
         };
         let positions: Vec<(u32, u32, Option<Run>)> = changes
             .iter()
@@ -350,7 +354,7 @@ impl Runner for LoggingRunner {
             return Err(Error::Invalid("the runner refuses the write".into()));
         }
         self.state(format!("write {positions:?}"));
-        Ok(())
+        Ok(platform::Pending::new((), Vec::new(), Vec::new()))
     }
 
     fn maps(&mut self, region: u8) -> bool {
@@ -372,7 +376,7 @@ impl Runner for LoggingRunner {
         }
     }
 
-    fn copy(&mut self, copies: &[BlockCopy]) -> Result<()> {
+    fn copy(&mut self, copies: &[BlockCopy]) -> platform::Pending<Result<()>> {
         let copies: Vec<(u64, Vec<(Run, Run)>)> = copies
             .iter()
             .map(|copy| {
@@ -384,17 +388,15 @@ impl Runner for LoggingRunner {
             })
             .collect();
         self.state(format!("copy {copies:?}"));
-        self.copying = true;
-        Ok(())
+        // The runner holds no device: its copies are issued on no stream.
+        platform::Pending::new(Ok(()), Vec::new(), Vec::new())
     }
+}
 
-    /// States the wait that covers the copies issued since the last one.
-    fn wait_copies(&mut self) -> Result<()> {
-        if std::mem::take(&mut self.copying) {
-            self.state("wait for copies".to_owned());
-        }
-        Ok(())
-    }
+/// The output of a batch whose runner holds no device and issues nothing: its work ends as it is
+/// made.
+fn issued_nothing(output: BatchOutput) -> Result<platform::Done<BatchOutput>> {
+    Ok(platform::Pending::new(output, Vec::new(), Vec::new()).wait()?)
 }
 
 /// A call's output that sampled `token`.

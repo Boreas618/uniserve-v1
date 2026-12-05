@@ -322,7 +322,11 @@ impl Runner for TinyRunner {
         Ok(bucket)
     }
 
-    fn execute(&mut self, _batch: &Batch, _tables: &BlockTables) -> Result<BatchOutput> {
+    fn execute(
+        &mut self,
+        _batch: &Batch,
+        _tables: &BlockTables,
+    ) -> Result<platform::Done<BatchOutput>> {
         Err(Error::State("the cases drive the graphs themselves"))
     }
 }
@@ -580,7 +584,11 @@ impl Runner for Copies {
         Ok(bucket)
     }
 
-    fn execute(&mut self, _batch: &Batch, _tables: &BlockTables) -> Result<BatchOutput> {
+    fn execute(
+        &mut self,
+        _batch: &Batch,
+        _tables: &BlockTables,
+    ) -> Result<platform::Done<BatchOutput>> {
         Err(Error::State("the cases drive the graphs themselves"))
     }
 }

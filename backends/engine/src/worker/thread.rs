@@ -289,16 +289,20 @@ impl Thread {
     ///
     /// NCCL's destroy waits for the communicator's work and for every graph that captured it,
     /// so it follows the graphs' release. A transport's release meets the union's other members,
-    /// whose workers retire alike when the engine closes their queues. A device with a sticky
-    /// error, whose work never retires, leaves its transports and its communicators to the
-    /// process's exit.
+    /// whose workers retire alike when the engine closes their queues.
+    ///
+    /// The runners and the capture thread are released only once the device was observed to
+    /// have passed everything the rank issued ([`platform::quiesce`]). A device with a sticky
+    /// error, or whose observation fails, never states that its work ended: the runners, the
+    /// capture thread, the transports and the communicators are quarantined for the process's
+    /// life instead, so nothing a use may still address is released.
     fn retire(self) {
         let Self {
             device,
             mut runners,
             groups,
             capturer,
-            sticky,
+            mut sticky,
             ..
         } = self;
 
@@ -309,20 +313,28 @@ impl Thread {
             .filter_map(|runner| runner.leave_union())
             .collect();
 
+        if sticky.is_none()
+            && let Some(device) = device
+            && let Err(error) = platform::quiesce(device)
+        {
+            sticky = Some(error);
+        }
+        if let Some(error) = sticky {
+            tracing::warn!(
+                ?device,
+                %error,
+                "the device's work cannot be observed ended: the runners, transports and \
+                 communicators are kept for the process's life"
+            );
+            platform::reclaim::quarantine((runners, capturer, members, groups));
+            return;
+        }
+
         // The capture thread's instances hold groups beside the runners' and the graphs they
         // captured; the runners hold the graphs that serve.
         drop(capturer);
         drop(runners);
 
-        if let Some(error) = sticky {
-            tracing::warn!(
-                ?device,
-                %error,
-                "the device's context failed: its transports and communicators are left to the \
-                 process's exit"
-            );
-            return;
-        }
         for member in members {
             if let Err(error) = member.release() {
                 tracing::warn!(
@@ -455,15 +467,11 @@ impl Thread {
     }
 
     /// The group's job number `sequence` failed. It ends only once the device has passed
-    /// everything the runners issued ([`Thread::settle`]), which is the observation of its end;
+    /// everything the rank issued ([`Thread::quiesce`]), which is the observation of its end;
     /// while that is unknown it stays open, and nothing after it counts as ended.
     fn end_failed(&mut self, sequence: u64) {
-        let failed = Pending::new(BatchEnd::of(sequence), Vec::new(), Vec::new());
-        let observed = self
-            .settle()
-            .and_then(|()| failed.wait().map_err(Error::from));
-        match observed {
-            Ok(end) => self.end(end),
+        match self.quiesce() {
+            Ok(quiet) => self.end(quiet.map(|()| BatchEnd::of(sequence))),
             Err(error) => tracing::error!(
                 device = ?self.device,
                 sequence,
@@ -560,10 +568,12 @@ impl Thread {
             } => {
                 if quiesce {
                     // Flush pending host table changes (such as clearing writes queued by
-                    // Release/Detach before Sleep, MakeRoom, or Shrink) ahead of settling so no
-                    // GPU table entry keeps naming an arena unit that is about to be unmapped.
-                    self.write_tables()?;
-                    self.settle()?;
+                    // Release/Detach before Sleep, MakeRoom, or Shrink) ahead of the observation,
+                    // so no GPU table entry keeps naming an arena unit that is about to be
+                    // unmapped; the observation of the device covers the writes.
+                    let written = self.write_tables()?;
+                    self.quiesce()?;
+                    written.wait()?;
                 }
                 operation(&mut self.runners)?;
                 Ok(done)
@@ -582,9 +592,11 @@ impl Thread {
             if let Request::Lend { owner, .. } = request
                 && let Some(slot) = self.tables.slot(*owner)
             {
+                let mut settled = Pending::new((), Vec::new(), Vec::new());
                 for runner in &mut self.runners {
-                    runner.settle_slot(slot)?;
+                    settled.join(runner.settle_slot(slot)?);
                 }
+                settled.wait()?;
             }
             self.tables.apply(request)?;
             add_stamp(request, group, self.numbered.launched());
@@ -631,27 +643,19 @@ impl Thread {
             self.carry_moves((sequence, batch.copy_budget));
         }
         let writing = service::span::now();
-        let wrote_tables = self.write_tables()?;
+        // The table writes and resets every runner issued on its stream end with the batch,
+        // whichever runner serves it.
+        let written = self.write_tables()?;
         service::span::interval(
             service::span::Stage::Tables,
             step,
             writing,
             service::span::now(),
         );
-        if wrote_tables && forwards(&batch) && self.runners.len() > 1 {
-            // Sibling runners received table writes on their own streams inside this batch's
-            // scope and will not run a forward for it; observe their streams before the batch can
-            // end.
-            for (other, runner) in self.runners.iter().enumerate() {
-                if other != index {
-                    runner.graphs().wait()?;
-                }
-            }
-        }
         let mut copies = if sequence.is_some() && !is_alone {
-            self.start_copies(index, batch.copy_budget)
+            self.start_copies(index, batch.copy_budget, written)
         } else {
-            (Vec::new(), Vec::new(), Vec::new())
+            Started::written(written)
         };
         service::span::interval(
             service::span::Stage::Prepare,
@@ -678,7 +682,7 @@ impl Thread {
             let queue = Arc::clone(&self.queue);
             let resume: Waker = Arc::new(move || queue.resume(sequence));
 
-            match self.runners[index].start(&batch, &self.tables, &mut copies.2, resume) {
+            match self.runners[index].start(&batch, &self.tables, &mut copies.copied, resume) {
                 Ok(false) => {}
                 Ok(true) => {
                     return Ok(ControlFlow::Continue(Job::Resume {
@@ -689,22 +693,11 @@ impl Thread {
                         guard,
                     }));
                 }
-                Err(error) => return Err(self.failed(error, Some(sequence), copies.0)),
+                Err(error) => return Err(self.failed(error, Some(sequence), copies.copies)),
             }
         }
 
-        let mut output = self.runners[index].execute(&batch, &self.tables);
-        if wrote_tables && !forwards(&batch) {
-            // A batch that runs no forward on any runner's stream (for example, a rowless copy or
-            // release batch, or a host/media batch) still issued table writes and unit resets on
-            // the runners' streams; observe them before the batch ends.
-            output = output.and_then(|out| {
-                for runner in &self.runners {
-                    runner.graphs().wait()?;
-                }
-                Ok(out)
-            });
-        }
+        let output = self.runners[index].execute(&batch, &self.tables);
         let result = self.ended(
             &batch,
             sequence.unwrap_or(self.numbered.launched()),
@@ -716,47 +709,47 @@ impl Thread {
         Ok(ControlFlow::Break(result))
     }
 
-    /// Ends `batch`, numbered `sequence`, whose runner returned `output`, with `copies`, the
-    /// copies that started with it and the runners that issued them; the batch waited `queued.0`
-    /// in the queue, and its first turn began at `queued.1`. Returns the output and the stamped
-    /// `Finish` of each copy, with the batch's observed end.
+    /// Ends `batch`, numbered `sequence`, whose runner returned `output`, the observed end of
+    /// its own work, with `started`, the copies that started with it and the table writes before
+    /// it; the batch waited `queued.0` in the queue, and its first turn began at `queued.1`.
+    /// Returns the output and the stamped `Finish` of each copy, with the batch's observed end.
     ///
     /// # Errors
     ///
-    /// The runner's failure, or a wait for the copies or the moves that failed, carrying the
-    /// copies' `Finish { ok: false }` ([`Thread::failed`]).
+    /// The runner's failure, or a wait for the copies, the writes or the moves that failed,
+    /// carrying the copies' `Finish { ok: false }` ([`Thread::failed`]).
     fn ended(
         &mut self,
         batch: &Batch,
         sequence: u64,
-        output: Result<BatchOutput>,
-        (copies, sync_issuers, copy_waits): Started,
-        (queued, started): (Duration, Instant),
+        output: Result<Done<BatchOutput>>,
+        started: Started,
+        (queued, turned): (Duration, Instant),
     ) -> Result<Ended> {
-        // Wait for any per-batch copy events that were not handed off to a lander thread, and
-        // for runners that still require a synchronous `wait_copies` barrier.
+        let Started {
+            copies,
+            copied,
+            written,
+        } = started;
+
+        // The batch's end is the runner's observed end of its work joined with every other work
+        // the batch carried, observed in one wait: the table writes and resets on each runner's
+        // stream, the copies that started with it (unless its runner's lander observed them), and
+        // the copies of its page moves. The buffer pool gives out what any of them addressed only
+        // once the batch ended.
         let output = output.and_then(|output| {
-            for wait in &copy_waits {
-                wait.wait()?;
-            }
-            for &index in &sync_issuers {
-                self.runners[index].wait_copies()?;
-            }
-            Ok(output)
-        });
-        // The batch's end is observed from the pending work it carried that no runner observes
-        // for it, the copies of its moves (holding both their leases and completion points): the
-        // batch may run no device work behind them, and its end lets the buffer pool give their
-        // sources out again. The runner observed the forward's readback and the waits above the
-        // host copies.
-        let output = output.and_then(|output| {
-            let mut pending = Pending::new(BatchEnd::of(sequence), Vec::new(), Vec::new());
+            let mut pending = written;
+            pending.join(copied.unwrap_or_else(|| Pending::new((), Vec::new(), Vec::new())));
             if let Some(carried) = self.moved.get_mut(&sequence) {
                 for move_copy in std::mem::take(&mut carried.copies) {
                     pending.join(move_copy);
                 }
             }
-            let end = pending.wait()?;
+            let carried = pending.wait()?;
+            let (end, output) = carried
+                .join(output)
+                .map(|((), output)| (BatchEnd::of(sequence), output))
+                .split();
             Ok((output, end))
         });
         let (mut output, end) = match output {
@@ -799,7 +792,7 @@ impl Thread {
                 function = %batch.function,
                 batch = batch.id.0,
                 queued_ms = queued.as_millis() as u64,
-                total_ms = started.elapsed().as_millis() as u64,
+                total_ms = turned.elapsed().as_millis() as u64,
                 "a media batch was executed"
             );
         }
@@ -869,8 +862,8 @@ impl Thread {
     /// The failure of a batch, numbered `sequence` when it is a numbered one, whose runner failed
     /// with `error` after `copies` started with it.
     ///
-    /// Once the device has passed everything the runners issued, their copies and the copies of
-    /// the moves carried with the batch included ([`Thread::settle`]), each copy is reported
+    /// Once the device has passed everything the rank issued, their copies and the copies of
+    /// the moves carried with the batch included ([`Thread::quiesce`]), each copy is reported
     /// failed: its result is unknown, and the scheduler learns it with the batch instead of at
     /// its bound. The failure then carries their `Finish { ok: false }`, stamped with this batch,
     /// and the moves' `Moved` ([`Error::Copies`]). While the device's progress is unknown it
@@ -887,8 +880,8 @@ impl Thread {
             return error;
         }
         // The moves stay the batch's until the device passed their copies: a batch whose device
-        // work cannot be awaited keeps them, and `Thread::end`'s settling waits for them again.
-        if let Err(unsettled) = self.settle() {
+        // work cannot be observed keeps them, and their pending work is quarantined.
+        if let Err(unsettled) = self.quiesce() {
             tracing::error!(
                 device = ?self.device,
                 %unsettled,
@@ -903,7 +896,7 @@ impl Thread {
         let given_up = copies.into_iter().map(|(copy, _)| (copy, false)).collect();
         match self.finish(given_up, sequence.unwrap_or(self.numbered.launched())) {
             Ok(mut finished) => {
-                // The device ran each move's copy (`settle`): its entries name the new place, and
+                // The device ran each move's copy (`quiesce`): its entries name the new place, and
                 // it is reported as carried out.
                 let carried = sequence
                     .and_then(|sequence| self.moved.remove(&sequence))
@@ -918,7 +911,9 @@ impl Thread {
         }
     }
 
-    /// Hands every runner the tables' changes since they were last written.
+    /// Hands every runner the tables' changes since they were last written, and returns the
+    /// pending work of the writes and resets they issued on their streams, which the end of the
+    /// job that follows covers.
     ///
     /// The changes leave the tables only once every runner wrote them ([`BlockTables::written`]).
     /// A write that fails fails the job that called it, and the changes stay stated whole: the
@@ -928,18 +923,20 @@ impl Thread {
     ///
     /// # Errors
     ///
-    /// What a runner's table write fails with.
-    fn write_tables(&mut self) -> Result<bool> {
+    /// What a runner's table write fails with; the failed job observes the device before it
+    /// gives anything up.
+    fn write_tables(&mut self) -> Result<Pending<()>> {
+        let mut written = Pending::new((), Vec::new(), Vec::new());
         let changes = self.tables.changes();
         if changes.is_empty() {
-            return Ok(false);
+            return Ok(written);
         }
 
         for runner in &mut self.runners {
-            runner.write_tables(&changes)?;
+            written.join(runner.write_tables(&changes)?);
         }
         self.tables.written();
-        Ok(true)
+        Ok(written)
     }
 
     /// Carries out, with the batch numbered `sequence` that runner `index` runs next, the oldest
@@ -1013,10 +1010,10 @@ impl Thread {
 
     /// Starts, for the batch runner `index` runs next, the oldest copies no batch has started
     /// that the batch's copy budget `budget` admits, each on the runner whose memory holds it
-    /// ([`Thread::copier`]). Returns the copies with whether each was issued, and the runners
-    /// that were passed some: a copy its runner cannot issue, or that no runner maps, is
-    /// reported failed, and the batch still runs.
-    fn start_copies(&mut self, index: usize, budget: u64) -> Started {
+    /// ([`Thread::copier`]). Returns the copies with whether each was issued and the pending work
+    /// of those issued, with `written`, the table writes before the batch: a copy its runner
+    /// cannot issue, or that no runner maps, is reported failed, and the batch still runs.
+    fn start_copies(&mut self, index: usize, budget: u64, written: Pending<()>) -> Started {
         // The queue's order and each copy's bytes over the group are the same on every rank, so
         // every rank starts the same copies with this batch.
         let admitted = admitted(self.tables.queued_copies().map(|(_, bytes)| bytes), budget);
@@ -1059,28 +1056,22 @@ impl Thread {
             }
         }
 
-        // Each runner issues its copies in one call, in the order they were queued. Runners that
-        // return async `CopyWait` handles cover their copies without blocking `thread="device"`.
+        // Each runner issues its copies in one call, in the order they were queued, and returns
+        // the pending work of what it issued, also when it refused part of them.
         let mut issued = BTreeMap::new();
-        let mut sync_issuers = Vec::new();
-        let mut copy_waits = Vec::new();
+        let mut copied = Pending::new((), Vec::new(), Vec::new());
         for (&runner, copies) in &given {
-            let result = self.runners[runner].copy(copies);
-            match &result {
-                Ok(()) => match self.runners[runner].take_copy_waits() {
-                    Some(waits) => copy_waits.extend(waits),
-                    None => sync_issuers.push(runner),
-                },
-                Err(error) => {
-                    tracing::warn!(
-                        device = ?self.device,
-                        runner,
-                        %error,
-                        copies = copies.len(),
-                        "the copies a runner was passed were not issued and are reported failed"
-                    );
-                    sync_issuers.push(runner);
-                }
+            let mut pending = self.runners[runner].copy(copies);
+            let result = std::mem::replace(pending.value_mut(), Ok(()));
+            copied.join(pending);
+            if let Err(error) = &result {
+                tracing::warn!(
+                    device = ?self.device,
+                    runner,
+                    %error,
+                    copies = copies.len(),
+                    "the copies a runner was passed were not issued and are reported failed"
+                );
             }
             issued.insert(runner, result.is_ok());
         }
@@ -1092,7 +1083,11 @@ impl Thread {
                 (request, ok)
             })
             .collect();
-        (started, sync_issuers, copy_waits)
+        Started {
+            copies: started,
+            copied: Some(copied),
+            written,
+        }
     }
 
     /// The runner that runs a copy whose runs lie in `regions`, those of both runs of each of its
@@ -1809,14 +1804,20 @@ impl Thread {
         ))
     }
 
-    /// Waits for the device to pass everything the runners issued: the last forward of every
-    /// runner's graphs, every copy a runner issued ([`Runner::wait_copies`]) and the pending
-    /// copies of every move carried with a batch that has not ended, whose points it observes.
-    /// What a job that needs nothing in flight on the device starts with.
-    fn settle(&mut self) -> Result<()> {
-        for runner in &mut self.runners {
-            runner.graphs().wait()?;
-            runner.wait_copies()?;
+    /// Observes that the device passed everything the rank issued: a point on every stream of
+    /// the device the process created ([`platform::quiesce`]), which covers every forward, table
+    /// write and copy of the runners; then the pending copies of every move carried with a batch
+    /// that has not ended, whose leases return. What a job that needs nothing in flight on the
+    /// device starts with, and what a failed job's end is observed by.
+    ///
+    /// # Errors
+    ///
+    /// A device fault: whether the work ended is unknown then, and nothing is stated ended; the
+    /// moves' pending work stays with its batches, and what it holds is never released before
+    /// its points are observed.
+    fn quiesce(&mut self) -> Result<Done<()>> {
+        if let Some(device) = self.device {
+            platform::quiesce(device)?;
         }
         let mut pending = Pending::new((), Vec::new(), Vec::new());
         for carried in self.moved.values_mut() {
@@ -1824,8 +1825,7 @@ impl Thread {
                 pending.join(move_copy);
             }
         }
-        pending.wait()?;
-        Ok(())
+        Ok(pending.wait()?)
     }
 
     /// Reads the device's context for a sticky error, keeps the first one found and settles the

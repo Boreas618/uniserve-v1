@@ -550,13 +550,12 @@ fn a_kv_copy_that_starts_with_a_vision_encode_is_run_by_the_causal_runner() {
     let (_, requests) = returned_by(&route.submit(batch(1, "encode_image", 1)).unwrap());
     assert_eq!(requests, [finish(10, true, 1)]);
 
-    // The causal runner issued the copy, and the batch ended once its copies were waited for.
+    // The causal runner issued the copy, which ended with the batch.
     assert_eq!(
         entries(&log),
         [
             "causal: copy [(10, [((0, 160, 1), (1, 160, 1))])]",
             "vision: execute 1 at generation 1",
-            "causal: wait for copies",
         ]
     );
 }
@@ -579,7 +578,6 @@ fn a_copy_no_runner_maps_fails_and_the_copies_beside_it_run() {
         [
             "causal: copy [(11, [((0, 176, 1), (1, 176, 1))])]",
             "causal: execute 1 at generation 1",
-            "causal: wait for copies",
         ]
     );
 

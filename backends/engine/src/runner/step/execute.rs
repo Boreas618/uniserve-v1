@@ -3,9 +3,9 @@
 use super::*;
 
 impl StepRunner {
-    /// Serves one step of `batch` over `tables` and waits for it: everything of
-    /// [`Runner::execute`] but waiting for the copies the batch took.
-    fn serve(&mut self, batch: &Batch, tables: &BlockTables) -> Result<BatchOutput> {
+    /// Serves one step of `batch` over `tables` and observes its end on the runner's stream:
+    /// everything of [`Runner::execute`].
+    fn serve(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Done<BatchOutput>> {
         if !batch.media.is_empty() {
             return Err(Error::Invalid(format!(
                 "batch {} carries media rows, which a token step serves none of",
@@ -21,9 +21,11 @@ impl StepRunner {
 
         // Any other batch that names no call has no rows: it carries the table's changes and the
         // copies alone, which reached the runner before it, and computes nothing. Its output
-        // names no call, and `execute` ends the copies with it.
+        // names no call, and the worker ends the copies with it. The runner issued nothing.
         if batch.requests.is_empty() && batch.columns.calls() == 0 {
-            return Ok(BatchOutput::default());
+            return Ok(
+                platform::Pending::new(BatchOutput::default(), Vec::new(), Vec::new()).wait()?,
+            );
         }
 
         let flight = self.launch(batch, tables, started)?;
@@ -1281,7 +1283,7 @@ impl Runner for StepRunner {
         &mut self,
         batch: &Arc<Batch>,
         tables: &BlockTables,
-        copy_waits: &mut Vec<Arc<CopyWait>>,
+        copies: &mut Option<platform::Pending<()>>,
         resume: Waker,
     ) -> Result<bool> {
         if !self.overlaps(batch) {
@@ -1301,12 +1303,11 @@ impl Runner for StepRunner {
         ))?);
         let landed = Arc::new(Landed::default());
         let event = lock(&readback).event(&flight.pending)?;
-        let batch_copy_waits = std::mem::take(copy_waits);
         let landing = Landing {
             flight,
             batch: Arc::clone(batch),
             event,
-            copy_waits: batch_copy_waits,
+            copies: copies.take(),
             readback,
             landed: Arc::clone(&landed),
             resume,
@@ -1327,46 +1328,38 @@ impl Runner for StepRunner {
     }
 
     /// One step of `batch` over `tables` (module documentation), or the settling of the step
-    /// [`Runner::start`] launched for it, whose outputs its lander thread landed. It returns once
-    /// the device completed the step and the copies [`Runner::copy`] issued for it, whether the
-    /// step was served or failed.
-    fn execute(&mut self, batch: &Batch, tables: &BlockTables) -> Result<BatchOutput> {
+    /// [`Runner::start`] launched for it, whose outputs its lander thread landed with the observed
+    /// end of the step and of the copies that started with it.
+    fn execute(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Done<BatchOutput>> {
         let launched = self
             .flights
             .iter()
             .position(|(id, _)| *id == batch.id)
             .and_then(|at| self.flights.remove(at));
         if let Some((_, landed)) = launched {
-            // Overlapping batches already awaited both their readback and their own `copy_waits`
-            // on the lander thread; do not call `wait_copies()` on the device worker thread, which
-            // would block on a later pipelined batch's copies.
+            // The lander observed the step's end and its copies' on its thread.
             return lock(&landed.0).take().unwrap_or(Err(Error::State(
                 "a step's settling turn came before its lander landed it",
             )));
         }
-
-        let served = self.serve(batch, tables);
-        let ended = if self.pending_copy_waits.is_some() {
-            self.wait_copies()
-        } else {
-            Ok(())
-        };
-        let output = served?;
-        ended?;
-        Ok(output)
+        self.serve(batch, tables)
     }
 
     /// Writes the device block table's `changes` into the pooled page tables and resets the
-    /// units the buffer pool allocated, through the page-work hook ([`PageWork::Tables`]).
+    /// units the buffer pool allocated, through the page-work hook ([`PageWork::Tables`]), on
+    /// the runner's stream, and returns the pending work behind them there.
     ///
     /// # Errors
     ///
     /// What the hook refuses; [`Error::Invalid`] for changes given to a runner that was given
     /// nothing that writes its tables.
-    fn write_tables(&mut self, changes: &[Change]) -> Result<()> {
+    fn write_tables(&mut self, changes: &[Change]) -> Result<platform::Pending<()>> {
         match self.page_work.as_mut() {
-            Some(hook) => hook(PageWork::Tables(changes)),
-            None if changes.is_empty() => Ok(()),
+            Some(hook) => {
+                hook(PageWork::Tables(changes))?;
+                self.graphs.behind()
+            }
+            None if changes.is_empty() => Ok(platform::Pending::new((), Vec::new(), Vec::new())),
             None => Err(Error::Invalid(format!(
                 "{} changes of the device block table reach a runner that was given nothing \
                  that writes its page tables",
@@ -1407,48 +1400,35 @@ impl Runner for StepRunner {
         cached.get()
     }
 
-    fn copy(&mut self, copies: &[BlockCopy]) -> Result<()> {
-        self.pending_copy_waits = None;
-        let mut waits = Vec::new();
-
-        match self.page_work.as_mut() {
-            Some(hook) => hook(PageWork::Copies(copies, &mut waits))?,
-            None => {
-                if let Some(copy) = copies.iter().find(|copy| !copy.pages.is_empty()) {
-                    return Err(Error::Unsupported(format!(
-                        "the copies of request {} reach a runner that was given nothing that \
-                         issues them",
-                        copy.request.0
-                    )));
-                }
-            }
-        }
-        self.pending_copy_waits = Some(waits);
-        Ok(())
+    fn copy(&mut self, copies: &[BlockCopy]) -> platform::Pending<Result<()>> {
+        let mut copied = platform::Pending::new((), Vec::new(), Vec::new());
+        let issued = match self.page_work.as_mut() {
+            Some(hook) => hook(PageWork::Copies(copies, &mut copied)),
+            None => match copies.iter().find(|copy| !copy.pages.is_empty()) {
+                Some(copy) => Err(Error::Unsupported(format!(
+                    "the copies of request {} reach a runner that was given nothing that \
+                     issues them",
+                    copy.request.0
+                ))),
+                None => Ok(()),
+            },
+        };
+        // Whatever was issued before a refusal stays in the pending work the batch's end covers.
+        let mut pending = platform::Pending::new(issued, Vec::new(), Vec::new());
+        pending.join(copied);
+        pending
     }
 
-    fn take_copy_waits(&mut self) -> Option<Vec<Arc<CopyWait>>> {
-        self.pending_copy_waits.take()
-    }
-
-    fn wait_copies(&mut self) -> Result<()> {
-        self.pending_copy_waits = None;
-        match self.page_work.as_mut() {
-            Some(hook) => hook(PageWork::Ended),
-            None => Ok(()),
-        }
-    }
-
-    fn settle_slot(&mut self, slot: u32) -> Result<()> {
+    fn settle_slot(&mut self, slot: u32) -> Result<platform::Pending<()>> {
         if self
             .state
             .as_ref()
             .is_none_or(|state| state.spares.is_none())
         {
-            return Ok(());
+            return Ok(platform::Pending::new((), Vec::new(), Vec::new()));
         }
         self.settle(Some(slot))?;
-        self.graphs.wait()
+        self.graphs.behind()
     }
 }
 

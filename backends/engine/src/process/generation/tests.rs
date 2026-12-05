@@ -334,12 +334,19 @@ impl crate::runner::Runner for SourceCheckRunner {
         &mut self,
         _: &crate::batch::Batch,
         _: &crate::memory::tables::BlockTables,
-    ) -> crate::worker::Result<crate::batch::BatchOutput> {
-        Ok(crate::batch::BatchOutput::default())
+    ) -> crate::worker::Result<platform::Done<crate::batch::BatchOutput>> {
+        // The runner holds no device and issues nothing: its work ends as it is made.
+        Ok(
+            platform::Pending::new(crate::batch::BatchOutput::default(), Vec::new(), Vec::new())
+                .wait()?,
+        )
     }
 
-    fn copy(&mut self, _: &[crate::memory::tables::BlockCopy]) -> crate::worker::Result<()> {
-        Ok(())
+    fn copy(
+        &mut self,
+        _: &[crate::memory::tables::BlockCopy],
+    ) -> platform::Pending<crate::worker::Result<()>> {
+        platform::Pending::new(Ok(()), Vec::new(), Vec::new())
     }
 
     fn maps(&mut self, _: u8) -> bool {

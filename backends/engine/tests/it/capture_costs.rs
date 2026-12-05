@@ -197,7 +197,11 @@ impl Runner for LayeredRunner {
         Ok(bucket)
     }
 
-    fn execute(&mut self, _batch: &Batch, _tables: &BlockTables) -> Result<BatchOutput> {
+    fn execute(
+        &mut self,
+        _batch: &Batch,
+        _tables: &BlockTables,
+    ) -> Result<platform::Done<BatchOutput>> {
         Err(Error::State("the measurement drives the graphs itself"))
     }
 }
