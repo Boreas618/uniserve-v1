@@ -759,7 +759,7 @@ pub(crate) fn refused(message: String) -> CallOutput {
 /// A meta tensor or one over memory no owner lent, or bytes past its lease.
 pub(crate) fn span(tensor: &Tensor, bytes: u64) -> Result<Lease> {
     let operand = ops::operand(tensor)?;
-    let address = operand.ptr().address();
+    let address = operand.address();
     let lease = operand.lease().ok_or_else(|| {
         crate::error::Error::Invariant(format!(
             "a copy names the tensor at {address:#x}, over memory no owner lent"

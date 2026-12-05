@@ -94,8 +94,7 @@ fn writing_a_read_only_shared_block_faults_and_keeps_bytes() {
 
     // Initialize the block while writable (private).
     // SAFETY: segment 0 is mapped writable for `granularity` bytes and synchronized below.
-    unsafe { platform::fill_u8(&at(mapping.address(), granularity), 0xA5, &stream).map(drop) }
-        .unwrap();
+    unsafe { platform::fill_u8(&at(&mapping, 0, granularity), 0xA5, &stream).map(drop) }.unwrap();
     stream.synchronize().unwrap();
 
     // Publish the block: switch its mapping to read-only in place.
@@ -134,8 +133,8 @@ fn writing_a_read_only_shared_block_faults_and_keeps_bytes() {
     // SAFETY: segment 0 remains mapped read-only and synchronized before reading `host`.
     unsafe {
         platform::copy(
-            &locked(host.address(), granularity),
-            &at(mapping.address(), granularity),
+            &locked(&host, 0, granularity),
+            &at(&mapping, 0, granularity),
             &stream,
         )
         .map(drop)
@@ -201,7 +200,7 @@ fn same_process_dual_mapping_child() {
     // 1. Write known byte pattern 0x5A via rw and kernel-write 0x1357_2468 into the first 8 u32s
     //    via rw AFTER both mappings exist, then read back via ro.
     // SAFETY: both mappings cover `bytes` of the same physical allocation and synchronize below.
-    unsafe { platform::fill_u8(&at(rw.address(), bytes), 0x5A, &stream).map(drop) }.unwrap();
+    unsafe { platform::fill_u8(&at(&rw, 0, bytes), 0x5A, &stream).map(drop) }.unwrap();
     let mut rw_addr = rw.address();
     let mut sentinel = 0x1357_2468_u32;
     let mut rw_params: [*mut c_void; 2] = [(&raw mut rw_addr).cast(), (&raw mut sentinel).cast()];
@@ -217,13 +216,9 @@ fn same_process_dual_mapping_child() {
     }
     // SAFETY: `ro` is ReadOnly and `host` is pinned for `bytes`.
     unsafe {
-        platform::copy(
-            &locked(host.address(), bytes),
-            &at(ro.address(), bytes),
-            &stream,
-        )
-        .map(drop)
-        .unwrap();
+        platform::copy(&locked(&host, 0, bytes), &at(&ro, 0, bytes), &stream)
+            .map(drop)
+            .unwrap();
     }
     stream.synchronize().unwrap();
     let observed = read(&host);
@@ -338,8 +333,8 @@ fn same_process_dual_mapping_read_only_faults_and_keeps_bytes() {
         // SAFETY: `parent_ro` and `host` cover `granularity` bytes and synchronize below.
         unsafe {
             platform::copy(
-                &locked(host.address(), granularity),
-                &at(parent_ro.address(), granularity),
+                &locked(&host, 0, granularity),
+                &at(&parent_ro, 0, granularity),
                 &stream,
             )
             .map(drop)

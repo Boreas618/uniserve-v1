@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use ::storage::settings::Transports;
 use platform::{
-    DeviceAllocation, DeviceId, DevicePtr, DeviceRange, Lease, PeerMapping, Protection,
-    SegmentedMapping, Stream,
+    DeviceAllocation, DeviceId, DeviceRange, Lease, PeerMapping, Protection, SegmentedMapping,
+    Stream,
 };
 use rustix::mm::{MapFlags, ProtFlags};
 
@@ -172,7 +172,7 @@ fn exchange(source: Source, destination: Destination, transports: Transports) {
     let (kept, segment, access) = match source {
         Source::Device => {
             let allocation = DeviceAllocation::exportable(device, REGION_BYTES, &[]).unwrap();
-            upload(device, allocation.address(), &bytes);
+            upload(device, &allocation, &bytes);
             (Kept::Device(allocation), Segment::Device, Access::ReadWrite)
         }
         Source::Host => (Kept::Host(bytes), Segment::Host, Access::ReadWrite),
@@ -228,7 +228,7 @@ fn read_into_device(device: DeviceId, agent: &Agent, peer: &str, source: Region)
     )
     .unwrap();
     let before: Vec<u8> = (0..REGION_BYTES).map(destination_byte).collect();
-    upload(device, allocation.address(), &before);
+    upload(device, &allocation, &before);
     let destination = Region {
         segment: Segment::Device,
         address: mapping.address(),
@@ -240,7 +240,7 @@ fn read_into_device(device: DeviceId, agent: &Agent, peer: &str, source: Region)
     let _registration = unsafe { agent.register(destination, Access::ReadWrite) }.unwrap();
 
     read_spans(agent, peer, source, destination);
-    assert_expected(&download(device, allocation.address(), REGION_BYTES));
+    assert_expected(&download(device, &allocation, REGION_BYTES));
 }
 
 /// READs [`SPANS`] of `source` into `destination` and waits for them.
@@ -314,7 +314,7 @@ fn read_into_device_mapped_again(device: DeviceId, agent: &Agent, peer: &str, so
     let before: Vec<u8> = (0..REGION_BYTES).map(destination_byte).collect();
     for key in [DESTINATION_KEY, DESTINATION_KEY + 1] {
         let allocation = DeviceAllocation::retainable(device, length, &[]).unwrap();
-        upload(device, allocation.address(), &before);
+        upload(device, &allocation, &before);
         let descriptor = allocation.export_descriptor().unwrap().unwrap();
         range.import(0, &descriptor).unwrap();
         let destination = Region {
@@ -327,43 +327,49 @@ fn read_into_device_mapped_again(device: DeviceId, agent: &Agent, peer: &str, so
         // dropped, and the host reads the bytes only after the READ.
         let registration = unsafe { agent.register(destination, Access::ReadWrite) }.unwrap();
         read_spans(agent, peer, source, destination);
-        assert_expected(&download(device, allocation.address(), REGION_BYTES));
+        assert_expected(&download(device, &allocation, REGION_BYTES));
         drop(registration);
         range.release(0).unwrap();
     }
 }
 
-/// A lease of the `bytes` of device storage at `address`, of an owner that keeps nothing.
+/// A lease of the first `bytes` of `owner`'s memory, as the owner states its range, of a lender
+/// that keeps nothing.
 ///
 /// # Safety
 ///
-/// The caller keeps the storage mapped until the copies over the lease completed.
-unsafe fn lease_at(address: u64, bytes: usize) -> Lease {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test states the range of memory it holds for the copy"
-    )]
-    let range = DeviceRange::new(DevicePtr::from_address(address), bytes);
+/// The caller keeps `owner` alive until the copies over the lease completed.
+unsafe fn lease_of<'a, O: ?Sized>(owner: &'a O, bytes: usize) -> Lease
+where
+    DeviceRange: From<&'a O>,
+{
+    let range = DeviceRange::from(owner).slice(0, bytes).unwrap();
     // SAFETY: forwarded from the caller.
     unsafe { Lease::new(std::sync::Arc::new(()), range) }
 }
 
-/// Copies `bytes` to device storage at `address` on `device` and waits for the copy.
-fn upload(device: DeviceId, address: u64, bytes: &[u8]) {
+/// Copies `bytes` to the start of `storage` on `device` and waits for the copy.
+fn upload<O: ?Sized>(device: DeviceId, storage: &O, bytes: &[u8])
+where
+    for<'a> DeviceRange: From<&'a O>,
+{
     let stream = Stream::new(device).unwrap();
     // SAFETY: the storage holds `bytes.len()` bytes and outlives the wait below.
-    let to = unsafe { lease_at(address, bytes.len()) };
+    let to = unsafe { lease_of(storage, bytes.len()) };
     platform::copy_from_host(&to, bytes, &stream)
         .unwrap()
         .wait()
         .unwrap();
 }
 
-/// Copies `len` bytes of device storage at `address` on `device` to the host.
-fn download(device: DeviceId, address: u64, len: usize) -> Vec<u8> {
+/// Copies the first `len` bytes of `storage` on `device` to the host.
+fn download<O: ?Sized>(device: DeviceId, storage: &O, len: usize) -> Vec<u8>
+where
+    for<'a> DeviceRange: From<&'a O>,
+{
     let stream = Stream::new(device).unwrap();
     // SAFETY: the storage holds `len` bytes for the call, which returns once the copy ended.
-    let from = unsafe { lease_at(address, len) };
+    let from = unsafe { lease_of(storage, len) };
     let mut bytes = vec![0_u8; len];
     platform::copy_to_host(&mut bytes, &from, &stream).unwrap();
     bytes
@@ -433,7 +439,7 @@ fn device_storage_registered_for_reads_alone_is_read_and_never_written() {
 
     let bytes: Vec<u8> = (0..REGION_BYTES).map(source_byte).collect();
     let allocation = DeviceAllocation::exportable(device, REGION_BYTES, &[]).unwrap();
-    upload(device, allocation.address(), &bytes);
+    upload(device, &allocation, &bytes);
     let region = Region {
         segment: Segment::Device,
         address: allocation.address(),
@@ -449,7 +455,7 @@ fn device_storage_registered_for_reads_alone_is_read_and_never_written() {
     // The other agent's WRITE from storage of its own into the region.
     let written: Vec<u8> = vec![0x5a; REGION_BYTES];
     let local = DeviceAllocation::exportable(device, REGION_BYTES, &[]).unwrap();
-    upload(device, local.address(), &written);
+    upload(device, &local, &written);
     let source = Region {
         segment: Segment::Device,
         address: local.address(),
@@ -471,7 +477,7 @@ fn device_storage_registered_for_reads_alone_is_read_and_never_written() {
         "a WRITE into storage registered for reads alone completed"
     );
     assert!(
-        download(device, allocation.address(), REGION_BYTES) == bytes,
+        download(device, &allocation, REGION_BYTES) == bytes,
         "a WRITE changed storage registered for reads alone"
     );
     drop(registration);
@@ -505,7 +511,7 @@ fn a_deregistered_region_is_read_no_more() {
 
     let before: Vec<u8> = (0..REGION_BYTES).map(destination_byte).collect();
     let local = DeviceAllocation::exportable(device, REGION_BYTES, &[]).unwrap();
-    upload(device, local.address(), &before);
+    upload(device, &local, &before);
     let destination = Region {
         segment: Segment::Device,
         address: local.address(),
@@ -524,7 +530,7 @@ fn a_deregistered_region_is_read_no_more() {
         .and_then(|mut transfer| transfer.wait(Instant::now(), Duration::from_secs(10)));
     assert!(read.is_err(), "a READ of a deregistered region completed");
     assert!(
-        download(device, local.address(), REGION_BYTES) == before,
+        download(device, &local, REGION_BYTES) == before,
         "a READ of a deregistered region wrote its destination"
     );
 }

@@ -4,7 +4,7 @@ use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use platform::{CaptureStatus, DevicePtr, Lease, Stream};
+use platform::{CaptureStatus, Lease, Stream};
 use tensor::backend::{BackendDevice, BackendStorage, Recording};
 use tensor::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvTranspose2D};
 use tensor::nditer::MAX_DIMS;
@@ -486,8 +486,7 @@ impl CudaStorage {
         if let Some(lease) = &lease {
             crate::base::hold(lease);
         }
-        let operand =
-            Operand::with_layout(lease, DevicePtr::from_address(address), self.dtype, layout);
+        let operand = Operand::with_layout(lease, address, self.dtype, layout);
         // A kernel's operand is what its launch reads or writes, whether it reaches the launch
         // as an argument or inside a native call's structure: it folds into the fingerprint of
         // the call recorded (`crate::fingerprint`).
@@ -694,14 +693,14 @@ pub unsafe fn lent(operand: &Operand, device: &Device) -> Result<Tensor> {
     let layout = operand.layout();
     let span = strided_span(layout.shape(), layout.stride())?;
     let storage = match gpu(device, "a tensor over a lent operand")? {
-        None => CudaStorage::meta_at(operand.ptr().address(), span, operand.dtype)?,
+        None => CudaStorage::meta_at(operand.address(), span, operand.dtype)?,
         Some(gpu) => {
             let lease = operand.lease().ok_or(Error::Unleased {
-                address: operand.ptr().address(),
+                address: operand.address(),
             })?;
             let bytes = byte_length(operand.dtype, span as u64)?;
             CudaStorage::leased(
-                &lease.narrow(operand.ptr().address(), bytes)?,
+                &lease.narrow(operand.address(), bytes)?,
                 span,
                 operand.dtype,
                 gpu,

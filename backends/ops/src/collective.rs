@@ -42,7 +42,7 @@
 use std::sync::Arc;
 
 use platform::nccl::{DataType, ReduceOp, Reservation, SymmetricWindow, group as nccl_group};
-use platform::{CaptureStatus, DeviceRange, Stream};
+use platform::{CaptureStatus, Lease, Stream};
 use tensor::{DType, Tensor};
 
 use crate::Operand;
@@ -68,8 +68,8 @@ impl Group {
     ) -> Result<()> {
         self.communicator().all_to_all(
             stream,
-            range(send, bytes),
-            range(recv, bytes),
+            &leased(send, bytes, "all_to_all")?,
+            &leased(recv, bytes, "all_to_all")?,
             block,
             dtype,
         )?;
@@ -80,7 +80,7 @@ impl Group {
     /// other rank and the receive of theirs at `block(peer)`, as one NCCL group.
     fn exchange_rows(
         &self,
-        block: impl Fn(u64) -> DeviceRange,
+        block: impl Fn(u64) -> Result<Lease>,
         (elements, dtype): (usize, DataType),
         ranks: u64,
         stream: &Stream,
@@ -89,11 +89,16 @@ impl Group {
             let communicator = self.communicator();
             let rank = communicator.rank();
 
+            // Every block's lease is taken before the group opens, so a refused lease leaves no
+            // NCCL group half issued.
+            let own = block(rank as u64)?;
+            let blocks = (0..ranks).map(&block).collect::<Result<Vec<_>>>()?;
             nccl_group(|| {
-                for peer in 0..ranks as i32 {
+                for (peer, theirs) in blocks.iter().enumerate() {
+                    let peer = peer as i32;
                     if peer != rank {
-                        communicator.send(stream, block(rank as u64), elements, dtype, peer)?;
-                        communicator.recv(stream, block(peer as u64), elements, dtype, peer)?;
+                        communicator.send(stream, &own, elements, dtype, peer)?;
+                        communicator.recv(stream, theirs, elements, dtype, peer)?;
                     }
                 }
                 Ok(())
@@ -250,10 +255,11 @@ pub fn all_reduce(x: &Tensor) -> Result<()> {
     let bytes = byte_count(&x, count, "all_reduce")?;
 
     microbatch::ordered(Collective::Single, || {
+        let buffer = leased(&x, bytes, "all_reduce")?;
         Ok(group.communicator().all_reduce(
             stream,
-            range(&x, bytes),
-            range(&x, bytes),
+            &buffer,
+            &buffer,
             count,
             dtype,
             ReduceOp::Sum,
@@ -273,8 +279,8 @@ pub fn all_gather(send: &Tensor, recv: &Tensor) -> Result<()> {
     let (send, recv) = (buffer(send, "all_gather")?, buffer(recv, "all_gather")?);
     let (count, gathered, dtype) = gather(&send, &recv, ranks)?;
     let (sent, received) = (
-        range(&send, byte_count(&send, count, "all_gather")?),
-        range(&recv, byte_count(&recv, gathered, "all_gather")?),
+        byte_count(&send, count, "all_gather")?,
+        byte_count(&recv, gathered, "all_gather")?,
     );
 
     let Some(stream) = context.stream() else {
@@ -282,10 +288,14 @@ pub fn all_gather(send: &Tensor, recv: &Tensor) -> Result<()> {
     };
     let group = group(&context, "all_gather")?;
     meet(&group, stream)?;
+    let (sent, received) = (
+        leased(&send, sent, "all_gather")?,
+        leased(&recv, received, "all_gather")?,
+    );
     microbatch::ordered(Collective::Single, || {
         Ok(group
             .communicator()
-            .all_gather(stream, sent, received, count, dtype)?)
+            .all_gather(stream, &sent, &received, count, dtype)?)
     })?;
     wait_unless_captured(stream)
 }
@@ -380,10 +390,7 @@ pub fn start_gather_rows(
     let elements = usize::try_from(count * width)
         .map_err(|_| misuse("gather_rows", "an element count above usize::MAX"))?;
     let bytes = byte_count(&gathered, elements, "gather_rows")?;
-    let block = |rank: u64| {
-        let at = gathered.offset_elements((rank * owner_rows + first) * width);
-        DeviceRange::new(at, bytes)
-    };
+    let at = |rank: u64| gathered.offset_elements((rank * owner_rows + first) * width);
 
     // A meta context's start names no launch, which `finish` passes at once.
     let Some(stream) = context.stream() else {
@@ -391,6 +398,8 @@ pub fn start_gather_rows(
     };
     let group = group(&context, "gather_rows")?;
     meet(&group, stream)?;
+    let lease = gathered.lease().ok_or_else(|| unleased("gather_rows"))?;
+    let block = |rank: u64| Ok(lease.narrow(at(rank), bytes as u64)?);
 
     group.start(stream, |side| {
         group.exchange_rows(block, (elements, dtype), ranks, side)
@@ -432,10 +441,11 @@ pub fn broadcast(x: &Tensor, root: u64) -> Result<Tensor> {
     meet(&group, stream)?;
 
     microbatch::ordered(Collective::Single, || {
+        let buffer = leased(&operand, bytes, "broadcast")?;
         Ok(group.communicator().broadcast(
             stream,
-            range(&operand, bytes),
-            range(&operand, bytes),
+            &buffer,
+            &buffer,
             count,
             dtype,
             nccl_rank(root),
@@ -603,9 +613,19 @@ fn byte_count(operand: &Operand, count: usize, collective: &'static str) -> Resu
         .ok_or_else(|| misuse(collective, "a byte count above usize::MAX"))
 }
 
-/// The `bytes` bytes `operand` starts at, as the communicator takes a buffer.
-fn range(operand: &Operand, bytes: usize) -> DeviceRange {
-    DeviceRange::new(operand.ptr(), bytes)
+/// The lease of the `bytes` bytes `operand` starts at, as the communicator of the collective
+/// `name` takes a buffer: the collective reaches no memory its operand's lease does not lend.
+fn leased(operand: &Operand, bytes: usize, name: &'static str) -> Result<Lease> {
+    let lease = operand.lease().ok_or_else(|| unleased(name))?;
+    Ok(lease.narrow(operand.address(), bytes as u64)?)
+}
+
+/// The refusal of the collective `name` over a buffer of no lease, which backs no memory.
+fn unleased(name: &'static str) -> Error {
+    misuse(
+        name,
+        "a collective moves memory a lease lends, and the buffer holds none",
+    )
 }
 
 /// The element type NCCL moves `dtype` as, when NCCL has one: the one conversion of an element
@@ -822,8 +842,8 @@ mod tests {
         // The root ends with its own tensor, every other rank with one of the root's shape.
         let rows = buffer(DType::BF16, 12);
         assert_eq!(
-            operand(&broadcast(&rows, 1).unwrap()).unwrap().ptr(),
-            operand(&rows).unwrap().ptr()
+            operand(&broadcast(&rows, 1).unwrap()).unwrap().address(),
+            operand(&rows).unwrap().address()
         );
         let received = broadcast(&rows, 2).unwrap();
         assert_eq!(

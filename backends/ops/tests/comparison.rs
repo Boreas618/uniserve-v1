@@ -71,7 +71,7 @@ fn lease(operand: &Operand) -> Lease {
     operand
         .lease()
         .unwrap()
-        .narrow(operand.ptr().address(), bytes)
+        .narrow(operand.address(), bytes)
         .unwrap()
 }
 
@@ -167,8 +167,8 @@ fn compared(candidate: &[(usize, [f32; WIDTH])]) -> (ops::Compared, Vec<f32>) {
         )
         .unwrap();
     assert_eq!(
-        lent[0].ptr(),
-        tensor.ptr(),
+        lent[0].address(),
+        tensor.address(),
         "a tensor written in part is written in place"
     );
 

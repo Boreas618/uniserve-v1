@@ -3,16 +3,11 @@
 //! is in progress.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-// The tests of the device boundary's tensor side make the addresses it takes.
-#![allow(
-    clippy::disallowed_methods,
-    reason = "ops' tests drive the device boundary, where addresses are made"
-)]
 
 use std::sync::{Arc, Weak};
 
 use ops::{Arguments, Context, CubinMetadata, Error, Generation, Operand};
-use platform::{DeviceAllocation, DeviceId, DevicePtr, Stream};
+use platform::{DeviceAllocation, DeviceId, Stream};
 use tensor::backend::Recording;
 use tensor::{DType, Device};
 
@@ -101,7 +96,7 @@ fn a_recording_keeps_the_memory_its_capture_named() {
 /// progress, and packed as before outside one; a view of no elements at address zero is taken.
 #[test]
 fn a_capture_refuses_a_view_no_lease_covers() {
-    let unleased = Operand::meta(DevicePtr::from_address(0x1000), DType::U8, &[16]);
+    let unleased = Operand::meta(0x1000, DType::U8, &[16]);
     let unread = Operand::unread();
     let metadata = metadata();
 

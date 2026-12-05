@@ -314,8 +314,8 @@ pub(crate) fn reads(arguments: &[Arg<'_>]) -> Vec<(Arc<Stack>, usize)> {
     };
     for argument in arguments {
         match argument {
-            Arg::Read(operand) => note(operand.ptr().address()),
-            Arg::Pointer(pointer) => note(pointer.ptr().address()),
+            Arg::Read(operand) => note(operand.address()),
+            Arg::Pointer(pointer) => note(pointer.address()),
             Arg::Native(call) => call.fold(&mut |word| {
                 if let Word::Address(address) = word {
                     note(address);
@@ -683,14 +683,13 @@ mod tests {
     /// The lease of the address ranges of stacks of up to sixteen layers of 2 MiB from `1 << 40`,
     /// which nothing reads.
     fn held() -> Vec<Lease> {
-        let range =
-            platform::DeviceRange::new(platform::DevicePtr::from_address(1 << 40), 16 << 21);
-        let host = platform::DeviceRange::new(platform::DevicePtr::from_address(0x1000), 4 << 20);
+        let lender = platform::Lender::new();
+        let at = |address: u64| address as *mut std::ffi::c_void;
         // SAFETY: nothing reads the ranges: the tests check the stack's bookkeeping alone.
         unsafe {
             vec![
-                Lease::new(Arc::new(()), range),
-                Lease::page_locked(Arc::new(()), host),
+                lender.lease_foreign(at(1 << 40), 16 << 21),
+                lender.lease_foreign(at(0x1000), 4 << 20),
             ]
         }
     }

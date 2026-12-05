@@ -124,8 +124,8 @@ fn nccl_all_gather(
     let issued = copy_from_host(&send_lease, send, stream)?;
     comm.all_gather(
         stream,
-        send_lease.range(),
-        recv_lease.range(),
+        &send_lease,
+        &recv_lease,
         send.len(),
         DataType::Uint8,
     )?;
@@ -140,14 +140,7 @@ fn nccl_broadcast(comm: &Communicator, stream: &Stream, buf: &mut [u8], root: i3
     let d_buf = private::allocate(device, buf.len())?;
     let lease = d_buf.lease();
     let issued = copy_from_host(&lease, buf, stream)?;
-    comm.broadcast(
-        stream,
-        lease.range(),
-        lease.range(),
-        buf.len(),
-        DataType::Uint8,
-        root,
-    )?;
+    comm.broadcast(stream, &lease, &lease, buf.len(), DataType::Uint8, root)?;
     copy_to_host(buf, &lease, stream)?;
     drop(issued);
     Ok(())
@@ -159,14 +152,7 @@ fn nccl_all_reduce_min(comm: &Communicator, stream: &Stream, value: u64) -> Resu
     let d_buf = private::allocate(device, size_of::<u64>())?;
     let lease = d_buf.lease();
     let issued = copy_from_host(&lease, &value.to_ne_bytes(), stream)?;
-    comm.all_reduce(
-        stream,
-        lease.range(),
-        lease.range(),
-        1,
-        DataType::Uint64,
-        ReduceOp::Min,
-    )?;
+    comm.all_reduce(stream, &lease, &lease, 1, DataType::Uint64, ReduceOp::Min)?;
     let mut out = [0_u8; size_of::<u64>()];
     copy_to_host(&mut out, &lease, stream)?;
     drop(issued);

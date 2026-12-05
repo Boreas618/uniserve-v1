@@ -104,10 +104,9 @@ mod tests {
     /// address at the same offset while the range's owner lives, and as itself once it is gone.
     #[test]
     fn an_equal_range_folds_as_the_earlier_one_while_its_owner_lives() {
-        let owner = std::sync::Arc::new(());
-        let range = platform::DeviceRange::new(platform::DevicePtr::from_address(0x7000_0000), 256);
+        let owner = platform::Lender::new();
         // SAFETY: nothing reads the range; the test folds its addresses alone.
-        let lease = unsafe { Lease::new(std::sync::Arc::clone(&owner), range) };
+        let lease = unsafe { owner.lease_foreign(0x7000_0000 as *mut std::ffi::c_void, 256) };
         equate(&lease, 0x5000_0000);
 
         assert_eq!(canonical(0x7000_0010), 0x5000_0010);

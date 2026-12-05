@@ -3,10 +3,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::device::DevicePtr;
 use crate::driver::{ContextScope, Handle, driver, in_context};
 use crate::sys::cuda as sys;
-use crate::{DeviceGuard, DeviceId, Error, MemoryInfo, PrimaryContext, Result, lock};
+use crate::{
+    DeviceGuard, DeviceId, Error, Issued, Lease, MemoryInfo, PrimaryContext, Result, lock,
+};
 
 /// What keeps a stream's (and its events') CUDA context alive.
 #[derive(Clone)]
@@ -573,7 +574,7 @@ impl Stream {
         Ok(())
     }
 
-    /// Writes `value` into the 32-bit flag at `address` in stream order
+    /// Writes `value` into the 32-bit flag `flag` lends, in stream order
     /// (`cuStreamWriteValue32`).
     ///
     /// This is how one stream tells another that the work before this point is
@@ -584,20 +585,28 @@ impl Stream {
     /// `CU_STREAM_WRITE_VALUE_NO_MEMORY_BARRIER` is not supported by the
     /// entry point this crate resolves (`cuda.h`, `CUstreamWriteValue_flags`).
     ///
-    /// `address` is device memory of this stream's device or host memory mapped
-    /// into it, and it must hold a 32-bit aligned value that stays valid until
-    /// the write runs — for a captured graph, until every replay does.
-    pub fn write_value32(&self, address: DevicePtr, value: u32) -> Result<()> {
+    /// `flag` is the lease of exactly the four aligned bytes of the flag, in
+    /// device memory of this stream's device or page-locked host memory mapped
+    /// into it. The returned work holds the lease until the device ran the
+    /// write.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for a lease of other than four aligned bytes;
+    /// [`Error::Capturing`] on a capturing stream; the driver's refusal.
+    pub fn write_value32(&self, flag: &Lease, value: u32) -> Result<Issued> {
+        let address = flag_address(flag)?;
+        self.require_eager("cuStreamWriteValue32")?;
+
         let driver = driver()?;
-        // SAFETY: the caller keeps the flag valid until the write runs, and the
-        // stream owns the ordering of its own work.
-        driver.check(
-            unsafe { (driver.stream_write_value32)(self.raw, address.address(), value, 0) },
-            "cuStreamWriteValue32",
-        )
+        // SAFETY: the flag is the lease's four aligned bytes, which the returned work holds
+        // until the device ran the write; the stream owns the ordering of its own work.
+        let status = unsafe { (driver.stream_write_value32)(self.raw, address, value, 0) };
+        driver.check(status, "cuStreamWriteValue32")?;
+        Ok(self.holding(flag))
     }
 
-    /// Holds later work on this stream until the 32-bit flag at `address`
+    /// Holds later work on this stream until the 32-bit flag `flag` lends
     /// satisfies `kind` against `value` (`cuStreamWaitValue32`).
     ///
     /// Work ordered after this call does not run, and its reads do not observe
@@ -605,14 +614,18 @@ impl Stream {
     /// blocks on the device: nothing on the host polls, and the flag may be
     /// written by a kernel or by another stream's [`Stream::write_value32`].
     ///
-    /// `address` must hold a 32-bit aligned value that stays valid until the
-    /// wait is satisfied; a wait whose flag is never written blocks the stream
-    /// for as long as the stream lives.
+    /// `flag` is the lease of exactly the four aligned bytes of the flag. The
+    /// returned work holds the lease until the device passed the wait; a wait
+    /// whose flag is never written blocks the stream, and keeps the lease, for
+    /// as long as the stream lives.
     ///
-    /// A wait captured into a graph must have its flag written by something
-    /// outside that graph's own replay: a graph whose only writer is a node of
-    /// the same graph blocks on its first replay, and every replay after it.
-    pub fn wait_value32(&self, address: DevicePtr, value: u32, kind: WaitValue) -> Result<()> {
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for a lease of other than four aligned bytes;
+    /// [`Error::Capturing`] on a capturing stream; the driver's refusal.
+    pub fn wait_value32(&self, flag: &Lease, value: u32, kind: WaitValue) -> Result<Issued> {
+        let address = flag_address(flag)?;
+        self.require_eager("cuStreamWaitValue32")?;
         let flags = match kind {
             WaitValue::AtLeast => sys::CU_STREAM_WAIT_VALUE_GEQ,
             WaitValue::Equal => sys::CU_STREAM_WAIT_VALUE_EQ,
@@ -620,11 +633,18 @@ impl Stream {
         };
 
         let driver = driver()?;
-        // SAFETY: the caller keeps the flag valid until the wait is satisfied.
-        driver.check(
-            unsafe { (driver.stream_wait_value32)(self.raw, address.address(), value, flags) },
-            "cuStreamWaitValue32",
-        )
+        // SAFETY: the flag is the lease's four aligned bytes, which the returned work holds
+        // until the device passed the wait.
+        let status = unsafe { (driver.stream_wait_value32)(self.raw, address, value, flags) };
+        driver.check(status, "cuStreamWaitValue32")?;
+        Ok(self.holding(flag))
+    }
+
+    /// Work issued on this stream that holds `lease` until the device passed it.
+    fn holding(&self, lease: &Lease) -> Issued {
+        let mut issued = Issued::new(self);
+        issued.hold(lease.clone());
+        issued
     }
 
     /// Runs `action` on a driver thread after all preceding work on the stream
@@ -901,6 +921,18 @@ impl Drop for Event {
     }
 }
 
+/// The address of the 32-bit flag `flag` lends: exactly four bytes, aligned to four.
+fn flag_address(flag: &Lease) -> Result<u64> {
+    if flag.bytes() != 4 || !flag.address().is_multiple_of(4) {
+        return Err(Error::invalid(format!(
+            "a 32-bit flag is four aligned bytes, not {} bytes at {:#x}",
+            flag.bytes(),
+            flag.address()
+        )));
+    }
+    Ok(flag.address())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -915,7 +947,7 @@ mod tests {
     #[test]
     fn pending_work_with_no_points_returns_its_leases_when_observed_or_joined() -> Result<()> {
         let lender = crate::Lender::new();
-        let range = crate::DeviceRange::new(DevicePtr::from_address(0x1000), 64);
+        let range = crate::DeviceRange::new(crate::DevicePtr::from_address(0x1000), 64);
         // SAFETY: no GPU work addresses this synthetic range; the test observes the pending work
         // before dropping the lender.
         let lease_a = unsafe { lender.lease(range) };

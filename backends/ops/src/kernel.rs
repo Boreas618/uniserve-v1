@@ -43,8 +43,8 @@ use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void};
 
 use platform::{
-    Cluster, Device, DeviceAttribute, DevicePtr, Function, FunctionAttribute, LaunchConfig,
-    Library, NativeLibrary, Stream,
+    Cluster, Device, DeviceAttribute, Function, FunctionAttribute, LaunchConfig, Library,
+    NativeLibrary, Stream,
 };
 
 use tensor::DType;
@@ -388,7 +388,7 @@ pub struct Arguments {
     )]
     words: Vec<Box<u64>>,
     /// The global scratch address, for a kernel whose metadata asks for one.
-    scratch: Option<DevicePtr>,
+    scratch: Option<u64>,
     /// The word the scratch address is read from at launch.
     scratch_slot: Box<u64>,
     /// The word the profile scratch address is read from at launch.
@@ -539,7 +539,7 @@ impl Arguments {
     /// refuse.
     fn hold(&mut self, view: &Operand) {
         if hold_operand(view).is_err() {
-            self.unleased.get_or_insert(view.ptr().address());
+            self.unleased.get_or_insert(view.address());
         }
     }
 
@@ -547,7 +547,7 @@ impl Arguments {
     /// kernel's signature reads there.
     pub fn pointer(&mut self, name: impl Into<Cow<'static, str>>, pointer: &Operand) -> &mut Self {
         self.hold(pointer);
-        self.packed(name, Value::Address(pointer.ptr().address()))
+        self.packed(name, Value::Address(pointer.address()))
     }
 
     /// The address a tensor view starts at, for the parameter `name`, which the kernel's
@@ -557,7 +557,7 @@ impl Arguments {
         self.packed(
             name,
             Value::Operand {
-                address: view.ptr().address(),
+                address: view.address(),
                 dtype: view.dtype,
             },
         )
@@ -607,7 +607,7 @@ impl Arguments {
         if let Some(buffer) = buffer {
             self.hold(buffer);
         }
-        self.scratch = buffer.map(Operand::ptr);
+        self.scratch = buffer.map(Operand::address);
         self
     }
 
@@ -652,7 +652,7 @@ impl Arguments {
         // and the profile scratch address. They are values the driver reads at launch, exactly like
         // the packed words above, so they are passed through slots of their own that outlive this
         // call.
-        *self.scratch_slot = self.scratch.map_or(0, DevicePtr::address);
+        *self.scratch_slot = self.scratch.unwrap_or(0);
         *self.profile_slot = 0;
         self.parameters
             .push(self.scratch_slot.as_mut() as *mut u64 as *mut c_void);
@@ -911,10 +911,10 @@ impl NativeMetadata {
 
             let value = match arg {
                 crate::compute::Arg::Read(op) | crate::compute::Arg::Write(op) => Value::Operand {
-                    address: op.ptr().address(),
+                    address: op.address(),
                     dtype: op.dtype,
                 },
-                crate::compute::Arg::Pointer(ptr) => Value::Address(ptr.ptr().address()),
+                crate::compute::Arg::Pointer(ptr) => Value::Address(ptr.address()),
                 crate::compute::Arg::I32(v) => Value::Integer(i128::from(*v)),
                 crate::compute::Arg::U32(v) => Value::Integer(i128::from(*v)),
                 crate::compute::Arg::I64(v) => Value::Integer(i128::from(*v)),
@@ -1529,9 +1529,9 @@ pub(crate) fn hold_operand(operand: &Operand) -> Result<()> {
             crate::base::hold(lease);
             Ok(())
         }
-        None if operand.ptr().address() == 0 => Ok(()),
+        None if operand.address() == 0 => Ok(()),
         None => Err(Error::Unleased {
-            address: operand.ptr().address(),
+            address: operand.address(),
         }),
     }
 }

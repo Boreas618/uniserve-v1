@@ -68,7 +68,7 @@ use ::storage::protocol::{
     FabricExport, Link, LinkBandwidth, LinkEnd, Priority, TaskFailure, TaskStatus, Throttle,
 };
 use hlse::kv::Transport;
-use platform::{Behind, DeviceId, DevicePtr, DeviceRange, Pitched, PitchedBatch, Stream};
+use platform::{Behind, DeviceId, DeviceRange, Pitched, PitchedBatch, Stream};
 
 use super::calibration::{Calibration, Cost, RemotePath, Sizing};
 use super::contexts::{Contexts, Hold};
@@ -129,31 +129,42 @@ impl End {
         matches!(self, End::Given { mapped, .. } if matches!(mapped.link_end(), LinkEnd::Host))
     }
 
-    /// The address of byte 0 as `runner`'s copies use it.
-    fn address(&self, runner: Runner) -> Result<u64, String> {
-        match (self, runner) {
-            (End::Given { mapped, hold: None }, Runner::Host) => mapped.host_address(),
-            (
-                End::Given {
-                    mapped,
-                    hold: Some(hold),
-                },
-                Runner::Device(_),
-            ) => {
+    /// The address of byte 0 in this process's own host mapping, which the host runner's copies
+    /// read and write with the CPU.
+    fn host_address(&self) -> Result<u64, String> {
+        match self {
+            End::Given { mapped, hold: None } => mapped.host_address(),
+            End::Remote(_) => {
+                Err("another host's storage is read by a READ, not copied by address".into())
+            }
+            _ => Err("a copy's runner does not reach one of its ends".into()),
+        }
+    }
+
+    /// The end's range as the GPU that runs its copies reaches it, as its owner states it: the
+    /// GPU session's mapping or registration of the allocation, or the fabric import.
+    fn device_range(&self) -> Result<DeviceRange, String> {
+        match self {
+            End::Given {
+                mapped,
+                hold: Some(hold),
+            } => {
                 let session = hold.session()?;
                 match mapped.link_end() {
-                    LinkEnd::Device { .. } => session.device_address(mapped),
-                    LinkEnd::Host => session.host_address(mapped),
+                    LinkEnd::Device { .. } => session.device_range(mapped),
+                    LinkEnd::Host => session.host_range(mapped),
                     LinkEnd::Remote { .. } => {
                         Err("the server gives allocations of this host only".into())
                     }
                 }
             }
-            (End::Fabric { import, .. }, Runner::Device(_)) => import.address(),
-            (End::Remote(_), _) | (_, Runner::Network) => {
+            End::Fabric { import, .. } => import.range(),
+            End::Remote(_) => {
                 Err("another host's storage is read by a READ, not copied by address".into())
             }
-            _ => Err("a copy's runner does not reach one of its ends".into()),
+            End::Given { hold: None, .. } => {
+                Err("a copy's runner does not reach one of its ends".into())
+            }
         }
     }
 
@@ -162,23 +173,23 @@ impl End {
     /// handle of the end, which keeps its allocation mapped (and registered) in the session of
     /// the GPU it holds for as long as the lease exists.
     fn lease(&self, runner: Runner, offset: u64, bytes: u64) -> Result<platform::Lease, String> {
-        let first = self
-            .address(runner)?
-            .checked_add(offset)
-            .ok_or("a piece's range runs past the address space")?;
+        if !matches!(runner, Runner::Device(_)) {
+            return Err("a copy's runner does not reach one of its ends".into());
+        }
+        let offset =
+            usize::try_from(offset).map_err(|_| "a piece's range runs past the address space")?;
         let bytes =
             usize::try_from(bytes).map_err(|_| "a piece's range exceeds the address space")?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "an owner states the range of its own memory to mint its lease"
-        )]
-        let range = DeviceRange::new(DevicePtr::from_address(first), bytes);
+        let range = self
+            .device_range()?
+            .slice(offset, bytes)
+            .map_err(|error| format!("a piece's range: {error}"))?;
         let owner = Arc::new(self.clone());
         // SAFETY: the end holds its allocation (`Mapping`, `Fabric`) and the hold of the GPU
         // session that maps or registers it: the session's mapping or registration of the
         // allocation is dropped only when the allocation's last handle drops (`forget_hook`)
         // or the session closes after its last hold, neither of which happens while the lease
-        // shares this end. The server checked the piece's range against its allocation.
+        // shares this end. The range is a slice of what that mapping or registration states.
         Ok(unsafe {
             match self.on_host() {
                 true => platform::Lease::page_locked(owner, range),
@@ -1149,8 +1160,8 @@ impl Copier for HostCopier {
     const ASYNCHRONOUS: bool = false;
 
     fn submit(&mut self, piece: &Piece) -> Result<(), String> {
-        let destination = piece.destination.address(Runner::Host)?;
-        let source = piece.source.address(Runner::Host)?;
+        let destination = piece.destination.host_address()?;
+        let source = piece.source.host_address()?;
         for row in 0..piece.rows {
             // SAFETY: every row lies within mappings the piece holds (the
             // server checked each span's rows against its allocation). `copy`
@@ -1477,7 +1488,7 @@ fn over_fabric(
             .entry((fabric.handle.0, device))
             .or_insert_with(|| Arc::new(Fabric::new(fabric.handle.0, fabric.bytes, device))),
     );
-    import.address()?;
+    import.range()?;
     Ok((
         ThreadKey {
             link: Link {

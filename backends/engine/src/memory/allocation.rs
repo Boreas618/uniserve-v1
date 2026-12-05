@@ -15,8 +15,8 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 
 use platform::{
-    DeviceAllocation, DeviceId, DevicePtr, DeviceRange, DualMapping, HostRegistration, Lease,
-    PeerMapping, Protection, SegmentKind, SegmentedMapping, WriteLease,
+    DeviceAllocation, DeviceId, DeviceRange, DualMapping, HostRegistration, Lease, PeerMapping,
+    Protection, SegmentKind, SegmentedMapping, WriteLease,
 };
 use tensor::{DType, Shape, Tensor};
 
@@ -47,10 +47,9 @@ enum Kind {
     /// back while every address stays valid.
     Segmented {
         device: DeviceId,
-        /// The first byte of the reserved range.
-        address: u64,
-        /// The length of the reserved range, mapped or not.
-        bytes: usize,
+        /// The reserved range, mapped or not, as the mapping stated it at its reservation; the
+        /// reservation never moves, so it is read without the mapping's lock.
+        range: DeviceRange,
         mapping: Mutex<SegmentedMapping>,
     },
     /// Same-process single-handle VMM dual mapping with inline `Guard` holes and base-private
@@ -58,21 +57,33 @@ enum Kind {
     /// in-place `ReadWrite` <-> `ReadOnly` segment protection (`"trial"` mode).
     DualSegmented {
         device: DeviceId,
-        /// Base virtual address of the contiguous kernel-facing VA reservation.
-        address: u64,
-        /// Total reserved length of the kernel-facing VA range (including guard holes).
-        bytes: usize,
+        /// The reserved kernel-facing range (including guard holes), as the mapping stated it at
+        /// its reservation; the reservation never moves, so it is read without the mapping's lock.
+        range: DeviceRange,
         mapping: Mutex<DualMapping>,
     },
 }
 
 /// A shared mapping of a host memfd, registered with CUDA so device copies read and write it
-/// directly.
+/// directly. The registration states the mapped range.
 struct HostMapping {
+    /// The registration of the mapped range. Fields drop in declaration order, so the
+    /// registration ends before `memory` unmaps the range.
+    registration: HostRegistration,
+    _memory: SharedMap,
+}
+
+/// A shared mapping of a memfd into this process, unmapped when dropped.
+struct SharedMap {
     address: usize,
     bytes: usize,
-    /// The registration of the mapped range, ended before the range is unmapped.
-    registration: Option<HostRegistration>,
+}
+
+impl Drop for SharedMap {
+    fn drop(&mut self) {
+        // SAFETY: the last owner of this live mapping; no registration of it outlives it.
+        unsafe { libc::munmap(self.address as *mut libc::c_void, self.bytes) };
+    }
 }
 
 impl HostMapping {
@@ -107,19 +118,18 @@ impl HostMapping {
         }
 
         // The mapping exists from here on, so a refused registration unmaps it on the way out.
-        let mut mapping = Self {
+        let memory = SharedMap {
             address: address as usize,
             bytes,
-            registration: None,
         };
-        let pointer = mapping.address as *mut u8;
+        let pointer = address.cast::<u8>();
 
         // A read-only mapping registers for reads alone where the device supports it; elsewhere
         // (GB200 reports no support) a plain registration is the only one it takes, and the
         // engine's devices still only read it, since it maps no write access.
         let read_only = !writable && HostRegistration::read_only_supported(device)?;
-        // SAFETY: the range is this mapping, which outlives the registration: `Drop` ends the
-        // registration before it unmaps the range.
+        // SAFETY: the range is `memory`, which outlives the registration: the registration is
+        // the mapping's first field and so ends before `memory` unmaps the range.
         let registration = unsafe {
             if read_only {
                 HostRegistration::read_only(device, pointer, bytes)
@@ -127,18 +137,11 @@ impl HostMapping {
                 HostRegistration::new(device, pointer, bytes)
             }
         }?;
-        mapping.registration = Some(registration);
 
-        Ok(mapping)
-    }
-}
-
-impl Drop for HostMapping {
-    fn drop(&mut self) {
-        drop(self.registration.take());
-
-        // SAFETY: the last owner of this live mapping, whose registration ended above.
-        unsafe { libc::munmap(self.address as *mut _, self.bytes) };
+        Ok(Self {
+            registration,
+            _memory: memory,
+        })
     }
 }
 
@@ -209,14 +212,12 @@ impl Storage {
         access: &[DeviceId],
     ) -> Result<Arc<Self>> {
         let mapping = SegmentedMapping::reserve(device, lengths, access)?;
-        let address = mapping.address();
-        let bytes = mapping.len();
+        let range = DeviceRange::from(&mapping);
 
         Ok(Arc::new(Self {
             kind: Kind::Segmented {
                 device,
-                address,
-                bytes,
+                range,
                 mapping: Mutex::new(mapping),
             },
         }))
@@ -230,14 +231,12 @@ impl Storage {
         access: &[DeviceId],
     ) -> Result<Arc<Self>> {
         let mapping = DualMapping::reserve(device, segments, access)?;
-        let address = mapping.kernel_address();
-        let bytes = mapping.kernel_len();
+        let range = DeviceRange::from(&mapping);
 
         Ok(Arc::new(Self {
             kind: Kind::DualSegmented {
                 device,
-                address,
-                bytes,
+                range,
                 mapping: Mutex::new(mapping),
             },
         }))
@@ -438,8 +437,10 @@ impl Storage {
         match &self.kind {
             Kind::Device(allocation) => allocation.address(),
             Kind::Mapped(mapping) => lock(mapping).address(),
-            Kind::Segmented { address, .. } | Kind::DualSegmented { address, .. } => *address,
-            Kind::HostMapped(mapping) => mapping.address as u64,
+            Kind::Segmented { range, .. } | Kind::DualSegmented { range, .. } => {
+                range.ptr().address()
+            }
+            Kind::HostMapped(mapping) => mapping.registration.address(),
         }
     }
 
@@ -453,16 +454,7 @@ impl Storage {
     /// ([`Storage::release_segments`]) holds pages a kernel reaches through a device table's
     /// index, which the buffer pool's rules govern, not a lease.
     pub(crate) fn lease(self: &Arc<Self>) -> Lease {
-        if let Kind::DualSegmented { mapping, .. } = &self.kind {
-            // SAFETY: `Arc<Self>` keeps `DualMapping` and its VA ranges alive until every lease
-            // drops; uses `DualMapping::kernel_lease_with` directly without raw address synthesis.
-            return unsafe { lock(mapping).kernel_lease_with(Arc::clone(self)) };
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "an owner states the range of its own memory to mint its lease"
-        )]
-        let range = DeviceRange::new(DevicePtr::from_address(self.address()), self.bytes());
+        let range = self.range();
         // SAFETY: a storage unmaps and frees its memory in its drop, which the shared handle
         // defers until the lease's last copy is gone; the segments released before are the
         // index-addressed pages the documentation above excepts. Host storage is registered
@@ -475,13 +467,24 @@ impl Storage {
         }
     }
 
+    /// The range of the whole allocation, as its owner states it: the device allocation, the
+    /// peer or segmented mapping, or the host registration.
+    pub(crate) fn range(&self) -> DeviceRange {
+        match &self.kind {
+            Kind::Device(allocation) => DeviceRange::from(allocation),
+            Kind::Mapped(mapping) => DeviceRange::from(&*lock(mapping)),
+            Kind::Segmented { range, .. } | Kind::DualSegmented { range, .. } => *range,
+            Kind::HostMapped(mapping) => DeviceRange::from(&mapping.registration),
+        }
+    }
+
     /// The length of the allocation in bytes.
     pub(crate) fn bytes(&self) -> usize {
         match &self.kind {
             Kind::Device(allocation) => allocation.len(),
             Kind::Mapped(mapping) => lock(mapping).len(),
-            Kind::Segmented { bytes, .. } | Kind::DualSegmented { bytes, .. } => *bytes,
-            Kind::HostMapped(mapping) => mapping.bytes,
+            Kind::Segmented { range, .. } | Kind::DualSegmented { range, .. } => range.bytes(),
+            Kind::HostMapped(mapping) => mapping.registration.len(),
         }
     }
 

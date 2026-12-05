@@ -68,8 +68,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use platform::{
-    Behind, CopyBatch, DeviceId, DevicePtr, DeviceRange, Issued, Lease, Pending, Protection,
-    SmCopyBatch, Stream,
+    Behind, CopyBatch, DeviceId, Issued, Lease, Pending, Protection, SmCopyBatch, Stream,
 };
 use proto::config::{DEFAULT_MUTABLE_FRACTION, WriteProtection};
 use storage::runtime::Page;
@@ -1061,15 +1060,7 @@ impl KvCacheMemory {
         // too: a graph captured over the view keeps the segment mapped while it can replay.
         let view = match spare.mapped() {
             true => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "an owner states the range of its own memory to mint its lease"
-                )]
-                let range = DeviceRange::new(
-                    DevicePtr::from_address(self.arena.address(0)),
-                    usize::try_from(view.bytes())
-                        .map_err(|_| Error::Invalid("step pages past the address space".into()))?,
-                );
+                let range = self.arena.reserved(view.bytes())?;
                 // SAFETY: the spare keeps the arena's storage and its own segment mapped until
                 // it drops, which the lease defers; the view spans no byte past the segment.
                 view.leased(unsafe { Lease::new(Arc::clone(&spare), range) })

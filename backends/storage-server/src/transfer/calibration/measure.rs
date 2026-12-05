@@ -67,8 +67,8 @@ use ::storage::protocol::{ContextBytes, EndBandwidth, Link, LinkEnd};
 use anyhow::Context as _;
 use hlse::kv::Transport;
 use platform::{
-    DeviceAllocation, DevicePtr, DeviceRange, Event, EventFlags, HostRegistration, Issued, Lease,
-    Nvml, PeerMapping, PrimaryContext, ShareableHandle, Stream,
+    DeviceAllocation, DeviceRange, Event, EventFlags, HostRegistration, Issued, Lease, Nvml,
+    PeerMapping, PrimaryContext, ShareableHandle, Stream,
 };
 
 use super::quiet::{self, Measured, Room, Stop, Verdict};
@@ -383,20 +383,12 @@ struct Scratch {
 struct Registered {
     registration: HostRegistration,
     _map: HostMap,
-    bytes: usize,
 }
 
 impl Registered {
     /// A lease of the whole buffer, page-locked while the registration lasts, which shares it.
     fn lease(self: &Arc<Self>) -> Lease {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "an owner states the range of its own memory to mint its lease"
-        )]
-        let range = DeviceRange::new(
-            DevicePtr::from_address(self.registration.address()),
-            self.bytes,
-        );
+        let range = DeviceRange::from(&self.registration);
         // SAFETY: the registration covers the buffer's bytes and is undone, and the buffer
         // unmapped, only when the last handle drops, which the lease defers.
         unsafe { Lease::page_locked(Arc::clone(self), range) }
@@ -494,7 +486,6 @@ impl Scratch {
             host: Arc::new(Registered {
                 registration,
                 _map: map,
-                bytes: host_bytes,
             }),
         })
     }
@@ -906,11 +897,7 @@ impl Timing {
             let import =
                 PeerMapping::import(gpu.device, &ShareableHandle::Fabric(handle), exported.len())?;
             let import = Arc::new(import);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "an owner states the range of its own memory to mint its lease"
-            )]
-            let range = DeviceRange::new(DevicePtr::from_address(import.address()), import.len());
+            let range = DeviceRange::from(&*import);
             // SAFETY: the import maps its bytes until its last handle drops, which the lease
             // shares.
             let imported = unsafe { Lease::new(Arc::clone(&import), range) };

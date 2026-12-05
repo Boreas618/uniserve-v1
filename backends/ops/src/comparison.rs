@@ -32,7 +32,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use platform::{DevicePtr, Lease, PinnedBuffer, Stream};
+use platform::{Lease, PinnedBuffer, Stream};
 use tensor::DType;
 
 use crate::allocator::ALIGNMENT;
@@ -383,7 +383,7 @@ impl Comparison {
         }
         for (left, shadow) in written.iter().zip(&self.outputs) {
             if let Some(parts) = &shadow.parts {
-                if left.ptr() != shadow.real.ptr() {
+                if left.address() != shadow.real.address() {
                     let reason = "the candidate of a call that writes part of a tensor bound a \
                          tensor of its own in its place"
                         .to_owned();
@@ -398,7 +398,7 @@ impl Comparison {
                 continue;
             }
             let output = &shadow.output;
-            if left.ptr() == output.ptr() {
+            if left.address() == output.address() {
                 continue;
             }
             let bytes = output.byte_len()?;
@@ -838,7 +838,7 @@ fn part_copies(
     gather: bool,
     stream: &Stream,
 ) -> Result<()> {
-    let (address, at) = (tensor.ptr().address(), packed.ptr().address());
+    let (address, at) = (tensor.address(), packed.address());
     let lease = tensor.lease().ok_or(Error::Unleased { address })?;
     let area = packed.lease().ok_or(Error::Unleased { address: at })?;
     let mut copies = platform::CopyBatch::new();
@@ -897,10 +897,10 @@ pub fn profile_difference(
     let _guard = context.enter();
     let _entered = crate::kernel::enter(packages);
 
-    let out = Operand::meta(DevicePtr::from_address(0), DType::F32, &[2]);
+    let out = Operand::meta(0, DType::F32, &[2]);
     for &(dtype, rank) in layouts {
         let operand = if rank <= 1 {
-            Operand::meta(DevicePtr::from_address(0), dtype, &[2])
+            Operand::meta(0, dtype, &[2])
         } else {
             // Non-contiguous strides (`3^i * 2`) prevent `merge` from collapsing axes so the
             // exact rank-`rank` traversal specialization is compiled.
@@ -911,7 +911,7 @@ pub fn profile_difference(
                 *slot = stride;
                 stride = stride.saturating_mul(3);
             }
-            Operand::meta_strided(DevicePtr::from_address(0), dtype, &dims, &strides)
+            Operand::meta_strided(0, dtype, &dims, &strides)
         };
         let _ = crate::call::<crate::difference::Difference>(crate::difference::Args {
             reference: operand.clone(),
@@ -1003,14 +1003,13 @@ fn refused(reason: String) -> Error {
 ///
 /// [`Error::Unleased`] for an operand of no lease; a range outside its lease.
 fn span(operand: &Operand, bytes: u64) -> Result<platform::Lease> {
-    let address = operand.ptr().address();
+    let address = operand.address();
     let lease = operand.lease().ok_or(Error::Unleased { address })?;
     Ok(lease.narrow(address, bytes)?)
 }
 
 #[cfg(test)]
 mod tests {
-    use platform::DevicePtr;
     use tensor::DType;
 
     use super::{ALIGNMENT, DIFFERENCES_AREA, bytes};
@@ -1045,8 +1044,7 @@ mod tests {
     /// out of the pairs the call is measured by; its result tensors are measured in order.
     #[test]
     fn a_clobbered_input_is_no_part_of_a_calls_result() {
-        let at =
-            |address: u64| Operand::meta(DevicePtr::from_address(address), DType::BF16, &[4, 8]);
+        let at = |address: u64| Operand::meta(address, DType::BF16, &[4, 8]);
         let (x, residual, out) = (at(0x1000), at(0x2000), at(0x3000));
         let shadow = |real: &Operand, output, result| super::Shadow {
             real: real.clone(),
@@ -1063,7 +1061,7 @@ mod tests {
         let pairs = super::result_pairs(&[x, residual.clone(), out.clone()], &lent);
         let addresses: Vec<(u64, u64)> = pairs
             .iter()
-            .map(|(real, shadow)| (real.ptr().address(), shadow.ptr().address()))
+            .map(|(real, shadow)| (real.address(), shadow.address()))
             .collect();
         assert_eq!(addresses, [(0x2000, 0x11_000), (0x3000, 0x12_000)]);
     }

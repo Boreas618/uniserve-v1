@@ -1,5 +1,5 @@
 mod kernel_tests {
-    use super::super::{Arguments, CubinMetadata, DevicePtr, Image, NativeLibrary, Replacement};
+    use super::super::{Arguments, CubinMetadata, Image, NativeLibrary, Replacement};
     use crate::{Error, Operand};
     use tensor::DType;
 
@@ -96,10 +96,7 @@ mod kernel_tests {
         );
         let mut arguments = Arguments::new("operator");
         arguments
-            .pointer(
-                "x",
-                &Operand::meta(DevicePtr::from_address(0x1000), DType::U8, &[1]),
-            )
+            .pointer("x", &Operand::meta(0x1000, DType::U8, &[1]))
             .u32("rows", 7)
             .i32("offset", -3)
             .f32("eps", 0.5)
@@ -132,7 +129,7 @@ mod kernel_tests {
     #[test]
     fn a_pointer_parameter_refuses_an_operand_of_another_element_size() {
         let module = metadata(r#"{"cache_ptr":"*bf16","n":"i32"}"#, 0);
-        let lent = Operand::meta(DevicePtr::from_address(0x2000), tensor::DType::I32, &[4]);
+        let lent = Operand::meta(0x2000, tensor::DType::I32, &[4]);
 
         let mut arguments = Arguments::new("operator");
         arguments.view("cache_ptr", &lent).u32("n", 4);
@@ -143,7 +140,7 @@ mod kernel_tests {
             other => panic!("expected a signature refusal, not {other}"),
         }
 
-        let halves = Operand::meta(DevicePtr::from_address(0x2000), tensor::DType::F16, &[4]);
+        let halves = Operand::meta(0x2000, tensor::DType::F16, &[4]);
         let mut arguments = Arguments::new("operator");
         arguments.view("cache_ptr", &halves).u32("n", 4);
         assert_eq!(
@@ -171,10 +168,7 @@ mod kernel_tests {
         );
         let mut arguments = Arguments::new("operator");
         arguments
-            .pointer(
-                "x",
-                &Operand::meta(DevicePtr::from_address(0x1000), DType::U8, &[1]),
-            )
+            .pointer("x", &Operand::meta(0x1000, DType::U8, &[1]))
             .u32("rows", 7);
         assert_eq!(arguments.parameters(&module).unwrap().len(), 4);
     }
@@ -184,10 +178,7 @@ mod kernel_tests {
         let module = metadata(r#"{"x":"*bf16","rows":"i32","eps":"fp32"}"#, 0);
         let mut short = Arguments::new("rms_norm");
         short
-            .pointer(
-                "x",
-                &Operand::meta(DevicePtr::from_address(0x1000), DType::U8, &[1]),
-            )
+            .pointer("x", &Operand::meta(0x1000, DType::U8, &[1]))
             .u32("rows", 7);
 
         let (operator, kernel, problem) = refusal(&mut short, &module);
@@ -204,10 +195,7 @@ mod kernel_tests {
         let module = metadata(r#"{"x":"*bf16","rows":"i32","columns":"i32"}"#, 0);
         let mut swapped = Arguments::new("operator");
         swapped
-            .pointer(
-                "x",
-                &Operand::meta(DevicePtr::from_address(0x1000), DType::U8, &[1]),
-            )
+            .pointer("x", &Operand::meta(0x1000, DType::U8, &[1]))
             .u32("columns", 64)
             .u32("rows", 7);
 
@@ -234,14 +222,8 @@ mod kernel_tests {
 
         let mut address = Arguments::new("operator");
         address
-            .pointer(
-                "x",
-                &Operand::meta(DevicePtr::from_address(0x1000), DType::U8, &[1]),
-            )
-            .pointer(
-                "rows",
-                &Operand::meta(DevicePtr::from_address(0x2000), DType::U8, &[1]),
-            );
+            .pointer("x", &Operand::meta(0x1000, DType::U8, &[1]))
+            .pointer("rows", &Operand::meta(0x2000, DType::U8, &[1]));
         let (_, _, problem) = refusal(&mut address, &module);
         assert!(
             problem.contains("the device address 0x2000 for `rows` at position 1"),
@@ -312,15 +294,8 @@ mod kernel_tests {
     fn global_scratch_is_a_value_the_caller_supplies_and_its_absence_is_refused() {
         let module = metadata(r#"{"x":"*bf16"}"#, 4096);
         let mut arguments = Arguments::new("operator");
-        arguments.pointer(
-            "x",
-            &Operand::meta(DevicePtr::from_address(0x1000), DType::U8, &[1]),
-        );
-        arguments.scratch(Some(&Operand::meta(
-            DevicePtr::from_address(0x2000),
-            DType::U8,
-            &[1],
-        )));
+        arguments.pointer("x", &Operand::meta(0x1000, DType::U8, &[1]));
+        arguments.scratch(Some(&Operand::meta(0x2000, DType::U8, &[1])));
         // One declared parameter and the two scratch addresses, the global one supplied.
         assert_eq!(
             read(arguments.parameters(&module).unwrap()),
@@ -328,10 +303,7 @@ mod kernel_tests {
         );
 
         let mut without = Arguments::new("operator");
-        without.pointer(
-            "x",
-            &Operand::meta(DevicePtr::from_address(0x1000), DType::U8, &[1]),
-        );
+        without.pointer("x", &Operand::meta(0x1000, DType::U8, &[1]));
         let (_, _, problem) = refusal(&mut without, &module);
         assert!(problem.contains("global scratch"), "{problem}");
     }
@@ -441,11 +413,7 @@ int32_t hlse_launch(TestCall* call, void* stream) {
             .expect("load native so");
         let mut output = [0.0f32; 4];
         // The host array the native entry writes, as a view of no lease: no capture reads it.
-        let written = crate::Operand::meta(
-            DevicePtr::from_address(output.as_mut_ptr() as u64),
-            tensor::DType::F32,
-            &[4],
-        );
+        let written = crate::Operand::meta(output.as_mut_ptr() as u64, tensor::DType::F32, &[4]);
 
         // 1. Success path: positional arguments packed into C-aligned struct fields.
         let args = [
@@ -526,13 +494,7 @@ int32_t hlse_launch(TestCall* call, void* stream) {
         // Views of no lease at the addresses the packed fields state, by address: no capture
         // reads them.
         let views: Vec<crate::Operand> = (1..=9_u64)
-            .map(|index| {
-                crate::Operand::meta(
-                    DevicePtr::from_address(index * 0x1000),
-                    tensor::DType::U8,
-                    &[1],
-                )
-            })
+            .map(|index| crate::Operand::meta(index * 0x1000, tensor::DType::U8, &[1]))
             .collect();
         let ptr = |address: u64| Arg::Pointer(&views[(address / 0x1000 - 1) as usize]);
         let (buf, span) = moe_sort_meta

@@ -273,7 +273,6 @@ impl Op for CopyPages {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use platform::DevicePtr;
     use tensor::DType;
 
     use super::*;
@@ -281,9 +280,7 @@ mod tests {
     /// A module's call of `copy_pages`, as its kernel takes it: an arena of 4096 bytes, two
     /// fields of three rows, pages of 64 and 32 bytes, and the largest page `page`.
     fn listed_call(page: u64) -> PagesArgs {
-        let at = |address: u64, dtype, dims: &[u64]| {
-            Operand::meta(DevicePtr::from_address(address), dtype, dims)
-        };
+        let at = |address: u64, dtype, dims: &[u64]| Operand::meta(address, dtype, dims);
         let (arena, into, from, pick, bytes) = (
             at(0x10_000, DType::U8, &[4096]),
             at(0x1000, DType::I64, &[2, 3]),
@@ -308,7 +305,7 @@ mod tests {
         let into: [i64; 6] = [0, 128, 256, 1024, -1, 2048];
         let pick: [i32; 3] = [0, -1, 0];
         let bytes: [i64; 2] = [64, 32];
-        Ok(match operand.ptr().address() {
+        Ok(match operand.address() {
             0x1000 => into.iter().flat_map(|page| page.to_ne_bytes()).collect(),
             0x3000 => pick.iter().flat_map(|row| row.to_ne_bytes()).collect(),
             0x4000 => bytes.iter().flat_map(|size| size.to_ne_bytes()).collect(),
@@ -350,16 +347,9 @@ mod tests {
     /// own strides, and nothing for a target of −1; a target past the view's rows is refused.
     #[test]
     fn a_put_writes_the_rows_its_targets_name() {
-        let at = |address: u64, dtype, dims: &[u64]| {
-            Operand::meta(DevicePtr::from_address(address), dtype, dims)
-        };
+        let at = |address: u64, dtype, dims: &[u64]| Operand::meta(address, dtype, dims);
         // Three blocks of four rows of two BF16 columns, the blocks 32 elements apart.
-        let into = Operand::meta_strided(
-            DevicePtr::from_address(0x10_000),
-            DType::BF16,
-            &[3, 4, 2],
-            &[32, 2, 1],
-        );
+        let into = Operand::meta_strided(0x10_000, DType::BF16, &[3, 4, 2], &[32, 2, 1]);
         let (rows, source) = (
             at(0x1000, DType::I32, &[4]),
             at(0x2000, DType::BF16, &[3, 2]),
@@ -372,7 +362,7 @@ mod tests {
         .unwrap();
         let named = |targets: [i32; 4]| {
             move |operand: &Operand| -> crate::Result<Vec<u8>> {
-                assert_eq!(operand.ptr().address(), 0x1000);
+                assert_eq!(operand.address(), 0x1000);
                 Ok(targets.iter().flat_map(|row| row.to_ne_bytes()).collect())
             }
         };

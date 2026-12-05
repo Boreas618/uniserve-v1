@@ -52,10 +52,8 @@ fn busy(stream: &Stream, buffer: &DeviceAllocation, rounds: usize) -> f32 {
     start.record(stream).unwrap();
     for round in 0..rounds {
         // SAFETY: the memset lies inside `buffer`, which outlives the synchronization below.
-        unsafe {
-            platform::fill_u8(&at(buffer.address(), buffer.len()), round as u8, stream).map(drop)
-        }
-        .unwrap();
+        unsafe { platform::fill_u8(&at(buffer, 0, buffer.len()), round as u8, stream).map(drop) }
+            .unwrap();
     }
     end.record(stream).unwrap();
     stream.synchronize().unwrap();
@@ -141,12 +139,8 @@ fn frame_mapping_costs_against_copies() {
             }
             // SAFETY: both ranges lie inside allocations that outlive the synchronization.
             unsafe {
-                platform::copy(
-                    &at(destination.address(), bytes),
-                    &at(source.address(), bytes),
-                    &stream,
-                )
-                .map(drop)
+                platform::copy(&at(&destination, 0, bytes), &at(&source, 0, bytes), &stream)
+                    .map(drop)
             }
             .unwrap();
         }

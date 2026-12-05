@@ -8,7 +8,6 @@
 use super::device;
 
 use ops::{Context, ContextGuard, Error, cuda, empty, meta, meta_at, operand, retained};
-use platform::{DevicePtr, DeviceRange};
 use tensor::{D, DType, Device, DeviceLocation, Result, Shape, Tensor};
 
 /// `context` entered with the tree's built-in packages, which its calls resolve in.
@@ -25,13 +24,9 @@ fn kernel(operator: &'static str) -> (String, String) {
 /// A lease of the megabyte from `address`, which no memory backs: what a test's tensor of a
 /// device at a stated address carries, under a meta context that launches nothing.
 fn stated(address: u64) -> platform::Lease {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a meta context's addresses are values no launch reads"
-    )]
-    let range = platform::DeviceRange::new(platform::DevicePtr::from_address(address), 1 << 20);
+    let pointer = address as *mut std::ffi::c_void;
     // SAFETY: nothing reads the range: the tests run under meta contexts, which launch nothing.
-    unsafe { platform::Lease::new(std::sync::Arc::new(()), range) }
+    unsafe { platform::Lender::new().lease_foreign(pointer, 1 << 20) }
 }
 
 /// A meta input of `shape` elements of `dtype`: a tensor over the meta device, which takes no
@@ -62,7 +57,7 @@ fn recorded(context: &Context, forward: impl FnOnce() -> Result<()>) -> Vec<(Str
 
 /// A meta context of the engine's generation, whose modules are keyed for no device: nothing is
 /// compiled.
-fn meta_context(region: Option<DeviceRange>) -> Context {
+fn meta_context(region: Option<std::ops::Range<u64>>) -> Context {
     let context = Context::meta(region);
     context.set_kernels(std::sync::Arc::new(engine::modules::generation(0)));
     context
@@ -80,7 +75,7 @@ fn table(entries: &[(String, String)]) -> Vec<(String, String)> {
 
 /// The address a tensor's first element is at.
 fn address(tensor: &Tensor) -> u64 {
-    operand(tensor).unwrap().ptr().address()
+    operand(tensor).unwrap().address()
 }
 
 /// The tensor library's error without the backtrace it carries when backtraces are captured.
@@ -411,7 +406,7 @@ fn a_view_as_another_element_type_shares_the_storage_and_launches_nothing() {
         let window = floats.t().unwrap().narrow(0, 2, 3).unwrap();
         let signed = operand(&window.view(DType::I32).unwrap()).unwrap();
         assert_eq!(signed.dtype, DType::I32);
-        assert_eq!(signed.ptr().address(), address(&window));
+        assert_eq!(signed.address(), address(&window));
         assert_eq!(signed.dims(), [3, 4]);
         assert_eq!(signed.strides(), [1, 8]);
     }
@@ -421,12 +416,12 @@ fn a_view_as_another_element_type_shares_the_storage_and_launches_nothing() {
     // element type narrower than a byte holds no whole number of elements.
     {
         let halves = operand(&floats.view(DType::BF16).unwrap()).unwrap();
-        assert_eq!(halves.ptr().address(), address(&floats));
+        assert_eq!(halves.address(), address(&floats));
         assert_eq!(halves.dims(), [4, 16]);
         assert_eq!(halves.strides(), [16, 1]);
         let rows = floats.narrow(0, 1, 2).unwrap().view(DType::I64).unwrap();
         let rows = operand(&rows).unwrap();
-        assert_eq!(rows.ptr().address(), address(&floats) + 32);
+        assert_eq!(rows.address(), address(&floats) + 32);
         assert_eq!(rows.dims(), [2, 4]);
         assert_eq!(rows.strides(), [4, 1]);
     }
@@ -728,12 +723,7 @@ fn run(context: &Context) -> Vec<u64> {
 
 #[test]
 fn two_runs_of_one_forward_from_a_reset_receive_the_same_addresses() {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a meta context's addresses are values no launch reads"
-    )]
-    let region = DeviceRange::new(DevicePtr::from_address(0x1000_0000), 1 << 20);
-    let context = meta_context(Some(region));
+    let context = meta_context(Some(0x1000_0000..0x1000_0000 + (1 << 20)));
 
     let first = run(&context);
     let second = run(&context);
@@ -745,12 +735,7 @@ fn two_runs_of_one_forward_from_a_reset_receive_the_same_addresses() {
 #[test]
 fn a_counting_context_places_and_peaks_as_a_context_over_a_region_does() {
     const BASE: u64 = 0x1000_0000;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a meta context's addresses are values no launch reads"
-    )]
-    let region = DeviceRange::new(DevicePtr::from_address(BASE), 1 << 20);
-    let placed = meta_context(Some(region));
+    let placed = meta_context(Some(BASE..BASE + (1 << 20)));
     let counting = meta_context(None);
 
     let addresses = run(&placed);
@@ -890,24 +875,24 @@ fn a_kernel_argument_states_the_address_dimensions_and_strides_of_a_view() {
     let matrix = retained(&stated(BASE), (4, 6), DType::F32, &cuda(0)).unwrap();
 
     let whole = operand(&matrix).unwrap();
-    assert_eq!(whole.ptr().address(), BASE);
+    assert_eq!(whole.address(), BASE);
     assert_eq!(whole.dtype, DType::F32);
     assert_eq!(whole.dims(), [4, 6]);
     assert_eq!(whole.strides(), [6, 1]);
 
     // Columns 2..5: two FP32 elements further, at the matrix's own strides.
     let columns = operand(&matrix.narrow(1, 2, 3).unwrap()).unwrap();
-    assert_eq!(columns.ptr().address(), BASE + 2 * 4);
+    assert_eq!(columns.address(), BASE + 2 * 4);
     assert_eq!(columns.dims(), [4, 3]);
     assert_eq!(columns.strides(), [6, 1]);
 
     // Rows 1..3: one row of six elements further.
     let rows = operand(&matrix.narrow(0, 1, 2).unwrap()).unwrap();
-    assert_eq!(rows.ptr().address(), BASE + 6 * 4);
+    assert_eq!(rows.address(), BASE + 6 * 4);
     assert_eq!(rows.dims(), [2, 6]);
 
     let transposed = operand(&matrix.t().unwrap()).unwrap();
-    assert_eq!(transposed.ptr().address(), BASE);
+    assert_eq!(transposed.address(), BASE);
     assert_eq!(transposed.dims(), [6, 4]);
     assert_eq!(transposed.strides(), [1, 6]);
 

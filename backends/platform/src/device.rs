@@ -379,16 +379,19 @@ mod tests {
 /// A device address passed to a kernel, a collective or a library call.
 ///
 /// It is a plain address, not an owner: nothing here keeps the storage it
-/// points into alive. It exists so that code outside this crate names a place
-/// in device memory without an `unsafe` block and without the crate publishing
-/// raw pointers; the storage's owner keeps it mapped for as long as the call
-/// (or the stream work, or the graph replay that captured it) needs it.
+/// points into alive. Only this crate makes or moves one, for memory it
+/// allocates, maps or registers. Code outside it reads an address from the
+/// memory's owner (`DeviceRange::from(&owner)`) or from a lease of it
+/// ([`crate::Lease::ptr`]) as a value; the device work that addresses the
+/// memory takes the lease ([`crate::Lease`]), which keeps the storage mapped
+/// for as long as the work needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DevicePtr(u64);
 
 impl DevicePtr {
-    /// Names the device address `address`.
-    pub const fn from_address(address: u64) -> Self {
+    /// Names the device address `address`: memory this crate allocated, mapped
+    /// or registered, which states its own address.
+    pub(crate) const fn from_address(address: u64) -> Self {
         Self(address)
     }
 
@@ -398,8 +401,9 @@ impl DevicePtr {
     }
 
     /// The address `bytes` further on, failing rather than wrapping around the
-    /// end of the address space.
-    pub fn offset(self, bytes: usize) -> Result<Self> {
+    /// end of the address space. Outside this crate a range narrows only through
+    /// [`DeviceRange::slice`], which stays inside what its owner stated.
+    pub(crate) fn offset(self, bytes: usize) -> Result<Self> {
         let bytes = u64::try_from(bytes)
             .map_err(|_| Error::invalid(format!("{bytes} bytes do not fit an address offset")))?;
         self.0.checked_add(bytes).map(Self).ok_or_else(|| {
@@ -421,6 +425,11 @@ impl fmt::Display for DevicePtr {
 /// are valid. Like [`DevicePtr`] it owns nothing; it exists so a caller states
 /// the length an operation may touch, which this crate checks against what the
 /// operation needs before it runs.
+///
+/// Only this crate makes one from an address. Outside it a range is what an
+/// owner states of its own memory (`From<&owner>`), what a lease spans
+/// ([`crate::Lease::range`]), a slice of one of those, or [`DeviceRange::EMPTY`];
+/// an owner mints the lease of such a range under the lease's contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceRange {
     ptr: DevicePtr,
@@ -428,9 +437,37 @@ pub struct DeviceRange {
 }
 
 impl DeviceRange {
+    /// The range of no bytes at address zero: it names no memory, and slices to nothing else.
+    pub const EMPTY: Self = Self {
+        ptr: DevicePtr(0),
+        bytes: 0,
+    };
+
     /// The range of `bytes` from `ptr`.
-    pub const fn new(ptr: DevicePtr, bytes: usize) -> Self {
+    pub(crate) const fn new(ptr: DevicePtr, bytes: usize) -> Self {
         Self { ptr, bytes }
+    }
+
+    /// The `bytes` from byte `offset` of this range.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when those bytes do not lie inside this range: a slice only
+    /// narrows.
+    pub fn slice(self, offset: usize, bytes: usize) -> Result<Self> {
+        let inside = offset
+            .checked_add(bytes)
+            .is_some_and(|end| end <= self.bytes);
+        if !inside {
+            return Err(Error::invalid(format!(
+                "{bytes} bytes from byte {offset} lie outside the range of {} bytes at {}",
+                self.bytes, self.ptr
+            )));
+        }
+        Ok(Self {
+            ptr: self.ptr.offset(offset)?,
+            bytes,
+        })
     }
 
     /// Where the range starts.

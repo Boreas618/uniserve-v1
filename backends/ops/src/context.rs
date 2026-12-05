@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use platform::nccl::SymmetricHeap;
 use platform::{
-    Capture, CaptureMode, CaptureStatus, DeviceRange, Function, Graph, GraphExec, GraphNodeKind,
-    Issued, Lease, Point, Retarget, Stream,
+    Capture, CaptureMode, CaptureStatus, Function, Graph, GraphExec, GraphNodeKind, Issued, Lease,
+    Point, Retarget, Stream,
 };
 use tensor::Tensor;
 use tensor::backend::Recording;
@@ -387,9 +387,10 @@ impl Context {
 
     /// A meta context: it launches nothing.
     ///
-    /// With a region its allocations receive the addresses a launching context over the same
-    /// region gives; without one it only counts.
-    pub fn meta(region: Option<DeviceRange>) -> Self {
+    /// With a region, the addresses `region` spans, its allocations receive the addresses a
+    /// launching context over the memory at those addresses gives; without one it only counts.
+    /// The addresses are values: no memory backs them, and no launch reads them.
+    pub fn meta(region: Option<std::ops::Range<u64>>) -> Self {
         // A meta context holds an empty generation until one is set ([`Context::set_kernels`]): a
         // profile run of a generation sets that generation's.
         Self {
@@ -1034,18 +1035,19 @@ pub(crate) fn current(operation: &'static str) -> Result<Arc<Context>> {
 /// The region's first address is aligned up to [`ALIGNMENT`] and the same bytes are taken off its
 /// size, as [`Allocator::leased`] aligns a device region, so a meta forward over a runner's region
 /// gives its tensors the addresses a launching forward over it does.
-fn addresses(region: DeviceRange) -> Allocator {
-    let address = region.ptr().address();
+fn addresses(region: std::ops::Range<u64>) -> Allocator {
+    let address = region.start;
     let base = address.next_multiple_of(ALIGNMENT);
-    let capacity = (region.bytes() as u64).saturating_sub(base - address);
+    let capacity = region
+        .end
+        .saturating_sub(address)
+        .saturating_sub(base - address);
 
     Allocator::new(base, capacity)
 }
 
 #[cfg(test)]
 mod context_tests {
-    use platform::{DevicePtr, DeviceRange};
-
     use super::Context;
     use crate::allocator::ALIGNMENT;
     use crate::collective::{along, finish, split};
@@ -1126,8 +1128,7 @@ mod context_tests {
 
     #[test]
     fn a_skewed_region_is_aligned_before_anything_is_allocated() {
-        let region = DeviceRange::new(DevicePtr::from_address(0x1_0008), 4096);
-        let context = Context::meta(Some(region));
+        let context = Context::meta(Some(0x1_0008..0x1_0008 + 4096));
 
         let first = context.allocate(8).unwrap();
         assert_eq!(first.address(), 0x1_0100);

@@ -7,7 +7,10 @@ use std::ptr::NonNull;
 use super::vmm::{Protection, VirtualRange, import_descriptor};
 use crate::driver::{driver, in_context};
 use crate::sys::cuda as sys;
-use crate::{DeviceId, Error, HandleType, PrimaryContext, Result, ShareableHandle, reclaim};
+use crate::{
+    DeviceId, DevicePtr, DeviceRange, Error, HandleType, PrimaryContext, Result, ShareableHandle,
+    reclaim,
+};
 
 /// Device storage owned by the worker.
 ///
@@ -362,6 +365,7 @@ impl Drop for PinnedBuffer {
 pub struct HostRegistration {
     context: PrimaryContext,
     pointer: NonNull<u8>,
+    bytes: usize,
 }
 
 // SAFETY: the registration only stores the address to unregister; it grants
@@ -429,11 +433,25 @@ impl HostRegistration {
             "cuMemHostRegister_v2",
         )?;
 
-        Ok(Self { context, pointer })
+        Ok(Self {
+            context,
+            pointer,
+            bytes,
+        })
     }
 
     pub fn address(&self) -> u64 {
         self.pointer.as_ptr() as u64
+    }
+
+    /// The registered length in bytes.
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+
+    /// Whether the registration holds no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.bytes == 0
     }
 }
 
@@ -683,5 +701,41 @@ impl PeerMapping {
     /// Whether the region holds no bytes.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+// The range each owner states of its own memory: what it mints its leases over, and what an owner
+// built on it (a storage of the engine, a staging chunk) states of the memory it holds. A range
+// owns nothing; the device work that addresses it takes the lease ([`crate::Lease`]).
+
+impl From<&DeviceAllocation> for DeviceRange {
+    fn from(allocation: &DeviceAllocation) -> Self {
+        Self::new(
+            DevicePtr::from_address(allocation.address()),
+            allocation.len(),
+        )
+    }
+}
+
+impl From<&PinnedBuffer> for DeviceRange {
+    /// The buffer at its unified address, which copies on a stream take.
+    fn from(buffer: &PinnedBuffer) -> Self {
+        Self::new(DevicePtr::from_address(buffer.address()), buffer.len())
+    }
+}
+
+impl From<&HostRegistration> for DeviceRange {
+    /// The registered host range at its unified address, which copies on a stream take.
+    fn from(registration: &HostRegistration) -> Self {
+        Self::new(
+            DevicePtr::from_address(registration.address()),
+            registration.len(),
+        )
+    }
+}
+
+impl From<&PeerMapping> for DeviceRange {
+    fn from(mapping: &PeerMapping) -> Self {
+        Self::new(DevicePtr::from_address(mapping.address()), mapping.len())
     }
 }

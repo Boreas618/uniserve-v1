@@ -58,9 +58,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use platform::{
-    DeviceId, DevicePtr, DeviceRange, Lease, Protection, SegmentKind, Stream, WriteLease,
-};
+use platform::{DeviceId, DeviceRange, Lease, Protection, SegmentKind, Stream, WriteLease};
 use proto::config::{DEFAULT_MUTABLE_FRACTION, WriteProtection};
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
@@ -303,29 +301,35 @@ impl Extent {
 
     /// A launch's lease of the region's held extent as it is now, `[0, bytes)` of the arena:
     /// what a replay or an eager forward that addresses the region by index holds until the
-    /// device ran it ([`platform::Issued`]). An arena of no device lends a range at address
-    /// zero, which no launch reads; an arena whose storage was dropped lends an empty lease.
-    pub(crate) fn lease(&self) -> Lease {
+    /// device ran it ([`platform::Issued`]). An arena of no device has no memory to name, so its
+    /// lease spans no bytes and only holds the ledger; an arena whose storage was dropped lends
+    /// an empty lease.
+    ///
+    /// # Errors
+    ///
+    /// The held extent reaches past the arena's storage.
+    pub(crate) fn lease(&self) -> Result<Lease> {
         let storage = match &self.0.storage {
             Some(storage) => match storage.upgrade() {
                 Some(storage) => Some(storage),
-                None => return Lease::empty(),
+                None => return Ok(Lease::empty()),
             },
             None => None,
         };
+        let whole = storage.as_ref().map(|storage| storage.range());
+
+        // The extent is read and the lease counted under one lock, so a give-back that shrinks
+        // the extent either precedes this lease or waits for it.
         let mut ledger = self.ledger();
         let end = ledger.bytes;
         let ro_end = ledger.ro_bytes;
+        let range = match whole {
+            Some(whole) => whole.slice(0, end as usize)?,
+            None => DeviceRange::EMPTY,
+        };
         *ledger.live.entry(end).or_default() += 1;
         *ledger.ro_live.entry(ro_end).or_default() += 1;
         drop(ledger);
-
-        let address = storage.as_ref().map_or(0, |storage| storage.address());
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "an owner states the range of its own memory to mint its lease"
-        )]
-        let range = DeviceRange::new(DevicePtr::from_address(address), end as usize);
         let launched = Launched {
             held: Arc::clone(&self.0),
             end,
@@ -335,7 +339,7 @@ impl Extent {
         // SAFETY: the share keeps the storage, and with it the reservation, alive; the units of
         // `[0, end)` stay mapped while it lives, since a give-back past `end` waits for it
         // (`wait_returned`) before it unmaps them.
-        unsafe { Lease::new(Arc::new(launched), range) }
+        Ok(unsafe { Lease::new(Arc::new(launched), range) })
     }
 
     /// Waits, for at most `bound`, until no launch holds a lease that reaches past byte `from`.
@@ -1138,7 +1142,7 @@ impl Arena {
             )));
         }
         let lease = if in_region {
-            self.extent.lease()
+            self.extent.lease()?
         } else {
             device.storage.lease()
         };
@@ -1164,6 +1168,18 @@ impl Arena {
             )));
         }
         Ok(device.storage.lease().slice(offset, bytes)?)
+    }
+
+    /// The `bytes` from the arena's first byte, as its storage states its reserved range: the
+    /// region, the step pages after it and the spare segments past them all lie in it.
+    ///
+    /// # Errors
+    ///
+    /// An arena of no device, or `bytes` past the reservation.
+    pub(crate) fn reserved(&self, bytes: u64) -> Result<DeviceRange> {
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| Error::Invalid("a range past the address space".into()))?;
+        Ok(self.device()?.storage.range().slice(0, bytes)?)
     }
 
     /// The arena's view: what a kernel addresses its pages through.
@@ -2214,14 +2230,12 @@ mod tests {
     fn a_give_back_waits_for_the_launches_that_lease_its_units() {
         let short = Duration::from_millis(20);
         let extent = Extent::new(64, None);
-        let before = extent.lease();
-        assert_eq!(before.bytes(), 64);
+        let before = extent.lease().unwrap();
 
         // The arena gives back the units from byte 48: the launch issued before still leases
         // them, one issued after does not.
         extent.set(48);
-        let after = extent.lease();
-        assert_eq!(after.bytes(), 48);
+        let after = extent.lease().unwrap();
         assert!(extent.wait_returned(48, short).is_err());
 
         let returned = std::thread::spawn(move || {
@@ -2281,10 +2295,10 @@ mod tests {
         let short = Duration::from_millis(20);
         let extent = Extent::new(128, None);
         extent.set_ro(64);
-        let before = extent.lease();
+        let before = extent.lease().unwrap();
 
         extent.set_ro(48);
-        let after = extent.lease();
+        let after = extent.lease().unwrap();
         assert!(extent.wait_ro_returned(48, short).is_err());
 
         drop(before);

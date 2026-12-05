@@ -15,21 +15,6 @@ mod obligations;
 mod pixels_device;
 mod routed_device;
 
-/// A lease of the `bytes` of device memory at `address`, of an owner that keeps nothing.
-///
-/// # Safety
-///
-/// The calling test keeps the memory mapped until the copies over the lease completed.
-pub(crate) unsafe fn lease_at(address: u64, bytes: usize) -> platform::Lease {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test states the range of memory it holds for the copy"
-    )]
-    let range = platform::DeviceRange::new(platform::DevicePtr::from_address(address), bytes);
-    // SAFETY: forwarded from the caller.
-    unsafe { platform::Lease::new(std::sync::Arc::new(()), range) }
-}
-
 /// The body of this test binary's supervisor shell (`service::shell::testing`), which starts
 /// every Transfer Server child a device test's Storage Server runs.
 #[test]

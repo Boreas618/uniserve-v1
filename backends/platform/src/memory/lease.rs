@@ -123,7 +123,7 @@ impl Lease {
         Self {
             traced: None,
             owner: Arc::new(()),
-            range: DeviceRange::new(DevicePtr::from_address(0), 0),
+            range: DeviceRange::EMPTY,
             memory: Memory::Device,
             symmetric: false,
         }
@@ -673,6 +673,23 @@ impl Lender {
         lease
     }
 
+    /// A lease of the `bytes` device bytes from `pointer`, memory whose range no owner of this
+    /// crate states because another library allocated it for this lender's owner (an expert
+    /// transport's regions, which its module's `create` makes and its `release` frees). The
+    /// pointer is the one that library returned; this is the only way outside this crate to name
+    /// such memory, and it names it only as a lease.
+    ///
+    /// # Safety
+    ///
+    /// As [`Lender::lease`]: the owner keeps the `bytes` from `pointer` mapped device memory, at
+    /// their addresses, and frees none of them until [`Lender::idle`] states that no lease of
+    /// them is held.
+    pub unsafe fn lease_foreign(&self, pointer: *mut std::ffi::c_void, bytes: usize) -> Lease {
+        let range = DeviceRange::new(DevicePtr::from_address(pointer as u64), bytes);
+        // SAFETY: forwarded from the caller, whose release asks `idle` first.
+        unsafe { Lease::new(Arc::clone(&self.0), range) }
+    }
+
     /// A lease of `range`, page-locked host memory, which this lender's owner lends.
     ///
     /// # Safety
@@ -720,7 +737,7 @@ impl DeviceAllocation {
     /// A lease of the whole allocation, which shares it: the allocation is freed once its last
     /// handle and its last lease are gone.
     pub fn lease(self: &Arc<Self>) -> Lease {
-        let range = DeviceRange::new(DevicePtr::from_address(self.address()), self.len());
+        let range = DeviceRange::from(&**self);
         // SAFETY: the allocation keeps its bytes mapped until it drops, which the shared handle
         // defers until the lease's last copy is gone.
         unsafe { Lease::new(Arc::clone(self), range) }
@@ -731,7 +748,7 @@ impl PinnedBuffer {
     /// A lease of the whole buffer, page-locked host memory, which shares it: the buffer is freed
     /// once its last handle and its last lease are gone.
     pub fn lease(self: &Arc<Self>) -> Lease {
-        let range = DeviceRange::new(DevicePtr::from_address(self.address()), self.len());
+        let range = DeviceRange::from(&**self);
         // SAFETY: the buffer is page-locked from its allocation to its free, which runs in its
         // drop, deferred by the shared handle until the lease's last copy is gone. Its slices
         // are reached only through `as_slice`/`as_mut_slice`, whose contracts keep them out of
@@ -871,6 +888,10 @@ mod tests {
     /// A [`WriteLease`] narrows strictly inside its byte span, shares owner identity with its
     /// slices, and keeps the backing owner alive until its final slice drops.
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test checks WriteLease::launch_address bounds directly"
+    )]
     fn a_write_lease_slices_within_bounds_and_retains_owner() {
         let (owner, raw) = lease(0x8000, 0x200);
         // SAFETY: synthetic address used purely for WriteLease bounds and ownership checks.

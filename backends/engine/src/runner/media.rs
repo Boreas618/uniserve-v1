@@ -597,14 +597,9 @@ impl MediaRunner {
         // Their addresses start one alignment unit up, so no plan entry's argument check takes one
         // for a null pointer.
         let contexts = model.contexts();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a meta context's address space is a value no launch reads"
-        )]
-        let meta = ops::Context::meta(Some(platform::DeviceRange::new(
-            platform::DevicePtr::from_address(ops::allocator::ALIGNMENT),
-            (u64::MAX / 4) as usize,
-        )));
+        let meta = ops::Context::meta(Some(
+            ops::allocator::ALIGNMENT..ops::allocator::ALIGNMENT + u64::MAX / 4,
+        ));
         let (pages, state) = {
             let _guard = meta.enter();
             (meta_pages(&contexts)?, captures.allocate_state(None)?)
@@ -1003,13 +998,13 @@ impl MediaRunner {
             };
             let buffer = tensor(name)?;
             let size = bytes(buffer) as usize;
-            // The buffer's range, as its lease lends it.
-            let range = super::span(buffer, size as u64)?.range();
+            // The buffer's bytes, as its lease lends them.
+            let span = super::span(buffer, size as u64)?;
             let peer = i32::try_from(peer)
                 .map_err(|_| Error::Invariant(format!("rank {peer} past what NCCL addresses")))?;
             match sends {
-                true => communicator.send(stream, range, size, platform::DataType::Uint8, peer),
-                false => communicator.recv(stream, range, size, platform::DataType::Uint8, peer),
+                true => communicator.send(stream, &span, size, platform::DataType::Uint8, peer),
+                false => communicator.recv(stream, &span, size, platform::DataType::Uint8, peer),
             }
             .map_err(|error| Error::Invalid(format!("moving buffer `{name}`: {error}")))?;
         }
