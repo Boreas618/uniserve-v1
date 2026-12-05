@@ -38,6 +38,7 @@ pub mod scheduler;
 pub mod serving;
 pub mod sha256;
 pub mod storage;
+pub mod transfer_plan;
 pub mod updater;
 
 pub use buffer_pool::BufferPool;
