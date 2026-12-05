@@ -198,6 +198,13 @@ pub struct Lend {
     pub tokens: u32,
     /// The leading pages of the prompt the lender put in the remote store.
     pub stored: u32,
+    /// The root of the keys the lender published the request's blocks under: its scheduler's
+    /// key root for the request's home group (`Scheduler::key_root`); `None` when unknown. An
+    /// importer whose own root differs computes with other weights, another layout or other
+    /// kernels: KV those computed never serves its other requests, so it publishes nothing the
+    /// request commits.
+    #[serde(default)]
+    pub root: Option<[u8; 32]>,
 }
 
 impl Event {

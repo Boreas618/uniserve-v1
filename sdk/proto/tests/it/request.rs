@@ -84,6 +84,7 @@ fn generation() -> GenerationRequest {
             owner: 5,
             tokens: 64,
             stored: 0,
+            root: None,
         }),
     }
 }
@@ -230,6 +231,7 @@ fn events_come_back_from_their_messages_unchanged() {
                 owner: 17,
                 tokens: 129,
                 stored: 2,
+                root: Some([7; 32]),
             }),
         },
     ];

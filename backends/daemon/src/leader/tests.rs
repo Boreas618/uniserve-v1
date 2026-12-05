@@ -240,6 +240,7 @@ async fn a_handoff_to_a_lost_replica_continues_where_the_schedule_routes_it() {
         owner: 9,
         tokens: 4,
         stored: 0,
+        root: None,
     };
     let lent = lend.clone();
     // The prefill replica samples the first token and lends the KV; a continuation it is given

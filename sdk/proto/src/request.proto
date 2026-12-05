@@ -1738,6 +1738,11 @@ message Lend {
   uint32 tokens = 4;
   // The leading pages of the prompt the lender put in the remote store.
   uint32 stored = 5;
+  // The root of the keys the lender published the request's blocks under: its
+  // scheduler's key root for the request's home group (32 bytes; empty when
+  // unknown). An importer whose own root differs computes with other weights,
+  // layout or kernels, and publishes nothing the request commits.
+  bytes root = 6;
 }
 
 message ImageInput {

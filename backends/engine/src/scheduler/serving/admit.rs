@@ -331,33 +331,70 @@ impl Scheduler {
             self.exceeds_capacity(id);
             return Entering::Ended;
         };
-        let home = homes
-            .into_iter()
-            .filter(|&index| named.is_none_or(|named| named == index))
-            .filter(|&index| {
-                self.groups[index].held < self.slots(index) && self.hosts_images(index, id)
-            })
-            .min_by_key(|&index| self.groups[index].held);
+        // A continuation of a request the predecessor of an epoch update ran, whose committed
+        // blocks a holder copied before the switch, takes that holder: already attached and
+        // counted on its group, it holds the copies the request's import then omits
+        // ([`Scheduler::adopt`]). A holder on a group that cannot be the request's home is given
+        // up, and the request imports every position.
+        let lend = self
+            .cache
+            .get(&id)
+            .and_then(|entry| entry.input.lend.clone());
+        let mut holder = lend.as_ref().and_then(|lend| self.adopt(lend));
+        if let Some(taken) = holder.take_if(|taken| !homes.contains(&taken.home)) {
+            self.detaching.insert(taken.owner, taken.home);
+            self.pair.submit(runtime::Request::Detach {
+                owner: taken.owner,
+                after: Vec::new(),
+            });
+        }
+        let home = match &holder {
+            Some(taken) => Some(taken.home),
+            None => homes
+                .into_iter()
+                .filter(|&index| named.is_none_or(|named| named == index))
+                .filter(|&index| {
+                    self.groups[index].held < self.slots(index) && self.hosts_images(index, id)
+                })
+                .min_by_key(|&index| self.groups[index].held),
+        };
         let Some(home) = home else {
             return Entering::Waits;
         };
         self.unqueue(id);
+        // A lend of a scheduler whose keys have another root (other weights, another layout's
+        // pages or other kernels) holds KV this scheduler's kernels did not compute: KV computed
+        // by another build never serves this scheduler's other requests, so the continuation
+        // publishes nothing it commits, its own later blocks included, which depend on it.
+        let same_root = lend
+            .as_ref()
+            .is_none_or(|lend| lend.root == Some(self.key_root(home)));
         // The machine admits a request as it arrives and maps its cached prefix at once
         // (`Map` before `Admit`): its owner is attached to its home group first, so the
         // map's `Pin` names it and lands ahead of its first `Grow`.
         let group = self.groups[home].id();
-        let owner = OwnerId(self.next_owner);
+        let owner = holder
+            .as_ref()
+            .map_or(OwnerId(self.next_owner), |taken| taken.owner);
         let Some(entry) = self.cache.get_mut(&id) else {
             return Entering::Ended;
         };
-        self.next_owner += 1;
         entry.owner = Some((owner, group));
         // A deployment that caches no prefixes (`kv_cache.prefix_caching = false`) publishes
         // nothing a request admitted now commits, for the request's whole life.
         let caching = self.budget.prefix_caching;
-        entry.writes = entry.writes && caching;
+        entry.writes = entry.writes && caching && same_root;
         super::super::spans::admission_begins(entry);
-        self.pair.submit(runtime::Request::Attach { owner, group });
+        match holder.take() {
+            Some(taken) => {
+                self.adopted.insert(owner, taken.held);
+            }
+            None => {
+                self.next_owner += 1;
+                self.pair.submit(runtime::Request::Attach { owner, group });
+            }
+        }
+        let adopted = self.adopted.contains_key(&owner);
         let inputs = self.image_inputs(id, home);
         let Some(entry) = self.cache.get(&id) else {
             return Entering::Ended;
@@ -389,7 +426,11 @@ impl Scheduler {
             skip_reading_prefix_cache: !input.cache.read
                 || !(caching || input.is_migrated())
                 || input.sampling.prompt_logprobs_requested()
-                || self.bounded(home),
+                || self.bounded(home)
+                // A continuation that took a holder starts from position 0: the holder's copies
+                // are its own positions, which its import omits, and no cached block is mapped
+                // over them.
+                || adopted,
             // A request whose policy writes no cache, or one admitted while the deployment
             // caches no prefixes, publishes nothing it commits.
             no_write: !entry.writes,
@@ -405,7 +446,10 @@ impl Scheduler {
                 .map(|lend| (lend.tokens as usize).min(entry.prompt.len())),
             chain: self.chains.take(id),
         };
-        self.groups[home].held += 1;
+        // A holder was counted on its group when it was attached.
+        if !adopted {
+            self.groups[home].held += 1;
+        }
         self.homes.insert(id, home);
         self.take(Input::Arrived(arrival));
         self.perform();
@@ -423,7 +467,7 @@ impl Scheduler {
     /// or other kernels computed from being found by another epoch sharing the pool's regions.
     /// Within one process a change of numerics renames every key by the machine's version
     /// (`Input::Replace`, [`Scheduler::renumber`]).
-    fn key_root(&self, index: usize) -> [u8; 32] {
+    pub(super) fn key_root(&self, index: usize) -> [u8; 32] {
         let mut root = storage::key::Digest::new(b"hlse-block-root");
         let seeds = &self.groups[index].capacity.seeds;
         root.number(seeds.len() as u64);
@@ -436,7 +480,7 @@ impl Scheduler {
     }
 
     /// The requests a group holds at once: its slots, within the deployment's running requests.
-    fn slots(&self, index: usize) -> u32 {
+    pub(super) fn slots(&self, index: usize) -> u32 {
         let running = u32::try_from(self.config.max_running_requests).unwrap_or(u32::MAX);
         self.groups[index].capacity.slots.min(running)
     }

@@ -1707,6 +1707,7 @@ mod tests {
             owner: 9,
             tokens: 4,
             stored: 0,
+            root: None,
         }
     }
 

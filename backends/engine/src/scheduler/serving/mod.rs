@@ -17,7 +17,7 @@
 //! | `Emit` | the client's events, the tokens being `Requests`' committed ones | — |
 //! | `Migrate` | `Request::Lend` of the old owner, `Attach` of a new one on the new group, its `Import` of every position, `Commit` of the copied shared blocks | their identities → `migrated` |
 //! | `Lend` | `Request::Lend` of the owner for the deployment's lease | `Done` → `taken`, a refusal → `refused` |
-//! | `Import` | `Request::Import` of the lent positions from the lender's owner | `Imported` → `imported`, a failure → `failed` |
+//! | `Import` | for a lend of this pool, `Request::Keys` of the lent owner and `Request::Pin` of each run of its committed blocks the group reads in place ([`adoption`]); `Request::Import` of the lent positions the owner does not hold yet from the lender's owner | `Imported` → `imported`, a failure → `failed` |
 //! | `Forget` | `Request::Detach` (none for a lent owner); the entry leaves | — |
 //! | `Fault` | the schedule's fault ([`Scheduler::schedule_failed`]) | — |
 //!
@@ -44,9 +44,11 @@
 
 
 mod admit;
+mod adoption;
 mod blocks;
 mod bounds;
 mod events;
+mod precopy;
 mod relief;
 mod reserve;
 mod tier;
@@ -65,8 +67,10 @@ use storage::runtime::{self, Completion, GroupId, OwnerId};
 use crate::batch::{Batch, BatchId};
 use crate::package::Waiting;
 
+pub(super) use adoption::Adoptions;
 pub(super) use blocks::{Moving, Pinning, Publishing};
 pub(super) use bounds::Bound;
+pub(super) use precopy::{Holders, OwnerRun};
 
 use super::entry::Launched;
 use super::package::Fault;
@@ -1077,6 +1081,7 @@ impl Scheduler {
     /// before its `completed` word passed them finds the row still taken.
     fn detached(&mut self, owner: OwnerId, after: &[(GroupId, u64)]) {
         let home = self.detaching.remove(&owner);
+        self.in_place.remove(&owner);
         let waits: Vec<(usize, u64)> = after
             .iter()
             .filter_map(|&(group, stamp)| {
@@ -1177,6 +1182,30 @@ impl Scheduler {
             entry.unanswered = entry.unanswered.saturating_sub(1);
         }
         match (&request, completion) {
+            (runtime::Request::Owners, completion) => self.owners_answered(completion),
+            (runtime::Request::Keys { session, owner }, completion)
+                if self.keys_asked(*session, *owner) =>
+            {
+                self.keys_answered(*session, *owner, completion);
+            }
+            // A pin of a continuation's in-place adoption of its lent blocks.
+            (
+                runtime::Request::Pin {
+                    owner,
+                    class,
+                    at,
+                    keys,
+                },
+                completion,
+            ) if self.adoption_pinning(*owner) => {
+                self.adoption_pinned(*owner, *class, *at, keys, &completion);
+            }
+            // A holder's import of a running owner's committed blocks (the pre-copy).
+            (runtime::Request::Import { owner, .. }, completion)
+                if self.holder_importing(*owner) =>
+            {
+                self.holder_imported(*owner, &completion);
+            }
             (runtime::Request::Grow { .. }, Completion::Place { owner, blocks, .. }) => {
                 // The overwritten classes' positions the placement gave: a live page, of which
                 // the machine never has a cell, and checkpoints, which the request holds until a
@@ -1363,6 +1392,9 @@ impl Scheduler {
                     } else {
                         proto::request::MigrationCause::Handoff
                     };
+                    // The root of the keys the request's blocks were published under: an importer
+                    // of another root publishes nothing the request commits.
+                    let root = self.homes.get(&id).map(|&home| self.key_root(home));
                     if let Some(entry) = self.cache.get_mut(&id) {
                         let lent = proto::request::Lend {
                             endpoint: self.config.storage.clone(),
@@ -1370,6 +1402,7 @@ impl Scheduler {
                             owner: owner.0,
                             tokens,
                             stored: 0,
+                            root,
                         };
                         entry.lent = Some((lent, cause));
                     }
@@ -1464,9 +1497,11 @@ impl Scheduler {
                                     .map(|(class, at, _)| (*class, *at)),
                             );
                         }
+                        self.adopted.remove(owner);
                         import.imported(Vec::new())
                     } else {
                         self.count_import(None);
+                        self.release_adopted(*owner);
                         import.failed()
                     };
                     self.take(input);
@@ -1501,6 +1536,7 @@ impl Scheduler {
                         "the import of a lend failed: the request computes its prompt here"
                     );
                     self.count_import(None);
+                    self.release_adopted(*owner);
                     self.take(import.failed());
                     self.perform();
                 }

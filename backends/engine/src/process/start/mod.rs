@@ -346,6 +346,14 @@ impl Engine {
             scheduler.learn_catalogue().with_context(|| {
                 format!("scheduler {index} learning the buffer pool's catalogue")
             })?;
+            // An epoch update's target copies the committed KV of every request its predecessor
+            // runs into its own layout while the predecessor serves, before it reports `Parked`:
+            // each request's move at the switch then carries only its tail and its state.
+            if beside(launch).is_some() {
+                scheduler.precopy().with_context(|| {
+                    format!("scheduler {index} pre-copying its predecessor's running requests")
+                })?;
+            }
             features |= scheduler.limits().features;
             max_running_requests = max_running_requests.min(scheduler.max_running_requests());
 
