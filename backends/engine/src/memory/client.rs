@@ -974,6 +974,63 @@ impl StorageClient {
         Ok(())
     }
 
+    /// Opens a transfer session over every GPU of this host the deployment holds storage on, and
+    /// returns it (`None` when it holds storage on none): the Transfer Server starts each GPU's CUDA context as the session opens, in
+    /// the background, and keeps it until [`Self::close_transfers`] or the connection's close. An
+    /// epoch update's target opens it as it starts beside its predecessor, whose GPUs hold the
+    /// deployment's storage then, so the copies of the switch (the imports of what the
+    /// predecessor's drain lends) find both epochs' contexts started. Each context counts in
+    /// every quota of its GPU while held, in the room each division of the GPU leaves for it
+    /// (`Quota::transfer_context`).
+    ///
+    /// # Errors
+    ///
+    /// The server's refusal, or a server that cannot be reached.
+    pub(crate) fn open_transfers(&self) -> anyhow::Result<Option<u64>> {
+        let mut state = lock(&self.state);
+        let usage = state
+            .client
+            .usage(Vec::new())
+            .map_err(|error| storage_error("reading the deployment's quotas", error))?;
+
+        // A quota of the deployment with a reservation an epoch holds is a GPU one of its epochs
+        // holds storage on: the target's own, and its predecessor's. The Transfer Server's items
+        // name no epoch.
+        let gpus: Vec<[u8; 16]> = usage
+            .quotas
+            .iter()
+            .filter(|quota| quota.deployment.as_deref() == Some(self.deployment.as_str()))
+            .filter(|quota| {
+                quota
+                    .reservations
+                    .iter()
+                    .any(|reservation| !reservation.epochs.is_empty())
+            })
+            .map(|quota| quota.gpu)
+            .collect();
+        if gpus.is_empty() {
+            return Ok(None);
+        }
+        state
+            .client
+            .open_session(gpus)
+            .map(Some)
+            .context("opening the deployment's transfer session")
+    }
+
+    /// Ends the transfer session [`Self::open_transfers`] opened: each GPU's context goes once
+    /// no task holds it.
+    ///
+    /// # Errors
+    ///
+    /// The server's refusal, or a server that cannot be reached.
+    pub(crate) fn close_transfers(&self, session: u64) -> anyhow::Result<()> {
+        lock(&self.state)
+            .client
+            .close_session(session)
+            .context("closing the deployment's transfer session")
+    }
+
     /// States that every rank that maps the device region `region` created the storages of
     /// `segment`, `units` units from `first` of the region's memory space: they join the space's
     /// free ranges, from which a resize grows its regions.

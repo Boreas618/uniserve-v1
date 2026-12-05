@@ -12,8 +12,11 @@
 //!   GPU while its thread runs; an exposure to another host holds the GPU of
 //!   each device allocation it exposes, until that host ends it.
 //!   An explicit transfer session also holds its operation's GPUs between
-//!   tasks, until its client closes the session or disconnects. Opening a
-//!   session alone neither starts nor reserves a CUDA context.
+//!   tasks, until its client closes the session or disconnects, and starts
+//!   each GPU's session as it opens, on a thread of its own
+//!   ([`Contexts::hold_started`]): its client opens it ahead of copies whose
+//!   latency counts (an epoch update's switch), so that none of them waits
+//!   for a context to start.
 //! - The first use of a GPU under its holds starts a [`Session`]
 //!   ([`Slot::retain`]): the context is reserved in every quota of the
 //!   GPU, at the bytes the Transfer Server measured it at when it started,
@@ -269,6 +272,37 @@ impl Contexts {
         Ok(Hold(Arc::new(Guard {
             slot: Arc::clone(slot),
         })))
+    }
+
+    /// A hold on `device` that starts the GPU's session at once, on a thread of
+    /// its own, as an explicit transfer session's hold does: the thread keeps a
+    /// clone of the hold while the session starts ([`Hold::session`]), and a
+    /// task's use meanwhile waits for that start rather than starting another.
+    /// A start that fails (a quota without room for the context) leaves the GPU
+    /// without a session, and the first task that uses it starts one, or fails,
+    /// as without the hold.
+    pub(super) fn hold_started(&self, device: DeviceId) -> Result<Hold, String> {
+        let hold = self.hold(device)?;
+        let starter = hold.clone();
+        let gpu = starter.0.slot.name();
+        let spawned = std::thread::Builder::new()
+            .name("hlse-transfer-start".into())
+            .spawn(move || {
+                if let Err(error) = starter.session() {
+                    tracing::warn!(
+                        %error,
+                        %gpu,
+                        "a transfer session did not start the GPU's context: its first task does"
+                    );
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(
+                %error,
+                "a transfer session's GPU context waits for its first task: no thread starts it"
+            );
+        }
+        Ok(hold)
     }
 
     /// Drop what every live session made for the allocation `id`: the server

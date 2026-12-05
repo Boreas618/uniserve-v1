@@ -662,7 +662,7 @@ impl TransferServer {
                                 .by_uuid(*uuid)
                                 .expect("the server admits only measured local GPUs");
                             self.contexts
-                                .hold(gpu.device)
+                                .hold_started(gpu.device)
                                 .expect("every discovered GPU has a context slot")
                         })
                         .collect();

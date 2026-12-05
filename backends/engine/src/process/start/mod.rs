@@ -151,6 +151,11 @@ pub struct Engine {
     /// its first grow after the commit (`epoch::Lend`), which the main process takes over once
     /// the start ended. `None` for every other start, on a peer, and once taken.
     pub(crate) lend: Option<epoch::Lend>,
+    /// On the scheduler node of an epoch update's target, the transfer session it holds from its
+    /// start until its predecessor's storage is retired (`epoch::Transfers`): a grow on the
+    /// operations thread closes it then and clears it. `None` for every other start and on a
+    /// peer.
+    pub(crate) transfers: Arc<Mutex<Option<epoch::Transfers>>>,
 }
 
 /// One scheduler of an [`Engine`] and how the control thread reaches it.
@@ -391,6 +396,7 @@ impl Engine {
             streams: Arc::new(Vec::new()),
             shares_regions: None,
             lend: None,
+            transfers: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -452,6 +458,7 @@ impl Engine {
             numerics: _,
             shares_regions: _,
             lend: _,
+            transfers: _,
         } = self;
         let mut result: Result<()> = Ok(());
 
@@ -740,6 +747,13 @@ pub(crate) fn start(
         launch.engine,
         storage.claim,
     )?;
+    // An epoch update's target holds the transfer contexts of its own and its predecessor's GPUs
+    // from here, its weights loaded, until its predecessor's storage is retired: they start
+    // while it prepares, not at the switch's first import (`epoch::Transfers`).
+    let transfers = match beside(launch) {
+        Some(predecessor) => epoch::open_transfers(&head, predecessor)?,
+        None => None,
+    };
     let pairs = head.open(layout(launch, &ranks)?)?;
     let (open, opened) = head
         .session()
@@ -900,6 +914,7 @@ pub(crate) fn start(
     engine.head = Some(head);
     engine.shares_regions = shares_regions;
     engine.lend = lend;
+    engine.transfers = Arc::new(Mutex::new(transfers));
     if !remotes.is_empty() {
         engine.liveness = Some(liveness);
     }
@@ -1128,6 +1143,7 @@ fn start_peer(
         head: None,
         shares_regions: None,
         lend: None,
+        transfers: Arc::new(Mutex::new(None)),
         remotes: Vec::new(),
         upstream: Some(upstream),
         peer_modules: Some(peer_modules),
