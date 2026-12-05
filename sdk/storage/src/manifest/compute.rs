@@ -3,13 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
+use std::time::Instant;
 
 use super::layout::{Encoding, Field, Logical, Piece, Segment};
 use super::region::{Span, atoms, volume};
 use super::sources::{Demand, Load, Pair, Rates};
 use super::{
     Binding, Conversion, ConversionField, Copy, Costs, Endpoint, Error, Fill, Gpu, LinkLoad,
-    Manifest, Mapping, Missing, Names, Reason, Request, Result, Side, Space, Staging,
+    Manifest, Mapping, Missing, Names, Planning, Reason, Request, Result, Side, Space, Staging,
 };
 use crate::Key;
 use crate::transfer::LinkEnd;
@@ -744,6 +745,7 @@ impl Context<'_> {
 }
 
 pub(super) fn compute(request: &Request) -> Result<Manifest> {
+    let started = Instant::now();
     let context = Context::new(request)?;
     // Target ranks already running on their GPUs keep them; otherwise the
     // manifest assigns every rank a GPU.
@@ -765,10 +767,13 @@ pub(super) fn compute(request: &Request) -> Result<Manifest> {
         }
         None => place(&context.costs())?,
     };
+    let assigned = started.elapsed();
     let gpus: Vec<Gpu> = assignment.iter().map(|&gpu| request.gpus[gpu]).collect();
     let mut manifest = Draft::new(&context, gpus).build()?;
     manifest.request = request.digest()?;
     manifest.digest = manifest.compute_digest()?;
+    manifest.planning.assignment_seconds = assigned.as_secs_f64();
+    manifest.planning.seconds = started.elapsed().as_secs_f64();
     Ok(manifest)
 }
 
@@ -806,7 +811,9 @@ impl<'c, 'r> Draft<'c, 'r> {
         for rank in 0..self.context.target_rank_count() {
             self.rank(rank as u32)?;
         }
+        let dividing = Instant::now();
         let (links, transfer) = self.choose_sources()?;
+        let sources_seconds = dividing.elapsed().as_secs_f64();
         // The copies run as one task, whose fixed cost precedes its bandwidth's time.
         let makespan = if links.is_empty() {
             0.0
@@ -827,6 +834,10 @@ impl<'c, 'r> Draft<'c, 'r> {
             missing: self.missing,
             links,
             makespan,
+            planning: Planning {
+                sources_seconds,
+                ..Planning::default()
+            },
             digest: [0; 32],
         })
     }

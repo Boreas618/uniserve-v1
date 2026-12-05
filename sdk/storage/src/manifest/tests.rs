@@ -2502,9 +2502,14 @@ fn the_same_request_divides_the_same_way() {
             .map(|index| duplexed(index, 810, 778, 1_410))
             .collect(),
     };
-    let first = Manifest::compute(&request).unwrap();
+    // Everything the manifest directs and estimates, but the time computing it took here.
+    let divided = |request: &Request| Manifest {
+        planning: super::Planning::default(),
+        ..Manifest::compute(request).unwrap()
+    };
+    let first = divided(&request);
     for _ in 0..8 {
-        assert_eq!(Manifest::compute(&request.clone()).unwrap(), first);
+        assert_eq!(divided(&request.clone()), first);
     }
 }
 

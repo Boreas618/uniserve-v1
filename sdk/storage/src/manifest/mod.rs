@@ -579,8 +579,25 @@ pub struct Manifest {
     /// pool's bytes over its rate ([`Request::pools`]); zero when nothing is copied. No division of the blocks among their sources finishes earlier,
     /// but by the rounding of the division to whole rows ([`sources`]).
     pub makespan: f64,
-    /// The digest of everything above but the links and the makespan.
+    /// How long computing the manifest took, which an update waits for before its first copy.
+    /// None for a manifest a previous image computed and retained.
+    #[serde(default)]
+    pub planning: Planning,
+    /// The digest of everything above but the links, the makespan and the planning times.
     pub digest: [u8; 32],
+}
+
+/// The seconds each stage of a manifest's computation took, on the host that computed it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Planning {
+    /// Choosing each target rank's GPU: the bytes each GPU holds of each rank's regions, the
+    /// time each rank's inbound copies take on each GPU, and the assignment; zero when the
+    /// target ranks run on their GPUs already.
+    pub assignment_seconds: f64,
+    /// Dividing the blocks among their sources: the linear programs of [`sources`].
+    pub sources_seconds: f64,
+    /// The whole computation, from the request to the digest.
+    pub seconds: f64,
 }
 
 impl Manifest {
