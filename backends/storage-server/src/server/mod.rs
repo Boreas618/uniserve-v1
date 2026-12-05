@@ -1466,14 +1466,15 @@ impl Server {
                     Request::Put { storages, tensors } => self.put(id, storages, tensors),
                     Request::Derive {
                         location,
-                        tensor,
+                        tensors,
                         spans,
+                        rounds,
                     } => self.begin_derive(
                         (id, request_id),
                         &scope.deployment,
                         *location,
-                        tensor,
-                        spans,
+                        tensors,
+                        (spans, rounds),
                     ),
                     Request::PeerWeights { endpoint } => {
                         self.peer_weights((id, request_id), &scope.deployment, endpoint)
@@ -1996,7 +1997,7 @@ impl Server {
                     &::storage::protocol::Rounds::default(),
                     Priority::Request,
                     None,
-                    None,
+                    &[],
                 )
                 .map(|_| ())
                 .map_err(|(_, message)| message),

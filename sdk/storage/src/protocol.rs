@@ -239,7 +239,9 @@ use crate::runtime::{Open, Opened};
 /// hardware plugin describes, the rate of each pool of links that share one rate across ends as
 /// its calibration measured it, and the rate pitched copies of each row width reach on each class
 /// of links ([`Platform`], [`PoolBandwidth`], [`RowBandwidth`]; [`TransferListing::pools`]), which
-/// bound a copy manifest's copies besides each link's and each end's rates.
+/// bound a copy manifest's copies besides each link's and each end's rates; a derivation also
+/// derives several tensors in one request, its copies in rounds ([`Request::Derive`], [`Rounds`]),
+/// and the Transfer Server's task states the rounds its moves copy in ([`Event::Task`]).
 /// Version 39 is the oldest spoken.
 pub const VERSIONS: service::Versions = service::Versions::new(39, 52);
 
@@ -382,27 +384,31 @@ pub enum Request {
         storages: Vec<u64>,
         tensors: Vec<TensorRecord>,
     },
-    /// Derive the read-only tensor `tensor` (its key, name, dtype, shape and strides and its
-    /// length, [`TensorRecord::bytes`]; its `storage` and `offset` are unused) at the GPU
+    /// Derive the read-only tensors `tensors` (each its key, name, dtype, shape and strides and
+    /// its length, [`TensorRecord::bytes`]; its `storage` and `offset` are unused) at the GPU
     /// `location` from read-only tensors of this host that the caller's scope and epoch retains
-    /// (a [`Request::Get`] before), or of another host: the server creates device storage of at least the tensor's
-    /// length there, which its deployment's quota counts from the request on, and has its
-    /// Transfer Server copy `spans` into it at [`Priority::Background`]. Each span's source is a
-    /// [`Region::Tensor`] of such a tensor at its location, or a [`Region::Remote`] naming a
-    /// read-only tensor of another host of the deployment, which that host's server exposes for
-    /// the copy while it holds the tensor (a weight of an epoch on a host the deployment moves
-    /// to, from the serving epoch's copy on the host it moves from); its destination is
-    /// `Region::Tensor { key: tensor.key, at: Some(location) }`, its offsets relative to each.
-    /// The key is put in the storage, read-only, retained by the caller's scope and epoch, only
-    /// once every copy landed, and the request is responded with [`Response::Derived`] then;
-    /// nothing reads the storage before. A derivation whose copy did not complete, whose caller
-    /// left or lost its claim, or a source of which the caller's epoch stopped retaining, frees
-    /// the storage and publishes nothing, and its request gets the error. The key must have no
-    /// copy at the location.
+    /// (a [`Request::Get`] before), or of another host: the server creates device storage of at
+    /// least each tensor's length there, which its deployment's quota counts from the request
+    /// on, and has its Transfer Server copy `spans` into them at [`Priority::Background`], in
+    /// `rounds` over the spans. Each span's source is a [`Region::Tensor`] of such a tensor at
+    /// its location, or a [`Region::Remote`] naming a read-only tensor of another host of the
+    /// deployment, which that host's server exposes for the copy while it holds the tensor (a
+    /// weight of an epoch on a host the deployment moves to, from the serving epoch's copy on
+    /// the host it moves from); its destination is `Region::Tensor { key, at: Some(location) }`
+    /// of one of the tensors, its offsets relative to each, and every tensor is written by some
+    /// span. Each key is put in its storage, read-only, retained by the caller's scope and
+    /// epoch, only once every copy of every tensor landed, and the request is responded with
+    /// [`Response::Derived`] then; nothing reads a storage before. A derivation whose copy did
+    /// not complete, whose caller left or lost its claim, or a source of which the caller's
+    /// epoch stopped retaining, frees every storage and publishes nothing, and its request gets
+    /// the error; so does one the quota refuses for any tensor. No key may have a copy at the
+    /// location.
     Derive {
         location: Location,
-        tensor: TensorRecord,
+        tensors: Vec<TensorRecord>,
         spans: Vec<Span>,
+        #[serde(default)]
+        rounds: Rounds,
     },
     /// Make the caller the writer of exclusive tensors it holds in standby,
     /// once their previous writer is out.
@@ -1021,8 +1027,8 @@ pub enum Response {
         storages: u64,
         bytes: u64,
     },
-    /// A [`Request::Derive`]'s copies landed and its tensor lies, read-only, in storage the
-    /// server holds, `bytes` long as its creator made it.
+    /// A [`Request::Derive`]'s copies landed and its tensors lie, read-only, in storage the
+    /// server holds, `bytes` long in all as its creator made it.
     Derived {
         bytes: u64,
     },

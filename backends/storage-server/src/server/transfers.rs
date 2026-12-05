@@ -521,7 +521,7 @@ impl Server {
                     &Rounds::default(),
                     *priority,
                     Some(*update),
-                    None,
+                    &[],
                 )?;
                 Ok(Handling::Response(Response::Submitted { task }, Vec::new()))
             }
@@ -1016,12 +1016,12 @@ impl Server {
     }
 
     /// Check and forward a transfer of `owner`'s, its spans copied in `rounds`; returns its task.
-    /// `target`, for a derivation: the storage it fills, which no tensor lies in yet, as the
-    /// region the spans' destinations name (each the derived key at its location), and its size;
-    /// a span with any other destination is refused.
+    /// `targets`, for a derivation: the storages it fills, which no tensor lies in yet, each as
+    /// the region the spans' destinations name (a derived key at its location); a span with any
+    /// other destination is refused. Empty for any other transfer.
     #[expect(
         clippy::too_many_arguments,
-        reason = "a task's owner, scope, spans, rounds, priority, update and target are each its own"
+        reason = "a task's owner, scope, spans, rounds, priority, update and targets are each its own"
     )]
     pub(super) fn submit_for(
         &mut self,
@@ -1031,7 +1031,7 @@ impl Server {
         rounds: &Rounds,
         priority: Priority,
         update: Option<u64>,
-        target: Option<(&Region, StorageId)>,
+        targets: &[(Region, StorageId)],
     ) -> Result<u64, (ErrorKind, String)> {
         let Some(transfer_server) = self.transfers.client else {
             return Err(unavailable());
@@ -1114,16 +1114,20 @@ impl Server {
                 need(&mut needed, source);
                 continue;
             }
-            let (destination, base, limit) = match target {
-                Some((region, storage)) => {
-                    if &span.destination != region {
-                        return Err(invalid(
-                            "a derivation's span writes its derived tensor alone",
-                        ));
-                    }
-                    self.derived_target(storage)?
-                }
-                None => self.resolve(deployment, &span.destination, true)?,
+            // A derivation's spans write its derived tensors alone, each in the storage the
+            // Transfer Server created for it.
+            let (destination, base, limit) = if targets.is_empty() {
+                self.resolve(deployment, &span.destination, true)?
+            } else {
+                let Some((_, storage)) = targets
+                    .iter()
+                    .find(|(region, _)| *region == span.destination)
+                else {
+                    return Err(invalid(
+                        "a derivation's span writes one of its derived tensors",
+                    ));
+                };
+                self.derived_target(*storage)?
             };
             let reach = extent(span.destination_pitch)?;
             let destination_offset = within(

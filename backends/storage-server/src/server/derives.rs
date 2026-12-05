@@ -1,18 +1,21 @@
-//! Derived storage: a worker's read-only tensor on a GPU, filled from read-only tensors of this
-//! host its scope and epoch retains, or of another host (`Request::Derive`): a weight of a new
-//! parallel configuration resharded from the copies the previous epoch holds, on this host or on
-//! the host the deployment moves from.
+//! Derived storage: a worker's read-only tensors on a GPU, filled from read-only tensors of this
+//! host its scope and epoch retains, or of another host (`Request::Derive`): the weights of a
+//! rank of a new parallel configuration resharded from the copies the previous epoch holds, on
+//! this host or on the host the deployment moves from.
 //!
-//! The ledger admits the derivation ([`Input::Derive`]): every source of this host a read-only
-//! tensor the worker's epoch retains, the key with no copy at the location, the storage counted
-//! on its deployment's quota at once. A source of another host ([`Region::Remote`]) is that
-//! host's to check: its server exposes the range for the copy only while it holds the tensor
-//! there, read-only, and a copy that finds it gone fails the derivation. This module carries out the ledger's [`Derive`]: the Transfer
-//! Server creates the device storage, then copies the request's spans into it as one task, and
-//! the task's end goes back to the ledger ([`Derive::done`] once every copy landed,
-//! [`Derive::failed`] otherwise). Only then does the key lie in the storage, read-only, retained
-//! by the worker's scope and epoch; until then no tensor names the storage, so no process maps
-//! partial bytes. A derivation that fails frees its storage and publishes nothing.
+//! The ledger admits each tensor's derivation ([`Input::Derive`]): every source of this host a
+//! read-only tensor the worker's epoch retains, the key with no copy at the location, the
+//! storage counted on its deployment's quota at once. A source of another host
+//! ([`Region::Remote`]) is that host's to check: its server exposes the range for the copy only
+//! while it holds the tensor there, read-only, and a copy that finds it gone fails the
+//! derivation. This module carries out the ledger's [`Derive`]s of one request together: the
+//! Transfer Server creates every tensor's device storage, then copies the request's spans into
+//! them as one task in the rounds the request states (a task per wave of another host's ranges,
+//! [`remote_waves`]), and the end goes back to the ledger for every tensor ([`Derive::done`]
+//! once every copy landed, [`Derive::failed`] otherwise). Only then does each key lie in its
+//! storage, read-only, retained by the worker's scope and epoch; until then no tensor names the
+//! storage, so no process maps partial bytes. A derivation that fails frees every storage and
+//! publishes nothing.
 //!
 //! The worker's request is responded once the derivation ended, and holds its connection
 //! meanwhile, as a move does.
@@ -21,13 +24,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::fd::OwnedFd;
 
 use ::storage::protocol::{
-    Allocation, ErrorKind, Event, FabricHandle, Location, Priority, Region, Response,
+    Allocation, ErrorKind, Event, FabricHandle, Location, Priority, Region, Response, Rounds,
     STAGING_BYTES, Span, StorageRecord, TaskStatus, TensorRecord,
 };
 use hlse_core::device_storage::{Derive, Done, Refusal, TensorId};
 
 use super::ledger::{Answer, Backing, Input, Meta, refused};
-use super::{Handling, Server, invalid};
+use super::{Handling, Server, StorageId, invalid};
 use crate::ClientId;
 
 /// Maximum aligned remote bytes exposed in one wave of a derivation: an eighth of
@@ -44,12 +47,13 @@ const STAGING_ALIGNMENT: u64 = 4096;
 /// The derivations under way.
 #[derive(Default)]
 pub(crate) struct Derives {
-    /// The tag the next derivation's input states, which its output repeats.
+    /// The tag the next derivation's inputs state, which their outputs repeat.
     next: u64,
     /// Each derivation under way by its tag.
     active: BTreeMap<u64, Deriving>,
-    /// Target device allocations awaiting the Transfer Server, by the storage number.
-    allocating: BTreeMap<u64, (u64, Derive)>,
+    /// Target device allocations awaiting the Transfer Server: the tag of the derivation each
+    /// storage number belongs to.
+    allocating: BTreeMap<u64, u64>,
 }
 
 /// A derivation under way: the worker waiting for it, and what its copies need.
@@ -57,15 +61,20 @@ struct Deriving {
     client: ClientId,
     request: u64,
     deployment: String,
-    /// The derived tensor's region at its location, which every span's destination names.
-    target: Region,
-    spans: Vec<Span>,
-    /// Remaining copy waves to submit into the derived storage after the current wave completes.
-    remaining: VecDeque<Vec<Span>>,
-    /// The ledger's output, answered once every wave's copies ended.
-    derive: Option<Derive>,
-    /// The storage's size as the Transfer Server made it, once it did.
-    observed: Option<u64>,
+    /// Each derived tensor's region at its location and the ledger's output for it, in the
+    /// request's order: every span's destination names one of the regions, and each output is
+    /// answered once every wave's copies ended.
+    targets: Vec<(Region, Derive)>,
+    /// The spans with the round of each, until the storages exist; then the waves still to
+    /// submit after the current one completes ([`remote_waves`]).
+    waves: VecDeque<Vec<(u32, Span)>>,
+    /// The storages the Transfer Server has yet to create, and the first reason one was not.
+    allocating: usize,
+    failure: Option<String>,
+    /// Each storage's size as the Transfer Server made it, by its number.
+    observed: BTreeMap<u64, u64>,
+    /// Whether a task of the derivation's copies is under way.
+    copying: bool,
 }
 
 impl Derives {
@@ -81,8 +90,14 @@ impl Derives {
 }
 
 impl Server {
-    /// A worker's [`Request::Derive`] of `tensor` at `location` from `spans`, request `request`
-    /// of client `id` of `deployment`: refused at once, or responded once its copies ended.
+    /// A worker's [`Request::Derive`] of `tensors` at `location` from `spans` in `rounds`,
+    /// request `request` of client `id` of `deployment`: refused at once, or responded once its
+    /// copies ended.
+    ///
+    /// The ledger admits each tensor as a derivation of its own ([`Input::Derive`], from the
+    /// sources of the spans that write it), so a refusal of any tensor refuses the request and
+    /// fails those admitted before it; the copies of all of them then run as one task of rounds,
+    /// whose end publishes every tensor or none.
     ///
     /// [`Request::Derive`]: ::storage::protocol::Request::Derive
     pub(super) fn begin_derive(
@@ -90,42 +105,58 @@ impl Server {
         (id, request): (ClientId, u64),
         deployment: &str,
         location: Location,
-        tensor: &TensorRecord,
-        spans: &[Span],
+        tensors: &[TensorRecord],
+        (spans, rounds): (&[Span], &Rounds),
     ) -> Result<Handling, (ErrorKind, String)> {
-        let what = format!("deriving {}", tensor.name);
+        let what = match tensors {
+            [tensor] => format!("deriving {}", tensor.name),
+            _ => format!("deriving {} tensors", tensors.len()),
+        };
         let Location::Device { gpu } = location else {
             return Err(invalid(&format!("{what}: a derived tensor lies on a GPU")));
         };
-        if spans.is_empty() {
+        if spans.is_empty() || tensors.is_empty() {
             return Err(invalid(&format!(
-                "{what}: a derivation copies at least one span"
+                "{what}: a derivation copies at least one span into at least one tensor"
             )));
         }
+        let span_rounds = rounds
+            .of(spans.len())
+            .map_err(|reason| invalid(&format!("{what}: its rounds: {reason}")))?;
         if self.transfers.client.is_none() {
             if self.transfers.starting() {
                 return Ok(Handling::Wait);
             }
             return Err(super::transfers::unavailable());
         }
-        let target = Region::Tensor {
-            key: tensor.key,
-            at: Some(location),
-        };
-        // The sources of this host, each a tensor at a location the span states: the ledger
-        // admits the derivation only when the worker's epoch retains every one, read-only. A
-        // source of another host is a tensor there, which that host's server checks as it
-        // exposes the range to this host's Transfer Server.
-        let mut sources: BTreeSet<TensorId> = BTreeSet::new();
+
+        // Each tensor's region, and the sources of this host its spans read, each a tensor at a
+        // location the span states: the ledger admits a tensor's derivation only when the
+        // worker's epoch retains every one, read-only. A source of another host is a tensor
+        // there, which that host's server checks as it exposes the range to this host's Transfer
+        // Server.
+        let regions: Vec<Region> = tensors
+            .iter()
+            .map(|tensor| Region::Tensor {
+                key: tensor.key,
+                at: Some(location),
+            })
+            .collect();
+        let mut sources: Vec<BTreeSet<TensorId>> = vec![BTreeSet::new(); tensors.len()];
+        let mut written = vec![false; tensors.len()];
         for span in spans {
-            if span.destination != target {
+            let Some(target) = regions
+                .iter()
+                .position(|region| *region == span.destination)
+            else {
                 return Err(invalid(&format!(
-                    "{what}: a span writes the derived tensor alone"
+                    "{what}: a span writes one of the derived tensors"
                 )));
-            }
+            };
+            written[target] = true;
             match &span.source {
                 Region::Tensor { key, at: Some(at) } => {
-                    sources.insert((*key, self.names.location_id(*at)?));
+                    sources[target].insert((*key, self.names.location_id(*at)?));
                 }
                 Region::Remote { region, .. } if matches!(**region, Region::Tensor { .. }) => {}
                 _ => {
@@ -136,69 +167,99 @@ impl Server {
                 }
             }
         }
+        if let Some(unwritten) = written.iter().position(|written| !written) {
+            return Err(invalid(&format!(
+                "{what}: no span writes {}",
+                tensors[unwritten].name
+            )));
+        }
+        let distinct: BTreeSet<_> = tensors.iter().map(|tensor| tensor.key).collect();
+        if distinct.len() != tensors.len() {
+            return Err(invalid(&format!("{what}: a tensor is derived twice")));
+        }
+
         let location_id = self.names.location_id(location)?;
         let tag = self.derives.next;
         self.derives.next += 1;
-        let input = Input::Derive {
-            proc_id: id,
-            key: tensor.key,
-            location: location_id,
-            bytes: tensor.bytes,
-            sources: sources.into_iter().collect(),
-            meta: Meta::of(tensor).encode(),
-            tag,
-        };
-        let derive = match self.take(input) {
-            Answer::Derive(derive) => derive,
-            Answer::Refused(Refusal::QuotaExceeded) => {
-                let deployment = self.deployment_of_proc(id);
-                return Err(self.quota_refusal(&deployment, location_id, &what));
+        let mut targets: Vec<(Region, Derive)> = Vec::with_capacity(tensors.len());
+        for ((tensor, region), sources) in tensors.iter().zip(regions).zip(sources) {
+            let input = Input::Derive {
+                proc_id: id,
+                key: tensor.key,
+                location: location_id,
+                bytes: tensor.bytes,
+                sources: sources.into_iter().collect(),
+                meta: Meta::of(tensor).encode(),
+                tag,
+            };
+            let refusal = match self.take(input) {
+                Answer::Derive(derive) => {
+                    targets.push((region, derive));
+                    continue;
+                }
+                Answer::Refused(Refusal::QuotaExceeded) => {
+                    let deployment = self.deployment_of_proc(id);
+                    self.quota_refusal(&deployment, location_id, &what)
+                }
+                Answer::Refused(Refusal::DeviceExceeded) => self.device_refusal(location_id, &what),
+                Answer::Refused(reason) => refused(reason, &format!("{what}: {}", tensor.name)),
+                _ => invalid(&format!("{what}: the ledger answered nothing")),
+            };
+            // The tensors admitted before free their storage: the request derives all or none.
+            for (_, derive) in targets {
+                self.report(derive.failed());
             }
-            Answer::Refused(Refusal::DeviceExceeded) => {
-                return Err(self.device_refusal(location_id, &what));
+            return Err(refusal);
+        }
+        let fail_all = |server: &mut Self, targets: Vec<(Region, Derive)>| {
+            for (_, derive) in targets {
+                server.report(derive.failed());
             }
-            Answer::Refused(reason) => return Err(refused(reason, &what)),
-            _ => return Err(invalid(&format!("{what}: the ledger answered nothing"))),
         };
         let Some(transfer_server) = self.transfers.client else {
-            self.report(derive.failed());
+            fail_all(self, targets);
             if self.transfers.starting() {
                 return Ok(Handling::Wait);
             }
             return Err(super::transfers::unavailable());
         };
+        for (_, derive) in &targets {
+            self.events.push((
+                transfer_server,
+                Event::Allocate {
+                    request: derive.storage(),
+                    gpu,
+                    bytes: derive.bytes(),
+                },
+                Vec::new(),
+            ));
+            self.derives.allocating.insert(derive.storage(), tag);
+        }
         self.derives.active.insert(
             tag,
             Deriving {
                 client: id,
                 request,
                 deployment: deployment.to_owned(),
-                target,
-                spans: spans.to_vec(),
-                remaining: VecDeque::new(),
-                derive: None,
-                observed: None,
+                allocating: targets.len(),
+                targets,
+                waves: VecDeque::from([span_rounds
+                    .into_iter()
+                    .zip(spans.iter().cloned())
+                    .collect()]),
+                failure: None,
+                observed: BTreeMap::new(),
+                copying: false,
             },
         );
-        self.events.push((
-            transfer_server,
-            Event::Allocate {
-                request: derive.storage(),
-                gpu,
-                bytes: derive.bytes(),
-            },
-            Vec::new(),
-        ));
-        self.derives
-            .allocating
-            .insert(derive.storage(), (tag, derive));
         Ok(Handling::Held)
     }
 
     /// The Transfer Server created the storage of a pending derivation `storage` (`descriptor`,
     /// `bytes` long as it made it, exporting `fabric`), or `failure` says why it did not. The
     /// storage is held before its copies start, so its release releases the creating handle of
-    /// its fabric handle too; the copies then run as one task.
+    /// its fabric handle too. Once every storage of the derivation exists its copies run as one
+    /// task; once every one was answered and one does not exist, the derivation fails.
     pub(super) fn derive_allocated(
         &mut self,
         storage: u64,
@@ -206,67 +267,117 @@ impl Server {
         failure: Option<&str>,
         descriptor: Option<OwnedFd>,
     ) {
-        let Some((tag, derive)) = self.derives.allocating.remove(&storage) else {
+        let deriving = self
+            .derives
+            .allocating
+            .remove(&storage)
+            .and_then(|tag| Some(tag).zip(self.derives.active.get(&tag)));
+        let Some((tag, deriving)) = deriving else {
+            // Storage the Transfer Server created that the server does not retain.
             if fabric.is_some() {
                 self.storage_released(storage);
             }
             return;
         };
-        let gpu = self.names.gpu(derive.location());
-        let (descriptor, gpu) = match (failure, descriptor, gpu) {
-            (None, Some(descriptor), Some(gpu)) => (descriptor, gpu),
+        let gpu = deriving
+            .targets
+            .iter()
+            .find(|(_, derive)| derive.storage() == storage)
+            .and_then(|(_, derive)| self.names.gpu(derive.location()));
+        match (failure, descriptor, gpu) {
+            (None, Some(descriptor), Some(gpu)) => {
+                let record = StorageRecord {
+                    location: Location::Device { gpu },
+                    bytes,
+                    segment: None,
+                    fabric,
+                };
+                self.back(storage, Backing { record, descriptor });
+                if let Some(deriving) = self.derives.active.get_mut(&tag) {
+                    deriving.observed.insert(storage, bytes);
+                }
+            }
             (failure, _, _) => {
-                // Storage the Transfer Server created that the server does not retain.
                 if fabric.is_some() {
                     self.storage_released(storage);
                 }
                 let reason = failure.unwrap_or("the device storage came without its descriptor");
-                self.end_derive(tag, derive, None, Some(format!("device storage: {reason}")));
-                return;
-            }
-        };
-        let record = StorageRecord {
-            location: Location::Device { gpu },
-            bytes,
-            segment: None,
-            fabric,
-        };
-        self.back(storage, Backing { record, descriptor });
-        let Some(deriving) = self.derives.active.get_mut(&tag) else {
-            self.end_derive(tag, derive, None, Some("the derivation ended".to_owned()));
-            return;
-        };
-        let deployment = deriving.deployment.clone();
-        let target = deriving.target.clone();
-        let spans = std::mem::take(&mut deriving.spans);
-        let mut waves = VecDeque::from(remote_waves(&spans, REMOTE_WAVE_BYTES));
-        let first = waves.pop_front().unwrap_or_default();
-        let wave_count = waves.len() + 1;
-        match self.submit_for(
-            super::transfers::Owner::Derive { number: tag },
-            &deployment,
-            &first,
-            &::storage::protocol::Rounds::default(),
-            Priority::Background,
-            None,
-            Some((&target, storage)),
-        ) {
-            Ok(task) => {
-                tracing::info!(
-                    task,
-                    storage,
-                    bytes,
-                    waves = wave_count,
-                    "deriving a tensor"
-                );
                 if let Some(deriving) = self.derives.active.get_mut(&tag) {
-                    deriving.remaining = waves;
-                    deriving.derive = Some(derive);
-                    deriving.observed = Some(bytes);
+                    deriving
+                        .failure
+                        .get_or_insert_with(|| format!("device storage: {reason}"));
                 }
             }
-            Err((_, message)) => self.end_derive(tag, derive, None, Some(message)),
         }
+
+        let Some(deriving) = self.derives.active.get_mut(&tag) else {
+            return;
+        };
+        deriving.allocating -= 1;
+        if deriving.allocating > 0 {
+            return;
+        }
+        if let Some(failure) = deriving.failure.take() {
+            self.end_derive(tag, Some(failure));
+            return;
+        }
+        // The spans split into waves that each expose a bounded range of another host's tensors.
+        let spans = deriving.waves.pop_front().unwrap_or_default();
+        deriving.waves = VecDeque::from(remote_waves(&spans, REMOTE_WAVE_BYTES));
+        let (waves, bytes) = (
+            deriving.waves.len(),
+            deriving.observed.values().sum::<u64>(),
+        );
+        match self.submit_wave(tag) {
+            Ok(task) => tracing::info!(
+                task,
+                tensors = self.derived_tensors(tag),
+                bytes,
+                waves,
+                "deriving tensors"
+            ),
+            Err(message) => self.end_derive(tag, Some(message)),
+        }
+    }
+
+    /// How many tensors derivation `tag` derives.
+    fn derived_tensors(&self, tag: u64) -> usize {
+        self.derives
+            .active
+            .get(&tag)
+            .map_or(0, |deriving| deriving.targets.len())
+    }
+
+    /// Submits the next wave of derivation `tag`'s copies as one task of the rounds its spans
+    /// carry, into the derivation's storages.
+    fn submit_wave(&mut self, tag: u64) -> Result<u64, String> {
+        let Some(deriving) = self.derives.active.get_mut(&tag) else {
+            return Err("the derivation ended".to_owned());
+        };
+        let wave = deriving.waves.pop_front().unwrap_or_default();
+        let rounds: Rounds = wave.iter().map(|(round, _)| *round).collect();
+        let spans: Vec<Span> = wave.into_iter().map(|(_, span)| span).collect();
+        let targets: Vec<(Region, StorageId)> = deriving
+            .targets
+            .iter()
+            .map(|(region, derive)| (region.clone(), derive.storage()))
+            .collect();
+        let deployment = deriving.deployment.clone();
+        let task = self
+            .submit_for(
+                super::transfers::Owner::Derive { number: tag },
+                &deployment,
+                &spans,
+                &rounds,
+                Priority::Background,
+                None,
+                &targets,
+            )
+            .map_err(|(_, message)| message)?;
+        if let Some(deriving) = self.derives.active.get_mut(&tag) {
+            deriving.copying = true;
+        }
+        Ok(task)
     }
 
     /// The Transfer Server ended: every pending derivation storage allocation fails.
@@ -277,14 +388,15 @@ impl Server {
         }
     }
 
-    /// The Transfer Server's task of derivation `tag` ended as `end`.
+    /// The Transfer Server's task of derivation `tag` ended as `end`: the next wave starts once
+    /// one completed, and the derivation ends after the last or at a failure.
     pub(super) fn derived(&mut self, tag: u64, end: &TaskStatus) {
         let Some(deriving) = self.derives.active.get_mut(&tag) else {
             return;
         };
-        let (Some(derive), observed) = (deriving.derive.take(), deriving.observed) else {
+        if !std::mem::replace(&mut deriving.copying, false) {
             return;
-        };
+        }
         let failure = match end {
             TaskStatus::Complete => None,
             TaskStatus::Cancelled => Some("the copy was cancelled".to_owned()),
@@ -292,99 +404,81 @@ impl Server {
                 Some(message.clone())
             }
         };
-        if failure.is_none()
-            && let Some(next_wave) = deriving.remaining.pop_front()
-        {
-            if !self.clients.contains_key(&deriving.client) {
-                self.end_derive(
-                    tag,
-                    derive,
-                    observed,
-                    Some("the worker disconnected during derivation".to_owned()),
-                );
-                return;
-            }
-            let deployment = deriving.deployment.clone();
-            let target = deriving.target.clone();
+        if failure.is_some() || deriving.waves.is_empty() {
+            self.end_derive(tag, failure);
+            return;
+        }
+        if !self.clients.contains_key(&deriving.client) {
+            self.end_derive(
+                tag,
+                Some("the worker disconnected during derivation".to_owned()),
+            );
+            return;
+        }
+        match self.submit_wave(tag) {
+            Ok(task) => tracing::debug!(task, "deriving tensors' next remote wave"),
+            Err(message) => self.end_derive(tag, Some(message)),
+        }
+    }
+
+    /// Derivation `tag` ended: every copy landed in its storages, each as long as its creator
+    /// made it, unless `failure` says why not. The ledger takes the end of each tensor: its key
+    /// lies in its storage, or the storage is freed (the worker left, or its epoch stopped
+    /// retaining a source, in between). The worker's request is responded.
+    fn end_derive(&mut self, tag: u64, failure: Option<String>) {
+        let Some(deriving) = self.derives.active.remove(&tag) else {
+            return;
+        };
+        let mut refusal = None;
+        for (_, derive) in deriving.targets {
             let storage = derive.storage();
-            match self.submit_for(
-                super::transfers::Owner::Derive { number: tag },
-                &deployment,
-                &next_wave,
-                &::storage::protocol::Rounds::default(),
-                Priority::Background,
-                None,
-                Some((&target, storage)),
-            ) {
-                Ok(task) => {
-                    tracing::debug!(task, storage, "deriving a tensor's next remote wave");
-                    if let Some(deriving) = self.derives.active.get_mut(&tag) {
-                        deriving.derive = Some(derive);
-                    }
-                    return;
+            let input = match (deriving.observed.get(&storage), &failure) {
+                (Some(observed), None) => derive.done(*observed),
+                _ => derive.failed(),
+            };
+            match self.take(input) {
+                // The Transfer Server mapped the storage for writing: it unmaps it now, and a
+                // later task maps it as the read-only tensor it holds.
+                Answer::Done(Done::Derived { .. }) => {
+                    self.allocation_released(Allocation::Storage { storage });
                 }
-                Err((_, message)) => {
-                    self.end_derive(tag, derive, observed, Some(message));
-                    return;
+                _ if failure.is_some() => {}
+                Answer::Refused(reason) => {
+                    refusal.get_or_insert_with(|| {
+                        refused(reason, "the ledger refused the derivation's end")
+                    });
+                }
+                _ => {
+                    refusal.get_or_insert_with(|| {
+                        (
+                            ErrorKind::Invalid,
+                            "the ledger answered nothing to the derivation's end".to_owned(),
+                        )
+                    });
                 }
             }
         }
-        self.end_derive(tag, derive, observed, failure);
-    }
-
-    /// Derivation `tag` ended: every copy landed in its storage, `observed` long as its creator
-    /// made it, unless `failure` says why not. The ledger takes the end: the key lies in the
-    /// storage, or the storage is freed (the worker left, or its epoch stopped retaining a
-    /// source, in between). The worker's request is responded.
-    fn end_derive(
-        &mut self,
-        tag: u64,
-        derive: Derive,
-        observed: Option<u64>,
-        failure: Option<String>,
-    ) {
-        let storage = derive.storage();
-        let input = match (observed, &failure) {
-            (Some(observed), None) => derive.done(observed),
-            _ => derive.failed(),
-        };
-        let answer = self.take(input);
         let freeing = self
             .transfers
             .freeing
             .as_mut()
             .map(std::mem::take)
             .unwrap_or_default();
-        let Some(deriving) = self.derives.active.remove(&tag) else {
-            return;
-        };
-        let reply = match (answer, failure) {
-            (Answer::Done(Done::Derived { .. }), None) => {
-                // The Transfer Server mapped the storage for writing: it unmaps it now, and a
-                // later task maps it as the read-only tensor it holds.
-                self.allocation_released(Allocation::Storage { storage });
-                Response::Derived {
-                    bytes: observed.unwrap_or_default(),
-                }
-            }
-            (_, Some(failure)) => {
+        let reply = match (failure, refusal) {
+            (Some(failure), _) => {
                 tracing::warn!(failure, "a derivation failed");
                 Response::Error {
                     kind: ErrorKind::Resource,
-                    message: format!("deriving the tensor failed: {failure}"),
+                    message: format!("deriving the tensors failed: {failure}"),
                 }
             }
-            (Answer::Refused(reason), None) => {
-                let (kind, message) = refused(reason, "the ledger refused the derivation's end");
-                Response::Error { kind, message }
-            }
-            (_, None) => Response::Error {
-                kind: ErrorKind::Invalid,
-                message: "the ledger answered nothing to the derivation's end".to_owned(),
+            (None, Some((kind, message))) => Response::Error { kind, message },
+            (None, None) => Response::Derived {
+                bytes: deriving.observed.values().sum(),
             },
         };
-        // A failed derivation's storage leaves its GPU once the Transfer Server released its
-        // creating handle, which the response waits for.
+        // A failed derivation's storages leave their GPU once the Transfer Server released their
+        // creating handles, which the response waits for.
         self.respond_once_released(
             (deriving.client, deriving.request),
             (reply, Vec::new()),
@@ -393,22 +487,24 @@ impl Server {
     }
 }
 
-/// Splits `spans` whose sources lie on another host ([`Region::Remote`]) and packs them into
-/// sequential waves each exposing at most `wave_bytes` aligned bytes, so no derivation exceeds a
-/// peer host's staging chunk bound even for multi-hundred-MiB or multi-GiB weights.
+/// Splits `spans` (each with its round) whose sources lie on another host ([`Region::Remote`])
+/// and packs them into sequential waves each exposing at most `wave_bytes` aligned bytes, so no
+/// derivation exceeds a peer host's staging chunk bound even for multi-hundred-MiB or multi-GiB
+/// weights. A piece keeps its span's round, and the spans keep their order, so the rounds of
+/// each wave do not decrease.
 ///
 /// Local spans and small remote spans stay in a single wave. Malformed spans (zero length,
 /// invalid pitch, or overflowing offsets) pass through unsplit so `submit_for` rejects them with
 /// its standard validation errors.
-fn remote_waves(spans: &[Span], wave_bytes: u64) -> Vec<Vec<Span>> {
+fn remote_waves(spans: &[(u32, Span)], wave_bytes: u64) -> Vec<Vec<(u32, Span)>> {
     let limit = wave_bytes.max(STAGING_ALIGNMENT);
-    let mut waves: Vec<Vec<Span>> = Vec::new();
-    let mut current: Vec<Span> = Vec::new();
+    let mut waves: Vec<Vec<(u32, Span)>> = Vec::new();
+    let mut current: Vec<(u32, Span)> = Vec::new();
     let mut current_remote: u64 = 0;
 
-    for span in spans {
+    for (round, span) in spans {
         if !matches!(span.source, Region::Remote { .. }) {
-            current.push(span.clone());
+            current.push((*round, span.clone()));
             continue;
         }
         for piece in split_remote_span(span, limit) {
@@ -418,7 +514,7 @@ fn remote_waves(spans: &[Span], wave_bytes: u64) -> Vec<Vec<Span>> {
                 current_remote = 0;
             }
             current_remote = current_remote.saturating_add(footprint);
-            current.push(piece);
+            current.push((*round, piece));
         }
     }
     if !current.is_empty() || waves.is_empty() {
@@ -555,10 +651,11 @@ mod tests {
 
     /// Replays `waves` by copying bytes from `src` into `dst` so every test checks exact
     /// byte-for-byte reconstruction alongside the wave footprint bound.
-    fn replay_waves(waves: &[Vec<Span>], src: &[u8], dst: &mut [u8], wave_bytes: u64) {
+    fn replay_waves(waves: &[Vec<(u32, Span)>], src: &[u8], dst: &mut [u8], wave_bytes: u64) {
         for wave in waves {
             let remote_bytes: u64 = wave
                 .iter()
+                .map(|(_, span)| span)
                 .filter(|span| matches!(span.source, Region::Remote { .. }))
                 .map(remote_footprint)
                 .sum();
@@ -566,7 +663,7 @@ mod tests {
                 remote_bytes <= wave_bytes,
                 "wave remote footprint {remote_bytes} exceeded {wave_bytes}"
             );
-            for span in wave {
+            for (_, span) in wave {
                 for row in 0..span.rows {
                     let s = usize::try_from(span.source_offset + row * span.source_pitch).unwrap();
                     let d = usize::try_from(span.destination_offset + row * span.destination_pitch)
@@ -594,7 +691,7 @@ mod tests {
             source_pitch: len_1d as u64,
             destination_pitch: len_1d as u64,
         };
-        let waves_1d = remote_waves(&[span_1d], wave_bytes);
+        let waves_1d = remote_waves(&[(0, span_1d)], wave_bytes);
         assert_eq!(waves_1d.len(), 3);
         let mut dst_1d = vec![0_u8; len_1d + 64];
         replay_waves(&waves_1d, &src_1d, &mut dst_1d, wave_bytes);
@@ -618,7 +715,7 @@ mod tests {
             source_pitch: src_pitch as u64,
             destination_pitch: dst_pitch as u64,
         };
-        let waves_2d = remote_waves(&[span_2d], wave_bytes);
+        let waves_2d = remote_waves(&[(0, span_2d)], wave_bytes);
         assert!(waves_2d.len() > 1);
         let mut dst_2d = vec![0_u8; rows * dst_pitch + 64];
         replay_waves(&waves_2d, &src_2d, &mut dst_2d, wave_bytes);
@@ -642,7 +739,7 @@ mod tests {
         let src_wide: Vec<u8> = (0..(3 * (wave_bytes + 4096)) as usize)
             .map(|i| (i % 251) as u8)
             .collect();
-        let waves_wide = remote_waves(&[wide_stride], wave_bytes);
+        let waves_wide = remote_waves(&[(0, wide_stride)], wave_bytes);
         assert_eq!(waves_wide.len(), 1);
         assert_eq!(waves_wide[0].len(), 3);
         let mut dst_wide = vec![0_u8; 3 * 1024];
@@ -676,8 +773,9 @@ mod tests {
             source_pitch: 8192,
             destination_pitch: 8192,
         };
-        let waves = remote_waves(&[local, small_remote], REMOTE_WAVE_BYTES);
+        let waves = remote_waves(&[(0, local), (1, small_remote)], REMOTE_WAVE_BYTES);
         assert_eq!(waves.len(), 1);
-        assert_eq!(waves[0].len(), 2);
+        let rounds: Vec<u32> = waves[0].iter().map(|(round, _)| *round).collect();
+        assert_eq!(rounds, [0, 1]);
     }
 }
