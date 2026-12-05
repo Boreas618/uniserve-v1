@@ -260,10 +260,11 @@ def records(run_dir):
     return runs
 
 
-# The owners of the Transfer Server tasks the server submits for itself rather than for a
-# connection (`Server::trace_tasks`): a move of storage, a derivation of weights, a buffer pool's
-# copy and the timing of a task's fixed cost. The model states only the tasks of its clients, so
-# these are no model tasks and their owners no clients.
+# The owners of the Transfer Server tasks the server submits for itself rather
+# than for a connection (`Server::trace_tasks`): a move of storage, a derivation
+# of weights, a buffer pool's copy and the timing of a task's fixed cost. The
+# model states only the tasks of its clients, so these are no model tasks and
+# their owners no clients.
 SERVER_OWNERS = ("move", "derive", "pool", "timing")
 
 
@@ -1170,6 +1171,14 @@ class Run:
                 return [{"act": "Same"}]
             return [{"act": "TsReport", "t": name}]
         if kind == "transfer_reaped":
+            if not before["transfer"]["up"]:
+                # The reaped process never said hello: a Transfer Server
+                # that failed to start. The model's `TsStart` starts only a
+                # process that connects, so it has no process that ends
+                # before it connected.
+                raise Outside(
+                    "a Transfer Server process that ended before it connected"
+                )
             return [{"act": "TsOut"}, {"act": "TsReap"}]
         if kind == "tasks_settled":
             return [{"act": "TsSettle"}]

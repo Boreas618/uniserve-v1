@@ -56,7 +56,11 @@ fi
 check() {
     local run=$1 name verdict status
     name=$(basename "$run")
-    TLC_WORKERS=1 TLC_HEAP=2g python3 "$here/trace.py" "$run" --work "$out/$name" > "$out/$name.txt" 2>&1
+    # A run's TLC holds its whole behaviour, one state per record: the largest run the tests
+    # record (an exec under load, 1,428 records) peaks at 7.8 GiB resident under a 16g heap and
+    # runs out of memory under 4g. The heap is a ceiling the JVM grows into, so the CHECKS (16)
+    # checks at once can reach 256 GiB only if every run were that large; the rest stay small.
+    TLC_WORKERS=1 TLC_HEAP=16g python3 "$here/trace.py" "$run" --work "$out/$name" > "$out/$name.txt" 2>&1
     status=$?
     # trace.py exits 0 for an accepted run and 2 for one outside the model, each with its line;
     # any other exit, or an exit without its line (Python's own usage errors also exit 2), is a
