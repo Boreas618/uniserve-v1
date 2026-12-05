@@ -17,6 +17,7 @@
 //! wherever it is placed on this host.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use platform::DeviceId;
@@ -38,12 +39,15 @@ use crate::process::ranks::ModelRunner;
 /// costs cannot be computed.
 pub(crate) fn describe(describing: &Describing) -> Result<Description> {
     let launch = &describing.launch;
+    let mut phases = Phases::new();
     // The model's opening keys its packages' kernels by the sources the launch records, as a
-    // start does before it opens anything.
+    // start does before it opens anything; CUDA initialises here, for the GPUs' properties.
     crate::modules::kernels::serve(launch)?;
+    phases.ended("kernels");
     let runners = ModelRunner::of(launch, None)
         .and_then(|base| base.ranks())
         .context("the target's ranks on this host")?;
+    phases.ended("open");
 
     let mut devices = Vec::with_capacity(runners.len());
     for runner in &runners {
@@ -64,13 +68,17 @@ pub(crate) fn describe(describing: &Describing) -> Result<Description> {
     // Each rank's weights as a load of them on its device asks for them, each once; a table the
     // model writes after its load is no weight another epoch retains.
     let mut ranks: Vec<Vec<(nn::WeightKey, Storage)>> = Vec::with_capacity(runners.len());
+    let (mut meta, mut layouts) = (Duration::ZERO, Duration::ZERO);
     for runner in &runners {
+        let began = Instant::now();
         let planned = MetaWeights::new();
         runner
             .load_text(&planned, &runner.experts())
             .with_context(|| {
                 format!("opening rank {}'s model on the meta device", runner.rank())
             })?;
+        meta += began.elapsed();
+        let began = Instant::now();
         let mut seen = BTreeSet::new();
         let mut weights = Vec::new();
         for (key, writable, _) in planned.into_loads() {
@@ -85,7 +93,10 @@ pub(crate) fn describe(describing: &Describing) -> Result<Description> {
             }
         }
         ranks.push(weights);
+        layouts += began.elapsed();
     }
+    phases.took("meta", meta);
+    phases.took("layouts", layouts);
 
     let rows = ranks.len();
     let unplaced = |devices: Vec<u32>| Description {
@@ -94,8 +105,10 @@ pub(crate) fn describe(describing: &Describing) -> Result<Description> {
         devices,
     };
     let fingerprints = manifest::fingerprints(ranks.iter().flatten().map(|(key, _)| key));
-    let Some(sources) = retained(describing, &fingerprints)? else {
+    phases.ended("fingerprints");
+    let Some(sources) = retained(describing, &fingerprints, &mut phases)? else {
         tracing::info!("no epoch of this host retains weights the target reads");
+        phases.log();
         return Ok(unplaced(devices));
     };
 
@@ -109,6 +122,7 @@ pub(crate) fn describe(describing: &Describing) -> Result<Description> {
             .with_context(|| format!("reading the identity of {device}"))?;
         gpus.push(uuid.0);
     }
+    phases.ended("identities");
     let request = Request {
         source: sources.epoch,
         target: Epoch {
@@ -127,6 +141,8 @@ pub(crate) fn describe(describing: &Describing) -> Result<Description> {
     };
     let costs = Manifest::costs(&request)
         .map_err(|error| anyhow::anyhow!("the costs of placing the target's ranks: {error}"))?;
+    phases.ended("costs");
+    phases.log();
     tracing::info!(
         ?devices,
         local = ?costs.local,
@@ -147,6 +163,7 @@ pub(crate) fn describe(describing: &Describing) -> Result<Description> {
 fn retained(
     describing: &Describing,
     fingerprints: &BTreeMap<String, String>,
+    phases: &mut Phases,
 ) -> Result<Option<storage::manifest::weights::Sources>> {
     let launch = &describing.launch;
     let Some(socket) = &describing.socket else {
@@ -163,17 +180,71 @@ fn retained(
     listing
         .tensors
         .retain(|tensor| tensor.maps_in(launch.epoch));
+    phases.ended("listing");
     let weights = operator
         .weights(launch.deployment.clone())
         .context("reading the weights manifests the host retains")?;
+    phases.ended("manifests");
     let texts: BTreeMap<storage::Key, String> = weights
         .manifests
         .into_iter()
         .map(|manifest| (manifest.key, manifest.text))
         .collect();
-    storage::manifest::weights::sources(&listing, &launch.deployment, None, fingerprints, |key| {
-        Ok::<_, anyhow::Error>(texts.get(&key).cloned())
-    })
+    let sources = storage::manifest::weights::sources(
+        &listing,
+        &launch.deployment,
+        None,
+        fingerprints,
+        |key| Ok::<_, anyhow::Error>(texts.get(&key).cloned()),
+    );
+    phases.ended("sources");
+    sources
+}
+
+/// The time each phase of a description took, logged as it ends, so its cost within an epoch
+/// update's preparation is read from the node's log: `kernels` (CUDA's initialisation and the
+/// kernels' keys), `open` (the model package for the host's ranks), `meta` (each rank's weights
+/// planned on the meta device), `layouts` (their copy-manifest storages), `fingerprints`,
+/// `listing` and `manifests` (what the Storage Server holds, and the weights manifests it
+/// retains), `sources` (the retained weights as the copy manifest's source), `identities` (the
+/// GPUs' UUIDs) and `costs` (each rank's cost on each GPU).
+struct Phases {
+    began: Instant,
+    last: Instant,
+    took: Vec<(&'static str, f64)>,
+}
+
+impl Phases {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            began: now,
+            last: now,
+            took: Vec::new(),
+        }
+    }
+
+    /// Records the phase `name` as the time since the last phase ended.
+    fn ended(&mut self, name: &'static str) {
+        let now = Instant::now();
+        self.took
+            .push((name, now.duration_since(self.last).as_secs_f64() * 1e3));
+        self.last = now;
+    }
+
+    /// Records the phase `name`, which ran in parts, as `took` in all.
+    fn took(&mut self, name: &'static str, took: Duration) {
+        self.took.push((name, took.as_secs_f64() * 1e3));
+        self.last = Instant::now();
+    }
+
+    fn log(&self) {
+        tracing::info!(
+            phases_ms = ?self.took,
+            total_ms = self.began.elapsed().as_secs_f64() * 1e3,
+            "the description's phases"
+        );
+    }
 }
 
 #[cfg(test)]

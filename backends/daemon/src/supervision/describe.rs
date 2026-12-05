@@ -80,8 +80,16 @@ impl Descriptions {
         std::thread::Builder::new()
             .name("describe".to_owned())
             .spawn(move || {
-                let kind = run(command, &input, BOUND)
-                    .map(|description| reply::Kind::Described(Described { description }));
+                // The process's whole time, from its start to its end: what it states of its own
+                // phases subtracted, the rest is its start and exit.
+                let began = Instant::now();
+                let ran = run(command, &input, BOUND);
+                tracing::info!(
+                    ms = began.elapsed().as_secs_f64() * 1e3,
+                    ended = ran.is_ok(),
+                    "the description's process ended"
+                );
+                let kind = ran.map(|description| reply::Kind::Described(Described { description }));
                 let reply = match kind {
                     Ok(kind) => Reply {
                         id,
