@@ -409,12 +409,14 @@ impl Issued {
     /// # Errors
     ///
     /// The driver's refusal to record the point, or a device fault reported for the work. The
-    /// leases go whatever the wait reported: a device whose work failed runs none of it any
-    /// longer.
+    /// work's end is unknowable then, so its leases are quarantined for the process's life
+    /// ([`crate::reclaim::quarantine`]) instead of returned.
     pub fn wait(mut self) -> Result<()> {
         let leases = std::mem::take(&mut self.leases);
         let waited = Point::record(&self.stream).and_then(Point::wait).map(drop);
-        drop(leases);
+        if waited.is_err() {
+            crate::reclaim::quarantine(leases);
+        }
         waited
     }
 
@@ -466,8 +468,8 @@ impl Behind {
     ///
     /// # Errors
     ///
-    /// A device fault reported for the work. The leases go with the value then, as after
-    /// [`Behind::wait`]'s failure: a device whose work failed runs none of it any longer.
+    /// A device fault reported for the work. The leases are quarantined then, as after
+    /// [`Behind::wait`]'s failure, and every later call answers `true`.
     pub fn poll(&mut self) -> Result<bool> {
         let Some(point) = self.point.take() else {
             return Ok(true);
@@ -481,7 +483,10 @@ impl Behind {
                 self.point = Some(point);
                 Ok(false)
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                crate::reclaim::quarantine(std::mem::take(&mut self.leases));
+                Err(error)
+            }
         }
     }
 
@@ -489,15 +494,17 @@ impl Behind {
     ///
     /// # Errors
     ///
-    /// A device fault reported for the work. The leases go whatever the wait reported: a device
-    /// whose work failed runs none of it any longer.
+    /// A device fault reported for the work. Its end is unknowable then, so the leases are
+    /// quarantined for the process's life instead of returned.
     pub fn wait(mut self) -> Result<()> {
         let leases = std::mem::take(&mut self.leases);
         let waited = match self.point.take() {
             Some(point) => point.wait().map(drop),
             None => Ok(()),
         };
-        drop(leases);
+        if waited.is_err() {
+            crate::reclaim::quarantine(leases);
+        }
         waited
     }
 
@@ -539,9 +546,11 @@ impl Drop for Issued {
                 Ok(point) => point.wait().map(drop),
                 Err(_) => stream.synchronize(),
             };
-            // The leases go whatever the wait reported: a device whose work failed runs none of
-            // it any longer.
-            drop(leases);
+            // The leases return only once the work was observed ended; a failed wait leaves its
+            // end unknowable, and they are quarantined for the process's life.
+            if waited.is_err() {
+                crate::reclaim::quarantine(leases);
+            }
             waited
         });
     }

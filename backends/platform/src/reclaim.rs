@@ -12,12 +12,14 @@
 //!   mode would invalidate the capture. The reclaimer thread runs in relaxed
 //!   capture mode, so its calls never interact with other threads' captures.
 //!
-//! A plain release ([`defer`]) is not ordered after device work: its owner
-//! guarantees that no queued or replayable device work still addresses the
-//! storage when it drops its last reference. A parked release ([`park`]) is:
-//! the reclaimer observes the points recorded behind the work before it drops
-//! what the work held, which is how unfinished [`crate::Pending`] work returns
-//! its leases.
+//! A plain release ([`defer`]) is not ordered after device work: it frees
+//! storage whose owner dropped its last share, and every use of the storage
+//! holds a lease, a share of that owner, until the use was observed ended, so
+//! no use is left when the release is queued. A parked release ([`park`]) is
+//! ordered: the reclaimer observes the points recorded behind the work before it
+//! drops what the work held, which is how unfinished [`crate::Pending`] work
+//! returns its leases. What work whose end can never be observed held is
+//! quarantined for the process's life ([`quarantine`]), never released.
 //!
 //! [`flush`] waits for every release queued so far and reports failures; the
 //! worker calls it last during shutdown.
@@ -229,9 +231,8 @@ pub fn relaxed<T>(work: impl FnOnce() -> T) -> T {
 /// release deferred by a release the reclaimer runs (an owner whose last lease
 /// a release returned) runs at once, inside it, so [`flush`] covers it.
 ///
-/// The owner of storage that defers its release guarantees, as for the
-/// platform's own handles, that no queued or replayable device work still
-/// addresses it.
+/// A release frees what no lease is held of any more: the last share of its
+/// owner dropped, and each use returned its lease only once observed ended.
 pub fn defer(release: impl FnOnce() -> Result<()> + Send + 'static) {
     if discarding() {
         return;
