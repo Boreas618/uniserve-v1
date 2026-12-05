@@ -3004,10 +3004,24 @@ impl MainProcess {
         self.start_ended();
     }
 
-    /// The sandbox the start began holds its baseline, or failed: the engine serves without one
-    /// then, and the next update starts another ([`shadow::ShadowSandbox::verify`]).
+    /// The sandbox the start began holds its baseline, or failed. An epoch update's target that
+    /// holds none fails its start: it would serve with nothing to verify its generation updates
+    /// against, and its probe suite did not compute, so the update is abandoned and its
+    /// predecessor serves on, the failure naming the sandbox's. Any other start serves without a
+    /// baseline, and the next update starts another sandbox
+    /// ([`shadow::ShadowSandbox::verify`]).
     fn shadowed(&mut self, shadowed: Result<()>) {
         if let Err(error) = shadowed {
+            if ranks::beside(&self.launch).is_some() && self.lifecycle == Lifecycle::Starting {
+                let reason = format!(
+                    "the shadow sandbox holds no baseline at the epoch update target's start: \
+                     {error:#}"
+                );
+                return self.fail(
+                    reason.clone(),
+                    lifecycle::fault(proto::process::FaultKind::Start, reason, None),
+                );
+            }
             tracing::warn!(
                 error = %format!("{error:#}"),
                 "the shadow sandbox holds no baseline at the engine's start"
