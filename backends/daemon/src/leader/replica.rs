@@ -161,6 +161,10 @@ pub(crate) struct EpochTarget {
     /// quota bound (`QuotaBound`); restored if the epoch update rolls back or ends before
     /// committing.
     pub(crate) raised_fractions: Vec<(usize, f64, std::collections::BTreeMap<String, f64>)>,
+    /// The serving engines whose shadow sandboxes the update holds ended while it prepares
+    /// (`EngineOp::HoldShadow`); released if the update ends before committing, the engines
+    /// serving on.
+    pub(crate) held_shadows: Vec<Arc<EngineClient>>,
 }
 
 /// One independent replica: the engine its requests go to, the arguments

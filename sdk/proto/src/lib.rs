@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, STEP_EVENTS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, SHADOW_HOLDS);
 
 /// The version of the engine interface in which the handler of an admin request reads the
 /// observation store's tables through cursors, a message of rows at a time (`Fetch`,
@@ -283,6 +283,15 @@ pub const LEADER_EXEC: u32 = 41;
 /// event. An engine whose request link agreed on an earlier version writes each event as a frame
 /// of its own (`Kind::Event`), which the daemon takes as a unit of one event.
 pub const STEP_EVENTS: u32 = 42;
+
+/// The version of the engine interface in which the leader daemon holds a serving engine's shadow
+/// sandbox ended while an epoch update prepares (`request::wire::HoldShadow`): before any target
+/// of the update starts, every serving engine ends its sandbox and answers once its processes
+/// exited, so the target's sandbox and start take device memory the predecessor's sandbox no
+/// longer holds; an update that ends with the serving engines serving on (abandoned or rolled
+/// back) releases the hold, and each engine starts its sandbox again. An engine whose link agreed
+/// on an earlier version is not asked, and its sandbox stays resident through the update.
+pub const SHADOW_HOLDS: u32 = 43;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

@@ -351,14 +351,19 @@ impl Replicas {
             epoch,
             keep,
             raised_fractions,
+            held_shadows,
         } = target;
         let config = *config;
         let recorder = first.recorder();
         let deployment: Vec<Arc<Replica>> = self.list();
-        let restore_fractions = || {
+        // The update ends with the serving engines serving on: each states its share without the
+        // lend again and starts the shadow sandbox the update held ended.
+        let restore_serving = || {
             let deployment = deployment.clone();
             let raised = raised_fractions.clone();
+            let held = held_shadows.clone();
             async move {
+                futures::future::join_all(held.iter().map(|engine| release_shadow(engine))).await;
                 for (index, prev_dep, prev_groups) in raised {
                     if let Some(client) = deployment.get(index).and_then(|r| r.client()) {
                         let _ = client
@@ -449,7 +454,7 @@ impl Replicas {
                      with it"
                 );
                 abandon.cancel();
-                restore_fractions().await;
+                restore_serving().await;
                 return;
             }
         };
@@ -469,7 +474,7 @@ impl Replicas {
                 proto::admin::FailureKind::PrepareFailed,
                 reason,
             ));
-            restore_fractions().await;
+            restore_serving().await;
             return;
         }
 
@@ -488,7 +493,7 @@ impl Replicas {
                         relaunch.failed("the update ended before it was started".to_owned(), now_ns)
                     });
                 }
-                restore_fractions().await;
+                restore_serving().await;
                 return;
             }
             // A target lost on the way to serving starts again in its place before any request
@@ -871,7 +876,7 @@ impl Replicas {
             go_back(&routed, &serving_again);
         }
         if phase != Some(Phase::Committed) {
-            restore_fractions().await;
+            restore_serving().await;
         }
         let active = self.list();
         for replica in previous.iter().chain(&routed) {

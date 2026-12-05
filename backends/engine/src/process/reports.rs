@@ -590,6 +590,33 @@ impl MainProcess {
         }));
     }
 
+    /// `HoldShadow`: holds the resident shadow sandbox ended while an epoch update prepares, or
+    /// releases the hold. A hold ends the sandbox on a thread of its own, its members on the
+    /// peers' hosts included, and responds once every process of it was reaped: the leader starts
+    /// the update's targets only then, so their sandboxes and starts take the device memory this
+    /// one held. A release starts the sandbox again, which computes its baseline in the
+    /// background, and responds at once. An engine that runs no sandbox only responds.
+    pub(super) fn hold_shadow(&mut self, front: usize, hold: &wire::HoldShadow) {
+        self.shadow_held = hold.held;
+        if !hold.held {
+            self.spawn_shadow();
+            return self.operated(front, hold.id, Ok(None));
+        }
+
+        let Some(sandbox) = self.shadow.take() else {
+            return self.operated(front, hold.id, Ok(None));
+        };
+        let id = hold.id;
+        self.work(Box::new(move || {
+            sandbox.close();
+            Completed::Operated {
+                front,
+                id,
+                result: Box::new(Ok(None)),
+            }
+        }));
+    }
+
     /// `ApplyProgram`: replaces the serving generation's packages (the built-in packages and the
     /// deployment's) with `req`'s at the next step boundary (`Effect::Program`) when their modules
     /// compute on the devices as the serving ones do (`modules::computes_alike`: every layer's
