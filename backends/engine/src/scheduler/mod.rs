@@ -972,6 +972,29 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Resizes `region` to `units` units and pumps the queue pair on the starting thread until the
+    /// pool answers, returning the units reached. Used before [`Scheduler::precopy`] so an
+    /// unshared KV region of a target of another layout enters pre-copy with its already-granted
+    /// segments rather than 0 units.
+    ///
+    /// # Errors
+    ///
+    /// The queue pair's failure, or a pool that does not answer within [`CATALOGUE_WAIT`].
+    pub(crate) fn resize_blocking(&mut self, region: u8, units: u32) -> Result<u32, Error> {
+        let arena = u32::from(region);
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        self.resize(region, units, reply);
+        let done = self.pump(CATALOGUE_WAIT, |scheduler| !scheduler.resizing(arena))?;
+        if !done {
+            return Err(Error::Storage(format!(
+                "the buffer pool did not resize region {region} to {units} units for scheduler {} \
+                 within {:?}",
+                self.index, CATALOGUE_WAIT
+            )));
+        }
+        Ok(replied.try_recv().unwrap_or(0))
+    }
+
     /// Pumps the queue pair on the starting thread, before [`Scheduler::run`], until `done`
     /// holds or for at most `wait`: posts what was submitted, handles every completion, and
     /// blocks only when no completion was handled. Returns whether `done` held.

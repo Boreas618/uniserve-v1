@@ -245,3 +245,31 @@ fn a_release_is_reported_once_per_host_its_ranks_gave_memory_back_on() {
         [("a".to_owned(), vec![0, 1]), ("b".to_owned(), vec![0, 1])]
     );
 }
+
+#[test]
+fn unshared_kv_units_selects_only_regions_owned_solely_by_this_epoch() {
+    let node = Node::start();
+    let kv = node.kv();
+    let (open, opened) = {
+        let head = lock(&node.head);
+        let (open, opened) = super::session(&head).unwrap();
+        (open.clone(), opened.clone())
+    };
+    // Epoch 1 owns every segment of its device KV region -> resized to its mapped units.
+    assert_eq!(
+        super::unshared_kv_units(&open, &opened, 0, 1),
+        vec![(kv, KV_UNITS - 1)]
+    );
+    // Epoch 2 mapping the same region sees epoch 1's segments -> shared, never resized early.
+    assert_eq!(super::unshared_kv_units(&open, &opened, 0, 2), Vec::new());
+
+    // A region with no granted segments yet returns none.
+    let mut ungranted = opened;
+    for segments in &mut ungranted.segments {
+        segments.clear();
+    }
+    assert_eq!(
+        super::unshared_kv_units(&open, &ungranted, 0, 1),
+        Vec::new()
+    );
+}

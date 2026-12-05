@@ -350,6 +350,18 @@ impl Engine {
             // runs into its own layout while the predecessor serves, before it reports `Parked`:
             // each request's move at the switch then carries only its tail and its state.
             if beside(launch).is_some() {
+                // A target of another layout opens its own device KV regions at 0 units until
+                // resized: give each unshared KV region owned solely by this epoch its
+                // already-granted segments before pre-copy so pre-copy imports have room without
+                // touching any region shared with the serving predecessor.
+                for (region, units) in epoch::unshared_kv_units(open, opened, index, launch.epoch) {
+                    scheduler.resize_blocking(region, units).with_context(|| {
+                        format!(
+                            "scheduler {index} resizing its unshared KV region {region} to \
+                             {units} units before pre-copy"
+                        )
+                    })?;
+                }
                 scheduler.precopy().with_context(|| {
                     format!("scheduler {index} pre-copying its predecessor's running requests")
                 })?;
