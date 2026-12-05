@@ -131,6 +131,45 @@ mod selection_roots_unit {
             }
         }
     }
+
+    /// Processes without selection roots (including member 0) broadcast an empty mark name rather
+    /// than failing the broadcast collective, and every member reports the refusal naming all
+    /// members.
+    #[test]
+    fn processes_without_selection_roots_are_refused_naming_each_member() {
+        let members = HostGroup::local(2).unwrap();
+        let outcomes: Vec<Result<(), String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = members
+                .into_iter()
+                .map(|member| {
+                    let own = SelectionRoots {
+                        host: "host".to_owned(),
+                        process: 200 + member.rank() as u32,
+                        roots: None,
+                    };
+                    scope.spawn(move || {
+                        share_selections(&member, own).map_err(|error| format!("{error:#}"))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+
+        for outcome in outcomes {
+            let refusal = outcome.expect_err("processes without selection roots started");
+            assert!(
+                refusal.contains("no selection roots"),
+                "missing root refusal reason: {refusal}"
+            );
+            assert!(
+                !refusal.contains("the broadcast root must supply its value"),
+                "broadcast root must send empty slice when member 0 has no root: {refusal}"
+            );
+        }
+    }
 }
 
 mod widest_unit {

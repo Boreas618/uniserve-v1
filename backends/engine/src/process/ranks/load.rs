@@ -968,7 +968,9 @@ pub(super) fn share_selections(host: &HostGroup, own: SelectionRoots) -> Result<
         }
         _ => None,
     };
-    let name = host.broadcast_bytes(mark.as_ref().map(|(name, _)| name.as_bytes()), 0)?;
+    let broadcast =
+        (host.rank() == 0).then(|| mark.as_ref().map_or(&[][..], |(name, _)| name.as_bytes()));
+    let name = host.broadcast_bytes(broadcast, 0)?;
     let sees = match &own.roots {
         Some((_, writable)) if !name.is_empty() => {
             let name = String::from_utf8(name).context("reading member 0's mark")?;
@@ -1046,10 +1048,13 @@ fn load_rank(
     let elapsed_ms = || began.elapsed().as_millis() as u64;
 
     // The group's ranks run one kernel selection only when their processes share one record of
-    // the choices; nothing has been chosen yet, so a group that cannot share fails here.
-    SelectionRoots::of_process()
-        .and_then(|own| share_selections(&host, own))
-        .context("checking that the group's processes share kernel selections")?;
+    // the choices; nothing has been chosen yet, so a group that cannot share fails here. Meta
+    // starts resolve and compile no device kernels (`start::start` sets no selection roots).
+    if !matches!(backing, Backing::Meta { .. }) {
+        SelectionRoots::of_process()
+            .and_then(|own| share_selections(&host, own))
+            .context("checking that the group's processes share kernel selections")?;
+    }
 
     // Step 1: the rank's Storage Server client, and the epoch's limit of its GPU: the shares of
     // every rank the deployment places on the GPU, which each of them states alike.
