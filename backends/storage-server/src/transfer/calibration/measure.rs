@@ -53,7 +53,10 @@
 //! four GPUs and 6 s on eight at the default method (8 timed copies of 1 ms chunks), plus about
 //! 0.8 s for the pools and pitched copies of a GB200 host of four GPUs: a serving
 //! deployment's steps are disturbed for at most that long, and the step stops copies that run
-//! past it.
+//! past it. Preparing the copies (creating and registering their storage, exporting and
+//! importing it, a transport's agents, registrations and connection, and the READ that sets the
+//! connection up) copies over no timed path and is not counted toward the bound, however long the
+//! driver or a transport's library takes.
 //!
 //! On request it also times copies from another host into each end here:
 //!
@@ -69,6 +72,7 @@
 //!   the RDMA transport each engine installs, as the Transfer Server's engine READs another host's
 //!   storage.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
@@ -382,7 +386,7 @@ pub fn calibrate(
     fits(Scratch::needs(&gpus, &timing, false, false)?)?;
     timing.started = Some(Instant::now());
     let probe = {
-        let scratch = Scratch::of(&gpus, &timing)?;
+        let scratch = timing.preparing(|| Scratch::of(&gpus, &timing))?;
         timing.links(&gpus, &scratch)?
     };
     let timing = timing.chunked(&probe, chunk);
@@ -393,7 +397,7 @@ pub fn calibrate(
     let rows;
     let mut remote = Vec::new();
     {
-        let scratch = Scratch::of(&gpus, &timing)?;
+        let scratch = timing.preparing(|| Scratch::of(&gpus, &timing))?;
         links = timing.links(&gpus, &scratch)?;
         ends = timing.ends(&gpus, &scratch)?;
         for pool in pools {
@@ -421,9 +425,13 @@ pub fn calibrate(
             remote.extend(timing.remote_reads(Transport::Mooncake, &gpus, &scratch)?);
         }
     }
-    let copies = timing
-        .started
-        .map_or(Duration::ZERO, |started| started.elapsed());
+    let copies = timing.copying();
+    tracing::info!(
+        copy_ms = copies.as_millis(),
+        setup_ms = timing.setup.get().as_millis(),
+        bound_ms = timing.bound.map(|bound| bound.as_millis()),
+        "the measurement's copies, beside preparing their storage and connections"
+    );
     // The measurement's storage is released before the contexts are measured.
     platform::reclaim::flush()?;
     let contexts = context_bytes(&gpus)?;
@@ -659,6 +667,10 @@ struct Timing {
     bound: Option<Duration>,
     /// When the first copy started.
     started: Option<Instant>,
+    /// How long preparing the copies took since then ([`Self::preparing`]): creating and
+    /// registering storage, exporting and importing it, and bringing up a transport's agents and
+    /// connections. None of it copies over a path, so none of it is the copies' time.
+    setup: Cell<Duration>,
 }
 
 impl Timing {
@@ -681,14 +693,39 @@ impl Timing {
             sizes: BTreeMap::new(),
             bound: None,
             started: None,
+            setup: Cell::new(Duration::ZERO),
+        })
+    }
+
+    /// Runs `prepare`, which creates what later copies need and copies nothing over a timed
+    /// path, outside the copies' time ([`Self::copying`]).
+    ///
+    /// The bound ([`quiet::bound`]) is the copies' own wire time, so that copies slower than
+    /// their paths' rates allow mark a busy host. Preparing takes as long as the driver, the
+    /// host's memory and a transport's library take to set storage and connections up, which
+    /// says nothing of how busy the paths are: counted as copies, it would stop measurements of
+    /// quiet hosts, whose record then is never written.
+    fn preparing<T, E>(&self, prepare: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let began = Instant::now();
+        let prepared = prepare();
+        self.setup
+            .set(self.setup.get().saturating_add(began.elapsed()));
+        prepared
+    }
+
+    /// How long the copies took since the first started: the time since then less the time
+    /// spent preparing them ([`Self::preparing`]).
+    fn copying(&self) -> Duration {
+        self.started.map_or(Duration::ZERO, |started| {
+            started.elapsed().saturating_sub(self.setup.get())
         })
     }
 
     /// Stops the measurement once its copies passed their bound: checked before each timing, so
     /// the copies outlast the bound by one timing at most.
     fn due(&self) -> Result<(), Stop> {
-        if let (Some(bound), Some(started)) = (self.bound, self.started) {
-            let copies = started.elapsed();
+        if let Some(bound) = self.bound {
+            let copies = self.copying();
             if copies > bound {
                 return Err(Stop::Overran { copies, bound });
             }
@@ -719,6 +756,7 @@ impl Timing {
             sizes,
             bound: self.bound,
             started: self.started,
+            setup: Cell::new(self.setup.get()),
         }
     }
 
@@ -1257,16 +1295,24 @@ impl Timing {
         }
         let mut slowest: Option<Cost> = None;
         for exporter in exporters {
-            let exported = DeviceAllocation::retainable(exporter.device, self.sample, &[])?;
-            let Some(ShareableHandle::Fabric(handle)) = exported.export()? else {
-                return Err(Error::Calibration(format!(
-                    "step finds that {} exports no fabric handle: calibrate without --fabric",
-                    platform::DeviceUuid(exporter.uuid)
-                ))
-                .into());
-            };
-            let import =
-                PeerMapping::import(gpu.device, &ShareableHandle::Fabric(handle), exported.len())?;
+            // The exporter's allocation and its import here are prepared, not copied: the import
+            // maps the exporter's bytes while `exported` lives.
+            let (_exported, import) = self.preparing(|| -> Result<_, Stop> {
+                let exported = DeviceAllocation::retainable(exporter.device, self.sample, &[])?;
+                let Some(ShareableHandle::Fabric(handle)) = exported.export()? else {
+                    return Err(Error::Calibration(format!(
+                        "step finds that {} exports no fabric handle: calibrate without --fabric",
+                        platform::DeviceUuid(exporter.uuid)
+                    ))
+                    .into());
+                };
+                let import = PeerMapping::import(
+                    gpu.device,
+                    &ShareableHandle::Fabric(handle),
+                    exported.len(),
+                )?;
+                Ok((exported, import))
+            })?;
             let import = Arc::new(import);
             let range = DeviceRange::from(&*import);
             // SAFETY: the import maps its bytes until its last handle drops, which the lease
@@ -1298,27 +1344,37 @@ impl Timing {
         gpus: &Gpus,
         scratch: &[Scratch],
     ) -> Result<Vec<RemoteCost>, Stop> {
-        // Backing host buffers are declared before `pair` so `pair`'s source registrations
-        // deregister before the host mappings unmap.
-        let host_source = HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?;
-        let host_destination = HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?;
-        let mut pair = LoopbackPair::new(transport)?;
+        // The buffers, the transport's agents, the registrations and the connection are prepared,
+        // not copied ([`Self::preparing`]). Backing host buffers are declared before `pair` so
+        // `pair`'s source registrations deregister before the host mappings unmap.
+        let (host_source, host_destination) = self.preparing(|| -> Result<_, Stop> {
+            Ok((
+                HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?,
+                HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?,
+            ))
+        })?;
+        let mut pair = self.preparing(|| LoopbackPair::new(transport))?;
 
-        // SAFETY: `host_source` and every `scratch[i].source` stay mapped writable until after
-        // `pair` drops, and nothing in Rust references their bytes.
-        let host_source_region =
-            unsafe { pair.register_source(MemoryKind::Host, host_source.address(), self.sample) }?;
-        let mut device_source_regions = Vec::with_capacity(scratch.len());
-        for own in scratch {
-            // SAFETY: `own.source` stays mapped writable until after `pair` drops.
-            let region = unsafe {
-                pair.register_source(MemoryKind::Device, own.source.address(), self.sample)
-            }?;
-            device_source_regions.push(region);
-        }
-        // Connect after registering all sources so the remote peer metadata / segment description
-        // includes every host and device range.
-        let peer = pair.connect()?;
+        let (host_source_region, device_source_regions, peer) =
+            self.preparing(|| -> Result<_, Stop> {
+                // SAFETY: `host_source` and every `scratch[i].source` stay mapped writable until
+                // after `pair` drops, and nothing in Rust references their bytes.
+                let host_source_region = unsafe {
+                    pair.register_source(MemoryKind::Host, host_source.address(), self.sample)
+                }?;
+                let mut device_source_regions = Vec::with_capacity(scratch.len());
+                for own in scratch {
+                    // SAFETY: `own.source` stays mapped writable until after `pair` drops.
+                    let region = unsafe {
+                        pair.register_source(MemoryKind::Device, own.source.address(), self.sample)
+                    }?;
+                    device_source_regions.push(region);
+                }
+                // Connect after registering all sources so the remote peer metadata / segment
+                // description includes every host and device range.
+                let peer = pair.connect()?;
+                Ok((host_source_region, device_source_regions, peer))
+            })?;
 
         let numa_nodes: Vec<Option<u32>> = gpus.iter().map(|gpu| gpu.numa_node).collect();
         let mut destinations = vec![(
@@ -1342,7 +1398,8 @@ impl Timing {
         for (destination, kind, address, source_region) in destinations {
             // SAFETY: `host_destination` or the GPU's scratch maps the range writable until after
             // `registration` drops, and nothing in Rust references its bytes.
-            let registration = unsafe { pair.register_reader(kind, address, self.sample) }?;
+            let registration =
+                self.preparing(|| unsafe { pair.register_reader(kind, address, self.sample) })?;
             let destination_region = registration.region();
             let read = |len: usize| -> Result<Duration, Stop> {
                 self.due()?;
@@ -1351,8 +1408,8 @@ impl Timing {
                     .wait(started, CALIBRATION_WAIT_TIMEOUT)?;
                 Ok(started.elapsed())
             };
-            // The first READ over the connection also sets it up.
-            read(self.sample)?;
+            // The first READ over the connection also sets it up, so it is prepared, not timed.
+            self.preparing(|| read(self.sample))?;
             let mut elapsed = Duration::ZERO;
             for _ in 0..self.method.samples {
                 elapsed += read(self.sample)?;
@@ -1456,5 +1513,42 @@ mod tests {
 
         // Unknown NUMA nodes still pick a distinct peer when available.
         assert_eq!(source_gpu_index(&[None, None], 0), 1);
+    }
+
+    /// A bounded measurement stops once its copies pass the bound, and the time it spends
+    /// preparing storage and connections does not count toward it: a quiet host whose
+    /// preparation alone outlasts the bound is still recorded.
+    #[test]
+    fn preparing_does_not_count_toward_the_copies_bound() {
+        let mut timing = Timing::of(Method {
+            chunk_us: 1000,
+            sample_bytes: 1 << 20,
+            samples: 8,
+        })
+        .unwrap();
+        let bound = Duration::from_millis(200);
+        timing.bound = Some(bound);
+        timing.started = Some(Instant::now());
+
+        timing
+            .preparing(|| {
+                std::thread::sleep(2 * bound);
+                Ok::<_, Stop>(())
+            })
+            .unwrap();
+        assert!(timing.due().is_ok(), "preparing counted as copies");
+
+        // Time outside preparing is the copies' own, and past the bound it stops them.
+        std::thread::sleep(bound + Duration::from_millis(50));
+        match timing.due() {
+            Err(Stop::Overran {
+                copies,
+                bound: stated,
+            }) => {
+                assert_eq!(stated, bound);
+                assert!(copies > bound && copies < 2 * bound, "{copies:?}");
+            }
+            other => panic!("copies past the bound were not stopped: {other:?}"),
+        }
     }
 }
