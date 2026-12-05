@@ -192,7 +192,7 @@ pub(crate) fn derive(
     // The rank's records, which the lender derived retained by its own scope: the rank's scope
     // retains them (a get) before its part of the handoff ends, and the end of its part ends the
     // lender's retention of them before the conversions below, so ending the retention of a
-    // conversion's staging releases it ([`host`], [`peak`]). The lender's own records are its
+    // conversion's staging releases it ([`host`]). The lender's own records are its
     // scope's already.
     let here = Location::Device { gpu };
     let records: Vec<Key> = part
@@ -834,15 +834,7 @@ fn plan_host(
     let epoch = client.epoch();
     // Every rank's tensors: the source epoch states the storages that hold any of them, so the
     // epoch every rank binds is the one the manifest was computed from.
-    let fingerprints: storage::manifest::weights::Fingerprints<'_> = stated
-        .iter()
-        .flat_map(|stated| {
-            stated
-                .fingerprints
-                .iter()
-                .map(|(tensor, fingerprint)| (tensor.as_str(), fingerprint.as_str()))
-        })
-        .collect();
+    let fingerprints = manifest::view(stated.iter().map(|stated| &stated.fingerprints));
     let mut gpus: Vec<Gpu> = Vec::with_capacity(stated.len());
     for stated in stated {
         if !gpus.contains(&stated.gpu) {

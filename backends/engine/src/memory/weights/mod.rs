@@ -428,9 +428,8 @@ impl WeightStore {
             .and_then(|lease| work(&lease, &self.stream));
         let passed = self.stream.synchronize();
         // Once the stream passed every access, the mapping goes at once rather than through the
-        // reclaimer, so the storage has left the GPU when the server's free returns: the load's
-        // next allocation finds it free, as the load's peak of device storage counts it
-        // (`derive::peak`). A stream that failed leaves the mapping to the reclaimer.
+        // reclaimer, so the storage has left the GPU when the server's free returns and the
+        // next allocation finds it free. A stream that failed leaves the mapping to the reclaimer.
         let unmapped = match &passed {
             Ok(()) => mapped.release_mapping(),
             Err(_) => {
@@ -458,7 +457,7 @@ impl WeightStore {
     ///
     /// The mapping is released on this thread before the retention ends, so a record no one
     /// else retains has left the GPU once this returns: a conversion's staging, whose release
-    /// the next conversion's allocation counts on (`derive::peak`).
+    /// frees device memory before the next conversion allocates.
     ///
     /// # Errors
     ///
