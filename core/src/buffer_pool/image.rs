@@ -2916,121 +2916,154 @@ fn places_from_image(image: &PoolImage, held: usize) -> (res: Result<DenseMap<(u
     Ok(map)
 }
 
-/// Checks that no two fill copies in `copies` (within or across tasks) overlap on `(write, memory)`.
+/// Whether copy `i` of task list `x` comes before position `(a, n)` in the order the check
+/// below visits the copies: by list, then by position in the list.
+spec fn copy_visited(x: int, i: int, a: int, n: int) -> bool {
+    x < a || (x == a && i < n)
+}
+
+/// Every fill copy visited before `(a, n)` has its memories in `filled`'s union for the block it
+/// writes.
+spec fn fills_covered(lists: Seq<Vec<Copy>>, filled: Map<BlockId, Memories>, a: int, n: int) -> bool {
+    forall|x: int, i: int|
+        0 <= x < lists.len() && 0 <= i < lists[x]@.len() && copy_visited(x, i, a, n)
+            && (#[trigger] lists[x]@[i]).fill
+        ==> filled.dom().contains(lists[x]@[i].write)
+            && filled[lists[x]@[i].write].holds_spec(lists[x]@[i].memory)
+}
+
+/// Every two distinct copies visited before `(a, n)` are fill-disjoint.
+spec fn fills_disjoint_before(lists: Seq<Vec<Copy>>, a: int, n: int) -> bool {
+    forall|x: int, i: int, y: int, j: int|
+        #![trigger lists[x]@[i], lists[y]@[j]]
+        0 <= x < lists.len() && 0 <= i < lists[x]@.len()
+            && 0 <= y < lists.len() && 0 <= j < lists[y]@.len()
+            && copy_visited(x, i, a, n) && copy_visited(y, j, a, n)
+            && (x != y || i != j)
+        ==> super::copy_fill_disjoint_pair(lists[x]@[i], lists[y]@[j])
+}
+
+/// Whether no two fill copies of the image, in one task or in two, write overlapping memories of
+/// one block.
+///
+/// One pass over the copies keeps, for each block a visited fill writes, the union of the memories
+/// those fills write: a fill overlaps an earlier one exactly when its memories meet that union, so
+/// the check costs one lookup per copy rather than a comparison with every other copy.
 fn copies_fill_disjoint_check(copies: &DenseMap<(QueueId, RequestId), Vec<Copy>>) -> (ok: bool)
     requires
         copies.wf(),
     ensures
         ok ==> super::copies_fill_disjoint(copies.map_view()),
 {
+    let mut filled: DenseMap<BlockId, Memories> = DenseMap::new();
+    proof {
+        copies.lemma_wf_lens();
+    }
     let mut a: usize = 0;
     while a < copies.len()
         invariant
             copies.wf(),
+            filled.wf(),
             0 <= a <= copies.keys_spec().len(),
-            forall|x: int|
-                #![trigger copies.vals_spec()[x]]
-                0 <= x < a ==> super::copy_list_fill_disjoint(copies.vals_spec()[x]@),
-            forall|x: int, y: int, i1: int, i2: int|
-                #![trigger copies.vals_spec()[x]@[i1], copies.vals_spec()[y]@[i2]]
-                0 <= x < a
-                    && 0 <= y < copies.keys_spec().len()
-                    && x != y
-                    && 0 <= i1 < copies.vals_spec()[x]@.len()
-                    && 0 <= i2 < copies.vals_spec()[y]@.len()
-                ==> super::copy_fill_disjoint_pair(copies.vals_spec()[x]@[i1], copies.vals_spec()[y]@[i2]),
+            copies.vals_spec().len() == copies.keys_spec().len(),
+            fills_covered(copies.vals_spec(), filled.map_view(), a as int, 0),
+            fills_disjoint_before(copies.vals_spec(), a as int, 0),
         decreases copies.keys_spec().len() - a,
     {
         let la = copies.val_at(a);
-        let mut i1: usize = 0;
-        while i1 < la.len()
+        let mut i: usize = 0;
+        while i < la.len()
             invariant
                 copies.wf(),
+                filled.wf(),
                 a < copies.keys_spec().len(),
+                copies.vals_spec().len() == copies.keys_spec().len(),
                 la@ == copies.vals_spec()[a as int]@,
-                0 <= i1 <= la@.len(),
-                forall|p: int, q: int|
-                    #![trigger la@[p], la@[q]]
-                    0 <= p < i1 && p < q < la@.len()
-                        ==> super::copy_fill_disjoint_pair(la@[p], la@[q]),
-                forall|y: int, p: int, i2: int|
-                    #![trigger la@[p], copies.vals_spec()[y]@[i2]]
-                    0 <= y < copies.keys_spec().len()
-                        && y != a as int
-                        && 0 <= p < i1
-                        && 0 <= i2 < copies.vals_spec()[y]@.len()
-                    ==> super::copy_fill_disjoint_pair(la@[p], copies.vals_spec()[y]@[i2]),
-            decreases la@.len() - i1,
+                0 <= i <= la@.len(),
+                fills_covered(copies.vals_spec(), filled.map_view(), a as int, i as int),
+                fills_disjoint_before(copies.vals_spec(), a as int, i as int),
+            decreases la@.len() - i,
         {
-            let c1 = &la[i1];
-            if c1.fill {
-                let mut q: usize = i1 + 1;
-                while q < la.len()
-                    invariant
-                        i1 < la@.len(),
-                        c1 == &la@[i1 as int],
-                        c1.fill,
-                        i1 + 1 <= q <= la@.len(),
-                        forall|r: int|
-                            #![trigger la@[r]]
-                            i1 < r < q ==> super::copy_fill_disjoint_pair(la@[i1 as int], la@[r]),
-                    decreases la@.len() - q,
-                {
-                    let c2 = &la[q];
-                    if c2.fill && c1.write == c2.write && c1.memory.meets(c2.memory) {
-                        return false;
-                    }
-                    q = q + 1;
+            let c = &la[i];
+            if c.fill {
+                let prev = match filled.get(&c.write) {
+                    Some(u) => *u,
+                    None => Memories::NONE,
+                };
+                if prev.meets(c.memory) {
+                    return false;
                 }
-                let mut b: usize = 0;
-                while b < copies.len()
-                    invariant
-                        copies.wf(),
-                        a < copies.keys_spec().len(),
-                        la@ == copies.vals_spec()[a as int]@,
-                        i1 < la@.len(),
-                        c1 == &la@[i1 as int],
-                        c1.fill,
-                        0 <= b <= copies.keys_spec().len(),
-                        forall|y: int, i2: int|
-                            #![trigger copies.vals_spec()[y]@[i2]]
-                            0 <= y < b
-                                && y != a as int
-                                && 0 <= i2 < copies.vals_spec()[y]@.len()
-                            ==> super::copy_fill_disjoint_pair(la@[i1 as int], copies.vals_spec()[y]@[i2]),
-                    decreases copies.keys_spec().len() - b,
-                {
-                    if b != a {
-                        let lb = copies.val_at(b);
-                        let mut i2: usize = 0;
-                        while i2 < lb.len()
-                            invariant
-                                copies.wf(),
-                                b < copies.keys_spec().len(),
-                                lb@ == copies.vals_spec()[b as int]@,
-                                c1 == &la@[i1 as int],
-                                c1.fill,
-                                0 <= i2 <= lb@.len(),
-                                forall|r: int|
-                                    #![trigger lb@[r]]
-                                    0 <= r < i2 ==> super::copy_fill_disjoint_pair(la@[i1 as int], lb@[r]),
-                            decreases lb@.len() - i2,
-                        {
-                            let c2 = &lb[i2];
-                            if c2.fill && c1.write == c2.write && c1.memory.meets(c2.memory) {
-                                return false;
-                            }
-                            i2 = i2 + 1;
+                let ghost pre = filled.map_view();
+                let _ = filled.insert(c.write, prev.union(c.memory));
+                proof {
+                    let lists = copies.vals_spec();
+                    let p = prev.0;
+                    let m = c.memory.0;
+                    assert(lists[a as int]@[i as int] == *c);
+                    // A visited fill of the same block has its memories in `prev`, which `c`'s
+                    // memories miss, so the two are disjoint in either order.
+                    assert forall|y: int, j: int|
+                        0 <= y < lists.len() && 0 <= j < lists[y]@.len()
+                            && copy_visited(y, j, a as int, i as int)
+                        implies super::copy_fill_disjoint_pair(*c, #[trigger] lists[y]@[j])
+                            && super::copy_fill_disjoint_pair(lists[y]@[j], *c)
+                    by {
+                        let v = lists[y]@[j];
+                        if v.fill && v.write == c.write {
+                            assert(pre.dom().contains(c.write));
+                            let vm = v.memory.0;
+                            assert((p & vm) == vm);
+                            assert((m & vm) == 0u64 && (vm & m) == 0u64) by (bit_vector)
+                                requires
+                                    (p & vm) == vm,
+                                    (p & m) == 0u64;
                         }
-                    }
-                    b = b + 1;
+                    };
+                    assert(fills_disjoint_before(lists, a as int, (i + 1) as int));
+                    assert forall|x: int, k: int|
+                        0 <= x < lists.len() && 0 <= k < lists[x]@.len()
+                            && copy_visited(x, k, a as int, (i + 1) as int)
+                            && (#[trigger] lists[x]@[k]).fill
+                        implies filled.map_view().dom().contains(lists[x]@[k].write)
+                            && filled.map_view()[lists[x]@[k].write].holds_spec(lists[x]@[k].memory)
+                    by {
+                        let v = lists[x]@[k];
+                        let vm = v.memory.0;
+                        if v.write == c.write {
+                            if x == a as int && k == i as int {
+                                assert(((p | m) & m) == m) by (bit_vector);
+                            } else {
+                                assert((p & vm) == vm);
+                                assert(((p | m) & vm) == vm) by (bit_vector)
+                                    requires
+                                        (p & vm) == vm;
+                            }
+                        }
+                    };
+                }
+            } else {
+                proof {
+                    let lists = copies.vals_spec();
+                    assert(lists[a as int]@[i as int] == *c);
+                    assert(fills_disjoint_before(lists, a as int, (i + 1) as int));
+                    assert(fills_covered(lists, filled.map_view(), a as int, (i + 1) as int));
                 }
             }
-            i1 = i1 + 1;
+            i = i + 1;
+        }
+        proof {
+            let lists = copies.vals_spec();
+            assert forall|x: int, k: int| 0 <= x < lists.len() && 0 <= k < lists[x]@.len()
+                implies #[trigger] copy_visited(x, k, (a + 1) as int, 0)
+                    == copy_visited(x, k, a as int, la@.len() as int)
+            by {};
+            assert(fills_covered(lists, filled.map_view(), (a + 1) as int, 0));
+            assert(fills_disjoint_before(lists, (a + 1) as int, 0));
         }
         a = a + 1;
     }
     proof {
+        let lists = copies.vals_spec();
         assert forall|k: (QueueId, RequestId)|
             #![trigger copies.map_view()[k]]
             copies.dom_spec().contains(k) implies super::copy_list_fill_disjoint(copies.map_view()[k]@)
@@ -3038,6 +3071,13 @@ fn copies_fill_disjoint_check(copies: &DenseMap<(QueueId, RequestId), Vec<Copy>>
             let idx = choose|idx: int|
                 0 <= idx < copies.keys_spec().len() && copies.keys_spec()[idx] == k;
             copies.lemma_map_view_at(idx);
+            assert forall|i: int, j: int|
+                #![trigger lists[idx]@[i], lists[idx]@[j]]
+                0 <= i < j < lists[idx]@.len()
+                implies super::copy_fill_disjoint_pair(lists[idx]@[i], lists[idx]@[j])
+            by {
+                assert(copy_visited(idx, i, a as int, 0) && copy_visited(idx, j, a as int, 0));
+            };
         };
         assert forall|k1: (QueueId, RequestId), k2: (QueueId, RequestId), i1: int, i2: int|
             #![trigger copies.map_view()[k1]@[i1], copies.map_view()[k2]@[i2]]
@@ -3055,6 +3095,9 @@ fn copies_fill_disjoint_check(copies: &DenseMap<(QueueId, RequestId), Vec<Copy>>
             copies.lemma_map_view_at(x);
             copies.lemma_map_view_at(y);
             assert(x != y);
+            assert(copy_visited(x, i1, a as int, 0) && copy_visited(y, i2, a as int, 0));
+            assert(lists[x]@[i1] == copies.map_view()[k1]@[i1]);
+            assert(lists[y]@[i2] == copies.map_view()[k2]@[i2]);
         };
     }
     true
