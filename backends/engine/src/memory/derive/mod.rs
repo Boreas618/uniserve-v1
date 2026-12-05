@@ -27,13 +27,18 @@
 //!   at its open, which an epoch of another layout may not have computed), and the rank states
 //!   how many and how many bytes, naming each weight it reads.
 //!
-//! The rank that computed the manifest (the lender) derives every rank's copied weights and
-//! conversion stagings in one request ([`storage::Client::derive`]), each on its rank's GPU: the
-//! Storage Server runs their copies as one task in the rounds of the manifest, in which each GPU
-//! sends to one GPU and receives from one, and publishes all of them once every copy landed, or
-//! none. The derivation publishes them retained by the lender's scope; each rank then retains
-//! its own under its scope, and the lender's retention of them ends once every rank took its
-//! records or failed ([`host`]).
+//! The rank that computed the manifest (the lender) derives every rank's directly copied weights
+//! in one request ([`storage::Client::derive`]), each on its rank's GPU: the Storage Server runs
+//! their copies as one task in the rounds of the manifest, in which each GPU sends to one GPU and
+//! receives from one, and publishes all of them once every copy landed, or none. The derivation
+//! publishes them retained by the lender's scope; each rank then retains its own under its scope,
+//! and the lender's retention of them ends once every rank took its records or failed ([`host`]).
+//!
+//! Weights requiring layout conversion are staged and converted in place per rank with strictly
+//! bounded staging: each conversion derives its own staging record, gathers its weight using a
+//! ledger-tracked index scratch freed by an empty `Put`, and synchronously releases both mappings
+//! and retentions before the next conversion allocates, so at most one conversion's staging and
+//! index exist on a GPU at any instant.
 //!
 //! Nothing else falls back to the checkpoint: a derivation the server refuses, or a conversion
 //! that fails, fails the load with its first error.
@@ -191,17 +196,15 @@ pub(crate) fn derive(
         )));
     }
 
-    // The rank's records, which the lender derived retained by its own scope: the rank's scope
-    // retains them (a get) before its part of the handoff ends, and the end of its part ends the
-    // lender's retention of them before the conversions below, so ending the retention of a
-    // conversion's staging releases it ([`host`]). The lender's own records are its
-    // scope's already.
+    // The rank's directly derived records, which the lender derived retained by its own scope:
+    // the rank's scope retains them (a get) before its part of the handoff ends, and the end of
+    // its part ends the lender's retention of them on this thread ([`host`]). The lender's own
+    // records are its scope's already.
     let here = Location::Device { gpu };
     let records: Vec<Key> = part
         .derived
         .iter()
         .map(|position| targets[*position].1)
-        .chain(part.stagings.iter().map(|(staging, ..)| *staging))
         .collect();
     let taking = std::time::Instant::now();
     if shared.lender != member && !records.is_empty() {
@@ -230,18 +233,8 @@ pub(crate) fn derive(
         outcome.bytes += storage.layout.bytes;
         store.note_derived(storage.layout.bytes);
     }
-    for (weight, (staging, ..)) in part.conversions.iter().zip(&part.stagings) {
-        let (key, record, storage) = &targets[weight.storage as usize];
-        let length = storage.layout.bytes;
-        convert(store, weight, (*staging, *record), length, key).map_err(|error| {
-            Error::Invalid(format!(
-                "converting {key} between layouts: {}",
-                crate::error::report(&error)
-            ))
-        })?;
-        outcome.derived += 1;
-        outcome.bytes += length;
-        store.note_derived(length);
+    if !part.conversions.is_empty() {
+        convert_bounded(store, here, &targets, &part.conversions, &mut outcome)?;
     }
     // The weights the listing showed mapped in place are not among the targets: the load reads
     // the targets the manifest neither maps nor derives.
@@ -251,15 +244,14 @@ pub(crate) fn derive(
 
 /// What the host's derivation gives one rank, by the positions of its weights among its target
 /// storages: those a source maps in place, those the checkpoint gives (a region no source holds,
-/// or one no copy path reaches), those copies derive, and the conversions of the others, each
-/// with its staging (the key it is retained under on the rank's GPU, its tensor and its copies).
+/// or one no copy path reaches), those copies derive directly, and the conversions run in place
+/// with bounded staging ([`convert_bounded`]).
 pub(crate) struct Part {
     mapped: BTreeSet<u32>,
     absent: BTreeSet<u32>,
     unreachable: BTreeSet<u32>,
     derived: BTreeSet<usize>,
     conversions: Vec<converted::Converted>,
-    stagings: Vec<(Key, TensorRecord, Vec<Span>)>,
 }
 
 /// Says which of the rank's weights `part` leaves to the checkpoint: a computed weight (one with
@@ -317,21 +309,16 @@ fn state_missing(
     }
 }
 
-/// The part of target rank `rank` of the host's `plan` (computed from `request`), whose GPU
-/// `gpu` holds `records`, the records of its target storages in order: what its weights come to,
-/// and the copies that derive its derivable weights and fill its conversions' stagings.
+/// The part of target rank `rank` of the host's `plan` (computed from `request`), whose
+/// `weights` target storages give each weight's classification: mapped, missing, directly
+/// derived, or converted in place with bounded staging.
 ///
 /// # Errors
 ///
 /// When the manifest gives a weight whole that no conversion states.
-fn part(
-    (request, plan): (&Request, &Manifest),
-    rank: u32,
-    gpu: Gpu,
-    records: &[Key],
-) -> Result<Part> {
+fn part((request, plan): (&Request, &Manifest), rank: u32, weights: usize) -> Result<Part> {
     let storages = &request.target.ranks[rank as usize].storages;
-    let (derivable, mapped) = derivable(plan, rank, records.len());
+    let (derivable, mapped) = derivable(plan, rank, weights);
     let missing = |reason: Reason| -> BTreeSet<u32> {
         plan.missing
             .iter()
@@ -345,7 +332,7 @@ fn part(
     // the encoded copies it reads and gathers itself from them, with the padding its layout
     // holds ([`converted`]). The manifest gives each of them whole, so one the conversion cannot
     // state is a defect, which fails the load rather than reading the checkpoint.
-    let wanted: Vec<u32> = (0..records.len() as u32)
+    let wanted: Vec<u32> = (0..weights as u32)
         .filter(|storage| !derivable[*storage as usize] && !mapped.contains(storage))
         .filter(|storage| !absent.contains(storage) && !unreachable.contains(storage))
         .collect();
@@ -371,12 +358,7 @@ fn part(
             unstated.join(", ")
         )));
     }
-    let here = Location::Device { gpu };
-    let stagings = conversions
-        .iter()
-        .map(|weight| staging(weight, records[weight.storage as usize], here))
-        .collect();
-    let derived = (0..records.len())
+    let derived = (0..weights)
         .filter(|position| derivable[*position])
         .collect();
     Ok(Part {
@@ -385,7 +367,6 @@ fn part(
         unreachable,
         derived,
         conversions,
-        stagings,
     })
 }
 
@@ -425,14 +406,7 @@ fn derive_host(
             .enumerate()
             .map(|(rank, stated)| {
                 let (request, manifest) = (&request, &manifest);
-                scope.spawn(move || {
-                    part(
-                        (request, manifest),
-                        rank as u32,
-                        stated.gpu,
-                        &stated.records,
-                    )
-                })
+                scope.spawn(move || part((request, manifest), rank as u32, stated.records.len()))
             })
             .collect();
         handles
@@ -470,7 +444,6 @@ fn derive_host(
                     .iter()
                     .map(|position| stated.records[*position]),
             );
-            records.extend(part.stagings.iter().map(|(staging, ..)| *staging));
         }
     }
     let parted = std::time::Instant::now();
@@ -482,17 +455,6 @@ fn derive_host(
             && destinations.contains(&(*key, *at))
         {
             spans.push((round, span));
-        }
-    }
-    // Each conversion's staging, read in the round after the manifest's last: its reads compose
-    // source ranges the manifest's copies into staging spaces state, which the rounds do not
-    // schedule.
-    let after = spans.last().map_or(0, |(round, _)| round + 1);
-    for (stated, part) in stated.iter().zip(&parts) {
-        let here = Location::Device { gpu: stated.gpu };
-        for (_, tensor, reads) in &part.stagings {
-            tensors.push((here, tensor.clone()));
-            spans.extend(reads.iter().map(|read| (after, read.clone())));
         }
     }
     let bound = std::time::Instant::now();
@@ -533,8 +495,7 @@ fn derive_host(
             )
             .map_err(|error| {
                 Error::Invalid(format!(
-                    "deriving {} weights and conversion stagings of {} ranks: {}; their \
-                     sources: {}",
+                    "deriving {} weights of {} ranks: {}; their sources: {}",
                     tensors.len(),
                     stated.len(),
                     crate::error::report(&error),
@@ -746,6 +707,93 @@ fn held(store: &WeightStore, spans: &[Span]) -> String {
         })
         .collect();
     held.join("; ")
+}
+
+/// Converts every weight in `conversions` in place on the rank's GPU `here` with strictly bounded
+/// staging: at most one conversion's staging tensor and one index scratch storage exist on the
+/// GPU at any instant. Each conversion derives its staging, gathers its weight, synchronously
+/// releases both mappings, frees its index scratch via an empty `Put`, and ends retention on its
+/// staging (waiting for the Transfer Server's release) before the next conversion allocates.
+fn convert_bounded(
+    store: &WeightStore,
+    here: Location,
+    targets: &[(&WeightKey, Key, storage::manifest::Storage)],
+    conversions: &[converted::Converted],
+    outcome: &mut Derived,
+) -> Result<()> {
+    let client = store.client();
+    let started = std::time::Instant::now();
+    let mut read: BTreeMap<Location, BTreeSet<Key>> = BTreeMap::new();
+    for weight in conversions {
+        for source in &weight.reads {
+            if let Region::Tensor { key, at: Some(at) } = source.source {
+                read.entry(at).or_default().insert(key);
+            }
+        }
+    }
+    let mut retained: BTreeSet<Key> = BTreeSet::new();
+    let mut converted_bytes = 0_u64;
+    let mut max_staging = 0_u64;
+    let result = retain_sources(store, &read, &mut retained).and_then(|()| {
+        for weight in conversions {
+            let (key, record, storage) = &targets[weight.storage as usize];
+            let length = storage.layout.bytes;
+            let (staging_key, staging_tensor, staging_spans) = staging(weight, *record, here);
+            max_staging = max_staging.max(weight.staging);
+            store
+                .derive_within_room(
+                    "deriving a conversion's staging",
+                    vec![(here, staging_tensor)],
+                    (staging_spans.clone(), Rounds::default()),
+                )
+                .map_err(|error| {
+                    Error::Invalid(format!(
+                        "deriving conversion staging for {key} ({} bytes): {}; sources: {}",
+                        weight.staging,
+                        crate::error::report(&error),
+                        held(store, &staging_spans)
+                    ))
+                })?;
+            client.record_retained([staging_key]);
+            let converted = convert(store, weight, (staging_key, *record), length, key);
+            if converted.is_err() {
+                let _ = client.end_retention(
+                    &BTreeSet::from([staging_key]),
+                    "releasing a failed conversion's staging",
+                );
+            }
+            converted.map_err(|error| {
+                Error::Invalid(format!(
+                    "converting {key} between layouts: {}",
+                    crate::error::report(&error)
+                ))
+            })?;
+            outcome.derived += 1;
+            outcome.bytes += length;
+            converted_bytes += length;
+            store.note_derived(length);
+        }
+        Ok(())
+    });
+    let copy_only: BTreeSet<Key> = retained
+        .into_iter()
+        .filter(|key| !store.maps(*key))
+        .collect();
+    let ended = client.end_retention(
+        &copy_only,
+        "releasing the sources of the weights' conversions",
+    );
+    result?;
+    ended?;
+    tracing::info!(
+        device = %store.device(),
+        conversions = conversions.len(),
+        bytes = converted_bytes,
+        max_staging_bytes = max_staging,
+        conversion_seconds = started.elapsed().as_secs_f64(),
+        "converted the rank's weights with bounded staging"
+    );
+    Ok(())
 }
 
 /// Gives the weight `key` (retained under `record`, `length` bytes) on the store's GPU by the
