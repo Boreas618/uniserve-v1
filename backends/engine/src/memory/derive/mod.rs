@@ -412,18 +412,34 @@ fn derive_host(
     // copies bound into the derivation's spans: both lie between the manifest and the
     // derivation's first copy, so the log below states their time beside the planning's.
     let parting = std::time::Instant::now();
-    let parts: Vec<Part> = stated
-        .iter()
-        .enumerate()
-        .map(|(rank, stated)| {
-            part(
-                (&request, &manifest),
-                rank as u32,
-                stated.gpu,
-                &stated.records,
-            )
-        })
-        .collect::<Result<_>>()?;
+    // The ranks' parts depend on the manifest alone, and a part's conversions index every run
+    // of each converted weight (time linear in its bytes), so each rank's part is computed on
+    // its own thread.
+    let parts: Vec<Part> = std::thread::scope(|scope| {
+        let handles: Vec<_> = stated
+            .iter()
+            .enumerate()
+            .map(|(rank, stated)| {
+                let (request, manifest) = (&request, &manifest);
+                scope.spawn(move || {
+                    part(
+                        (request, manifest),
+                        rank as u32,
+                        stated.gpu,
+                        &stated.records,
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap_or_else(|_| {
+                    Err(Error::Invariant("computing a rank's part panicked".into()))
+                })
+            })
+            .collect::<Result<_>>()
+    })?;
 
     // The derived weights' spans, each with the round of its copy, by the record and GPU its
     // destination names: the manifest's rounds do not decrease along its spans, so the kept
@@ -559,6 +575,19 @@ fn derive_host(
             .iter()
             .map(|part| part.conversions.len())
             .sum::<usize>(),
+        // The conversions' gathers: their runs (index entries) and the finest run in bytes,
+        // which set the parts' time and the indices' size.
+        conversion_runs = parts
+            .iter()
+            .flat_map(|part| &part.conversions)
+            .map(|weight| weight.runs.index.len())
+            .sum::<usize>(),
+        finest_run = parts
+            .iter()
+            .flat_map(|part| &part.conversions)
+            .map(|weight| weight.runs.run)
+            .min()
+            .unwrap_or(0),
         spans_seconds = bound.duration_since(parted).as_secs_f64(),
         retain_seconds = copying.duration_since(started).as_secs_f64(),
         derive_seconds = copied.duration_since(copying).as_secs_f64(),
