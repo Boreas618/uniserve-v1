@@ -1240,6 +1240,7 @@ impl SegmentedMapping {
         self.reserved = segments.iter().map(|&(_, bytes, _, _)| bytes).collect();
         self.segments = segments;
         self.created = self.segments.iter().map(|_| None).collect();
+        self.private_reservations = self.segments.iter().map(|_| None).collect();
         self.protection = protection;
         for (index, &(_, descriptor)) in allocations.iter().enumerate() {
             self.import_protected(index, descriptor, protection)?;
