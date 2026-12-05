@@ -482,6 +482,10 @@ message EngineCommand {
     // handler's next ask. Sent on a connection whose agreed version is
     // `proto::MEDIA_URLS` or later.
     MediaFetched media_fetched = 42;
+    // Hold the engine's shadow sandbox ended, or release the hold
+    // (`HoldShadow`); responded with no reports. Sent on a connection whose
+    // agreed version is `proto::SHADOW_HOLDS` or later.
+    HoldShadow hold_shadow = 43;
   }
 }
 
@@ -1064,6 +1068,19 @@ message TuneControllers {
   // `controller::events()` returns. A call that lends events asks every
   // controller.
   repeated ControllerEvent events = 6;
+}
+
+// Hold the engine's resident shadow sandbox ended while an epoch update
+// prepares, or release the hold. With `held` the engine ends its sandbox, the
+// sandbox's members on the peers' hosts included, and responds once every
+// process of it exited and was reaped, so the device memory it held is free;
+// it starts none until the hold is released. Without `held` the engine starts
+// its sandbox again, when it runs one, and responds at once: the sandbox
+// computes its baseline in the background. An engine that runs no sandbox
+// responds at once either way.
+message HoldShadow {
+  uint64 id = 1;
+  bool held = 2;
 }
 
 // Ask what a target engine lost once an epoch update's switch began makes of

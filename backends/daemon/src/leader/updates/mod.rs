@@ -1245,6 +1245,19 @@ impl Leader {
         };
         let target_layouts: Vec<_> = configs.iter().map(EngineConfig::layout).collect();
 
+        // Each moved serving engine ends its shadow sandbox before the lend is measured and any
+        // target starts, and answers once the sandbox's processes exited: the targets' starts and
+        // sandboxes take the device memory it held, which the lend then counts free. Every path
+        // out of the update but its commit, whose predecessors exit, releases the holds again
+        // (`follow_epoch`, or the holds' drop on a return before the update is applied).
+        let shadows = ShadowHolds::hold(
+            moved
+                .iter()
+                .filter_map(|index| replicas.get(*index)?.client())
+                .collect(),
+        )
+        .await?;
+
         // The targets load, divide and warm up beside the serving epoch in the device memory
         // outside the quota, which the update lends the quota: each target states its own
         // fraction with the lent one (`Predecessor::lent`), and the serving engines state the
@@ -1539,6 +1552,7 @@ impl Leader {
             epoch: target_epoch,
             keep: options.in_flight == InFlight::Keep,
             raised_fractions,
+            held_shadows: shadows.keep(),
         };
         let (registry, first, updater, kept) = (
             Arc::clone(&self.replicas),
@@ -1843,5 +1857,66 @@ impl RecoveryRoom {
 
 mod follow;
 mod placement;
+/// The serving engines whose shadow sandboxes an epoch update holds ended while it prepares
+/// (`EngineOp::HoldShadow`), so its targets start in the device memory the sandboxes held.
+/// Dropped while it still holds engines (the update returned before it was applied), it releases
+/// each hold on a task of its own; an applied update takes the engines ([`Self::keep`]), and its
+/// follower releases them when the update ends with them serving on.
+struct ShadowHolds {
+    engines: Vec<Arc<EngineClient>>,
+}
+
+impl ShadowHolds {
+    /// Holds the sandbox of each of `engines` ended, every hold answered once that engine's
+    /// sandbox exited.
+    ///
+    /// # Errors
+    ///
+    /// An engine that does not answer its hold: the update fails, as its targets would start
+    /// beside a sandbox whose device memory it cannot count on, and every hold is released.
+    async fn hold(engines: Vec<Arc<EngineClient>>) -> Result<Self, UpdateError> {
+        let holds = Self { engines };
+        let answers = futures::future::join_all(
+            holds
+                .engines
+                .iter()
+                .map(|engine| engine.operate(EngineOp::HoldShadow { held: true })),
+        )
+        .await;
+        if let Some(reason) = answers.into_iter().find_map(Result::err) {
+            return Err(UpdateError::Failed(anyhow::anyhow!(
+                "a serving engine did not end its shadow sandbox before the update's targets \
+                 start: {reason}"
+            )));
+        }
+        Ok(holds)
+    }
+
+    /// The engines held, which the update's follower releases ([`release_shadow`]).
+    fn keep(mut self) -> Vec<Arc<EngineClient>> {
+        std::mem::take(&mut self.engines)
+    }
+}
+
+impl Drop for ShadowHolds {
+    fn drop(&mut self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        for engine in self.engines.drain(..) {
+            runtime.spawn(async move { release_shadow(&engine).await });
+        }
+    }
+}
+
+/// Releases the hold of `engine`'s shadow sandbox, which the engine then starts again: the update
+/// that held it ended with the engine serving on. An engine that does not answer serves on
+/// without a sandbox until its next start.
+pub(super) async fn release_shadow(engine: &EngineClient) {
+    if let Err(error) = engine.operate(EngineOp::HoldShadow { held: false }).await {
+        warn!(%error, "a serving engine did not start its shadow sandbox again");
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -1214,6 +1214,9 @@ pub(crate) struct MainProcess {
     /// engine prepares it (`shadow`); `None` before the engine serves, and for an engine of ranks
     /// on several hosts.
     shadow: Option<Arc<shadow::ShadowSandbox>>,
+    /// Whether the leader holds the shadow sandbox ended while an epoch update prepares
+    /// (`HoldShadow`): no sandbox starts until the hold is released.
+    shadow_held: bool,
     /// Cached end-sorted span snapshots so multi-page `ReadSpans` queries do not re-read rings or
     /// chase newly appended spans on every page.
     span_pager: Arc<std::sync::Mutex<service::span::Pager>>,
@@ -1369,6 +1372,7 @@ impl MainProcess {
             chat: None,
             storage: None,
             shadow: None,
+            shadow_held: false,
             span_pager: Arc::new(std::sync::Mutex::new(service::span::Pager::new())),
             ending: None,
             terminated: false,
@@ -3206,6 +3210,7 @@ impl MainProcess {
     /// its own ranks, all on this host.
     fn spawn_shadow(&mut self) {
         if self.shadow.is_none()
+            && !self.shadow_held
             && self
                 .engine
                 .as_ref()
@@ -4660,6 +4665,7 @@ impl MainProcess {
                 self.operated(front, id, Ok(None));
             }
             Kind::Tune(tune) => self.tune(front, &tune),
+            Kind::HoldShadow(hold) => self.hold_shadow(front, &hold),
             Kind::MeasureRoom(measure) => self.measure_room(front, measure),
             Kind::ResizeCache(resize) => self.resize_cache(front, &resize),
             Kind::CommitExperts(commit) => {

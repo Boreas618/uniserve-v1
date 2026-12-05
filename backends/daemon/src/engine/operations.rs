@@ -33,6 +33,7 @@ impl EngineClient {
             }
             EngineOp::ReadSpans { since } => self.read_spans(since).await,
             EngineOp::ReadTargetLost => self.read_target_lost().await,
+            EngineOp::HoldShadow { held } => self.hold_shadow(held).await,
             EngineOp::ResizeCache(change) => self.resize_cache(change).await,
             EngineOp::ReserveStorage(devices) => self.reserve_storage(devices).await,
             EngineOp::LowerFractions {
@@ -467,6 +468,24 @@ impl EngineClient {
                 Ok(EngineReply::TargetLostStated(stated.target_lost()))
             }
             other => Err(unexpected("read_target_lost", other)),
+        }
+    }
+
+    /// Holds the engine's shadow sandbox ended, or releases the hold ([`EngineOp::HoldShadow`]):
+    /// an engine of a version before `SHADOW_HOLDS` is not asked.
+    async fn hold_shadow(&self, held: bool) -> Result<EngineReply, String> {
+        if self
+            .interface()
+            .is_some_and(|version| version < proto::SHADOW_HOLDS)
+        {
+            return Ok(EngineReply::Empty);
+        }
+        match self
+            .ask(|id| wire::engine_command::Kind::HoldShadow(wire::HoldShadow { id, held }))
+            .await?
+        {
+            None => Ok(EngineReply::Empty),
+            other => Err(unexpected("hold_shadow", other)),
         }
     }
 

@@ -1469,6 +1469,7 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
         epoch: 2,
         keep: false,
         raised_fractions: Vec::new(),
+        held_shadows: Vec::new(),
     };
     let (registry, first, follower, update_options) = (
         Arc::clone(&leader.replicas),
