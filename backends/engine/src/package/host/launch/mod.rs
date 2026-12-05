@@ -25,8 +25,8 @@ use super::super::compute::{Issue, Reach};
 use super::derived::{RecordedArg, RecordedSource, ViewOp, bytes_origin};
 use super::files::{holds, host_tensor, read_bytes_of};
 use super::{
-    FIELD, PAGES, Slot, StoredRead, TensorHost, adopt_slot, code, contiguous_strides, derive_slot,
-    dtype, is_cuda_device, lend_slot, rebind_slot, slot_ref,
+    FIELD, PAGES, PAGES_COMPACT, Slot, StoredRead, TensorHost, adopt_slot, code,
+    contiguous_strides, derive_slot, dtype, is_cuda_device, lend_slot, rebind_slot, slot_ref,
 };
 
 /// The most host threads one draw of normal values transforms its groups on
@@ -904,7 +904,12 @@ impl TensorHost {
                 .step_entries(layer, name)
                 .map_err(|error| error.to_string())?,
         ];
-        let lent = PAGES.lend(tensors, |tensor, access| {
+        let lending = if pages.written_read_only {
+            &PAGES_COMPACT
+        } else {
+            &PAGES
+        };
+        let lent = lending.lend(tensors, |tensor, access| {
             lend_slot(handles, Slot::Bound(tensor), access)
         });
         // A field kept once every several positions is written by the model's own kernels at

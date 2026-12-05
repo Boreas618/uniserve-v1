@@ -1,5 +1,5 @@
-//! The rank's device tables: the copy of its host tables ([`crate::memory::tables`]) the kernels
-//! address the arena through.
+//! The rank's device tables: the copy of its host tables ([`crate::memory::tables`]) and merged
+//! per-step descriptors ([`StepDescView`]) the kernels address the arena through.
 //!
 //! Every table entry is a page's index in the device arena at its alignment, its byte offset
 //! divided by it, [`NO_PAGE`] where a position holds no page. A change states the block the buffer
@@ -15,33 +15,35 @@
 //! | The state alignments | `[fields]` U32 | The alignment layer field `f`'s entries count in |
 //!
 //! Row `slot − 1` is request slot `slot`'s (slots count from one); the last row, `slots`, names no
-//! page: a bucket's padding rows gather it. The tables are kept on the host always and mirrored on
-//! the device of an arena that holds one; a change writes the entries it touches, once, on the
-//! stream of the batch that reads them next.
+//! page: a bucket's padding rows gather it.
 //!
-//! The words a write touches are staged in page-locked host memory and applied in stream order
-//! ([`Staging`]): the write returns at once, whatever the batch the stream still runs, so a step
-//! whose placement changed many rows (a block crossing, where every request gains a new block and
-//! checkpoint column) launches behind the batch before it rather than after it ends. A single
-//! contiguous run copies directly in one `cuMemcpyAsync`; multi-run updates copy one contiguous
-//! `(word_offset, value)` list to a mirrored device staging ring and scatter on the GPU in one
-//! launch, avoiding both the hundreds of per-range `cuMemcpyAsync` calls and host-ended
-//! `cuMemcpyBatchAsync_v2`.
+//! ## Hardware write-protected [`TableRing`]
+//!
+//! On a device, the tables and merged per-step [`StepDescData`] reside in a [`TableRing`] of depth
+//! `N = queue_depth + 1` slots backed by a single [`DualMapping`] whose segments are laid out as
+//! `[Guard | DualReadOnly(slot_0) | Guard | DualReadOnly(slot_1) | Guard | ... | Guard]`. Every
+//! kernel receives only the hardware `ReadOnly` alias (`table_ro`), while base writes flow
+//! strictly through the base-private [`WriteLease`] (`table_rw`) which cannot enter
+//! `ops::Tensor` or `Handles<ObjectEntry>` at compile time.
+//!
+//! Slot reuse is gated by [`Behind`] read leases: [`TableRing::acquire_next`] drains the target
+//! slot's outstanding read leases before overwriting it, then replays coalesced host deltas
+//! accumulated since that slot's last synchronized generation via [`Staging`] (`CopyBatch::push_write`
+//! for contiguous runs, or `scatter_u32.ptx` with `LaunchConfig::pdl = false` for sparse updates).
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
 
 use platform::{
-    Behind, CopyBatch, Device, DeviceAllocation, DeviceId, Function, LaunchConfig, Lease, Library,
-    PinnedBuffer, Stream,
+    Behind, CopyBatch, Device, DeviceAllocation, DeviceId, DualMapping, Function, Issued,
+    LaunchConfig, Lease, Library, PinnedBuffer, SegmentKind, Stream, WriteLease,
 };
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
 
 use super::layout::CacheLayout;
 use crate::error::{Error, Result};
-use crate::memory::allocation::Storage;
 use crate::memory::tables::Change;
 
 /// A table entry that names no page (`hlse` kernels read `u32::MAX` as none).
@@ -52,7 +54,15 @@ pub(crate) const NO_PAGE: u32 = u32::MAX;
 /// within it; a write larger than the ring is staged in parts, each waiting for room.
 pub(crate) const STAGING_BYTES: usize = 4 << 20;
 
-/// One 32-bit word update at a word offset from the start of [`PageTables::device`].
+/// Default scheduler pipeline depth used to size [`TableRing`] (`depth = queue_depth + 1`) when
+/// no explicit queue depth is supplied.
+pub const DEFAULT_QUEUE_DEPTH: usize = 2;
+
+/// Alignment of each tensor sub-region inside the merged per-step descriptor (`StepDesc`),
+/// matching `ops::allocator::ALIGNMENT`.
+const STEP_DESC_ALIGN: usize = 256;
+
+/// One 32-bit word update at a word offset from the start of a [`TableRing`] slot's page tables.
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WordWrite {
@@ -61,16 +71,359 @@ struct WordWrite {
 }
 
 /// Minimal PTX kernel scattering `(word_offset: u32, value: u32)` pairs from the device staging
-/// ring into the page-table storage in one stream-ordered launch.
+/// ring into a [`TableRing`] slot's base-private `table_rw` in one stream-ordered launch.
 const SCATTER_U32_PTX: &[u8] = include_bytes!("scatter_u32.ptx");
 
-/// Page-locked host ring and mirrored device staging ring that apply table writes in stream order
-/// without issuing hundreds of per-range `cuMemcpyAsync` calls or host-ended `cuMemcpyBatchAsync_v2`.
+/// Maximum per-step row and token extents reserved for the merged [`StepDescLayout`] inside each
+/// [`TableRing`] slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepDescShape {
+    /// Maximum rows per step (`0` when merged step descriptors are not allocated in `TableRing`).
+    pub max_rows: u32,
+    /// Maximum tokens per step (`0` when merged step descriptors are not allocated in `TableRing`).
+    pub max_tokens: u32,
+}
+
+impl StepDescShape {
+    /// Whether no per-step descriptor space is reserved in each ring slot.
+    pub const fn is_empty(self) -> bool {
+        self.max_rows == 0 && self.max_tokens == 0
+    }
+}
+
+/// Byte offsets of one appended class's per-step descriptor arrays relative to the start of a
+/// slot's `StepDesc` region.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AppendedStepOffsets {
+    class: u8,
+    layers: usize,
+    /// `[layers, max_rows, width]` U32 gathered page tables.
+    tables: usize,
+    /// `[layers, max_tokens]` U32 per-token cache slot mapping.
+    slots: usize,
+    /// `[max_rows, width]` U32 per-block writable bits.
+    writable: usize,
+}
+
+/// Exact 256-byte-aligned byte layout of all 10 merged per-step descriptor fields inside each
+/// [`TableRing`] slot:
+///
+/// - Per appended class: `tables`, `slots`, `writable`.
+/// - Shared step row metadata: `offsets`, `lengths`, `queries`, `checkpoints`.
+/// - Recurrent state metadata (when `fields > 0`): `pages`, `checkpoint_pages`, `token_pages`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StepDescLayout {
+    max_rows: usize,
+    max_tokens: usize,
+    width: usize,
+    fields: usize,
+    appended: Vec<AppendedStepOffsets>,
+    /// `[max_rows + 1]` U32 (`query_offsets`).
+    offsets: usize,
+    /// `[max_rows]` U32 (`seq_lens`).
+    lengths: usize,
+    /// `[max_rows]` U32 (`queries`).
+    queries: usize,
+    /// `[max_rows]` U32 (`checkpoints`).
+    checkpoints: usize,
+    /// `[fields, max_rows]` I64 (`state_pages`).
+    pages: usize,
+    /// `[fields, max_rows]` I64 (`checkpoint_pages`).
+    checkpoint_pages: usize,
+    /// `[fields, max_tokens]` I64 (`token_pages`).
+    token_pages: usize,
+    /// Total 256-byte-aligned byte footprint of the merged `StepDesc` inside one ring slot.
+    total_bytes: usize,
+}
+
+impl StepDescLayout {
+    /// Computes the exact 256-byte-aligned byte layout for `shape` over `layout` and block `width`.
+    pub(crate) fn new(layout: &CacheLayout, width: u32, shape: StepDescShape) -> Result<Self> {
+        let width = width as usize;
+        let fields = layout.fields.len();
+        if shape.is_empty() {
+            return Ok(Self {
+                max_rows: 0,
+                max_tokens: 0,
+                width,
+                fields,
+                appended: Vec::new(),
+                offsets: 0,
+                lengths: 0,
+                queries: 0,
+                checkpoints: 0,
+                pages: 0,
+                checkpoint_pages: 0,
+                token_pages: 0,
+                total_bytes: 0,
+            });
+        }
+        let max_rows = shape.max_rows as usize;
+        let max_tokens = shape.max_tokens as usize;
+        if max_rows == 0 || max_tokens == 0 {
+            return Err(Error::Invalid(format!(
+                "StepDescShape requires both max_rows and max_tokens > 0 (got {shape:?})"
+            )));
+        }
+
+        let mut cursor = 0_usize;
+        let mut alloc = |bytes: usize| -> Result<usize> {
+            let at = cursor;
+            let aligned = bytes.next_multiple_of(STEP_DESC_ALIGN);
+            cursor = cursor
+                .checked_add(aligned)
+                .ok_or_else(|| Error::Invalid("StepDesc layout byte offset overflows".into()))?;
+            Ok(at)
+        };
+
+        let mut appended = Vec::new();
+        for (class, app) in layout.appended() {
+            let layers = app.layers as usize;
+            let tables_bytes = layers
+                .checked_mul(max_rows)
+                .and_then(|v| v.checked_mul(width))
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| Error::Invalid("StepDesc tables size overflows".into()))?;
+            let slots_bytes = layers
+                .checked_mul(max_tokens)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| Error::Invalid("StepDesc slots size overflows".into()))?;
+            let writable_bytes = max_rows
+                .checked_mul(width)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| Error::Invalid("StepDesc writable size overflows".into()))?;
+
+            let tables = alloc(tables_bytes)?;
+            let slots = alloc(slots_bytes)?;
+            let writable = alloc(writable_bytes)?;
+            appended.push(AppendedStepOffsets {
+                class,
+                layers,
+                tables,
+                slots,
+                writable,
+            });
+        }
+
+        let offsets = alloc((max_rows + 1) * 4)?;
+        let lengths = alloc(max_rows * 4)?;
+        let queries = alloc(max_rows * 4)?;
+        let checkpoints = alloc(max_rows * 4)?;
+
+        let (pages, checkpoint_pages, token_pages) = if fields > 0 {
+            let pages_bytes = fields
+                .checked_mul(max_rows)
+                .and_then(|v| v.checked_mul(8))
+                .ok_or_else(|| Error::Invalid("StepDesc pages size overflows".into()))?;
+            let token_pages_bytes = fields
+                .checked_mul(max_tokens)
+                .and_then(|v| v.checked_mul(8))
+                .ok_or_else(|| Error::Invalid("StepDesc token_pages size overflows".into()))?;
+            (
+                alloc(pages_bytes)?,
+                alloc(pages_bytes)?,
+                alloc(token_pages_bytes)?,
+            )
+        } else {
+            (cursor, cursor, cursor)
+        };
+
+        Ok(Self {
+            max_rows,
+            max_tokens,
+            width,
+            fields,
+            appended,
+            offsets,
+            lengths,
+            queries,
+            checkpoints,
+            pages,
+            checkpoint_pages,
+            token_pages,
+            total_bytes: cursor,
+        })
+    }
+
+    /// Total bytes reserved for `StepDesc` inside each ring slot (`0` when disabled).
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Validates `data` against this layout and packs all 10 fields into one contiguous host
+    /// buffer of `self.total_bytes` bytes for single-DMA staging into `table_rw`.
+    fn pack(&self, data: &StepDescData<'_>) -> Result<Vec<u8>> {
+        if self.total_bytes == 0 {
+            return Err(Error::State(
+                "TableRing was opened with empty StepDescShape; cannot stage StepDesc",
+            ));
+        }
+        if data.rows > self.max_rows || data.tokens > self.max_tokens {
+            return Err(Error::Invalid(format!(
+                "StepDesc ({} rows, {} tokens) exceeds capacity ({} rows, {} tokens)",
+                data.rows, data.tokens, self.max_rows, self.max_tokens
+            )));
+        }
+        if data.appended.len() != self.appended.len() {
+            return Err(Error::Invalid(format!(
+                "StepDesc supplied {} appended classes, expected {}",
+                data.appended.len(),
+                self.appended.len()
+            )));
+        }
+        if data.offsets.len() != data.rows + 1 {
+            return Err(Error::Invalid(format!(
+                "StepDesc offsets len {} != rows + 1 ({})",
+                data.offsets.len(),
+                data.rows + 1
+            )));
+        }
+        if data.lengths.len() != data.rows
+            || data.queries.len() != data.rows
+            || data.checkpoints.len() != data.rows
+        {
+            return Err(Error::Invalid(format!(
+                "StepDesc row metadata lengths (lengths={}, queries={}, checkpoints={}) must equal rows={}",
+                data.lengths.len(),
+                data.queries.len(),
+                data.checkpoints.len(),
+                data.rows
+            )));
+        }
+        let expected_pages = self.fields * data.rows;
+        let expected_token_pages = self.fields * data.tokens;
+        if data.pages.len() != expected_pages
+            || data.checkpoint_pages.len() != expected_pages
+            || data.token_pages.len() != expected_token_pages
+        {
+            return Err(Error::Invalid(format!(
+                "StepDesc state arrays (pages={}, checkpoint_pages={}, token_pages={}) do not match fields={} (expected {}, {}, {})",
+                data.pages.len(),
+                data.checkpoint_pages.len(),
+                data.token_pages.len(),
+                self.fields,
+                expected_pages,
+                expected_pages,
+                expected_token_pages
+            )));
+        }
+
+        let mut buf = vec![0_u8; self.total_bytes];
+        let mut put = |at: usize, bytes: &[u8]| {
+            buf[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+
+        for (spec, item) in self.appended.iter().zip(data.appended) {
+            if item.class != spec.class {
+                return Err(Error::Invalid(format!(
+                    "StepDesc appended class mismatch: got {}, expected {}",
+                    item.class, spec.class
+                )));
+            }
+            let expected_tables = spec.layers * data.rows * self.width;
+            let expected_slots = spec.layers * data.tokens;
+            let expected_writable = data.rows * self.width;
+            if item.tables.len() != expected_tables
+                || item.slots.len() != expected_slots
+                || item.writable.len() != expected_writable
+            {
+                return Err(Error::Invalid(format!(
+                    "StepDesc appended class {} slice lengths (tables={}, slots={}, writable={}) do not match expected ({}, {}, {})",
+                    item.class,
+                    item.tables.len(),
+                    item.slots.len(),
+                    item.writable.len(),
+                    expected_tables,
+                    expected_slots,
+                    expected_writable
+                )));
+            }
+            put(spec.tables, bytemuck::cast_slice(item.tables));
+            put(spec.slots, bytemuck::cast_slice(item.slots));
+            put(spec.writable, bytemuck::cast_slice(item.writable));
+        }
+
+        put(self.offsets, bytemuck::cast_slice(data.offsets));
+        put(self.lengths, bytemuck::cast_slice(data.lengths));
+        put(self.queries, bytemuck::cast_slice(data.queries));
+        put(self.checkpoints, bytemuck::cast_slice(data.checkpoints));
+        if self.fields > 0 {
+            put(self.pages, bytemuck::cast_slice(data.pages));
+            put(
+                self.checkpoint_pages,
+                bytemuck::cast_slice(data.checkpoint_pages),
+            );
+            put(self.token_pages, bytemuck::cast_slice(data.token_pages));
+        }
+
+        Ok(buf)
+    }
+}
+
+/// Host payload for one appended class's per-step descriptor arrays.
+pub struct AppendedStepData<'a> {
+    pub class: u8,
+    /// `[layers, rows, width]` U32 gathered page tables.
+    pub tables: &'a [u32],
+    /// `[layers, tokens]` U32 per-token cache slot mapping.
+    pub slots: &'a [u32],
+    /// `[rows, width]` U32 per-block writable bits.
+    pub writable: &'a [u32],
+}
+
+/// Merged host payload for all 10 per-step descriptor arrays staged into a [`TableRing`] slot.
+pub struct StepDescData<'a> {
+    pub rows: usize,
+    pub tokens: usize,
+    pub appended: &'a [AppendedStepData<'a>],
+    /// `[rows + 1]` U32 span offsets (`query_offsets`).
+    pub offsets: &'a [u32],
+    /// `[rows]` U32 sequence lengths (`seq_lens`).
+    pub lengths: &'a [u32],
+    /// `[rows]` U32 per-row query counts (`queries`).
+    pub queries: &'a [u32],
+    /// `[fields, rows]` I64 live recurrent state byte offsets (`state_pages`).
+    pub pages: &'a [i64],
+    /// `[rows]` U32 checkpoint positions (`checkpoints`).
+    pub checkpoints: &'a [u32],
+    /// `[fields, rows]` I64 checkpoint target byte offsets (`checkpoint_pages`).
+    pub checkpoint_pages: &'a [i64],
+    /// `[fields, tokens]` I64 per-token recurrent ring page byte offsets (`token_pages`).
+    pub token_pages: &'a [i64],
+}
+
+/// Hardware read-only (`table_ro`) tensor views for one appended class inside a staged `StepDesc`.
+#[derive(Clone)]
+pub struct AppendedStepView {
+    pub class: u8,
+    pub tables: Tensor,
+    pub slots: Tensor,
+    pub writable: Tensor,
+}
+
+/// Hardware read-only (`table_ro`) tensor views for all 10 merged fields of one staged `StepDesc`
+/// residing in [`TableRing`] slot `slot`.
+#[derive(Clone)]
+pub struct StepDescView {
+    pub slot: usize,
+    pub appended: Vec<AppendedStepView>,
+    pub offsets: Tensor,
+    pub lengths: Tensor,
+    pub queries: Tensor,
+    pub pages: Option<Tensor>,
+    pub checkpoints: Tensor,
+    pub checkpoint_pages: Option<Tensor>,
+    pub token_pages: Option<Tensor>,
+}
+
+/// Page-locked host ring and mirrored device staging ring that apply table and `StepDesc` writes
+/// strictly through base-private [`WriteLease`] handles in stream order without issuing hundreds
+/// of per-range `cuMemcpyAsync` calls or host-ended `cuMemcpyBatchAsync_v2`.
 ///
 /// Both buffers share the same `[start, end)` ring offsets and [`held`]: a region returns only
 /// once the stream is observed past the point recorded after its copy (and scatter launch), and
-/// the held [`Behind`] keeps the host ring, device ring, and tables' [`Lease`]s alive until that
-/// point. A write that finds no free region waits for the oldest held point.
+/// the held [`Behind`] keeps the host ring, device ring, and base-private [`WriteLease`] alive
+/// until that point. A write that finds no free region waits for the oldest held point.
 struct Staging {
     memory: Arc<PinnedBuffer>,
     device: Arc<DeviceAllocation>,
@@ -149,40 +502,68 @@ impl Staging {
         }
     }
 
-    /// Copies one contiguous run of 32-bit words directly to `tables` at `offset` via the pinned
-    /// ring in one `CopyBatch`, holding the ring and tables leases until `stream` passes the copy.
+    /// Copies arbitrary host `bytes` to `table_rw` at `offset` via the pinned ring in chunks of at
+    /// most `self.capacity()`, holding the ring and `table_rw` [`WriteLease`] until `stream`
+    /// passes each copy.
+    fn copy_bytes(
+        &mut self,
+        table_rw: &WriteLease,
+        offset: u64,
+        bytes: &[u8],
+        stream: &Stream,
+    ) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let limit = self.capacity();
+        let mut done = 0_usize;
+        while done < bytes.len() {
+            let chunk = &bytes[done..bytes.len().min(done + limit)];
+            let start = self.region(chunk.len())?;
+            let ring = self.memory.lease();
+            // SAFETY: `[start, start + chunk.len())` lies inside the unleased region returned by
+            // `region`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    chunk.as_ptr(),
+                    self.memory.as_ptr().add(start),
+                    chunk.len(),
+                );
+            }
+            let mut batch = CopyBatch::new();
+            batch.push_write(
+                table_rw.slice(offset + done as u64, chunk.len() as u64)?,
+                ring.slice(start as u64, chunk.len() as u64)?,
+            )?;
+            let copies = batch.submit(stream)?.behind()?;
+            self.held.push_back((start, start + chunk.len(), copies));
+            done += chunk.len();
+        }
+        Ok(())
+    }
+
+    /// Copies one contiguous run of 32-bit words directly to `table_rw` at `offset` via the pinned
+    /// ring.
     fn copy_contiguous(
         &mut self,
-        tables: &Lease,
+        table_rw: &WriteLease,
         offset: u64,
         words: &[u32],
         stream: &Stream,
     ) -> Result<()> {
-        let bytes = words.len() * 4;
-        let start = self.region(bytes)?;
-        let ring = self.memory.lease();
-        // SAFETY: `[start, start + bytes)` lies inside the unleased region returned by `region`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                words.as_ptr().cast::<u8>(),
-                self.memory.as_ptr().add(start),
-                bytes,
-            );
-        }
-        let mut batch = CopyBatch::new();
-        batch.push(
-            tables.slice(offset, bytes as u64)?,
-            ring.slice(start as u64, bytes as u64)?,
-        )?;
-        let copies = batch.submit(stream)?.behind()?;
-        self.held.push_back((start, start + bytes, copies));
-        Ok(())
+        self.copy_bytes(table_rw, offset, bytemuck::cast_slice(words), stream)
     }
 
-    /// Scatters `writes` into `tables` on `stream` with one contiguous `CopyBatch` into the
-    /// mirrored device staging ring followed by one `scatter_u32` launch. `writes.len() * 8` must
-    /// fit the ring and every `offset` in `writes` must be unique.
-    fn scatter(&mut self, tables: &Lease, writes: &[WordWrite], stream: &Stream) -> Result<()> {
+    /// Scatters `writes` into base-private `table_rw` on `stream` with one contiguous `CopyBatch`
+    /// into the mirrored device staging ring followed by one `scatter_u32` launch
+    /// (`LaunchConfig::pdl = false`). `writes.len() * 8` must fit the ring and every `offset` in
+    /// `writes` must be unique.
+    fn scatter(
+        &mut self,
+        table_rw: &WriteLease,
+        writes: &[WordWrite],
+        stream: &Stream,
+    ) -> Result<()> {
         let bytes = std::mem::size_of_val(writes);
         let start = self.region(bytes)?;
         let ring = self.memory.lease();
@@ -201,15 +582,21 @@ impl Staging {
             ring.slice(start as u64, bytes as u64)?,
         )?;
         let mut issued = batch.submit(stream)?;
-        // Hold `tables`'s lease alongside the host and device staging leases until the scatter
-        // kernel below passes the stream point.
-        issued.hold(tables.clone());
+        // Hold `table_rw`'s write lease alongside the host and device staging leases until the
+        // scatter kernel below passes the stream point.
+        issued.hold_write(table_rw.clone());
 
         let count = u32::try_from(writes.len())
             .map_err(|_| Error::Invalid("table scatter count exceeds u32".into()))?;
         let threads = 256_u32;
         let grid = count.div_ceil(threads);
-        let mut dst = tables.address();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "base scatter_u32 micro-kernel writes table_rw via WriteLease"
+        )]
+        // SAFETY: address stays exclusively inside `scatter_u32` launch params and never enters
+        // `ops::Tensor` or `Handles<ObjectEntry>`.
+        let mut dst = unsafe { table_rw.launch_address() };
         let mut pairs = self.device.address() + start as u64;
         let mut n = count;
         let mut params: [*mut c_void; 3] = [
@@ -217,16 +604,320 @@ impl Staging {
             std::ptr::from_mut(&mut pairs).cast(),
             std::ptr::from_mut(&mut n).cast(),
         ];
-        let config = LaunchConfig::new([grid, 1, 1], [threads, 1, 1]);
+        // Unconditionally `pdl: false` to forbid cross-alias `rw -> ro` PDL overlap.
+        let mut config = LaunchConfig::new([grid, 1, 1], [threads, 1, 1]);
+        config.pdl = false;
         // SAFETY: `params` matches `scatter_u32(u64 dst, u64 pairs, u32 count)`, `dst` is the
-        // tables' device storage (leased above), `pairs` holds `count` valid unique `(offset,
-        // value)` entries in the leased device staging region, and the stream orders the launch
-        // after the copy above.
+        // slot's base-private `table_rw` (leased above), `pairs` holds `count` valid unique
+        // `(offset, value)` entries in the leased device staging region, and the stream orders
+        // the launch after the copy above.
         unsafe { self.scatter.launch_ex(stream, &config, &mut params) }?;
 
         let done = issued.behind()?;
         self.held.push_back((start, start + bytes, done));
         Ok(())
+    }
+}
+
+/// Per-slot synchronization and [`Behind`] read-lease tracking inside [`TableRing`].
+struct RingSlot {
+    /// Host `PageTables` generation last written into this slot.
+    synced_gen: u64,
+    /// Outstanding read leases recorded behind GPU work reading this slot's `table_ro`.
+    /// This slot is not overwritten until every lease here has completed.
+    read_leases: Vec<Behind>,
+}
+
+/// Hardware write-protected `N = queue_depth + 1` slot ring for `PageTables` and merged per-step
+/// [`StepDescView`]s.
+///
+/// Layout inside `mapping` (`2 * depth + 1` segments):
+/// `[Guard(g), DualReadOnly(slot_bytes), Guard(g), DualReadOnly(slot_bytes), Guard(g), ...]`.
+///
+/// Every slot's `table_ro` is hardware `Protection::ReadOnly` and flanked before and after by
+/// unmapped `GuardHole` segments. Base writes flow strictly through the private `rw_lease(slot)`
+/// returning a [`WriteLease`], and slot reuse drains every attached [`Behind`] read lease first.
+pub(crate) struct TableRing {
+    device: DeviceId,
+    mapping: Arc<DualMapping>,
+    step_desc_offset: usize,
+    step_desc: StepDescLayout,
+    slots: Vec<RingSlot>,
+    active: usize,
+}
+
+impl TableRing {
+    /// Exact mapped physical bytes of a `TableRing` with `tables_bytes`, `step_desc`,
+    /// `queue_depth`, and VMM `granularity` (zero estimation).
+    pub(crate) fn exact_mapped_bytes(
+        tables_bytes: u64,
+        step_desc_bytes: u64,
+        queue_depth: usize,
+        granularity: u64,
+    ) -> u64 {
+        let depth = (queue_depth.max(1) + 1) as u64;
+        let payload = tables_bytes
+            .next_multiple_of(STEP_DESC_ALIGN as u64)
+            .saturating_add(step_desc_bytes)
+            .max(4);
+        let slot = payload.next_multiple_of(granularity.max(1));
+        depth.saturating_mul(slot)
+    }
+
+    /// Reserves and maps `depth = queue_depth.max(1) + 1` guarded `DualReadOnly` slots on
+    /// `device` using local VMM allocations (`CU_MEM_HANDLE_TYPE_NONE`, zero POSIX fds).
+    fn open(
+        device: DeviceId,
+        tables_bytes: usize,
+        step_desc: StepDescLayout,
+        queue_depth: usize,
+    ) -> Result<Self> {
+        let g = DualMapping::granularity(device)?;
+        let depth = queue_depth.max(1) + 1;
+        let step_desc_offset = tables_bytes.next_multiple_of(STEP_DESC_ALIGN);
+        let slot_payload = step_desc_offset
+            .checked_add(step_desc.total_bytes())
+            .ok_or_else(|| Error::Invalid("TableRing slot payload overflows".into()))?
+            .max(4);
+        let slot_bytes = slot_payload.next_multiple_of(g);
+
+        let mut layout = Vec::with_capacity(2 * depth + 1);
+        layout.push((g, SegmentKind::Guard));
+        for _ in 0..depth {
+            layout.push((slot_bytes, SegmentKind::DualReadOnly));
+            layout.push((g, SegmentKind::Guard));
+        }
+
+        let mut mapping = DualMapping::reserve(device, &layout, &[])?;
+        for slot in 0..depth {
+            mapping.create_segment_local(Self::segment_index(slot))?;
+        }
+
+        let slots = (0..depth)
+            .map(|_| RingSlot {
+                synced_gen: 0,
+                read_leases: Vec::new(),
+            })
+            .collect();
+
+        Ok(Self {
+            device,
+            mapping: Arc::new(mapping),
+            step_desc_offset,
+            step_desc,
+            slots,
+            active: 0,
+        })
+    }
+
+    const fn segment_index(slot: usize) -> usize {
+        2 * slot + 1
+    }
+
+    fn check_slot(&self, slot: usize) -> Result<()> {
+        if slot >= self.slots.len() {
+            return Err(Error::Invalid(format!(
+                "TableRing slot {slot} out of range (depth {})",
+                self.slots.len()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn depth(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub(crate) fn active_slot(&self) -> usize {
+        self.active
+    }
+
+    /// Exact physical GPU bytes mapped by this `TableRing` (zero estimation).
+    pub(crate) fn mapped_bytes(&self) -> usize {
+        self.mapping.mapped_bytes()
+    }
+
+    /// Hardware `ReadOnly` kernel-facing [`Lease`] for `slot` (`table_ro`).
+    pub(crate) fn ro_lease(&self, slot: usize) -> Result<Lease> {
+        self.check_slot(slot)?;
+        Ok(self.mapping.segment_ro_lease(Self::segment_index(slot))?)
+    }
+
+    /// Base-private writable [`WriteLease`] for `slot` (`table_rw`). Never exposed outside this
+    /// module.
+    fn rw_lease(&self, slot: usize) -> Result<WriteLease> {
+        self.check_slot(slot)?;
+        Ok(self
+            .mapping
+            .segment_write_lease(Self::segment_index(slot))?)
+    }
+
+    /// Constructs a hardware `ReadOnly` [`Tensor`] over `slot`'s `table_ro` at byte `offset`.
+    fn ro_tensor(
+        &self,
+        slot: usize,
+        offset: usize,
+        shape: &[usize],
+        dtype: DType,
+    ) -> Result<Tensor> {
+        let elem_bytes = ops::abi::bytes(dtype)
+            .filter(|&b| b > 0)
+            .ok_or_else(|| Error::Invalid(format!("unsupported table dtype {dtype:?}")))?;
+        let count: usize = shape.iter().product();
+        let byte_len = count
+            .checked_mul(elem_bytes as usize)
+            .ok_or_else(|| Error::Invalid("table tensor byte length overflows".into()))?;
+        let slice = self.ro_lease(slot)?.slice(offset as u64, byte_len as u64)?;
+        // SAFETY: `slice` is a hardware-RO slice over `self.mapping` segment `2 * slot + 1`,
+        // kept mapped by the `Arc<DualMapping>` lease inside the tensor.
+        Ok(unsafe { ops::external(&slice, shape, dtype, &ops::cuda(self.device.0 as usize)) }?)
+    }
+
+    /// Records a [`Behind`] read lease on `stream` holding `slot`'s `table_ro` so `slot` cannot
+    /// be overwritten until `stream` passes every launch reading it.
+    pub(crate) fn record_read(&mut self, slot: usize, stream: &Stream) -> Result<()> {
+        let ro = self.ro_lease(slot)?;
+        let mut issued = Issued::new(stream);
+        issued.hold(ro);
+        let behind = issued.behind()?;
+        self.attach_read_lease(slot, behind)
+    }
+
+    /// Attaches an externally recorded [`Behind`] read lease to `slot`, pruning already-completed
+    /// leases.
+    pub(crate) fn attach_read_lease(&mut self, slot: usize, behind: Behind) -> Result<()> {
+        self.check_slot(slot)?;
+        let _ = self.poll_slot(slot)?;
+        self.slots[slot].read_leases.push(behind);
+        Ok(())
+    }
+
+    /// Polls completed [`Behind`] leases on `slot` and returns whether any reader is still
+    /// in flight.
+    fn poll_slot(&mut self, slot: usize) -> Result<bool> {
+        self.check_slot(slot)?;
+        let leases = &mut self.slots[slot].read_leases;
+        let mut remaining = Vec::with_capacity(leases.len());
+        for mut behind in leases.drain(..) {
+            if !behind.poll()? {
+                remaining.push(behind);
+            }
+        }
+        *leases = remaining;
+        Ok(!leases.is_empty())
+    }
+
+    /// Returns whether `slot` still has an in-flight read lease.
+    pub(crate) fn slot_busy(&mut self, slot: usize) -> Result<bool> {
+        self.poll_slot(slot)
+    }
+
+    /// Waits for every [`Behind`] read lease attached to `slot` to drain before `slot`'s
+    /// `table_rw` may be overwritten.
+    pub(crate) fn drain_slot(&mut self, slot: usize) -> Result<()> {
+        self.check_slot(slot)?;
+        let leases = std::mem::take(&mut self.slots[slot].read_leases);
+        for behind in leases {
+            behind.wait()?;
+        }
+        Ok(())
+    }
+
+    /// Advances to the next ring slot `(active + 1) % depth`, draining its [`Behind`] read leases
+    /// before returning it for base writes.
+    fn acquire_next(&mut self) -> Result<usize> {
+        let next = (self.active + 1) % self.slots.len();
+        self.drain_slot(next)?;
+        self.active = next;
+        Ok(next)
+    }
+
+    fn slot_gen(&self, slot: usize) -> u64 {
+        self.slots[slot].synced_gen
+    }
+
+    fn set_slot_gen(&mut self, slot: usize, generation: u64) {
+        self.slots[slot].synced_gen = generation;
+    }
+
+    fn min_synced_gen(&self) -> u64 {
+        self.slots
+            .iter()
+            .map(|slot| slot.synced_gen)
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Builds hardware-RO [`StepDescView`] tensors over `slot`'s `table_ro` for `(rows, tokens)`.
+    fn step_desc_view(&self, slot: usize, rows: usize, tokens: usize) -> Result<StepDescView> {
+        let base = self.step_desc_offset;
+        let desc = &self.step_desc;
+        let mut appended = Vec::with_capacity(desc.appended.len());
+        for spec in &desc.appended {
+            let tables = self.ro_tensor(
+                slot,
+                base + spec.tables,
+                &[spec.layers, rows, desc.width],
+                DType::U32,
+            )?;
+            let slots =
+                self.ro_tensor(slot, base + spec.slots, &[spec.layers, tokens], DType::U32)?;
+            let writable =
+                self.ro_tensor(slot, base + spec.writable, &[rows, desc.width], DType::U32)?;
+            appended.push(AppendedStepView {
+                class: spec.class,
+                tables,
+                slots,
+                writable,
+            });
+        }
+        let offsets = self.ro_tensor(slot, base + desc.offsets, &[rows + 1], DType::U32)?;
+        let lengths = self.ro_tensor(slot, base + desc.lengths, &[rows], DType::U32)?;
+        let queries = self.ro_tensor(slot, base + desc.queries, &[rows], DType::U32)?;
+        let checkpoints = self.ro_tensor(slot, base + desc.checkpoints, &[rows], DType::U32)?;
+        let (pages, checkpoint_pages, token_pages) = if desc.fields > 0 {
+            (
+                Some(self.ro_tensor(slot, base + desc.pages, &[desc.fields, rows], DType::I64)?),
+                Some(self.ro_tensor(
+                    slot,
+                    base + desc.checkpoint_pages,
+                    &[desc.fields, rows],
+                    DType::I64,
+                )?),
+                Some(self.ro_tensor(
+                    slot,
+                    base + desc.token_pages,
+                    &[desc.fields, tokens],
+                    DType::I64,
+                )?),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        Ok(StepDescView {
+            slot,
+            appended,
+            offsets,
+            lengths,
+            queries,
+            pages,
+            checkpoints,
+            checkpoint_pages,
+            token_pages,
+        })
+    }
+
+    #[cfg(test)]
+    fn guard_before_address(&self, slot: usize) -> u64 {
+        let guard_seg = 2 * slot;
+        self.mapping.kernel_address() + self.mapping.segment_offset(guard_seg).unwrap() as u64
+    }
+
+    #[cfg(test)]
+    fn guard_after_address(&self, slot: usize) -> u64 {
+        let guard_seg = 2 * slot + 2;
+        self.mapping.kernel_address() + self.mapping.segment_offset(guard_seg).unwrap() as u64
     }
 }
 
@@ -253,8 +944,8 @@ struct Block {
     offsets: Vec<u64>,
 }
 
-/// The device tables: see the module documentation.
-pub(crate) struct PageTables {
+/// The device tables and [`TableRing`]: see the module documentation.
+pub struct PageTables {
     slots: usize,
     width: usize,
     /// The state table's columns: the live page and a checkpoint after every block a row holds.
@@ -267,16 +958,20 @@ pub(crate) struct PageTables {
     state: Vec<u32>,
     /// `[fields]`: every layer field's alignment.
     aligns: Vec<u32>,
-    /// Every table on the device in one storage, in the order: each appended class's pages and
-    /// writable bits, the state table, the alignments; `None` for tables that hold no device.
-    device: Option<Arc<Storage>>,
-    /// Where the writes to the device tables are staged; `None` for tables that hold no device.
+    /// Hardware write-protected `TableRing` (`None` for meta tables with no device).
+    ring: Option<TableRing>,
+    /// Where writes to `TableRing` slots' `table_rw` are staged (`None` for meta tables).
     staging: Option<Staging>,
+    /// Monotonic host mutation counter (`0` at open, incremented on every non-empty `apply`).
+    generation: u64,
+    /// Bounded delta log `(generation, deduped WordWrites)` kept only for generations still
+    /// needed by lagging `TableRing` slots (`gen > ring.min_synced_gen()`).
+    history: VecDeque<(u64, Vec<WordWrite>)>,
 }
 
 impl PageTables {
-    /// The device bytes of the tables of `layout` for `slots` request slots and rows of `width`
-    /// blocks.
+    /// The logical bytes of the page tables of `layout` for `slots` request slots and rows of
+    /// `width` blocks.
     pub(crate) fn bytes(layout: &CacheLayout, slots: u32, width: u32) -> u64 {
         let rows = u64::from(slots) + 1;
         let width = u64::from(width);
@@ -287,6 +982,22 @@ impl PageTables {
         let fields = layout.fields.len() as u64;
 
         4 * (appended + rows * fields * (width + 1) + fields)
+    }
+
+    /// Exact physical bytes mapped by the `TableRing` (`depth = queue_depth.max(1) + 1`) at VMM
+    /// `granularity` (zero estimation).
+    pub(crate) fn ring_bytes(
+        layout: &CacheLayout,
+        slots: u32,
+        width: u32,
+        step_desc: StepDescShape,
+        queue_depth: usize,
+        granularity: u64,
+    ) -> u64 {
+        let tables_bytes = Self::bytes(layout, slots, width);
+        let desc_bytes = StepDescLayout::new(layout, width, step_desc)
+            .map_or(0, |desc| desc.total_bytes() as u64);
+        TableRing::exact_mapped_bytes(tables_bytes, desc_bytes, queue_depth, granularity)
     }
 
     /// The tables of `layout` for `slots` request slots and rows of `width` blocks, on the host
@@ -340,76 +1051,138 @@ impl PageTables {
             overwritten,
             state: vec![NO_PAGE; rows * fields * (width + 1)],
             aligns,
-            device: None,
+            ring: None,
             staging: None,
+            generation: 0,
+            history: VecDeque::new(),
         })
     }
 
-    /// The tables as [`Self::meta`] makes them, mirrored on `device`: allocated there and
-    /// initialized on `stream`, which is synchronized before returning, their writes staged in
-    /// `staging` page-locked bytes ([`STAGING_BYTES`] when serving).
+    /// Opens device tables backed by a hardware write-protected [`TableRing`] with default
+    /// `queue_depth` ([`DEFAULT_QUEUE_DEPTH`], depth 3) and no per-step `StepDesc` reservation.
+    #[cfg(test)]
     pub(crate) fn open(
         layout: &CacheLayout,
         (slots, width): (u32, u32),
         (device, stream): (DeviceId, &Stream),
         staging: usize,
     ) -> Result<Self> {
-        let mut tables = Self::meta(layout, slots, width)?;
-        let storage = Storage::linear(device, Self::bytes(layout, slots, width) as usize)?;
+        Self::open_ring(
+            layout,
+            (slots, width),
+            StepDescShape::default(),
+            DEFAULT_QUEUE_DEPTH,
+            (device, stream),
+            staging,
+        )
+    }
 
-        // Every word but the writable bits and the alignments names no page: the whole storage
-        // is filled with `NO_PAGE`, then the writable bits cleared and the alignments written.
-        let words = Self::bytes(layout, slots, width) as usize / 4;
-        let whole = storage.lease().slice(0, words as u64 * 4)?;
-        let mut issued = platform::fill_u32(&whole, NO_PAGE, stream)?;
-        for index in 0..tables.appended.len() {
-            let offset = tables.writable_offset(index);
-            let bits = bytemuck::cast_slice::<u32, u8>(&tables.appended[index].writable);
-            let to = whole.slice(offset as u64, bits.len() as u64)?;
-            issued.join(platform::copy_from_host(&to, bits, stream)?)?;
-        }
-        if !tables.aligns.is_empty() {
-            let aligns = bytemuck::cast_slice::<u32, u8>(&tables.aligns);
-            let to = whole.slice(tables.aligns_offset() as u64, aligns.len() as u64)?;
-            issued.join(platform::copy_from_host(&to, aligns, stream)?)?;
+    /// Opens device tables backed by a hardware write-protected [`TableRing`] of depth
+    /// `queue_depth.max(1) + 1`, optionally carrying merged per-step [`StepDescShape`] buffers,
+    /// initialized on `stream` (synchronized before returning) and staged in `staging` bytes.
+    pub(crate) fn open_ring(
+        layout: &CacheLayout,
+        (slots, width): (u32, u32),
+        step_desc: StepDescShape,
+        queue_depth: usize,
+        (device, stream): (DeviceId, &Stream),
+        staging: usize,
+    ) -> Result<Self> {
+        let mut tables = Self::meta(layout, slots, width)?;
+        let tables_bytes = Self::bytes(layout, slots, width) as usize;
+        let desc_layout = StepDescLayout::new(layout, width, step_desc)?;
+        let ring = TableRing::open(device, tables_bytes, desc_layout, queue_depth)?;
+
+        // Initialize every slot in `TableRing` via its base-private `WriteLease` (`table_rw`) so
+        // every slot starts coherent at generation 0 before serving begins.
+        let mut issued = Issued::new(stream);
+        for slot in 0..ring.depth() {
+            let rw = ring.rw_lease(slot)?;
+            let whole = rw.slice(0, tables_bytes as u64)?;
+            issued.join(platform::write_fill_u32(&whole, NO_PAGE, stream)?)?;
+            for index in 0..tables.appended.len() {
+                let offset = tables.writable_offset(index);
+                let bits = bytemuck::cast_slice::<u32, u8>(&tables.appended[index].writable);
+                let to = whole.slice(offset as u64, bits.len() as u64)?;
+                issued.join(platform::write_copy_from_host(&to, bits, stream)?)?;
+            }
+            if !tables.aligns.is_empty() {
+                let aligns = bytemuck::cast_slice::<u32, u8>(&tables.aligns);
+                let to = whole.slice(tables.aligns_offset() as u64, aligns.len() as u64)?;
+                issued.join(platform::write_copy_from_host(&to, aligns, stream)?)?;
+            }
+            let desc_bytes = ring.step_desc.total_bytes();
+            if desc_bytes > 0 {
+                let desc_rw = rw.slice(ring.step_desc_offset as u64, desc_bytes as u64)?;
+                issued.join(platform::write_fill_u8(&desc_rw, 0, stream)?)?;
+            }
         }
         issued.wait()?;
 
-        tables.device = Some(storage);
+        tables.ring = Some(ring);
         // Allocated before the tables serve: a page-locked allocation while collectives run on
         // the device can deadlock with them (`runner::step::readback`).
         tables.staging = Some(Staging::new(device, staging)?);
         Ok(tables)
     }
 
-    /// The byte offset of appended class `index`'s page table in the device storage.
+    /// Number of slots in the underlying `TableRing` (`0` for meta tables).
+    pub fn ring_depth(&self) -> usize {
+        self.ring.as_ref().map_or(0, TableRing::depth)
+    }
+
+    /// Currently active `TableRing` slot (`0` for meta tables).
+    pub fn active_slot(&self) -> usize {
+        self.ring.as_ref().map_or(0, TableRing::active_slot)
+    }
+
+    /// Exact physical GPU bytes mapped by the underlying `TableRing` (`0` for meta tables).
+    pub fn mapped_bytes(&self) -> usize {
+        self.ring.as_ref().map_or(0, TableRing::mapped_bytes)
+    }
+
+    /// The byte offset of appended class `index`'s page table in a slot.
     fn pages_offset(&self, index: usize) -> usize {
         pages_offset(&self.appended, self.slots, self.width, index)
     }
 
-    /// The byte offset of appended class `index`'s writable bits in the device storage.
+    /// The byte offset of appended class `index`'s writable bits in a slot.
     fn writable_offset(&self, index: usize) -> usize {
         let rows = self.slots + 1;
         self.pages_offset(index) + self.appended[index].layers * rows * self.width * 4
     }
 
-    /// The byte offset of the state table in the device storage.
+    /// The byte offset of the state table in a slot.
     fn state_offset(&self) -> usize {
         self.pages_offset(self.appended.len())
     }
 
-    /// The byte offset of the alignments in the device storage.
+    /// The byte offset of the alignments in a slot.
     fn aligns_offset(&self) -> usize {
         self.state_offset() + self.state.len() * 4
     }
 
-    /// The tensor of `shape` U32 at `offset` of the device storage, or a meta tensor.
-    fn tensor(&self, offset: usize, shape: &[usize]) -> Result<Tensor> {
-        match &self.device {
-            // SAFETY: the tables own the storage for as long as they live, and its holder keeps
-            // them for as long as a tensor over them is in use; only `apply` writes it, in stream
-            // order.
-            Some(storage) => unsafe { storage.external(offset, shape, DType::U32) },
+    /// Total 32-bit words of the host `PageTables` mirror.
+    fn total_words(&self) -> usize {
+        (self.aligns_offset() + self.aligns.len() * 4) / 4
+    }
+
+    /// Full host mirror flattened into one contiguous `[total_words]` slice for snapshot fallback.
+    fn host_snapshot_words(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.total_words());
+        for appended in &self.appended {
+            out.extend_from_slice(&appended.pages);
+            out.extend_from_slice(&appended.writable);
+        }
+        out.extend_from_slice(&self.state);
+        out.extend_from_slice(&self.aligns);
+        out
+    }
+
+    /// The hardware-RO tensor of `shape` U32 at `offset` of `slot`'s `table_ro`, or a meta tensor.
+    fn slot_tensor(&self, slot: usize, offset: usize, shape: &[usize]) -> Result<Tensor> {
+        match &self.ring {
+            Some(ring) => ring.ro_tensor(slot, offset, shape, DType::U32),
             None => Ok(ops::meta_at(0, shape, DType::U32)?),
         }
     }
@@ -422,28 +1195,53 @@ impl PageTables {
             .ok_or_else(|| Error::Invalid(format!("class {class} is no appended class")))
     }
 
-    /// Appended class `class`'s page table, `[layers, slots + 1, width]` U32.
+    /// Appended class `class`'s hardware-RO page table in the active slot,
+    /// `[layers, slots + 1, width]` U32.
     pub(crate) fn pages(&self, class: u8) -> Result<Tensor> {
+        self.slot_pages(self.active_slot(), class)
+    }
+
+    /// Appended class `class`'s hardware-RO page table in explicit `TableRing` `slot`.
+    pub(crate) fn slot_pages(&self, slot: usize, class: u8) -> Result<Tensor> {
         let index = self.appended_index(class)?;
         let shape = [self.appended[index].layers, self.slots + 1, self.width];
-        self.tensor(self.pages_offset(index), &shape)
+        self.slot_tensor(slot, self.pages_offset(index), &shape)
     }
 
-    /// Appended class `class`'s writable bits, `[slots + 1, width]` U32.
+    /// Appended class `class`'s hardware-RO writable bits in the active slot, `[slots + 1, width]`
+    /// U32.
     pub(crate) fn writable(&self, class: u8) -> Result<Tensor> {
-        let index = self.appended_index(class)?;
-        self.tensor(self.writable_offset(index), &[self.slots + 1, self.width])
+        self.slot_writable(self.active_slot(), class)
     }
 
-    /// The state table, `[slots + 1, columns, fields]` U32, and the alignments, `[fields]` U32;
-    /// `None` for a model of no overwritten context.
+    /// Appended class `class`'s hardware-RO writable bits in explicit `TableRing` `slot`.
+    pub(crate) fn slot_writable(&self, slot: usize, class: u8) -> Result<Tensor> {
+        let index = self.appended_index(class)?;
+        self.slot_tensor(
+            slot,
+            self.writable_offset(index),
+            &[self.slots + 1, self.width],
+        )
+    }
+
+    /// The hardware-RO state table, `[slots + 1, columns, fields]` U32, and the alignments,
+    /// `[fields]` U32, in the active slot; `None` for a model of no overwritten context.
     pub(crate) fn state(&self) -> Result<Option<(Tensor, Tensor)>> {
+        self.slot_state(self.active_slot())
+    }
+
+    /// The hardware-RO state table and alignments in explicit `TableRing` `slot`.
+    pub(crate) fn slot_state(&self, slot: usize) -> Result<Option<(Tensor, Tensor)>> {
         if self.aligns.is_empty() {
             return Ok(None);
         }
         let fields = self.aligns.len();
-        let table = self.tensor(self.state_offset(), &[self.slots + 1, self.columns, fields])?;
-        let aligns = self.tensor(self.aligns_offset(), &[fields])?;
+        let table = self.slot_tensor(
+            slot,
+            self.state_offset(),
+            &[self.slots + 1, self.columns, fields],
+        )?;
+        let aligns = self.slot_tensor(slot, self.aligns_offset(), &[fields])?;
         Ok(Some((table, aligns)))
     }
 
@@ -462,10 +1260,6 @@ impl PageTables {
     /// The page index slot `slot`'s live state of layer field `field` lies at (column 0 of the
     /// state table), in units of the field's alignment; `None` while the slot holds no live page
     /// of it.
-    ///
-    /// # Errors
-    ///
-    /// A slot outside the tables' slots or a field outside the state table's.
     pub(crate) fn live(&self, slot: u32, field: usize) -> Result<Option<u32>> {
         let row = self.row(slot)?;
         let fields = self.aligns.len();
@@ -490,23 +1284,111 @@ impl PageTables {
         Ok(slot - 1)
     }
 
+    /// Records a [`Behind`] read lease on `stream` for `slot`'s `table_ro` so `slot` is not
+    /// reused until `stream` passes every kernel reading it.
+    pub fn record_read(&mut self, slot: usize, stream: &Stream) -> Result<()> {
+        let ring = self
+            .ring
+            .as_mut()
+            .ok_or(Error::State("meta PageTables hold no TableRing"))?;
+        ring.record_read(slot, stream)
+    }
+
+    /// Attaches an externally created [`Behind`] read lease to `slot`.
+    pub fn attach_read_lease(&mut self, slot: usize, behind: Behind) -> Result<()> {
+        let ring = self
+            .ring
+            .as_mut()
+            .ok_or(Error::State("meta PageTables hold no TableRing"))?;
+        ring.attach_read_lease(slot, behind)
+    }
+
+    /// Returns whether `slot` still has an in-flight read lease.
+    pub fn slot_busy(&mut self, slot: usize) -> Result<bool> {
+        let ring = self
+            .ring
+            .as_mut()
+            .ok_or(Error::State("meta PageTables hold no TableRing"))?;
+        ring.slot_busy(slot)
+    }
+
+    /// Drains every [`Behind`] read lease on `slot`.
+    pub fn drain_slot(&mut self, slot: usize) -> Result<()> {
+        let ring = self
+            .ring
+            .as_mut()
+            .ok_or(Error::State("meta PageTables hold no TableRing"))?;
+        ring.drain_slot(slot)
+    }
+
+    /// Advances to the next [`TableRing`] slot (draining its [`Behind`] read leases), optionally
+    /// applies `changes` to the host tables, and catches the new slot up to the current host
+    /// generation in a single coalesced copy or scatter launch on `stream`.
+    pub fn advance_slot(&mut self, changes: &[Change], stream: &Stream) -> Result<usize> {
+        let next = {
+            let ring = self
+                .ring
+                .as_mut()
+                .ok_or(Error::State("meta PageTables hold no TableRing"))?;
+            ring.acquire_next()?
+        };
+        let mut updates = self.apply_host(changes, true)?;
+        if !updates.is_empty() {
+            coalesce_writes(&mut updates);
+            self.generation += 1;
+            self.history.push_back((self.generation, updates));
+        }
+        self.sync_active_slot(stream)?;
+        Ok(next)
+    }
+
+    /// Stages all 10 merged [`StepDescData`] fields into the active [`TableRing`] slot's
+    /// base-private `table_rw` in one stream-ordered copy (draining any read leases on the active
+    /// slot first) and returns hardware-RO [`StepDescView`] tensor views over `table_ro`.
+    pub fn stage_step(&mut self, data: &StepDescData<'_>, stream: &Stream) -> Result<StepDescView> {
+        let (ring, staging) = match (self.ring.as_mut(), self.staging.as_mut()) {
+            (Some(ring), Some(staging)) => (ring, staging),
+            _ => {
+                return Err(Error::State(
+                    "meta PageTables hold no TableRing for staging StepDesc",
+                ));
+            }
+        };
+        let slot = ring.active_slot();
+        ring.drain_slot(slot)?;
+        let packed = ring.step_desc.pack(data)?;
+        let rw = ring.rw_lease(slot)?;
+        staging.copy_bytes(&rw, ring.step_desc_offset as u64, &packed, stream)?;
+        ring.step_desc_view(slot, data.rows, data.tokens)
+    }
+
     /// Writes `changes` into the tables: each change of an appended class sets the entry of its
     /// block in every layer's table to its page's index (or [`NO_PAGE`]) and the block's writable
-    /// bit, each change of an overwritten class sets the column of its position of every field
-    /// of the class. Every change is checked first, and nothing changes when one is refused.
-    ///
-    /// # Errors
-    ///
-    /// A change of a slot outside the tables' slots, of a position past a row, of pages other than
-    /// one block of its class, or of a page that does not lie at its class's alignment; tables on
-    /// a device written without a stream, or the reverse.
+    /// bit, each change of an overwritten class sets the column of its position of every field of
+    /// the class. Every change is checked first, and nothing changes when one is refused.
     pub(crate) fn apply(&mut self, changes: &[Change], stream: Option<&Stream>) -> Result<()> {
-        if self.device.is_some() != stream.is_some() {
+        if self.ring.is_some() != stream.is_some() {
             return Err(Error::Invalid(
                 "device tables are written on a stream exactly when they are on a device".into(),
             ));
         }
+        let device_present = self.ring.is_some();
+        let mut updates = self.apply_host(changes, device_present)?;
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.generation += 1;
+        if let Some(stream) = stream {
+            coalesce_writes(&mut updates);
+            self.history.push_back((self.generation, updates));
+            self.sync_active_slot(stream)?;
+        }
+        Ok(())
+    }
 
+    /// Validates and applies `changes` to the host tables, returning raw `(word_offset, value)`
+    /// writes when `collect_updates` is true.
+    fn apply_host(&mut self, changes: &[Change], collect_updates: bool) -> Result<Vec<WordWrite>> {
         // Every write as `(table, word, value)`: table `i < appended` its page table, `appended +
         // i` its writable bits, `2 · appended` the state table.
         let count = self.appended.len();
@@ -571,11 +1453,8 @@ impl PageTables {
             }
         }
 
-        // Apply every write to the host mirror, collecting `(storage_word_offset, value)` pairs
-        // only when a device mirror is present.
-        let device_present = self.device.is_some() && self.staging.is_some() && stream.is_some();
         let mut table_word_offsets = Vec::new();
-        if device_present {
+        if collect_updates {
             table_word_offsets.resize(2 * count + 1, 0_usize);
             for index in 0..count {
                 let pages_at = pages_offset(&self.appended, self.slots, self.width, index);
@@ -588,7 +1467,7 @@ impl PageTables {
                 pages_offset(&self.appended, self.slots, self.width, count) / 4;
         }
 
-        let mut updates = if device_present {
+        let mut updates = if collect_updates {
             Vec::with_capacity(writes.len())
         } else {
             Vec::new()
@@ -600,57 +1479,111 @@ impl PageTables {
                 _ => &mut self.state,
             };
             host[word] = value;
-            if device_present {
+            if collect_updates {
                 let offset = u32::try_from(table_word_offsets[table] + word).map_err(|_| {
                     Error::Invalid("device table word offset exceeds 32-bit scatter range".into())
                 })?;
                 updates.push(WordWrite { offset, value });
             }
         }
+        Ok(updates)
+    }
 
-        if let (Some(storage), Some(staging), Some(stream)) =
-            (&self.device, self.staging.as_mut(), stream)
-        {
-            if updates.is_empty() {
-                return Ok(());
-            }
-            let tables = storage.lease();
-            // Stable sort by word offset, then keep the last write for each duplicate offset so
-            // parallel GPU scatter stores never race on the same word.
-            updates.sort_by_key(|write| write.offset);
-            let mut unique = 0;
-            for i in 0..updates.len() {
-                if unique > 0 && updates[unique - 1].offset == updates[i].offset {
-                    updates[unique - 1] = updates[i];
-                } else {
-                    updates[unique] = updates[i];
-                    unique += 1;
+    /// Synchronizes the active [`TableRing`] slot from its `synced_gen` up to `self.generation`
+    /// through its base-private `table_rw` [`WriteLease`], draining any read leases on that slot
+    /// first and pruning retired history entries.
+    fn sync_active_slot(&mut self, stream: &Stream) -> Result<()> {
+        let total_words = self.total_words();
+        let target_gen = self.generation;
+        let (slot, slot_gen) = {
+            let ring = self
+                .ring
+                .as_ref()
+                .ok_or(Error::State("meta PageTables hold no TableRing"))?;
+            let slot = ring.active_slot();
+            (slot, ring.slot_gen(slot))
+        };
+        if slot_gen == target_gen {
+            return Ok(());
+        }
+
+        // Gather coalesced deltas for `(slot_gen, target_gen]` when history covers them intact;
+        // otherwise fall back to a contiguous full host snapshot copy.
+        let history_covers = self
+            .history
+            .front()
+            .is_some_and(|&(first_gen, _)| first_gen <= slot_gen + 1);
+        let mut updates = Vec::new();
+        let use_snapshot = if !history_covers {
+            true
+        } else {
+            for &(entry_gen, ref batch) in &self.history {
+                if entry_gen > slot_gen {
+                    updates.extend_from_slice(batch);
                 }
             }
-            updates.truncate(unique);
+            coalesce_writes(&mut updates);
+            updates.len() * 2 > total_words
+        };
 
+        let snapshot = use_snapshot.then(|| self.host_snapshot_words());
+
+        let (ring, staging) = match (self.ring.as_mut(), self.staging.as_mut()) {
+            (Some(ring), Some(staging)) => (ring, staging),
+            _ => {
+                return Err(Error::State("meta PageTables hold no TableRing"));
+            }
+        };
+        ring.drain_slot(slot)?;
+        let table_rw = ring.rw_lease(slot)?;
+
+        if let Some(words) = snapshot {
+            staging.copy_contiguous(&table_rw, 0, &words, stream)?;
+        } else if !updates.is_empty() {
             let first = updates[0].offset;
             let last = updates[updates.len() - 1].offset;
             let contiguous = (last - first) as usize + 1 == updates.len();
             if contiguous {
                 let words: Vec<u32> = updates.iter().map(|write| write.value).collect();
-                let limit = staging.capacity() / 4;
-                let mut at = 0;
-                while at < words.len() {
-                    let part = (words.len() - at).min(limit);
-                    let offset = (u64::from(first) + at as u64) * 4;
-                    staging.copy_contiguous(&tables, offset, &words[at..at + part], stream)?;
-                    at += part;
-                }
+                staging.copy_contiguous(&table_rw, u64::from(first) * 4, &words, stream)?;
             } else {
                 let limit = staging.capacity() / std::mem::size_of::<WordWrite>();
                 for chunk in updates.chunks(limit) {
-                    staging.scatter(&tables, chunk, stream)?;
+                    staging.scatter(&table_rw, chunk, stream)?;
                 }
             }
         }
+
+        ring.set_slot_gen(slot, target_gen);
+        let min_gen = ring.min_synced_gen();
+        while self
+            .history
+            .front()
+            .is_some_and(|&(entry_gen, _)| entry_gen <= min_gen)
+        {
+            self.history.pop_front();
+        }
         Ok(())
     }
+}
+
+/// Stable-sorts `writes` by `offset` and deduplicates in place, retaining the latest write for any
+/// duplicate word offset so parallel GPU scatter stores never race on the same word.
+fn coalesce_writes(writes: &mut Vec<WordWrite>) {
+    if writes.len() <= 1 {
+        return;
+    }
+    writes.sort_by_key(|write| write.offset);
+    let mut unique = 0;
+    for i in 0..writes.len() {
+        if unique > 0 && writes[unique - 1].offset == writes[i].offset {
+            writes[unique - 1] = writes[i];
+        } else {
+            writes[unique] = writes[i];
+            unique += 1;
+        }
+    }
+    writes.truncate(unique);
 }
 
 /// The byte offset of appended class `index`'s page table in the device storage of tables of
@@ -795,6 +1728,121 @@ mod tests {
         assert!(tables.host_pages(0).iter().all(|&entry| entry == NO_PAGE));
     }
 
+    #[test]
+    fn coalesce_writes_keeps_last_value_per_offset_in_sorted_order() {
+        let mut writes = vec![
+            WordWrite {
+                offset: 10,
+                value: 1,
+            },
+            WordWrite {
+                offset: 3,
+                value: 2,
+            },
+            WordWrite {
+                offset: 10,
+                value: 99,
+            },
+            WordWrite {
+                offset: 7,
+                value: 5,
+            },
+            WordWrite {
+                offset: 3,
+                value: 42,
+            },
+        ];
+        coalesce_writes(&mut writes);
+        assert_eq!(
+            writes,
+            vec![
+                WordWrite {
+                    offset: 3,
+                    value: 42
+                },
+                WordWrite {
+                    offset: 7,
+                    value: 5
+                },
+                WordWrite {
+                    offset: 10,
+                    value: 99
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn step_desc_layout_aligns_and_packs_all_ten_fields() {
+        let layout = layout();
+        let shape = StepDescShape {
+            max_rows: 4,
+            max_tokens: 16,
+        };
+        let desc = StepDescLayout::new(&layout, 3, shape).unwrap();
+        assert_eq!(desc.appended.len(), 1);
+        assert!(desc.total_bytes() > 0);
+        assert_eq!(desc.total_bytes() % STEP_DESC_ALIGN, 0);
+        for off in [
+            desc.appended[0].tables,
+            desc.appended[0].slots,
+            desc.appended[0].writable,
+            desc.offsets,
+            desc.lengths,
+            desc.queries,
+            desc.checkpoints,
+            desc.pages,
+            desc.checkpoint_pages,
+            desc.token_pages,
+        ] {
+            assert_eq!(off % STEP_DESC_ALIGN, 0);
+        }
+
+        let app_data = [AppendedStepData {
+            class: 0,
+            tables: &[10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25], // [2, 2, 3]
+            slots: &[1, 2, 3, 4, 5, 6, 7, 8],                          // [2, 4]
+            writable: &[1, 0, 1, 0, 1, 0],                             // [2, 3]
+        }];
+        let data = StepDescData {
+            rows: 2,
+            tokens: 4,
+            appended: &app_data,
+            offsets: &[0, 2, 4],
+            lengths: &[10, 20],
+            queries: &[2, 2],
+            pages: &[1024, 2048],
+            checkpoints: &[16, 0],
+            checkpoint_pages: &[4096, 8192],
+            token_pages: &[512, 1024, 1536, 2048],
+        };
+        let packed = desc.pack(&data).unwrap();
+        assert_eq!(packed.len(), desc.total_bytes());
+        assert_eq!(
+            bytemuck::cast_slice::<u8, u32>(&packed[desc.offsets..desc.offsets + 12]),
+            &[0, 2, 4]
+        );
+        assert_eq!(
+            bytemuck::cast_slice::<u8, i64>(&packed[desc.token_pages..desc.token_pages + 32]),
+            &[512, 1024, 1536, 2048]
+        );
+
+        // Exceeding max_rows is rejected cleanly.
+        let bad = StepDescData { rows: 5, ..data };
+        assert!(desc.pack(&bad).is_err());
+    }
+
+    #[test]
+    fn table_ring_exact_mapped_bytes_uses_granularity_and_queue_depth_plus_one() {
+        let g = 2 << 20;
+        // queue_depth = 2 -> 3 slots, each 2 MiB -> exactly 6 MiB.
+        assert_eq!(TableRing::exact_mapped_bytes(4096, 0, 2, g), 3 * g);
+        // queue_depth = 0 -> clamped to 1 -> 2 slots -> exactly 4 MiB.
+        assert_eq!(TableRing::exact_mapped_bytes(4096, 1024, 0, g), 2 * g);
+        // Payload slightly over 2 MiB -> 4 MiB per slot * 4 slots (queue_depth=3) = 16 MiB.
+        assert_eq!(TableRing::exact_mapped_bytes(g + 4096, 0, 3, g), 4 * 2 * g);
+    }
+
     /// The tables of `layout` given one block of each class at byte `at`: each page's address as
     /// a kernel reads it (its entry times its alignment), appended classes' layer by layer, then
     /// the overwritten classes' layer fields in order.
@@ -846,10 +1894,7 @@ mod tests {
     /// A kernel reads each page of a placed block at the block's offset plus the page's place in
     /// it, the place [`CacheLayout`] states: the same address the tables gave a page the buffer
     /// pool placed there on its own. Every page lies at a multiple of its alignment, inside its
-    /// block, apart from the block's other pages. Shown for Qwen3.6-35B-A3B on one of four
-    /// tensor ranks (ten attention layers of one 256-wide key and value head in BF16, thirty gated
-    /// delta layers of a 3 x 2048 convolution window and 8 heads of 128 x 128 state matrices) and
-    /// a dense model of 36 attention layers of two 128-wide heads, in blocks of 64 positions.
+    /// block, apart from the block's other pages.
     #[test]
     fn a_kernel_reads_each_page_of_a_block_at_its_place_in_the_block() {
         let field = |name: &str, dims: &[usize]| StateField {
@@ -867,7 +1912,7 @@ mod tests {
         let gated_delta = vec![
             vec![
                 field("window", &[3, 2048]),
-                field("matrices", &[8, 128, 128])
+                field("matrices", &[8, 128, 128]),
             ];
             30
         ];
@@ -936,6 +1981,107 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Minimal PTX write/read kernels used by GPU fault-isolation tests below.
+    const PROBE_PTX: &[u8] = b"\
+.version 7.0
+.target sm_80
+.address_size 64
+
+.visible .entry write_u32(.param .u64 p_dst, .param .u32 p_val)
+{
+    .reg .b64 %rd0;
+    .reg .b32 %r0;
+    ld.param.u64 %rd0, [p_dst];
+    ld.param.u32 %r0, [p_val];
+    st.global.u32 [%rd0], %r0;
+    ret;
+}
+
+.visible .entry read_u32(.param .u64 p_src, .param .u64 p_dst)
+{
+    .reg .b64 %rd0, %rd1;
+    .reg .b32 %r0;
+    ld.param.u64 %rd0, [p_src];
+    ld.param.u64 %rd1, [p_dst];
+    ld.global.u32 %r0, [%rd0];
+    st.global.u32 [%rd1], %r0;
+    ret;
+}
+";
+
+    fn launch_write_u32(
+        device: DeviceId,
+        stream: &Stream,
+        mut addr: u64,
+        mut val: u32,
+    ) -> platform::Result<()> {
+        let handle = Device::new(device)?;
+        let lib = Library::load(&handle, PROBE_PTX)?;
+        let kernel = lib.kernel("write_u32")?;
+        let mut params: [*mut c_void; 2] = [
+            std::ptr::from_mut(&mut addr).cast(),
+            std::ptr::from_mut(&mut val).cast(),
+        ];
+        // SAFETY: `params` matches `write_u32(u64, u32)`.
+        unsafe {
+            kernel.launch_ex(
+                stream,
+                &LaunchConfig::new([1, 1, 1], [1, 1, 1]),
+                &mut params,
+            )
+        }?;
+        stream.synchronize()
+    }
+
+    fn launch_read_u32(
+        device: DeviceId,
+        stream: &Stream,
+        mut src: u64,
+        mut dst: u64,
+    ) -> platform::Result<()> {
+        let handle = Device::new(device)?;
+        let lib = Library::load(&handle, PROBE_PTX)?;
+        let kernel = lib.kernel("read_u32")?;
+        let mut params: [*mut c_void; 2] = [
+            std::ptr::from_mut(&mut src).cast(),
+            std::ptr::from_mut(&mut dst).cast(),
+        ];
+        // SAFETY: `params` matches `read_u32(u64, u64)`.
+        unsafe {
+            kernel.launch_ex(
+                stream,
+                &LaunchConfig::new([1, 1, 1], [1, 1, 1]),
+                &mut params,
+            )
+        }?;
+        stream.synchronize()
+    }
+
+    fn assert_illegal_address(err: platform::Error, label: &str) {
+        match err {
+            platform::Error::Driver { code: 700, .. } => {}
+            other => panic!("{label}: expected CUDA_ERROR_ILLEGAL_ADDRESS (700), got {other:?}"),
+        }
+    }
+
+    fn run_in_child_process(test_name: &str, mode_env: &str, mode: &str) {
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg(test_name)
+            .arg("--ignored")
+            .arg("--nocapture")
+            .env(mode_env, mode)
+            .output()
+            .expect("spawn child test process");
+        assert!(
+            output.status.success(),
+            "child {test_name} ({mode}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
     /// The device tables hold, word for word, what the host tables hold after a block crossing's
@@ -1010,13 +2156,18 @@ mod tests {
         }
         stream.synchronize().unwrap();
 
-        // The device storage read back whole.
+        // The active slot's hardware-RO `table_ro` read back whole.
         let words = PageTables::bytes(&layout, slots, width) as usize / 4;
         let mut device_words = vec![0_u32; words];
-        let storage = tables.device.as_ref().unwrap();
+        let ro = tables
+            .ring
+            .as_ref()
+            .unwrap()
+            .ro_lease(tables.active_slot())
+            .unwrap();
         platform::copy_to_host(
             bytemuck::cast_slice_mut(&mut device_words),
-            &storage.lease().slice(0, (words * 4) as u64).unwrap(),
+            &ro.slice(0, (words * 4) as u64).unwrap(),
             &stream,
         )
         .unwrap();
@@ -1056,15 +2207,15 @@ mod tests {
         stream.synchronize().unwrap();
 
         let mut after_dup = vec![0_u32; words];
+        let ro = tables
+            .ring
+            .as_ref()
+            .unwrap()
+            .ro_lease(tables.active_slot())
+            .unwrap();
         platform::copy_to_host(
             bytemuck::cast_slice_mut(&mut after_dup),
-            &tables
-                .device
-                .as_ref()
-                .unwrap()
-                .lease()
-                .slice(0, (words * 4) as u64)
-                .unwrap(),
+            &ro.slice(0, (words * 4) as u64).unwrap(),
             &stream,
         )
         .unwrap();
@@ -1073,6 +2224,214 @@ mod tests {
             &after_dup[state_at..state_at + tables.state.len()],
             &tables.state[..]
         );
+    }
+
+    /// Multi-slot `TableRing` (`queue_depth = 2`, depth 3) rotates across slots with `Behind`
+    /// read-lease gating, catches up lagging slots across multiple generations via coalesced
+    /// deltas, prunes retired history, and stages all 10 merged `StepDesc` fields bit-identical
+    /// in `table_ro`.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn table_ring_rotates_with_behind_leases_catches_up_deltas_and_stages_step_desc() {
+        let layout = layout();
+        let (slots, width) = (4_u32, 3_u32);
+        let device = DeviceId(0);
+        let stream = Stream::new(device).unwrap();
+        let shape = StepDescShape {
+            max_rows: 4,
+            max_tokens: 8,
+        };
+        let mut tables = PageTables::open_ring(
+            &layout,
+            (slots, width),
+            shape,
+            2,
+            (device, &stream),
+            64 << 10,
+        )
+        .unwrap();
+        assert_eq!(tables.ring_depth(), 3);
+        assert_eq!(tables.active_slot(), 0);
+
+        let change = |slot, class, position, offset, bytes| Change {
+            slot,
+            class,
+            position,
+            pages: Some(vec![page(offset, bytes)]),
+            reset: false,
+            writable: true,
+        };
+
+        // Step 0 on slot 0.
+        tables
+            .apply(
+                &[change(1, 0, 0, 8 << 10, 8192), change(1, 1, 0, 512, 512)],
+                Some(&stream),
+            )
+            .unwrap();
+        let app0 = [AppendedStepData {
+            class: 0,
+            tables: &[2, NO_PAGE, NO_PAGE, 3, NO_PAGE, NO_PAGE], // [2, 1, 3]
+            slots: &[32, 33, 48, 49],                            // [2, 2]
+            writable: &[1, 0, 0],                                // [1, 3]
+        }];
+        let step0 = StepDescData {
+            rows: 1,
+            tokens: 2,
+            appended: &app0,
+            offsets: &[0, 2],
+            lengths: &[2],
+            queries: &[2],
+            pages: &[512],
+            checkpoints: &[16],
+            checkpoint_pages: &[1024],
+            token_pages: &[2048, 2560],
+        };
+        let view0 = tables.stage_step(&step0, &stream).unwrap();
+        assert_eq!(view0.slot, 0);
+        tables.record_read(0, &stream).unwrap();
+
+        // Step 1 rotates to slot 1 and applies another change.
+        let s1 = tables
+            .advance_slot(&[change(2, 0, 1, 16 << 10, 8192)], &stream)
+            .unwrap();
+        assert_eq!(s1, 1);
+        tables.record_read(1, &stream).unwrap();
+
+        // Step 2 rotates to slot 2 and overwrites slot 1's position 0 -> tests delta coalescing.
+        let s2 = tables
+            .advance_slot(&[change(1, 0, 0, 24 << 10, 8192)], &stream)
+            .unwrap();
+        assert_eq!(s2, 2);
+        tables.record_read(2, &stream).unwrap();
+
+        // Step 3 wraps around to slot 0 (draining slot 0's Behind lease and catching up gen 1 -> 3).
+        let s3 = tables.advance_slot(&[], &stream).unwrap();
+        assert_eq!(s3, 0);
+        stream.synchronize().unwrap();
+        assert!(!tables.slot_busy(0).unwrap());
+
+        // Read back slot 0's PageTables from `table_ro`: must match latest host mirror verbatim.
+        let words = PageTables::bytes(&layout, slots, width) as usize / 4;
+        let mut device_words = vec![0_u32; words];
+        let ro0 = tables.ring.as_ref().unwrap().ro_lease(0).unwrap();
+        platform::copy_to_host(
+            bytemuck::cast_slice_mut(&mut device_words),
+            &ro0.slice(0, (words * 4) as u64).unwrap(),
+            &stream,
+        )
+        .unwrap();
+        assert_eq!(device_words, tables.host_snapshot_words());
+
+        // Re-stage StepDesc on slot 0 and verify all 10 fields via `table_ro` tensors.
+        let view3 = tables.stage_step(&step0, &stream).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(view3.slot, 0);
+        assert_eq!(view3.appended.len(), 1);
+
+        let read_u32 = |t: &Tensor, len: usize| -> Vec<u32> {
+            let op = ops::operand(t).unwrap();
+            let lease = op.lease().unwrap();
+            let mut out = vec![0_u32; len];
+            platform::copy_to_host(
+                bytemuck::cast_slice_mut(&mut out),
+                &lease.slice(0, (len * 4) as u64).unwrap(),
+                &stream,
+            )
+            .unwrap();
+            out
+        };
+        let read_i64 = |t: &Tensor, len: usize| -> Vec<i64> {
+            let op = ops::operand(t).unwrap();
+            let lease = op.lease().unwrap();
+            let mut out = vec![0_i64; len];
+            platform::copy_to_host(
+                bytemuck::cast_slice_mut(&mut out),
+                &lease.slice(0, (len * 8) as u64).unwrap(),
+                &stream,
+            )
+            .unwrap();
+            out
+        };
+
+        assert_eq!(read_u32(&view3.appended[0].tables, 6), app0[0].tables);
+        assert_eq!(read_u32(&view3.appended[0].slots, 4), app0[0].slots);
+        assert_eq!(read_u32(&view3.appended[0].writable, 3), app0[0].writable);
+        assert_eq!(read_u32(&view3.offsets, 2), step0.offsets);
+        assert_eq!(read_u32(&view3.lengths, 1), step0.lengths);
+        assert_eq!(read_u32(&view3.queries, 1), step0.queries);
+        assert_eq!(read_u32(&view3.checkpoints, 1), step0.checkpoints);
+        assert_eq!(read_i64(view3.pages.as_ref().unwrap(), 1), step0.pages);
+        assert_eq!(
+            read_i64(view3.checkpoint_pages.as_ref().unwrap(), 1),
+            step0.checkpoint_pages
+        );
+        assert_eq!(
+            read_i64(view3.token_pages.as_ref().unwrap(), 2),
+            step0.token_pages
+        );
+    }
+
+    /// Hardware fault-isolation test for `TableRing`:
+    /// - kernel write to `table_ro` (`PageTables` or `StepDesc`) faults with 700;
+    /// - kernel write to the leading or trailing `GuardHole` flanking a slot faults with 700;
+    /// - kernel read from a flanking `GuardHole` faults with 700.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn table_ring_hardware_fault_isolation() {
+        const MODE_ENV: &str = "HLSE_TABLE_RING_FAULT_MODE";
+        const TEST_NAME: &str = "memory::pool::tables::tests::table_ring_hardware_fault_isolation";
+        if let Ok(mode) = std::env::var(MODE_ENV) {
+            let layout = layout();
+            let device = DeviceId(0);
+            let stream = Stream::new(device).unwrap();
+            let shape = StepDescShape {
+                max_rows: 2,
+                max_tokens: 4,
+            };
+            let tables =
+                PageTables::open_ring(&layout, (2, 3), shape, 2, (device, &stream), 64 << 10)
+                    .unwrap();
+            let ring = tables.ring.as_ref().unwrap();
+            let ro0 = ring.ro_lease(0).unwrap();
+            let err = match mode.as_str() {
+                "write_table_ro" => launch_write_u32(device, &stream, ro0.address(), 0xDEAD_BEEF)
+                    .expect_err("write to table_ro must fault"),
+                "write_step_desc_ro" => launch_write_u32(
+                    device,
+                    &stream,
+                    ro0.address() + ring.step_desc_offset as u64,
+                    0xDEAD_BEEF,
+                )
+                .expect_err("write to StepDesc table_ro must fault"),
+                "write_guard_before" => {
+                    launch_write_u32(device, &stream, ring.guard_before_address(1), 0x1234)
+                        .expect_err("write to leading GuardHole must fault")
+                }
+                "read_guard_after" => {
+                    let scratch = DeviceAllocation::linear(device, 64).unwrap();
+                    launch_read_u32(
+                        device,
+                        &stream,
+                        ring.guard_after_address(1),
+                        scratch.address(),
+                    )
+                    .expect_err("read from trailing GuardHole must fault")
+                }
+                other => panic!("unexpected mode {other}"),
+            };
+            assert_illegal_address(err, &mode);
+            return;
+        }
+
+        for mode in [
+            "write_table_ro",
+            "write_step_desc_ro",
+            "write_guard_before",
+            "read_guard_after",
+        ] {
+            run_in_child_process(TEST_NAME, MODE_ENV, mode);
+        }
     }
 
     #[test]

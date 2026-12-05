@@ -227,6 +227,7 @@ impl ModelRunner {
             segments,
             workspace_bytes,
             step,
+            queue_depth: self.queue_depth().unwrap_or(2),
         }
     }
 

@@ -58,9 +58,10 @@ pub(crate) mod host;
 pub(crate) mod host_pages;
 pub(crate) mod info;
 pub mod layout;
+pub(crate) mod per_page;
 pub mod segments;
 pub(crate) mod step;
-mod tables;
+pub(crate) mod tables;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -78,10 +79,15 @@ pub use self::blocks::Blocks;
 use self::host::HostTier;
 use self::host_pages::HostParts;
 pub use self::layout::{CacheLayout, Stored};
+pub use self::per_page::{KernelPageIndexCaps, PerPageStrategy, SCALE_REPLACE_FLAG, StepScales};
+use self::per_page::{PerPage, ScaleReducer};
 pub(crate) use self::segments::PlaneSegment;
 pub use self::step::StepCounts;
 use self::step::StepPages;
-use self::tables::PageTables;
+pub use self::tables::{
+    AppendedStepData, AppendedStepView, DEFAULT_QUEUE_DEPTH, PageTables, StepDescData,
+    StepDescShape, StepDescView,
+};
 use crate::batch::Batch;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
@@ -92,10 +98,6 @@ use crate::memory::tables::{BlockTables, Change};
 /// The bytes the trtllm-gen paged-attention kernel takes as its workspace: what
 /// [`KvCacheConfig::workspace_bytes`] is for a model that attends through it.
 pub(crate) const ATTENTION_WORKSPACE_BYTES: u64 = 512 << 20;
-
-/// The neutral FP8 scale, `1.0f32`, as the bits a 32-bit fill writes: what every scale of a page
-/// placed anew holds.
-const UNIT_SCALE: u32 = 1.0_f32.to_bits();
 
 /// A rank's arena as it is opened: the model's layout and the capacity the rank resolved for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,24 +119,43 @@ pub struct KvCacheConfig {
     pub workspace_bytes: u64,
     /// The step pages the rank keeps after the region's memory.
     pub step: StepCounts,
+    /// Scheduler pipeline depth sizing the hardware-RO [`tables::TableRing`] (`depth = max(1) + 1`,
+    /// defaulting to [`DEFAULT_QUEUE_DEPTH`] when zero).
+    pub queue_depth: usize,
 }
 
 impl KvCacheConfig {
+    /// Effective pipeline depth for [`tables::TableRing`] sizing.
+    fn effective_queue_depth(&self) -> usize {
+        if self.queue_depth == 0 {
+            DEFAULT_QUEUE_DEPTH
+        } else {
+            self.queue_depth
+        }
+    }
+
     /// The step pages of this config.
     fn step_pages(&self) -> StepPages {
         let region = u64::from(self.units) * self.unit_bytes;
         StepPages::new(&self.layout, self.step, region)
     }
 
-    /// The device bytes the arena holds beside the region's memory and its per-page state: the
-    /// step pages with theirs, the tables and the attention workspace. The region's per-page state
-    /// grows with its units, which the division counts per unit
-    /// ([`CacheLayout::per_page_bytes`]).
+    /// The exact device bytes the arena holds beside the region's memory and its per-page state:
+    /// the step pages with theirs, the [`tables::TableRing`] mapped bytes, and the attention
+    /// workspace. The region's per-page state grows with its units, which the division counts per
+    /// unit ([`CacheLayout::per_page_bytes`]).
     pub(crate) fn fixed_bytes(&self) -> u64 {
         let step = self.step_pages().bytes();
 
         step + self.layout.per_page_bytes(step)
-            + PageTables::bytes(&self.layout, self.slots, self.width)
+            + PageTables::ring_bytes(
+                &self.layout,
+                self.slots,
+                self.width,
+                StepDescShape::default(),
+                self.effective_queue_depth(),
+                layout::MAX_ALIGN,
+            )
             + self.workspace_bytes
     }
 
@@ -223,19 +244,6 @@ impl ShapePages {
     }
 }
 
-/// One appended class's per-page state on the device.
-struct PerPage {
-    class: u8,
-    /// `[indices]` U8 written flags.
-    written: Option<Arc<Storage>>,
-    /// `[indices]` F32 of each part stored in E4M3, in the parts' order.
-    scales: Vec<Option<Arc<Storage>>>,
-    /// Page indices at the class's alignment the view holds.
-    indices: usize,
-    /// The alignment a page index counts in.
-    align: u64,
-}
-
 /// The arena of one rank: its storage, tables, per-page state, workspace and host tier.
 pub struct KvCacheMemory {
     config: KvCacheConfig,
@@ -243,6 +251,9 @@ pub struct KvCacheMemory {
     step: StepPages,
     tables: PageTables,
     per_page: Vec<PerPage>,
+    /// Loaded `reduce_scales_f32` micro-kernel when any appended class uses
+    /// [`PerPageStrategy::Compact`] with E4M3 scales.
+    scale_reducer: Option<ScaleReducer>,
     /// The attention workspace on the device; `None` for an arena that holds no device or no
     /// appended class.
     workspace: Option<Arc<Storage>>,
@@ -299,7 +310,7 @@ impl KvCacheMemory {
         let step = config.step_pages();
         let arena = Arena::meta(config.units, config.unit_bytes, step.bytes())?;
         let tables = PageTables::meta(&config.layout, config.slots, config.width)?;
-        let per_page = per_page(&config.layout, arena.bytes(), None)?;
+        let per_page = per_page_states(&config.layout, arena.bytes(), None)?;
 
         Ok(Self {
             config,
@@ -307,6 +318,7 @@ impl KvCacheMemory {
             step,
             tables,
             per_page,
+            scale_reducer: None,
             workspace: None,
             regions: None,
             placement: None,
@@ -345,13 +357,23 @@ impl KvCacheMemory {
             owner,
             stream,
         )?;
-        let tables = PageTables::open(
+        let tables = PageTables::open_ring(
             &config.layout,
             (config.slots, config.width),
+            StepDescShape::default(),
+            config.effective_queue_depth(),
             (device, stream),
             tables::STAGING_BYTES,
         )?;
-        let per_page = per_page(&config.layout, arena.bytes(), Some((device, stream)))?;
+        let per_page = per_page_states(&config.layout, arena.bytes(), Some((device, stream)))?;
+        let scale_reducer = if per_page
+            .iter()
+            .any(|state| state.is_compact() && state.has_scaled_parts())
+        {
+            Some(ScaleReducer::new(device)?)
+        } else {
+            None
+        };
         // An arena of no appended class is lent to no attention, so it holds no workspace.
         let workspace = match config.workspace_bytes {
             0 => None,
@@ -366,6 +388,7 @@ impl KvCacheMemory {
             step,
             tables,
             per_page,
+            scale_reducer,
             workspace,
             regions: None,
             placement: None,
@@ -414,36 +437,72 @@ impl KvCacheMemory {
             .ok_or_else(|| Error::Invalid(format!("class {class} is no appended class")))
     }
 
-    /// The written flags and scales of appended class `class` as a forward is lent them.
-    fn per_page_tensors(&self, class: u8) -> Result<(Tensor, Vec<Option<Tensor>>)> {
+    /// The written flags, scales, and compact read-only flag of appended class `class` as a
+    /// forward is lent them.
+    fn per_page_tensors(&self, class: u8) -> Result<(Tensor, Vec<Option<Tensor>>, bool)> {
         let per_page = self.per_page(class)?;
-        let tensor = |storage: &Option<Arc<Storage>>, dtype| -> Result<Tensor> {
-            let shape = [per_page.indices];
-            match storage {
-                // SAFETY: the arena owns the storage for as long as it lives; only `apply` and the
-                // kernels the runner launches write it, in stream order.
-                Some(storage) => unsafe { storage.external(0, shape.as_slice(), dtype) },
-                None => Ok(ops::meta_at(0, shape.as_slice(), dtype)?),
-            }
-        };
+        let (written, scales) = per_page.tensors()?;
+        Ok((written, scales, per_page.is_compact()))
+    }
 
-        let written = tensor(&per_page.written, DType::U8)?;
-        let (_, appended) = self
-            .config
-            .layout
-            .appended()
-            .find(|(held, _)| *held == class)
-            .ok_or_else(|| Error::Invalid(format!("class {class} is no appended class")))?;
-        let scales = appended
-            .parts
+    /// The rank's hardware write-protected [`PageTables`] (`TableRing` + merged `StepDesc`).
+    pub fn tables(&self) -> &PageTables {
+        &self.tables
+    }
+
+    /// Mutable access to the rank's [`PageTables`] for ring slot rotation, `StepDesc` staging,
+    /// and `Behind` read-lease tracking.
+    pub fn tables_mut(&mut self) -> &mut PageTables {
+        &mut self.tables
+    }
+
+    /// The internally auto-selected per-page metadata strategy for appended class `class`.
+    pub fn per_page_strategy(&self, class: u8) -> Result<PerPageStrategy> {
+        Ok(self.per_page(class)?.strategy())
+    }
+
+    /// Exact mapped physical GPU bytes across all appended classes' per-page metadata.
+    pub fn per_page_mapped_bytes(&self) -> usize {
+        self.per_page.iter().map(PerPage::mapped_bytes).sum()
+    }
+
+    /// Marks `[first, first + count)` written (`1u8`) in appended class `class`'s per-page state
+    /// through the base-private `WriteLease` (used at publish in `HighVirtualAligned` immutable
+    /// segments and in `Compact` mode).
+    pub fn mark_pages_written(
+        &self,
+        class: u8,
+        first: usize,
+        count: usize,
+        stream: &Stream,
+    ) -> Result<Issued> {
+        self.per_page(class)?.mark_written(first, count, stream)
+    }
+
+    /// Reduces compact per-step E4M3 scales into global `pool_scales` (`table_rw`) via
+    /// `reduce_scales_f32` (`pdl = false`).
+    pub fn reduce_step_scales(
+        &mut self,
+        class: u8,
+        part: usize,
+        step_indices: &Lease,
+        step_scales: &Lease,
+        count: u32,
+        stream: &Stream,
+    ) -> Result<Issued> {
+        let device = self.arena.device_id().ok_or(Error::State(
+            "meta arena holds no device for compact scale reduction",
+        ))?;
+        let reducer = match &self.scale_reducer {
+            Some(reducer) => reducer,
+            None => self.scale_reducer.insert(ScaleReducer::new(device)?),
+        };
+        let per_page = self
+            .per_page
             .iter()
-            .zip(&per_page.scales)
-            .map(|(part, storage)| match part.scaled() {
-                true => tensor(storage, DType::F32).map(Some),
-                false => Ok(None),
-            })
-            .collect::<Result<_>>()?;
-        Ok((written, scales))
+            .find(|state| state.class == class)
+            .ok_or_else(|| Error::Invalid(format!("class {class} is no appended class")))?;
+        per_page.reduce_compact_scales(part, reducer, step_indices, step_scales, count, stream)
     }
 
     /// Appended class `class` as a forward is lent it ([`Blocks`]): its page tables
@@ -825,14 +884,7 @@ impl KvCacheMemory {
             // stream reads it. The fills return their leases behind one point.
             for (class, first, count) in index_runs(resets) {
                 let per_page = self.per_page(class)?;
-                if let Some(written) = &per_page.written {
-                    let flags = written.lease().slice(first as u64, count as u64)?;
-                    filled.join(platform::fill_u8(&flags, 0, stream)?)?;
-                }
-                for scales in per_page.scales.iter().flatten() {
-                    let scales = scales.lease().slice(4 * first as u64, 4 * count as u64)?;
-                    filled.join(platform::fill_u32(&scales, UNIT_SCALE, stream)?)?;
-                }
+                filled.join(per_page.reset_run(first, count, stream)?)?;
             }
         }
         if trace_issues {
@@ -912,15 +964,7 @@ impl KvCacheMemory {
         // the batches that read them after run on the same stream.
         let mut filled = platform::fill_u8(&self.arena.range(0, bytes)?, 0, stream)?;
         for per_page in &self.per_page {
-            let indices = per_page.indices as u64;
-            if let Some(written) = &per_page.written {
-                let flags = written.lease().slice(0, indices)?;
-                filled.join(platform::fill_u8(&flags, 0, stream)?)?;
-            }
-            for scales in per_page.scales.iter().flatten() {
-                let scales = scales.lease().slice(0, 4 * indices)?;
-                filled.join(platform::fill_u32(&scales, UNIT_SCALE, stream)?)?;
-            }
+            filled.join(per_page.reset_all(stream)?)?;
         }
         drop(filled);
         Ok(())
@@ -999,14 +1043,7 @@ impl KvCacheMemory {
                     let offset = appended.layer_offset(layer);
                     let source = (from.offset + offset) / appended.align;
                     let target = (to.offset + offset) / appended.align;
-                    if let Some(written) = &per_page.written {
-                        let flags = written.lease();
-                        batch.push(flags.slice(target, 1)?, flags.slice(source, 1)?)?;
-                    }
-                    for scales in per_page.scales.iter().flatten() {
-                        let scales = scales.lease();
-                        batch.push(scales.slice(4 * target, 4)?, scales.slice(4 * source, 4)?)?;
-                    }
+                    per_page.push_move(&mut batch, target, source)?;
                 }
             }
         }
@@ -1494,6 +1531,7 @@ pub fn meta_arena(
         segments: None,
         workspace_bytes: 1 << 10,
         step,
+        queue_depth: DEFAULT_QUEUE_DEPTH,
     })
 }
 
@@ -1531,48 +1569,27 @@ fn index_runs(mut resets: Vec<(u8, usize)>) -> Vec<(u8, usize, usize)> {
     runs
 }
 
-/// The per-page state of `layout`'s appended classes over a view of `bytes`, on `device`, reset
-/// on its stream (flags zero, scales one), or none for an arena of no device.
-fn per_page(
+/// The per-page state of `layout`'s appended classes over a single mutable view of `bytes`, on
+/// `device`, reset on its stream (flags zero, scales one), or meta tensors for an arena of no
+/// device.
+fn per_page_states(
     layout: &CacheLayout,
     bytes: u64,
     device: Option<(DeviceId, &Stream)>,
 ) -> Result<Vec<PerPage>> {
+    let caps = KernelPageIndexCaps::builtin_default();
     layout
         .appended()
         .map(|(class, appended)| {
-            let indices = (bytes / appended.align) as usize;
-            let take = |unit: usize, fill: u32| -> Result<Option<Arc<Storage>>> {
-                let Some((device, stream)) = device else {
-                    return Ok(None);
-                };
-                let storage = Storage::linear(device, (indices * unit).max(unit))?;
-                // The fill spans the storage's `indices` entries; the caller drains the stream
-                // before a reader addresses it, and the fill holds the storage until then.
-                let entries = storage.lease().slice(0, (indices * unit) as u64)?;
-                drop(match unit {
-                    1 => platform::fill_u8(&entries, fill as u8, stream)?,
-                    _ => platform::fill_u32(&entries, fill, stream)?,
-                });
-                Ok(Some(storage))
-            };
-
-            let written = take(1, 0)?;
-            let scales = appended
-                .parts
-                .iter()
-                .map(|part| match part.scaled() {
-                    true => take(4, UNIT_SCALE),
-                    false => Ok(None),
-                })
-                .collect::<Result<_>>()?;
-            Ok(PerPage {
+            let mut_pages = (bytes / appended.align) as usize;
+            PerPage::new(
                 class,
-                written,
-                scales,
-                indices,
-                align: appended.align,
-            })
+                appended,
+                layout.positions,
+                (0, mut_pages),
+                caps,
+                device,
+            )
         })
         .collect()
 }
@@ -1697,5 +1714,104 @@ mod tests {
 
         cache.apply(&[change(1, 0)], None).unwrap();
         assert_eq!(cache.tables.live(1, 0).unwrap(), Some(0));
+    }
+
+    /// End-to-end GPU test of `KvCacheMemory::open` backed by `TableRing` (`DualMapping`) and
+    /// auto-selected `PerPage`: verifies exact mapped bytes, `apply` flag resets, `move_pages`
+    /// metadata copy, `reset_arena`, and multi-slot `TableRing` rotation.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn kv_cache_memory_open_runs_table_ring_and_per_page_end_to_end_on_gpu() {
+        let device = platform::DeviceId(0);
+        let stream = platform::Stream::new(device).unwrap();
+        let g = platform::DualMapping::granularity(device).unwrap();
+
+        let field = |name: &str| StateField {
+            name: name.to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 256],
+        };
+        let keys =
+            ContextLayout::appended_planes("kv", (0, 0), 2, vec![field("keys"), field("values")]);
+        let layout =
+            std::sync::Arc::new(super::CacheLayout::new(&[keys], 64, DType::BF16).unwrap());
+        let config = super::KvCacheConfig {
+            layout: std::sync::Arc::clone(&layout),
+            units: 4,
+            unit_bytes: g as u64,
+            slots: 2,
+            width: 4,
+            segments: None,
+            workspace_bytes: 1 << 20,
+            step: StepCounts::default(),
+            queue_depth: 2,
+        };
+        let mut cache = KvCacheMemory::open(
+            config,
+            (device, &[], 1),
+            &crate::memory::exclusive::LocalStorage,
+            &stream,
+        )
+        .unwrap();
+
+        assert_eq!(cache.tables().ring_depth(), 3);
+        assert_eq!(cache.tables().mapped_bytes(), 3 * g);
+        assert_eq!(cache.per_page_mapped_bytes(), g);
+        assert!(matches!(
+            cache.per_page_strategy(0).unwrap(),
+            super::PerPageStrategy::HighVirtualAligned {
+                immut_pages: 0,
+                mutable_index_base: 0,
+                ..
+            }
+        ));
+
+        let blocks = cache.blocks(0).unwrap();
+        assert!(!blocks.written_read_only);
+        let (_, written, _) = blocks.field(0, "values").unwrap();
+        let w_op = ops::operand(&written).unwrap();
+        let w_lease = w_op.lease().unwrap();
+
+        // Mark pages 0..8 written, then apply a placement at page 1 (2 layers -> pages 1 and 2).
+        drop(cache.mark_pages_written(0, 0, 8, &stream).unwrap());
+        let appended = layout.appended().next().unwrap().1;
+        let block = |first: u64| Page {
+            arena: 0,
+            offset: first * appended.align,
+            bytes: appended.block_bytes(),
+        };
+        let placed = Change {
+            slot: 1,
+            class: 0,
+            position: 0,
+            pages: Some(vec![block(1)]),
+            reset: true,
+            writable: true,
+        };
+        cache.apply(&[placed], Some(&stream)).unwrap();
+        stream.synchronize().unwrap();
+
+        let mut flags = [0_u8; 8];
+        platform::copy_to_host(&mut flags, &w_lease.slice(0, 8).unwrap(), &stream).unwrap();
+        assert_eq!(flags, [1, 0, 0, 1, 1, 1, 1, 1]);
+
+        // Move block from page 4 (flags [1, 1]) to page 1 (flags [0, 0]): metadata follows move.
+        cache
+            .move_pages(&[(block(4), block(1))], Some(&stream))
+            .unwrap()
+            .unwrap()
+            .wait()
+            .unwrap();
+        platform::copy_to_host(&mut flags, &w_lease.slice(0, 8).unwrap(), &stream).unwrap();
+        assert_eq!(flags, [1, 1, 1, 1, 1, 1, 1, 1]);
+
+        // Rotate TableRing with a Behind read lease and reset_arena.
+        cache.tables_mut().record_read(0, &stream).unwrap();
+        let next = cache.tables_mut().advance_slot(&[], &stream).unwrap();
+        assert_eq!(next, 1);
+        cache.reset_arena(&stream).unwrap();
+        stream.synchronize().unwrap();
+        platform::copy_to_host(&mut flags, &w_lease.slice(0, 8).unwrap(), &stream).unwrap();
+        assert_eq!(flags, [0_u8; 8]);
     }
 }
