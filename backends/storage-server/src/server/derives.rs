@@ -153,7 +153,8 @@ impl Server {
             return Err(invalid(&format!("{what}: a tensor is derived twice")));
         }
         let mut sources: Vec<BTreeSet<TensorId>> = vec![BTreeSet::new(); tensors.len()];
-        let mut written = vec![false; tensors.len()];
+        let mut derive_spans: Vec<hlse_core::transfer_plan::TargetWrite> =
+            Vec::with_capacity(spans.len());
         for span in spans {
             let target = match &span.destination {
                 Region::Tensor { key, at: Some(at) } => regions.get(&(*key, *at)).copied(),
@@ -164,7 +165,15 @@ impl Server {
                     "{what}: a span writes one of the derived tensors"
                 )));
             };
-            written[target] = true;
+            derive_spans.push(hlse_core::transfer_plan::TargetWrite {
+                space: target as u32,
+                region: hlse_core::transfer_plan::Strided {
+                    offset: span.destination_offset,
+                    length: span.bytes,
+                    rows: span.rows,
+                    pitch: span.destination_pitch,
+                },
+            });
             match &span.source {
                 Region::Tensor { key, at: Some(at) } => {
                     sources[target].insert((*key, self.names.location_id(*at)?));
@@ -178,10 +187,17 @@ impl Server {
                 }
             }
         }
-        if let Some(unwritten) = written.iter().position(|written| !written) {
+        // Gate every derivation through the Verus-verified transfer plan checker before admitting
+        // any storage in the ledger: proves valid rounds, non-overflowing 2D strided bounds within
+        // each derived tensor, full target coverage, and pairwise byte-disjoint target writes.
+        let target_bytes: Vec<u64> = tensors.iter().map(|(_, tensor)| tensor.bytes).collect();
+        let mut order: Vec<usize> = (0..derive_spans.len()).collect();
+        order.sort_unstable_by_key(|&i| (derive_spans[i].space, derive_spans[i].region.offset));
+        if let Err(err) =
+            hlse_core::transfer_plan::check_derive(&target_bytes, &derive_spans, &rounds.0, &order)
+        {
             return Err(invalid(&format!(
-                "{what}: no span writes {}",
-                tensors[unwritten].1.name
+                "{what}: transfer plan verification failed ({err:?})"
             )));
         }
 

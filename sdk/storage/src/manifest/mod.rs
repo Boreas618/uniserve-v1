@@ -636,6 +636,12 @@ impl Manifest {
         compute::compute(request)
     }
 
+    /// Verifies this manifest against `request` using the Verus-verified transfer plan checker
+    /// (`hlse_core::transfer_plan::check_plan`).
+    pub fn verify(&self, request: &Request) -> Result<()> {
+        compute::verify(request, self)
+    }
+
     /// What placing each rank of `request`'s target on each of its GPUs costs, whatever GPUs the
     /// target's ranks name: what [`place`] chooses a placement from.
     ///

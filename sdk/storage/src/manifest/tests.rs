@@ -3149,3 +3149,67 @@ fn spans_between_gpus_carry_permutation_rounds() {
         assert_eq!(targets.len(), pairs.len(), "round {round}: {pairs:?}");
     }
 }
+
+#[test]
+fn verified_plan_checker_rejects_corrupted_manifests() {
+    let (rows, columns) = (64, 16);
+    let by_rows = |rank: u64| {
+        vec![storage(vec![field(
+            "up",
+            0,
+            &[rows, columns],
+            vec![part(rank * rows / 2, rows / 2), whole(columns)],
+            vec![1, 1],
+        )])]
+    };
+    let by_columns = |rank: u64| {
+        vec![storage(vec![field(
+            "up",
+            0,
+            &[rows, columns],
+            vec![whole(rows), part(rank * columns / 2, columns / 2)],
+            vec![1, 1],
+        )])]
+    };
+    let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
+        pools: Vec::new(),
+        rows: Vec::new(),
+        source: epoch(
+            (0..2)
+                .map(|rank| (Some(gpu(rank)), by_rows(rank as u64)))
+                .collect(),
+        ),
+        target: epoch(
+            (0..2)
+                .map(|rank| (Some(gpu(rank)), by_columns(rank as u64)))
+                .collect(),
+        ),
+        gpus: (0..2).map(gpu).collect(),
+        links: links(2),
+    };
+    let manifest = Manifest::compute(&request).unwrap();
+    manifest.verify(&request).unwrap();
+
+    // Duplicate target GPU assignment is rejected.
+    let mut dup_gpu = manifest.clone();
+    dup_gpu.gpus[1] = dup_gpu.gpus[0];
+    assert!(dup_gpu.verify(&request).is_err());
+
+    // Target out-of-bounds offset is rejected.
+    let mut oob = manifest.clone();
+    oob.copies[0].target.offset += 1 << 20;
+    assert!(oob.verify(&request).is_err());
+
+    // Duplicate/overlapping target write is rejected.
+    let mut overlap = manifest.clone();
+    let extra = overlap.copies[0];
+    overlap.copies.push(extra);
+    assert!(overlap.verify(&request).is_err());
+
+    // Non-monotonic rounds are rejected.
+    let mut bad_rounds = manifest.clone();
+    bad_rounds.rounds = crate::transfer::Rounds(vec![1, 1]);
+    assert!(bad_rounds.verify(&request).is_err());
+}
