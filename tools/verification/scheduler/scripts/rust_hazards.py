@@ -72,7 +72,11 @@ ENGINE_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
     (
         "ViewUnheld",
         "backends/engine/src/scheduler/serving/mod.rs",
-        "if entry.moving || entry.pins > 0 || self.yielding.contains(&id) {",
+        "if entry.moving\n"
+        "            || entry.pins > 0\n"
+        "            || !entry.missing.is_empty()\n"
+        "            || self.yielding.contains(&id)\n"
+        "        {",
     ),
     (
         "ViewUnheld_room",
@@ -92,7 +96,12 @@ ENGINE_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
     (
         "TrustView",
         "backends/engine/src/scheduler/serving/blocks.rs",
-        "let Some(entry) = self.cache.get_mut(&id).filter(|entry| !entry.missed) else {",
+        "entry.missing.push((\n"
+        "            class,\n"
+        "            at.saturating_add(held),\n"
+        "            at.saturating_add(named),\n"
+        "            vanished,\n"
+        "        ));",
     ),
     (
         "StoreLoop_skipped",
