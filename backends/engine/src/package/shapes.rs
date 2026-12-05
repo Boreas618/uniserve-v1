@@ -145,7 +145,6 @@ pub(super) struct ProbedShapes {
     pub(super) history: Option<TokenHistory>,
     pub(super) routed: Option<ExpertShape>,
     pub(super) routed_blocks: BTreeMap<String, u32>,
-    pub(super) model_from_deployment: bool,
 }
 
 fn shape_cache() -> &'static StageCache<ShapeCacheKey, ProbedShapes> {
@@ -200,7 +199,6 @@ fn probe_shapes(
     } else {
         forward_one_token(&mut shapes, &shape_host, architecture, mesh)?
     };
-    let model_from_deployment = shapes.resolves_in_deployment(MODEL, architecture);
     // Release the meta-device `Store` and its linear memory before instantiating the CUDA rank
     // `Store` and reading checkpoint weights.
     drop(shapes);
@@ -246,7 +244,6 @@ fn probe_shapes(
         history,
         routed,
         routed_blocks,
-        model_from_deployment,
     })
 }
 

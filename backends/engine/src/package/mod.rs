@@ -469,19 +469,22 @@ fn serves_architecture(
     module: Option<&Module>,
     architecture: &str,
 ) -> nn::Result<bool> {
-    let registers = |module: &Module| -> nn::Result<bool> {
-        Ok(module
-            .registrations(Budget::MODEL)
-            .map_err(refused)?
-            .resolve(MODEL, architecture)
-            .is_some())
-    };
     if let Some(module) = module
-        && registers(module)?
+        && registers(module, architecture)?
     {
         return Ok(true);
     }
-    registers(builtins)
+    registers(builtins, architecture)
+}
+
+/// Whether `module`'s `main` registers a model for `architecture`; its registrations are read
+/// once a module and kept.
+fn registers(module: &Module, architecture: &str) -> nn::Result<bool> {
+    Ok(module
+        .registrations(Budget::MODEL)
+        .map_err(refused)?
+        .resolve(MODEL, architecture)
+        .is_some())
 }
 
 /// The blocks the model the deployment's `module` or the built-in packages' module `builtins`
@@ -530,7 +533,7 @@ pub(crate) fn serves(
 
 /// Where a model loads from and onto: its checkpoint, the mesh of its ranks, each block's mesh
 /// with the weights no block reads, and the order of its experts.
-type Placement<'a> = (
+pub(crate) type Placement<'a> = (
     &'a Arc<nn::Checkpoint>,
     DeviceMesh,
     (&'a BTreeMap<String, DeviceMesh>, &'a [String]),
@@ -582,11 +585,6 @@ pub(crate) fn load_with_format(
     load_format: &str,
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
 ) -> nn::Result<Arc<crate::package::PackageModel>> {
-    if !serves_architecture(builtins, module, architecture)? {
-        return Err(refused(format!(
-            "no model is registered for {architecture}"
-        )));
-    }
     let placed_in_blocks = !blocks.is_empty();
     let ProbedShapes {
         width,
@@ -596,7 +594,6 @@ pub(crate) fn load_with_format(
         history,
         routed,
         routed_blocks,
-        model_from_deployment,
     } = shapes::cached_probe(
         builtins,
         module,
@@ -610,10 +607,147 @@ pub(crate) fn load_with_format(
         drafts,
         acceptance,
     )?;
+    let Opened {
+        registry,
+        tensor_host,
+        model,
+        kernels,
+        served,
+        bracketed,
+        files,
+        open_keys,
+    } = open_with_format(
+        (builtins, module),
+        architecture,
+        (checkpoint, mesh, (blocks, unread), order),
+        loader,
+        bracketed,
+        load_format,
+        (drafts, acceptance),
+    )?;
+    #[derive(Debug)]
+    enum BackingKind {
+        Pages,
+        State,
+        Content,
+        Rows,
+    }
+    let contexts: Vec<(&str, BackingKind)> = backings
+        .iter()
+        .map(|layout| {
+            let kind = if layout.decl.by_content {
+                BackingKind::Content
+            } else if layout.is_paged() {
+                BackingKind::Pages
+            } else if !layout.fields.is_empty() {
+                BackingKind::State
+            } else {
+                BackingKind::Rows
+            };
+            (layout.name.as_str(), kind)
+        })
+        .collect();
+    let message = if module.is_some() {
+        "the deployment's model package serves the checkpoint's architecture"
+    } else {
+        "the model package serves the checkpoint's architecture"
+    };
+    tracing::info!(
+        %architecture,
+        ?mesh,
+        %load_format,
+        ?contexts,
+        "{message}"
+    );
+
+    if !placed_in_blocks && context::pages(&backings).is_none() {
+        return Err(refused(
+            "it declares no context of every layer's keys and values",
+        ));
+    }
+
+    Ok(Arc::new(PackageModel {
+        instance: Arc::new(Loaded::new(registry, tensor_host, model)),
+        kernels,
+        builtins: builtins.clone(),
+        module: served,
+        deployment: module.cloned(),
+        bracketed,
+        files,
+        architecture: architecture.to_owned(),
+        mesh,
+        order: order.clone(),
+        routed: routed.map(|routed| ExpertShape {
+            // An expert's whole width: the rank holds its block of it under the mesh.
+            intermediate: routed.intermediate * mesh.expert_tensor().parts,
+            ..routed
+        }),
+        routed_blocks,
+        hidden: width as u32,
+        vocabulary: vocabulary as u32,
+        dtype,
+        history,
+        acceptance: acceptance.clone(),
+        backings,
+        open_keys,
+    }))
+}
+
+/// A model opened at the rank's place by its `Model::open` over a weight loader, before the
+/// base lays out the contexts it declares: what [`load_with_format`] builds a
+/// [`PackageModel`] of, and all a plan of the rank's weight loads needs of it.
+pub(crate) struct Opened {
+    /// The registry whose instance of the model holds it.
+    registry: Registry,
+    /// The host the model's open borrowed its checkpoint and tensors of.
+    tensor_host: Arc<Mutex<TensorHost>>,
+    /// The model's handle in `registry`.
+    model: u64,
+    /// The kernels the base's calls on the model's behalf resolve in.
+    kernels: Arc<dispatch::Kernels>,
+    /// The deployment module the model's instance runs, in its probed copy where the probes
+    /// attach to it.
+    served: Option<Module>,
+    /// The module functions the probes attach to; empty without a served deployment module.
+    bracketed: Vec<String>,
+    /// The checkpoint's files as the model reads them.
+    files: Files,
+    /// The kernels `open` launched on a meta device, which the rank compiles ahead of its load.
+    open_keys: crate::modules::kernels::Keys,
+}
+
+/// The model of [`load_with_format`]'s arguments, opened over `loader` without the probe of its
+/// shapes: every weight `loader` is asked for is one the load asks for, in the load's order,
+/// since the shape probe reads no weight through it. A meta loader thereby states the rank's
+/// weights at the cost of one open.
+///
+/// # Errors
+///
+/// No model registered for the architecture, or a module whose `main` or the model's `open`
+/// fails.
+pub(crate) fn open_with_format(
+    (builtins, module): (&Module, Option<&Module>),
+    architecture: &str,
+    (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
+    loader: &WeightLoader<'_>,
+    bracketed: &[String],
+    load_format: &str,
+    (drafts, acceptance): (u32, &hlse::progress::Acceptance),
+) -> nn::Result<Opened> {
+    if !serves_architecture(builtins, module, architecture)? {
+        return Err(refused(format!(
+            "no model is registered for {architecture}"
+        )));
+    }
 
     // A model of the deployment module serves in its probed copy when probes attach to its
     // functions; a deployment module that only overrides kernels still loads so cross-instance
-    // `Kernel` calls reach it.
+    // `Kernel` calls reach it. The deployment's registration resolves over the built-ins', so
+    // the model is the deployment's exactly when its module registers the architecture.
+    let model_from_deployment = match module {
+        Some(module) => registers(module, architecture)?,
+        None => false,
+    };
     let served = match (model_from_deployment, module) {
         (true, Some(module)) if !bracketed.is_empty() => {
             Some(module.probed(bracketed).map_err(refused)?)
@@ -688,72 +822,16 @@ pub(crate) fn load_with_format(
 
     finalized.map_err(refused)?;
     let model = model.map_err(refused)?;
-    #[derive(Debug)]
-    enum BackingKind {
-        Pages,
-        State,
-        Content,
-        Rows,
-    }
-    let contexts: Vec<(&str, BackingKind)> = backings
-        .iter()
-        .map(|layout| {
-            let kind = if layout.decl.by_content {
-                BackingKind::Content
-            } else if layout.is_paged() {
-                BackingKind::Pages
-            } else if !layout.fields.is_empty() {
-                BackingKind::State
-            } else {
-                BackingKind::Rows
-            };
-            (layout.name.as_str(), kind)
-        })
-        .collect();
-    let message = if module.is_some() {
-        "the deployment's model package serves the checkpoint's architecture"
-    } else {
-        "the model package serves the checkpoint's architecture"
-    };
-    tracing::info!(
-        %architecture,
-        ?mesh,
-        %load_format,
-        ?contexts,
-        "{message}"
-    );
-
-    if !placed_in_blocks && context::pages(&backings).is_none() {
-        return Err(refused(
-            "it declares no context of every layer's keys and values",
-        ));
-    }
-
-    Ok(Arc::new(PackageModel {
-        instance: Arc::new(Loaded::new(registry, tensor_host, model)),
+    Ok(Opened {
+        registry,
+        tensor_host,
+        model,
         kernels,
-        builtins: builtins.clone(),
-        module: served,
-        deployment: module.cloned(),
+        served,
         bracketed,
         files,
-        architecture: architecture.to_owned(),
-        mesh,
-        order: order.clone(),
-        routed: routed.map(|routed| ExpertShape {
-            // An expert's whole width: the rank holds its block of it under the mesh.
-            intermediate: routed.intermediate * mesh.expert_tensor().parts,
-            ..routed
-        }),
-        routed_blocks,
-        hidden: width as u32,
-        vocabulary: vocabulary as u32,
-        dtype,
-        history,
-        acceptance: acceptance.clone(),
-        backings,
         open_keys,
-    }))
+    })
 }
 
 /// The rank's place in the mesh a model package is opened at (`Model::open`), from the rank's

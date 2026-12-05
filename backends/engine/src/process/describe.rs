@@ -215,7 +215,7 @@ fn plan(describing: &Describing) -> Result<(Plan, Phases)> {
 fn rank_storages(runner: &ModelRunner) -> Result<Vec<Storage>> {
     let planned = MetaWeights::new();
     runner
-        .load_text(&planned, &runner.experts())
+        .open_text(&planned, &runner.experts())
         .with_context(|| format!("opening rank {}'s model on the meta device", runner.rank()))?;
     let mut seen = BTreeSet::new();
     let mut storages = Vec::new();
@@ -359,5 +359,27 @@ mod tests {
             assert_eq!(description.local, [[0, 0], [0, 0]]);
             assert_eq!(description.seconds, [[0.0, 0.0], [0.0, 0.0]]);
         }
+    }
+
+    /// A description plans a rank's weights by the model's open alone: the open asks for every
+    /// weight the rank's load asks for, in the load's order, with the same bytes and the same
+    /// writability, so the storages a placement is costed over are those the update loads. No
+    /// GPU is touched.
+    #[test]
+    fn a_ranks_open_asks_for_the_weights_its_load_asks_for() {
+        let runner = ModelRunner::of(&launch(), None)
+            .and_then(|base| base.ranks())
+            .unwrap()
+            .remove(0);
+        let experts = runner.experts();
+
+        let loaded = MetaWeights::new();
+        runner.load_text(&loaded, &experts).unwrap();
+        let opened = MetaWeights::new();
+        runner.open_text(&opened, &experts).unwrap();
+
+        let loads = loaded.into_loads();
+        assert!(!loads.is_empty());
+        assert_eq!(opened.into_loads(), loads);
     }
 }
