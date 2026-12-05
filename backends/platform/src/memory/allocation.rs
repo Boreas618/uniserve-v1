@@ -489,9 +489,10 @@ impl Drop for HostRegistration {
 ///
 /// The mapping holds its own references to the physical storage, so it stays
 /// valid after the exporter or the aliased allocations release theirs.
-/// Every lease of the mapping shares its owner, so it drops only once no lease
-/// is held: the region permission map then grants its unmap, and the unmap,
-/// address free and release are queued to the reclaimer.
+/// Every lease of the mapping shares its owner, so it drops or releases only once no lease
+/// is held: the region permission map then grants its unmap. Dropping queues unmap, address
+/// free and release to the reclaimer; [`Self::release`] does them at once. Either way the
+/// owner guarantees that no device work still reads or writes the mapping.
 pub struct PeerMapping {
     device: DeviceId,
     address: u64,
@@ -504,6 +505,19 @@ pub struct PeerMapping {
 }
 
 impl PeerMapping {
+    /// Unmaps the mapping and releases this process's references to its physical storage on
+    /// the calling thread, rather than through the reclaimer: once this returns, the storage
+    /// leaves its GPU as soon as no other process maps it and its retainer released it. The
+    /// owner guarantees, as for a drop, that no queued or replayable device work still reads
+    /// or writes the mapping.
+    ///
+    /// # Errors
+    ///
+    /// The driver's first refusal; every step runs whatever an earlier one reported.
+    pub fn release(self) -> Result<()> {
+        self.range.release()
+    }
+
     /// Maps one exported allocation of `bytes` (the exporter's allocation
     /// size, a multiple of the granularity) with read-write access for
     /// `device`.
