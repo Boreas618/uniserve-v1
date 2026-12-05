@@ -849,6 +849,9 @@ impl<'c, 'r> Draft<'c, 'r> {
             self.context.request.task_ns as f64 / 1e9 + transfer
         };
         let copies = self.copies()?;
+        let scheduling = Instant::now();
+        let schedule = self.schedule(copies);
+        let rounds_seconds = scheduling.elapsed().as_secs_f64();
         let stagings = std::mem::take(&mut self.stagings);
         Ok(Manifest {
             request: [0; 32],
@@ -856,7 +859,8 @@ impl<'c, 'r> Draft<'c, 'r> {
             mappings: self.mappings,
             stagings,
             encodes: self.encodes.into_values().collect(),
-            copies,
+            copies: schedule.copies,
+            rounds: crate::transfer::Rounds(schedule.starts),
             decodes: self.decodes.into_values().collect(),
             fills: merge_fills(self.fills),
             missing: self.missing,
@@ -864,10 +868,63 @@ impl<'c, 'r> Draft<'c, 'r> {
             makespan,
             planning: Planning {
                 sources_seconds,
+                rounds_seconds,
                 ..Planning::default()
             },
             digest: [0; 32],
         })
+    }
+
+    /// `copies` in permutation rounds ([`super::rounds`]): a copy between two GPUs is the pair of
+    /// the GPU its source bytes lie on and its target rank's GPU, at the least of the pair's
+    /// link bandwidth, the source's egress and the target's ingress.
+    fn schedule(&self, copies: Vec<Copy>) -> super::rounds::Schedule {
+        let request = self.context.request;
+        let source_end = |endpoint: &Endpoint| -> Option<LinkEnd> {
+            let rank = request.source.ranks.get(endpoint.rank as usize)?;
+            match endpoint.space {
+                Space::Staging { .. } => rank.gpu.map(|gpu| LinkEnd::Device { gpu }),
+                Space::Storage { storage } => {
+                    let chunks = &rank.storages.get(storage as usize)?.chunks;
+                    let index = chunks
+                        .partition_point(|chunk| chunk.offset + chunk.length <= endpoint.offset);
+                    chunks.get(index)?.binding.end(rank.gpu).ok()
+                }
+            }
+        };
+        let mut gpus: Vec<LinkEnd> = Vec::new();
+        let mut index = |end: LinkEnd| match gpus.iter().position(|known| *known == end) {
+            Some(position) => position,
+            None => {
+                gpus.push(end);
+                gpus.len() - 1
+            }
+        };
+        let paired: Vec<(Copy, Option<(usize, usize)>)> = copies
+            .into_iter()
+            .map(|copy| {
+                let pair = source_end(&copy.source).and_then(|source| {
+                    let target = LinkEnd::Device {
+                        gpu: *self.gpus.get(copy.target.rank as usize)?,
+                    };
+                    matches!(source, LinkEnd::Device { .. }).then(|| (index(source), index(target)))
+                });
+                (copy, pair)
+            })
+            .collect();
+        let rates = &self.context.rates;
+        let rate = |source: usize, destination: usize| {
+            let (from, into) = (&gpus[source], &gpus[destination]);
+            let link = rates
+                .links
+                .get(&(from.clone(), into.clone()))
+                .copied()
+                .unwrap_or(0.0);
+            let egress = rates.egress.get(from).copied().unwrap_or(f64::INFINITY);
+            let ingress = rates.ingress.get(into).copied().unwrap_or(f64::INFINITY);
+            link.min(egress).min(ingress)
+        };
+        super::rounds::schedule(paired, gpus.len(), rate)
     }
 
     /// Map, copy or fill everything target rank `rank` holds.
