@@ -380,6 +380,12 @@ impl<'r> Context<'r> {
     /// once for every GPU: a rank of a checkpoint of one module an expert has hundreds of
     /// thousands of fields. Every GPU's link loads add in the order of the rank's fields, their
     /// sources and the sources' chunks, as a pass per GPU adds them.
+    ///
+    /// The links into a GPU that a pool shares ([`Request::pools`]) carry those bytes together
+    /// at the pool's measured rate, so a GPU's time is also at least each pool's bytes over its
+    /// rate: on GB200, the rank's bytes from host storage cross the GPU's chip-to-chip port and
+    /// its Grace whatever their direction. One rank's costs see only its own copies; what two
+    /// ranks placed on one Grace take of its pool together is the whole host's manifest's to plan.
     fn row(&self, overlaps: &Overlaps<'_>, rank: usize) -> (Vec<u64>, Vec<f64>) {
         let gpus = &self.request.gpus;
         let receivers: Vec<LinkEnd> = gpus
@@ -432,23 +438,45 @@ impl<'r> Context<'r> {
                             if end == *receiver {
                                 continue;
                             }
-                            let Some(bandwidth) = self
+                            let measured = self
                                 .rates
                                 .links
                                 .get(&(end.clone(), receiver.clone()))
-                                .filter(|bandwidth| **bandwidth > 0.0)
-                            else {
+                                .is_some_and(|bandwidth| *bandwidth > 0.0);
+                            if !measured {
                                 continue;
-                            };
-                            *loads[index].entry(end.clone()).or_insert(0.0) += bytes / bandwidth;
+                            }
+                            *loads[index].entry(end.clone()).or_insert(0.0) += bytes;
                         }
                     }
                 }
             }
         }
+        // Each GPU's time: its busiest link's bytes over the link's rate, and at least each
+        // pool's bytes over the pool's rate, for the links into the GPU a pool shares.
         let seconds = loads
-            .into_iter()
-            .map(|loads| loads.into_values().fold(0.0, f64::max))
+            .iter()
+            .zip(&receivers)
+            .map(|(loads, receiver)| {
+                let links = loads
+                    .iter()
+                    .map(|(end, bytes)| bytes / self.rates.links[&(end.clone(), receiver.clone())])
+                    .fold(0.0, f64::max);
+                let pools = self
+                    .rates
+                    .pools
+                    .iter()
+                    .map(|(pairs, rate)| {
+                        let bytes: f64 = loads
+                            .iter()
+                            .filter(|(end, _)| pairs.contains(&((*end).clone(), receiver.clone())))
+                            .map(|(_, bytes)| bytes)
+                            .sum();
+                        bytes / rate
+                    })
+                    .fold(0.0, f64::max);
+                links.max(pools)
+            })
             .collect();
         (local, seconds)
     }

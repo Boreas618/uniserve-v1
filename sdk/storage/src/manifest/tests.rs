@@ -3031,3 +3031,26 @@ fn short_rows_hold_their_link_longer_and_the_division_avoids_them() {
         );
     }
 }
+
+/// Placing a rank on a GPU costs at least the time its inbound copies take through each pool
+/// their links share: the rank's 16 000 bytes from host storage take 80 s over the 200 B/s link
+/// alone, and 160 s through a pool that carries 100 B/s.
+#[test]
+fn a_placement_costs_the_time_through_the_pools_of_its_inbound_links() {
+    let mut request = Request {
+        source: epoch(vec![(Some(gpu(5)), vec![hosted("a", 1_000)])]),
+        target: epoch(vec![(None, vec![storage(vec![matrix("a", 1_000)])])]),
+        gpus: vec![gpu(0)],
+        links: vec![link(LinkEnd::Host, LinkEnd::Device { gpu: gpu(0) }, 200)],
+        ends: Vec::new(),
+        task_ns: 0,
+        pools: Vec::new(),
+        rows: Vec::new(),
+    };
+    let alone = Manifest::costs(&request).unwrap();
+    assert!((alone.seconds[0][0] - 80.0).abs() < 1e-9, "{alone:?}");
+
+    request.pools = vec![grace(&[0], 100)];
+    let pooled = Manifest::costs(&request).unwrap();
+    assert!((pooled.seconds[0][0] - 160.0).abs() < 1e-9, "{pooled:?}");
+}
