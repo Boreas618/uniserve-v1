@@ -47,7 +47,8 @@ impl Scheduler {
             }
             Some(Listing::Catalogue { forget, asked }) => {
                 self.catalogued(completion, forget, asked);
-                return false;
+                // The first catalogue answered, refused or not, admits the waiting requests.
+                return !std::mem::replace(&mut self.catalogue_known, true);
             }
             None => return false,
         };
@@ -563,10 +564,11 @@ impl Scheduler {
         };
 
         // The tail is a miss the request computes here, settled with the rest of its map.
+        // A request that cannot be preempted yet settles the miss once it can
+        // ([`Scheduler::map_settled`]).
         let block = self.blocks.id_of(&key);
-        let missed = self.cache.get(&id).is_some_and(|entry| entry.missed);
         match block {
-            Some(block) if !missed && self.serving.preemptible().contains(&id.0) => {
+            Some(block) => {
                 tracing::warn!(
                     request = id.0,
                     %message,

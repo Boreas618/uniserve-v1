@@ -83,6 +83,8 @@ fn a_media_request_runs_its_planned_calls_and_ends_with_its_artifact() {
 #[test]
 fn a_drained_media_request_keeps_no_tail_and_its_continuation_runs_from_its_first_call() {
     let mut harness = Deployment::media().build();
+    // What the scheduler's start took (its catalogue's listing) precedes the request.
+    let started = harness.taken().len();
     let request = media_request(1, STEPS);
     let id = harness.submit_media(request.clone());
     harness.run_until(50, |harness| {
@@ -137,6 +139,7 @@ fn a_drained_media_request_keeps_no_tail_and_its_continuation_runs_from_its_firs
     let kept: Vec<Request> = harness
         .taken()
         .into_iter()
+        .skip(started)
         .filter(|taken| {
             matches!(
                 taken,

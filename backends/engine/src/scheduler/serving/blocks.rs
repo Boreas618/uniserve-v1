@@ -468,9 +468,10 @@ impl Scheduler {
     /// device copy serves). The run is kept with the request's other short runs until every
     /// run of its map is answered ([`Scheduler::map_settled`]).
     ///
-    /// Returns `false`, keeping nothing, when the miss cannot stand for the run: a request that
-    /// missed before, or vanished keys the machine does not know. The caller then ends the
-    /// request as for any other short pin.
+    /// Every short run is a miss, however often the request missed before: each miss forgets the
+    /// blocks it found vanished, so the request's next map names none of them. A vanished key the
+    /// machine no longer knows was forgotten already, and the miss forgets nothing for it.
+    /// Returns `false` only for an owner of no request.
     pub(super) fn map_short(
         &mut self,
         owner: OwnerId,
@@ -487,12 +488,9 @@ impl Scheduler {
             .skip(pinned)
             .filter_map(|key| self.blocks.id_of(key))
             .collect();
-        let Some(entry) = self.cache.get_mut(&id).filter(|entry| !entry.missed) else {
+        let Some(entry) = self.cache.get_mut(&id) else {
             return false;
         };
-        if vanished.is_empty() {
-            return false;
-        }
         let named = u32::try_from(keys.len()).unwrap_or(u32::MAX);
         let held = u32::try_from(pinned).unwrap_or(u32::MAX);
         entry.missing.push((
@@ -535,14 +533,20 @@ impl Scheduler {
             }
             return;
         }
+        // A request that cannot be preempted yet (its lent positions still import, or a step of
+        // it is in flight) keeps the miss and forms no step ([`Scheduler::holds`]) until it can:
+        // the miss is settled then ([`Scheduler::settle_deferred_misses`]).
         if !self.serving.preemptible().contains(&id.0) {
-            self.refuse(
-                id,
-                "the buffer pool holds fewer of the cached blocks the request's prefix maps \
-                 than it named"
-                    .to_owned(),
-            );
-            self.perform();
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.missing = missing;
+            }
+            if self.deferred_misses.insert(owner) {
+                tracing::info!(
+                    request = id.0,
+                    "an admission's map found blocks the pool no longer holds: the request waits \
+                     until it can be admitted again without them"
+                );
+            }
             return;
         }
 
@@ -583,6 +587,27 @@ impl Scheduler {
             }
         }
         self.perform();
+    }
+
+    /// Settles each deferred miss ([`Scheduler::map_settled`]) whose request can be preempted
+    /// now; a request that ended meanwhile is forgotten.
+    pub(super) fn settle_deferred_misses(&mut self) {
+        if self.deferred_misses.is_empty() {
+            return;
+        }
+        let preemptible: std::collections::HashSet<u64> =
+            self.serving.preemptible().into_iter().collect();
+        let owners: Vec<OwnerId> = self.deferred_misses.iter().copied().collect();
+        for owner in owners {
+            let Some(id) = self.request_of(owner) else {
+                self.deferred_misses.remove(&owner);
+                continue;
+            };
+            if preemptible.contains(&id.0) {
+                self.deferred_misses.remove(&owner);
+                self.map_settled(owner);
+            }
+        }
     }
 
     /// Whether a `Commit` of `owner` waits for the pool's answer.
