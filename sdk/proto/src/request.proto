@@ -214,8 +214,8 @@ message State {
   // With `ENGINE_STATE_SERVING`: the engine serves with its schedulers held
   // and admits no request yet. An epoch update's target serves so from its
   // promotion until it settled its memory once its predecessor exited, and
-  // states `Serving` again without it once it admits. Stated only on a link
-  // that agreed on `LEND` or later.
+  // states `Serving` again without it once it admits. A daemon that knows no
+  // hold reads none and takes the target as admitting once it serves.
   bool held = 4;
 }
 
@@ -1251,14 +1251,15 @@ message ResizeCache {
   // Per-device allocation requirements override room_bytes on named GPUs.
   repeated DeviceBytes device_bytes = 11;
   // For a fraction change: the deployment's `mem_fraction_static`, and each
-  // worker group's own share by its id, for a group that states one.
+  // worker group's own share by its id, for a group that states one, each
+  // with `lent` added.
   double deployment_fraction = 14;
   map<string, double> group_fractions = 15;
   // For a fraction change: the fraction of each GPU an epoch update lends
-  // the deployment's quota beside the shares, which the quota's stated limit
-  // includes and the KV cache never grows into; zero once the update ended.
-  // Sent only on a link that agreed on `LEND` or later: an earlier link is
-  // sent the shares with the lend added.
+  // the deployment's quota, which `deployment_fraction` and each group's
+  // fraction include: the quota's stated limit holds it, and the KV cache
+  // keeps to the limit less the lend; zero once the update ended. An engine
+  // that knows no lend reads the fractions as its shares.
   double lent = 16;
 }
 

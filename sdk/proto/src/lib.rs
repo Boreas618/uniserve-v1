@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, LEND);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, STEP_EVENTS);
 
 /// The version of the engine interface in which the handler of an admin request reads the
 /// observation store's tables through cursors, a message of rows at a time (`Fetch`,
@@ -283,15 +283,6 @@ pub const LEADER_EXEC: u32 = 41;
 /// event. An engine whose request link agreed on an earlier version writes each event as a frame
 /// of its own (`Kind::Event`), which the daemon takes as a unit of one event.
 pub const STEP_EVENTS: u32 = 42;
-
-/// The version of the engine interface in which an epoch update's lend is stated apart from the
-/// shares of the GPUs (`request::wire::ResizeCache::lent`), so the KV cache of an engine whose
-/// quota the update raised never grows into the lend, and in which an engine states that it
-/// serves with its schedulers held (`request::wire::State::held`): an epoch update's target from
-/// its promotion until it settled its memory once its predecessor exited, which the update's
-/// trial waits for before it commits. An engine whose link agreed on an earlier version is sent
-/// its shares with the lend added, and states no hold: it admits once it serves.
-pub const LEND: u32 = 43;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

@@ -50,11 +50,12 @@ impl MainProcess {
     }
 
     /// Whether the engine serves with its schedulers held: an epoch update's target from its
-    /// promotion until it settled its memory (`epoch::settle`), stated on a link that agreed on
-    /// `proto::LEND` or later, which no earlier link can carry.
+    /// promotion until it settled its memory (`epoch::settle`). Stated whatever version the link
+    /// agreed on: an epoch update from an earlier build narrows its daemon's link to that build's
+    /// version, and that daemon still holds the commit until the target admits. A daemon that knows
+    /// no hold reads none.
     fn held(&self) -> bool {
         matches!(self.lifecycle, super::Lifecycle::Serving)
-            && self.agreed.0 >= proto::LEND
             && self
                 .engine
                 .as_ref()
@@ -1025,33 +1026,34 @@ impl MainProcess {
 /// The engine configuration `resize` sets the shares of the GPUs of, every deployment rank's
 /// share of its GPU under it, by the rank's number (`WorkerGroupConfig::device_fraction`), and
 /// the fraction of each GPU an epoch update lends the quota beside the shares
-/// (`ResizeCache::lent`): the deployment's `mem_fraction_static` and each group's own share the
-/// command states. The configuration states the shares alone, which a relaunch divides by: the
-/// lend is the update's, never the deployment's.
+/// (`ResizeCache::lent`). The command states each limit whole, the deployment's and each
+/// group's, with the lend inside it, so an engine that knows no lend reads them as its shares;
+/// each share is the limit less the lend. The configuration states the shares alone, which a
+/// relaunch divides by: the lend is the update's, never the deployment's.
 ///
 /// # Errors
 ///
-/// A share that is no fraction of a GPU, a lend that is none, or a rank the configuration's
-/// groups do not place.
+/// A limit that is no fraction of a GPU, a lend that is none or leaves a limit no share, or a
+/// rank the configuration's groups do not place.
 pub(super) fn lowered_shares(
     config: &proto::config::EngineConfig,
     resize: &wire::ResizeCache,
 ) -> Result<(proto::config::EngineConfig, BTreeMap<u32, f64>, f64)> {
-    let share = |fraction: f64| fraction.is_finite() && fraction > 0.0 && fraction <= 1.0;
+    let lent = resize.lent;
     anyhow::ensure!(
-        share(resize.deployment_fraction) && resize.group_fractions.values().copied().all(share),
-        "the shares of the GPUs must be fractions in (0, 1]"
+        lent.is_finite() && (0.0..1.0).contains(&lent),
+        "the fraction an update lends must lie in [0, 1), not {lent}"
     );
+    let limit = |fraction: f64| fraction.is_finite() && fraction > lent && fraction <= 1.0;
     anyhow::ensure!(
-        resize.lent.is_finite() && (0.0..1.0).contains(&resize.lent),
-        "the fraction an update lends must lie in [0, 1), not {}",
-        resize.lent
+        limit(resize.deployment_fraction) && resize.group_fractions.values().copied().all(limit),
+        "the GPUs' limits must be fractions in ({lent}, 1], the lend {lent} within each"
     );
     let mut lowered = config.clone();
-    lowered.mem_fraction_static = resize.deployment_fraction;
+    lowered.mem_fraction_static = resize.deployment_fraction - lent;
     for group in &mut lowered.parallel.worker_groups {
         if let Some(&fraction) = resize.group_fractions.get(group.id.0.as_str()) {
-            group.mem_fraction_static = Some(fraction);
+            group.mem_fraction_static = Some(fraction - lent);
         }
     }
     let fractions = device_fractions(&lowered)?;
@@ -1355,5 +1357,31 @@ mod tests {
             });
         }
         assert_eq!(frames, ["failed", "migratable"]);
+    }
+
+    /// A fraction change states each GPU's limit whole with an epoch update's lend inside it: the
+    /// share every rank keeps its KV cache to, and the configuration a relaunch divides by, is the
+    /// limit less the lend, and a lend that leaves a limit no share is refused.
+    #[test]
+    fn a_resize_states_each_share_as_its_limit_less_the_lend() {
+        let config = testkit::serving::launch().engine_config;
+        let resize = |deployment_fraction: f64, lent: f64| wire::ResizeCache {
+            change: wire::CacheChange::Fraction as i32,
+            deployment_fraction,
+            lent,
+            ..wire::ResizeCache::default()
+        };
+
+        let (lowered, fractions, lent) = super::lowered_shares(&config, &resize(0.975, 0.125))
+            .expect("a limit that holds its lend");
+        assert!((lowered.mem_fraction_static - 0.85).abs() < 1e-12);
+        assert!(!fractions.is_empty());
+        assert!(
+            fractions.values().all(|share| (share - 0.85).abs() < 1e-12),
+            "{fractions:?}"
+        );
+        assert!((lent - 0.125).abs() < 1e-12);
+
+        assert!(super::lowered_shares(&config, &resize(0.1, 0.125)).is_err());
     }
 }

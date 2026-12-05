@@ -553,29 +553,25 @@ impl EngineClient {
     }
 
     /// States the engine's shares of its GPUs (`deployment`, each group's in `groups`) and the
-    /// fraction an epoch update lends its quota beside them (`lent`). An engine whose link agreed
-    /// on a version before [`proto::LEND`] knows no lend: it is sent the shares with the lend
-    /// added, as every share was raised before. That branch leaves when the window's oldest
-    /// version passes [`proto::LEND`].
+    /// fraction an epoch update lends its quota beside them (`lent`). The command states each
+    /// limit whole, the share with the lend added, and the lend apart (`ResizeCache::lent`): an
+    /// engine that knows the lend keeps its KV cache to the limit less the lend, and one that
+    /// knows none reads the limits as its shares, so the command needs no version of the engine
+    /// interface. The lend is at most what fits beside the largest share in the whole GPU, so
+    /// every share is its limit less the lend exactly.
     async fn lower_fractions(
         &self,
         deployment: f64,
         groups: std::collections::BTreeMap<String, f64>,
         lent: f64,
     ) -> Result<EngineReply, String> {
-        let separate = self
-            .interface()
-            .is_none_or(|version| version >= proto::LEND);
-        let (deployment, groups, lent) = if separate {
-            (deployment, groups, lent)
-        } else {
-            let raised = |share: f64| (share + lent).min(1.0);
-            let groups = groups
-                .into_iter()
-                .map(|(group, share)| (group, raised(share)))
-                .collect();
-            (raised(deployment), groups, 0.0)
-        };
+        let largest = groups.values().copied().fold(deployment, f64::max);
+        let lent = lent.min(1.0 - largest).max(0.0);
+        let groups: Vec<(String, f64)> = groups
+            .into_iter()
+            .map(|(group, share)| (group, share + lent))
+            .collect();
+        let deployment = deployment + lent;
         self.ask(move |id| {
             wire::engine_command::Kind::ResizeCache(wire::ResizeCache {
                 id,
