@@ -48,15 +48,13 @@ use crate::memory::client::StorageClient;
 
 /// What one rank states for the host's derivation: its place among the process's ranks, its
 /// GPU, the weights it needs there as the manifest's storages with the record each is retained
-/// under, the digests of their tensors, and the bytes its load still plans to take of its GPU
-/// (what a derivation the quota refuses asks room for).
+/// under, and the digests of their tensors.
 pub(crate) struct Stated {
     pub(crate) member: usize,
     pub(crate) gpu: Gpu,
     pub(crate) storages: Vec<Storage>,
     pub(crate) records: Vec<Key>,
     pub(crate) fingerprints: BTreeMap<String, String>,
-    pub(crate) remaining: u64,
 }
 
 /// The request of the host's manifest and what the manifest gave each rank: target rank `i` is
@@ -322,7 +320,6 @@ mod tests {
             storages: Vec::new(),
             records: Vec::new(),
             fingerprints: BTreeMap::new(),
-            remaining: 0,
         }
     }
 

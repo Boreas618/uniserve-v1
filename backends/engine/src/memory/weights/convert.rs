@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use ops::{Arguments, Image, LaunchGrid, Operand};
-use platform::{DeviceAllocation, DeviceId, Lease, Stream};
+use platform::{DeviceId, Lease, Stream};
 use tensor::DType;
 
 use crate::error::{Error, Result};
@@ -34,7 +34,6 @@ const UNITS: [(usize, &str); 3] = [(16, "u128"), (4, "u32"), (1, "u8")];
 
 /// The gather of runs, loaded on one device.
 pub(crate) struct Converter {
-    device: DeviceId,
     /// The entry points by [`UNITS`], in the same order.
     images: Vec<Arc<Image>>,
 }
@@ -78,23 +77,34 @@ impl Converter {
             .images(device, &requests)
             .map_err(|error| Error::Invalid(format!("compiling the gather of runs: {error:#}")))?;
 
-        Ok(Self { device, images })
+        Ok(Self { images })
     }
 
-    /// Uploads the runs of `runs` to the device, for [`Self::convert`].
+    /// The device bytes the index of `runs` takes ([`Self::upload`]): a `u32` per run.
+    pub(crate) fn index_bytes(runs: &nn::Runs) -> u64 {
+        (runs.index.len() as u64 * 4).max(4)
+    }
+
+    /// Writes the runs of `runs` into `index`, device storage of at least
+    /// [`Self::index_bytes`] the caller holds while the conversions it is given to run, for
+    /// [`Self::convert`].
     ///
     /// # Errors
     ///
-    /// When the device storage cannot be allocated or written.
-    pub(crate) fn upload(&self, runs: &nn::Runs, stream: &Stream) -> Result<DeviceRuns> {
+    /// When `index` is shorter than the runs' index or the copy fails.
+    pub(crate) fn upload<'a>(
+        &self,
+        runs: &nn::Runs,
+        index: &'a Lease,
+        stream: &Stream,
+    ) -> Result<DeviceRuns<'a>> {
         let bytes: Vec<u8> = runs
             .index
             .iter()
             .flat_map(|index| index.to_le_bytes())
             .collect();
-        let index = Arc::new(DeviceAllocation::linear(self.device, bytes.len().max(4))?);
         if !bytes.is_empty() {
-            let to = index.lease().slice(0, bytes.len() as u64)?;
+            let to = index.slice(0, bytes.len() as u64)?;
             platform::copy_from_host(&to, &bytes, stream)?.wait()?;
         }
         Ok(DeviceRuns {
@@ -117,7 +127,7 @@ impl Converter {
     /// When either lease is shorter than the matrices converted or the launch fails.
     pub(crate) fn convert(
         &self,
-        runs: &DeviceRuns,
+        runs: &DeviceRuns<'_>,
         (source, target): (&Lease, &Lease),
         matrices: u64,
         stream: &Stream,
@@ -145,7 +155,7 @@ impl Converter {
         }
 
         let index = Operand::leased(
-            &runs.index.lease().slice(0, runs.runs * 4)?,
+            &runs.index.slice(0, runs.runs * 4)?,
             DType::U8,
             &[runs.runs * 4],
         )?;
@@ -173,7 +183,7 @@ impl Converter {
 }
 
 /// The runs of one matrix's conversion on a device ([`Converter::upload`]).
-pub(crate) struct DeviceRuns {
+pub(crate) struct DeviceRuns<'a> {
     /// The runs of one converted matrix.
     runs: u64,
     /// The bytes of a run.
@@ -181,12 +191,15 @@ pub(crate) struct DeviceRuns {
     /// The bytes of one input and one output matrix.
     input: u64,
     output: u64,
-    /// Each output run's input run, `u32` each, [`nn::Runs::ZERO`] for zeros.
-    index: Arc<DeviceAllocation>,
+    /// Each output run's input run, `u32` each, [`nn::Runs::ZERO`] for zeros, in device storage
+    /// the caller holds.
+    index: &'a Lease,
 }
 
 #[cfg(test)]
 mod tests {
+    use platform::DeviceAllocation;
+
     use super::*;
 
     /// The gather of runs on a GPU gives the bytes [`nn::arrange`] and [`nn::canonical`] give on
@@ -267,7 +280,11 @@ mod tests {
     ) -> Vec<u8> {
         let device = DeviceId(0);
         let output = runs.output() * matrices;
-        let runs = converter.upload(runs, stream).unwrap();
+        let index = Arc::new(
+            DeviceAllocation::linear(device, Converter::index_bytes(runs) as usize).unwrap(),
+        );
+        let index = index.lease();
+        let runs = converter.upload(runs, &index, stream).unwrap();
         let source = Arc::new(DeviceAllocation::linear(device, input.len().max(4)).unwrap());
         let target = Arc::new(DeviceAllocation::linear(device, output.max(4)).unwrap());
         let mut read = vec![0xAA_u8; output];
