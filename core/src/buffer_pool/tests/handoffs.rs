@@ -308,13 +308,14 @@ fn an_import_reads_a_running_owner_s_shared_blocks_while_it_runs_on() {
         Some(Completion::Committed)
     );
 
-    // The target: a session over the same memories.
+    // The target: a session over the same memories whose classes have another encoding (another
+    // layout of the same computation), which reads none of the serving session's blocks in place.
     let regions = vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]];
     fixture.pool.open(
         2,
         2,
         false,
-        classes(),
+        laid_out([9; 32]),
         vec![
             (GroupId(0), group(0, 1, regions.clone(), PART)),
             (GroupId(1), group(1, 2, regions, PART)),
@@ -427,6 +428,36 @@ fn an_import_reads_a_running_owner_s_shared_blocks_while_it_runs_on() {
         Some(Completion::Evicted { keys: vec![key(7)] })
     );
     assert_eq!(fixture.free(UNITS), 3);
+}
+
+/// A session that reads another session's blocks in place (the same memories, every class in the
+/// same region and of the same representation: an update that keeps the layout) is listed none
+/// of that session's running owners: nothing needs copying.
+#[test]
+fn owners_whose_blocks_a_session_reads_in_place_are_not_listed() {
+    let mut fixture = Fixture::new();
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 1);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    let regions = vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]];
+    fixture.pool.open(
+        2,
+        2,
+        false,
+        classes(),
+        vec![
+            (GroupId(0), group(0, 1, regions.clone(), PART)),
+            (GroupId(1), group(1, 2, regions, PART)),
+        ],
+    );
+    let id = fixture.submit((2, 0), Request::Owners);
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Owners { runs: Vec::new() })
+    );
 }
 
 #[test]

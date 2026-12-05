@@ -36,10 +36,13 @@ use vstd::prelude::*;
 use crate::collections::{
     lemma_seq_sum_at, lemma_seq_sum_concat, lemma_seq_sum_push, lemma_seq_sum_update, seq_sum,
 };
-use crate::storage::{Cause, Completion, Lender, OwnerId, Page, RequestId, Stamps, TransportCode};
+use crate::key::Key;
+use crate::storage::{
+    Cause, Completion, GroupId, Lender, OwnerId, Page, RequestId, Stamps, TransportCode,
+};
 
 use super::pages::{Continuation, Effect};
-use super::util::{clone_lender, sat_add_u32, sat_add_u64, str_eq};
+use super::util::{bytes32_eq, clone_lender, sat_add_u32, sat_add_u64, str_eq};
 use super::{
     BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Held, QueueId, Taken, Target, Validity,
 };
@@ -55,6 +58,32 @@ verus! {
 
 /// A lent block by its class and position.
 type LentBlock = (u8, u32, BlockId);
+
+/// The `k`-th reference of run `s` that a release gives back one at a time, from counts `before`
+/// (the counts at the start, `start`, plus every reference of `s`) down to `now` (the first `k`
+/// given back already): the block still holds more references than `commit`, its committed
+/// ones, which `start` bounds. This is `reclaim`'s precondition for that reference.
+proof fn lemma_released_above_commit(
+    now: spec_fn(BlockId) -> nat,
+    before: spec_fn(BlockId) -> nat,
+    start: spec_fn(BlockId) -> nat,
+    commit: spec_fn(BlockId) -> nat,
+    s: Seq<BlockId>,
+    k: int,
+)
+    requires
+        0 <= k < s.len(),
+        held_at(before, s[k]) == held_at(start, s[k]) + bid_seq_count(s, s[k]),
+        held_at(now, s[k]) + bid_seq_count(s.subrange(0, k), s[k]) == held_at(before, s[k]),
+        held_at(commit, s[k]) <= held_at(start, s[k]),
+    ensures
+        held_at(commit, s[k]) < held_at(now, s[k]),
+{
+    let b = s[k];
+    assert(s =~= s.subrange(0, k) + s.subrange(k, s.len() as int));
+    lemma_seq_sum_concat(s.subrange(0, k), s.subrange(k, s.len() as int), f_bid_count(b));
+    lemma_bid_seq_count_suffix_step(s, k);
+}
 
 /// What an import copies, as the main loop runs it ([`BufferPool::import_work`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -635,9 +664,121 @@ impl BufferPool {
         Some((memory, blocks))
     }
 
+    /// See [`crate::storage::Request::Keys`]: for the asking session `client`, each shared block
+    /// owner `owner` of session `session` holds, by class and ascending position, with the key its
+    /// cache entry holds it under; none when `client` cannot read that owner's group in place
+    /// ([`Self::reads_in_place`]). The query changes nothing: a pin of those keys holds the
+    /// blocks it finds usable in the pinning owner's group, as any pin does.
+    pub(crate) fn keys_of(&self, client: ClientId, session: ClientId, owner: OwnerId) -> (res: Completion)
+        requires
+            self.inv(),
+    {
+        let mut blocks: Vec<(u8, u32, Key)> = Vec::new();
+        let oidx = match self.owners_find(session, owner) {
+            Some(idx) => idx,
+            None => return Completion::Keys { blocks },
+        };
+        if !self.reads_in_place(client, session, self.owners.val_at(oidx).group) {
+            return Completion::Keys { blocks };
+        }
+        let tables = &self.owners.val_at(oidx).tables;
+        let mut c: usize = 0;
+        while c < tables.len() && c < 256
+            invariant
+                self.inv(),
+                0 <= c <= tables@.len(),
+            decreases tables@.len() - c,
+        {
+            let table = &tables[c];
+            let mut k: usize = 0;
+            while k < table.len()
+                invariant
+                    self.inv(),
+                    0 <= k <= table@.len(),
+                    c < 256,
+                decreases table@.len() - k,
+            {
+                let (position, ref held) = table[k];
+                if !held.is_private() {
+                    if let Some(key) = self.block_key(held.block_id()) {
+                        blocks.push((c as u8, position, key));
+                    }
+                }
+                k = k + 1;
+            }
+            c = c + 1;
+        }
+        Completion::Keys { blocks }
+    }
+
+    /// Whether a group of `client` reads in place the blocks of group `group` of session
+    /// `session`: it addresses the same device memory, every class of `client` lies in the same
+    /// region in both groups, and each class has the same representation (tensors and encoding)
+    /// in both sessions. Such blocks serve `client` where they lie, so nothing copies them.
+    fn reads_in_place(&self, client: ClientId, session: u32, group: GroupId) -> bool
+        requires
+            self.inv(),
+    {
+        let lender = match self.groups_find(session, group) {
+            Some(g) => g,
+            None => return false,
+        };
+        let memory = self.groups.val_at(lender).memory;
+        let count: usize = match self.classes_find(client) {
+            Some(c) => self.classes.val_at(c).0.len(),
+            None => return false,
+        };
+        let theirs: usize = match self.classes_find(session) {
+            Some(c) => self.classes.val_at(c).0.len(),
+            None => return false,
+        };
+        if count != theirs || count > 256 {
+            return false;
+        }
+        let mut gi: usize = 0;
+        while gi < self.groups.len()
+            invariant
+                self.inv(),
+                0 <= gi <= self.groups.keys_spec().len(),
+                count <= 256,
+            decreases self.groups.keys_spec().len() - gi,
+        {
+            let (asking, own) = *self.groups.key_at(gi);
+            if asking == client && self.groups.val_at(gi).memory == memory {
+                // Every class in the same region, of the same representation.
+                let mut same = true;
+                let mut c: usize = 0;
+                while c < count && same
+                    invariant
+                        self.inv(),
+                        0 <= c <= count,
+                        count <= 256,
+                    decreases count - c,
+                {
+                    let class = c as u8;
+                    let regions = match (self.region(client, own, class), self.region(session, group, class)) {
+                        (Ok(ours), Ok(lent)) => ours == lent,
+                        (Err(_), Err(_)) => true,
+                        _ => false,
+                    };
+                    let wanted = self.representation(client, class);
+                    let held = self.representation(session, class);
+                    same = regions && bytes32_eq(&wanted.0, &held.0) && bytes32_eq(&wanted.1, &held.1);
+                    c = c + 1;
+                }
+                if same {
+                    return true;
+                }
+            }
+            gi = gi + 1;
+        }
+        false
+    }
+
     /// See [`crate::storage::Request::Owners`]: the owners of the other sessions whose groups
-    /// address a device memory one of `client`'s groups addresses, neither lent nor importing,
-    /// each run of consecutive positions of a class it holds shared blocks at.
+    /// address a device memory one of `client`'s groups addresses, whose blocks no group of
+    /// `client` reads in place ([`Self::reads_in_place`]), neither lent nor importing, each run
+    /// of consecutive positions of a class it holds shared blocks at.
     pub(crate) fn owners_of(&self, client: ClientId) -> (res: Completion)
         requires
             self.inv(),
@@ -677,7 +818,9 @@ impl BufferPool {
                 }
                 None => false,
             };
-            if session != client && addressed && !found.moving {
+            if session != client && addressed && !found.moving
+                && !self.reads_in_place(client, session, found.group)
+            {
                 let tables = &found.tables;
                 let mut c: usize = 0;
                 while c < tables.len() && c < 256
@@ -852,6 +995,10 @@ impl BufferPool {
         // If this `(peer, client, owner)` already stood, release its prior refs cleanly.
         if let Some(prev) = self.borrows_insert((peer, client, owner), held) {
             let ghost after_ins = self.ghost_held@;
+            // The entry's counts, by name: the release below compares each block's committed
+            // references with what the entry held.
+            let ghost entry_held = old(self).ghost_held@;
+            let ghost entry_commit = old(self).ghost_commit@;
             let mut p: usize = 0;
             while p < prev.len()
                 invariant
@@ -861,8 +1008,11 @@ impl BufferPool {
                     self.regions@.len() == old(self).regions@.len(),
                     self.ghost_priv@ == old(self).ghost_priv@,
                     self.ghost_commit@ == old(self).ghost_commit@,
+                    entry_held == old(self).ghost_held@,
+                    entry_commit == old(self).ghost_commit@,
                     forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
                         && held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
+                    forall|b: BlockId| #[trigger] held_at(entry_commit, b) <= held_at(entry_held, b),
                     0 <= p <= prev@.len(),
                     forall|b: BlockId| #[trigger] held_at(after_ins, b)
                         == held_at(old(self).ghost_held@, b) + bid_seq_count(prev@, b),
@@ -879,7 +1029,14 @@ impl BufferPool {
                         f_bid_count(prev@[p as int]),
                     );
                     lemma_bid_seq_count_suffix_step(prev@, p as int);
-                    assert(held_at(self.ghost_held@, prev@[p as int]) >= 1);
+                    lemma_released_above_commit(
+                        self.ghost_held@,
+                        after_ins,
+                        entry_held,
+                        entry_commit,
+                        prev@,
+                        p as int,
+                    );
                 }
                 self.reclaim(prev[p]);
                 proof {
@@ -1198,6 +1355,10 @@ impl BufferPool {
                 ));
             };
         }
+        // The entry's counts, by name: each reclaim below compares the block's committed
+        // references with what the entry held.
+        let ghost entry_held = old(self).ghost_held@;
+        let ghost entry_commit = old(self).ghost_commit@;
         let mut k: usize = 0;
         while k < blocks.len()
             invariant
@@ -1207,8 +1368,11 @@ impl BufferPool {
                 self.regions@.len() == old(self).regions@.len(),
                 self.ghost_priv@ == old(self).ghost_priv@,
                 self.ghost_commit@ == old(self).ghost_commit@,
+                entry_held == old(self).ghost_held@,
+                entry_commit == old(self).ghost_commit@,
                 forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
                     && held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
+                forall|b: BlockId| #[trigger] held_at(entry_commit, b) <= held_at(entry_held, b),
                 0 <= k <= blocks@.len(),
                 forall|b: BlockId| #[trigger] held_at(after_rm, b)
                     == held_at(old(self).ghost_held@, b) + bid_seq_count(blocks@, b),
@@ -1226,6 +1390,14 @@ impl BufferPool {
                 );
                 lemma_bid_seq_count_suffix_step(blocks@, k as int);
                 assert(held_at(self.ghost_held@, blocks@[k as int]) >= 1);
+                lemma_released_above_commit(
+                    self.ghost_held@,
+                    after_rm,
+                    entry_held,
+                    entry_commit,
+                    blocks@,
+                    k as int,
+                );
             }
             self.reclaim(blocks[k]);
             proof {

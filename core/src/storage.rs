@@ -932,8 +932,22 @@ pub enum Request {
     /// groups address a device memory one of the asking session's groups addresses, neither lent
     /// nor importing, with the blocks they hold shared (`Completion::Owners`). A shared block is
     /// committed and keeps its bytes, so an update's target copies a running request's committed
-    /// blocks into its own representation while the request still runs on its predecessor.
+    /// blocks into its own representation while the request still runs on its predecessor. An
+    /// owner whose blocks a group of the asking session reads in place (the same memory, every
+    /// class in the same region and of the same representation) is not listed: nothing needs
+    /// copying.
     Owners,
+    /// The keys of the blocks owner `owner` of session `session` of this pool holds shared, lent
+    /// or running (`Completion::Keys`), when the asking session reads that owner's group in place
+    /// (the same device memory, and each class in the same region and of the same
+    /// representation); none otherwise. The continuation of a lent request pins them
+    /// (`Request::Pin`): its committed blocks then move no byte, and an update's target of
+    /// another build holds them under the predecessor's keys, which no request of the target
+    /// computes.
+    Keys {
+        session: u32,
+        owner: OwnerId,
+    },
 }
 
 /// The result a completion on the buffer pool's completion queue carries.
@@ -1046,6 +1060,12 @@ pub enum Completion {
     /// order of owners and by ascending position.
     Owners {
         runs: Vec<(u32, OwnerId, u8, u32, u32)>,
+    },
+    /// The response to `Request::Keys`: each shared block of the owner as `(class, position,
+    /// key)`, by class and ascending position; none for an owner the pool does not hold or one
+    /// the asking session does not read in place.
+    Keys {
+        blocks: Vec<(u8, u32, Key)>,
     },
 }
 

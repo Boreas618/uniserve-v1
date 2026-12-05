@@ -330,6 +330,11 @@ impl Completion {
                 record.push(28);
                 push_owner_runs(record, runs.as_slice());
             }
+            Self::Keys { blocks } => {
+                push_u64_le(record, id.0);
+                record.push(29);
+                push_key_entries(record, blocks.as_slice());
+            }
         }
     }
 
@@ -828,6 +833,14 @@ impl Completion {
                     =~= spec_encode_completion(id, Self::Owners { runs }) + reader.rem());
             }
             Self::Owners { runs }
+        } else if tag == 29 {
+            let ghost rem = reader.rem();
+            let blocks = read_key_entries(&mut reader)?;
+            proof {
+                assert(spec_u64_to_le_bytes(id.0) + seq![tag] + rem
+                    =~= spec_encode_completion(id, Self::Keys { blocks }) + reader.rem());
+            }
+            Self::Keys { blocks }
         } else if tag == 30 {
             Self::decode_fixed(Ghost(id), &mut reader)?
         } else {

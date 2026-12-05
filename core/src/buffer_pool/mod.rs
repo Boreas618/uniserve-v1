@@ -6113,6 +6113,19 @@ impl BufferPool {
         }
     }
 
+    /// The key a block is cached under ([`Block::cached`]); `None` for no live block, or one no
+    /// cache entry holds.
+    pub(crate) fn block_key(&self, id: BlockId) -> Option<Key> {
+        if id < self.blocks.len() {
+            match &self.blocks[id] {
+                Some(b) => b.cached,
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
     /// Whether a block holds pages of an arena: a block of a context class.
     pub(crate) fn block_paged(&self, id: BlockId) -> bool {
         if id < self.blocks.len() {
@@ -13248,6 +13261,7 @@ impl BufferPool {
                 Request::Instance => self.instance(queue),
                 Request::Lease { arena } => self.lease(queue, arena),
                 Request::Owners => Ok(Some(self.owners_of(queue.0))),
+                Request::Keys { session, owner } => Ok(Some(self.keys_of(queue.0, session, owner))),
                 Request::Pin {
                     owner,
                     class,
