@@ -912,6 +912,82 @@ fn a_bound_past_a_prefix_every_arrival_shares_is_reached_while_they_keep_arrivin
     }
 }
 
+/// When a non-preempting `Message::Bound` (`yields = false`) cuts below both a live shared prefix
+/// and running requests' private pages while older unheld LRU cached blocks sit below the bound,
+/// the page reserve evicts only the exact LRU shortfall and `Slabs::evacuate_tail` compacts the
+/// live tail pages (including the held shared prefix) below the bound via `Move` — reaching the
+/// bound WHILE the long-running requests are still running (never preempting them and never
+/// dropping prefix cache hits for subsequent arrivals).
+#[test]
+fn a_bound_compacts_movable_tail_pages_and_shared_prefix_below_bound_preserving_cache_hits() {
+    let mut harness = Deployment::tokens().build();
+    // Fill older unheld LRU cached blocks at the low end of the arena (`0..N`).
+    for id in 1..=8 {
+        harness.submit(token(id, 64, 1));
+        harness.settle(200);
+    }
+
+    // Publish shared prompt 100 strictly past those older cached blocks; set `units` right before
+    // prompt 100 so EVERY block of prompt 100 and its readers' decode pages lie past `units`.
+    let skip_publish = harness.responses().len();
+    harness.submit(sharing(100, 100, 64, 1));
+    harness.settle(200);
+    let first = placed(&mut harness, skip_publish)
+        .iter()
+        .map(|page| page.offset)
+        .min()
+        .unwrap();
+    let units = u32::try_from(first / KV_UNIT).unwrap();
+    assert!(units > 0);
+
+    // Launch two long-running requests sharing prompt 100 (`max_tokens = 48`) so both the shared
+    // prefix blocks and their private decode pages sit strictly past `units`.
+    let r1 = harness.submit(sharing(101, 100, 64, 48));
+    let r2 = harness.submit(sharing(102, 100, 64, 48));
+    harness.run_until(30, |harness| {
+        harness.tokens(r1).len() >= 2 && harness.tokens(r2).len() >= 2
+    });
+    let taken_before = harness.taken().len();
+
+    let replied = bound(
+        &mut harness,
+        units,
+        Instant::now() + Duration::from_secs(600),
+    );
+    // Compacting the tail must reach `units` WELL BEFORE the 48-token requests finish.
+    harness.run_until(40, |_| !replied.is_empty());
+    match replied.try_recv() {
+        Ok(Bounded::Reached(reached)) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("bound did not compact tail pages below {units}: {other:?}"),
+    }
+    assert!(
+        harness.terminal(r1).is_none() && harness.terminal(r2).is_none(),
+        "bound compacted tail pages while both long-running requests were still running"
+    );
+    let moved = harness
+        .taken()
+        .into_iter()
+        .skip(taken_before)
+        .any(|request| matches!(request, Request::Moved { .. }));
+    assert!(
+        moved,
+        "tail compaction must relocate pages via BufferPool Move"
+    );
+
+    // A new arrival sharing prompt 100 must hit the relocated prefix cache below `units`.
+    let skip_arrival = harness.batches().len();
+    let arrival = harness.submit(sharing(103, 100, 64, 4));
+    harness.settle(400);
+    assert!(
+        first_computed(&harness, arrival, skip_arrival) > 0,
+        "shared prefix compacted below the bound must preserve prefix cache hits"
+    );
+    for (id, expected) in [(r1, 48), (r2, 48), (arrival, 4)] {
+        assert!(harness.finished_with(id, FinishReason::MaxTokens), "{id:?}");
+        assert_eq!(harness.tokens(id).len(), expected);
+    }
+}
+
 /// A rollback's promotion asks the pool for the serving epoch's own units while the target's
 /// cached blocks lie in the units the target grew the shared region by. The pool evicts those
 /// blocks, which nothing but its cache holds, and the region reaches the epoch's units with no
@@ -1222,4 +1298,194 @@ fn dual_arena_lookahead_batches_expansions_and_reaches_zero_vmm_steady_state() {
         steady_expands.is_empty(),
         "steady state must emit zero ExpandArena requests (zero VMM calls), got: {steady_expands:?}"
     );
+}
+
+/// Offloading unheld tail blocks to the host tier via `Message::DemoteUnheld` and immediately
+/// bounding the arena via `Message::Bound` must reach the bound via `Request::Resize` (whose
+/// pool-side `evict_past` atomically evicts unheld tail blocks and triggers `relist_shrunk`),
+/// leave zero kept/aside eviction retries (`asked == evicted` on every `Evict`), and complete with
+/// zero refused allocator moves while keeping host-offloaded prefixes loadable afterwards.
+#[test]
+fn a_bound_after_demote_unheld_reaches_bound_without_kept_retries_or_refused_moves() {
+    let mut harness = Deployment::tokens().kv_units(64).host(256).build();
+    // Populate cached prompts filling the arena tail, then let all requests complete so tail
+    // blocks are unheld (`holder_count == 0`).
+    for id in 1..=3 {
+        let req = harness.submit(token(id, 48, 2));
+        harness.settle(200);
+        assert!(harness.finished_with(req, FinishReason::MaxTokens));
+    }
+    let skip_tail = harness.responses().len();
+    let tail_req = harness.submit(sharing(10, 10, 48, 2));
+    harness.settle(200);
+    assert!(harness.finished_with(tail_req, FinishReason::MaxTokens));
+
+    let first_tail_offset = placed(&mut harness, skip_tail)
+        .iter()
+        .map(|page| page.offset)
+        .min()
+        .expect("tail prompt placed pages");
+    let units = u32::try_from(first_tail_offset / KV_UNIT).unwrap();
+    let region = harness.region("kv-0");
+
+    // Offload unheld tail blocks reported authoritatively by `BufferPool::tail_unheld_blocks`.
+    let tail_keys = harness.tail_unheld_keys(region, units);
+    let (demote_tx, demote_rx) = bounded(1);
+    harness.apply(Message::DemoteUnheld(region, tail_keys, demote_tx));
+    harness.run_until(80, |_| !demote_rx.is_empty());
+    let _demoted = demote_rx.try_recv().expect("DemoteUnheld replied");
+    assert!(
+        harness
+            .taken()
+            .iter()
+            .any(|req| matches!(req, Request::Store { .. })),
+        "expected host-tier stores before bounding"
+    );
+
+    let responses_before = harness.responses().len();
+    let replied = bound(
+        &mut harness,
+        units,
+        Instant::now() + Duration::from_secs(600),
+    );
+    harness.run_until(80, |_| !replied.is_empty());
+    match replied.try_recv() {
+        Ok(Bounded::Reached(reached)) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("bound did not reach {units}: {other:?}"),
+    }
+    // Drain follow-up `relist_shrunk` listing and any idle ticks to prove zero retry loops remain.
+    harness.run(20);
+
+    let after = harness.responses();
+    let mut saw_resize = false;
+    for (req, comp) in after.iter().skip(responses_before) {
+        match (req, comp) {
+            (Request::Evict { keys: asked }, Completion::Evicted { keys: evicted }) => {
+                assert_eq!(
+                    asked.len(),
+                    evicted.len(),
+                    "every evicted key must succeed without landing in kept/aside: \
+                     asked={} evicted={}",
+                    asked.len(),
+                    evicted.len()
+                );
+            }
+            (Request::Resize { .. }, Completion::Resized { .. }) => {
+                saw_resize = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_resize, "expected Resize to reach the bound");
+}
+
+/// Detaching a temporary switch-time host region after `DemoteUnheld` + `Bound` must forget
+/// detached host-tier keys from the scheduler's `Contexts.tier`:
+/// 1. A subsequent arrival matching the detached prefix completes without issuing `Request::Load`
+///    and without livelocking on vanished-block re-admissions (`blocks.rs:601`).
+/// 2. A later switch attaching a fresh temporary host region actually issues `Request::Store` for
+///    recomputed tail blocks instead of skipping them as stale tier hits.
+#[test]
+fn detach_host_clears_tier_state_without_vanished_livelock_and_allows_second_switch_offload() {
+    // Steady-state `host_tier = false` (no permanent host region).
+    let mut harness = Deployment::tokens().kv_units(64).build();
+    for id in 1..=3 {
+        let req = harness.submit(token(id, 48, 2));
+        harness.settle(200);
+        assert!(harness.finished_with(req, FinishReason::MaxTokens));
+    }
+    let skip_tail = harness.responses().len();
+    let tail_req = harness.submit(sharing(10, 10, 48, 2));
+    harness.settle(200);
+    assert!(harness.finished_with(tail_req, FinishReason::MaxTokens));
+
+    let first_tail_offset = placed(&mut harness, skip_tail)
+        .iter()
+        .map(|page| page.offset)
+        .min()
+        .expect("tail prompt placed pages");
+    let units = u32::try_from(first_tail_offset / KV_UNIT).unwrap();
+    let region = harness.region("kv-0");
+
+    // Switch 1: attach temporary host region, offload unheld tail blocks, shrink arena, lift bound,
+    // and detach the temporary host region.
+    let _host1 = harness.attach_switch_host("switch-host-1", 64);
+    let tail_keys1 = harness.tail_unheld_keys(region, units);
+    let (demote_tx, demote_rx) = bounded(1);
+    harness.apply(Message::DemoteUnheld(region, tail_keys1, demote_tx));
+    harness.run_until(80, |_| !demote_rx.is_empty());
+    let demoted1 = demote_rx.try_recv().expect("switch 1 DemoteUnheld replied");
+    assert!(
+        demoted1.blocks > 0,
+        "switch 1 must offload at least one tail block"
+    );
+
+    let replied = bound(
+        &mut harness,
+        units,
+        Instant::now() + Duration::from_secs(600),
+    );
+    harness.run_until(80, |_| !replied.is_empty());
+    match replied.try_recv() {
+        Ok(Bounded::Reached(reached)) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("switch 1 bound failed: {other:?}"),
+    }
+    harness.apply(Message::LiftBound(Some(region)));
+    harness.run(10);
+    assert!(harness.detach_switch_host("switch-host-1"));
+    harness.resize("kv-0", 64);
+
+    // Post-detach arrival matching the exact formerly-offloaded prompt must finish cleanly without
+    // issuing any `Request::Load` against the detached host tier or looping on vanished pins.
+    let taken_after_detach = harness.taken().len();
+    let skip_repeat = harness.responses().len();
+    let repeat_req = harness.submit(sharing(11, 10, 48, 2));
+    harness.settle(200);
+    assert!(
+        harness.finished_with(repeat_req, FinishReason::MaxTokens),
+        "post-detach request hitting formerly-offloaded prefix must not livelock"
+    );
+    let post_detach_loads: Vec<_> = harness
+        .taken()
+        .into_iter()
+        .skip(taken_after_detach)
+        .filter(|req| matches!(req, Request::Load { .. }))
+        .collect();
+    assert!(
+        post_detach_loads.is_empty(),
+        "detached host tier must not receive Request::Load: {post_detach_loads:?}"
+    );
+
+    // Switch 2: attach a fresh temporary host region and offload the recomputed tail blocks again.
+    // Compute `units2` from where `repeat_req`'s recomputed blocks actually landed (which may be a
+    // lower offset than Switch 1's `units`). Because `DetachHost` cleared `Contexts.tier`,
+    // `DemoteUnheld` must actually submit `Request::Store` instead of treating the blocks as
+    // already stored.
+    let repeat_offset = placed(&mut harness, skip_repeat)
+        .iter()
+        .map(|page| page.offset)
+        .min()
+        .expect("repeat_req placed recomputed tail pages");
+    let units2 = u32::try_from(repeat_offset / KV_UNIT).unwrap();
+    let taken_before_switch2 = harness.taken().len();
+    let _host2 = harness.attach_switch_host("switch-host-2", 64);
+    let tail_keys2 = harness.tail_unheld_keys(region, units2);
+    let (demote2_tx, demote2_rx) = bounded(1);
+    harness.apply(Message::DemoteUnheld(region, tail_keys2, demote2_tx));
+    harness.run_until(80, |_| !demote2_rx.is_empty());
+    let demoted2 = demote2_rx
+        .try_recv()
+        .expect("switch 2 DemoteUnheld replied");
+    let switch2_stores = harness
+        .taken()
+        .into_iter()
+        .skip(taken_before_switch2)
+        .filter(|req| matches!(req, Request::Store { .. }))
+        .count();
+    assert!(
+        demoted2.blocks > 0 && switch2_stores > 0,
+        "switch 2 must store recomputed tail blocks into fresh host region: \
+         demoted2={demoted2:?} stores={switch2_stores}"
+    );
+    assert!(harness.detach_switch_host("switch-host-2"));
 }

@@ -76,9 +76,10 @@ fn commands_until(
 
 /// The positions the engine was told, in order, up to the report of position `last`.
 fn positions(engine: &ScriptedEngine, last: u64) -> Vec<u64> {
-    commands_until(engine, |kind| {
-        matches!(kind, wire::command::Kind::Consumed(consumed) if consumed.events == last)
-    })
+    commands_until(
+        engine,
+        |kind| matches!(kind, wire::command::Kind::Consumed(consumed) if consumed.events == last),
+    )
     .into_iter()
     .filter_map(|kind| match kind {
         wire::command::Kind::Consumed(consumed) => Some(consumed.events),
@@ -777,8 +778,7 @@ async fn a_handler_s_fetches_read_its_cursors_even_after_the_caller_left() {
     /// The next engine command the engine receives.
     fn command(engine: &mut Connection) -> wire::engine_command::Kind {
         let (frame, _) = engine.recv_next_with::<wire::ToEngine>().unwrap();
-        let Some(to_engine::Kind::Engine(wire::EngineCommand { kind: Some(kind) })) =
-            frame.kind
+        let Some(to_engine::Kind::Engine(wire::EngineCommand { kind: Some(kind) })) = frame.kind
         else {
             panic!("the engine receives an engine command, not {frame:?}");
         };
@@ -963,8 +963,7 @@ async fn a_client_request_s_handler_reads_the_exported_series_and_no_other_table
                 table: table.to_owned(),
             };
             respond(&mut engine, asked, wire::operated::Reports::Fetch(fetch));
-            let wire::engine_command::Kind::FetchResponse(response) = receive(&mut engine)
-            else {
+            let wire::engine_command::Kind::FetchResponse(response) = receive(&mut engine) else {
                 panic!("a fetch is answered");
             };
             asked = response.id;
@@ -1242,8 +1241,7 @@ async fn a_handler_s_media_ask_is_answered_with_the_media_beside_it() {
     .await;
     let refused = String::from_utf8(response(refused)).unwrap();
     assert!(
-        refused.starts_with("REFUSED 1 ")
-            && refused.ends_with("lies outside the media directory"),
+        refused.starts_with("REFUSED 1 ") && refused.ends_with("lies outside the media directory"),
         "{refused}"
     );
 }
@@ -1366,10 +1364,8 @@ async fn an_earlier_engine_s_step_is_the_events_already_received() {
     drop(stepping.join().unwrap());
 }
 
-/// The fractions an engine is sent for an epoch update's lend of `lent` beside the deployment's
-/// share `share`, as `engine` receives them: the deployment's limit, and the lend the command
-/// states.
-async fn stated_shares(share: f64, lent: f64) -> (f64, f64) {
+/// The deployment fraction an engine receives for `LowerFractions`.
+async fn stated_share(share: f64) -> f64 {
     let supervision = Supervision::serve(|_| Ok(()));
     let (client, mut engine) = linked(supervised(7, &supervision));
     let answering = std::thread::spawn(move || {
@@ -1389,29 +1385,21 @@ async fn stated_shares(share: f64, lent: f64) -> (f64, f64) {
                 })),
             })
             .unwrap();
-        (resize.deployment_fraction, resize.lent)
+        resize.deployment_fraction
     });
     client
         .operate(EngineOp::LowerFractions {
             deployment: share,
             groups: std::collections::BTreeMap::new(),
-            lent,
         })
         .await
         .unwrap();
     answering.join().unwrap()
 }
 
-/// Every engine is sent its limit whole, the share with the update's lend added, which an engine
-/// that knows no lend reads as its share, and the lend apart, which an engine that knows it keeps
-/// its KV cache out of; a lend that passes the GPU beside the share lends only what fits.
+/// Every engine receives its stated GPU fraction directly without any update lend.
 #[tokio::test]
-async fn a_lend_is_stated_inside_the_limit_and_apart() {
-    let close = |(limit, lent): (f64, f64), expected: (f64, f64)| {
-        (limit - expected.0).abs() < 1e-12 && (lent - expected.1).abs() < 1e-12
-    };
-    let stated = stated_shares(0.85, 0.125).await;
-    assert!(close(stated, (0.975, 0.125)), "{stated:?}");
-    let stated = stated_shares(0.95, 0.125).await;
-    assert!(close(stated, (1.0, 0.05)), "{stated:?}");
+async fn lower_fractions_states_the_deployment_share_directly() {
+    assert!((stated_share(0.85).await - 0.85).abs() < 1e-12);
+    assert!((stated_share(0.95).await - 0.95).abs() < 1e-12);
 }

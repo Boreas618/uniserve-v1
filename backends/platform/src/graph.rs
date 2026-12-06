@@ -60,6 +60,7 @@ impl Drop for Core {
             if reclaim::discarding() {
                 return Ok(());
             }
+            let _gate = crate::driver_gate::enter_driver_op();
             driver::in_context(context.raw(), |driver| {
                 driver.check(
                     // SAFETY: the graph is owned and destroyed once.
@@ -95,6 +96,7 @@ impl Graph {
     pub fn instantiate(&self) -> Result<GraphExec> {
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
+        let _gate = crate::driver_gate::enter_driver_op();
         let mut raw = std::ptr::null_mut();
         driver.check(
             // SAFETY: the template graph is live; the driver writes one
@@ -353,6 +355,7 @@ impl GraphExec {
     pub fn update(&self, graph: &Graph) -> Result<()> {
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
+        let _gate = crate::driver_gate::enter_driver_op();
         let mut info = driver::ExecUpdateInfo {
             result: 0,
             error_node: std::ptr::null_mut(),
@@ -386,6 +389,7 @@ impl Drop for GraphExec {
             if reclaim::discarding() {
                 return Ok(());
             }
+            let _gate = crate::driver_gate::enter_driver_op();
             driver::in_context(core.context.raw(), |driver| {
                 driver.check(
                     // SAFETY: the executable is owned and destroyed once.

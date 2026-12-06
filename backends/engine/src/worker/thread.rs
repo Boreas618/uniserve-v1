@@ -199,6 +199,23 @@ impl Thread {
         // device's work is its design, so the figure is a record and not a fault.
         let _watched = self.device.map(|_| Watched::enter());
 
+        // Close every shared collective launch barrier if this worker exits or unwinds so peer
+        // ranks waiting at a pre-launch rendezvous fail promptly instead of hanging.
+        struct CloseBarriers(Vec<Arc<crate::runner::graphs::LaunchBarrier>>);
+        impl Drop for CloseBarriers {
+            fn drop(&mut self) {
+                for barrier in &self.0 {
+                    barrier.close();
+                }
+            }
+        }
+        let _close_barriers = CloseBarriers(
+            self.runners
+                .iter()
+                .filter_map(|runner| runner.graphs().launch_barrier())
+                .collect(),
+        );
+
         // The spans of this thread and of its device's kernels name the worker.
         let label = service::span::Label::Worker {
             group: self.tables.group().0,
@@ -374,12 +391,15 @@ impl Thread {
         job: Job,
         queued: Duration,
     ) -> Result<ControlFlow<(BatchOutput, Vec<Request>), Job>> {
-        // The number of a numbered job, and whether this turn is its first.
-        let (sequence, first) = match &job {
-            Job::Execute { sequence, .. } => (*sequence, true),
-            Job::Resume { sequence, .. } => (Some(*sequence), false),
-            Job::Pass { sequence, .. } => (Some(*sequence), true),
-            _ => (None, false),
+        // The number of a numbered job, whether this turn is its first, and the step id of any
+        // forward batch so an error before `Graphs::replay` wakes peer ranks immediately.
+        let (sequence, first, forward_step) = match &job {
+            Job::Execute {
+                batch, sequence, ..
+            } => (*sequence, true, forwards(batch).then_some(batch.id.0)),
+            Job::Resume { sequence, .. } => (Some(*sequence), false, None),
+            Job::Pass { sequence, .. } => (Some(*sequence), true, None),
+            _ => (None, false, None),
         };
         if let Some(sequence) = sequence
             && first
@@ -398,6 +418,11 @@ impl Thread {
             self.perform(job, queued)
         };
         if turn.is_err() {
+            // Wake peer TP ranks waiting at the collective launch barrier for this step before
+            // quiescing or inspecting sticky state, so a failed rank never strands its group.
+            if let Some(step) = forward_step {
+                self.abort_launch_step(step);
+            }
             // A failure may be the first symptom of a sticky error.
             self.check_sticky();
         }
@@ -531,6 +556,14 @@ impl Thread {
                 BatchOutput::default(),
                 self.stamp(requests)?,
             )))),
+            Job::AttachHostRegions { regions, parts } => {
+                self.tables.attach_host_regions(&regions, &parts);
+                Ok(done)
+            }
+            Job::DetachHostRegions(regions) => {
+                self.tables.detach_host_regions(&regions);
+                Ok(done)
+            }
             Job::Capture => {
                 self.capture()?;
                 Ok(done)
@@ -1848,8 +1881,28 @@ impl Thread {
                 .settle(Status::Failed(Arc::new(sticky.clone())))
                 .unwrap_or_default();
             self.sticky = Some(sticky);
+            self.close_launch_barriers();
             for wake in subscribers {
                 wake();
+            }
+        }
+    }
+
+    /// Aborts a single forward `step` on every runner's collective launch barrier.
+    fn abort_launch_step(&self, step: u64) {
+        for runner in &self.runners {
+            if let Some(barrier) = runner.graphs().launch_barrier() {
+                barrier.abort_step(step);
+            }
+        }
+    }
+
+    /// Permanently closes every runner's collective launch barrier so peer ranks cannot hang
+    /// after a sticky error or worker shutdown.
+    fn close_launch_barriers(&self) {
+        for runner in &self.runners {
+            if let Some(barrier) = runner.graphs().launch_barrier() {
+                barrier.close();
             }
         }
     }

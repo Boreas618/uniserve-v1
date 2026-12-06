@@ -3880,6 +3880,10 @@ impl ContextsDriver {
                 "TierLearned",
                 Json::obj(vec![("key", self.key_of(&key.digest).json())]),
             ),
+            CtxInput::TierEvict { digest } => (
+                "TierEvict",
+                Json::obj(vec![("key", self.key_of(digest).json())]),
+            ),
         }
     }
 

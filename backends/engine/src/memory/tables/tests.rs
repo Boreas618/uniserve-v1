@@ -627,3 +627,72 @@ fn a_host_unit_is_split_into_the_pages_of_its_block() {
             .is_err()
     );
 }
+
+#[test]
+fn temporary_host_region_attach_enables_store_and_load_copies_and_detach_removes_it() {
+    const TEMP_HOST: u8 = 4;
+    let mut tables = BlockTables::new(GROUP, &[(ARENA, 1 << 20)], &[2, 0]);
+    let owner = OwnerId(11);
+    let attach = Request::Attach {
+        owner,
+        group: GROUP,
+    };
+    tables
+        .map(
+            5,
+            RequestId(1),
+            Some(&attach),
+            &Completion::Attached { slot: 5 },
+        )
+        .unwrap();
+
+    // Before attaching TEMP_HOST, a Load copying from TEMP_HOST into ARENA is refused.
+    let load = Request::Load {
+        owner,
+        class: KV,
+        at: 0,
+        keys: keys(1),
+    };
+    let loaded = Completion::Copy {
+        group: GROUP,
+        keys: keys(1),
+        from: vec![page(TEMP_HOST, 8192, 8192)],
+        to: kv_block(ARENA, 1 << 20),
+        encodings: None,
+        parts: Vec::new(),
+    };
+    assert!(tables.map(5, RequestId(2), Some(&load), &loaded).is_err());
+
+    // After attaching TEMP_HOST with this rank's part bit 0, both Store and Load queue exact pages.
+    tables.attach_host_regions(&[(TEMP_HOST, 8192)], &[(TEMP_HOST, Some(0))]);
+
+    let store = Request::Store {
+        group: GROUP,
+        keys: keys(1),
+        tier: storage::runtime::Medium::Host,
+    };
+    let stored = Completion::Copy {
+        group: GROUP,
+        keys: keys(1),
+        from: kv_block(ARENA, 0),
+        to: vec![page(TEMP_HOST, 8192, 8192)],
+        encodings: None,
+        parts: vec![1],
+    };
+    tables
+        .map(u32::MAX, RequestId(3), Some(&store), &stored)
+        .unwrap();
+    let (queued, bytes) = tables.queued_copies().next().unwrap();
+    assert_eq!(queued.pages.len(), 2);
+    assert_eq!(bytes, 8192);
+    tables.start_copy().unwrap();
+
+    tables.map(5, RequestId(4), Some(&load), &loaded).unwrap();
+    let (queued, _) = tables.queued_copies().next().unwrap();
+    assert_eq!(queued.pages.len(), 2);
+    tables.start_copy().unwrap();
+
+    // After detaching TEMP_HOST, copies from TEMP_HOST are once again rejected.
+    tables.detach_host_regions(&[TEMP_HOST]);
+    assert!(tables.map(5, RequestId(5), Some(&load), &loaded).is_err());
+}

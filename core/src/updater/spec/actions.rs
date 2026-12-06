@@ -129,10 +129,9 @@ pub open spec fn spec_threshold(pre: SpecState, post: SpecState) -> bool {
     }
 }
 
-/// 10. Engine event wake / room reply / relaunch (`Updater.tla` `AdvanceUpdater`, `Relaunched`, `RoomMade`).
+/// 10. Engine event wake / relaunch (`Updater.tla` `AdvanceUpdater`, `Relaunched`).
 pub open spec fn spec_engine_event(pre: SpecState, post: SpecState) -> bool {
     &&& (spec_updater_events(pre.daemon, post.daemon)
-        || spec_updater_room_made(pre.daemon, post.daemon)
         || spec_updater_relaunched(pre.daemon, post.daemon))
     &&& spec_env_unchanged(pre, post)
     &&& post.commit_decided == (pre.commit_decided || spec_daemon_has_committed(post.daemon))

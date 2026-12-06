@@ -496,8 +496,7 @@ fn a_shape_that_starts_speculating_steps_through_spare_pages_of_its_own() {
     )
     .unwrap();
     let config = drafting(3).engine_config;
-    let options =
-        crate::process::shapes::runner_options(&config, &config.graph_options()).unwrap();
+    let options = crate::process::shapes::runner_options(&config, &config.graph_options()).unwrap();
     let model = Model::from_text(Arc::clone(&drafted.model));
     let measure = runner
         .measure(&options, Some(&model), &rank.kernels)

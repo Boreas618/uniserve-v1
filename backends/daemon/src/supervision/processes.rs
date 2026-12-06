@@ -196,7 +196,9 @@ impl Processes {
 
     /// Whether anything was recorded since [`Self::journal`].
     pub(crate) fn journaled(&self) -> bool {
-        self.journal.as_ref().is_some_and(|journal| !journal.is_empty())
+        self.journal
+            .as_ref()
+            .is_some_and(|journal| !journal.is_empty())
     }
 
     /// Records `output` while a trace records what is sent.
@@ -862,7 +864,6 @@ mod tests {
         );
         launch.predecessor = Some(proto::request::wire::Predecessor {
             epoch: 1,
-            lent: 0.0,
             ..Default::default()
         });
         launch

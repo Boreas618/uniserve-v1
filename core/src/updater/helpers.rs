@@ -192,15 +192,6 @@ pub(super) fn fmt_target_unstarted(launch: u64, reason: &str) -> String {
     out
 }
 
-pub(super) fn fmt_room_refused(host: &str, refused: &str) -> String {
-    let mut out = String::new();
-    out.push_str("the room the update's load asked for was not made on ");
-    out.push_str(host);
-    out.push_str(": ");
-    out.push_str(refused);
-    out
-}
-
 pub(super) fn fmt_storage_kept(epoch: u64) -> String {
     let mut out = String::new();
     out.push_str("epoch ");

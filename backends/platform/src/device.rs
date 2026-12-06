@@ -299,6 +299,7 @@ impl DeviceId {
     pub fn trim_graph_memory(self) -> Result<()> {
         let driver = driver()?;
         let device = self.handle()?;
+        let _gate = crate::driver_gate::enter_driver_op();
         driver.check(
             // SAFETY: `device` is a valid CUdevice handle obtained above.
             unsafe { (driver.device_graph_mem_trim)(device) },

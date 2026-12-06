@@ -14,6 +14,7 @@
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 
+use platform::private::{self, PrivateAllocation};
 use platform::{
     DeviceAllocation, DeviceId, DeviceRange, DualMapping, HostRegistration, Lease, PeerMapping,
     Protection, Quiet, SegmentKind, SegmentedMapping, WriteLease,
@@ -32,7 +33,10 @@ pub struct Storage {
 
 /// What a [`Storage`] holds.
 enum Kind {
-    /// Device storage this process created and holds.
+    /// Process-private device storage carved from `platform::private` (pre-booked in
+    /// `Item::Private` or `Item::Shadow` before `cuMemCreate`).
+    Private(PrivateAllocation),
+    /// Exportable device storage this process created and holds (standalone local storage).
     Device(DeviceAllocation),
     /// A device allocation the Storage Server retains, mapped into this process through its
     /// descriptor. Behind a lock because an expert commit replaces the physical allocation
@@ -64,13 +68,28 @@ enum Kind {
     },
 }
 
-/// A shared mapping of a host memfd, registered with CUDA so device copies read and write it
-/// directly. The registration states the mapped range.
+/// A shared mapping of a host memfd, registered incrementally in page-aligned contiguous prefix
+/// slices with CUDA so device copies read and write it directly without pinning unused tail pages.
 struct HostMapping {
-    /// The registration of the mapped range. Fields drop in declaration order, so the
-    /// registration ends before `memory` unmaps the range.
-    registration: HostRegistration,
+    /// Registered contiguous slices covering `[0, registered_bytes)` of `memory`. Fields drop in
+    /// declaration order, so every registration unregisters before `memory` unmaps the range.
+    registrations: Mutex<HostRegistrations>,
+    /// Base virtual address of `memory` (immutable for the lifetime of this mapping).
+    address: u64,
+    /// Total virtual length of `memory` in bytes.
+    total_bytes: usize,
     _memory: SharedMap,
+}
+
+/// Incremental CUDA host-registration state for [`HostMapping`].
+struct HostRegistrations {
+    device: DeviceId,
+    read_only: bool,
+    /// Total bytes registered from byte 0 across `slices`.
+    registered_bytes: usize,
+    /// Contiguous non-overlapping registrations `(start_offset, registration)` sorted by
+    /// `start_offset`.
+    slices: Vec<(usize, HostRegistration)>,
 }
 
 /// A shared mapping of a memfd into this process, unmapped when dropped.
@@ -87,11 +106,25 @@ impl Drop for SharedMap {
 }
 
 impl HostMapping {
-    /// Maps `bytes` of `descriptor` from its start, writable or read-only, and registers the
-    /// mapping in `device`'s context.
-    fn map(descriptor: &OwnedFd, bytes: usize, device: DeviceId, writable: bool) -> Result<Self> {
+    /// Maps `total_bytes` of `descriptor` from its start, writable or read-only, and pins only
+    /// `[0, initial_register_bytes)` in `device`'s context (`cuMemHostRegister_v2`). Additional
+    /// prefix bytes up to `total_bytes` can later be pinned on demand via
+    /// [`HostMapping::register_through`].
+    fn map_prefix(
+        descriptor: &OwnedFd,
+        total_bytes: usize,
+        initial_register_bytes: usize,
+        device: DeviceId,
+        writable: bool,
+    ) -> Result<Self> {
         use std::os::fd::AsRawFd;
 
+        let register_len = initial_register_bytes.min(total_bytes);
+        if register_len == 0 {
+            return Err(Error::Invalid(
+                "host mapping initial registration must cover at least one byte".into(),
+            ));
+        }
         let protection = if writable {
             libc::PROT_READ | libc::PROT_WRITE
         } else {
@@ -103,7 +136,7 @@ impl HostMapping {
         let address = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                bytes,
+                total_bytes,
                 protection,
                 libc::MAP_SHARED,
                 descriptor.as_raw_fd(),
@@ -120,7 +153,7 @@ impl HostMapping {
         // The mapping exists from here on, so a refused registration unmaps it on the way out.
         let memory = SharedMap {
             address: address as usize,
-            bytes,
+            bytes: total_bytes,
         };
         let pointer = address.cast::<u8>();
 
@@ -128,30 +161,105 @@ impl HostMapping {
         // (GB200 reports no support) a plain registration is the only one it takes, and the
         // engine's devices still only read it, since it maps no write access.
         let read_only = !writable && HostRegistration::read_only_supported(device)?;
-        // SAFETY: the range is `memory`, which outlives the registration: the registration is
-        // the mapping's first field and so ends before `memory` unmaps the range.
+        // SAFETY: the range lies within `memory`, which outlives every registration because
+        // `registrations` is declared before `_memory` and therefore drops first.
         let registration = unsafe {
             if read_only {
-                HostRegistration::read_only(device, pointer, bytes)
+                HostRegistration::read_only(device, pointer, register_len)
             } else {
-                HostRegistration::new(device, pointer, bytes)
+                HostRegistration::new(device, pointer, register_len)
             }
         }?;
 
         Ok(Self {
-            registration,
+            address: registration.address(),
+            total_bytes,
+            registrations: Mutex::new(HostRegistrations {
+                device,
+                read_only,
+                registered_bytes: register_len,
+                slices: vec![(0, registration)],
+            }),
             _memory: memory,
         })
+    }
+
+    /// Extends page-locked CUDA registration through `target_bytes` (`<= total_bytes`), pinning
+    /// only the newly added suffix `[registered_bytes, target_bytes)`. Callers must keep every
+    /// non-final boundary OS-page-aligned and unit-aligned so individual transfers never cross
+    /// two registrations.
+    fn register_through(&self, target_bytes: usize) -> Result<()> {
+        let clamped = target_bytes.min(self.total_bytes);
+        let mut state = lock(&self.registrations);
+        if clamped <= state.registered_bytes {
+            return Ok(());
+        }
+        let start = state.registered_bytes;
+        let delta = clamped - start;
+        let pointer = (self.address as *mut u8).wrapping_add(start);
+        // SAFETY: `start + delta <= self.total_bytes`, so `[base + start, base + start + delta)`
+        // lies strictly inside `_memory`, outlives this registration (`registrations` drops before
+        // `_memory`), and does not overlap any earlier slice in `state.slices`.
+        let registration = unsafe {
+            if state.read_only {
+                HostRegistration::read_only(state.device, pointer, delta)
+            } else {
+                HostRegistration::new(state.device, pointer, delta)
+            }
+        }?;
+        state.slices.push((start, registration));
+        state.registered_bytes = clamped;
+        Ok(())
+    }
+
+    /// Resolves `[offset, offset + bytes)` within a single registered slice, failing if the range
+    /// reaches past the currently registered prefix or spans two separate registrations.
+    fn slice_range(&self, offset: usize, bytes: usize) -> Result<DeviceRange> {
+        let end = offset.checked_add(bytes).ok_or_else(|| {
+            Error::Invalid("host range offset + bytes overflows address space".into())
+        })?;
+        let state = lock(&self.registrations);
+        if end > state.registered_bytes {
+            return Err(Error::Invalid(format!(
+                "{bytes} bytes from byte {offset} reach past the registered {} bytes of host \
+                 mapping",
+                state.registered_bytes
+            )));
+        }
+        let idx = state
+            .slices
+            .partition_point(|(start, _)| *start <= offset)
+            .checked_sub(1)
+            .ok_or_else(|| Error::Invalid("host mapping holds no registered slice".into()))?;
+        let (start, reg) = &state.slices[idx];
+        let local_offset = offset - start;
+        Ok(DeviceRange::from(reg).slice(local_offset, bytes)?)
+    }
+
+    /// Total bytes registered from byte 0 so far.
+    fn registered_bytes(&self) -> usize {
+        lock(&self.registrations).registered_bytes
+    }
+
+    /// Range of the first registered slice (equals the whole mapping for full-range mappings).
+    fn primary_range(&self) -> DeviceRange {
+        let state = lock(&self.registrations);
+        state
+            .slices
+            .first()
+            .map_or(DeviceRange::EMPTY, |(_, reg)| DeviceRange::from(reg))
     }
 }
 
 impl Storage {
-    /// Linear device storage on `device`. Contents are uninitialized.
+    /// Ledger-backed process-private device storage on `device`, carved from `platform::private`
+    /// (`Item::Private` for serving ranks, `Item::Shadow` for the shadow sandbox). Contents are
+    /// uninitialized.
     pub(crate) fn linear(device: DeviceId, bytes: usize) -> Result<Arc<Self>> {
-        let allocation = DeviceAllocation::linear(device, bytes)?;
+        let allocation = private::allocate(device, bytes)?;
 
         Ok(Arc::new(Self {
-            kind: Kind::Device(allocation),
+            kind: Kind::Private(allocation),
         }))
     }
 
@@ -164,18 +272,6 @@ impl Storage {
         access: &[DeviceId],
     ) -> Result<Arc<Self>> {
         let allocation = DeviceAllocation::exportable(device, bytes, access)?;
-
-        Ok(Arc::new(Self {
-            kind: Kind::Device(allocation),
-        }))
-    }
-
-    /// Device storage this process creates and holds, of the kind a Storage Server can retain
-    /// through a POSIX descriptor: a table a model writes after its load, which lives as long as
-    /// this process. The length is rounded up to the allocation granularity. Contents are
-    /// uninitialized.
-    pub(crate) fn retainable(device: DeviceId, bytes: usize) -> Result<Arc<Self>> {
-        let allocation = DeviceAllocation::retainable(device, bytes, &[])?;
 
         Ok(Arc::new(Self {
             kind: Kind::Device(allocation),
@@ -418,11 +514,57 @@ impl Storage {
         device: DeviceId,
         writable: bool,
     ) -> Result<Arc<Self>> {
-        let mapping = HostMapping::map(&descriptor, bytes, device, writable)?;
+        Self::map_host_prefix(&descriptor, bytes, bytes, device, writable)
+    }
+
+    /// Maps `total_bytes` of host storage `descriptor` while pinning only the initial prefix
+    /// `[0, initial_register_bytes)` with `cuMemHostRegister_v2`, allowing temporary switch host
+    /// regions to grow registration incrementally via [`Storage::register_host_through`].
+    pub(crate) fn map_host_prefix(
+        descriptor: &OwnedFd,
+        total_bytes: usize,
+        initial_register_bytes: usize,
+        device: DeviceId,
+        writable: bool,
+    ) -> Result<Arc<Self>> {
+        let mapping = HostMapping::map_prefix(
+            descriptor,
+            total_bytes,
+            initial_register_bytes,
+            device,
+            writable,
+        )?;
 
         Ok(Arc::new(Self {
             kind: Kind::HostMapped(mapping),
         }))
+    }
+
+    /// Extends page-locked registration on a [`Storage::map_host_prefix`] mapping through
+    /// `target_bytes`, pinning only the newly added suffix.
+    pub(crate) fn register_host_through(&self, target_bytes: usize) -> Result<()> {
+        match &self.kind {
+            Kind::HostMapped(mapping) => mapping.register_through(target_bytes),
+            _ => Err(Error::State(
+                "only host-mapped storage supports incremental host registration",
+            )),
+        }
+    }
+
+    /// Returns a page-locked [`Lease`] over `[offset, offset + bytes)` of a host-mapped storage,
+    /// verifying that the slice lies strictly within one live CUDA host registration.
+    pub(crate) fn host_lease(self: &Arc<Self>, offset: u64, bytes: u64) -> Result<Lease> {
+        let Kind::HostMapped(mapping) = &self.kind else {
+            return Err(Error::State("host_lease requires host-mapped storage"));
+        };
+        let off = usize::try_from(offset)
+            .map_err(|_| Error::Invalid("host lease offset exceeds usize".into()))?;
+        let len = usize::try_from(bytes)
+            .map_err(|_| Error::Invalid("host lease length exceeds usize".into()))?;
+        let range = mapping.slice_range(off, len)?;
+        // SAFETY: `range` lies inside a live `HostRegistration` owned by `self`, and `Lease` holds
+        // an `Arc<Storage>` keeping both the registration and its underlying `SharedMap` alive.
+        Ok(unsafe { Lease::page_locked(Arc::clone(self), range) })
     }
 
     /// Puts the physical allocation `source` maps at this storage's address, read-only: a
@@ -459,6 +601,7 @@ impl Storage {
     /// The device the allocation is on; `None` for host storage.
     pub(crate) fn device(&self) -> Option<DeviceId> {
         match &self.kind {
+            Kind::Private(allocation) => Some(allocation.device()),
             Kind::Device(allocation) => Some(allocation.device()),
             Kind::Mapped(mapping) => Some(lock(mapping).device()),
             Kind::Segmented { device, .. } | Kind::DualSegmented { device, .. } => Some(*device),
@@ -470,12 +613,13 @@ impl Storage {
     /// otherwise.
     pub(crate) fn address(&self) -> u64 {
         match &self.kind {
+            Kind::Private(allocation) => allocation.address(),
             Kind::Device(allocation) => allocation.address(),
             Kind::Mapped(mapping) => lock(mapping).address(),
             Kind::Segmented { range, .. } | Kind::DualSegmented { range, .. } => {
                 range.ptr().address()
             }
-            Kind::HostMapped(mapping) => mapping.registration.address(),
+            Kind::HostMapped(mapping) => mapping.address,
         }
     }
 
@@ -489,6 +633,9 @@ impl Storage {
     /// ([`Storage::release_segments`]) holds pages a kernel reaches through a device table's
     /// index, which the buffer pool's rules govern, not a lease.
     pub(crate) fn lease(self: &Arc<Self>) -> Lease {
+        if let Kind::Private(allocation) = &self.kind {
+            return allocation.lease();
+        }
         let range = self.range();
         // SAFETY: a storage unmaps and frees its memory in its drop, which the shared handle
         // defers until the lease's last copy is gone; the segments released before are the
@@ -506,20 +653,22 @@ impl Storage {
     /// peer or segmented mapping, or the host registration.
     pub(crate) fn range(&self) -> DeviceRange {
         match &self.kind {
+            Kind::Private(allocation) => allocation.range(),
             Kind::Device(allocation) => DeviceRange::from(allocation),
             Kind::Mapped(mapping) => DeviceRange::from(&*lock(mapping)),
             Kind::Segmented { range, .. } | Kind::DualSegmented { range, .. } => *range,
-            Kind::HostMapped(mapping) => DeviceRange::from(&mapping.registration),
+            Kind::HostMapped(mapping) => mapping.primary_range(),
         }
     }
 
     /// The length of the allocation in bytes.
     pub(crate) fn bytes(&self) -> usize {
         match &self.kind {
+            Kind::Private(allocation) => allocation.bytes(),
             Kind::Device(allocation) => allocation.len(),
             Kind::Mapped(mapping) => lock(mapping).len(),
             Kind::Segmented { range, .. } | Kind::DualSegmented { range, .. } => range.bytes(),
-            Kind::HostMapped(mapping) => mapping.registration.len(),
+            Kind::HostMapped(mapping) => mapping.registered_bytes(),
         }
     }
 

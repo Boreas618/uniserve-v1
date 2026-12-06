@@ -1612,6 +1612,7 @@ impl Region {
             final(self).free_units == 0,
             final(self).free@.len() == 0,
             final(self).free_set().union(final(self).outside_set()) =~= old(self).free_set().union(old(self).outside_set()),
+            final(self).units <= old(self).units,
             final(self).units as int - final(self).free_units as int == old(self).units as int - old(self).free_units as int,
             final(self).span == old(self).span,
             final(self).memory == old(self).memory,
@@ -2128,6 +2129,7 @@ impl Region {
             final(self).span == old(self).span,
             final(self).memory == old(self).memory,
             final(self).free_set().union(final(self).outside_set()) =~= old(self).free_set().union(old(self).outside_set()),
+            final(self).units <= old(self).units,
             final(self).units as int - final(self).free_units as int == old(self).units as int - old(self).free_units as int,
             end == 0 ==> final(self).free_units == 0 && final(self).free@.len() == 0,
             forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
@@ -2167,6 +2169,7 @@ impl Region {
                 kept_sum as int + runs_sum(self.free@.subrange(i as int, n as int)) + runs_sum(self.outside@)
                     == old(self).free_units as int + runs_sum(old(self).outside@),
                 self.units as int + runs_sum(self.outside@) == hi as int - lo as int,
+                self.units <= old(self).units,
                 self.free_units as int == kept_sum as int + runs_sum(self.free@.subrange(i as int, n as int)),
                 self.free_units <= self.units,
                 end == 0 ==> kept@.len() == 0 && kept_sum == 0,

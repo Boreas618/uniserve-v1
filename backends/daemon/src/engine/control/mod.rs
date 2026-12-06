@@ -65,15 +65,10 @@ pub enum NodeOp<'a> {
         epochs: &'a [u64],
         hosts: &'a [String],
     },
-    /// Retires `retire` on `host`: the deployment's claim there is made for `epoch`, keeping its
-    /// `scopes`, and the storage of the retired epochs on the node ends, but for what an epoch
-    /// that stays maps. The caller states only epochs whose engines are proven ended.
-    RetireEpochs {
-        host: &'a str,
-        epoch: u64,
-        scopes: &'a [process::Scope],
-        retire: &'a [u64],
-    },
+    /// Expires every pending Storage Server admission or reclaim request of `epoch` across every
+    /// joined node, lifting any reclaim demands held solely for that epoch (used when an epoch
+    /// update is abandoned, rolled back, or fails preparation).
+    ExpirePending { epoch: u64 },
     /// Halves (`true`) or restores (`false`) transfer link byte budgets on every node.
     ThrottleTransfers { halve: bool },
     /// Updates Storage Server settings on every joined node.
@@ -87,6 +82,7 @@ pub enum NodeOp<'a> {
 pub enum NodeReply {
     Empty,
     StorageReports(Vec<NodeUsage>),
+    ExpiredPending(u64),
     ThrottledHosts(Vec<String>),
     NodeSpans(Vec<(String, Vec<service::span::Span>)>),
 }
@@ -715,14 +711,8 @@ impl EngineControl {
                 self.publish_epochs(epochs, hosts)?;
                 Ok(NodeReply::Empty)
             }
-            NodeOp::RetireEpochs {
-                host,
-                epoch,
-                scopes,
-                retire,
-            } => {
-                self.retire_epochs(host, epoch, scopes, retire)?;
-                Ok(NodeReply::Empty)
+            NodeOp::ExpirePending { epoch } => {
+                self.expire_pending(epoch).map(NodeReply::ExpiredPending)
             }
             NodeOp::ThrottleTransfers { halve } => self
                 .throttle_transfers(halve)
@@ -851,49 +841,43 @@ impl EngineControl {
         Ok(())
     }
 
-    /// Claims the deployment at the Storage Server of `host` for `epoch`, keeping `scopes`, and
-    /// retires `retire` there with the claim ([`NodeOp::RetireEpochs`]).
+    /// Expires pending Storage Server requests of `epoch` on every joined node
+    /// ([`NodeOp::ExpirePending`]), returning the total count expired across nodes.
     ///
     /// # Errors
     ///
-    /// Fails when the daemon cannot be reached, or the node refuses the claim or does not reply.
-    fn retire_epochs(
-        &self,
-        host: &str,
-        epoch: u64,
-        scopes: &[process::Scope],
-        retire: &[u64],
-    ) -> anyhow::Result<()> {
-        let (mut connection, _) = self.processes.connect()?;
-        connection.deliver(&process::Upstream {
-            kind: Some(upstream::Kind::Request(process::Request {
-                id: 1,
-                kind: Some(request::Kind::Claim(process::Claim {
-                    host: host.to_owned(),
-                    deployment: self.processes.deployment.clone(),
-                    scopes: scopes.to_vec(),
-                    // The node's daemon states the deployment's Storage Server settings, the
-                    // leader's the deployment's peer secret.
-                    storage: None,
-                    epoch,
-                    retire: retire.to_vec(),
-                    release: Vec::new(),
-                    peer_secret: Vec::new(),
+    /// Fails when a node's daemon cannot be reached or refuses.
+    fn expire_pending(&self, epoch: u64) -> anyhow::Result<u64> {
+        let (mut connection, nodes) = self.processes.connect()?;
+        let mut total = 0_u64;
+        for (index, node) in nodes.iter().enumerate() {
+            connection.deliver(&process::Upstream {
+                kind: Some(upstream::Kind::Request(process::Request {
+                    id: index as u64 + 1,
+                    kind: Some(request::Kind::ExpirePending(process::ExpirePending {
+                        host: node.host.clone(),
+                        deployment: self.processes.deployment.clone(),
+                        epoch,
+                    })),
                 })),
-            })),
-        })?;
-        let message: process::Downstream = connection
-            .recv_next()
-            .context("the daemon closed the connection before it replied to the claim")?;
-        let Some(downstream::Kind::Reply(reply)) = message.kind else {
-            anyhow::bail!("the daemon did not reply to the claim");
-        };
-        anyhow::ensure!(
-            reply.error.is_empty(),
-            "retiring epochs {retire:?} at {host}: {}",
-            reply.error
-        );
-        Ok(())
+            })?;
+            let message: process::Downstream = connection
+                .recv_next()
+                .context("the daemon closed the connection before it reported pending expiry")?;
+            let Some(downstream::Kind::Reply(reply)) = message.kind else {
+                anyhow::bail!("the daemon did not reply to ExpirePending");
+            };
+            anyhow::ensure!(
+                reply.error.is_empty(),
+                "expiring pending requests for epoch {epoch} at {}: {}",
+                node.host,
+                reply.error
+            );
+            if let Some(reply::Kind::PendingExpired(expired)) = reply.kind {
+                total = total.saturating_add(expired.expired);
+            }
+        }
+        Ok(total)
     }
 
     /// Has every node's daemon halve, or restore when not `halve`, the byte

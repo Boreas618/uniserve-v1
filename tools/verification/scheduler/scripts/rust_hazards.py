@@ -65,6 +65,8 @@ SAFETY_RS = "core/src/scheduler/safety.rs"
 EXECUTOR_RS = "core/src/scheduler/executor.rs"
 RANK_RS = "core/src/scheduler/executor/rank.rs"
 WORD_RS = "core/src/scheduler/executor/word.rs"
+SERVING_PREEMPT_RS = "core/src/serving/ops/preemption.rs"
+SERVING_DECISION_RS = "core/src/serving/ops/decision.rs"
 
 # Engine guards of the hazards whose code lives in the engine, checked verbatim so that a change
 # of them is seen here.
@@ -116,6 +118,7 @@ ENGINE_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
 )
 
 HARNESS_RS = core_rs.COMMON_RS + core_rs.RUNS_RS + (HERE / "harness.rs").read_text()
+SERVING_HARNESS_RS = (HERE / "serving_harness.rs").read_text()
 
 
 def guard(
@@ -228,6 +231,55 @@ MODEL = shared_hazards.ModelSpec(
             "    } else {\n        other\n    }\n}",
             "        res == spec_merge(stamp, other),\n{\n    0\n}",
             EXECUTOR_RS,
+        ),
+    ),
+)
+
+SERVING_MODEL = shared_hazards.ModelSpec(
+    name="serving",
+    roots=("serving",),
+    harness_rs=SERVING_HARNESS_RS,
+    hazards=(
+        guard(
+            "EvictRoCacheOnRwShortage",
+            "DualArenaReliefIsolation",
+            "    match (shortage_role, cache_role) {\n"
+            "        (ArenaRole::Mutable, ArenaRole::Immutable) => false,\n"
+            "        _ => true,\n"
+            "    }",
+            "    let _ = (shortage_role, cache_role);\n    true",
+            SERVING_PREEMPT_RS,
+        ),
+        guard(
+            "CreditRoEvictToRw",
+            "DualArenaReliefIsolation",
+            "    match cache_role {\n"
+            "        ArenaRole::Immutable => false,\n"
+            "        ArenaRole::Mutable => true,\n"
+            "    }",
+            "    let _ = cache_role;\n    true",
+            SERVING_PREEMPT_RS,
+        ),
+        guard(
+            "PreemptZeroPageVictim",
+            "NoZeroPagePreemption",
+            "            if c.oversized && c.held_rw > 0 && !(alone && c.request == short_req) {",
+            "            if c.oversized && !(alone && c.request == short_req) {",
+            SERVING_PREEMPT_RS,
+        ),
+        guard(
+            "StarveDecodeBehindGrowingShortage",
+            "ShortWaitExclusionAndWake",
+            "        self.demand(request, 0);",
+            "        let _ = request;",
+            SERVING_PREEMPT_RS,
+        ),
+        guard(
+            "SpinOnZeroPlaced",
+            "NoZeroPlacedBusySpin",
+            "        if !self.has_deferrable_withheld() {\n            return None;\n        }",
+            "        if false && !self.has_deferrable_withheld() {\n            return None;\n        }",
+            SERVING_DECISION_RS,
         ),
     ),
 )
@@ -390,8 +442,12 @@ def main() -> int:
     if not ok:
         return 1
 
-    # The unmutated source passes the harness and the Verus laws.
+    # The unmutated source passes both harnesses and the Verus laws.
     ok, msg = shared_hazards.build_and_run_case(MODEL, None, deps_tuple)
+    print(msg)
+    if not ok:
+        return 1
+    ok, msg = shared_hazards.build_and_run_case(SERVING_MODEL, None, deps_tuple)
     print(msg)
     if not ok:
         return 1
@@ -417,6 +473,15 @@ def main() -> int:
                 shared_hazards.build_and_run_case, MODEL, haz, deps_tuple
             )
             for haz in MODEL.hazards
+        ]
+        futures += [
+            pool.submit(
+                shared_hazards.build_and_run_case,
+                SERVING_MODEL,
+                haz,
+                deps_tuple,
+            )
+            for haz in SERVING_MODEL.hazards
         ]
         futures += [
             pool.submit(run_verus_law_case, haz, True, deps_tuple)

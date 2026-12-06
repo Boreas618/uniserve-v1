@@ -620,11 +620,6 @@ LEMMA SpawnAskS ==
   PROVE  WorldS(SpawnAsk(w, launch)) /\ U(SpawnAsk(w, launch)) = U(w)
   BY AskS DEF SpawnAsk
 
-LEMMA RefuseRoomS ==
-  ASSUME NEW w, WorldS(w), NEW launch, NEW r
-  PROVE  WorldS(RefuseRoom(w, launch, r)) /\ U(RefuseRoom(w, launch, r)) = U(w)
-  BY SendPlainS DEF RefuseRoom
-
 -----------------------------------------------------------------------------
 (* Epoch records, phases, the end of an update.                             *)
 

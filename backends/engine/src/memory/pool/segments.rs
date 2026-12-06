@@ -30,6 +30,10 @@ pub struct PlaneSegment {
     /// Whether the rank creates the segment when its storage does not exist; one that is not
     /// created is left unmapped, as a segment given back.
     pub create: bool,
+    /// Whether this segment already existed in the Storage Server's region segment table at
+    /// `Open` (`of_table`) and will be zero-copy imported rather than freshly allocated, even on
+    /// same-epoch rollback where `segment.epoch == epoch`.
+    pub existing: bool,
 }
 
 /// The units of one segment of a cache whose planes take `plane_bytes` per unit on a device of
@@ -95,6 +99,7 @@ pub fn own(
                     units,
                 },
                 create: true,
+                existing: false,
             })
             .collect(),
     )
@@ -132,6 +137,7 @@ pub fn of_table(table: &[(storage::Segment, u32, u32)]) -> Result<Vec<PlaneSegme
                     units: *units,
                 },
                 create: true,
+                existing: true,
             })
         })
         .collect()
@@ -209,7 +215,17 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(of_table(&table)?, made);
+        let from_table = of_table(&table)?;
+        assert_eq!(from_table.len(), made.len());
+        assert!(
+            from_table
+                .iter()
+                .zip(made.iter())
+                .all(|(imported, created)| imported.segment == created.segment
+                    && imported.create == created.create
+                    && imported.existing
+                    && !created.existing)
+        );
         assert!(of_table(&[])?.is_empty());
 
         // A table whose segments do not lie back to back from unit 0 lays out no planes.

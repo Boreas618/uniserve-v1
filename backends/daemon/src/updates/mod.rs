@@ -118,7 +118,6 @@ fn report_of(report: &process::Report) -> Value {
         Some(report::Kind::Serving(serving)) => json!({"k": "serving", "g": serving.generation}),
         Some(report::Kind::Drained(drained)) => json!({"k": "drained", "epoch": drained.epoch}),
         Some(report::Kind::Shrunk(shrunk)) => json!({"k": "shrunk", "host": shrunk.host}),
-        Some(report::Kind::RoomWanted(wanted)) => json!({"k": "room_wanted", "id": wanted.id}),
         // A wrong value an engine computed is the model's incorrect fault, every other one its
         // fault (`Convergence.tla` `Fault`).
         _ => match Failure::of_report(report) {
@@ -173,8 +172,6 @@ pub(crate) struct Updater {
     phase: tokio::sync::watch::Sender<Option<(u64, Phase)>>,
     transitions: tokio::sync::mpsc::UnboundedSender<Transition>,
     entered: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Transition>>>,
-    rooms: tokio::sync::mpsc::UnboundedSender<core::Room>,
-    asked: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<core::Room>>>,
     /// Woken whenever the machine asks the leader to start an engine of the previous epoch
     /// again ([`Self::relaunches`]).
     relaunch: tokio::sync::Notify,
@@ -293,7 +290,6 @@ impl Commits {
 #[derive(Default)]
 struct Driven {
     entered: Vec<(u64, Phase)>,
-    rooms: Vec<core::Room>,
     ended: Option<(u64, UpdateReport)>,
     /// The targets lost on trial, each by its update and launch.
     lost: Vec<(u64, u64)>,
@@ -364,7 +360,6 @@ impl Updater {
     /// The updater of the deployment whose engines `processes` commands.
     pub(crate) fn new(epochs: Arc<Epochs>, processes: Processes) -> Self {
         let (transitions, entered) = tokio::sync::mpsc::unbounded_channel();
-        let (rooms, asked) = tokio::sync::mpsc::unbounded_channel();
         Self {
             epochs,
             deployment: processes.deployment().to_owned(),
@@ -391,8 +386,6 @@ impl Updater {
             phase: tokio::sync::watch::Sender::new(None),
             transitions,
             entered: Mutex::new(Some(entered)),
-            rooms,
-            asked: Mutex::new(Some(asked)),
             relaunch: tokio::sync::Notify::new(),
             program: tokio::sync::Notify::new(),
             restart: tokio::sync::Notify::new(),
@@ -594,10 +587,6 @@ impl Updater {
             core::Output::Revoke(revoke) => {
                 state.revocations.push(revoke);
                 driven.revocation = true;
-                return None;
-            }
-            core::Output::AskRoom(room) => {
-                driven.rooms.push(room);
                 return None;
             }
             other => {
@@ -820,12 +809,9 @@ impl Updater {
             .min()
     }
 
-    /// Publishes phase transitions, room requests, relaunches and watch updates collected by
+    /// Publishes phase transitions, relaunches and watch updates collected by
     /// [`Self::drive`].
     fn publish(&self, state: &State, driven: Driven, now_ns: u64) {
-        for wanted in driven.rooms {
-            let _ = self.rooms.send(wanted);
-        }
         // One reader takes each kind of effect: a wake that finds it not waiting is kept for its
         // next wait.
         if driven.relaunch {
@@ -969,15 +955,8 @@ impl Updater {
         service::lock(&self.entered).take()
     }
 
-    /// The asks of epoch updates' targets for room in their GPUs' quotas, for the one reader that
-    /// has the serving engines make it and reports each by consuming it ([`Self::done`]); `None`
-    /// once taken.
-    pub(crate) fn room_asks(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<core::Room>> {
-        service::lock(&self.asked).take()
-    }
-
-    /// Gives the machine the end of an effect the leader carried out (a room it made, an engine
-    /// it started again), which `ended` makes by consuming the effect, at the updater's time.
+    /// Gives the machine the end of an effect the leader carried out (an engine it started
+    /// again), which `ended` makes by consuming the effect, at the updater's time.
     pub(crate) fn done(&self, ended: impl FnOnce(u64) -> core::Input) {
         let mut state = self.lock();
         let now_ns = self.now_ns();

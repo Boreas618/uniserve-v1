@@ -142,6 +142,21 @@ impl Tally {
         }
     }
 
+    /// Whether `(dep, epoch)` currently retains at least one KV [`StorageTag::CacheSegment`] on
+    /// `location`.
+    pub(super) fn epoch_holds_cache_segments(
+        &self,
+        dep: DeploymentId,
+        location: LocationId,
+        epoch: u64,
+    ) -> bool {
+        self.quotas.get(&(dep, location)).is_some_and(|entries| {
+            entries.keys().any(|(tag, _, epochs, _)| {
+                *tag == StorageTag::CacheSegment && epochs.contains(&epoch)
+            })
+        })
+    }
+
     /// Counts every storage of `ledger` afresh against `names` and `storages`.
     pub(super) fn from_ledger(
         ledger: &hlse_core::device_storage::DeviceStorage,
@@ -451,8 +466,6 @@ impl Server {
                         })
                         .collect(),
                     host_link_bytes_per_second: self.host_link(gpu),
-                    transfer_context: 0,
-                    transfer_staging: 0,
                 })
             })
             .collect()

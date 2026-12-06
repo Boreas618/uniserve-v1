@@ -267,11 +267,7 @@ fn sample(leader: &Leader, recorder: &Recorder) {
         }
     };
 
-    set(
-        "hlse_requests_held",
-        &Labels::new(),
-        leader.held() as f64,
-    );
+    set("hlse_requests_held", &Labels::new(), leader.held() as f64);
     for (ordinal, replica) in leader.replicas().iter().enumerate() {
         let status = replica.status();
         let at: Labels = [("replica".to_owned(), ordinal.to_string())].into();
@@ -399,7 +395,9 @@ mod tests {
             .store()
             .events_after(0, 16)
             .into_iter()
-            .filter(|e| e.kind == Kind::Log && e.labels.get("source").map(String::as_str) == Some("node"))
+            .filter(|e| {
+                e.kind == Kind::Log && e.labels.get("source").map(String::as_str) == Some("node")
+            })
             .collect();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].fields["state"], "starting");
@@ -605,8 +603,6 @@ mod tests {
                     },
                 ],
                 host_link_bytes_per_second: None,
-                transfer_context: 0,
-                transfer_staging: 0,
             }],
             host_storage: HostStorage {
                 available: 1000,

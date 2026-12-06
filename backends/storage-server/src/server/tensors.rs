@@ -294,8 +294,16 @@ impl Server {
             Reserver::Transfer => None,
         };
         if raises_bytes > 0
-            && self.must_queue_on(location, owner)
-            && let Some(held) = self.try_enqueue_admission(
+            && (self.must_queue_on(location, owner)
+                || self.compute_shortfall(
+                    caller_dep_epoch,
+                    location,
+                    raises_bytes,
+                    in_quota,
+                    limit,
+                ) > 0)
+        {
+            if let Some(held) = self.try_enqueue_admission(
                 (id, request_id),
                 owner,
                 caller_dep_epoch,
@@ -309,9 +317,21 @@ impl Server {
                     limit,
                     tags: items.to_vec(),
                 }),
-            )
-        {
-            return Ok(held);
+            ) {
+                return Ok(held);
+            }
+            if self.pending_derive_rounding(location) > 0
+                && self.compute_shortfall(caller_dep_epoch, location, raises_bytes, in_quota, limit)
+                    > 0
+            {
+                return Err((
+                    ErrorKind::Quota,
+                    format!(
+                        "reservation on GPU {} deferred while an active derivation needs the room",
+                        platform::DeviceUuid(gpu)
+                    ),
+                ));
+            }
         }
         let prev_usage = self.device_total_usage(location);
         match self.try_reserve_immediate(id, reserver.clone(), gpu, (total, limit), items) {
@@ -563,8 +583,40 @@ impl Server {
             let location_id = self.names.location_id(location)?;
             let owner = hlse_core::device_storage::WindowOwner::Proc(id);
             let caller_dep_epoch = self.proc_dep_epoch(id);
+            // Opportunistic KV cache segment growth from a serving predecessor (or single-epoch
+            // steady state, where no older reclaimable engine epoch exists) must never suspend on
+            // `ReclaimQueue`: if a reclaim, overrun, or measurement window is active on the GPU,
+            // refuse immediately with `ErrorKind::Quota` so the predecessor's serial thread exits
+            // `grow` at once and can service incoming `Event::Reclaim` without self-deadlocking.
+            // A newer epoch opening its initial KV arena beside an older epoch enters
+            // `ReclaimQueue` normally to trigger switch-time reclaim from its predecessor.
+            if segment.is_some() && !self.segment_can_reclaim(location_id, caller_dep_epoch) {
+                let shortfall =
+                    self.compute_shortfall(caller_dep_epoch, location_id, bytes, true, None);
+                if self.is_reclaim_target_on(location_id, caller_dep_epoch)
+                    || (self.pending_derive_rounding(location_id) > 0 && shortfall > 0)
+                {
+                    return Err((
+                        ErrorKind::Quota,
+                        format!(
+                            "KV segment growth on GPU {} deferred while reclaim or an active \
+                             derivation needs the room",
+                            platform::DeviceUuid(gpu)
+                        ),
+                    ));
+                }
+                // Zero-shortfall single-epoch KV segment growth arriving behind a transient
+                // measurement window or queue falls through to `ReclaimQueue` FIFO wait (`#334`);
+                // any other non-reclaimable allocation runs immediately and returns the standard
+                // quota refusal if it exceeds the limit.
+                if shortfall > 0 || !self.must_queue_on(location_id, owner) {
+                    return self.try_allocate_immediate((id, request), location, bytes, segment);
+                }
+            }
             if self.must_queue_on(location_id, owner)
-                && let Some(held) = self.try_enqueue_admission(
+                || self.compute_shortfall(caller_dep_epoch, location_id, bytes, true, None) > 0
+            {
+                if let Some(held) = self.try_enqueue_admission(
                     (id, request),
                     owner,
                     caller_dep_epoch,
@@ -576,9 +628,21 @@ impl Server {
                         bytes,
                         segment,
                     }),
-                )
-            {
-                return Ok(held);
+                ) {
+                    return Ok(held);
+                }
+                if self.pending_derive_rounding(location_id) > 0
+                    && self.compute_shortfall(caller_dep_epoch, location_id, bytes, true, None) > 0
+                {
+                    return Err((
+                        ErrorKind::Quota,
+                        format!(
+                            "allocation on GPU {} deferred while an active derivation needs the \
+                             room",
+                            platform::DeviceUuid(gpu)
+                        ),
+                    ));
+                }
             }
             match self.try_allocate_immediate((id, request), location, bytes, segment) {
                 Ok(handling) => return Ok(handling),

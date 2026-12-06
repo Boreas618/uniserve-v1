@@ -774,9 +774,19 @@ fn the_machine_asks_a_revocation_and_takes_its_answer() {
     // The released block's page returns to the allocator with the answer, as nothing reads it.
     let mut outputs = drain(&mut fixture.pool);
     assert_eq!(outputs.pop(), Some(PoolOutput::Changed(true)));
-    let [PoolOutput::Freed { queue, pages }] = outputs.as_slice() else {
+    let [
+        PoolOutput::Fixed {
+            queue: fixed_queue,
+            pages: fixed_pages,
+            fixed: true,
+        },
+        PoolOutput::Freed { queue, pages },
+    ] = outputs.as_slice()
+    else {
         panic!("the answer freed no page: {outputs:?}");
     };
+    assert_eq!(*fixed_queue, QUEUE);
+    assert_eq!(fixed_pages, pages);
     assert_eq!(*queue, QUEUE);
     let free = fixture.free_pages.get_mut(&u32::from(UNITS)).unwrap();
     free.extend(pages.iter().map(|page| page.offset));

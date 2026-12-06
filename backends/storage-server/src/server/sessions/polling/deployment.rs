@@ -98,6 +98,11 @@ pub(in crate::server::sessions) enum Notice {
         request: u64,
         result: Result<RetainedWeights, (ErrorKind, String)>,
     },
+    /// The buffer pool lifted an active-writer peer cap for open session `client` of `deployment`.
+    RegionCapLifted {
+        deployment: String,
+        client: ClientId,
+    },
 }
 
 /// A host part as a task names it: the host, as the session's layout names
@@ -481,8 +486,10 @@ impl Deployment {
 
     /// Takes the completions the pool produced, and what it asked its queue pairs' allocators,
     /// into their queue pairs' pending records, in order ([`Carry::carry`]); the trace keeps them.
-    pub(super) fn deliver(&mut self, deployment: &str) {
+    /// Returns any [`Notice::RegionCapLifted`] emitted by the pool.
+    pub(super) fn deliver(&mut self, deployment: &str) -> Vec<Notice> {
         let mut produced = Vec::new();
+        let mut cap_lifts = Vec::new();
         while let Some((queue, id, completion)) = self.pool.next_completion() {
             let output = Output::Completion {
                 queue,
@@ -506,15 +513,30 @@ impl Deployment {
                 refused: &mut self.refused,
                 produced: &mut produced,
             };
-            if let Some(output) = to.carry(output) {
-                tracing::error!(
-                    deployment,
-                    ?output,
-                    "the buffer pool asked its thread for no allocator"
-                );
+            match to.carry(output) {
+                None => {}
+                Some(Output::RegionCapLifted { client, .. }) => {
+                    if !cap_lifts.contains(&client) {
+                        cap_lifts.push(client);
+                    }
+                }
+                Some(output) => {
+                    tracing::error!(
+                        deployment,
+                        ?output,
+                        "the buffer pool asked its thread for no allocator"
+                    );
+                }
             }
         }
         self.watch.completed(deployment, &produced);
+        cap_lifts
+            .into_iter()
+            .map(|client| Notice::RegionCapLifted {
+                deployment: deployment.to_owned(),
+                client,
+            })
+            .collect()
     }
 
     /// One turn for the deployment; returns whether the thread has work
@@ -549,6 +571,7 @@ impl Deployment {
             taken: None,
             started: Vec::new(),
             stopped: Vec::new(),
+            cap_lifts: Vec::new(),
             ledger: &mut self.ledger,
             timing: None,
         };
@@ -558,6 +581,7 @@ impl Deployment {
             busy,
             started,
             stopped,
+            cap_lifts,
             ..
         } = turn;
         self.ledger.report(deployment);
@@ -573,6 +597,10 @@ impl Deployment {
         notices.extend(stopped.into_iter().map(|task| Notice::StopTask {
             deployment: deployment.to_owned(),
             task,
+        }));
+        notices.extend(cap_lifts.into_iter().map(|client| Notice::RegionCapLifted {
+            deployment: deployment.to_owned(),
+            client,
         }));
         (busy, notices)
     }
@@ -751,6 +779,8 @@ struct Turn<'a> {
     /// The tasks to start and to stop, sent once the turn ends.
     started: Vec<(QueueId, RequestId)>,
     stopped: Vec<(QueueId, RequestId)>,
+    /// Open sessions whose active-writer peer cap rose or disappeared during this turn.
+    cap_lifts: Vec<ClientId>,
     /// The account of what the pool's inputs cost, and the input the pool is taking: its kind
     /// ([`Ledger::add`]) and when the turn handed it over.
     ledger: &'a mut Ledger,
@@ -982,6 +1012,11 @@ impl Backend<BufferPool> for Turn<'_> {
             }
             // The tick's response: whether it passed a task's deadline.
             Some(Output::Changed(late)) => self.late = Some(late),
+            Some(Output::RegionCapLifted { client, .. }) => {
+                if !self.cap_lifts.contains(&client) {
+                    self.cap_lifts.push(client);
+                }
+            }
             Some(output) => {
                 tracing::error!(
                     deployment,
@@ -1229,7 +1264,7 @@ impl Deployment {
         region: &str,
         grant: Grant,
         holders: &Holders<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<Notice>, String> {
         let Grant { epoch, first, run } = grant;
         let number = self
             .pool
@@ -1257,7 +1292,9 @@ impl Deployment {
             self.reclaim_entry(deployment, region, other);
         }
 
-        let granted = self.pool.grant_segments(number, first, &run);
+        let granted = self
+            .pool
+            .grant_segments_for(number, first, &run, Some(epoch));
         // The trace states the pool's response, which a replay holds its own to.
         let input = || Input::Grant(region.to_owned(), first, run.clone(), granted.clone());
         self.watch.acted(deployment, input);
@@ -1270,21 +1307,23 @@ impl Deployment {
                 self.granted.insert(entry, epoch);
             }
         }
-        granted
+        granted?;
+        Ok(self.deliver(deployment))
     }
 
-    /// See [`BufferPool::withdraw_segment`], for the region `region` of this deployment's pool.
+    /// See [`BufferPool::withdraw_segment_for`], for the region `region` of this deployment's pool.
     pub(super) fn withdraw(
         &mut self,
         deployment: &str,
         region: &str,
         segment: Segment,
+        by_epoch: Option<u64>,
     ) -> Result<(), String> {
         let number = self
             .pool
             .region_number(region)
             .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
-        let withdrawn = self.pool.withdraw_segment(number, segment);
+        let withdrawn = self.pool.withdraw_segment_for(number, segment, by_epoch);
         let input = || Input::Withdraw(region.to_owned(), segment, withdrawn.clone());
         self.watch.acted(deployment, input);
         if withdrawn.is_ok() {
@@ -1293,6 +1332,45 @@ impl Deployment {
             self.seen.remove(&entry);
         }
         withdrawn
+    }
+
+    /// The authoritative segment table, active-writer peer mapped cap, and open session count of
+    /// `region` in this deployment's pool.
+    pub(super) fn segments(
+        &self,
+        deployment: &str,
+        region: &str,
+        caller: Option<ClientId>,
+        caller_epoch: u64,
+    ) -> Result<(::storage::runtime::Segments, Option<u32>, u32), String> {
+        let number = self
+            .pool
+            .region_number(region)
+            .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
+        Ok(self.pool.region_peer_state(caller, caller_epoch, number))
+    }
+
+    /// Reads the authoritative arena reach, pinned running reach, and unheld cached keys strictly
+    /// past `bound_bytes` for device region `region` directly from [`BufferPool`].
+    pub(super) fn tail(
+        &self,
+        deployment: &str,
+        region: &str,
+        bound_bytes: u64,
+    ) -> Result<(u64, u64, Vec<::storage::Key>), String> {
+        let number = self
+            .pool
+            .region_number(region)
+            .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
+        let reach_bytes = self.pool.region_reach(number);
+        let running_reach_bytes = self.pool.running_reach(number);
+        let unheld_keys = self
+            .pool
+            .tail_unheld_blocks(number, bound_bytes)
+            .into_iter()
+            .map(|(_, key, _)| ::storage::Key(key.0))
+            .collect();
+        Ok((reach_bytes, running_reach_bytes, unheld_keys))
     }
 
     /// Whether this host's ledger sees the storage of the region whose table is `table`: it
@@ -1337,7 +1415,7 @@ impl Deployment {
     /// region still holds a unit of it) leaves the entry.
     fn reclaim_entry(&mut self, deployment: &str, region: &str, segment: Segment) {
         let granter = self.granted.get(&(region.to_owned(), segment)).copied();
-        match self.withdraw(deployment, region, segment) {
+        match self.withdraw(deployment, region, segment, None) {
             Ok(()) => tracing::info!(
                 deployment,
                 region,
@@ -1453,7 +1531,7 @@ impl Deployment {
         for region in &open.regions {
             self.retiring.remove(&region.name);
         }
-        let segments = regions
+        let segments: Vec<::storage::runtime::Segments> = regions
             .iter()
             .map(|(number, _)| self.pool.segments_of(*number))
             .collect();
@@ -1486,23 +1564,29 @@ impl Deployment {
     }
 
     /// Ends the session `client` of this deployment's pool and drops its queue pairs
-    /// ([`BufferPool::end`]). Returns whether it was open.
-    pub(super) fn close(&mut self, deployment: &str, client: ClientId) -> bool {
+    /// ([`BufferPool::end`]). Returns whether it was open along with any cap-lift notices.
+    pub(super) fn close(&mut self, deployment: &str, client: ClientId) -> (bool, Vec<Notice>) {
         let Some(epoch) = self.pool.epoch(client) else {
-            return false;
+            return (false, Vec::new());
         };
         // What the pool produced goes out first: the session's own
         // completions leave with its queue pairs, the others' are kept.
-        self.deliver(deployment);
+        let mut notices = self.deliver(deployment);
         self.pool.end(client);
         self.watch.acted(deployment, || Input::Close(client));
         self.queues.retain(|queue, _| queue.0 != client);
         // The questions the pool asked the session's allocators as it closed are held with the
         // others; the session's then go unanswered and its moves end unfinished, which the
-        // trace's close states.
-        self.deliver(deployment);
+        // trace's close states. Flush any completions produced while settling those unanswered
+        // questions and unfinished moves immediately so surviving sessions wake without waiting
+        // for a later poll tick.
+        notices.extend(self.deliver(deployment));
         for input in self.outstanding.close(client) {
             Machine::take(&mut self.pool, input);
+        }
+        notices.extend(self.deliver(deployment));
+        for (queue, served) in &mut self.queues {
+            served.flush(deployment, *queue);
         }
         tracing::info!(
             deployment,
@@ -1510,7 +1594,7 @@ impl Deployment {
             session = client,
             "a session with the buffer pool closed"
         );
-        true
+        (true, notices)
     }
 
     /// Retires the host region `region` of this deployment's pool ([`BufferPool::retire_region`]).

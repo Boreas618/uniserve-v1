@@ -282,6 +282,34 @@ proof fn lemma_tier_learned_preserves(pre: Contexts, post: Contexts, key: SpecKe
     } by {};
 }
 
+/// `TierEvict` preserves the invariant, C7 and C11: dropping an entry from the host tier keeps
+/// every remaining tier entry keyed and leaves all shared groups, requests and prefixes unchanged.
+proof fn lemma_tier_evict_preserves(pre: Contexts, post: Contexts, digest: Key)
+    requires
+        pre.state_wf(),
+        tier_wf(post.tier),
+        spec_tier_evict(pre, post, digest),
+    ensures
+        post.state_wf(),
+        spec_recorded(pre, post),
+        spec_handoff_keeps(pre, post),
+{
+    reveal(spec_tier_evict);
+    assert(tier_inv(post.tier.map_view(), post.ever@, post.block_size as nat)) by {
+        reveal(tier_inv);
+        assert forall|d: Key| #[trigger] post.tier.map_view().contains_key(d) implies {
+            let e = post.tier.map_view()[d];
+            &&& e.val@.len() == post.block_size as int
+            &&& e.val@ =~= key_content(e.spec_key(), post.block_size as nat)
+            &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
+        } by {
+            assert(pre.tier.map_view().contains_key(d));
+            assert(post.tier.map_view()[d] == pre.tier.map_view()[d]);
+        };
+    };
+    lemma_tier_frame(pre, post);
+}
+
 /// `Reclaim` preserves the invariant, C7 and C11: the dropped block is one no request of its
 /// group holds.
 pub(crate) proof fn lemma_reclaim_preserves(pre: Contexts, post: Contexts, block: usize)
@@ -854,6 +882,39 @@ impl Contexts {
         proof {
             lemma_stutter_keeps(*old(self), mid, *self);
             reveal(spec_tier_learned);
+        }
+    }
+
+    /// `Input::TierEvict`.
+    pub(crate) fn tier_evict(&mut self, digest: Key)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_tier_evict(*old(self), *final(self), digest)
+                || spec_stutter(*old(self), *final(self)),
+    {
+        proof {
+            reveal(tier_wf);
+        }
+        if !self.tier.contains_key(&digest) {
+            self.emit(Output::Rejected { reason: "tier evict: tier does not hold the digest" });
+            return;
+        }
+        let _ = self.tier.remove(&digest);
+
+        proof {
+            reveal(spec_tier_evict);
+            assert(spec_tier_evict(*old(self), *self, digest));
+            lemma_tier_evict_preserves(*old(self), *self, digest);
+            lemma_id_index_frame(*old(self), *self);
+            lemma_held_inv_same_reqs(*old(self), *self);
+        }
+        let ghost mid = *self;
+        self.emit(Output::TierEvicted { digest });
+        proof {
+            lemma_stutter_keeps(*old(self), mid, *self);
+            reveal(spec_tier_evict);
         }
     }
 

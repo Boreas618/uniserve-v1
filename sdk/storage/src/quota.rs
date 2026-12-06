@@ -27,34 +27,6 @@ pub struct Quota {
     /// `None` while none did. What returns from host storage to the GPU
     /// takes its bytes over this time.
     pub host_link_bytes_per_second: Option<u64>,
-    /// The device storage the Transfer Server's CUDA context takes on the
-    /// GPU while it holds one, as the host's transfer calibration states it,
-    /// whether or not a Transfer Server is connected now (one restarting, or
-    /// the next of an exec); 0 for a GPU the host's calibration does not
-    /// measure. The quota reserves it as an entry
-    /// ([`StorageTag::TransferContext`]) only while the Transfer Server holds the
-    /// context, from its first work on the GPU to its last, so a division of the GPU that
-    /// leaves room for transfers counts it whether or not it is reserved.
-    pub transfer_context: u64,
-    /// The device storage the stagings the Transfer Server keeps for the deployment's other
-    /// hosts may still take on the GPU: [`STAGING_BYTES`](crate::protocol::STAGING_BYTES), the
-    /// bound of one peer's staging on one end, for each of the deployment's other hosts
-    /// (`storage_config.peer_hosts`), less the stagings the quota reserves now
-    /// ([`StorageTag::Staging`] of the Transfer Server). The Transfer Server reserves a staging
-    /// chunk as a peer's exposure needs it, so a division of the GPU that leaves room for
-    /// transfers counts it beside the context. 0 for a deployment of one host, and on a
-    /// connection of a version before 40, which states none.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub transfer_staging: u64,
-}
-
-/// Whether `bytes` is zero: a quota that states no staging room sends none.
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes the field by reference"
-)]
-fn is_zero(bytes: &u64) -> bool {
-    *bytes == 0
 }
 
 /// One entry of a [`Quota`].

@@ -149,7 +149,9 @@
 mod frames;
 mod links;
 mod ops;
-pub use ops::Answer;
+pub use ops::{
+    Answer, cache_role_reclaimable, plan_shortage_relief, reclaim_unheld_after_preempt_allowed,
+};
 #[cfg(test)]
 mod tests;
 
@@ -175,6 +177,42 @@ verus! {
 // ---------------------------------------------------------------------------
 // What reaches the machine and what leaves it
 // ---------------------------------------------------------------------------
+
+/// Role of an arena in dual-arena (`[rw, ro]`) or single-arena shortage relief.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArenaRole {
+    /// Writable arena holding private and active pages (or the sole arena in single-arena mode).
+    Mutable,
+    /// Read-only immutable cache arena holding committed prefix blocks.
+    Immutable,
+}
+
+/// One candidate request considered by shortage relief when selecting victims to preempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReliefCandidate {
+    pub request: RequestId,
+    /// Pages held in the writable (`rw`) arena; zero means preempting frees no `rw` room.
+    pub held_rw: u64,
+    /// Pages held in the immutable (`ro`) arena (never credited toward `rw` relief).
+    pub held_ro: u64,
+    /// Whether the request is a continuation (handoff/import) rather than a fresh arrival.
+    pub is_continuation: bool,
+    /// Whether the request is currently parked waiting for room after an earlier shortage.
+    pub waiting_room: bool,
+    /// Whether the request's prompt exceeds currently mapped arena capacity.
+    pub oversized: bool,
+}
+
+/// Authoritative shortage-relief plan computed by [`plan_shortage_relief`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortagePlan {
+    /// Whether cached blocks in `cache_role` may be evicted and credited toward `shortage_role`.
+    pub evict_cache: bool,
+    /// Whether unheld cached blocks in `cache_role` may be reclaimed after a preemption.
+    pub reclaim_unheld_after_preempt: bool,
+    /// Request IDs eligible to be offered to the schedule's `preempt` callback.
+    pub victims: Vec<RequestId>,
+}
 
 /// A request the daemon routed to this scheduler.
 #[derive(Debug, PartialEq, Eq)]
@@ -478,6 +516,17 @@ pub enum Input {
     Imported(Imported),
     Listed(Listed),
     Catalogued(Catalogue),
+    /// The host tier no longer holds `digests` (e.g. a temporary switch-time host region was
+    /// detached or a host block was evicted).
+    ForgetTier { digests: Vec<Key> },
+    /// Parks `request` out of decision candidates (or marks its pending import unsubmitted and
+    /// waiting for room) after a shortage found no immediate relief.
+    DeferShortage { request: RequestId },
+    /// Wakes shortage-parked requests (on `group`, or across all groups when `None`) after room
+    /// increases or batches complete, restoring their saved demand.
+    WakeShortage { group: Option<GroupId> },
+    /// Marks the pending import of `request` as submitted to the buffer pool.
+    ImportSubmitted { request: RequestId },
 }
 
 /// A request's admission: it holds its record from here on, waiting or running.
@@ -1273,6 +1322,18 @@ pub(crate) struct Entry {
     /// about it and the scheduler holds no positions for it, so it lends ([`Lend::drains`]) once
     /// its steps in flight landed.
     pub(crate) lend_due: bool,
+    /// Parked out of decision candidates (or awaiting target-arena room for its pending import)
+    /// after a shortage found no immediate relief.
+    pub(crate) shortage_wait: bool,
+    /// Saved scheduler demand restored when [`Input::WakeShortage`] wakes a parked request.
+    pub(crate) deferred_pending: u32,
+    /// Whether this request arrived as a continuation carrying a handoff import.
+    pub(crate) is_continuation: bool,
+    /// Whether a pending import (`handoff == Some(Handoff::Import)`) is currently submitted to the
+    /// buffer pool.
+    pub(crate) import_submitted: bool,
+    /// Imported position reach (`through`) used to prioritize most-progressed pending imports.
+    pub(crate) import_top: usize,
 }
 
 /// A withdrawn reservation whose [`Grow`] the pool has not answered. The pool holds the blocks

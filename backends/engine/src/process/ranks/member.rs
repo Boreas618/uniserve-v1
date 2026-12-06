@@ -332,9 +332,10 @@ impl ModelRunner {
             return Ok(Vec::new());
         };
         let groups = &self.engine_config().parallel.worker_groups;
-        let own = WorkerGroupConfig::member_rank(groups, self.rank as usize).with_context(|| {
-            format!("the deployment's worker groups place no rank {}", self.rank)
-        })?;
+        let own =
+            WorkerGroupConfig::member_rank(groups, self.rank as usize).with_context(|| {
+                format!("the deployment's worker groups place no rank {}", self.rank)
+            })?;
 
         blocks::collectives(declared, groups, own)
     }

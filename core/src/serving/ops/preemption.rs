@@ -139,6 +139,9 @@ impl Serving {
         // The model is asked again once the request resumes.
         e.question = None;
         e.asked_at = (usize::MAX, usize::MAX);
+        e.shortage_wait = false;
+        e.deferred_pending = 0;
+        e.import_submitted = false;
         let ghost before = *self;
         self.put_entry(slot, Some(e));
         proof {
@@ -331,6 +334,507 @@ impl Serving {
             lemma_conclude(pre, *self, slot as int, request, Set::empty());
         }
         self.ask_next(slot);
+    }
+
+    /// Parks `request` out of decision candidates (or marks its pending import unsubmitted and
+    /// waiting for room) after a shortage found no immediate relief (`ShortWaitExclusionAndWake`).
+    pub(super) fn defer_shortage(&mut self, request: RequestId)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+            final(self).entries@.len() == old(self).entries@.len(),
+            (old(self).ids.map_view().dom().contains(request)
+                && old(self).entries@[old(self).ids.map_view()[request] as int] is Some
+                && old(self).entries@[old(self).ids.map_view()[request] as int].unwrap().ended is None
+                && old(self).contexts.reqs@[old(self).ids.map_view()[request] as int].state
+                    == RequestState::Running) ==> {
+                let slot = old(self).ids.map_view()[request] as int;
+                &&& final(self).entries@[slot] is Some
+                &&& final(self).entries@[slot].unwrap().shortage_wait
+                &&& (old(self).entries@[slot].unwrap().handoff != Some(Handoff::Import) ==> (
+                    final(self).spec_scheduled(request) is Some
+                    && final(self).spec_scheduled(request).unwrap().0 == 0
+                ))
+            },
+    {
+        let ghost pre = *self;
+        let slot = match self.slot_of(request) {
+            Some(slot) => slot,
+            None => return,
+        };
+        let (live, is_import) = match &self.entries[slot] {
+            Some(e) => (
+                e.id == request && e.ended.is_none(),
+                matches!(e.handoff, Some(Handoff::Import)),
+            ),
+            None => (false, false),
+        };
+        let runs = match self.contexts.reqs[slot].state {
+            RequestState::Running => true,
+            _ => false,
+        };
+        if !live || !runs {
+            return;
+        }
+        if is_import {
+            if let Some(mut e) = self.take_entry(slot) {
+                e.shortage_wait = true;
+                e.import_submitted = false;
+                self.put_entry(slot, Some(e));
+            }
+            proof {
+                lemma_same_marks(pre, *self, Set::empty());
+            }
+            return;
+        }
+        let cur = match self.scheduler.pending(request) {
+            Some(p) => p,
+            None => 0,
+        };
+        if let Some(mut e) = self.take_entry(slot) {
+            e.shortage_wait = true;
+            if cur > 0 {
+                e.deferred_pending = cur;
+            }
+            self.put_entry(slot, Some(e));
+        }
+        proof {
+            lemma_same_marks(pre, *self, Set::empty());
+        }
+        self.demand(request, 0);
+    }
+
+    /// Wakes shortage-parked requests (on `group`, or across all groups when `None`), restoring
+    /// saved scheduler demand so ready requests re-enter decision candidates
+    /// (`ShortWaitExclusionAndWake`).
+    pub(super) fn wake_shortage(&mut self, group: Option<GroupId>)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+            final(self).entries@.len() == old(self).entries@.len(),
+            forall|s: int|
+                0 <= s < final(self).entries@.len()
+                    && (#[trigger] final(self).entries@[s]) is Some
+                    && final(self).entries@[s].unwrap().ended is None
+                    && (group is None || group == Some(final(self).entries@[s].unwrap().group))
+                ==> !final(self).entries@[s].unwrap().shortage_wait,
+    {
+        let n = self.entries.len();
+        let mut slot: usize = 0;
+        while slot < n
+            invariant
+                self.spec_inv(),
+                slot <= n,
+                self.entries@.len() == n,
+                forall|s: int|
+                    0 <= s < slot
+                        && (#[trigger] self.entries@[s]) is Some
+                        && self.entries@[s].unwrap().ended is None
+                        && (group is None || group == Some(self.entries@[s].unwrap().group))
+                    ==> !self.entries@[s].unwrap().shortage_wait,
+            decreases n - slot,
+        {
+            let wake = match &self.entries[slot] {
+                Some(e) => {
+                    let in_group = match group {
+                        None => true,
+                        Some(g) => e.group == g,
+                    };
+                    e.ended.is_none() && e.shortage_wait && in_group
+                },
+                None => false,
+            };
+            if wake {
+                let ghost before = *self;
+                let (id, saved, has_handoff) = match self.take_entry(slot) {
+                    Some(mut e) => {
+                        let id = e.id;
+                        let saved = e.deferred_pending;
+                        let has_handoff = e.handoff.is_some();
+                        e.shortage_wait = false;
+                        e.deferred_pending = 0;
+                        self.put_entry(slot, Some(e));
+                        (id, saved, has_handoff)
+                    },
+                    None => (0, 0, true),
+                };
+                proof {
+                    lemma_same_marks(before, *self, Set::empty());
+                }
+                let runs = slot < self.contexts.reqs.len() && match self.contexts.reqs[slot].state {
+                    RequestState::Running => true,
+                    _ => false,
+                };
+                if !has_handoff && runs {
+                    if saved > 0 {
+                        self.demand(id, saved);
+                    } else {
+                        self.ask_next(slot);
+                    }
+                }
+            }
+            slot += 1;
+        }
+    }
+
+    /// Whether `request` is currently parked waiting for room after a shortage.
+    pub fn is_shortage_waiting(&self, request: RequestId) -> (res: bool)
+        requires
+            self.wf(),
+    {
+        match self.slot_of(request) {
+            Some(slot) => match &self.entries[slot] {
+                Some(e) => e.ended.is_none() && e.shortage_wait,
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Breaks a mutual shortage-wait stall: when nothing is returning, no running request is
+    /// unparked and ready, and at least one parked request holding committed positions shares its
+    /// group with another live request, wakes all shortage-parked requests so relief can preempt a
+    /// holder instead of sleeping indefinitely.
+    pub fn resolve_shortage_stall(&mut self, returning: bool) -> (woke: bool)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        if returning {
+            return false;
+        }
+        let n = self.entries.len();
+        let mut i: usize = 0;
+        let mut any_parked = false;
+        let mut stall_holder = false;
+        while i < n
+            invariant
+                self.spec_inv(),
+                i <= n,
+                self.entries@.len() == n,
+            decreases n - i,
+        {
+            if let Some(e) = &self.entries[i] {
+                let runs = i < self.contexts.reqs.len() && match self.contexts.reqs[i].state {
+                    RequestState::Running => true,
+                    _ => false,
+                };
+                if e.ended.is_none() && e.handoff.is_none() && runs {
+                    if !e.shortage_wait {
+                        let ready = match self.scheduler.pending(e.id) {
+                            Some(p) => p > 0,
+                            None => false,
+                        };
+                        if ready {
+                            return false;
+                        }
+                    } else {
+                        any_parked = true;
+                        if self.contexts.reqs[i].n > 0 {
+                            let target_group = e.group;
+                            let mut peers: usize = 0;
+                            let mut j: usize = 0;
+                            while j < n
+                                invariant
+                                    j <= n,
+                                    self.entries@.len() == n,
+                                decreases n - j,
+                            {
+                                if let Some(other) = &self.entries[j] {
+                                    if other.ended.is_none() && other.group == target_group {
+                                        if peers < 2 {
+                                            peers += 1;
+                                        }
+                                    }
+                                }
+                                j += 1;
+                            }
+                            if peers > 1 {
+                                stall_holder = true;
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if any_parked && stall_holder {
+            self.wake_shortage(None);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Specification of `DualArenaReliefIsolation`: a shortage in `ArenaRole::Mutable` (`rw`) must
+/// never evict or credit cached blocks living in `ArenaRole::Immutable` (`ro`).
+pub open spec fn spec_cache_role_reclaimable(
+    shortage_role: ArenaRole,
+    cache_role: ArenaRole,
+) -> bool {
+    !(shortage_role == ArenaRole::Mutable && cache_role == ArenaRole::Immutable)
+}
+
+/// Whether cached blocks in `cache_role` may be evicted and credited toward a shortage in
+/// `shortage_role` (`DualArenaReliefIsolation`).
+pub fn cache_role_reclaimable(
+    shortage_role: ArenaRole,
+    cache_role: ArenaRole,
+) -> (res: bool)
+    ensures
+        res == spec_cache_role_reclaimable(shortage_role, cache_role),
+        (shortage_role == ArenaRole::Mutable && cache_role == ArenaRole::Immutable) ==> !res,
+{
+    match (shortage_role, cache_role) {
+        (ArenaRole::Mutable, ArenaRole::Immutable) => false,
+        _ => true,
+    }
+}
+
+/// Specification of post-preemption `reclaim_unheld` isolation: when cached blocks live in
+/// `ArenaRole::Immutable` (`ro`), reclaiming them after an `rw` preemption frees zero `rw` room
+/// and is prohibited (`DualArenaReliefIsolation`).
+pub open spec fn spec_reclaim_unheld_after_preempt_allowed(cache_role: ArenaRole) -> bool {
+    cache_role != ArenaRole::Immutable
+}
+
+/// Whether unheld cached blocks in `cache_role` may be reclaimed after a preemption
+/// (`DualArenaReliefIsolation`).
+pub fn reclaim_unheld_after_preempt_allowed(cache_role: ArenaRole) -> (res: bool)
+    ensures
+        res == spec_reclaim_unheld_after_preempt_allowed(cache_role),
+        cache_role == ArenaRole::Immutable ==> !res,
+{
+    match cache_role {
+        ArenaRole::Immutable => false,
+        ArenaRole::Mutable => true,
+    }
+}
+
+/// Specification of `NoZeroPagePreemption`: `req` appears in `candidates` with strictly positive
+/// `held_rw > 0`, and never self-preempts when running `alone`.
+pub open spec fn spec_valid_victim(
+    candidates: Seq<ReliefCandidate>,
+    short_req: RequestId,
+    alone: bool,
+    req: RequestId,
+) -> bool {
+    exists|j: int|
+        0 <= j < candidates.len()
+        && (#[trigger] candidates[j]).request == req
+        && candidates[j].held_rw > 0
+        && !(alone && candidates[j].request == short_req)
+}
+
+/// Computes the authoritative shortage-relief plan for `short_req`, enforcing:
+/// - `DualArenaReliefIsolation`: an `rw` (`Mutable`) shortage never evicts or credits `ro`
+///   (`Immutable`) cached blocks, and preemption never wipes `ro` via `reclaim_unheld`;
+/// - `NoZeroPagePreemption`: every selected preemption victim holds strictly positive `rw` pages
+///   (`held_rw > 0`) and never self-preempts when running `alone`.
+pub fn plan_shortage_relief(
+    short_req: RequestId,
+    short_is_continuation: bool,
+    shortage_role: ArenaRole,
+    cache_role: ArenaRole,
+    candidates: &Vec<ReliefCandidate>,
+    growing: bool,
+    import_deadlock: bool,
+    alone: bool,
+    returning: bool,
+) -> (plan: ShortagePlan)
+    ensures
+        plan.evict_cache == spec_cache_role_reclaimable(shortage_role, cache_role),
+        (shortage_role == ArenaRole::Mutable && cache_role == ArenaRole::Immutable)
+            ==> !plan.evict_cache,
+        plan.reclaim_unheld_after_preempt == spec_reclaim_unheld_after_preempt_allowed(cache_role),
+        cache_role == ArenaRole::Immutable ==> !plan.reclaim_unheld_after_preempt,
+        forall|i: int| 0 <= i < plan.victims@.len() ==>
+            spec_valid_victim(candidates@, short_req, alone, #[trigger] plan.victims@[i]),
+{
+    let evict_cache = cache_role_reclaimable(shortage_role, cache_role);
+    let reclaim_unheld_after_preempt = reclaim_unheld_after_preempt_allowed(cache_role);
+
+    let mut has_other_progressing = false;
+    let mut k: usize = 0;
+    while k < candidates.len()
+        invariant
+            k <= candidates@.len(),
+        decreases candidates@.len() - k,
+    {
+        if candidates[k].request != short_req && !candidates[k].waiting_room {
+            has_other_progressing = true;
+        }
+        k += 1;
+    }
+
+    let group_stalled = !alone && !returning && !has_other_progressing;
+    let yield_fresh_for_imports = growing && import_deadlock && !short_is_continuation;
+    let allow_preempt = !growing || yield_fresh_for_imports || (!alone && (import_deadlock || group_stalled));
+
+    let mut victims: Vec<RequestId> = Vec::new();
+    if !allow_preempt {
+        return ShortagePlan {
+            evict_cache,
+            reclaim_unheld_after_preempt,
+            victims,
+        };
+    }
+
+    if yield_fresh_for_imports {
+        let mut i: usize = 0;
+        while i < candidates.len()
+            invariant
+                i <= candidates@.len(),
+                forall|v: int| 0 <= v < victims@.len() ==>
+                    spec_valid_victim(candidates@, short_req, alone, #[trigger] victims@[v]),
+            decreases candidates@.len() - i,
+        {
+            let c = candidates[i];
+            if c.request == short_req && c.held_rw > 0 && !alone {
+                proof {
+                    assert(candidates@[i as int].request == c.request);
+                    assert(spec_valid_victim(candidates@, short_req, alone, c.request));
+                }
+                victims.push(c.request);
+            }
+            i += 1;
+        }
+        return ShortagePlan {
+            evict_cache,
+            reclaim_unheld_after_preempt,
+            victims,
+        };
+    }
+
+    if growing && import_deadlock {
+        let mut i: usize = 0;
+        while i < candidates.len()
+            invariant
+                i <= candidates@.len(),
+                forall|v: int| 0 <= v < victims@.len() ==>
+                    spec_valid_victim(candidates@, short_req, alone, #[trigger] victims@[v]),
+            decreases candidates@.len() - i,
+        {
+            let c = candidates[i];
+            if !c.is_continuation && c.held_rw > 0 && !(alone && c.request == short_req) {
+                proof {
+                    assert(candidates@[i as int].request == c.request);
+                    assert(spec_valid_victim(candidates@, short_req, alone, c.request));
+                }
+                victims.push(c.request);
+            }
+            i += 1;
+        }
+        if victims.len() == 0 && group_stalled {
+            let mut m: usize = 0;
+            while m < candidates.len()
+                invariant
+                    m <= candidates@.len(),
+                    forall|v: int| 0 <= v < victims@.len() ==>
+                        spec_valid_victim(candidates@, short_req, alone, #[trigger] victims@[v]),
+                decreases candidates@.len() - m,
+            {
+                let c = candidates[m];
+                if c.waiting_room && c.held_rw > 0 && !(alone && c.request == short_req) {
+                    proof {
+                        assert(candidates@[m as int].request == c.request);
+                        assert(spec_valid_victim(candidates@, short_req, alone, c.request));
+                    }
+                    victims.push(c.request);
+                }
+                m += 1;
+            }
+        }
+        return ShortagePlan {
+            evict_cache,
+            reclaim_unheld_after_preempt,
+            victims,
+        };
+    }
+
+    if growing && group_stalled {
+        // Tier 1: oversized prompts that cannot fit current mapped capacity (`held_rw > 0`).
+        let mut i: usize = 0;
+        while i < candidates.len()
+            invariant
+                i <= candidates@.len(),
+                forall|v: int| 0 <= v < victims@.len() ==>
+                    spec_valid_victim(candidates@, short_req, alone, #[trigger] victims@[v]),
+            decreases candidates@.len() - i,
+        {
+            let c = candidates[i];
+            if c.oversized && c.held_rw > 0 && !(alone && c.request == short_req) {
+                proof {
+                    assert(candidates@[i as int].request == c.request);
+                    assert(spec_valid_victim(candidates@, short_req, alone, c.request));
+                }
+                victims.push(c.request);
+            }
+            i += 1;
+        }
+        if victims.len() > 0 {
+            return ShortagePlan {
+                evict_cache,
+                reclaim_unheld_after_preempt,
+                victims,
+            };
+        }
+        // Tier 2: holders already parked waiting for room (`held_rw > 0`).
+        let mut m: usize = 0;
+        while m < candidates.len()
+            invariant
+                m <= candidates@.len(),
+                forall|v: int| 0 <= v < victims@.len() ==>
+                    spec_valid_victim(candidates@, short_req, alone, #[trigger] victims@[v]),
+            decreases candidates@.len() - m,
+        {
+            let c = candidates[m];
+            if c.waiting_room && c.held_rw > 0 && !(alone && c.request == short_req) {
+                proof {
+                    assert(candidates@[m as int].request == c.request);
+                    assert(spec_valid_victim(candidates@, short_req, alone, c.request));
+                }
+                victims.push(c.request);
+            }
+            m += 1;
+        }
+        if victims.len() > 0 {
+            return ShortagePlan {
+                evict_cache,
+                reclaim_unheld_after_preempt,
+                victims,
+            };
+        }
+    }
+
+    // Steady-state or fallback stall relief: any holder with `held_rw > 0` (excluding self if alone).
+    let mut i: usize = 0;
+    while i < candidates.len()
+        invariant
+            i <= candidates@.len(),
+            forall|v: int| 0 <= v < victims@.len() ==>
+                spec_valid_victim(candidates@, short_req, alone, #[trigger] victims@[v]),
+        decreases candidates@.len() - i,
+    {
+        let c = candidates[i];
+        if c.held_rw > 0 && !(alone && c.request == short_req) {
+            proof {
+                assert(candidates@[i as int].request == c.request);
+                assert(spec_valid_victim(candidates@, short_req, alone, c.request));
+            }
+            victims.push(c.request);
+        }
+        i += 1;
+    }
+
+    ShortagePlan {
+        evict_cache,
+        reclaim_unheld_after_preempt,
+        victims,
     }
 }
 

@@ -434,8 +434,8 @@ message Takeover {
 // responded with an `Operated` of that id, carrying the reports its kind
 // states.
 message EngineCommand {
-  reserved 5, 6, 9, 13, 14, 16, 17, 21, 25, 26, 27, 28;
-  reserved "update_weights", "start_profile", "stop_profile", "release_profile", "switch_fences";
+  reserved 5, 6, 9, 13, 14, 16, 17, 21, 25, 26, 27, 28, 31;
+  reserved "update_weights", "start_profile", "stop_profile", "release_profile", "switch_fences", "measure_room";
   oneof kind {
     // Finish every request as aborted, close the workers and exit.
     Shutdown shutdown = 1;
@@ -465,11 +465,6 @@ message EngineCommand {
     // Replace the step values every scheduler reads from its next step on
     // (`proto::config::Tuning`); responded with no reports.
     Tune tune = 29;
-    // Measure what a generation update takes on every rank's device beside
-    // the serving graphs, and the KV units each rank's cache gives up when
-    // the device's room does not hold it; nothing is installed. Responded
-    // with `Rooms`.
-    MeasureRoom measure_room = 31;
     // Read the spans every process of the engine keeps in its rings;
     // responded with `Spans`.
     ReadSpans read_spans = 30;
@@ -1066,8 +1061,8 @@ message FormattedEvents {
 // The response to an engine command that names an `id`: what every rank
 // reported, of the kind the command states, or why the command failed.
 message Operated {
-  reserved 4, 6, 7, 8, 9;
-  reserved "profile_starts", "profile_stops", "profile_releases", "fence_switches";
+  reserved 4, 6, 7, 8, 9, 12;
+  reserved "profile_starts", "profile_stops", "profile_releases", "fence_switches", "rooms";
   uint64 id = 1;
   // Empty when every rank ran the command.
   string error = 2;
@@ -1076,7 +1071,6 @@ message Operated {
     ExpertAllocations expert_allocations = 3;
     AdapterReports adapter_reports = 5;
     WeightReports weight_reports = 10;
-    Rooms rooms = 12;
     Spans spans = 11;
     HandledBytes handled_bytes = 13;
     FormattedEvents formatted_events = 14;
@@ -1222,39 +1216,6 @@ message ControllerAnswer {
   optional bytes proposed = 2;
 }
 
-
-// A generation update whose room is measured.
-message MeasureRoom {
-  reserved 2;
-  reserved "kernels";
-  uint64 id = 1;
-  // The generation places the probes elsewhere, so every bucket is captured
-  // again.
-  bool recapture = 3;
-  // The options the generation's graphs are captured for; the serving
-  // generation's when absent. Other options capture every bucket of the
-  // shapes they give the runners, beside the storage those take.
-  optional hlse.common.GraphOptions graphs = 4;
-}
-
-// What a generation update takes on each rank's device, the scheduler
-// node's ranks first and then each peer's; none when it replaces no kernel.
-message Rooms {
-  repeated DeviceRoom devices = 1;
-}
-
-message DeviceRoom {
-  reserved 4;
-  // The GPU's UUID, its sixteen bytes.
-  bytes gpu = 1;
-  // The bytes the update's graphs, planning walks and storage take beside what
-  // serves.
-  uint64 extra = 2;
-  // What the rank's standing update room and the quota's room beside it hold
-  // of them now; an update whose extra passes it is refused.
-  uint64 room = 3;
-}
-
 // Each rank's prepared allocation for a new expert order, in rank order.
 message ExpertAllocations {
   repeated ExpertAllocation ranks = 1;
@@ -1299,34 +1260,20 @@ message WeightReport {
 
 // A change to the device storage of every scheduler's KV cache.
 message ResizeCache {
-  reserved 4, 7, 13;
+  reserved 4, 7, 9, 11, 13, 16;
+  reserved "room_bytes", "device_bytes", "lent";
   // Matches the `Operated` response.
   uint64 id = 1;
   CacheChange change = 2;
-  // For a make-room change: the device bytes each device's quota
-  // must have room for beside everything it reserves.
-  uint64 room_bytes = 9;
-  // Per-device allocation requirements override room_bytes on named GPUs.
-  repeated DeviceBytes device_bytes = 11;
   // For a fraction change: the deployment's `mem_fraction_static`, and each
-  // worker group's own share by its id, for a group that states one, each
-  // with `lent` added.
+  // worker group's own share by its id, for a group that states one.
   double deployment_fraction = 14;
   map<string, double> group_fractions = 15;
-  // For a fraction change: the fraction of each GPU an epoch update lends
-  // the deployment's quota, which `deployment_fraction` and each group's
-  // fraction include: the quota's stated limit holds it, and the KV cache
-  // keeps to the limit less the lend; zero once the update ended. An engine
-  // that knows no lend reads the fractions as its shares.
-  double lent = 16;
-}
-
-message DeviceBytes {
-  bytes gpu = 1;
-  uint64 bytes = 2;
 }
 
 enum CacheChange {
+  reserved 7;
+  reserved "CACHE_CHANGE_MAKE_ROOM";
   // No change: a command that states none is refused.
   CACHE_CHANGE_UNSPECIFIED = 0;
   // Give back the whole KV cache and the CUDA graph storage, keeping the
@@ -1337,11 +1284,6 @@ enum CacheChange {
   // Create as many of the segments given back as each device's storage
   // quota has room for.
   CACHE_CHANGE_GROW = 4;
-  // Give back the tail of the KV cache until each device's quota
-  // has room for `room_bytes`: the
-  // requests that hold the tail run on. Fails, changing nothing, when even
-  // the segments the cache cannot give back leave too little room.
-  CACHE_CHANGE_MAKE_ROOM = 7;
   // Lower every rank's share of its GPU to the fractions the command
   // states: the tail of the KV cache is given back, its blocks without a
   // host copy demoted to the host tier first, until each device's usage fits
@@ -2026,13 +1968,8 @@ message ExpertOrder {
 message Predecessor {
   // The epoch the predecessor executes.
   uint64 epoch = 1;
-  reserved 2;
-  // The fraction of each GPU the leader lends the deployment's quota while an
-  // epoch update's target starts beside a predecessor of another epoch: what
-  // the devices held outside the quota as the update began. The target states
-  // its limit raised by it until its predecessor exited, then the deployment's
-  // own share again. Zero for a standby, and when nothing was lent.
-  double lent = 3;
+  reserved 2, 3;
+  reserved "lent";
   // The modules the predecessor serves, as the sessions of the requests it
   // drains to the target name the processor that renders and parses them
   // (`proto::config::Package::module`): the built-in packages' root crate

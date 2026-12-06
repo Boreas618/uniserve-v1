@@ -472,12 +472,10 @@ impl From<&GraphOptions> for crate::common::GraphOptions {
     }
 }
 
-
-
 impl TryFrom<crate::common::GraphOptions> for GraphOptions {
     type Error = String;
 
-    /// The options a `Prepare` or `MeasureRoom` states; a bucket size of zero, and a rejection
+    /// The options a `Prepare` states; a bucket size of zero, and a rejection
     /// sample method the wire does not number, are refused.
     fn try_from(wire: crate::common::GraphOptions) -> Result<Self, String> {
         Ok(Self {

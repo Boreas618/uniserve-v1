@@ -59,11 +59,12 @@ use std::error::Error as StdError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use ops::{Arguments, Image, LaunchGrid, Operand};
-use platform::{DeviceAllocation, DeviceId, DeviceRange, Lender, PinnedBuffer, Stream};
-use tensor::DType;
-use registry::Closed;
 use hlse::probe::Function;
+use ops::{Arguments, Image, LaunchGrid, Operand};
+use platform::private::{self, PrivateAllocation};
+use platform::{DeviceId, DeviceRange, Lender, PinnedBuffer, Stream};
+use registry::Closed;
+use tensor::DType;
 
 use crate::error::{Error, Result};
 use service::lock;
@@ -174,11 +175,11 @@ struct DeviceMarkers {
     device: DeviceId,
     kernels: Kernels,
     /// The stamp kernel's `u32` master word, on. Kept for the views over it.
-    _switches: DeviceAllocation,
+    _switches: PrivateAllocation,
     /// The `u64` counter, then `u32[2]` written counts. Kept for the views over it.
-    _counters: DeviceAllocation,
+    _counters: PrivateAllocation,
     /// `u32[CELLS]`. Kept for the views over it.
-    _cells: DeviceAllocation,
+    _cells: PrivateAllocation,
     /// `[u64 time, u64 packed][2 * HALF]`.
     stamps: PinnedBuffer,
     /// `u64[2]`.
@@ -615,9 +616,9 @@ fn lose(taken: &mut Vec<Read>, stamps: u64) {
 impl DeviceMarkers {
     fn new(device: DeviceId, kernels: Kernels) -> Result<Self> {
         let control = Stream::with_greatest_priority(device)?;
-        let switches = DeviceAllocation::linear(device, 4)?;
-        let counters = DeviceAllocation::linear(device, 16)?;
-        let cells = DeviceAllocation::linear(device, 4 * CELLS)?;
+        let switches = private::allocate(device, 4)?;
+        let counters = private::allocate(device, 16)?;
+        let cells = private::allocate(device, 4 * CELLS)?;
         let mut stamps = PinnedBuffer::new(device, (16 * 2 * HALF) as usize)?;
         let mut filled = PinnedBuffer::new(device, 16)?;
         let mut clock_out = PinnedBuffer::new(device, 8)?;
@@ -640,7 +641,7 @@ impl DeviceMarkers {
             // releases, so every range stays mapped for the process's life.
             unsafe { lender.lease(range) }
         };
-        let words = |allocation: &DeviceAllocation| lend(DeviceRange::from(allocation));
+        let words = |allocation: &PrivateAllocation| lend(allocation.range());
         // The stamp kernel's master word, on for the markers' life: a stamp is launched only
         // where a probe attached, so none is switched off. The words the markers' views read are
         // filled on the control stream before any launch; the fills hold the lender's leases until
@@ -656,10 +657,10 @@ impl DeviceMarkers {
                 &[range.bytes() as u64],
             )?)
         };
-        let counter_words = DeviceRange::from(&counters);
-        let cell_words = DeviceRange::from(&cells);
+        let counter_words = counters.range();
+        let cell_words = cells.range();
         let views = Views {
-            switches: view(DeviceRange::from(&switches))?,
+            switches: view(switches.range())?,
             counter: view(counter_words.slice(0, 8)?)?,
             written: view(counter_words.slice(8, 8)?)?,
             cells: (0..CELLS)

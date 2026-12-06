@@ -289,7 +289,10 @@ unsafe fn enter(
         workspace_bytes: 0,
     };
     // The stream's context is current for the call, as it is for a launch: the libraries an
-    // entry calls read the device from the calling thread.
+    // entry calls read the device from the calling thread. Gate native plan calls (which may load
+    // vendor cubins or raise function attributes under NVIDIA's process-wide driver lock) against
+    // collective graph submissions.
+    let _gate = platform::driver_gate::enter_driver_op();
     let status = stream
         .with_context(|| {
             // SAFETY: forwarded from the caller; `plan` outlives the call.

@@ -994,6 +994,62 @@ impl Client {
         }
     }
 
+    /// See [`Request::Segments`]: read the authoritative segment table currently held by the
+    /// buffer pool for the memory space of device region `region`.
+    pub fn segments(&mut self, region: String) -> Result<crate::runtime::Segments> {
+        Ok(self.region_state(region)?.0)
+    }
+
+    /// See [`Request::Segments`]: read the authoritative segment table, minimum mapped units of
+    /// any other open session sharing `region`, and open session count for device region `region`.
+    pub fn region_state(
+        &mut self,
+        region: String,
+    ) -> Result<(crate::runtime::Segments, Option<u32>, Option<u32>)> {
+        if self.version < 54 {
+            return Err(Error::Protocol(format!(
+                "the server speaks protocol version {}, which does not serve segments (54 required)",
+                self.version
+            )));
+        }
+        match self.request(&Request::Segments { region }, &[])?.0 {
+            Response::Segments {
+                segments,
+                peer_mapped_units,
+                sessions,
+            } => Ok((segments, peer_mapped_units, sessions)),
+            other => Err(unexpected("segments", &other)),
+        }
+    }
+
+    /// See [`Request::Tail`]: reads the authoritative reach, running reach, and unheld cached keys
+    /// strictly past `bound_bytes` for device region `region` from the buffer pool.
+    pub fn tail(&mut self, region: String, bound_bytes: u64) -> Result<(u64, u64, Vec<Key>)> {
+        if self.version < 55 {
+            return Err(Error::Protocol(format!(
+                "the server speaks protocol version {}, which does not serve tail state (55 required)",
+                self.version
+            )));
+        }
+        match self
+            .request(
+                &Request::Tail {
+                    region,
+                    bound_bytes,
+                },
+                &[],
+            )?
+            .0
+        {
+            Response::Tail {
+                reach_bytes,
+                running_reach_bytes,
+                unheld_keys,
+            } => Ok((reach_bytes, running_reach_bytes, unheld_keys)),
+            other => Err(unexpected("tail", &other)),
+        }
+    }
+
     /// See [`Request::HostPart`]: part `part` (the rank's index in its
     /// worker group) of the host region `region`, `bytes` of every unit.
     /// Returns the part's units and its memfd.

@@ -307,6 +307,19 @@ impl Allocator {
         })
     }
 
+    /// Highest byte offset (`offset + bytes`) reached by any currently held place in `arena`
+    /// owned by a running owner satisfying `owned` (0 when none match).
+    pub(super) fn running_owner_reach(&self, arena: u32, owned: impl Fn(&OwnerId) -> bool) -> u64 {
+        let places = lock(&self.host.0);
+        places
+            .held
+            .range((arena, 0)..=(arena, u64::MAX))
+            .filter(|&(&place, _)| places.owners.get(&place).is_some_and(&owned))
+            .fold(0u64, |end, (&(_, offset), &bytes)| {
+                end.max(offset.saturating_add(bytes))
+            })
+    }
+
     /// Bounds arena `arena` to `bytes` (`Some`), or ends its bound (`None`): while bounded, the
     /// allocator is stated the lower of its bytes and the bound, places no page past it, and the
     /// scheduler admits within it ([`Self::usage`]).
@@ -382,12 +395,48 @@ impl Allocator {
         !self.registry.resolves_in_deployment(INTERFACE, KEY)
     }
 
+    /// Whether any bounded arena holds at least one unfixed page extending strictly past its
+    /// bound, which periodic `migrate(&[])` can evacuate below the bound.
+    fn has_tail_past_bound(&self) -> bool {
+        let places = lock(&self.host.0);
+        if places.bounds.is_empty() {
+            return false;
+        }
+        places.bounds.iter().any(|(&arena, &bound)| {
+            places
+                .held
+                .range((arena, 0)..=(arena, u64::MAX))
+                .rev()
+                .take_while(|&(&(_, offset), &bytes)| offset.saturating_add(bytes) > bound)
+                .any(|(&place, _)| !self.fixed.contains_key(&place))
+        })
+    }
+
+    /// Counts unfixed live pages extending strictly past `bound` in `arena`, grouped by page byte
+    /// length, so the page reserve can evict only the exact LRU shortfall below `bound` needed to
+    /// evacuate them.
+    pub(super) fn tail_pages_past_bound(&self, arena: u32, bound: u64) -> BTreeMap<u64, u64> {
+        let places = lock(&self.host.0);
+        let mut counts: BTreeMap<u64, u64> = BTreeMap::new();
+        for (&place, &bytes) in places
+            .held
+            .range((arena, 0)..=(arena, u64::MAX))
+            .rev()
+            .take_while(|&(&(_, offset), &bytes)| offset.saturating_add(bytes) > bound)
+        {
+            if !self.fixed.contains_key(&place) {
+                *counts.entry(bytes).or_default() += 1;
+            }
+        }
+        counts
+    }
+
     /// Whether an empty periodic `migrate(&[])` moves nothing: the built-in `slab` allocator
     /// moves pages on its own only for the sizes its last `room` answered short of the room its
-    /// moves make, so otherwise the scheduler answers it without snapshotting request state or
-    /// entering WebAssembly.
+    /// moves make, or to evacuate movable pages past an active arena bound, so otherwise the
+    /// scheduler answers it without snapshotting request state or entering WebAssembly.
     pub(super) fn migrates_nothing(&self) -> bool {
-        self.uses_builtin() && !self.compacting
+        self.uses_builtin() && !self.compacting && !self.has_tail_past_bound()
     }
 
     /// The answer to the pool's question `question` over `demands` (`Completion::Upcall`), each
@@ -557,11 +606,12 @@ impl Allocator {
         {
             let mut places = lock(&self.host.0);
             for page in &pages {
+                let place = (page.arena, page.offset);
                 places.remove_held(page.arena, page.offset);
-                places.owners.remove(&(page.arena, page.offset));
+                places.owners.remove(&place);
                 // A fixed place freed is fixed no longer; the instance's `deallocate` ends it
                 // there too.
-                self.fixed.remove(&(page.arena, page.offset));
+                self.fixed.remove(&place);
             }
         }
         self.deallocate(pages)
@@ -582,17 +632,21 @@ impl Allocator {
     ) -> Result<Vec<runtime::Request>, Fault> {
         let pages: Vec<Page> = pages.iter().map(page_of).collect();
         for page in &pages {
+            let place = (page.arena, page.offset);
             if fixed {
-                self.fixed.insert((page.arena, page.offset), page.bytes);
+                self.fixed.insert(place, page.bytes);
             } else {
-                self.fixed.remove(&(page.arena, page.offset));
+                self.fixed.remove(&place);
             }
+        }
+        if pages.is_empty() {
+            return Ok(Vec::new());
         }
         self.fix(pages, fixed)
     }
 
-    /// Tells a new serving instance every place fixed: it learned nothing of the instance before
-    /// it.
+    /// Tells a new serving instance every place fixed by the pool: it learned nothing of the
+    /// instance before it.
     ///
     /// # Errors
     ///
@@ -783,14 +837,19 @@ impl Allocator {
     }
 
     /// A move's destination is held from the pool's `Move` on; its source until it is freed.
+    /// Fixity for in-flight moves and retired pages is stated authoritatively by the pool through
+    /// `Completion::Fixed`.
     pub(super) fn moving(&mut self, page: &runtime::Page, to: &runtime::Location) {
-        if let runtime::Location::Page(to) = to {
-            self.unstarted.remove(&(to.arena, to.offset));
-            let mut places = lock(&self.host.0);
-            places.insert_held(to.arena, to.offset, page.bytes);
-            if let Some(owner) = places.owners.get(&(page.arena, page.offset)).copied() {
-                places.owners.insert((to.arena, to.offset), owner);
-            }
+        let runtime::Location::Page(dest) = to else {
+            return;
+        };
+        let src_place = (page.arena, page.offset);
+        let dst_place = (dest.arena, dest.offset);
+        self.unstarted.remove(&dst_place);
+        let mut places = lock(&self.host.0);
+        places.insert_held(dest.arena, dest.offset, page.bytes);
+        if let Some(owner) = places.owners.get(&src_place).copied() {
+            places.owners.insert(dst_place, owner);
         }
     }
 
@@ -1491,9 +1550,7 @@ mod tests {
             .answer((2, true), &[demand(SLAB)], None, |_| None)
             .expect("the built-in allocator answers");
         let moves = match answers.as_slice() {
-            [runtime::Request::Reply { offsets, moves, .. }] if offsets.is_empty() => {
-                moves.clone()
-            }
+            [runtime::Request::Reply { offsets, moves, .. }] if offsets.is_empty() => moves.clone(),
             other => panic!("one answer of moves, and no new instance: {other:?}"),
         };
         assert_eq!(moves.len(), 1, "one page leaves its slab: {moves:?}");

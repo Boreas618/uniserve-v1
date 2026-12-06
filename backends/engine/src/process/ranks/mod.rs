@@ -12,15 +12,15 @@ mod text;
 
 pub(crate) use self::blocks::Partitioning;
 pub use self::layout::text_layout;
-pub(crate) use self::layout::{group_numbers, layout};
+pub(crate) use self::layout::{group_numbers, layout, switch_host_attachments};
 pub(crate) use self::load::{
     Backing, FIRST_GENERATION, Loaded, LoadedRank, Meeting, Resolve, Resolved, load_model_weights,
     load_ranks,
 };
 pub(crate) use self::media::Placement;
 pub(crate) use self::model::{
-    ModelRunner, beside, drafter_identity, graph_buckets, host_threads, lent, members,
-    read_checkpoint, standby,
+    ModelRunner, beside, drafter_identity, graph_buckets, host_threads, members, read_checkpoint,
+    standby,
 };
 pub(crate) use self::open::{
     Place, Placing, bind, capacities, open_ranks, open_shadow_ranks, served, shadow_comparison,

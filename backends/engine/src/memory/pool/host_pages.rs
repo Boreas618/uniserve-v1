@@ -39,6 +39,46 @@ pub(crate) fn numa_node(device: DeviceId) -> Option<u32> {
         .and_then(|node| u32::try_from(node).ok())
 }
 
+/// The host OS page size in bytes (`sysconf(_SC_PAGESIZE)`), used to align incremental
+/// `cuMemHostRegister_v2` slice boundaries so consecutive registrations never share a page.
+pub(crate) fn os_page_size() -> u64 {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and has no preconditions.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(size).ok().filter(|&n| n > 0).unwrap_or(4096)
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Smallest unit count `>= active_units` (clamped to `limit`) whose byte boundary
+/// `units * part_bytes` lands on an OS page boundary, ensuring every single block `u < units`
+/// sits strictly inside one `cuMemHostRegister_v2` slice without crossing a registration boundary.
+pub(crate) fn page_aligned_units(
+    active_units: u32,
+    limit: u32,
+    part_bytes: u64,
+    page_size: u64,
+) -> u32 {
+    if active_units == 0 || limit == 0 {
+        return 0;
+    }
+    let clamped = active_units.min(limit);
+    if clamped == limit || part_bytes == 0 || page_size <= 1 {
+        return clamped;
+    }
+    let stride = page_size / gcd(part_bytes, page_size);
+    let rounded = u64::from(clamped)
+        .checked_next_multiple_of(stride)
+        .unwrap_or(u64::from(limit));
+    u32::try_from(rounded.min(u64::from(limit))).unwrap_or(limit)
+}
+
 /// The rank's part of one host region, mapped into the rank and registered with its device.
 pub(crate) struct HostPart {
     /// The region's name in the session's layout, which errors name.
@@ -55,18 +95,21 @@ impl HostPart {
     /// of every unit, and maps it registered with `device`: the part of the rank's index in its
     /// worker group (`StorageClient::host_part`). The server creates the part on `numa_node` at
     /// the first request of the index, and returns the part it holds otherwise, at its size.
+    /// When `active_units` is `Some`, only that page-aligned prefix is registered upfront via
+    /// [`page_aligned_units`]; when `None`, all `limit` units are registered at once.
     ///
     /// # Errors
     ///
     /// When the server refuses the part (no open session states the region, or the parts'
     /// bytes of a unit exceed the region's unit size), the part holds no unit, or its storage
     /// cannot be mapped.
-    pub(crate) fn map(
+    pub(crate) fn map_prefix(
         client: &StorageClient,
         device: DeviceId,
         region: &str,
         part: u32,
         bytes: u64,
+        active_units: Option<u32>,
         numa_node: Option<u32>,
     ) -> Result<Self> {
         let (units, descriptor) = client.host_part(region, part, bytes, numa_node)?;
@@ -82,10 +125,21 @@ impl HostPart {
             .ok_or(Error::Resource(
                 "a rank's part of a host region exceeds the address space",
             ))?;
-        let storage = Storage::map_host(descriptor, length, device, true)?;
+        let registered_units = match active_units {
+            Some(active) => page_aligned_units(active.max(1), units, bytes, os_page_size()),
+            None => units,
+        };
+        let register_len = u64::from(registered_units)
+            .checked_mul(bytes)
+            .and_then(|len| usize::try_from(len).ok())
+            .ok_or(Error::Resource(
+                "registered host region prefix exceeds the address space",
+            ))?;
+        let storage = Storage::map_host_prefix(&descriptor, length, register_len, device, true)?;
         tracing::info!(
             region,
-            units,
+            limit_units = units,
+            registered_units,
             bytes,
             numa_node,
             "mapped the rank's part of a host region"
@@ -99,6 +153,22 @@ impl HostPart {
         })
     }
 
+    /// Extends page-locked registration of this part to cover at least `active_units` (aligned via
+    /// [`page_aligned_units`] and capped at `self.units`), pinning only the newly added suffix.
+    pub(crate) fn register_through(&self, active_units: u32) -> Result<()> {
+        if active_units == 0 {
+            return Ok(());
+        }
+        let target_units = page_aligned_units(active_units, self.units, self.bytes, os_page_size());
+        let target_bytes = u64::from(target_units)
+            .checked_mul(self.bytes)
+            .and_then(|len| usize::try_from(len).ok())
+            .ok_or(Error::Resource(
+                "registered host region prefix exceeds the address space",
+            ))?;
+        self.storage.register_host_through(target_bytes)
+    }
+
     /// The base host address of this part's mapping, used to qualify host-tier pages in traces.
     pub(crate) fn base(&self) -> u64 {
         self.storage.address()
@@ -109,7 +179,7 @@ impl HostPart {
     ///
     /// # Errors
     ///
-    /// When the range lies outside the part.
+    /// When the range lies outside the part or past its currently registered prefix.
     pub(crate) fn range(&self, offset: u64, bytes: u64) -> Result<platform::Lease> {
         let length = u64::from(self.units) * self.bytes;
         if offset.checked_add(bytes).is_none_or(|end| end > length) {
@@ -119,7 +189,7 @@ impl HostPart {
                 self.region
             )));
         }
-        Ok(self.storage.lease().slice(offset, bytes)?)
+        self.storage.host_lease(offset, bytes)
     }
 }
 
@@ -156,6 +226,20 @@ impl HostParts {
         bytes: u64,
         numa_node: Option<u32>,
     ) -> Result<Arc<HostPart>> {
+        self.map_prefix(client, device, (region, part), bytes, None, numa_node)
+    }
+
+    /// Maps `(region, part)` registering only `active_units` (`Some`) or the full region (`None`);
+    /// if already mapped by this process, extends its page-locked prefix through `active_units`.
+    pub(crate) fn map_prefix(
+        &self,
+        client: &StorageClient,
+        device: DeviceId,
+        (region, part): (&str, u32),
+        bytes: u64,
+        active_units: Option<u32>,
+        numa_node: Option<u32>,
+    ) -> Result<Arc<HostPart>> {
         let slot = {
             let mut parts = service::lock(&self.parts);
             Arc::clone(parts.entry((region.to_owned(), part)).or_default())
@@ -170,13 +254,31 @@ impl HostParts {
                     held.bytes
                 )));
             }
+            if let Some(active) = active_units {
+                held.register_through(active)?;
+            }
             return Ok(Arc::clone(held));
         }
 
-        let held = Arc::new(HostPart::map(
-            client, device, region, part, bytes, numa_node,
+        let held = Arc::new(HostPart::map_prefix(
+            client,
+            device,
+            region,
+            part,
+            bytes,
+            active_units,
+            numa_node,
         )?);
         *slot = Some(Arc::clone(&held));
         Ok(held)
+    }
+
+    /// Drops the process's cached mapping entry for `(region, part)` when a temporary switch-time
+    /// host region detaches, allowing its pinned host memfd to unmap once the last rank drops it.
+    pub(crate) fn remove(&self, region: &str, part: u32) {
+        let slot = service::lock(&self.parts).remove(&(region.to_owned(), part));
+        if let Some(slot) = slot {
+            service::lock(&slot).take();
+        }
     }
 }

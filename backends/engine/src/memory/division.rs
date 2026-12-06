@@ -34,24 +34,17 @@
 //! ## After the division
 //!
 //! The pools reserve what they map as [`storage::StorageTag::GraphPool`] ([`super::graph_pool`]).
-//! The division measures the process before the warm-up, which adds instantiated graphs and the
-//! libraries' state to it. A text rank creates its cache's segments the quota holds now before
-//! the warm-up, whose growth lies outside the quota meanwhile, and what fills a share last is
-//! settled once the rank is warm, from [`process_bytes`] measured again: a media rank keeps the
-//! request slots whose storages fit beside its warm process ([`excess`]) and gives the storages
-//! of the rest back; a text rank gives back the tail segments of its cache whose bytes cover the
-//! same excess; then the process's first rank on each device reserves [`storage::StorageTag::Process`]
-//! at that figure, the process's whole there, and its other ranks on the device reserve none,
-//! through
-//! [`StorageClient::reserve`](super::client::StorageClient::reserve). The growth is measured,
-//! never estimated.
+//! Driver-owned process memory (CUDA contexts, eager modules, library handles, and instantiated
+//! graphs) is measured through per-GPU serial windows (`MeasuredWindow`) via NVML process deltas
+//! and reserved as [`storage::StorageTag::Process`] before KV cache segments are sized and created.
+//! Everything is measured, never estimated.
 //!
 //! A region is sized by the profile run of the generation that serves. A generation whose
 //! forwards allocate more than the region holds is refused at its capture by the context's
 //! allocator; no room is kept for it.
 
 use platform::{DeviceId, Nvml};
-use storage::{Quota, Scope, StorageTag};
+use storage::{Quota, Scope};
 
 use crate::error::{Error, Result};
 use crate::parallel::HostGroup;
@@ -62,16 +55,16 @@ pub(crate) fn allocation_bytes(bytes: u64, granularity: u64) -> u64 {
     bytes.max(1).next_multiple_of(granularity.max(1))
 }
 
-/// The device bytes this process holds on `device` beside its pools and the storages the
-/// Storage Server retains: its CUDA context, the kernels it loaded and its communicators.
+/// The device bytes this process holds on `device` beside its pools, its private VMM allocations,
+/// and the storages the Storage Server retains: its CUDA context, its loaded modules, its
+/// instantiated CUDA graphs, and its NCCL communicators.
 ///
 /// The figure is NVML's usage of the process, less the segments the process created for the
-/// server and keeps the creating handles of (`platform::created_bytes`), which NVML counts
-/// with the process, and less the `pools` bytes the graph pools of every rank of the process on
-/// the device map ([`GraphPool::mapped`](super::graph_pool::GraphPool::mapped)), which
-/// the quota holds as theirs. `unattributed` is the bytes of communication buffers NVML
-/// attributes to no process, as their owners state them. The figure is the process's whole on
-/// the device, however many ranks it holds there.
+/// server and keeps the creating handles of (`platform::created_bytes`), less the `pools` bytes
+/// the graph pools of every rank of the process on the device map
+/// ([`GraphPool::mapped`](super::graph_pool::GraphPool::mapped)), and less the live physical
+/// pages booked in the private VMM ledger (`platform::private::nvml_counted_bytes`). The figure
+/// is the process's whole on the device, however many ranks it holds there.
 ///
 /// The caller measures after everything the process maps outside its pools exists, and waits
 /// for its streams first, so the figure counts the work it issued.
@@ -80,12 +73,7 @@ pub(crate) fn allocation_bytes(bytes: u64, granularity: u64) -> u64 {
 ///
 /// [`Error::Unsupported`] when NVML attributes no usage on the device to this process, as
 /// inside a PID namespace NVML does not report; the driver's error otherwise.
-pub(crate) fn process_bytes(
-    nvml: &Nvml,
-    device: DeviceId,
-    pools: u64,
-    unattributed: u64,
-) -> Result<u64> {
+pub(crate) fn process_bytes(nvml: &Nvml, device: DeviceId, pools: u64) -> Result<u64> {
     let process = nvml.process_storage(device).map_err(|error| match error {
         platform::Error::ProcessNotFound { .. } => Error::Unsupported(format!(
             "NVML reports no device storage for this process on {device}"
@@ -94,7 +82,11 @@ pub(crate) fn process_bytes(
     })?;
 
     let retained = platform::created_bytes(device);
-    Ok(process.saturating_sub(retained).saturating_sub(pools) + unattributed)
+    let private = platform::private::nvml_counted_bytes(device);
+    Ok(process
+        .saturating_sub(retained)
+        .saturating_sub(pools)
+        .saturating_sub(private))
 }
 
 /// The bytes of a GPU's quota a starting rank of `scope` and `epoch` may divide.
@@ -102,18 +94,18 @@ pub(crate) fn process_bytes(
 /// `quota` is the deployment's quota of the GPU as the Storage Server states it
 /// ([`StorageClient::usage`](super::client::StorageClient::usage)) after the epoch stated its
 /// limit. Its usage counts every epoch that maps the GPU: weights and cache segments once
-/// however many epochs map them, each epoch's pools and process, and the Transfer Server's
-/// headroom ([`transfer_headroom`]): its context, counted whether or not the server holds it
-/// now, and the stagings it may still keep there for the deployment's other hosts. Two kinds of
-/// reservation are the rank's to take again and count as free:
+/// however many epochs map them, each epoch's pools, private allocations, and process, and any
+/// currently held Transfer Server items. Two kinds of reservation are the rank's to take again
+/// and count as free:
 ///
-/// - what a lost process of the same scope and epoch reserved for its pools and itself, which
-///   the server keeps for the process that replaces it;
+/// - what a lost process of the same scope and epoch reserved for its pools, private allocations,
+///   and itself, which the server keeps for the process that replaces it;
 /// - `kept`, the bytes of the exclusive storages a predecessor left that the rank's owners
 ///   take again or release ([`StorageClient::scope_bytes`](super::client::StorageClient::scope_bytes)).
 ///
-/// `process` is [`process_bytes`], and `free` the bytes the device has free now: the rank
-/// divides no more than the device can map, whatever the quota allows.
+/// `process` is this process's live process + private bytes (`process_bytes + private::reserved_bytes`),
+/// and `free` the bytes the device has free now: the rank divides no more than the device can map,
+/// whatever the quota allows.
 ///
 /// # Errors
 ///
@@ -131,13 +123,11 @@ pub(crate) fn unreserved(
     ))?;
 
     let own = reserved_by(quota, scope, epoch);
-    let transfers = transfer_headroom(quota);
 
     let reserved = quota
         .usage()
         .saturating_sub(own)
         .saturating_sub(kept)
-        .saturating_add(transfers)
         .saturating_add(process);
 
     // The storages the rank takes again are mapped already, so the device's free bytes do not
@@ -147,121 +137,14 @@ pub(crate) fn unreserved(
         .min(free.saturating_add(kept)))
 }
 
-/// Absolute room (`Room::quota` and `Room::free`, as `MakeRoom` measures them) that the serving
-/// epoch must leave on the GPU so [`unreserved`] reaches at least `target` bytes.
-///
-/// Unlike `measured_room + (target - unreserved)`, this remains exact when the rank's unreserved
-/// `process` overhead already exceeds the quota's current slack and clamps `unreserved` to zero.
-pub(crate) fn room_needed(
-    quota: &Quota,
-    scope: &Scope,
-    epoch: u64,
-    kept: u64,
-    process: u64,
-    target: u64,
-) -> u64 {
-    let own = reserved_by(quota, scope, epoch);
-    let for_quota = target
-        .saturating_add(process)
-        .saturating_sub(own)
-        .saturating_sub(kept);
-    let for_free = target.saturating_sub(kept);
-    for_quota.max(for_free)
-}
-
-/// The bytes a starting rank's weight load may add on its GPU before the rank reserves anything
-/// of its own (step 10 of the start): what the deployment's quota leaves beside every
-/// reservation but the processes' of the rank's `scope` and `epoch` ([`reserved_by`]), with the
-/// Transfer Server's headroom ([`transfer_headroom`]) kept, within the `free` bytes the device
-/// has. A quota of no limit leaves what the device has.
-///
-/// The reservations of the rank's scope and epoch are a lost process's, which the Storage Server
-/// keeps for its relaunch, or a serving rank's beside a standby: the quota counts the processes
-/// of one scope and epoch as their largest reservation, so what the rank's load adds within
-/// them (its process-owned tables, which every load allocates again) takes no more of the
-/// quota, and no serving epoch could give them back. An epoch's first start finds none. The
-/// predecessor's device memory is free only once the driver freed it at its process's exit,
-/// which `free` states.
-pub(crate) fn load_room(quota: &Quota, scope: &Scope, epoch: u64, free: u64) -> u64 {
-    let Some(limit) = quota.limit else {
-        return free;
-    };
-
-    let reserved = quota
-        .usage()
-        .saturating_sub(reserved_by(quota, scope, epoch))
-        .saturating_add(transfer_headroom(quota));
-
-    limit.saturating_sub(reserved).min(free)
-}
-
 /// The bytes the processes of `scope` reserved themselves in `epoch` on the GPU of `quota`: their
-/// graph pools, process storage and staging ([`StorageTag::of_process`]).
-///
-/// A starting rank reserves none of them before its graph pool, so until then they are another
-/// process's of its scope and epoch, the one it replaces: a lost rank's, which the Storage Server
-/// keeps for its relaunch until the relaunch reserves each item again (its process storage only
-/// once warm), or the serving rank's beside a standby. Zero for the rank of an epoch's first
-/// start.
+/// graph pools, process storage, private allocations, and staging ([`StorageTag::of_process`]).
 pub(crate) fn reserved_by(quota: &Quota, scope: &Scope, epoch: u64) -> u64 {
     quota.bytes(|reservation| {
-        reservation.quota_class().of_process()
+        reservation.tag.of_process()
             && reservation.scope.as_ref() == Some(scope)
             && reservation.epochs == [epoch]
     })
-}
-
-/// The bytes the Transfer Server may still reserve on the GPU of `quota`, which a division of
-/// the GPU leaves free beside its usage:
-///
-/// - its CUDA context's measured bytes while the server holds no context there, which it
-///   reserves again before its next task on the GPU and which the quota refuses once a storage
-///   took that room; zero while it holds the context, whose reservation is in the usage;
-/// - the stagings it may still keep for the deployment's other hosts on the GPU
-///   (`Quota::transfer_staging`, zero on a deployment of one host): a peer's first exposure
-///   that reaches the GPU reserves a staging chunk before the session that copies into it
-///   reserves the context, so a quota that left the context's room alone refuses the context,
-///   and the handoff or product that needed it fails.
-pub(crate) fn transfer_headroom(quota: &Quota) -> u64 {
-    let held = quota
-        .reservations
-        .iter()
-        .any(|reservation| reservation.tag == StorageTag::TransferContext);
-    let context = if held { 0 } else { quota.transfer_context };
-
-    context.saturating_add(quota.transfer_staging)
-}
-
-/// The bytes by which the reservations of `quota` would pass its limit once the process of
-/// `epoch` reserves its warm process of `process` bytes on the GPU ([`process_bytes`], measured
-/// after the warm-up): the quota's usage, with the Transfer Server's headroom
-/// ([`transfer_headroom`]: its context, which the quota
-/// counts whether or not the server holds it now, and `process` in place of any process a rank
-/// of the epoch reserved there before. Zero when they fit.
-///
-/// The ranks an epoch places on one GPU are threads of one main process, which NVML states
-/// whole, so the figure is the process's on the GPU and its reservations there, whichever of
-/// its ranks' scopes they are stated under, are the ones it replaces.
-///
-/// # Errors
-///
-/// [`Error::State`] when no epoch stated the GPU's limit.
-pub(crate) fn excess(quota: &Quota, epoch: u64, process: u64) -> Result<u64> {
-    let limit = quota.limit.ok_or(Error::State(
-        "the GPU's quota states no limit: the epoch states its fraction first",
-    ))?;
-
-    let reserved = quota.bytes(|reservation| {
-        reservation.tag == StorageTag::Process && reservation.epochs == [epoch]
-    });
-    let transfers = transfer_headroom(quota);
-
-    Ok(quota
-        .usage()
-        .saturating_sub(reserved)
-        .saturating_add(transfers)
-        .saturating_add(process)
-        .saturating_sub(limit))
 }
 
 /// The bytes of `quota` that other epochs of the deployment hold and `epoch` does not: the
@@ -449,7 +332,7 @@ pub fn call_window(depth: usize, calls: usize) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use storage::Reservation;
+    use storage::{Reservation, StorageTag};
 
     use super::*;
 
@@ -491,8 +374,6 @@ mod tests {
             limit: Some(limit),
             reservations,
             host_link_bytes_per_second: None,
-            transfer_context: 0,
-            transfer_staging: 0,
         }
     }
 
@@ -555,42 +436,6 @@ mod tests {
         assert_eq!(graph, 2 * GRANULARITY + 3 * GRANULARITY);
     }
 
-    /// Once warm, a process is reserved beside what its GPU's quota holds: the excess is what the
-    /// reservations would pass the limit by, the process its epoch reserved there before being
-    /// replaced and the Transfer Server's context counted whether or not the server holds it.
-    #[test]
-    fn a_warm_process_passes_its_quota_by_what_it_adds_past_the_limit() {
-        let rank = scope(0);
-        let mut quota = quota(
-            70 * GIB,
-            vec![
-                reservation(StorageTag::Weights, None, &[1], 40 * GIB),
-                reservation(StorageTag::GraphPool, Some(rank.clone()), &[1], 24 * GIB),
-            ],
-        );
-
-        // A process of five GiB fits the six left; one of seven passes the limit by one.
-        assert_eq!(excess(&quota, 1, 5 * GIB).unwrap(), 0);
-        assert_eq!(excess(&quota, 1, 7 * GIB).unwrap(), GIB);
-
-        // The process the epoch reserved before is replaced, under whichever of its ranks'
-        // scopes it was stated: its ranks on the GPU share the one process.
-        quota.reservations.push(reservation(
-            StorageTag::Process,
-            Some(scope(1)),
-            &[1],
-            3 * GIB,
-        ));
-        assert_eq!(excess(&quota, 1, 7 * GIB).unwrap(), GIB);
-
-        // Another epoch's process is another process, which stays.
-        assert_eq!(excess(&quota, 2, 7 * GIB).unwrap(), 4 * GIB);
-
-        // The Transfer Server's context counts before the server holds it.
-        quota.transfer_context = GIB;
-        assert_eq!(excess(&quota, 1, 7 * GIB).unwrap(), 2 * GIB);
-    }
-
     #[test]
     fn a_first_epoch_divides_its_limit_less_what_it_holds_already() {
         let weights = reservation(StorageTag::Weights, None, &[1], 20 * GIB);
@@ -636,7 +481,7 @@ mod tests {
         // The first epoch serves its cache, pools and process beside the second, which maps
         // the same weights; the Transfer Server holds its context against every epoch.
         let first = scope(0);
-        let mut quota = quota(
+        let quota = quota(
             70 * GIB,
             vec![
                 reservation(StorageTag::Weights, None, &[1, 2], 20 * GIB),
@@ -651,7 +496,6 @@ mod tests {
                 reservation(StorageTag::TransferContext, None, &[], GIB),
             ],
         );
-        quota.transfer_context = GIB;
 
         // What only the first epoch holds returns once it ends; the shared weights and the
         // Transfer Server's context stay.
@@ -700,105 +544,6 @@ mod tests {
         assert_eq!(reserved_by(&quota, &scope(0), 2), 0);
     }
 
-    /// A relaunch of a lost rank loads into the reservations the Storage Server kept for it. The
-    /// figures are a TP4 rank's whose quota its serving cache had filled: the retained weights,
-    /// the cache's segments, and the lost process's graph pool and process (its process-owned
-    /// tables of 25,622,556,672 bytes among them) leave 36,175,872 bytes of the limit. The
-    /// relaunch's load adds the same tables again, which the lost process's reservations hold.
-    #[test]
-    fn a_relaunched_rank_loads_into_the_reservations_its_lost_process_left() {
-        const LIMIT: u64 = 167_465_385_984;
-        const WEIGHTS: u64 = 55_952_015_360;
-        const POOL: u64 = 759_793_408;
-        const PROCESS: u64 = 29_139_927_040;
-        const LEFT: u64 = 36_175_872;
-        const TABLES: u64 = 25_622_556_672;
-        let segments = LIMIT - WEIGHTS - POOL - PROCESS - LEFT;
-
-        let own = scope(0);
-        let lost = |rank: Scope| {
-            vec![
-                reservation(StorageTag::Weights, None, &[2], WEIGHTS),
-                reservation(StorageTag::CacheSegment, Some(own.clone()), &[2], segments),
-                reservation(StorageTag::GraphPool, Some(rank.clone()), &[2], POOL),
-                reservation(StorageTag::Process, Some(rank), &[2], PROCESS),
-            ]
-        };
-        let full = quota(LIMIT, lost(own.clone()));
-        assert_eq!(full.usage(), LIMIT - LEFT);
-
-        // The lost process's pools and process are the relaunch's to take again: its load fits.
-        let room = load_room(&full, &own, 2, 100 * GIB);
-        assert_eq!(room, LEFT + POOL + PROCESS);
-        assert!(room >= TABLES);
-
-        // The device bounds the figure: the lost process's memory is free only once the driver
-        // freed it at its exit.
-        assert_eq!(load_room(&full, &own, 2, GIB), GIB);
-
-        // Another rank's lost process, or another epoch's, is not this rank's to replace.
-        let other = quota(LIMIT, lost(scope(1)));
-        assert_eq!(load_room(&other, &own, 2, 100 * GIB), LEFT);
-        assert_eq!(load_room(&full, &own, 3, 100 * GIB), LEFT);
-
-        // An epoch's first start finds no reservation of its own; a quota of no limit leaves
-        // what the device has.
-        let fresh = quota(
-            LIMIT,
-            vec![reservation(StorageTag::Weights, None, &[2], WEIGHTS)],
-        );
-        assert_eq!(load_room(&fresh, &own, 2, 200 * GIB), LIMIT - WEIGHTS);
-        let mut unlimited = fresh;
-        unlimited.limit = None;
-        assert_eq!(load_room(&unlimited, &own, 2, 7 * GIB), 7 * GIB);
-    }
-
-    #[test]
-    fn the_transfer_server_s_context_is_counted_once_whether_or_not_it_is_held() {
-        let mut idle = quota(70 * GIB, Vec::new());
-        idle.transfer_context = GIB;
-        assert_eq!(
-            unreserved(&idle, &scope(0), 1, 0, 0, 100 * GIB).unwrap(),
-            69 * GIB
-        );
-
-        let mut held = quota(
-            70 * GIB,
-            vec![reservation(StorageTag::TransferContext, None, &[], GIB)],
-        );
-        held.transfer_context = GIB;
-        assert_eq!(
-            unreserved(&held, &scope(0), 1, 0, 0, 100 * GIB).unwrap(),
-            69 * GIB
-        );
-    }
-
-    /// A deployment of several hosts leaves room on every GPU for the stagings its Transfer
-    /// Server may still keep for the other hosts, beside the context: a rank divides the limit
-    /// less both, and a warm process passes the quota by what it takes of them. A staging the
-    /// server keeps already is in the usage, and its room in the quota's staging no more.
-    #[test]
-    fn a_deployment_of_several_hosts_leaves_room_for_the_peers_stagings() {
-        let mut quota = quota(70 * GIB, Vec::new());
-        quota.transfer_context = GIB;
-        quota.transfer_staging = GIB / 2;
-        assert_eq!(
-            unreserved(&quota, &scope(0), 1, 0, 0, 100 * GIB).unwrap(),
-            70 * GIB - GIB - GIB / 2
-        );
-        assert_eq!(excess(&quota, 1, 69 * GIB).unwrap(), GIB / 2);
-
-        // A chunk of a quarter of the staging is reserved: what it takes left the room.
-        quota
-            .reservations
-            .push(reservation(StorageTag::Staging, None, &[], GIB / 4));
-        quota.transfer_staging = GIB / 4;
-        assert_eq!(
-            unreserved(&quota, &scope(0), 1, 0, 0, 100 * GIB).unwrap(),
-            70 * GIB - GIB - GIB / 2
-        );
-    }
-
     #[test]
     fn a_rank_divides_no_more_than_the_device_has_free() {
         let quota = quota(70 * GIB, Vec::new());
@@ -824,50 +569,6 @@ mod tests {
             unreserved(&quota, &scope(0), 1, 0, 0, GIB),
             Err(Error::State(_))
         ));
-    }
-
-    #[test]
-    fn room_needed_accounts_for_process_overhead_when_unreserved_saturates_at_zero() {
-        // The serving epoch holds almost the whole quota (`16 MiB` left), while the starting
-        // rank's CUDA process overhead (`1 GiB`) pushes `unreserved` past the limit to 0.
-        let mib = 1024 * 1024;
-        let serving = scope(0);
-        let limit = 70 * GIB;
-        let held = limit - 16 * mib;
-        let quota = quota(
-            limit,
-            vec![reservation(
-                StorageTag::CacheSegment,
-                Some(serving.clone()),
-                &[1],
-                held,
-            )],
-        );
-        let process = GIB;
-        let target = 11 * GIB;
-        assert_eq!(
-            unreserved(&quota, &scope(0), 2, 0, process, 20 * GIB).unwrap(),
-            0
-        );
-
-        let wanted = room_needed(&quota, &scope(0), 2, 0, process, target);
-        assert_eq!(wanted, target + process);
-
-        // Once the serving epoch shrinks its cache so `limit - usage == wanted`, `unreserved`
-        // reaches `target` exactly.
-        let after = self::quota(
-            limit,
-            vec![reservation(
-                StorageTag::CacheSegment,
-                Some(serving),
-                &[1],
-                limit - wanted,
-            )],
-        );
-        assert_eq!(
-            unreserved(&after, &scope(0), 2, 0, process, wanted).unwrap(),
-            target
-        );
     }
 
     #[test]

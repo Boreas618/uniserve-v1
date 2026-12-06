@@ -11,7 +11,7 @@ use crate::collections::{
     lemma_seq_sum_update, seq_sum,
 };
 use crate::key::Key;
-use crate::storage::{GROUPS, GroupId, Medium, Open, OwnerId, Segment, Segments};
+use crate::storage::{GROUPS, GroupId, Location, Medium, Open, OwnerId, Segment, Segments};
 
 #[cfg(verus_keep_ghost)]
 use super::{
@@ -551,6 +551,25 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
+        self.grant_segments_for(region, first, run, None)
+    }
+
+    /// Core implementation of [`Self::grant_segments`] without updating `self.mapped`.
+    fn grant_segments_raw(
+        &mut self,
+        region: u8,
+        first: u32,
+        run: &[(Segment, u32)],
+    ) -> (res: Result<(), String>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
         let numbering = match self.numbering(region) {
             Some(n) if medium_eq(self.regions[region as usize].tier, Medium::Device) => n,
             _ => {
@@ -565,6 +584,872 @@ impl BufferPool {
         }
         self.enter_segments(numbering, first, run);
         Ok(())
+    }
+
+    /// Whether `region`'s space has at least one segment in its segment table.
+    pub open(crate) spec fn region_segmented_spec(&self, region: u8) -> bool {
+        &&& (region as int) < self.regions@.len()
+        &&& (self.regions@[region as int].space as int) < self.segments@.len()
+        &&& self.segments@[self.regions@[region as int].space as int]@.len() > 0
+    }
+
+    /// Maximum `first + units` (saturating at `u32::MAX`) across the first `n` entries of `table`.
+    pub open(crate) spec fn table_max_end_spec(table: Seq<(Segment, u32, u32)>, n: int) -> u32
+        decreases n,
+    {
+        if n <= 0 || n > table.len() {
+            0
+        } else {
+            let prev = Self::table_max_end_spec(table, n - 1);
+            let entry = table[n - 1];
+            let end = if entry.1 as int + entry.2 as int > u32::MAX as int {
+                u32::MAX
+            } else {
+                (entry.1 + entry.2) as u32
+            };
+            if end > prev { end } else { prev }
+        }
+    }
+
+    /// Units past `reserved` covered by `region`'s segment table.
+    pub open(crate) spec fn table_mapped_units_spec(&self, region: u8) -> u32 {
+        if (region as int) < self.regions@.len() {
+            let space = self.regions@[region as int].space as int;
+            let reserved = self.regions@[region as int].span_spec().0;
+            let max_end = if space < self.segments@.len() {
+                Self::table_max_end_spec(self.segments@[space]@, self.segments@[space]@.len() as int)
+            } else {
+                0
+            };
+            if max_end > reserved { (max_end - reserved) as u32 } else { 0 }
+        } else {
+            0
+        }
+    }
+
+    /// Units past `reserved` currently covered by `region`'s segment table.
+    pub(crate) fn table_mapped_units(&self, region: u8) -> (res: u32)
+        requires
+            self.inv(),
+        ensures
+            res == self.table_mapped_units_spec(region),
+    {
+        if (region as usize) >= self.regions.len() {
+            return 0;
+        }
+        let space = self.regions[region as usize].space as usize;
+        let reserved = self.regions[region as usize].span().0;
+        if space >= self.segments.len() {
+            return 0;
+        }
+        let table = &self.segments[space];
+        let mut max_end: u32 = 0;
+        let mut i: usize = 0;
+        while i < table.len()
+            invariant
+                0 <= i <= table@.len(),
+                max_end == Self::table_max_end_spec(table@, i as int),
+            decreases table@.len() - i,
+        {
+            let (_, first, units) = table[i];
+            let end = sat_add_u32(first, units);
+            if end > max_end {
+                max_end = end;
+            }
+            i = i + 1;
+        }
+        sat_sub_u32(max_end, reserved)
+    }
+
+    /// Whether session `client` holds at least one standing lend in `self.lends`.
+    pub open(crate) spec fn session_has_lend_spec(&self, client: ClientId) -> bool {
+        exists|o: OwnerId| #[trigger] self.lends.dom_spec().contains((client, o))
+    }
+
+    /// Whether session `client` holds at least one live owner in `self.owners` that is not lent.
+    pub open(crate) spec fn session_has_unlent_owner_spec(&self, client: ClientId) -> bool {
+        exists|o: OwnerId|
+            #[trigger] self.owners.dom_spec().contains((client, o))
+            && !self.lends.dom_spec().contains((client, o))
+    }
+
+    /// Whether open peer session `peer` is an active writer relative to `caller`:
+    /// an older predecessor (`epoch(peer) < epoch(caller)`) that has started lending
+    /// (`session_has_lend_spec`) and has zero remaining unlent owners
+    /// (`!session_has_unlent_owner_spec`) is a passive read-only lender and does not cap `caller`;
+    /// every other open peer (same epoch, canary, rollback, or still-writing predecessor) is an
+    /// active writer (`ActiveWriterCapExact`).
+    pub open(crate) spec fn peer_active_writer_spec(&self, caller: ClientId, peer: ClientId) -> bool {
+        &&& peer != caller
+        &&& self.sessions.dom_spec().contains(caller)
+        &&& self.sessions.dom_spec().contains(peer)
+        &&& !(
+            self.sessions.map_view()[peer] < self.sessions.map_view()[caller]
+            && self.session_has_lend_spec(peer)
+            && !self.session_has_unlent_owner_spec(peer)
+        )
+    }
+
+    /// Effective capped mapped units contributed by `peer` on `region`.
+    pub open(crate) spec fn peer_effective_mapped_spec(&self, peer: ClientId, region: u8) -> u32 {
+        let u = self.mapped.map_view()[(peer, region)];
+        let t = self.table_mapped_units_spec(region);
+        if u < t { u } else { t }
+    }
+
+    /// Relational specification of [`Self::active_peer_cap`]: `cap` is the exact minimum effective
+    /// mapped units across every active-writer peer of `caller` mapping segmented `region` (and
+    /// `None` when `region` is not segment-backed or no active-writer peer maps it).
+    pub open(crate) spec fn is_active_peer_cap_spec(
+        &self,
+        caller: ClientId,
+        region: u8,
+        cap: Option<u32>,
+    ) -> bool {
+        if !self.region_segmented_spec(region) {
+            cap is None
+        } else {
+            match cap {
+                None => forall|peer: ClientId|
+                    !(#[trigger] self.mapped.dom_spec().contains((peer, region))
+                        && self.peer_active_writer_spec(caller, peer)),
+                Some(c) => {
+                    &&& exists|peer: ClientId|
+                        #[trigger] self.mapped.dom_spec().contains((peer, region))
+                        && self.peer_active_writer_spec(caller, peer)
+                        && self.peer_effective_mapped_spec(peer, region) == c
+                    &&& forall|peer: ClientId|
+                        #[trigger] self.mapped.dom_spec().contains((peer, region))
+                        && self.peer_active_writer_spec(caller, peer)
+                        ==> c <= self.peer_effective_mapped_spec(peer, region)
+                }
+            }
+        }
+    }
+
+    /// Whether session `client` holds at least one standing lend.
+    pub(crate) fn session_has_lend(&self, client: ClientId) -> (res: bool)
+        requires
+            self.inv(),
+        ensures
+            res == self.session_has_lend_spec(client),
+    {
+        let mut i: usize = 0;
+        while i < self.lends.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.lends.keys_spec().len(),
+                forall|j: int| 0 <= j < i ==> (#[trigger] self.lends.keys_spec()[j]).0 != client,
+            decreases self.lends.keys_spec().len() - i,
+        {
+            let key = *self.lends.key_at(i);
+            if key.0 == client {
+                proof {
+                    assert(self.lends.dom_spec().contains((client, key.1)));
+                }
+                return true;
+            }
+            i = i + 1;
+        }
+        proof {
+            assert forall|o: OwnerId| !#[trigger] self.lends.dom_spec().contains((client, o)) by {
+                if self.lends.dom_spec().contains((client, o)) {
+                    let j = choose|j: int|
+                        0 <= j < self.lends.keys_spec().len()
+                            && self.lends.keys_spec()[j] == (client, o);
+                    assert(self.lends.keys_spec()[j].0 == client);
+                }
+            };
+        }
+        false
+    }
+
+    /// Whether session `client` holds at least one live owner that is not lent.
+    pub(crate) fn session_has_unlent_owner(&self, client: ClientId) -> (res: bool)
+        requires
+            self.inv(),
+        ensures
+            res == self.session_has_unlent_owner_spec(client),
+    {
+        let mut i: usize = 0;
+        while i < self.owners.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.owners.keys_spec().len(),
+                forall|j: int| 0 <= j < i && (#[trigger] self.owners.keys_spec()[j]).0 == client
+                    ==> self.lends.dom_spec().contains(self.owners.keys_spec()[j]),
+            decreases self.owners.keys_spec().len() - i,
+        {
+            let key = *self.owners.key_at(i);
+            if key.0 == client && !self.lends.contains_key(&key) {
+                proof {
+                    assert(self.owners.dom_spec().contains((client, key.1)));
+                    assert(!self.lends.dom_spec().contains((client, key.1)));
+                }
+                return true;
+            }
+            i = i + 1;
+        }
+        proof {
+            assert forall|o: OwnerId|
+                #[trigger] self.owners.dom_spec().contains((client, o))
+                implies self.lends.dom_spec().contains((client, o))
+            by {
+                let j = choose|j: int|
+                    0 <= j < self.owners.keys_spec().len()
+                        && self.owners.keys_spec()[j] == (client, o);
+                assert(self.owners.keys_spec()[j].0 == client);
+            };
+        }
+        false
+    }
+
+    /// Whether open peer session `peer` is an active writer relative to `caller`.
+    pub(crate) fn peer_active_writer(&self, caller: ClientId, peer: ClientId) -> (res: bool)
+        requires
+            self.inv(),
+        ensures
+            res == self.peer_active_writer_spec(caller, peer),
+    {
+        if peer == caller {
+            return false;
+        }
+        let caller_idx = match self.sessions_find(caller) {
+            Some(i) => i,
+            None => return false,
+        };
+        let peer_idx = match self.sessions_find(peer) {
+            Some(i) => i,
+            None => return false,
+        };
+        proof {
+            self.sessions.lemma_map_view_at(caller_idx as int);
+            self.sessions.lemma_map_view_at(peer_idx as int);
+        }
+        let caller_epoch = *self.sessions.val_at(caller_idx);
+        let peer_epoch = *self.sessions.val_at(peer_idx);
+        if peer_epoch < caller_epoch
+            && self.session_has_lend(peer)
+            && !self.session_has_unlent_owner(peer)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Minimum mapped units across all open active-writer peers of `caller` sharing segmented
+    /// device region `region`, or `None` when `region` is unsegmented or no active-writer peer
+    /// maps it.
+    pub fn active_peer_cap(&self, caller: ClientId, region: u8) -> (res: Option<u32>)
+        requires
+            self.inv(),
+        ensures
+            self.is_active_peer_cap_spec(caller, region, res),
+    {
+        if (region as usize) >= self.regions.len() {
+            return None;
+        }
+        let space = self.regions[region as usize].space as usize;
+        if space >= self.segments.len() || self.segments[space].len() == 0 {
+            return None;
+        }
+        let table_mapped = self.table_mapped_units(region);
+        let mut cap: Option<u32> = None;
+        let mut i: usize = 0;
+        while i < self.mapped.len()
+            invariant
+                self.inv(),
+                self.region_segmented_spec(region),
+                table_mapped == self.table_mapped_units_spec(region),
+                0 <= i <= self.mapped.keys_spec().len(),
+                match cap {
+                    None => forall|j: int|
+                        0 <= j < i
+                            && (#[trigger] self.mapped.keys_spec()[j]).1 == region
+                            ==> !self.peer_active_writer_spec(caller, self.mapped.keys_spec()[j].0),
+                    Some(c) => {
+                        &&& exists|j: int|
+                            0 <= j < i
+                            && (#[trigger] self.mapped.keys_spec()[j]).1 == region
+                            && self.peer_active_writer_spec(caller, self.mapped.keys_spec()[j].0)
+                            && self.peer_effective_mapped_spec(self.mapped.keys_spec()[j].0, region) == c
+                        &&& forall|j: int|
+                            0 <= j < i
+                            && (#[trigger] self.mapped.keys_spec()[j]).1 == region
+                            && self.peer_active_writer_spec(caller, self.mapped.keys_spec()[j].0)
+                            ==> c <= self.peer_effective_mapped_spec(self.mapped.keys_spec()[j].0, region)
+                    }
+                },
+            decreases self.mapped.keys_spec().len() - i,
+        {
+            let (peer, reg) = *self.mapped.key_at(i);
+            let raw_units = *self.mapped.val_at(i);
+            proof {
+                self.mapped.lemma_map_view_at(i as int);
+            }
+            if reg == region && self.peer_active_writer(caller, peer) {
+                let eff = if raw_units < table_mapped { raw_units } else { table_mapped };
+                cap = match cap {
+                    Some(cur) => Some(if eff < cur { eff } else { cur }),
+                    None => Some(eff),
+                };
+            }
+            i = i + 1;
+        }
+        proof {
+            match cap {
+                None => {
+                    assert forall|peer: ClientId|
+                        !(#[trigger] self.mapped.dom_spec().contains((peer, region))
+                            && self.peer_active_writer_spec(caller, peer))
+                    by {
+                        if self.mapped.dom_spec().contains((peer, region))
+                            && self.peer_active_writer_spec(caller, peer)
+                        {
+                            let j = choose|j: int|
+                                0 <= j < self.mapped.keys_spec().len()
+                                    && self.mapped.keys_spec()[j] == (peer, region);
+                            assert(self.mapped.keys_spec()[j].1 == region);
+                        }
+                    };
+                }
+                Some(c) => {
+                    let j0 = choose|j: int|
+                        0 <= j < self.mapped.keys_spec().len()
+                            && (#[trigger] self.mapped.keys_spec()[j]).1 == region
+                            && self.peer_active_writer_spec(caller, self.mapped.keys_spec()[j].0)
+                            && self.peer_effective_mapped_spec(self.mapped.keys_spec()[j].0, region) == c;
+                    let p0 = self.mapped.keys_spec()[j0].0;
+                    assert(self.mapped.dom_spec().contains((p0, region)));
+                    assert forall|peer: ClientId|
+                        #[trigger] self.mapped.dom_spec().contains((peer, region))
+                        && self.peer_active_writer_spec(caller, peer)
+                        implies c <= self.peer_effective_mapped_spec(peer, region)
+                    by {
+                        let j = choose|j: int|
+                            0 <= j < self.mapped.keys_spec().len()
+                                && self.mapped.keys_spec()[j] == (peer, region);
+                        assert(self.mapped.keys_spec()[j].1 == region);
+                    };
+                }
+            }
+        }
+        cap
+    }
+
+    /// Whether `bid` lies completely inside `client`'s mapped range for every segmented device
+    /// region holding its runs or pages. Unsegmented regions are unrestricted.
+    pub(crate) fn block_within_client_mapped(&self, client: ClientId, bid: BlockId) -> bool
+        requires
+            self.inv(),
+    {
+        if bid >= self.blocks.len() {
+            return false;
+        }
+        let block = match &self.blocks[bid] {
+            Some(b) => b,
+            None => return false,
+        };
+        let mut ri: usize = 0;
+        while ri < block.runs.len()
+            invariant
+                self.inv(),
+                0 <= ri <= block.runs@.len(),
+            decreases block.runs@.len() - ri,
+        {
+            let run = block.runs[ri];
+            let r = run.region;
+            if (r as usize) < self.regions.len()
+                && medium_eq(self.regions[r as usize].tier, Medium::Device)
+            {
+                let sp = self.regions[r as usize].space as usize;
+                if sp < self.segments.len() && self.segments[sp].len() > 0 {
+                    let mapped = match self.mapped.get(&(client, r)) {
+                        Some(m) => *m,
+                        None => return false,
+                    };
+                    let cap_end = sat_add_u32(self.regions[r as usize].span().0, mapped);
+                    if sat_add_u32(run.first, run.count) > cap_end {
+                        return false;
+                    }
+                }
+            }
+            ri = ri + 1;
+        }
+        if let Some(paged) = &block.paged {
+            let mut pi: usize = 0;
+            while pi < paged.pages.len()
+                invariant
+                    self.inv(),
+                    0 <= pi <= paged.pages@.len(),
+                decreases paged.pages@.len() - pi,
+            {
+                if let Location::Page(p) = paged.pages[pi] {
+                    if p.arena <= 255
+                        && (p.arena as usize) < self.regions.len()
+                        && medium_eq(self.regions[p.arena as usize].tier, Medium::Device)
+                    {
+                        let r = p.arena as u8;
+                        let sp = self.regions[r as usize].space as usize;
+                        if sp < self.segments.len() && self.segments[sp].len() > 0 {
+                            let mapped = match self.mapped.get(&(client, r)) {
+                                Some(m) => *m,
+                                None => return false,
+                            };
+                            let cap_units = sat_add_u32(self.regions[r as usize].span().0, mapped);
+                            let part = self.regions[r as usize].part_bytes;
+                            let cap_bytes = match super::util::checked_mul_u64(cap_units as u64, part) {
+                                Some(v) => v,
+                                None => u64::MAX,
+                            };
+                            if super::util::sat_add_u64(p.offset, p.bytes) > cap_bytes {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                pi = pi + 1;
+            }
+        }
+        true
+    }
+
+    /// Whether a peer cap transitioned from a tighter bound `old_cap` to a looser/absent `new_cap`.
+    fn cap_lifted(old_cap: Option<u32>, new_cap: Option<u32>) -> bool {
+        match (old_cap, new_cap) {
+            (Some(_), None) => true,
+            (Some(a), Some(b)) => b > a,
+            (None, _) => false,
+        }
+    }
+
+    /// Snapshots `(other_client, region, active_peer_cap)` for every open session `other_client != peer`
+    /// that shares a mapped device region with `peer`.
+    pub(crate) fn snapshot_region_caps_for_peer(
+        &self,
+        peer: ClientId,
+    ) -> Vec<(ClientId, u8, Option<u32>)>
+        requires
+            self.inv(),
+    {
+        let mut out: Vec<(ClientId, u8, Option<u32>)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.mapped.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.mapped.keys_spec().len(),
+            decreases self.mapped.keys_spec().len() - i,
+        {
+            let (other, r) = *self.mapped.key_at(i);
+            if other != peer && self.mapped.contains_key(&(peer, r)) {
+                let cap = self.active_peer_cap(other, r);
+                out.push((other, r, cap));
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    /// Snapshots `(client, region, active_peer_cap)` for every open session mapping `region`.
+    fn snapshot_region_caps_for_region(&self, region: u8) -> Vec<(ClientId, u8, Option<u32>)>
+        requires
+            self.inv(),
+    {
+        let mut out: Vec<(ClientId, u8, Option<u32>)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.mapped.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.mapped.keys_spec().len(),
+            decreases self.mapped.keys_spec().len() - i,
+        {
+            let (client, r) = *self.mapped.key_at(i);
+            if r == region {
+                let cap = self.active_peer_cap(client, region);
+                out.push((client, region, cap));
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    /// Emits `Output::RegionCapLifted` into `self.asked` for every open session whose active peer
+    /// cap strictly rose or disappeared relative to `before`.
+    pub(crate) fn notify_cap_lifted(&mut self, before: &Vec<(ClientId, u8, Option<u32>)>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            super::keeps_pending_commits(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+    {
+        let mut i: usize = 0;
+        while i < before.len()
+            invariant
+                self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                super::keeps_pending_commits(*old(self), *self),
+                super::keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@ == old(self).regions@,
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.copies == old(self).copies,
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
+                0 <= i <= before@.len(),
+            decreases before@.len() - i,
+        {
+            let (client, region, old_cap) = before[i];
+            if self.sessions_find(client).is_some() {
+                let new_cap = self.active_peer_cap(client, region);
+                if Self::cap_lifted(old_cap, new_cap) {
+                    let ghost pre_asked = self.asked.view();
+                    self.asked.push_back(super::machine::Output::RegionCapLifted {
+                        client,
+                        region,
+                        cap_units: new_cap,
+                    });
+                    proof {
+                        assert(super::seq_extends(pre_asked, self.asked.view()));
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    /// Removes every mapped-region record belonging to closed session `client`.
+    fn mapped_remove_client(&mut self, client: ClientId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            forall|r: u8| !final(self).mapped.dom_spec().contains((client, r)),
+    {
+        let mut keys: Vec<(ClientId, u8)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.mapped.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.mapped.keys_spec().len(),
+                forall|a: int| 0 <= a < i && (#[trigger] self.mapped.keys_spec()[a]).0 == client
+                    ==> keys@.contains(self.mapped.keys_spec()[a]),
+            decreases self.mapped.keys_spec().len() - i,
+        {
+            let k = *self.mapped.key_at(i);
+            if k.0 == client {
+                proof {
+                    crate::collections::lemma_seq_push_contains(keys@, k);
+                }
+                keys.push(k);
+            }
+            i = i + 1;
+        }
+        proof {
+            assert forall|r: u8| #[trigger] self.mapped.dom_spec().contains((client, r))
+                implies keys@.contains((client, r))
+            by {
+                let a = choose|a: int|
+                    0 <= a < self.mapped.keys_spec().len()
+                        && self.mapped.keys_spec()[a] == (client, r);
+                assert(self.mapped.keys_spec()[a].0 == client);
+            };
+        }
+        let mut j: usize = 0;
+        while j < keys.len()
+            invariant
+                self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                super::keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@ == old(self).regions@,
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.copies == old(self).copies,
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
+                self.mapped.dom_spec().subset_of(old(self).mapped.dom_spec()),
+                forall|r: u8| #[trigger] old(self).mapped.dom_spec().contains((client, r))
+                    ==> keys@.contains((client, r)),
+                forall|m: int| 0 <= m < j ==> !self.mapped.dom_spec().contains(keys@[m]),
+                0 <= j <= keys@.len(),
+            decreases keys@.len() - j,
+        {
+            let _ = self.mapped.remove(&keys[j]);
+            j = j + 1;
+        }
+        proof {
+            assert forall|r: u8| !self.mapped.dom_spec().contains((client, r)) by {
+                if self.mapped.dom_spec().contains((client, r)) {
+                    assert(old(self).mapped.dom_spec().contains((client, r)));
+                    assert(keys@.contains((client, r)));
+                    let m = choose|m: int| 0 <= m < keys@.len() && keys@[m] == (client, r);
+                    assert(!self.mapped.dom_spec().contains(keys@[m]));
+                }
+            };
+        }
+    }
+
+    /// Grants `region` the run `run` from unit `first` on behalf of `by_epoch`, advancing
+    /// `self.mapped` for open sessions of `by_epoch` and notifying peers whose cap rose.
+    pub fn grant_segments_for(
+        &mut self,
+        region: u8,
+        first: u32,
+        run: &[(Segment, u32)],
+        by_epoch: Option<u64>,
+    ) -> (res: Result<(), String>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let caps_before = self.snapshot_region_caps_for_region(region);
+        let granted = self.grant_segments_raw(region, first, run);
+        if granted.is_ok() {
+            if (region as usize) < self.regions.len() {
+                let mut end = first;
+                let mut i: usize = 0;
+                while i < run.len()
+                    invariant
+                        0 <= i <= run@.len(),
+                    decreases run@.len() - i,
+                {
+                    end = sat_add_u32(end, run[i].1);
+                    i = i + 1;
+                }
+                let reserved = self.regions[region as usize].span().0;
+                let new_mapped = sat_sub_u32(end, reserved);
+                let mut updates: Vec<(ClientId, u32)> = Vec::new();
+                let mut mi: usize = 0;
+                while mi < self.mapped.len()
+                    invariant
+                        self.inv(),
+                        0 <= mi <= self.mapped.keys_spec().len(),
+                    decreases self.mapped.keys_spec().len() - mi,
+                {
+                    let (c, r) = *self.mapped.key_at(mi);
+                    let cur = *self.mapped.val_at(mi);
+                    if r == region && new_mapped > cur {
+                        let matches_epoch = match by_epoch {
+                            Some(epoch) => match self.sessions_find(c) {
+                                Some(sidx) => *self.sessions.val_at(sidx) == epoch,
+                                None => false,
+                            },
+                            None => self.sessions_find(c).is_some(),
+                        };
+                        if matches_epoch {
+                            updates.push((c, new_mapped));
+                        }
+                    }
+                    mi = mi + 1;
+                }
+                let mut ui: usize = 0;
+                while ui < updates.len()
+                    invariant
+                        self.inv(),
+                        super::keeps_held(*old(self), *self),
+                        super::keeps_outputs(*old(self), *self),
+                        self.now == old(self).now,
+                        self.regions@.len() == old(self).regions@.len(),
+                        0 <= ui <= updates@.len(),
+                    decreases updates@.len() - ui,
+                {
+                    let (c, val) = updates[ui];
+                    let _ = self.mapped.insert((c, region), val);
+                    ui = ui + 1;
+                }
+            }
+            self.notify_cap_lifted(&caps_before);
+        }
+        granted
+    }
+
+    /// Withdraws `segment` from `region` on behalf of `by_epoch`, tightening `self.mapped` for
+    /// open sessions of `by_epoch` to at most the withdrawn segment's starting unit.
+    pub fn withdraw_segment_for(
+        &mut self,
+        region: u8,
+        segment: Segment,
+        by_epoch: Option<u64>,
+    ) -> (res: Result<(), String>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let mut seg_first: Option<u32> = None;
+        if let Some((space, _, _)) = self.numbering(region) {
+            if (space as usize) < self.segments.len() {
+                let table = &self.segments[space as usize];
+                let mut i: usize = 0;
+                while i < table.len()
+                    invariant
+                        0 <= i <= table@.len(),
+                    decreases table@.len() - i,
+                {
+                    if segment_eq(table[i].0, segment) {
+                        seg_first = Some(table[i].1);
+                        break;
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+        let withdrawn = self.withdraw_segment(region, segment);
+        if withdrawn.is_ok() {
+            if let (Some(epoch), Some(first)) = (by_epoch, seg_first) {
+                if (region as usize) < self.regions.len() {
+                    let reserved = self.regions[region as usize].span().0;
+                    let kept = sat_sub_u32(first, reserved);
+                    let mut updates: Vec<(ClientId, u32)> = Vec::new();
+                    let mut mi: usize = 0;
+                    while mi < self.mapped.len()
+                        invariant
+                            self.inv(),
+                            0 <= mi <= self.mapped.keys_spec().len(),
+                        decreases self.mapped.keys_spec().len() - mi,
+                    {
+                        let (c, r) = *self.mapped.key_at(mi);
+                        let cur = *self.mapped.val_at(mi);
+                        if r == region {
+                            if let Some(sidx) = self.sessions_find(c) {
+                                if *self.sessions.val_at(sidx) == epoch && kept < cur {
+                                    updates.push((c, kept));
+                                }
+                            }
+                        }
+                        mi = mi + 1;
+                    }
+                    let mut ui: usize = 0;
+                    while ui < updates.len()
+                        invariant
+                            self.inv(),
+                            super::keeps_held(*old(self), *self),
+                            super::keeps_outputs(*old(self), *self),
+                            self.now == old(self).now,
+                            self.regions@.len() == old(self).regions@.len(),
+                            0 <= ui <= updates@.len(),
+                        decreases updates@.len() - ui,
+                    {
+                        let (c, val) = updates[ui];
+                        let _ = self.mapped.insert((c, region), val);
+                        ui = ui + 1;
+                    }
+                }
+            }
+        }
+        withdrawn
+    }
+
+    /// Authoritative segment table, active-writer peer mapped cap, and count of open sessions
+    /// mapping `region`.
+    pub fn region_peer_state(
+        &self,
+        caller: Option<ClientId>,
+        caller_epoch: u64,
+        region: u8,
+    ) -> (Segments, Option<u32>, u32)
+        requires
+            self.inv(),
+    {
+        let table = self.segments_of(region);
+        let peer_cap = match caller {
+            Some(c) => self.active_peer_cap(c, region),
+            None => {
+                if (region as usize) >= self.regions.len() {
+                    None
+                } else {
+                    let sp = self.regions[region as usize].space as usize;
+                    if sp >= self.segments.len() || self.segments[sp].len() == 0 {
+                        None
+                    } else {
+                        let table_mapped = self.table_mapped_units(region);
+                        let mut cap: Option<u32> = None;
+                        let mut i: usize = 0;
+                        while i < self.mapped.len()
+                            invariant
+                                self.inv(),
+                                0 <= i <= self.mapped.keys_spec().len(),
+                            decreases self.mapped.keys_spec().len() - i,
+                        {
+                            let (peer, r) = *self.mapped.key_at(i);
+                            let raw_units = *self.mapped.val_at(i);
+                            if r == region {
+                                if let Some(sidx) = self.sessions_find(peer) {
+                                    let peer_epoch = *self.sessions.val_at(sidx);
+                                    let active = peer_epoch != caller_epoch
+                                        && !(peer_epoch < caller_epoch
+                                            && self.session_has_lend(peer)
+                                            && !self.session_has_unlent_owner(peer));
+                                    if active {
+                                        let eff = if raw_units < table_mapped {
+                                            raw_units
+                                        } else {
+                                            table_mapped
+                                        };
+                                        cap = match cap {
+                                            Some(cur) => Some(if eff < cur { eff } else { cur }),
+                                            None => Some(eff),
+                                        };
+                                    }
+                                }
+                            }
+                            i = i + 1;
+                        }
+                        cap
+                    }
+                }
+            }
+        };
+        let mut sessions: u32 = 0;
+        let mut i: usize = 0;
+        while i < self.mapped.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.mapped.keys_spec().len(),
+            decreases self.mapped.keys_spec().len() - i,
+        {
+            if self.mapped.key_at(i).1 == region {
+                sessions = sat_add_u32(sessions, 1);
+            }
+            i = i + 1;
+        }
+        (table, peer_cap, sessions)
     }
 
     /// Withdraws a segment from the memory space of `region`.
@@ -1732,6 +2617,29 @@ impl BufferPool {
         }
         self.open(client, open.epoch, open.trial, (classes, open.trajectory), groups);
         self.open_ledgers(client, open, numbers.as_slice());
+
+        let mut mi: usize = 0;
+        while mi < numbers.len()
+            invariant
+                self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
+                held_eq(self.ghost_priv@, old(self).ghost_priv@),
+                held_eq(self.ghost_commit@, old(self).ghost_commit@),
+                super::keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() >= old(self).regions@.len(),
+                0 <= mi <= numbers@.len(),
+            decreases numbers@.len() - mi,
+        {
+            let num = numbers[mi];
+            if (num as usize) < self.regions.len()
+                && medium_eq(self.regions[num as usize].tier, Medium::Device)
+            {
+                let mapped = self.table_mapped_units(num);
+                let _ = self.mapped.insert((client, num), mapped);
+            }
+            mi = mi + 1;
+        }
 
         let mut out: Vec<(u8, u32)> = Vec::with_capacity(numbers.len());
         let mut oi: usize = 0;
@@ -3711,6 +4619,10 @@ impl BufferPool {
             };
         }
 
+        let caps_before = self.snapshot_region_caps_for_peer(client);
+        self.sessions_remove(client);
+        self.mapped_remove_client(client);
+        self.notify_cap_lifted(&caps_before);
         self.close_ledgers(client, &group_ids);
         self.numbers_remove_client(client);
         self.lends_remove_client(client);
@@ -3724,7 +4636,6 @@ impl BufferPool {
             );
         }
         let ghost dropped = *self;
-        self.sessions_remove(client);
         self.classes_remove(client);
         self.sweep();
         self.settle();

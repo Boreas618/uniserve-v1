@@ -36,8 +36,8 @@ use super::hosts::Here;
 use super::polling::{Notice, Notifier};
 use super::{Calibration, Dispatch, PoolTask, Running, Session, Sessions};
 use crate::ClientId;
-use crate::buffer_pool::{ImportWork, NamedPage};
 use crate::Secrets;
+use crate::buffer_pool::{ImportWork, NamedPage};
 use crate::server::{Handling, invalid, resource};
 
 /// The spans of an import, by the host whose Transfer Server runs them (`None` for this one).
@@ -259,11 +259,14 @@ impl Sessions {
                 destination: destination.clone(),
             })
             .collect();
+        let lender_epoch = self
+            .session_epoch(&session.0, work.lender.session)
+            .ok_or("the lender's session is gone")?;
         let mut source: Sources = BTreeMap::new();
         for page in &pages {
             let region = region_of(page.read_pages())?;
             let ranks = self
-                .ranks(&session.0, &region, memory)
+                .ranks(&session.0, Some(lender_epoch), &region, memory)
                 .into_iter()
                 .map(|(part, placed)| (part, placed.clone()))
                 .collect();
@@ -442,7 +445,7 @@ impl Sessions {
                 .get(&from_region)
                 .ok_or_else(|| format!("the lender placed no unit of {from_region}"))?;
             let to_ranks: BTreeMap<u32, Rank> = self
-                .ranks(&session.0, &to_region, &work.memory)
+                .ranks(&session.0, Some(session.1), &to_region, &work.memory)
                 .into_iter()
                 .map(|(part, rank)| (part, rank.clone()))
                 .collect();
@@ -555,10 +558,11 @@ impl Sessions {
             .iter()
             .flat_map(|(.., pages)| pages.iter().map(|(region, ..)| region.clone()))
             .collect();
+        let lender_epoch = self.session_epoch(deployment, session);
         let ranks = regions
             .iter()
             .flat_map(|region| {
-                self.ranks(deployment, region, &memory)
+                self.ranks(deployment, lender_epoch, region, &memory)
                     .into_iter()
                     .map(|(part, rank)| LentRank {
                         region: region.clone(),

@@ -439,12 +439,15 @@ extern "C" __global__ void gdn_recurrent_kernel(
       }
 
       if (checkpoint == start + i + 1) {
-        const int64_t kb_off = page_elements(checkpoint_pages_ptr[row]);
-        state_t* dst = head_base + kb_off;
+        const int64_t kept_page = checkpoint_pages_ptr[row];
+        if (kept_page >= 0) {
+          const int64_t kb_off = page_elements(kept_page);
+          state_t* dst = head_base + kb_off;
 #pragma unroll
-        for (int vi = 0; vi < kVPerWarp; ++vi) {
-          const int64_t off = static_cast<int64_t>(warp_v0 + vi) * kKeyDim + k0;
-          store_state4(dst + off, s[vi]);
+          for (int vi = 0; vi < kVPerWarp; ++vi) {
+            const int64_t off = static_cast<int64_t>(warp_v0 + vi) * kKeyDim + k0;
+            store_state4(dst + off, s[vi]);
+          }
         }
       }
       if (per_token != 0) {
@@ -667,15 +670,18 @@ extern "C" __global__ void gdn_recurrent_kernel(
       }
 
       if (checkpoint == start + i + 1) {
-        const int64_t kb_off = page_elements(checkpoint_pages_ptr[row]);
-        state_t* dst = head_base + kb_off + v_col;
+        const int64_t kept_page = checkpoint_pages_ptr[row];
+        if (kept_page >= 0) {
+          const int64_t kb_off = page_elements(kept_page);
+          state_t* dst = head_base + kb_off + v_col;
 #pragma unroll
-        for (int ki = 0; ki < kKPerThread; ++ki) {
-          state_t* row_dst = dst + static_cast<int64_t>(k_start + ki) * kValueDim;
-          if constexpr (kVecV == 4) {
-            store_state4(row_dst, make_float4(s[ki][0], s[ki][1], s[ki][2], s[ki][3]));
-          } else {
-            store_state2(row_dst, make_float2(s[ki][0], s[ki][1]));
+          for (int ki = 0; ki < kKPerThread; ++ki) {
+            state_t* row_dst = dst + static_cast<int64_t>(k_start + ki) * kValueDim;
+            if constexpr (kVecV == 4) {
+              store_state4(row_dst, make_float4(s[ki][0], s[ki][1], s[ki][2], s[ki][3]));
+            } else {
+              store_state2(row_dst, make_float2(s[ki][0], s[ki][1]));
+            }
           }
         }
       }
@@ -1008,13 +1014,16 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
           }
         }
         if (checkpoints_ptr[row] == (seq_lens_ptr[row] - count) + i + 1) {
-          state_t* dst =
-              head_base + page_elements(checkpoint_pages_ptr[row]) + v_col;
+          const int64_t kept_page = checkpoint_pages_ptr[row];
+          if (kept_page >= 0) {
+            state_t* dst =
+                head_base + page_elements(kept_page) + v_col;
 #pragma unroll
-          for (int ki = 0; ki < kKPerWarp; ++ki) {
-            store_state4(
-                dst + static_cast<int64_t>(k_start + ki) * kValueDim,
-                make_float4(s[ki][0], s[ki][1], s[ki][2], s[ki][3]));
+            for (int ki = 0; ki < kKPerWarp; ++ki) {
+              store_state4(
+                  dst + static_cast<int64_t>(k_start + ki) * kValueDim,
+                  make_float4(s[ki][0], s[ki][1], s[ki][2], s[ki][3]));
+            }
           }
         }
       }

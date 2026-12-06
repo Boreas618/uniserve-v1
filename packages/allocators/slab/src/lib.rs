@@ -184,6 +184,9 @@ struct Run {
     /// while any is in flight the run is closed, and no page takes its vacant slots, which its
     /// class does not count ([`Class::vacant`]), so its cells are free once the last one ends.
     closing: u32,
+    /// Whether this closed run's span is currently counted in [`Mirror::closing`] (only true for
+    /// closing runs strictly within `0..mirror.end`, never for tail-evacuation runs past `end`).
+    closing_counted: bool,
     /// The moves in flight whose destination is one of its slots: while any is, the run is no
     /// migration's to empty, so a page never moves again before its last move ended.
     arriving: u32,
@@ -219,6 +222,7 @@ impl Run {
             fixed_slots: vec![0; (slots as usize).div_ceil(64)],
             fixed: 0,
             closing: 0,
+            closing_counted: false,
             arriving: 0,
             moves: Vec::new(),
         }
@@ -645,6 +649,9 @@ struct Mirror {
     cells: Vec<Cell>,
     /// The cells the arena's bytes hold: no page is placed past them.
     end: usize,
+    /// Exact byte bound currently stated by the host for this arena (`end == (limit_bytes / unit)`),
+    /// used by tail evacuation to move only pages with `page.end() > limit_bytes` below `end`.
+    limit_bytes: u64,
     /// Bit `index % 64` of word `index / 64` is set while cell `index` is free and before `end`.
     free: Vec<u64>,
     /// The free cells before `end`.
@@ -690,6 +697,7 @@ impl Mirror {
             arena,
             cells: vec![Cell::Free; count],
             end: count,
+            limit_bytes: bytes,
             free,
             unused: count,
             short: usize::MAX,
@@ -713,6 +721,7 @@ impl Mirror {
         let count = (bytes / self.unit) as usize;
         let before = self.end;
         self.end = count;
+        self.limit_bytes = bytes;
         if count > self.cells.len() {
             self.cover(count);
         }
@@ -726,12 +735,26 @@ impl Mirror {
             }
         }
         for head in 0..self.cells.len() {
-            let Cell::Head(run) = &self.cells[head] else {
+            let Some((span, closing, closing_counted)) = (match &self.cells[head] {
+                Cell::Head(run) => Some((run.span, run.closing, run.closing_counted)),
+                _ => None,
+            }) else {
                 continue;
             };
-            let (inside, was) = (head + run.span <= count, head + run.span <= before);
-            if run.closing == 0 && inside != was {
-                self.count(head, inside);
+            let (inside, was) = (head + span <= count, head + span <= before);
+            if closing == 0 {
+                if inside != was {
+                    self.count(head, inside);
+                }
+            } else if inside != closing_counted {
+                if inside {
+                    self.closing += span;
+                } else {
+                    self.closing -= span;
+                }
+                if let Cell::Head(run) = &mut self.cells[head] {
+                    run.closing_counted = inside;
+                }
             }
         }
         self.trim();
@@ -1441,6 +1464,76 @@ impl Mirror {
         (moves, closed)
     }
 
+    /// Evacuates movable pages extending strictly past `self.limit_bytes` (a lowered arena bound)
+    /// into free or open slots strictly below `self.end`, highest cells first so the arena's
+    /// reach shrinks monotonically toward `self.limit_bytes`, up to `budget` runs per call.
+    fn evacuate_tail(&mut self, budget: usize) -> (Vec<Move>, usize) {
+        if budget == 0 || self.cells.len() <= self.end {
+            return (Vec::new(), 0);
+        }
+        let mut heads: Vec<usize> = Vec::new();
+        for index in (self.end..self.cells.len()).rev() {
+            let Some(run) = self.run(index) else {
+                continue;
+            };
+            let head = run.start;
+            if heads.last() != Some(&head) {
+                heads.push(head);
+            }
+        }
+
+        let mut moves = Vec::new();
+        let mut closed = 0usize;
+        for head in heads {
+            if closed >= budget {
+                break;
+            }
+            let (span, size, bytes, pages) = {
+                let run = self.run_at(head);
+                if run.closing > 0 || run.arriving > 0 || run.live == 0 {
+                    continue;
+                }
+                let pages: Vec<Page> = run
+                    .pages()
+                    .filter(|&slot| !run.is_fixed(slot))
+                    .map(|slot| Page {
+                        arena: self.arena,
+                        offset: head as u64 * self.unit + u64::from(slot) * run.size,
+                        bytes: run.bytes,
+                    })
+                    .filter(|page| page.end() > self.limit_bytes)
+                    .collect();
+                (run.span, run.size, run.bytes, pages)
+            };
+            if pages.is_empty() {
+                continue;
+            }
+            let avail = self.placeable(size, bytes, pages.len() as u64) as usize;
+            if avail == 0 {
+                continue;
+            }
+            let window = head..head + span;
+            // Move highest-offset tail pages first so each step monotonically reduces `reach`.
+            let mut chosen = Vec::with_capacity(avail.min(pages.len()));
+            for page in pages.into_iter().rev().take(avail) {
+                let Some(offset) = self.slot(size, page.bytes, &window, None) else {
+                    break;
+                };
+                chosen.push(Move {
+                    page,
+                    to: Location::Page(Page { offset, ..page }),
+                });
+            }
+            if !chosen.is_empty() {
+                self.close(&chosen);
+                moves.extend(chosen);
+                closed += span;
+            }
+        }
+
+        (moves, closed)
+    }
+
     /// Records `moves`, which a migration chose, as in flight: the run of each source is closed
     /// ([`Run::closing`]) until the base gave up one end of each of them ([`Self::release`]), and
     /// the run of each destination counts it arriving ([`Run::arriving`]).
@@ -1453,11 +1546,19 @@ impl Mirror {
                 continue;
             };
             if self.run_at(head).closing == 0 {
-                // The run's vacant slots leave its class's, and it leaves the open runs.
+                // The run's vacant slots leave its class's, and it leaves the open runs. Only a
+                // run inside `0..self.end` counts toward `self.closing`; tail-evacuation runs
+                // past `self.end` free cells outside the quota and must not inflate `room()`.
+                let inside = head + self.run_at(head).span <= self.end;
                 if self.counted(head) {
                     self.count(head, false);
                 }
-                self.closing += self.run_at(head).span;
+                if inside {
+                    self.closing += self.run_at(head).span;
+                }
+                if let Cell::Head(run) = &mut self.cells[head] {
+                    run.closing_counted = inside;
+                }
             }
             if let Cell::Head(run) = &mut self.cells[head] {
                 run.closing += 1;
@@ -1556,7 +1657,10 @@ impl Mirror {
         };
         run.closing -= 1;
         if run.closing == 0 {
-            self.closing -= run.span;
+            if run.closing_counted {
+                self.closing -= run.span;
+                run.closing_counted = false;
+            }
             if self.counted(head) {
                 self.count(head, true);
             }
@@ -1930,7 +2034,7 @@ impl Slabs {
         let index = match self.mirrors.iter().position(|mirror| mirror.arena == arena) {
             Some(index) => {
                 let mirror = &mut self.mirrors[index];
-                if mirror.end != (bytes / mirror.unit) as usize {
+                if mirror.limit_bytes != bytes || mirror.end != (bytes / mirror.unit) as usize {
                     mirror.resize(bytes);
                 }
                 index
@@ -2127,6 +2231,13 @@ impl Slabs {
     /// `room` lack ([`Self::short`]), at most [`COMPACTION_CELLS`] of them, emptied in the order
     /// the sizes were asked. Each size is short once: the next `room` states what still lacks.
     fn compact(&mut self) -> Vec<Move> {
+        // Sync every host-stated arena so a lowered bound (`Message::Bound`) updates
+        // `mirror.end` and `mirror.limit_bytes` even on an empty periodic `migrate(&[])`.
+        let arenas: Vec<u32> = self.arenas.iter().map(|arena| arena.index).collect();
+        for arena in arenas {
+            self.mirror(arena);
+        }
+
         let mut moves = Vec::new();
         let mut budget = COMPACTION_CELLS;
         for (arena, size, bytes, cells) in std::mem::take(&mut self.short) {
@@ -2134,7 +2245,20 @@ impl Slabs {
                 break;
             }
             let (moved, closed) = self.mirror(arena).compact(size, bytes, cells.min(budget));
-            budget -= closed;
+            budget = budget.saturating_sub(closed);
+            moves.extend(moved);
+        }
+
+        // Evacuate live movable pages past any lowered arena bound (`limit_bytes`) into free or
+        // open slots strictly below `end`, so non-preempting bounds shrink in milliseconds rather
+        // than waiting for long-running requests to finish.
+        let mut tail_budget = budget.max(COMPACTION_CELLS);
+        for mirror in &mut self.mirrors {
+            if tail_budget == 0 {
+                break;
+            }
+            let (moved, closed) = mirror.evacuate_tail(tail_budget);
+            tail_budget = tail_budget.saturating_sub(closed);
             moves.extend(moved);
         }
 

@@ -414,7 +414,6 @@ fn target_launch(host: &str, rank: u32, launch: u64) -> proto::config::EngineArg
     args.engine = launch;
     args.predecessor = Some(proto::request::wire::Predecessor {
         epoch: SERVING,
-        lent: 0.0,
         ..Default::default()
     });
     args
@@ -433,7 +432,6 @@ fn names(commands: &[command::Kind]) -> Vec<&'static str> {
             command::Kind::Promote(_) => "promote",
             command::Kind::Pause(_) => "pause",
             command::Kind::Grow(_) => "grow",
-            command::Kind::Room(_) => "room",
             command::Kind::Dialed(_) => "dialed",
             command::Kind::Sent(_) => "sent",
             command::Kind::Received(_) => "received",
@@ -1684,167 +1682,6 @@ fn a_closed_epoch_s_ended_engines_stay_retainable_in_the_next_image() {
         Ok(()),
         "the closed epoch's weights are kept in the next image"
     );
-}
-
-/// An engine a recovery starts, which no serving epoch stands beside, asks for room as its load
-/// finds the quota held: the ask reaches the leader, which makes the room from the closed epochs'
-/// storage, and the engine is answered as the leader made it, the recovery going on.
-#[test]
-fn a_recoverys_start_is_answered_the_room_the_leader_makes_for_it() {
-    const GPU: [u8; 16] = [7; 16];
-
-    let mut deployment = Deployment::new(Refusals::default());
-    let mut asks = deployment
-        .updater
-        .room_asks()
-        .expect("the asks are read once");
-    let record = EpochRecord {
-        config: deployment.target.engine.clone(),
-        previous: None,
-        status: EpochState::Preparing,
-        generation: None,
-    };
-    let update = Update::recovery(
-        4,
-        deployment.target.clone(),
-        SERVING,
-        "engine".to_owned(),
-        Recovery {
-            epoch: TARGET,
-            record,
-            replicas: vec![(0, HOST.to_owned())],
-            hosts: vec![HOST.to_owned()],
-        },
-    );
-    deployment.apply(update);
-
-    // The engine the leader starts loads its weights and lacks room for them.
-    deployment.engines.start_controlled(HOST, RECOVERED, BUILD);
-    let ask = deployment
-        .engines
-        .engine(RECOVERED)
-        .room_wanted(1, &[(GPU, 30 << 30)]);
-    deployment.engines.report(RECOVERED, ask);
-    deployment.run();
-    let wanted = asks.try_recv().expect("the start's ask reached the leader");
-    assert_eq!(
-        (
-            wanted.update(),
-            wanted.host(),
-            wanted.launch(),
-            wanted.id(),
-            wanted.devices()
-        ),
-        (4, HOST, RECOVERED, 1, [(GPU, 30 << 30)].as_slice())
-    );
-    assert!(deployment.engines.received(RECOVERED).is_empty());
-
-    deployment.updater.done(|now_ns| wanted.made(now_ns));
-    deployment.run();
-    assert_eq!(
-        deployment.engines.received(RECOVERED),
-        [command::Kind::Room(process::Room {
-            id: 1,
-            refused: String::new(),
-        })]
-    );
-    assert_eq!(deployment.updater.in_flight(), Some((4, Phase::Preparing)));
-
-    let restart = deployment
-        .updater
-        .restarts()
-        .pop()
-        .expect("the recovery's start");
-    deployment.updater.restarted(restart, RECOVERED, Some(3));
-    deployment.run();
-    assert_eq!(deployment.record(TARGET).status, EpochState::Serving);
-}
-
-/// An engine of a generation update's worlds whose load lacks room it cannot make itself (the
-/// main process of a peer host, which holds no session with its host's Storage Server) has its
-/// ask passed to the leader while the update prepares: once the serving engines made the room,
-/// the engine is answered and the update goes on to its trial; room they cannot make is
-/// answered with their reason and abandons the update.
-#[test]
-fn an_engine_a_generation_update_prepares_is_answered_the_room_the_leader_makes() {
-    const GPU: [u8; 16] = [7; 16];
-    let refusal = "a release of every KV cache segment of region 0 past the first leaves a device \
-                   too little room";
-
-    for made in [true, false] {
-        let mut deployment = Deployment::new(Refusals::default());
-        let mut asks = deployment
-            .updater
-            .room_asks()
-            .expect("the asks are read once");
-        let update = deployment.generation(1, 2, LONG);
-        deployment
-            .updater
-            .apply(update)
-            .expect("no update is in flight");
-        deployment.settle();
-
-        let ask = deployment
-            .engines
-            .engine(SECOND)
-            .room_wanted(1, &[(GPU, 8 << 30)]);
-        deployment.engines.report(SECOND, ask);
-        deployment.updater.advance();
-        let wanted = asks
-            .try_recv()
-            .expect("the engine's ask reached the leader");
-        assert_eq!(
-            (
-                wanted.update(),
-                wanted.host(),
-                wanted.launch(),
-                wanted.id(),
-                wanted.devices()
-            ),
-            (1, HOST, SECOND, 1, [(GPU, 8 << 30)].as_slice())
-        );
-        assert!(asks.try_recv().is_err(), "one ask, passed on once");
-        assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Preparing)));
-
-        if made {
-            deployment.updater.done(|now_ns| wanted.made(now_ns));
-            deployment.run();
-            assert!(
-                deployment
-                    .engines
-                    .received(SECOND)
-                    .contains(&command::Kind::Room(process::Room {
-                        id: 1,
-                        refused: String::new(),
-                    }))
-            );
-            assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
-        } else {
-            deployment
-                .updater
-                .done(|now_ns| wanted.refused(refusal.to_owned(), now_ns));
-            deployment.run();
-            assert!(
-                deployment
-                    .engines
-                    .received(SECOND)
-                    .contains(&command::Kind::Room(process::Room {
-                        id: 1,
-                        refused: refusal.to_owned(),
-                    }))
-            );
-            let status = deployment.status();
-            assert_eq!(status["phase"], "abandoned");
-            assert_eq!(status["failure"]["kind"], "prepare_failed");
-            let reason = status["failure"]["reason"]
-                .as_str()
-                .expect("the failure states a reason");
-            assert!(
-                reason.contains(HOST) && reason.ends_with(refusal),
-                "{reason}"
-            );
-        }
-    }
 }
 
 /// A generation update's report names the replicas it left serving nothing and the storage it

@@ -25,7 +25,7 @@
 //! in the KV region beside its pages, so every job names a KV region whose memory the ranks
 //! change.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,6 @@ use storage::Segment;
 use storage::runtime::{GroupId, Medium, Open, Opened, Segments};
 
 use crate::memory::client::StorageClient;
-use crate::memory::room::RoomAsk;
 use crate::process::binding::{Released, WeightBinding};
 use crate::scheduler::{self, Message};
 
@@ -329,47 +328,270 @@ pub(crate) fn create_fitting(
     arena: Option<u64>,
     limit: Option<u32>,
 ) -> Result<usize> {
-    let regions = device_regions(head)?;
+    /// Maximum immediate retries for an auto-sized (`arena.is_none()`) batch if concurrent GPU
+    /// allocations shrink available quota between `fitting_segments` and `create_segments`.
+    const QUOTA_RETRIES: usize = 2;
+    /// Maximum retries with `TRANSIENT_BACKOFF` when an unsplit startup/wake grow
+    /// (`limit.is_none()`) hits a transient Storage Server deferral caused by an active GPU
+    /// measurement window (e.g., `TransferServer` retaining its CUDA primary context after its
+    /// idle grace) or active derivation.
+    const TRANSIENT_RETRIES: usize = 25;
+    const TRANSIENT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
 
-    let mut created = 0;
+    let grow_with_retries = |groups: &[GroupId],
+                             number: u8,
+                             name: &str,
+                             batch_limit: Option<u32>|
+     -> Result<
+        Option<Vec<Option<crate::memory::pool::info::CacheTable>>>,
+    > {
+        let mut quota_attempt = 0;
+        let mut transient_attempt = 0;
+        loop {
+            match binding.grow_segments(groups, number, batch_limit) {
+                Ok(tables) => return Ok(tables),
+                Err(error)
+                    if limit.is_none()
+                        && transient_attempt < TRANSIENT_RETRIES
+                        && is_transient_deferral(&error) =>
+                {
+                    transient_attempt += 1;
+                    tracing::info!(
+                        region = %name,
+                        attempt = transient_attempt,
+                        %error,
+                        "waiting for transient GPU measurement window or derivation before retrying grow"
+                    );
+                    std::thread::sleep(TRANSIENT_BACKOFF);
+                }
+                Err(error)
+                    if arena.is_none()
+                        && quota_attempt < QUOTA_RETRIES
+                        && is_quota_refusal(&error) =>
+                {
+                    quota_attempt += 1;
+                    tracing::info!(
+                        region = %name,
+                        attempt = quota_attempt,
+                        %error,
+                        "re-reading exact GPU quota after concurrent quota refusal during grow"
+                    );
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    };
+
+    struct GrowCandidate {
+        index: usize,
+        number: u8,
+        name: String,
+        groups: Vec<GroupId>,
+        is_primary: bool,
+        held: u32,
+        budget: u32,
+    }
+
+    let regions = device_regions(head)?;
+    let primary_regions: BTreeSet<usize> = session(head)?
+        .0
+        .groups
+        .iter()
+        .flat_map(|group| group.regions.iter())
+        .filter_map(|regions| regions.first().map(|&region| usize::from(region)))
+        .collect();
+    let mut ranked: Vec<GrowCandidate> = Vec::with_capacity(regions.len());
+    let mut min_unfilled_primary: HashMap<Vec<GroupId>, u32> = HashMap::new();
     for (index, number, name, groups) in regions {
+        let is_primary = primary_regions.contains(&index);
+        let (held, budget) = if limit.is_some() {
+            let tables = binding.segment_tables(&groups, number)?;
+            let held = tables
+                .iter()
+                .flatten()
+                .map(|table| table.held)
+                .min()
+                .unwrap_or(0);
+            let budget = tables
+                .iter()
+                .flatten()
+                .map(|table| table.segments.len() as u32)
+                .min()
+                .unwrap_or(0);
+            if is_primary && held < budget {
+                min_unfilled_primary
+                    .entry(groups.clone())
+                    .and_modify(|min_h| *min_h = (*min_h).min(held))
+                    .or_insert(held);
+            }
+            (held, budget)
+        } else {
+            (0, 0)
+        };
+        ranked.push(GrowCandidate {
+            index,
+            number,
+            name,
+            groups,
+            is_primary,
+            held,
+            budget,
+        });
+    }
+    if limit.is_some() {
+        // Fund primary (`kv_rw`) arenas first whenever they still have uncreated budget so active
+        // decodes and cross-layout `Import` destinations never starve behind `kv_ro`.
+        ranked.sort_by_key(|c| (!c.is_primary, c.held));
+    }
+
+    let mut grew_groups: BTreeSet<Vec<GroupId>> = BTreeSet::new();
+    let mut progress = 0;
+    for GrowCandidate {
+        index,
+        number,
+        name,
+        groups,
+        is_primary,
+        held,
+        budget,
+    } in ranked
+    {
+        // During incremental `epoch::grow` (`limit.is_some()`), when a read-only subregion
+        // (`!is_primary`, i.e. `kv_ro`) is already ahead of a lagging primary subregion (`kv_rw`)
+        // on the same worker groups that grew in this round, defer `kv_ro` until `kv_rw` catches
+        // up. Never defer `kv_rw` behind `kv_ro`.
+        if limit.is_some()
+            && !is_primary
+            && held < budget
+            && min_unfilled_primary
+                .get(&groups)
+                .is_some_and(|&min_h| held > min_h)
+            && grew_groups.contains(&groups)
+        {
+            continue;
+        }
+        // On an unsplit batch (`limit.is_none()`, i.e. startup settle or wake), prime one segment
+        // first so every local and peer `TransferServer` retains its CUDA context and settles
+        // exact `Item::TransferContext` before `fitting_segments` sizes the remaining segments.
+        if limit.is_none()
+            && let Some(tables) = grow_with_retries(&groups, number, &name, Some(1))?
+        {
+            binding.place_peers(head, Some(&groups))?;
+            let granted = grant_held(head, index, &tables)?;
+            progress += granted.max(1);
+        }
         if let Some(bytes) = arena {
             whole(binding, &groups, number, (&name, bytes))?;
         }
-        let Some(tables) = binding.grow_segments(&groups, number, limit)? else {
+        let tables = grow_with_retries(&groups, number, &name, limit)?;
+        let Some(tables) = tables else {
+            // During post-promotion/post-lift `epoch::grow` (`limit.is_some()`), a region whose
+            // ranks already hold their full segment budget (e.g. own-epoch `MutableArena` when a
+            // predecessor withdrew tail segments during switch reclaim) may still have mapped
+            // segments missing from the Storage Server's segment table. Re-grant them contiguously
+            // without allocating new rank segments.
+            if limit.is_some() {
+                let tables = binding.segment_tables(&groups, number)?;
+                let granted = grant_held(head, index, &tables)?;
+                if granted > 0 {
+                    progress += granted;
+                    tracing::info!(
+                        region = %name,
+                        granted,
+                        "re-granted already-mapped segments to the Storage Server"
+                    );
+                }
+            }
             continue;
         };
         // Where the peers' ranks keep the created units is stated before they are granted.
         binding.place_peers(head, Some(&groups))?;
         let granted = grant_held(head, index, &tables)?;
-        created += granted;
+        grew_groups.insert(groups);
+        progress += granted.max(1);
         tracing::info!(
             region = %name,
             granted,
             "the ranks created the segments their quotas hold and the head granted them"
         );
     }
-    Ok(created)
+    Ok(progress)
 }
 
-/// The lend an epoch update's target holds past its start, and what returns it.
-///
-/// A target settles its memory beside its serving predecessor before it reports `Parked`
-/// ([`settle_warm`]): it reserves its warm processes under the limit it started with, its share
-/// with the lend (`Predecessor::lent`), while the predecessor's warm processes and its KV cache
-/// still fill the share. A target of its predecessor's layout maps the predecessor's whole KV
-/// cache, sized beside the predecessor's warm process. The KV segments the two epochs share and
-/// the predecessor's kept weights count in the quota until the commit's claim retires the
-/// predecessor's epoch, so no give-back frees the quota before then: the target holds the lend
-/// through the switch and the trial, and its first grow once the predecessor's storage is
-/// retired gives back the cache's tail past its share ([`return_lend`]) and states its share
-/// alone before it grows.
-#[derive(Clone, Debug)]
-pub(crate) struct Lend {
-    /// The epoch whose retirement lets the target's give-back free the quota.
-    pub(crate) predecessor: u64,
-    /// Each rank's fraction of its GPU in the deployment's own share, by the rank's number.
-    pub(crate) fractions: std::collections::BTreeMap<u32, f64>,
+/// Synchronizes `head`'s local cached segment tables (`opened.segments`) to the segments every
+/// rank actually mapped after `open_ranks` (for example after `pre_reclaim` shrank a shared
+/// `ImmutableArena` table between `Open` and `Arena::open`). Releases any excess tail segments on
+/// ranks that mapped further than a peer rank so every rank agrees on the same prefix.
+pub(crate) fn sync_mapped_tables(head: &mut StorageClient, binding: &WeightBinding) -> Result<()> {
+    let regions = device_regions(head)?;
+    for (index, number, name, groups) in regions {
+        let tables = binding.segment_tables(&groups, number)?;
+        let Some(min_held) = tables.iter().flatten().map(|table| table.held).min() else {
+            continue;
+        };
+        let max_held = tables
+            .iter()
+            .flatten()
+            .map(|table| table.held)
+            .max()
+            .unwrap_or(min_held);
+        if min_held < max_held {
+            binding.release_segments(&groups, number, min_held)?;
+            binding.place_peers(head, Some(&groups))?;
+        }
+        let truncated = {
+            let (_, opened) = session(head)?;
+            let Some(local) = opened.segments.get(index) else {
+                continue;
+            };
+            if local.len() <= min_held as usize {
+                None
+            } else {
+                Some(local[..min_held as usize].to_vec())
+            }
+        };
+        if let Some(entries) = truncated {
+            tracing::info!(
+                region = %name,
+                mapped = entries.len(),
+                "trimmed head's cached segment table to the segments the ranks actually mapped"
+            );
+            head.set_local_table(&name, entries);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `error` is a Storage Server `ErrorKind::Quota` refusal (locally typed or relayed over
+/// a peer link).
+fn is_quota_refusal(error: &crate::worker::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if let Some(storage::Error::Server {
+            kind: storage::protocol::ErrorKind::Quota,
+            ..
+        }) = current.downcast_ref::<storage::Error>()
+        {
+            return true;
+        }
+        source = current.source();
+    }
+    matches!(
+        error,
+        crate::worker::Error::Transport {
+            source: None,
+            what,
+        } if what.contains("quota") || what.contains("Quota")
+    )
+}
+
+/// Whether `error` is a transient Storage Server deferral (`ErrorKind::Quota`) caused by an
+/// in-flight GPU measurement window or active derivation rather than insufficient GPU room.
+/// Matches both locally typed `ErrorKind::Quota` errors and peer-relayed transport messages.
+fn is_transient_deferral(error: &crate::worker::Error) -> bool {
+    let text = error.to_string();
+    text.contains("deferred while")
+        && (text.contains("measurement window") || text.contains("active derivation"))
 }
 
 /// The transfer session an epoch update's target holds from its start beside its predecessor
@@ -443,205 +665,95 @@ pub(crate) fn end_transfers(
 /// warm-up (`ModelRunner::divide`). Every start settles before it reports `Parked` or serves,
 /// so its promotion admits at once.
 ///
-/// An epoch update's target settles beside its serving predecessor, whose warm processes, graph
-/// pools and KV cache keep their memory throughout: no segment of either epoch is given back
-/// while the target instantiates. It reserves under its share with the lend (`Rank::lent`), which
-/// holds its warm processes beside the predecessor's, and creates the segments its share holds
-/// past what it maps: none while the predecessor's cache fills the share, as no KV cache takes
-/// the lend. The lend stays until its first grow after the commit ([`Lend`]). What its quota does
-/// not hold is asked of `room` ([`ask_warm_room`]), which refuses a target: the target's start
-/// fails, and the update is abandoned while the predecessor serves on.
-///
-/// A start of no predecessor (`recovers`) may map more than the fewest segments: a relaunch maps
-/// the KV cache its lost engine left, sized beside that engine's warm process. Its regions hold
-/// no request before its promotion, so a warm process its quota does not hold beside them first
-/// takes their tail back ([`give_back_for_warm`]), and only what that leaves lacking is asked of
-/// `room`, which only a recovery is given.
+/// Any GPU shortfall during graph instantiation or process reservation is handled directly by the
+/// Storage Server's non-blocking reclaim queue (`Event::Reclaim` / temporary switch-time host
+/// offload on any predecessor epoch).
 ///
 /// # Errors
 ///
-/// A driver that refuses an instantiation, the room that was not made, a quota that refuses the
-/// reservation, or a stated arena the quota cannot hold.
+/// A driver that refuses an instantiation, a quota that refuses the reservation, or a stated arena
+/// the quota cannot hold.
 pub(crate) fn settle_warm(
     head: &mut StorageClient,
     binding: &WeightBinding,
-    (room, recovers): (&dyn RoomAsk, bool),
     arena: Option<u64>,
 ) -> Result<()> {
     binding
         .instantiate_graphs()
         .context("instantiating the warm-up's graphs")?;
-    if recovers {
-        give_back_for_warm(head, binding)?;
-    }
-    ask_warm_room(head, binding, room)?;
     binding
         .reserve_serving()
         .context("reserving the warm processes in their GPUs' quotas")?;
+    import_shared_segments(head, binding)
+        .context("importing deferred shared predecessor KV segments")?;
+    sync_mapped_tables(head, binding)?;
     create_fitting(head, binding, arena, None)?;
+    if arena.is_none() {
+        raise_stated_units_to_mapped(head)?;
+    }
     Ok(())
 }
 
-/// Gives back the tail of each KV region a start of no predecessor maps until every warm process
-/// fits its GPU's quota beside what remains ([`WeightBinding::warm_rooms`]): per region, the
-/// fewest tail segments whose units cover what each device lacks, segment 0 kept, the regions
-/// in order, each region's release counted toward the devices the later ones share. What one
-/// release of every segment past the first leaves lacking is left to [`ask_warm_room`]. The
-/// start's regions hold no request before its promotion, so the head withdraws the segments at
-/// once and the ranks release them; the cache grows into them again as its quota allows
-/// ([`grow`]).
-///
-/// # Errors
-///
-/// A rank's failure to measure its process or read its quota, the Storage Server's refusal of a
-/// withdrawal, or a rank's failure to release.
-fn give_back_for_warm(head: &mut StorageClient, binding: &WeightBinding) -> Result<()> {
-    let regions = device_regions(head)?;
-    let asked: Vec<(Vec<GroupId>, u8)> = regions
-        .iter()
-        .map(|(_, number, _, groups)| (groups.clone(), *number))
-        .collect();
-    let wanted = binding
-        .warm_rooms(&asked)
-        .context("measuring the warm processes beside the KV planes")?;
-    if wanted.is_empty() {
-        return Ok(());
-    }
-
-    // What each GPU lacks: the room the quota must hold, less the room it holds now.
-    let mut lacking: std::collections::BTreeMap<[u8; 16], u64> = std::collections::BTreeMap::new();
-    for (_, number, _, groups) in &regions {
-        for (gpu, room, _) in binding.device_rooms(groups, *number)? {
-            if let Some(&(_, bytes)) = wanted.iter().find(|(wanted, _)| *wanted == gpu) {
-                lacking.insert(gpu, bytes.saturating_sub(room.quota.min(room.free)));
-            }
-        }
-    }
-
-    for (index, number, name, groups) in regions {
-        if lacking.values().all(|&bytes| bytes == 0) {
-            break;
-        }
-        let table = session(head)?
-            .1
-            .segments
-            .get(index)
-            .cloned()
-            .unwrap_or_default();
-        let rooms = binding.device_rooms(&groups, number)?;
-        let freed_from = |first: usize| -> u64 {
-            table
-                .iter()
-                .skip(first)
-                .map(|&(_, _, units)| u64::from(units))
-                .sum()
-        };
-        let covers = |first: usize| {
-            let units = freed_from(first);
-            rooms.iter().all(|(gpu, _, unit_bytes)| {
-                units.saturating_mul(*unit_bytes) >= lacking.get(gpu).copied().unwrap_or(0)
+/// When no explicit `kv_cache_config.arena_bytes` cap was stated, ensures each device KV region's
+/// local `stated.units` covers every segment this engine's ranks actually map (for example, on
+/// same-epoch rollback where startup `divide` saw the epoch's own existing shared `kv_ro`
+/// segments deducted from `alone` and under-split `stated.units`).
+fn raise_stated_units_to_mapped(head: &mut StorageClient) -> Result<()> {
+    let updates: Vec<(usize, u32)> = {
+        let (open, opened) = session(head)?;
+        kv_regions(open)
+            .into_iter()
+            .filter_map(|index| {
+                let stated = open.regions.get(index)?;
+                let mapped = mapped_units(stated.reserved, opened.segments.get(index));
+                (mapped > stated.units).then_some((index, mapped))
             })
-        };
-        // Segment 0 holds the unit a pooled table names where a row holds no page: it stays.
-        let first = (1..table.len())
-            .rev()
-            .find(|&first| covers(first))
-            .unwrap_or(1);
-        if first >= table.len() {
-            continue;
-        }
-
-        let (from, withdrawn) = withdraw_from(head, index, first);
-        binding.release_segments(&groups, number, u32::try_from(from).unwrap_or(u32::MAX))?;
-        binding.place_peers(head, Some(&groups))?;
-        withdrawn.context("withdrawing the KV cache's tail segments for the warm processes")?;
-
-        let units = freed_from(from);
-        for (gpu, _, unit_bytes) in &rooms {
-            if let Some(bytes) = lacking.get_mut(gpu) {
-                *bytes = bytes.saturating_sub(units.saturating_mul(*unit_bytes));
-            }
-        }
-        tracing::info!(
-            region = %name,
-            given_back = table.len().saturating_sub(from),
-            kept = from,
-            "a start of no predecessor gave back its KV cache's tail for its warm processes"
-        );
+            .collect()
+    };
+    for (index, mapped) in updates {
+        head.set_region_units(index, mapped)?;
     }
     Ok(())
 }
 
-/// Returns the lend an epoch update's target holds ([`Lend`]), once the claim
-/// that retires its predecessor's epoch released the storage the two shared: the KV cache gives
-/// back its tail until it fits the target's share ([`operations::set_shares`], whose requests
-/// are waited for within `wait`, none of them yielding), and every rank then states its share
-/// alone. Returns whether the lend was returned: `false` while the predecessor's epoch still
-/// holds storage, when a give-back would free none of the quota.
-///
-/// # Errors
-///
-/// As [`operations::set_shares`]: the lend stands, and the next grow returns it.
-pub(crate) fn return_lend(
-    schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
-    binding: &WeightBinding,
-    lend: &Lend,
-    wait: Duration,
-) -> Result<bool> {
-    if binding.holds_storage_of(lend.predecessor)? {
-        return Ok(false);
+/// Zero-copy imports any predecessor-owned retained KV segments whose mapping was deferred past
+/// `Arena::open` so the predecessor could reclaim unshared tail segments while `step_pages`,
+/// `Slots`, warm-up, graph instantiation, and process reservation settled.
+fn import_shared_segments(head: &mut StorageClient, binding: &WeightBinding) -> Result<()> {
+    let epoch = session(head)?.0.epoch;
+    let regions = device_regions(head)?;
+    for (_index, number, name, groups) in regions {
+        let tables = binding.segment_tables(&groups, number)?;
+        let held = tables.iter().flatten().map(|table| table.held).min();
+        let (Some(table), Some(held)) = (tables.iter().flatten().next(), held) else {
+            continue;
+        };
+        let server_table = head.server_segments(&name)?;
+        let mut import_to = held as usize;
+        while import_to < server_table.len() && import_to < table.segments.len() {
+            let expected = table.segments[import_to];
+            if expected.epoch == epoch {
+                break;
+            }
+            let stated = Segment {
+                epoch: expected.epoch,
+                ordinal: expected.ordinal,
+            };
+            if server_table[import_to].0 != stated {
+                break;
+            }
+            import_to += 1;
+        }
+        if import_to > held as usize {
+            binding.import_segments(
+                &groups,
+                number,
+                u32::try_from(import_to).unwrap_or(u32::MAX),
+            )?;
+            binding.place_peers(head, Some(&groups))?;
+        }
     }
-    crate::process::operations::set_shares(
-        schedulers,
-        head,
-        binding,
-        (&lend.fractions, 0.0),
-        false,
-        wait,
-    )?;
-    tracing::info!(
-        predecessor = lend.predecessor,
-        "the target returned the lend: its KV cache fits its share"
-    );
-    Ok(true)
-}
-
-/// Asks `room` for room in the quota of every GPU whose warm process, its graphs instantiated,
-/// passes what the quota holds beside the start's segments ([`WeightBinding::warm_rooms`]), on
-/// this process's ranks and every peer's, in one ask. The leader makes a recovery's room from the
-/// closed epochs it retained, and refuses every other ask: no serving epoch gives back its KV
-/// cache for a start, and the start gives back none of its own once its graphs are instantiated.
-///
-/// # Errors
-///
-/// A rank's failure to measure its process or read its quota, or the room that was not made.
-fn ask_warm_room(head: &StorageClient, binding: &WeightBinding, room: &dyn RoomAsk) -> Result<()> {
-    let regions: Vec<(Vec<GroupId>, u8)> = device_regions(head)?
-        .into_iter()
-        .map(|(_, number, _, groups)| (groups, number))
-        .collect();
-    let rooms = binding
-        .warm_rooms(&regions)
-        .context("measuring the warm processes beside the KV planes")?;
-    if rooms.is_empty() {
-        return Ok(());
-    }
-
-    let wanted: Vec<String> = rooms
-        .iter()
-        .map(|(gpu, bytes)| {
-            let gpu: String = gpu.iter().map(|byte| format!("{byte:02x}")).collect();
-            format!("GPU {gpu}'s quota must hold {bytes} bytes")
-        })
-        .collect();
-    room.ask(&rooms).map_err(|reason| {
-        anyhow::anyhow!(
-            "the warm processes pass their GPUs' quotas beside the start's segments ({}), and no \
-             room was made: {reason}",
-            wanted.join("; ")
-        )
-    })
+    Ok(())
 }
 
 /// Refuses a device region `name` (numbered `number`) of a deployment that states an arena of
@@ -1065,6 +1177,23 @@ pub(super) fn withdraw_from(
     index: usize,
     first: usize,
 ) -> (usize, Result<()>) {
+    withdraw_from_reclaim(head, index, first, true)
+}
+
+/// [`withdraw_from`] reconciled against the Storage Server's authoritative segment table so a
+/// withdrawal never punches an interior gap when another epoch modified the shared space:
+/// - segments at the exact back of the Storage Server table are withdrawn normally;
+/// - segments already absent from the Storage Server table are dropped from the local view;
+/// - segments sitting below another epoch's tail in the Storage Server table are left in the
+///   server table (stopping withdrawal for `retained == true`, or dropping only from the local
+///   view for own-epoch `MutableArena` when `retained == false` so the rank still frees its own
+///   `column = 3` storage without creating a hole for the other epoch).
+pub(super) fn withdraw_from_reclaim(
+    head: &mut StorageClient,
+    index: usize,
+    first: usize,
+    retained: bool,
+) -> (usize, Result<()>) {
     let (name, table) = match session(head) {
         Ok((open, opened)) => (
             open.regions.get(index).map(|region| region.name.clone()),
@@ -1075,24 +1204,48 @@ pub(super) fn withdraw_from(
     let Some(name) = name else {
         return (table.len(), Ok(()));
     };
+    if first >= table.len() {
+        return (table.len(), Ok(()));
+    }
+    let mut server_table = match head.server_segments(&name) {
+        Ok(live) => live,
+        Err(error) => return (table.len(), Err(error)),
+    };
 
     let mut from = table.len();
     for at in (first..table.len()).rev() {
         let Some(&(segment, _, _)) = table.get(at) else {
             break;
         };
-        if let Err(refusal) = head.withdraw(&name, segment) {
-            return (from, Err(refusal));
+        if server_table
+            .last()
+            .is_some_and(|&(tail, _, _)| tail == segment)
+        {
+            if let Err(refusal) = head.withdraw(&name, segment) {
+                return (from, Err(refusal));
+            }
+            server_table.pop();
+            from = at;
+        } else if !retained || !server_table.iter().any(|&(other, _, _)| other == segment) {
+            // Either already absent from the Storage Server table or an own-epoch MutableArena
+            // segment sitting below another epoch's tail: drop only from this head's local table
+            // so the rank still frees its own column-3 storage without punching a hole in the
+            // server table.
+            head.remove_local_segment(&name, segment);
+            from = at;
+        } else {
+            break;
         }
-        from = at;
     }
     (from, Ok(()))
 }
 
-/// Grants the segments every rank of the session's region at `index` holds now beyond those its
-/// space's table holds, as `tables` (the region's ranks', none for a rank whose planes are not
-/// split) state them: segment `i` holds the units from the sum of the units of the segments
-/// before it. Returns how many were granted.
+/// Grants the segments every rank of the session's region at `index` holds now beyond those the
+/// Storage Server's authoritative segment table currently holds, as `tables` (the region's ranks',
+/// none for a rank whose planes are not split) state them: segment `i` holds the units from the
+/// sum of the units of the segments before it. Synchronizes the head's local table strictly to the
+/// prefix `[0..held)` mapped by this engine's ranks so rollback `mapped_units` never exceeds rank
+/// mappings. Returns how many missing segments were granted to the Storage Server.
 ///
 /// # Errors
 ///
@@ -1108,35 +1261,44 @@ pub(super) fn grant_held(
         return Ok(0);
     };
 
-    let (name, granted) = {
-        let (open, opened) = session(head)?;
-        let name = open
-            .regions
+    let (name, reserved, stated_units) = {
+        let (open, _) = session(head)?;
+        open.regions
             .get(index)
-            .map(|region| region.name.clone())
-            .context("the session states no such region")?;
-        (name, opened.segments.get(index).map_or(0, Vec::len))
+            .map(|region| (region.name.clone(), region.reserved, region.units))
+            .context("the session states no such region")?
     };
 
-    // The segments past those granted, each from the unit after the one before it: one run,
-    // which the Storage Server grants in one request.
-    let mut first: u32 = table
-        .segments
-        .iter()
-        .take(granted)
-        .map(|segment| segment.units)
-        .sum();
-    let mut run = Vec::new();
-    for segment in table.segments.iter().take(held as usize).skip(granted) {
-        let stated = Segment {
-            epoch: segment.epoch,
-            ordinal: segment.ordinal,
-        };
-        run.push((stated, first, segment.units));
+    let server_table = head.server_segments(&name)?;
+    let present: BTreeSet<(Segment, u32, u32)> = server_table.iter().copied().collect();
+
+    let mut first: u32 = 0;
+    let mut expected = Vec::with_capacity(held as usize);
+    let mut missing = Vec::new();
+    for segment in table.segments.iter().take(held as usize) {
+        let entry = (
+            Segment {
+                epoch: segment.epoch,
+                ordinal: segment.ordinal,
+            },
+            first,
+            segment.units,
+        );
+        expected.push(entry);
+        if !present.contains(&entry) {
+            missing.push(entry);
+        }
         first = first.saturating_add(segment.units);
     }
-    head.grant(&name, &run)?;
-    Ok(run.len())
+    if !missing.is_empty() {
+        head.grant(&name, &missing)?;
+        let mapped = first.saturating_sub(reserved);
+        if mapped > stated_units {
+            head.set_region_units(index, mapped)?;
+        }
+    }
+    head.set_local_table(&name, expected);
+    Ok(missing.len())
 }
 
 /// Resizes the regions each scheduler's queue pair uses to the units the session states each
@@ -1249,11 +1411,8 @@ pub(super) fn ask_resizes(
                 let numbered = stated.limit.saturating_sub(stated.reserved);
                 let mut units = stated.units.min(numbered);
                 // A region of the KV planes takes no unit past the segments this engine's ranks
-                // map: the space's free ranges may hold units of segments only another epoch's
-                // ranks created (a target's tail, which its promotion grew the shared region
-                // into), and a promotion of this engine at a rollback shrinks the region off
-                // them, so its blocks never lie in memory its ranks do not map, and the
-                // segments leave the space once their epoch's storage is gone.
+                // map; the buffer pool itself enforces any active-writer peer cap (`Resize`) and
+                // emits `Output::RegionCapLifted` once a peer's cap rises or disappears.
                 if kv.contains(&index) {
                     units = units.min(mapped_units(stated.reserved, opened.segments.get(index)));
                 }

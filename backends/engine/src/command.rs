@@ -72,6 +72,13 @@ pub struct Args {
 ///
 /// When the launch cannot be read or the epoch fails ([`crate::run`]).
 pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
+    // Force eager CUDA module loading before any thread or CUDA context starts so loaded cubin
+    // footprints are measured cleanly when modules load rather than drifting silently at first
+    // kernel launch.
+    if std::env::var_os("CUDA_MODULE_LOADING").is_none() {
+        // SAFETY: `command::run` is the first call in the process, before any threads are spawned.
+        unsafe { std::env::set_var("CUDA_MODULE_LOADING", "EAGER") };
+    }
     // A shadow sandbox is the engine's child, not its daemon's: the exit reason is the engine's
     // to state, and the sandbox states its NCCL files in the section of the engine's shared
     // memory file the engine lent it.

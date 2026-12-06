@@ -19,7 +19,7 @@ mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design.
-design="MC_Core MC_Copies MC_Handoff MC_Trial MC_TrialTiers MC_Resize MC_Tiers MC_Loss MC_LossCopies MC_Finality MC_FinalityCross MC_Cross MC_HostParts MC_HostSplit MC_RegionMemory"
+design="MC_Core MC_Copies MC_Handoff MC_Trial MC_TrialTiers MC_Resize MC_Tiers MC_Loss MC_LossCopies MC_Finality MC_FinalityCross MC_Cross MC_HostParts MC_HostSplit MC_RegionMemory MC_CapTail"
 
 # configuration, rule left out, the invariants one of which is reported.
 mutations="
@@ -56,6 +56,9 @@ MC_Core H11 Exactness
 MC_Core H12 NoLeak
 MC_Finality H13 CopyFinality
 MC_Cross H14 ReadIsolation
+MC_CapTail UncappedSharedResizePastPeerMapped ActiveWriterCapExact
+MC_CapTail ReclaimBelowReach TailReclaimSafe
+MC_CapTail ReclaimRwBeforeRoUnpinned TailReclaimSafe
 "
 
 # configuration, rule left out or hazard switched on, and a property checked
@@ -76,7 +79,9 @@ for part in $parts; do
             if ./pins.py check > "$TLC_LOGS/pins.txt" 2>&1; then echo "ok    pins: $(cat "$TLC_LOGS/pins.txt")" >> "$results"
             else echo "FAIL  pins: $(tr '\n' ';' < "$TLC_LOGS/pins.txt")" >> "$results"; fi ;;
         design)
-            for config in $design; do tlc_expect "$results" "$config" "$config" none & done ;;
+            for config in $design; do tlc_expect "$results" "$config" "$config" none & done
+            tlc_expect "$results" "MC_ArenaLeaseCarry" "MC_ArenaLease" none MC_ArenaLeaseCarry &
+            tlc_expect "$results" "MC_CapTailLive" "MC_CapTail" none MC_CapTailLive & ;;
         mutations)
             while read -r config rule expected; do
                 [ -n "$config" ] && RULES=$rule tlc_expect "$results" "$config $rule" "$config" "$expected"
@@ -84,7 +89,9 @@ for part in $parts; do
         hazards)
             while read -r config hazard expected; do
                 [ -n "$config" ] && HAZARDS=$hazard tlc_expect "$results" "$config $hazard" "$config" "$expected"
-            done <<< "$hazards" ;;
+            done <<< "$hazards"
+            HAZARDS=StaleCarriedAfterLease tlc_expect "$results" "MC_ArenaLeaseCarry StaleCarriedAfterLease" "MC_ArenaLease" NoStaleCarryReuse MC_ArenaLeaseCarry
+            HAZARDS=DeadlockedDrainedLenderCap tlc_expect "$results" "MC_CapTailLive DeadlockedDrainedLenderCap" "MC_CapTail" DrainedLenderUnblocksSuccessor MC_CapTailLive ;;
         validation)
             while read -r config change property; do
                 [ -n "$config" ] || continue

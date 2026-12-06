@@ -340,3 +340,529 @@ fn peer_modules_stage_load_cancel_and_close_cleanly() {
     modules.close();
     assert!(waiter.join().unwrap().is_err());
 }
+
+#[test]
+fn switch_reclaim_withdraws_tail_segments_and_attaches_detaches_host_region() {
+    use std::time::Duration;
+    use storage::runtime::{HostAttachment, Medium, Region};
+
+    let node = Node::start();
+    let gpu = [0x42_u8; 16];
+    let config = testkit::serving::launch().engine_config;
+    let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
+
+    // Initially the KV region has 4 segments (64 units of 4096 bytes each).
+    assert_eq!(node.segments_seen(2).len(), 4);
+
+    // Reclaiming 2 segments (32 units * 4096 bytes) withdraws tail segments 2 and 3 via the
+    // empty-tail fast path and reports `Reclaimed` to the live Storage Server without error.
+    let reclaim_bytes = u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES;
+    super::reclaim::reclaim_gpu(
+        &node.schedulers,
+        &node.head,
+        &node.binding,
+        &switch_host,
+        &config,
+        gpu,
+        reclaim_bytes,
+    )
+    .unwrap();
+    assert_eq!(node.segments_seen(2).len(), 2);
+
+    // Exercise Interface v19 temporary host region AttachHost -> scheduler AttachHost ->
+    // DemoteUnheld -> LiftBound -> DetachHost -> StorageServer DetachHost end-to-end.
+    let host_name = "host kv 0 switchtest".to_owned();
+    let attachment = HostAttachment {
+        region: Region {
+            name: host_name.clone(),
+            tier: Medium::Host,
+            space: host_name.clone(),
+            unit_bytes: UNIT_BYTES,
+            part_bytes: UNIT_BYTES,
+            reserved: 0,
+            units: 16,
+            limit: 16,
+            segments: Vec::new(),
+            memory: String::new(),
+        },
+        bindings: vec![(0, 1)],
+        parts: vec![(GROUP, vec![(0, vec![("localhost".to_owned(), 0)])])],
+    };
+    let (region_num, units) = lock(&node.head).attach_host(attachment).unwrap();
+    assert_eq!(units, 16);
+    assert!(region_num > 0);
+
+    super::ask(&node.schedulers, |reply| {
+        Message::AttachHost(vec![0], Some(50 << 30), reply)
+    })
+    .unwrap();
+    let demoted = super::ask(&node.schedulers, |reply| {
+        Message::DemoteUnheld(node.kv(), Vec::new(), reply)
+    })
+    .unwrap();
+    assert_eq!(demoted, vec![crate::scheduler::DemotedUnheld::default()]);
+
+    // Lifting bounds and detaching restores steady-state cleanly.
+    for inbox in &node.schedulers {
+        inbox.send(Message::LiftBound(None)).unwrap();
+    }
+    super::ask(&node.schedulers, |reply| {
+        Message::DetachHost(vec![0], reply)
+    })
+    .unwrap();
+    let retired = lock(&node.head).detach_host(host_name).unwrap();
+    assert!(retired);
+
+    // Lifting reclaim leaves `switch_host` with zero active GPUs and completes cleanly.
+    let lift_gen = lock(&switch_host).clear_pending(gpu);
+    super::reclaim::lift_reclaim(
+        &node.schedulers,
+        &node.head,
+        &node.binding,
+        &switch_host,
+        gpu,
+        lift_gen,
+    )
+    .unwrap();
+
+    // Verify `ReclaimWatch` starts and drops cleanly without hanging.
+    let head = Arc::new(Mutex::new(head(&node.server, 3)));
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let watch = super::reclaim::ReclaimWatch::start(&head, move |sig| {
+        let _ = tx.send(sig);
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    drop(watch);
+}
+
+fn two_region_dual_open(epoch: u64) -> Open {
+    let make_segs = || {
+        (0..KV_UNITS / SEGMENT_UNITS)
+            .map(|ordinal| {
+                (
+                    storage::Segment { epoch, ordinal },
+                    ordinal * SEGMENT_UNITS,
+                    SEGMENT_UNITS,
+                )
+            })
+            .collect()
+    };
+    Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv rw".to_owned(),
+                tier: Medium::Device,
+                space: "kv rw".to_owned(),
+                unit_bytes: UNIT_BYTES,
+                part_bytes: UNIT_BYTES,
+                reserved: 1,
+                units: KV_UNITS - 1,
+                limit: KV_UNITS,
+                segments: make_segs(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv ro".to_owned(),
+                tier: Medium::Device,
+                space: "kv ro".to_owned(),
+                unit_bytes: UNIT_BYTES,
+                part_bytes: UNIT_BYTES,
+                reserved: 1,
+                units: KV_UNITS - 1,
+                limit: KV_UNITS,
+                segments: make_segs(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [0; 32],
+            encoding: [0; 32],
+            context: None,
+            pages: Vec::new(),
+        }],
+        trajectory: 0,
+        groups: vec![runtime::Group {
+            id: GROUP,
+            memory: "memory".to_owned(),
+            slots: 1,
+            regions: vec![vec![0, 1]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![GROUP]],
+    }
+}
+
+#[test]
+fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budget() {
+    use std::time::{Duration, Instant};
+
+    let server = StorageServer::start();
+    let mut client = head(&server, 1);
+    let open = two_region_dual_open(1);
+    let mut pairs = client.open(open).unwrap();
+    let mut pair = pairs.remove(0);
+    let (_, opened) = client.session().unwrap();
+    let rw_num = opened.regions[0].0;
+    let ro_num = opened.regions[1].0;
+    let head = Mutex::new(client);
+    let config = testkit::serving::launch().engine_config;
+    let binding = WeightBinding::new(Vec::new(), Target::of(&config, BTreeMap::new()), Vec::new());
+    let gpu = [0x55_u8; 16];
+
+    let tail_state = |reach, past_running| crate::scheduler::TailState {
+        reach,
+        running_reach: if past_running > 0 { reach } else { 0 },
+        past_unowned: 0,
+        past_running,
+        tail_by_class: Vec::new(),
+        resident_by_class: Vec::new(),
+    };
+
+    // Part 1: `kv ro` is pinned (`past_running = 2`, `reach = 63`), `kv rw` has an empty tail
+    // (`past_running = 0`, `reach = 15`). Pass 1 must harvest 2 segments from `kv rw` immediately
+    // without blocking on `kv ro` or entering the 30 s Pass 2 budget.
+    let (tx, rx) = crossbeam_channel::unbounded::<Message>();
+    let pinned_bound_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pinned_calls_bg = Arc::clone(&pinned_bound_calls);
+    let handler = std::thread::spawn(move || {
+        let mut next_id = 1_u64;
+        let mut record = Vec::new();
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                Message::InspectTail(region, _, _, reply) => {
+                    let state = if region == ro_num {
+                        tail_state(KV_UNITS - 1, 2)
+                    } else {
+                        tail_state(SEGMENT_UNITS - 1, 0)
+                    };
+                    let _ = reply.send(state);
+                }
+                Message::Bound(region, kept, deadline, _, reply) => {
+                    if region == ro_num {
+                        pinned_calls_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let now = Instant::now();
+                        if deadline > now {
+                            std::thread::sleep(deadline - now);
+                        }
+                        let _ = reply.send(crate::scheduler::Bounded::Held {
+                            units: KV_UNITS - 1,
+                            reach: KV_UNITS - 1,
+                            requests: 2,
+                        });
+                    } else {
+                        assert_eq!(region, rw_num);
+                        record.clear();
+                        runtime::Request::Resize {
+                            arena: u32::from(region),
+                            bytes: u64::from(kept) * UNIT_BYTES,
+                        }
+                        .encode(runtime::RequestId(next_id), &mut record);
+                        next_id += 1;
+                        assert!(pair.submit(&record).unwrap());
+                        let reached = loop {
+                            let seen = pair.signals();
+                            record.clear();
+                            if pair.next_completion(&mut record).unwrap() {
+                                let (_, completion) = runtime::Completion::decode(&record).unwrap();
+                                if let runtime::Completion::Resized { bytes } = completion {
+                                    break u32::try_from(bytes / UNIT_BYTES).unwrap();
+                                }
+                            } else {
+                                assert!(
+                                    pair.wait(
+                                        storage::Interest::RECORDS,
+                                        seen,
+                                        Some(Duration::from_secs(5)),
+                                    )
+                                    .unwrap()
+                                );
+                            }
+                        };
+                        let _ = reply.send(crate::scheduler::Bounded::Reached(reached));
+                    }
+                }
+                _ => {}
+            }
+        }
+        pair
+    });
+
+    let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
+    let started = Instant::now();
+    super::reclaim::reclaim_gpu_with_budgets(
+        std::slice::from_ref(&tx),
+        &head,
+        &binding,
+        &switch_host,
+        &config,
+        gpu,
+        u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
+        Duration::from_millis(200),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let elapsed = started.elapsed();
+    drop(tx);
+    let _pair = handler.join().unwrap();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "Pass 1 must harvest sibling empty tail without waiting on pinned region (took {elapsed:?})"
+    );
+    assert_eq!(
+        pinned_bound_calls.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "pinned region must not receive a blocking Bound when Pass 1 already met requested bytes"
+    );
+    assert_eq!(
+        lock(&head).session().unwrap().1.segments[0].len(),
+        2,
+        "kv rw must release 2 empty tail segments"
+    );
+    assert_eq!(
+        lock(&head).session().unwrap().1.segments[1].len(),
+        4,
+        "pinned kv ro stays untouched"
+    );
+
+    // Part 2: Both regions pinned (`past_running = 2`, `reach = 63`). Pass 2 must split ONE
+    // shared 300 ms wait budget across both regions (never `2 * 300 ms = 600 ms`).
+    let (tx2, rx2) = crossbeam_channel::unbounded::<Message>();
+    let bound_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bound_count_bg = Arc::clone(&bound_count);
+    let handler2 = std::thread::spawn(move || {
+        while let Ok(msg) = rx2.recv() {
+            match msg {
+                Message::InspectTail(_, _, _, reply) => {
+                    let _ = reply.send(tail_state(KV_UNITS - 1, 2));
+                }
+                Message::Bound(_, _, deadline, _, reply) => {
+                    bound_count_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let now = Instant::now();
+                    if deadline > now {
+                        std::thread::sleep(deadline - now);
+                    }
+                    let _ = reply.send(crate::scheduler::Bounded::Held {
+                        units: KV_UNITS - 1,
+                        reach: KV_UNITS - 1,
+                        requests: 2,
+                    });
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let started2 = Instant::now();
+    super::reclaim::reclaim_gpu_with_budgets(
+        std::slice::from_ref(&tx2),
+        &head,
+        &binding,
+        &switch_host,
+        &config,
+        gpu,
+        u64::from(SEGMENT_UNITS) * UNIT_BYTES,
+        Duration::from_millis(50),
+        Duration::from_millis(300),
+    )
+    .unwrap();
+    let elapsed2 = started2.elapsed();
+    drop(tx2);
+    handler2.join().unwrap();
+
+    assert_eq!(
+        bound_count.load(std::sync::atomic::Ordering::Relaxed),
+        2,
+        "both pinned regions must receive a Pass 2 slice of the shared wait budget"
+    );
+    assert!(
+        elapsed2 >= Duration::from_millis(250) && elapsed2 < Duration::from_millis(520),
+        "Pass 2 must respect ONE shared 300 ms wait budget across both regions (took {elapsed2:?})"
+    );
+}
+
+/// When retained read-only prefix cache (`kv ro`) has running requests pinning lower segments
+/// (`past_running > 0`) AND an unpinned cached tail strictly above `running_reach`, Pass 1 must
+/// harvest `kv ro`'s unpinned tail FIRST instead of squeezing writable workspace (`kv rw`) or
+/// stalling on Pass 2.
+#[test]
+fn pass1_harvests_retained_unpinned_tail_above_running_reach_before_squeezing_rw() {
+    use std::time::{Duration, Instant};
+
+    let server = StorageServer::start();
+    let mut client = head(&server, 1);
+    let layout = two_region_dual_open(1);
+    let mut pairs = client.open(layout).unwrap();
+    let mut pair = pairs.remove(0);
+    let (_, opened) = client.session().unwrap();
+    let rw_num = opened.regions[0].0;
+    let ro_num = opened.regions[1].0;
+    let head = Mutex::new(client);
+    let config = testkit::serving::launch().engine_config;
+    let binding = WeightBinding::new(Vec::new(), Target::of(&config, BTreeMap::new()), Vec::new());
+    let gpu = [0x66_u8; 16];
+
+    // `kv ro` has 4 segments (64 units, reserved=1 -> 63 addressable units): running requests pin
+    // units <= 31 (`running_reach = 31`), while segments 2..4 (units 32..64, 32 units = 2 segments)
+    // hold only unpinned cached blocks (`reach = 63`). `kv rw` has an empty tail (`reach = 15`).
+    // Requesting 2 segments must harvest `kv ro` segments 2..4 and leave `kv rw` untouched.
+    let (tx, rx) = crossbeam_channel::unbounded::<Message>();
+    let rw_bounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rw_bounds_bg = Arc::clone(&rw_bounds);
+    let handler = std::thread::spawn(move || {
+        let mut next_id = 1_u64;
+        let mut record = Vec::new();
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                Message::InspectTail(region, kept, _, reply) => {
+                    let state = if region == ro_num {
+                        crate::scheduler::TailState {
+                            reach: KV_UNITS - 1,
+                            running_reach: 2 * SEGMENT_UNITS - 1,
+                            past_unowned: usize::from(kept < KV_UNITS - 1),
+                            past_running: usize::from(kept < 2 * SEGMENT_UNITS - 1),
+                            tail_by_class: Vec::new(),
+                            resident_by_class: Vec::new(),
+                        }
+                    } else {
+                        crate::scheduler::TailState {
+                            reach: SEGMENT_UNITS - 1,
+                            running_reach: 0,
+                            past_unowned: 0,
+                            past_running: 0,
+                            tail_by_class: Vec::new(),
+                            resident_by_class: Vec::new(),
+                        }
+                    };
+                    let _ = reply.send(state);
+                }
+                Message::Bound(region, kept, _, _, reply) => {
+                    if region == rw_num {
+                        rw_bounds_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    record.clear();
+                    runtime::Request::Resize {
+                        arena: u32::from(region),
+                        bytes: u64::from(kept) * UNIT_BYTES,
+                    }
+                    .encode(runtime::RequestId(next_id), &mut record);
+                    next_id += 1;
+                    assert!(pair.submit(&record).unwrap());
+                    let reached = loop {
+                        let seen = pair.signals();
+                        record.clear();
+                        if pair.next_completion(&mut record).unwrap() {
+                            let (_, completion) = runtime::Completion::decode(&record).unwrap();
+                            if let runtime::Completion::Resized { bytes } = completion {
+                                break u32::try_from(bytes / UNIT_BYTES).unwrap();
+                            }
+                        } else {
+                            assert!(
+                                pair.wait(
+                                    storage::Interest::RECORDS,
+                                    seen,
+                                    Some(Duration::from_secs(5)),
+                                )
+                                .unwrap()
+                            );
+                        }
+                    };
+                    let _ = reply.send(crate::scheduler::Bounded::Reached(reached));
+                }
+                _ => {}
+            }
+        }
+        pair
+    });
+
+    let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
+    let started = Instant::now();
+    super::reclaim::reclaim_gpu_with_budgets(
+        std::slice::from_ref(&tx),
+        &head,
+        &binding,
+        &switch_host,
+        &config,
+        gpu,
+        u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
+        Duration::from_millis(200),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let elapsed = started.elapsed();
+    drop(tx);
+    let _pair = handler.join().unwrap();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "Pass 1 must harvest kv_ro unpinned tail immediately (took {elapsed:?})"
+    );
+    assert_eq!(
+        rw_bounds.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "kv_rw must not be bounded or squeezed when kv_ro's unpinned tail meets demand"
+    );
+    assert_eq!(
+        lock(&head).session().unwrap().1.segments[1].len(),
+        2,
+        "kv_ro must release its 2 unpinned tail segments above running_reach"
+    );
+    assert_eq!(
+        lock(&head).session().unwrap().1.segments[0].len(),
+        4,
+        "kv_rw must remain at all 4 segments"
+    );
+}
+
+/// `lift_reclaim` must re-issue `epoch::grow_regions` even before checking `has_other_epoch(gpu)`
+/// so a session woken by `Output::RegionCapLifted` grows immediately into already-mapped segments.
+#[test]
+fn lift_reclaim_reissues_region_resizes_for_mapped_shared_kv() {
+    let server = StorageServer::start();
+    let mut client = head(&server, 1);
+    let layout = two_region_dual_open(1);
+    let _pairs = client.open(layout).unwrap();
+    let head = Mutex::new(client);
+    let config = testkit::serving::launch().engine_config;
+    let binding = WeightBinding::new(Vec::new(), Target::of(&config, BTreeMap::new()), Vec::new());
+    let gpu = [0x77_u8; 16];
+
+    let (tx, rx) = crossbeam_channel::unbounded::<Message>();
+    let resized = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let resized_bg = Arc::clone(&resized);
+    let handler = std::thread::spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            if let Message::Resize(_, units, reply) = msg {
+                resized_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = reply.send(units);
+            }
+        }
+    });
+
+    let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
+    let lift_gen = lock(&switch_host).clear_pending(gpu);
+    super::reclaim::lift_reclaim(
+        std::slice::from_ref(&tx),
+        &head,
+        &binding,
+        &switch_host,
+        gpu,
+        lift_gen,
+    )
+    .unwrap();
+    drop(tx);
+    handler.join().unwrap();
+
+    assert!(
+        resized.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+        "lift_reclaim must re-issue Resize for already-mapped shared KV regions"
+    );
+}

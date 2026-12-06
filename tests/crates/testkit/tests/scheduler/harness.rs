@@ -1707,6 +1707,52 @@ impl Harness {
     pub(crate) fn held(&mut self) -> u32 {
         self.pool.held_blocks()
     }
+
+    /// Attaches a temporary switch-time host region named `name` with `units` blocks to both the
+    /// in-process buffer pool and the scheduler (`Message::AttachHost`), mirroring live
+    /// switch-time host offload when steady-state `host_tier = false`.
+    pub(crate) fn attach_switch_host(&mut self, name: &str, units: u32) -> u8 {
+        let attach = storage::runtime::HostAttachment {
+            region: Region {
+                name: name.to_owned(),
+                tier: Medium::Host,
+                space: name.to_owned(),
+                unit_bytes: KV_UNIT,
+                part_bytes: KV_UNIT,
+                reserved: 0,
+                units,
+                limit: units,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            bindings: vec![(0, 1)],
+            parts: vec![(GroupId(0), vec![(0, vec![("localhost".to_owned(), 0)])])],
+        };
+        let (number, _) = self
+            .pool
+            .attach_host(self.epoch, &attach)
+            .expect("attach temporary switch host region");
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.apply(Message::AttachHost(vec![0], None, tx));
+        rx.try_recv().expect("scheduler AttachHost replied");
+        number
+    }
+
+    /// Detaches temporary switch-time host region `name` from the scheduler
+    /// (`Message::DetachHost`) and from the in-process buffer pool (`detach_host`).
+    pub(crate) fn detach_switch_host(&mut self, name: &str) -> bool {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.apply(Message::DetachHost(vec![0], tx));
+        rx.try_recv().expect("scheduler DetachHost replied");
+        let (retired, _) = self.pool.detach_host(self.epoch, name);
+        retired
+    }
+
+    /// Authoritative unheld cached keys of `region` with pages reaching at or past `units`.
+    pub(crate) fn tail_unheld_keys(&self, region: u8, units: u32) -> Vec<storage::Key> {
+        self.pool
+            .tail_unheld_keys(region, u64::from(units).saturating_mul(KV_UNIT))
+    }
 }
 
 /// Whether the buffer pool responds to `request`: every request but a reply to what it asked

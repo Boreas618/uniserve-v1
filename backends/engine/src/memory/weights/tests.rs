@@ -61,39 +61,6 @@ fn a_changed_file_element_type_layout_or_region_changes_the_key() {
     assert_ne!(storage_key(&base), storage_key(&shard));
 }
 
-/// A load beside the weights the server retains takes room for the others alone: a
-/// retained weight is mapped, a weight the load reaches twice is published once, and a table
-/// the model writes is allocated whatever the server retains.
-#[test]
-fn a_load_takes_room_for_the_weights_the_server_does_not_retain() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
-    let up = key(root, "aaa", DType::BF16, "model.layers.0.mlp.up");
-    let down = key(root, "aaa", DType::BF16, "model.layers.0.mlp.down");
-    let gate = key(root, "aaa", DType::BF16, "model.layers.0.mlp.gate");
-    let table = key(root, "aaa", DType::F32, "model.rotary.cos");
-    let loads = vec![
-        (up.clone(), false, 64),
-        (down.clone(), false, 64),
-        (up.clone(), false, 64),
-        (gate.clone(), false, 64),
-        (table.clone(), true, 32),
-    ];
-
-    let retained: BTreeSet<Key> = [storage_key(&down)].into_iter().collect();
-    let added = unretained(&loads, &retained, storage_key);
-    let named: Vec<(&WeightKey, bool)> = added
-        .iter()
-        .map(|(key, writable, _)| (key, *writable))
-        .collect();
-    assert_eq!(named, [(&up, false), (&gate, false), (&table, true)]);
-
-    // Every weight retained leaves the table alone.
-    let retained: BTreeSet<Key> = [&up, &down, &gate].into_iter().map(storage_key).collect();
-    let added = unretained(&loads, &retained, storage_key);
-    assert_eq!(added, [(table, true, 32)]);
-}
-
 /// A rank's load publishes through its store on one thread while the engine reads the store
 /// on another and the worker rebinds it at a boundary, all over the rank's one client.
 #[test]

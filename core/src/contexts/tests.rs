@@ -1540,6 +1540,56 @@ fn a_block_the_tier_holds_for_another_scheduler_loads_as_a_stored_one() {
 }
 
 #[test]
+fn tier_evict_forgets_detached_tier_blocks_and_allows_re_storing() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3]);
+    admit_request(&mut m, a);
+    let key = step(&mut m, a, 2, Vec::new()).published[0].2.clone();
+    let digest = key.digest;
+    take(&mut m, Input::Discard { request: a });
+    take(
+        &mut m,
+        Input::Learned {
+            group: 0,
+            block: 7,
+            key: key.clone(),
+        },
+    );
+    take(&mut m, Input::Demote { block: 7 });
+    assert_eq!(m.tier_blocks().len(), 1);
+    let b = add(&mut m, 0, vec![1, 2, 4]);
+    assert_eq!(m.tier_hits(b), vec![(0, 0, digest)]);
+
+    // Evicting the detached tier block removes it from `tier_blocks` and clears `tier_hits`.
+    assert_eq!(
+        take(&mut m, Input::TierEvict { digest }),
+        vec![Output::TierEvicted { digest }]
+    );
+    assert!(m.tier_blocks().is_empty());
+    assert!(m.tier_hits(b).is_empty());
+    assert!(refused(&take(&mut m, Input::TierEvict { digest })));
+
+    // Once recomputed and re-learned on the device, a subsequent switch can store/demote it again.
+    take(
+        &mut m,
+        Input::Learned {
+            group: 0,
+            block: 9,
+            key,
+        },
+    );
+    assert_eq!(
+        take(&mut m, Input::Store { group: 0, block: 9 }),
+        vec![Output::Stored {
+            group: 0,
+            block: 9,
+            digest
+        }]
+    );
+    assert_eq!(m.tier_blocks().len(), 1);
+}
+
+#[test]
 fn a_tier_hit_counts_only_through_the_depth_every_context_reaches() {
     let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
     let a = add(&mut m, 0, vec![1, 2, 3]);

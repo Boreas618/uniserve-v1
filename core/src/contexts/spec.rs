@@ -2494,6 +2494,20 @@ pub open(crate) spec fn spec_tier_learned(pre: Contexts, post: Contexts, key: Sp
     })
 }
 
+/// `TierEvict(digest)`: the pool's host tier no longer holds `digest`; the tier drops it and
+/// nothing else changes.
+#[verifier::opaque]
+pub open(crate) spec fn spec_tier_evict(pre: Contexts, post: Contexts, digest: Key) -> bool {
+    &&& spec_same_dims(pre, post)
+    &&& post.ver == pre.ver
+    &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
+    &&& spec_shared_same(pre, post)
+    &&& post.reqs@ == pre.reqs@
+    &&& pre.tier.map_view().contains_key(digest)
+    &&& post.tier.map_view() == pre.tier.map_view().remove(digest)
+}
+
 /// `Contexts.tla` `Learned(g, key)`: the pool states it holds shared block `block` of `group`
 /// under `key`. A block the layer knows by that digest takes the pool's identity, whether or not
 /// it had one (a commit's duplicate learns the identity of the copy the pool kept: the same

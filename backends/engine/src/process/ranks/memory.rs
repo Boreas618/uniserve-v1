@@ -35,7 +35,6 @@ use crate::memory::context::ContextLayout;
 use crate::memory::division;
 use crate::memory::pool::segments::{self, PlaneSegment};
 use crate::memory::pool::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig, StepCounts};
-use crate::memory::room;
 use crate::parallel::HostGroup;
 use crate::runner::step::{StepConfig, StepRunner};
 use anyhow::{Context as _, Result, bail};
@@ -331,10 +330,6 @@ impl ModelRunner {
     /// the bytes one needs), the region the quota cannot hold now, or a cache too small for one
     /// segment of multiples of the allocation granularity: the memory of a device KV region is the segments its ranks
     /// create, and planes that do not split are none.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "quota division takes each owner's figure explicitly without bundling unrelated state"
-    )]
     pub(crate) fn divide(
         &self,
         client: &StorageClient,
@@ -343,146 +338,12 @@ impl ModelRunner {
         model: &crate::package::PackageModel,
         layout: &Arc<CacheLayout>,
         regions: &[(&'static str, u64)],
-        tables: u64,
     ) -> Result<(u32, (u32, u32))> {
         let granularity = self.segment_granularity(device)?;
         let (share, _) = self.fractions()?;
-        let unreserved = unreserved(client, device, share, tables)?;
+        let unreserved = unreserved(client, device, share)?;
 
         self.divide_unreserved(unreserved, granularity, host, model, layout, regions)
-    }
-
-    /// Computes whether the rank's GPU quota holds less than its division requires at the fewest
-    /// ([`room::fewest`]), returning `Some((gpu_uuid, wanted_bytes))` when the serving epoch must
-    /// make room and `None` when the quota already holds enough.
-    ///
-    /// # Errors
-    ///
-    /// The quota, the device or NVML that cannot be read.
-    pub(crate) fn division_room_needed(
-        &self,
-        client: &StorageClient,
-        device: DeviceId,
-        model: &crate::package::PackageModel,
-        layout: &Arc<CacheLayout>,
-        regions: &[(&'static str, u64)],
-        tables: u64,
-    ) -> Result<Option<([u8; 16], u64)>> {
-        let granularity = self.segment_granularity(device)?;
-        let (share, _) = self.fractions()?;
-        let nvml = platform::Nvml::init().context("opening NVML")?;
-        let process = division::process_bytes(&nvml, device, 0, 0)?.saturating_add(tables);
-        let (quota, _) = client.usage(device)?;
-        let (held, kept) = client.scope_bytes(device)?;
-        let memory = device.memory_info()?;
-        let epoch = client.epoch();
-
-        let own = quota_limit(memory.total, share).saturating_sub(held.saturating_add(tables));
-        let now = client
-            .unreserved(&quota, kept, process, memory.free)?
-            .min(own);
-        let elsewhere = division::held_elsewhere(&quota, epoch);
-        let alone = client
-            .unreserved(&quota, kept.saturating_add(elsewhere), process, memory.free)?
-            .min(own);
-        let fewest = self.fewest_bytes(alone, granularity, model, layout, regions)?;
-        if now >= fewest || now >= alone {
-            return Ok(None);
-        }
-
-        // Compute the absolute room the serving epoch must leave so `division::unreserved` reaches
-        // `fewest`, accounting for `process` even when `now` saturated at 0.
-        let wanted = client.room_needed(&quota, kept, process, fewest)?;
-        let measured = crate::process::binding::Room::of(&quota, memory.free, epoch);
-        let lacking = wanted.saturating_sub(measured.quota.min(measured.free));
-        let gpu = device.uuid()?.0;
-        tracing::info!(
-            device = device.0,
-            now,
-            fewest,
-            process,
-            wanted,
-            lacking,
-            "the GPU's quota holds less than the rank's division takes: it asks for room"
-        );
-        Ok(Some((gpu, wanted)))
-    }
-
-    /// The fewest bytes the rank's division takes of what the quota leaves now
-    /// ([`room::fewest`]), for a quota that would leave `alone` to the rank's epoch alone, on a
-    /// device of `granularity`-byte multiples of the allocation granularity.
-    ///
-    /// Request slots are bounded by what `alone` holds beside `regions` and the cache's fewest
-    /// units (`division::request_slots`), matching [`Self::divide_unreserved`]: a deployment whose
-    /// `max_running_requests` exceeds its own quota alone asks only for the slots its quota can
-    /// hold. A slot's fixed storages (`slot_storage`) are allocated at startup (`now`), whereas
-    /// its recurrent state blocks live in the cache planes numbered for `alone` and grown by
-    /// `Grow` as a predecessor drains; startup therefore only requires room in `now` for the
-    /// fixed `regions`, the slots' fixed storages, the unsplit planes, and enough initial segments
-    /// to serve at least one active request (`least + slot_units`).
-    ///
-    /// # Errors
-    ///
-    /// The slots' storages that cannot be sized.
-    pub(crate) fn fewest_bytes(
-        &self,
-        alone: u64,
-        granularity: u64,
-        model: &crate::package::PackageModel,
-        layout: &Arc<CacheLayout>,
-        regions: &[(&'static str, u64)],
-    ) -> Result<u64> {
-        // Bound the request slots to what `alone` holds beside the fixed regions and the arena's
-        // fewest units, counting each slot's state in the arena, just as `divide_unreserved`
-        // does; fall back to 1 slot when `alone` cannot hold even one.
-        let (unit, cost) = arena_unit(layout, granularity);
-        let least = fewest_units(layout, unit);
-        let state_bytes = layout.state_bytes();
-        let slots = division::remainder(
-            alone,
-            regions,
-            u64::from(least),
-            &[("arena's fewest units", cost)],
-        )
-        .ok()
-        .and_then(|left| {
-            division::request_slots(self.slots(), left, |slots| {
-                let states = u64::from(slots).saturating_mul(state_bytes);
-                Ok::<u64, anyhow::Error>(
-                    self.slot_storage(model, (layout, unit), slots)?
-                        .saturating_add(states),
-                )
-            })
-            .ok()
-        })
-        .unwrap_or(1);
-
-        let storage = self.slot_storage(model, (layout, unit), slots)?;
-        let states = u64::from(slots).saturating_mul(state_bytes);
-
-        // The units the rank numbers from what the quota leaves its epoch alone, before its host
-        // group agrees on its ranks' fewest, at most the stated arena's.
-        let fixed = regions
-            .iter()
-            .fold(storage, |sum, (_, bytes)| sum.saturating_add(*bytes));
-        let mut units =
-            u32::try_from(alone.saturating_sub(fixed) / cost.max(1)).unwrap_or(u32::MAX);
-        let state_units = u32::try_from(states.div_ceil(unit.max(1))).unwrap_or(u32::MAX);
-        if let Some(capacity) = self
-            .arena_capacity(unit)
-            .or_else(|| slot_states(layout, least, state_units))
-        {
-            units = units.min(capacity);
-        }
-        let units = segments::segmented_units(units, unit, granularity);
-        let start_units = least.saturating_add(state_units);
-        let initial_segments = startup_segment_bytes(units, start_units, unit, granularity);
-        Ok(room::fewest(
-            regions,
-            storage,
-            (start_units, cost),
-            (units, cost.saturating_sub(unit), initial_segments),
-        ))
     }
 
     /// The units of `unit` bytes the deployment's stated arena holds
@@ -504,31 +365,21 @@ impl ModelRunner {
     /// As [`Self::divide`], but for the measurements.
     pub(crate) fn divide_unreserved(
         &self,
-        (now, alone): (u64, u64),
+        (_now, alone): (u64, u64),
         granularity: u64,
         host: &HostGroup,
         model: &crate::package::PackageModel,
         layout: &Arc<CacheLayout>,
         regions: &[(&'static str, u64)],
     ) -> Result<(u32, (u32, u32))> {
-        // The pools, the slots' fixed storages, and one active request's floor of the arena are
-        // made at the start, so they fit what the quota holds now; the arena, every slot's state
-        // among its pages, is numbered for what the quota holds the epoch alone and grown by
-        // `Grow` as a predecessor drains.
+        // The division sizes request slots, arena numbering, and initial fewest segments against
+        // `alone` (the epoch's own GPU quota once any predecessor reclaims or drains). On a cold
+        // start `now == alone`; on a same-GPU epoch switch where a predecessor fills the quota,
+        // sizing from `alone` lets startup reach `Allocate`, where the Storage Server's reclaim
+        // queue coordinates temporary host offload and tail withdrawal from the predecessor.
         let (unit, cost) = arena_unit(layout, granularity);
         let least = fewest_units(layout, unit);
         let state_bytes = layout.state_bytes();
-        let state_units = u32::try_from(state_bytes.div_ceil(unit.max(1))).unwrap_or(u32::MAX);
-        let start_units = least.saturating_add(state_units);
-        let left_now = division::remainder(
-            now,
-            regions,
-            u64::from(start_units),
-            &[("arena's fewest units", cost)],
-        )?;
-        let slots_now = division::request_slots(self.slots(), left_now, |slots| {
-            self.slot_storage(model, (layout, unit), slots)
-        })?;
         let left_alone = division::remainder(
             alone,
             regions,
@@ -536,8 +387,8 @@ impl ModelRunner {
             &[("arena's fewest units", cost)],
         )?;
         // A slot of a model that keeps a recurrent state costs its state in the arena (`alone`)
-        // beside its fixed startup storages (`now`).
-        let slots = division::request_slots(slots_now, left_alone, |slots| {
+        // beside its fixed startup storages.
+        let slots = division::request_slots(self.slots(), left_alone, |slots| {
             let states = u64::from(slots).saturating_mul(state_bytes);
             Ok::<u64, anyhow::Error>(
                 self.slot_storage(model, (layout, unit), slots)?
@@ -555,7 +406,6 @@ impl ModelRunner {
             .copied()
             .chain([("request slots", storage)])
             .collect();
-        let remainder = division::remainder(now, &regions, 0, &[])?;
         let whole = division::remainder(alone, &regions, 0, &[])?;
 
         // The arena holds the fewest units and every slot's state; a stated arena is its units.
@@ -584,18 +434,19 @@ impl ModelRunner {
         }
 
         // Every rank of a region creates the same segments of it before its warm-up: the fewest
-        // whole segments that hold the cache's fewest units and every slot's state, as far as the
-        // quota holds them now beside the process measured before the warm-up. The warm-up and
-        // the instantiation of its graphs grow the process in the quota the cache has not taken,
+        // whole segments that hold the cache's fewest units and every slot's state. Same-layout
+        // epoch switches map their predecessor's existing segment table without creating any new
+        // segments; cross-layout switches create `first` segments through the reclaim queue. The
+        // warm-up and graph instantiation grow the process in the quota the cache has not taken,
         // and the rest of the cache is created once the graphs are instantiated
-        // (`epoch::create_fitting`), so no segment is given back for the graphs.
+        // (`epoch::create_fitting`).
         let fewest = fewest_segments(
             units,
             u64::from(least).saturating_add(states),
             unit,
             granularity,
         );
-        let first = first_units(units, (unit, cost), granularity, remainder).min(fewest);
+        let first = first_units(units, (unit, cost), granularity, whole).min(fewest);
         let agreed = host
             .all_reduce_min(&[i64::from(first)])
             .context("agreeing the units the ranks create at their start")?;
@@ -606,8 +457,7 @@ impl ModelRunner {
     /// This rank's share of its GPU's storage, and the fraction of the GPU its epoch's quota of
     /// the GPU is limited to (`WorkerGroupConfig::fraction`, `WorkerGroupConfig::device_fraction`):
     /// its worker group's `mem_fraction_static`, or the deployment's, and the shares of every
-    /// rank the deployment places on the GPU, with the fraction the leader lends an epoch
-    /// update's target beside its predecessor ([`super::model::lent`]).
+    /// rank the deployment places on the GPU.
     ///
     /// # Errors
     ///
@@ -621,19 +471,8 @@ impl ModelRunner {
         let group = &groups[group];
 
         let deployment = config.mem_fraction_static;
-        // A target beside its predecessor states the limit the leader raised for the update by
-        // the device memory outside the quota, which both epochs then divide; its own share, which
-        // its division numbers its cache from, stays the deployment's.
-        let device = WorkerGroupConfig::device_fraction(groups, &group.ranks[position], deployment)
-            + self.lent();
+        let device = WorkerGroupConfig::device_fraction(groups, &group.ranks[position], deployment);
         Ok((group.fraction(deployment), device.min(1.0)))
-    }
-
-    /// The part of the device fraction [`Self::fractions`] states that the leader lends an epoch
-    /// update's target beside its predecessor ([`super::model::lent`]): the target's warm process
-    /// and graph pools may take it, its KV cache never does (`binding::Rank::lent`).
-    pub(crate) fn lent(&self) -> f64 {
-        super::model::lent(&self.launch)
     }
 }
 
@@ -665,6 +504,7 @@ pub(crate) fn arena_unit(layout: &CacheLayout, granularity: u64) -> (u64, u64) {
 /// bytes to cover `start_units` (one block of every appended context and one running request's
 /// state): at least one segment, and enough whole segments to hold `start_units`, capped at the
 /// arena's segment count.
+#[cfg(test)]
 fn startup_segment_bytes(units: u32, start_units: u32, unit: u64, granularity: u64) -> u64 {
     segments::segment_layout(units, unit, granularity).map_or(0, |(count, per_segment)| {
         let needed = start_units
@@ -729,63 +569,35 @@ pub(crate) fn unreserved(
     client: &StorageClient,
     device: DeviceId,
     share: f64,
-    tables: u64,
 ) -> Result<(u64, u64)> {
-    // What the process holds beside its pools and the server's storages. The weight store waits
-    // for each copy of the load before it returns, so the figure counts the load's work. A
-    // communicator states no bytes NVML attributes to no process (`ops::Group`), so NVML's
-    // figure is taken whole; process-owned VMM tables (`tables`, e.g. `load/dummy` weights) may
-    // not appear in NVML's compute-process figure and are added explicitly.
+    // Exact driver/context/module bytes plus booked private VMM bytes (`Item::Private`).
     let nvml = platform::Nvml::init().context("opening NVML")?;
-    let process = division::process_bytes(&nvml, device, 0, 0)?.saturating_add(tables);
+    let process = division::process_bytes(&nvml, device, 0)?;
+    let private = platform::private::reserved_bytes(device);
+    let local = process.saturating_add(private);
 
     let (quota, _) = client.usage(device)?;
     let (held, kept) = client.scope_bytes(device)?;
     let memory = device.memory_info()?;
     let epoch = client.epoch();
 
-    let now = client.unreserved(&quota, kept, process, memory.free)?;
+    let now = client.unreserved(&quota, kept, local, memory.free)?;
     let elsewhere = division::held_elsewhere(&quota, epoch);
-    let alone = client.unreserved(&quota, kept.saturating_add(elsewhere), process, memory.free)?;
+    let alone = client.unreserved(&quota, kept.saturating_add(elsewhere), local, memory.free)?;
 
     // A rank of a group that states its own share holds no more of the GPU than it, whatever
-    // the deployment's quota of the GPU holds for the other ranks placed there. The process's own
-    // bytes are not the rank's alone (ranks of one process on one device share its context, and
-    // NVML states the process whole), so the quota above counts them, and the share does not.
-    let own = quota_limit(memory.total, share).saturating_sub(held.saturating_add(tables));
+    // the deployment's quota of the GPU holds for the other ranks placed there.
+    let own = quota_limit(memory.total, share).saturating_sub(held.saturating_add(private));
     tracing::info!(
         device = device.0,
         process,
+        private,
         held,
         now = now.min(own),
         alone = alone.min(own),
         "the bytes of the GPU's quota the rank divides"
     );
     Ok((now.min(own), alone.min(own)))
-}
-
-/// Whether a starting rank of `client`'s scope replaces another process of its scope and epoch on
-/// `device`, as a lost rank's relaunch does: the GPU's quota holds reservations of that scope and
-/// epoch the rank has not made ([`division::reserved_by`]), which the Storage Server keeps for
-/// the process that replaces the lost one. Such a rank takes the memory of its regions as its
-/// predecessor left it and creates none past it at its start ([`plane_segments`]).
-///
-/// Agreed over `host`, whose ranks create the same segments of their regions: when one of them
-/// replaces a process, they all start as replacements.
-///
-/// # Errors
-///
-/// The Storage Server's refusal, or a host group that cannot agree.
-pub(crate) fn replaces(client: &StorageClient, device: DeviceId, host: &HostGroup) -> Result<bool> {
-    let (quota, _) = client.usage(device)?;
-    let replaces = client.replaces(&quota)?;
-
-    // The fewest over the group of 0 for a rank that replaces a process and 1 for one that does
-    // not: 0 when any of them does.
-    let agreed = host
-        .all_reduce_min(&[i64::from(!replaces)])
-        .context("agreeing whether the ranks replace processes of their epoch")?;
-    Ok(agreed[0] == 0)
 }
 
 /// The segments of a region of `units` units whose memory is allocated in multiples of

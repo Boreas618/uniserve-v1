@@ -79,8 +79,6 @@ pub struct Leader {
     /// The records of the deployment's background requests, which outlive the epochs that
     /// compute them.
     jobs: Arc<jobs::Jobs>,
-    /// The recovery in flight whose starts take room from the closed epochs' storage.
-    recovery_room: updates::RecoveryRooms,
     /// Pure host-RAM authoritative request WAL surviving soft rollbacks and hard GPU faults.
     wal: Arc<Wal>,
     /// Pure host-RAM real-batch replay ring consumed by `Sanitizer` (strictly real batches, no
@@ -626,7 +624,6 @@ impl Leader {
             recorder,
             _stats_logger: stats_logger,
             jobs: Arc::default(),
-            recovery_room: updates::RecoveryRooms::default(),
             wal,
             replay_buffer,
         })

@@ -205,6 +205,40 @@ pub enum Bounded {
     Unkept { requests: usize },
 }
 
+/// Snapshot of occupancy past a proposed unit bound on one device region (`Message::InspectTail`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailState {
+    /// Highest unit reached by any currently held page in the arena (0 when empty).
+    pub reach: u32,
+    /// Highest unit reached by any page pinned by a running request (0 when none).
+    pub running_reach: u32,
+    /// Number of unowned (cached) places strictly past the proposed unit bound.
+    pub past_unowned: usize,
+    /// Number of running requests holding pages strictly past the proposed unit bound.
+    pub past_running: usize,
+    /// Exact count of unheld published blocks per context class strictly past the proposed unit
+    /// bound on this region, used to size incremental temporary switch host registration and
+    /// `DemoteUnheld` transfers strictly to the reclaim tail without over-registering the entire
+    /// arena.
+    pub tail_by_class: Vec<u32>,
+    /// Exact count of currently published blocks per context class across all groups of this
+    /// scheduler (deduplicated by digest), used only as the virtual address ceiling (`limit`) of
+    /// sparse temporary switch host memfds.
+    pub resident_by_class: Vec<u32>,
+}
+
+/// Outcome of one tail-bounded `Message::DemoteUnheld` offload pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DemotedUnheld {
+    /// Total unheld cached blocks stored to the host tier in this pass.
+    pub blocks: u32,
+    /// Total device bytes stored to the host tier in this pass.
+    pub bytes: u64,
+    /// Per-context-class count of blocks stored in this pass, so `SwitchHostState` tracks exact
+    /// cumulative host occupancy across multi-step switch reclaims.
+    pub by_class: Vec<u32>,
+}
+
 /// What leaves the scheduler's thread, on its one channel (vLLM's `EngineCoreOutputs`).
 #[derive(Debug)]
 #[expect(

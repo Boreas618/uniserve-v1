@@ -529,6 +529,107 @@ pub(crate) fn with_stand_in() -> Running {
     with_stand_in_configured(|_| {})
 }
 
+/// [`with_stand_in`], with the stand-in Transfer Server reporting its exact `GRANULARITY` (10 B)
+/// in `Request::Measured.granularities` for each GPU UUID in `gpus`.
+pub(crate) fn with_stand_in_gpus(gpus: &[[u8; 16]]) -> Running {
+    let settings = ::storage::Settings {
+        server: ::storage::ServerSettings {
+            host_reserve_gib: 0,
+            transfer_calibration: Some(stand_in_record()),
+            ..::storage::ServerSettings::default()
+        },
+        connector: None,
+    };
+    let mut args = vec![
+        "--log-level".into(),
+        "warn".into(),
+        "stand-in-transfer".into(),
+    ];
+    for gpu in gpus {
+        args.push("--gpu".into());
+        args.push(gpu.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    }
+    crate::shell();
+    let program =
+        Program::open(Path::new(env!("CARGO_BIN_EXE_storage-server-helper")), args).unwrap();
+    let transfer_settings = ::storage::ServerSettings::default();
+    let children = Children {
+        program,
+        node: NODE.to_owned(),
+        connector: None,
+        transfer: storage_server::transfer::Options::of(
+            &transfer_settings,
+            NODE,
+            crate::transfer::calibration(crate::transfer::Paths::HOST),
+        ),
+    };
+    let server = Running::serving_with(settings, |_| {}, Some(children));
+    crate::transfer::transfer_pid(&server.socket, None);
+    server
+}
+
+/// Starts a Storage Server whose `Role::Transfer` child channel is handed directly to the caller
+/// so a test can drive multiplexed Transfer Server requests and mid-copy windows deterministically.
+pub(crate) fn with_transfer_client() -> (Running, Client, service::Connection, tempfile::TempDir) {
+    use std::os::unix::net::UnixListener;
+
+    let handoff_dir = tempfile::tempdir().unwrap();
+    let handoff_path = handoff_dir.path().join("transfer-handoff.sock");
+    let listener = UnixListener::bind(&handoff_path).unwrap();
+
+    let settings = ::storage::Settings {
+        server: ::storage::ServerSettings {
+            host_reserve_gib: 0,
+            transfer_calibration: Some(stand_in_record()),
+            ..::storage::ServerSettings::default()
+        },
+        connector: None,
+    };
+    crate::shell();
+    let program = Program::open(
+        Path::new(env!("CARGO_BIN_EXE_storage-server-helper")),
+        vec![
+            "--log-level".into(),
+            "warn".into(),
+            "stand-in-transfer".into(),
+            "--handoff".into(),
+            handoff_path.to_string_lossy().into_owned(),
+        ],
+    )
+    .unwrap();
+    let transfer_settings = ::storage::ServerSettings::default();
+    let children = Children {
+        program,
+        node: NODE.to_owned(),
+        connector: None,
+        transfer: storage_server::transfer::Options::of(
+            &transfer_settings,
+            NODE,
+            crate::transfer::calibration(crate::transfer::Paths::HOST),
+        ),
+    };
+    let server = Running::serving_with(settings, |_| {}, Some(children));
+    let (stream, _) = listener.accept().unwrap();
+    let mut peer = service::Connection::new(stream).unwrap();
+    struct Ack;
+    impl service::Message for Ack {
+        fn encode(&self) -> std::io::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+        fn decode(_payload: &[u8]) -> std::io::Result<Self> {
+            Ok(Self)
+        }
+    }
+    let (_, fds) = peer.recv_next_with::<Ack>().unwrap();
+    let fd = fds
+        .into_iter()
+        .next()
+        .expect("helper did not hand off Role::Transfer channel fd");
+    let channel = service::Connection::new(std::os::unix::net::UnixStream::from(fd)).unwrap();
+    let transfer = Client::on_connection(channel, Role::Transfer).unwrap();
+    (server, transfer, peer, handoff_dir)
+}
+
 /// [`with_stand_in`], configured by `configure` before it serves.
 pub(crate) fn with_stand_in_configured(
     configure: impl FnOnce(&mut Server) + Send + 'static,

@@ -251,8 +251,15 @@ use crate::runtime::{Open, Opened};
 /// round-trip ([`Request::AllocateBatch`], [`Response::AllocatedBatch`]), backed on device
 /// locations by one Transfer Server batch request ([`Event::AllocateBatch`],
 /// [`Request::AllocatedBatch`]).
+/// In version 54 an engine head reads the authoritative segment table of a device region in its
+/// open buffer pool session ([`Request::Segments`], [`Response::Segments`]), including the
+/// minimum units mapped by any other open session sharing the region (`peer_mapped_units`) and
+/// the total open session count (`sessions`) so a promoting successor never grows a shared region
+/// past what a still-open peer maps.
+/// In version 55 [`Request::Tail`] / [`Response::Tail`] reports the authoritative arena reach,
+/// pinned running reach, and unheld cached keys strictly past `bound_bytes` from the buffer pool.
 /// Version 39 is the oldest spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 53);
+pub const VERSIONS: service::Versions = service::Versions::new(39, 55);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
@@ -561,6 +568,11 @@ pub enum Request {
         pools: Vec<PoolBandwidth>,
         #[serde(default)]
         rows: Vec<RowBandwidth>,
+        /// Exact hardware VMM allocation granularity (`cuMemGetAllocationGranularity`) per GPU,
+        /// queried without retaining a CUDA context so the server sizes multi-tensor derivations
+        /// and restores to exact physical allocation bytes.
+        #[serde(default)]
+        granularities: Vec<([u8; 16], u64)>,
     },
     /// From the Transfer Server: task `task` copied `bytes` so far, and
     /// ended as `end` when given.
@@ -888,6 +900,14 @@ pub enum Request {
     /// `(deployment, epoch)` on update deadline or rollback, lifting any reclaim demands they
     /// alone held. Responded with [`Response::PendingExpired`].
     ExpirePending { deployment: String, epoch: u64 },
+    /// From the connection that opened its engine's session, on the host (version 53): read the
+    /// authoritative segment table currently held by the buffer pool for the memory space of
+    /// device region `region`. Responded with [`Response::Segments`].
+    Segments { region: String },
+    /// From the connection that opened its engine's session, on the host (version 55): read the
+    /// authoritative reach, running reach, and unheld cached keys strictly past `bound_bytes` for
+    /// device region `region`. Responded with [`Response::Tail`].
+    Tail { region: String, bound_bytes: u64 },
 }
 
 /// The pages one tier of a node holds, as a node reports them to the cluster directory
@@ -1139,6 +1159,23 @@ pub enum Response {
     /// A [`Request::ExpirePending`] expired `expired` queued requests.
     PendingExpired {
         expired: u64,
+    },
+    /// The authoritative segment table of a region's memory space ([`Request::Segments`]),
+    /// together with the minimum mapped units of any other open session sharing the region and
+    /// the open session count (version 54).
+    Segments {
+        segments: crate::runtime::Segments,
+        #[serde(default)]
+        peer_mapped_units: Option<u32>,
+        #[serde(default)]
+        sessions: Option<u32>,
+    },
+    /// The authoritative arena reach, pinned running reach, and unheld cached keys strictly past
+    /// `bound_bytes` ([`Request::Tail`], version 55).
+    Tail {
+        reach_bytes: u64,
+        running_reach_bytes: u64,
+        unheld_keys: Vec<Key>,
     },
     Error {
         kind: ErrorKind,

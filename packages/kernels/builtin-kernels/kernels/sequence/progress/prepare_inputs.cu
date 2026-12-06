@@ -381,6 +381,22 @@ extern "C" __global__ void __launch_bounds__(kThreads) prepare_inputs(
       }
     }
 
+    bool field_held_beyond = false;
+    if (kept > 0) {
+      for (int64_t f = tid; f < fields; f += kThreads) {
+        const int64_t align_f = static_cast<int64_t>(state_aligns[f]);
+        const int64_t span_f = state_bytes[f];
+        const uint32_t held = st_row[kept * fields + f];
+        if (held != kNone && static_cast<int64_t>(held) * align_f + span_f > held_bytes) {
+          field_held_beyond = true;
+        }
+      }
+    }
+    if (__syncthreads_or(field_held_beyond)) {
+      local_refused |= kBeyond;
+      kept = 0;
+    }
+
     if (tid == 0) {
       checkpoints[row] = static_cast<uint32_t>(kept * page_tokens);
     }
@@ -391,9 +407,6 @@ extern "C" __global__ void __launch_bounds__(kThreads) prepare_inputs(
       const uint32_t live = st_row[f];
       const uint32_t held = (kept > 0) ? st_row[kept * fields + f] : kNone;
 
-      const bool held_beyond =
-          (held != kNone) && (static_cast<int64_t>(held) * align_f + span_f > held_bytes);
-
       // The state is read from (and its last token's written into) the ring page the slot's
       // rotation names: the live block, or a spare a verification's commit made current.
       const int64_t out_at = f * rows_count + row;
@@ -401,10 +414,7 @@ extern "C" __global__ void __launch_bounds__(kThreads) prepare_inputs(
           f, current, live, align_f, span_f, spares, slot, spare_slots, ring, held_bytes,
           step_first, step_end, local_refused);
       checkpoint_pages[out_at] =
-          (held == kNone || held_beyond) ? kNoPage : (static_cast<int64_t>(held) * align_f);
-      if (held_beyond) {
-        local_refused |= kBeyond;
-      }
+          (held == kNone) ? kNoPage : (static_cast<int64_t>(held) * align_f);
     }
   }
 

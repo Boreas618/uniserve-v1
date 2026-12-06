@@ -50,11 +50,6 @@ pub enum EngineOp {
     UnloadAdapter { slot: u32 },
     /// Replaces the step values every scheduler reads from its next step on.
     Tune(proto::config::Tuning),
-    /// Measures what a generation update would take beside the serving graphs.
-    MeasureRoom {
-        recapture: bool,
-        graphs: Option<proto::config::GraphOptions>,
-    },
     /// Reads every process's ring spans ending at or after `since` (ns).
     ReadSpans { since: u64 },
     /// Asks the engine's controllers what a target engine lost once an epoch update's switch
@@ -68,15 +63,10 @@ pub enum EngineOp {
     HoldShadow { held: bool },
     /// Gives back or restores the KV cache device storage.
     ResizeCache(wire::CacheChange),
-    /// Gives back the tail of the KV cache until the quota of each named GPU holds its bytes.
-    ReserveStorage(std::collections::BTreeMap<storage::manifest::Gpu, u64>),
-    /// Sets every rank's GPU share to `deployment` and per-group shares, and the fraction of
-    /// each GPU an epoch update lends the quota beside them (`lent`, zero outside an update),
-    /// which the engine's KV cache never grows into.
+    /// Sets every rank's GPU share to `deployment` and per-group shares.
     LowerFractions {
         deployment: f64,
         groups: std::collections::BTreeMap<String, f64>,
-        lent: f64,
     },
     /// Forwards raw connection bytes to the engine's wasm protocol `Handler`. `store` is the
     /// observation store whose tables the handler fetches through cursors (`wire::Fetch`): the ones
@@ -204,7 +194,6 @@ pub enum EngineReply {
     Empty,
     ExpertAllocations(Vec<wire::ExpertAllocation>),
     AdapterReports(Vec<wire::AdapterReport>),
-    Rooms(Vec<wire::DeviceRoom>),
     Spans {
         epoch: u64,
         spans: Vec<service::span::Span>,
@@ -409,7 +398,6 @@ pub enum StreamCancelCause {
     /// Incremental decoding matched a configured stop string.
     StopStringMatched,
 }
-
 
 /// Whether an engine whose link ended is proven to compute nothing more: `Ok` by its own report
 /// that it stopped or by its process's reaping, `Err` with why neither proves it.

@@ -297,6 +297,46 @@ fn a_prompt_waiting_for_growth_preempts_no_running_request() {
     assert_eq!(preempted, 0);
 }
 
+/// Two chunked prefills whose chunks saturate `max_num_batched_tokens` and hit `Shortage` while
+/// arena growth is outstanding must be deferred out of `Schedule::pick` until room arrives so a
+/// ready decoding request behind them continues decoding without starving.
+#[test]
+fn growing_shortage_prefills_do_not_starve_a_ready_decode_request() {
+    let mut harness = Deployment::tokens().batch(8, 16).chunk(8).build();
+    let kv = harness.region("kv-0");
+    assert_eq!(harness.resize("kv-0", 8), 8);
+    harness.apply(engine::scheduler::Message::Growing(kv, Some(256)));
+
+    // Two 40-token prompts (chunk 8 + 8 == 16 == max_num_batched_tokens) enter ahead of a small
+    // request that fits in the existing 8-unit arena.
+    let prefill_a = harness.submit(token(1, 40, 2));
+    let prefill_b = harness.submit(token(2, 40, 2));
+    let small = harness.submit(token(3, 8, 6));
+
+    // Even before the arena grows, `small` must complete instead of starving behind the two
+    // shortage-blocked prefills.
+    harness.run_until(120, |harness| harness.terminal(small).is_some());
+    assert!(
+        harness.finished_with(small, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(small)
+    );
+
+    // Once the arena grows, both waiting prefills resume and finish cleanly.
+    assert_eq!(harness.resize("kv-0", 256), 256);
+    harness.apply(engine::scheduler::Message::Growing(kv, None));
+    harness.run_until(200, |harness| {
+        harness.terminal(prefill_a).is_some() && harness.terminal(prefill_b).is_some()
+    });
+    for id in [prefill_a, prefill_b] {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{:?}",
+            harness.events(id)
+        );
+    }
+}
+
 /// A prompt alone on its group whose pages find no room, with no cached block and no request to
 /// give way and no growth outstanding, is refused for size rather than ask again for room
 /// nothing will free: here a lend holds the rest of the arena for a handoff's import, outside
@@ -1102,5 +1142,112 @@ fn a_request_preempted_before_its_first_batch_restores_no_checkpoint_it_gave_bac
         );
         assert_eq!(harness.tokens(id).len(), tokens);
     }
+    assert_eq!(harness.held(), 0);
+}
+
+/// Concurrent requests sharing a prefix while commits, admission-map pins, and shortages overlap
+/// on a tight hybrid (appended + overwritten) arena: preemption never releases unsubmitted or
+/// in-flight pinned positions, so the pool refuses no `Release` (`Cause::Position`), every
+/// request runs to its end, and no pages leak.
+#[test]
+fn preemption_during_concurrent_shared_prefix_mapping_causes_no_refused_releases() {
+    let cache = [
+        (ContextPolicy::append(), BLOCK),
+        (ContextPolicy::overwrite(), BLOCK),
+    ];
+    let mut harness = Deployment::tokens()
+        .cache(&cache)
+        .kv_units(12)
+        .slots(6)
+        .queue_depth(2)
+        .build();
+
+    // First wave seeds a shared prefix and generates sustained memory pressure.
+    let seed = harness.submit(token(1, 13, 12));
+    let hog = harness.submit(token(2, 13, 12));
+    harness.step();
+    harness.step();
+
+    // Submit concurrent readers of the prefix while commits and grows are in flight.
+    let mut readers = Vec::new();
+    for seq in 3..=6u64 {
+        let mut req = token(seq, 17, 6);
+        req.prompt_token_ids = prompt(1, 13);
+        req.prompt_token_ids.extend(prompt(seq, 4));
+        readers.push(harness.submit(req));
+        harness.step();
+    }
+
+    harness.settle(4000);
+
+    assert_eq!(refused_releases(&harness), Vec::<String>::new());
+    assert_eq!(harness.failure(), None);
+    assert!(shortages(&harness) > 0, "{}", harness.summary());
+    assert!(resumed(&mut harness) > 0, "{}", harness.summary());
+    for (id, expected) in [(seed, 12), (hog, 12)]
+        .into_iter()
+        .chain(readers.into_iter().map(|id| (id, 6)))
+    {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), expected);
+    }
+    assert_eq!(harness.held(), 0);
+}
+
+/// In dual-arena mode (`[rw, ro]`), committed cached blocks live in `ro`, not `rw`. When
+/// concurrent running requests exhaust `rw`, shortage relief must preempt an `rw` holder instead
+/// of evicting unheld cached blocks from `ro` (which frees zero `rw` room and would otherwise
+/// destroy `ro`'s prefix cache while failing to relieve `rw`).
+#[test]
+fn dual_arena_rw_shortage_preempts_rw_without_evicting_ro_prefix_cache() {
+    let mut harness = Deployment::tokens()
+        .kv_units(8)
+        .dual_arena(16)
+        .kv_limit(24)
+        .batch(4, 8)
+        .chunk(4)
+        .build();
+
+    // Populate `ro` with 6 unheld cached blocks (24 prompt tokens) from a completed request.
+    let seed = harness.submit(token(1, 24, 1));
+    harness.settle(200);
+    assert!(
+        harness.finished_with(seed, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    assert!(evicted(&harness).is_empty(), "{}", harness.summary());
+
+    // Two concurrent requests whose pages stay in `rw` (`cache.write = false`, so they do not
+    // publish to `ro`), needing 6 + 6 = 12 blocks in `rw` (exceeding `rw`'s 8 units) while
+    // `seed`'s 6 unheld cached blocks sit in `ro`.
+    let mut a = token(2, 20, 4);
+    a.cache.write = false;
+    let mut b = token(3, 20, 4);
+    b.cache.write = false;
+    let req_a = harness.submit(a);
+    let req_b = harness.submit(b);
+    harness.settle(800);
+
+    assert_eq!(harness.failure(), None);
+    assert!(shortages(&harness) > 0, "{}", harness.summary());
+    assert!(resumed(&mut harness) > 0, "{}", harness.summary());
+    for id in [req_a, req_b] {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), 4);
+    }
+    assert!(
+        evicted(&harness).is_empty(),
+        "rw shortage must not evict ro prefix cache blocks: {:?}",
+        evicted(&harness)
+    );
     assert_eq!(harness.held(), 0);
 }

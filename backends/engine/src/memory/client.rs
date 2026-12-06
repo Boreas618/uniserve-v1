@@ -44,16 +44,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, bail};
+use platform::private::{AccountingGuard, StorageAccounting};
 use platform::{DeviceId, Protection};
 use proto::request::StandbyStorage;
 use serde::{Deserialize, Serialize};
 use service::lock;
 use storage::protocol::{ErrorKind, Sharing, TensorListing, Tensors, UnitRun};
-use storage::runtime::{GroupId, Medium, Open, Opened, Segments};
+use storage::runtime::{GroupId, HostAttachment, Medium, Open, Opened, Segments};
 use storage::{
     Claim, Client, HostStorage, Key, Location, Mode, QueuePair, Quota, Role, Scope, Segment,
     StorageRecord, StorageTag, TensorRecord,
@@ -126,6 +128,109 @@ pub struct StorageClient {
     /// The layout the head opened the session with and the buffer pool's response to it; `None`
     /// on a rank's connection and until the head opens the session.
     session: Option<(Open, Opened)>,
+    /// Socket and worker role used to open a dedicated measurement-window connection for
+    /// `platform::private` (`WindowBegin`/`WindowEnd`/`RequestReclaim`) without contending on
+    /// `self.state`.
+    window_launch: Option<(PathBuf, Role)>,
+}
+
+/// Dedicated Storage Server connection implementing [`StorageAccounting`] for a serving rank's GPU.
+///
+/// Separate from [`StorageClient::state`] so `WindowEnd` never blocks behind another thread's
+/// raising `Reserve`/`Allocate` on the main rank connection (which the Storage Server holds until
+/// `WindowEnd` exits the GPU's exclusive measurement window).
+struct ServingAccounting {
+    this: Arc<StorageClient>,
+    tag: StorageTag,
+    gpu: [u8; 16],
+    total: u64,
+    client: Mutex<Client>,
+}
+
+impl StorageAccounting for ServingAccounting {
+    fn charge(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
+        self.this
+            .reserve_tag(device, self.total, self.tag, bytes)
+            .map_err(|error| platform::Error::InvalidArgument(error.to_string()))
+    }
+
+    fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
+        lock(&self.client)
+            .window_begin(self.gpu)
+            .map_err(|error| platform::Error::InvalidArgument(error.to_string()))
+    }
+
+    fn end_window(&self, _device: DeviceId, tag: StorageTag, bytes: u64) -> platform::Result<()> {
+        lock(&self.client)
+            .window_end(self.gpu, self.total, tag, bytes)
+            .map(|_| ())
+            .map_err(|error| platform::Error::InvalidArgument(error.to_string()))
+    }
+
+    fn reclaim(&self, _device: DeviceId, bytes: u64) -> platform::Result<bool> {
+        match lock(&self.client).request_reclaim(self.gpu, bytes) {
+            Ok(freed) => Ok(freed > 0),
+            Err(storage::Error::Server {
+                kind: ErrorKind::Quota,
+                ..
+            }) => Ok(false),
+            Err(error) => Err(platform::Error::InvalidArgument(error.to_string())),
+        }
+    }
+}
+
+/// Dedicated Storage Server connection for a shadow sandbox worker's GPU, combining both private
+/// VMM allocations (`charge`) and driver-measured context/module bytes (`end_window`) into the
+/// single [`StorageTag::Sanitizer`] reservation (outside deployment quota, bounded by whole-GPU
+/// room).
+struct ShadowAccounting {
+    gpu: [u8; 16],
+    total: u64,
+    private_bytes: AtomicU64,
+    driver_bytes: AtomicU64,
+    client: Mutex<Client>,
+}
+
+impl StorageAccounting for ShadowAccounting {
+    fn charge(&self, _device: DeviceId, bytes: u64) -> platform::Result<()> {
+        self.private_bytes.store(bytes, Ordering::Release);
+        let total_shadow = bytes.saturating_add(self.driver_bytes.load(Ordering::Acquire));
+        lock(&self.client)
+            .reserve(
+                self.gpu,
+                self.total,
+                None,
+                vec![(StorageTag::Sanitizer, total_shadow)],
+            )
+            .map(|_| ())
+            .map_err(|error| platform::Error::InvalidArgument(error.to_string()))
+    }
+
+    fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
+        lock(&self.client)
+            .window_begin(self.gpu)
+            .map_err(|error| platform::Error::InvalidArgument(error.to_string()))
+    }
+
+    fn end_window(&self, _device: DeviceId, _tag: StorageTag, bytes: u64) -> platform::Result<()> {
+        self.driver_bytes.store(bytes, Ordering::Release);
+        let total_shadow = bytes.saturating_add(self.private_bytes.load(Ordering::Acquire));
+        lock(&self.client)
+            .window_end(self.gpu, self.total, StorageTag::Sanitizer, total_shadow)
+            .map(|_| ())
+            .map_err(|error| platform::Error::InvalidArgument(error.to_string()))
+    }
+
+    fn reclaim(&self, _device: DeviceId, bytes: u64) -> platform::Result<bool> {
+        match lock(&self.client).request_reclaim(self.gpu, bytes) {
+            Ok(freed) => Ok(freed > 0),
+            Err(storage::Error::Server {
+                kind: ErrorKind::Quota,
+                ..
+            }) => Ok(false),
+            Err(error) => Err(platform::Error::InvalidArgument(error.to_string())),
+        }
+    }
 }
 
 /// What the connection holds between requests.
@@ -211,7 +316,7 @@ impl StorageClient {
             )
         })?;
 
-        Ok(Self::over(client, deployment.to_owned(), None, epoch))
+        Ok(Self::over(client, deployment.to_owned(), None, epoch, None))
     }
 
     /// Connects as rank `rank` of worker group `group`, started by the group's launch
@@ -231,28 +336,34 @@ impl StorageClient {
             group: group.to_owned(),
             rank,
         };
-        let client = Client::connect(
-            Path::new(&launch.socket),
-            Role::Worker {
-                scope: scope.clone(),
-                generation,
-                claim: Claim(launch.claim),
-                epoch: launch.epoch,
-            },
-        )
-        .map_err(|error| storage_error("connecting to the storage server", error))?;
+        let role = Role::Worker {
+            scope: scope.clone(),
+            generation,
+            claim: Claim(launch.claim),
+            epoch: launch.epoch,
+        };
+        let socket = PathBuf::from(&launch.socket);
+        let client = Client::connect(&socket, role.clone())
+            .map_err(|error| storage_error("connecting to the storage server", error))?;
 
         Ok(Arc::new(Self::over(
             client,
             launch.deployment.clone(),
             Some(scope),
             launch.epoch,
+            Some((socket, role)),
         )))
     }
 
     /// The client over `client`, a connection of `deployment` in `epoch`, of the rank of `scope`
     /// or, without one, of the head.
-    fn over(client: Client, deployment: String, scope: Option<Scope>, epoch: u64) -> Self {
+    fn over(
+        client: Client,
+        deployment: String,
+        scope: Option<Scope>,
+        epoch: u64,
+        window_launch: Option<(PathBuf, Role)>,
+    ) -> Self {
         Self {
             deployment,
             scope,
@@ -266,7 +377,70 @@ impl StorageClient {
                 elsewhere: BTreeSet::new(),
             }),
             session: None,
+            window_launch,
         }
+    }
+
+    /// Registers `device` with `platform::private` so every private VMM allocation
+    /// (`StorageTag::Private` or `StorageTag::Sanitizer`) pre-books against the Storage Server
+    /// before `cuMemCreate` and every [`platform::private::MeasuredWindow`] serializes through a
+    /// dedicated Storage Server connection without deadlocking on `self.state`.
+    ///
+    /// If another rank in this process already registered `device`, returns `Ok(None)`.
+    pub(crate) fn register_private_device(
+        self: &Arc<Self>,
+        device: DeviceId,
+        tag: StorageTag,
+    ) -> Result<Option<AccountingGuard>> {
+        let Some((socket, role)) = self.window_launch.clone() else {
+            return Ok(None);
+        };
+        let gpu = self.gpu(device)?;
+        let total = device.total_memory()?;
+        let this = Arc::clone(self);
+
+        let guard = platform::private::register_if_unregistered(device, move || {
+            let dedicated = Client::connect(&socket, role)
+                .map_err(|error| platform::Error::InvalidArgument(error.to_string()))?;
+            let backend: Arc<dyn StorageAccounting> = match tag {
+                StorageTag::Sanitizer => Arc::new(ShadowAccounting {
+                    gpu,
+                    total,
+                    private_bytes: AtomicU64::new(0),
+                    driver_bytes: AtomicU64::new(0),
+                    client: Mutex::new(dedicated),
+                }),
+                _ => Arc::new(ServingAccounting {
+                    this,
+                    tag,
+                    gpu,
+                    total,
+                    client: Mutex::new(dedicated),
+                }),
+            };
+            Ok(backend)
+        })?;
+        Ok(guard)
+    }
+
+    /// Updates a single process-owned ledger tag without changing the deployment's quota limit.
+    fn reserve_tag(&self, device: DeviceId, total: u64, tag: StorageTag, bytes: u64) -> Result<()> {
+        let mut state = lock(&self.state);
+        let gpu = state.gpu(device)?;
+        state
+            .client
+            .reserve(gpu, total, None, vec![(tag, bytes)])
+            .map_err(|error| match error {
+                storage::Error::Server {
+                    kind: ErrorKind::Quota,
+                    message,
+                } => Error::Unsupported(format!(
+                    "the {} storage on {device} does not fit its quota: {message}",
+                    tag.name()
+                )),
+                error => storage_error("reserving private device storage", error),
+            })?;
+        Ok(())
     }
 
     /// The rank's scope, which its epoch's quota reservations name; `None` on the head's
@@ -296,34 +470,6 @@ impl StorageClient {
     ) -> Result<u64> {
         let scope = self.rank_scope()?;
         division::unreserved(quota, scope, self.epoch, kept, process, free)
-    }
-
-    /// Bytes this rank's weight load may add under `quota` before the rank reserves anything,
-    /// within the device's `free` bytes (`division::load_room`).
-    pub(crate) fn load_room(&self, quota: &Quota, free: u64) -> Result<u64> {
-        let scope = self.rank_scope()?;
-        Ok(division::load_room(quota, scope, self.epoch, free))
-    }
-
-    /// Absolute room (`Room::quota` and `Room::free`) required for [`Self::unreserved`] to reach
-    /// `target` (`division::room_needed`).
-    pub(crate) fn room_needed(
-        &self,
-        quota: &Quota,
-        kept: u64,
-        process: u64,
-        target: u64,
-    ) -> Result<u64> {
-        let scope = self.rank_scope()?;
-        Ok(division::room_needed(
-            quota, scope, self.epoch, kept, process, target,
-        ))
-    }
-
-    /// Whether this rank's scope already holds a reservation for its epoch in `quota`.
-    pub(crate) fn replaces(&self, quota: &Quota) -> Result<bool> {
-        let scope = self.rank_scope()?;
-        Ok(division::reserved_by(quota, scope, self.epoch) > 0)
     }
 
     /// The scope of the rank whose connection this is, which keys what it retains.
@@ -360,13 +506,8 @@ impl StorageClient {
         request(&mut lock(&self.state).client).map_err(|error| storage_error(what, error))
     }
 
-    /// [`Self::call`], with the server's refusal of a request that would take a GPU's quota past
-    /// its limit (`ErrorKind::Quota`) kept apart as `Ok(Err(message))`, so the caller can have
-    /// room made and send the request again.
-    ///
-    /// # Errors
-    ///
-    /// Any other refusal or the connection's failure, stated with `what`.
+    /// Sends `request` on the Storage Server connection, returning `Ok(Err(message))` when the
+    /// server refuses for quota (`ErrorKind::Quota`) and `Err(_)` for transport or other errors.
     pub(crate) fn call_within_quota<T>(
         &self,
         what: &str,
@@ -387,9 +528,9 @@ impl StorageClient {
         lock(&self.state).gpu(device)
     }
 
-    /// Records keys retained at the Storage Server by callers using [`Self::call`] /
-    /// [`Self::call_within_quota`] (such as `WeightStore`), keeping the local retention set
-    /// complete so [`Self::release_keys`] avoids full-server `list()` round trips.
+    /// Records keys retained at the Storage Server by callers using [`Self::call`] (such as
+    /// `WeightStore`), keeping the local retention set complete so [`Self::release_keys`] avoids
+    /// full-server `list()` round trips.
     pub(crate) fn record_retained(&self, keys: impl IntoIterator<Item = Key>) {
         lock(&self.state).retained.extend(keys);
     }
@@ -622,21 +763,27 @@ impl StorageClient {
     /// States this epoch's quota of the GPU of `device`, `fraction` of the whole of it: every
     /// storage retained there from now on fits it or is refused, and the cache's segments are
     /// given back against it. What this rank holds already stays.
-    pub(crate) fn state_quota(&self, device: DeviceId, fraction: f64) -> Result<()> {
+    ///
+    /// Returns whether this rank's `(scope, epoch)` already held process reservations in `quota`
+    /// before this rank booked anything of its own (indicating a relaunch replacing a lost
+    /// process of the same scope and epoch).
+    pub(crate) fn state_quota(&self, device: DeviceId, fraction: f64) -> Result<bool> {
         let total = device.total_memory()?;
 
         let quota = self.reserve(device, total, quota_limit(total, fraction), Vec::new())?;
+        let replaces = self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| division::reserved_by(&quota, scope, self.epoch) > 0);
         // A fresh `(scope, epoch)` with zero existing quota reservations has no pre-existing
         // tensors at the Storage Server, so local retention tracking starts synchronized.
-        if let Some(scope) = &self.scope
-            && division::reserved_by(&quota, scope, self.epoch) == 0
-        {
+        if !replaces && self.scope.is_some() {
             let mut state = lock(&self.state);
             if state.retained.is_empty() {
                 state.retained_synced = true;
             }
         }
-        Ok(())
+        Ok(replaces)
     }
 
     /// The deployment's quota of the GPU of `device`, and what the host admits of new host
@@ -650,6 +797,43 @@ impl StorageClient {
             .map_err(|error| storage_error("reading the quota", error))?;
 
         Ok((self.of_deployment(gpu, usage.quotas), usage.host))
+    }
+
+    /// Returns the set of [`storage::Segment`]s on `gpu` currently held by more than one epoch
+    /// (`epochs.len() > 1`). Releasing a shared segment from one epoch frees 0 physical GPU bytes
+    /// in the Storage Server ledger.
+    pub(crate) fn shared_cache_segments(
+        &self,
+        gpu: [u8; 16],
+    ) -> std::collections::BTreeSet<Segment> {
+        let mut state = lock(&self.state);
+        let Ok(usage) = state.client.usage(vec![gpu]) else {
+            return std::collections::BTreeSet::new();
+        };
+        let quota = self.of_deployment(gpu, usage.quotas);
+        quota
+            .reservations
+            .into_iter()
+            .filter(|r| r.tag == StorageTag::CacheSegment && r.epochs.len() > 1)
+            .filter_map(|r| r.segment)
+            .collect()
+    }
+
+    /// Whether another epoch of this deployment currently holds any GPU reservation on `gpu`
+    /// (for example a starting successor epoch during an epoch switch). While another epoch is
+    /// still alive on `gpu`, `Event::LiftReclaim` defers regrowing reclaimed KV cache segments
+    /// back on the predecessor and detaching temporary switch host regions so the predecessor does
+    /// not immediately steal back space freed for the successor.
+    pub(crate) fn has_other_epoch(&self, gpu: [u8; 16]) -> bool {
+        let mut state = lock(&self.state);
+        let Ok(usage) = state.client.usage(vec![gpu]) else {
+            return false;
+        };
+        let quota = self.of_deployment(gpu, usage.quotas);
+        quota
+            .reservations
+            .iter()
+            .any(|r| r.epochs.iter().any(|&e| e != self.epoch))
     }
 
     /// The bytes the ledger counts on the GPU of `device`: every reservation of every quota of
@@ -720,8 +904,6 @@ impl StorageClient {
                 limit: None,
                 reservations: Vec::new(),
                 host_link_bytes_per_second: None,
-                transfer_context: 0,
-                transfer_staging: 0,
             })
     }
 
@@ -816,6 +998,12 @@ impl StorageClient {
                             undo_indices.len()
                         ))
                     })?;
+            }
+            // Release any storages allocated before the failure (`put-frees-named`) so a mid-batch
+            // quota refusal leaves zero orphaned allocations in the Storage Server ledger.
+            let unput = std::mem::take(&mut storages);
+            if !unput.is_empty() {
+                let _ = state.client.put(unput, Vec::new());
             }
             return Err(error);
         }
@@ -1005,8 +1193,7 @@ impl StorageClient {
     /// epoch update's target opens it as it starts beside its predecessor, whose GPUs hold the
     /// deployment's storage then, so the copies of the switch (the imports of what the
     /// predecessor's drain lends) find both epochs' contexts started. Each context counts in
-    /// every quota of its GPU while held, in the room each division of the GPU leaves for it
-    /// (`Quota::transfer_context`).
+    /// every quota of its GPU while held at its exact measured bytes.
     ///
     /// # Errors
     ///
@@ -1056,6 +1243,69 @@ impl StorageClient {
             .context("closing the deployment's transfer session")
     }
 
+    /// Duplicates the head's Storage Server socket descriptor so a lightweight watcher thread can
+    /// `poll(2)` for unsolicited server events (`Event::Reclaim`, `Event::LiftReclaim`) without
+    /// holding `self.state`.
+    pub(crate) fn dup_fd(&self) -> anyhow::Result<OwnedFd> {
+        let state = lock(&self.state);
+        rustix::io::dup(state.client.as_fd())
+            .context("duplicating the Storage Server head socket descriptor")
+    }
+
+    /// Pumps non-blocking inbound messages from the Storage Server connection and drains all
+    /// queued unsolicited events (`Event::Reclaim`, `Event::LiftReclaim`, etc.).
+    pub(crate) fn drain_events(&self) -> anyhow::Result<Vec<storage::protocol::Event>> {
+        let mut state = lock(&self.state);
+        state
+            .client
+            .pump()
+            .context("pumping unsolicited events from the Storage Server")?;
+        let mut events = Vec::new();
+        while let Some((event, _)) = state.client.next_event() {
+            events.push(event);
+        }
+        Ok(events)
+    }
+
+    /// Calibrated host-link transfer rate (`bytes/s`) reported by the Storage Server for `gpu`,
+    /// used to compute the physical lower bound of switch-time offload and load phases.
+    pub(crate) fn host_link_bytes_per_second(&self, gpu: [u8; 16]) -> Option<u64> {
+        let mut state = lock(&self.state);
+        let usage = state.client.usage(vec![gpu]).ok()?;
+        usage
+            .quotas
+            .into_iter()
+            .find(|quota| quota.gpu == gpu && quota.host_link_bytes_per_second.is_some())
+            .and_then(|quota| quota.host_link_bytes_per_second)
+    }
+
+    /// Attaches a temporary switch-time host region to this head's open buffer pool session
+    /// (Interface v19 `AttachHost`).
+    pub(crate) fn attach_host(&mut self, attach: HostAttachment) -> anyhow::Result<(u8, u32)> {
+        lock(&self.state)
+            .client
+            .attach_host(attach)
+            .context("attaching a temporary switch-time host region")
+    }
+
+    /// Detaches a temporary switch-time host region from this head's open buffer pool session
+    /// (Interface v19 `DetachHost`).
+    pub(crate) fn detach_host(&mut self, region: String) -> anyhow::Result<bool> {
+        lock(&self.state)
+            .client
+            .detach_host(region)
+            .context("detaching a temporary switch-time host region")
+    }
+
+    /// Reports reclaim progress or exhaustion for `gpu` on this head's Storage Server connection
+    /// (Protocol v51 `Reclaimed`).
+    pub(crate) fn reclaimed(&self, gpu: [u8; 16], exhausted: bool) -> anyhow::Result<()> {
+        lock(&self.state)
+            .client
+            .reclaimed(gpu, exhausted)
+            .context("reporting GPU reclaim status to the Storage Server")
+    }
+
     /// States that every rank that maps the device region `region` created the storages of
     /// `segments`, each `(segment, first, units)` of the region's memory space, in the order of
     /// their first units: they join the space's free ranges, from which a resize grows its
@@ -1102,14 +1352,61 @@ impl StorageClient {
                 })?;
 
             // The space's table holds the run from here on, in the order of the first units: it
-            // lies between the entries before its first unit and those after it.
+            // lies between the entries before its first unit and those after it. Strip any stale
+            // overlapping or identically named local entries first so the local view stays
+            // duplicate-free.
+            let run_end = end;
             self.change_table(region, |table| {
+                table.retain(|&(held, from, count)| {
+                    let overlaps = from < run_end && first < from.saturating_add(count);
+                    let same_seg = run.iter().any(|&(seg, _, _)| seg == held);
+                    !overlaps && !same_seg
+                });
                 let at = table.partition_point(|(_, from, _)| *from < first);
                 table.splice(at..at, run.iter().copied());
             });
             rest = after;
         }
         Ok(())
+    }
+
+    /// Reads the authoritative segment table currently held by the Storage Server buffer pool for
+    /// the memory space of device region `region` (Protocol v53 `Request::Segments`).
+    pub(crate) fn server_segments(&self, region: &str) -> anyhow::Result<Segments> {
+        lock(&self.state)
+            .client
+            .segments(region.to_owned())
+            .with_context(|| format!("reading the authoritative segment table of region {region}"))
+    }
+
+    /// Reads the authoritative arena reach, pinned running reach, and unheld cached keys strictly
+    /// past `bound_bytes` for device region `region` from the Storage Server buffer pool.
+    pub(crate) fn region_tail(
+        &self,
+        region: &str,
+        bound_bytes: u64,
+    ) -> anyhow::Result<(u64, u64, Vec<storage::Key>)> {
+        lock(&self.state)
+            .client
+            .tail(region.to_owned(), bound_bytes)
+            .with_context(|| format!("reading authoritative tail state of region {region}"))
+    }
+
+    /// Replaces the local cached segment table for the memory space of `region` with `entries`
+    /// without issuing a Storage Server RPC (used to sync the head's view to what its ranks map).
+    pub(crate) fn set_local_table(&mut self, region: &str, entries: Segments) {
+        self.change_table(region, |table| {
+            *table = entries.clone();
+        });
+    }
+
+    /// Removes `segment` from the local cached segment table of `region`'s memory space without
+    /// issuing a Storage Server withdrawal (used when the segment was already withdrawn by another
+    /// epoch or belongs to a process-local mutable arena below another epoch's tail).
+    pub(crate) fn remove_local_segment(&mut self, region: &str, segment: Segment) {
+        self.change_table(region, |table| {
+            table.retain(|(held, _, _)| *held != segment);
+        });
     }
 
     /// States that the ranks are about to release the storages of `segment` of the memory space
@@ -1407,6 +1704,25 @@ impl ExclusiveStorage for StorageClient {
     /// Takes the parts of a segmented storage as [`Self::exclusive`] takes whole storages,
     /// except that a missing part whose `create` is unset (a segment given back) is left
     /// unmapped.
+    fn pre_reclaim(&self, device: DeviceId, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut state = lock(&self.state);
+        let gpu = state.gpu(device)?;
+        if let Ok(usage) = state.client.usage(vec![gpu]) {
+            let quota = self.of_deployment(gpu, usage.quotas);
+            if let Some(limit) = quota.limit {
+                let free = limit.saturating_sub(quota.usage());
+                let deficit = bytes.saturating_sub(free);
+                if deficit > 0 {
+                    let _ = state.client.request_reclaim(gpu, deficit);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn segmented(&self, config: &SegmentedConfig<'_>) -> Result<(Arc<Storage>, Vec<bool>)> {
         let mut results = self.segmented_many(std::slice::from_ref(config))?;
         results
@@ -1536,12 +1852,10 @@ impl ExclusiveStorage for StorageClient {
 
         let import_ms = t_import.elapsed().as_millis() as u64;
 
-        // Phase 3: allocate, map, and publish all missing retained parts across all planes in one
-        // atomic `put`, allocate any missing process-local parts directly, then record mapped
-        // retained keys.
+        // Phase 3: allocate any missing process-local parts outside `self.state` (their private
+        // VMM reservations re-enter `StorageClient::reserve_item`), then lock `self.state` to
+        // allocate, map, and publish all missing retained parts in one atomic `put`.
         let t_create = std::time::Instant::now();
-        let mut state = lock(&self.state);
-        let state = &mut *state;
         let mut created_flags: Vec<Vec<bool>> = Vec::with_capacity(configs.len());
         let mut missing = Vec::new();
         for (plane_idx, ((config, item), (storage, mapped))) in
@@ -1550,7 +1864,15 @@ impl ExclusiveStorage for StorageClient {
             let mut flags = vec![false; item.keys.len()];
             for (part_idx, key) in item.keys.iter().enumerate() {
                 let part = &config.parts[part_idx];
-                if mapped[part_idx] || !part.create || part.kind == platform::SegmentKind::Guard {
+                // Never re-create a missing retained segment owned by an earlier epoch: if the
+                // predecessor just gave back tail segments of a shared `kv_ro` arena during
+                // `pre_reclaim` so this successor's local `MutableArena` fits, leave those tail
+                // slots unmapped (they will regrow under this epoch once the predecessor retires).
+                if mapped[part_idx]
+                    || !part.create
+                    || part.kind == platform::SegmentKind::Guard
+                    || (part.segment.epoch != self.epoch && key.is_some())
+                {
                     continue;
                 }
                 if let Some(key) = key {
@@ -1570,34 +1892,65 @@ impl ExclusiveStorage for StorageClient {
             .zip(&imported)
             .map(|(config, (storage, _))| (config, storage.as_ref()))
             .collect();
-        Self::create_and_publish_segments(state, &plane_refs, &missing)?;
-        let create_ms = t_create.elapsed().as_millis() as u64;
-        if total_found + missing_count >= 64 {
-            tracing::info!(
-                device = configs[0].device.0,
-                planes = configs.len(),
-                imported = total_found,
-                created = missing_count,
-                fetch_ms,
-                import_ms,
-                create_ms,
-                "mapped segmented storage planes"
-            );
-        }
-
-        let mut out = Vec::with_capacity(configs.len());
-        for ((item, (storage, _)), created) in fetched.into_iter().zip(imported).zip(created_flags)
-        {
-            for (index, key) in item.keys.iter().enumerate() {
-                if let Some(key) = key
-                    && storage.segment_mapped(index)?
-                {
-                    state.taken.insert(*key);
-                    state.retained.insert(*key);
+        let out = {
+            let mut state = lock(&self.state);
+            let state = &mut *state;
+            // When opening multiple new KV segments during an epoch switch, request one coalesced
+            // exact reclaim for the batch's total quota deficit before the per-segment loop so
+            // the predecessor offloads/unmaps in one pass instead of N separate 16 MiB rounds.
+            if missing.len() > 1 {
+                let mut by_gpu: BTreeMap<[u8; 16], u64> = BTreeMap::new();
+                for &(plane_idx, part_idx, _) in &missing {
+                    let gpu = state.gpu(configs[plane_idx].device)?;
+                    let bytes = configs[plane_idx].parts[part_idx].length as u64;
+                    let entry = by_gpu.entry(gpu).or_insert(0);
+                    *entry = entry.saturating_add(bytes);
+                }
+                let gpus: Vec<[u8; 16]> = by_gpu.keys().copied().collect();
+                if let Ok(usage) = state.client.usage(gpus) {
+                    for (gpu, batch_bytes) in by_gpu {
+                        let quota = self.of_deployment(gpu, usage.quotas.clone());
+                        if let Some(limit) = quota.limit {
+                            let free = limit.saturating_sub(quota.usage());
+                            let deficit = batch_bytes.saturating_sub(free);
+                            if deficit > 0 {
+                                let _ = state.client.request_reclaim(gpu, deficit);
+                            }
+                        }
+                    }
                 }
             }
-            out.push((storage, created));
-        }
+            Self::create_and_publish_segments(state, &plane_refs, &missing)?;
+            let create_ms = t_create.elapsed().as_millis() as u64;
+            if total_found + missing_count >= 64 {
+                tracing::info!(
+                    device = configs[0].device.0,
+                    planes = configs.len(),
+                    imported = total_found,
+                    created = missing_count,
+                    fetch_ms,
+                    import_ms,
+                    create_ms,
+                    "mapped segmented storage planes"
+                );
+            }
+
+            let mut out = Vec::with_capacity(configs.len());
+            for ((item, (storage, _)), created) in
+                fetched.into_iter().zip(imported).zip(created_flags)
+            {
+                for (index, key) in item.keys.iter().enumerate() {
+                    if let Some(key) = key
+                        && storage.segment_mapped(index)?
+                    {
+                        state.taken.insert(*key);
+                        state.retained.insert(*key);
+                    }
+                }
+                out.push((storage, created));
+            }
+            out
+        };
 
         Ok(out)
     }
@@ -1639,16 +1992,21 @@ impl ExclusiveStorage for StorageClient {
         if releases.is_empty() || segments.is_empty() {
             return Ok(());
         }
+        // Unmap segments before taking `self.state`: releasing private VMM segments re-enters
+        // `StorageClient::reserve_item` to decrement `Item::Private`.
+        let mut unmapping = std::time::Duration::ZERO;
+        for &(_, storage) in releases {
+            let unmapped = std::time::Instant::now();
+            storage.release_segments(segments)?;
+            unmapping += unmapped.elapsed();
+        }
+
         let began = std::time::Instant::now();
         let mut state = lock(&self.state);
         let locked = began.elapsed();
         let mut given = BTreeSet::new();
-        let mut unmapping = std::time::Duration::ZERO;
-        for &(config, storage) in releases {
+        for &(config, _) in releases {
             let gpu = state.gpu(config.device)?;
-            let unmapped = std::time::Instant::now();
-            storage.release_segments(segments)?;
-            unmapping += unmapped.elapsed();
             for &index in segments {
                 let part = &config.parts[index];
                 if !part.is_retained() {
@@ -1697,34 +2055,176 @@ impl ExclusiveStorage for StorageClient {
         if restores.is_empty() || segments.is_empty() {
             return Ok(());
         }
-        let mut state = lock(&self.state);
-        let mut requests = Vec::with_capacity(restores.len() * segments.len());
-        let mut keys = Vec::with_capacity(restores.len() * segments.len());
-        for (plane_idx, &(config, storage)) in restores.iter().enumerate() {
-            let gpu = state.gpu(config.device)?;
-            for &part_idx in segments {
-                let part = &config.parts[part_idx];
-                if part.kind == platform::SegmentKind::Guard {
-                    continue;
-                }
-                if !part.is_retained() {
+        // Allocate non-retained process-local segments outside `self.state` because their private
+        // VMM reservations re-enter `StorageClient::reserve_item`.
+        let mut created_local: Vec<(&Storage, Vec<usize>)> = Vec::new();
+        let local_result: Result<()> = (|| {
+            for &(config, storage) in restores {
+                let mut local_parts = Vec::new();
+                for &part_idx in segments {
+                    let part = &config.parts[part_idx];
+                    if part.kind == platform::SegmentKind::Guard || part.is_retained() {
+                        continue;
+                    }
                     if config.dual {
                         storage.create_segment_local(part_idx)?;
                     } else {
                         storage.create_segment(part_idx)?;
                     }
-                    continue;
+                    local_parts.push(part_idx);
+                }
+                if !local_parts.is_empty() {
+                    created_local.push((storage, local_parts));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = local_result {
+            for (storage, parts) in created_local {
+                let _ = storage.release_segments(&parts);
+            }
+            return Err(error);
+        }
+
+        let retained_result: Result<()> = {
+            let mut state = lock(&self.state);
+            let mut requests = Vec::with_capacity(restores.len() * segments.len());
+            let mut keys = Vec::with_capacity(restores.len() * segments.len());
+            for (plane_idx, &(config, _)) in restores.iter().enumerate() {
+                let gpu = state.gpu(config.device)?;
+                for &part_idx in segments {
+                    let part = &config.parts[part_idx];
+                    if part.kind == platform::SegmentKind::Guard || !part.is_retained() {
+                        continue;
+                    }
+                    let key = self.part_key(config.name, part, &gpu)?;
+                    requests.push((plane_idx, part_idx, key));
+                    keys.push(key);
+                }
+            }
+            Self::create_and_publish_segments(&mut state, restores, &requests)?;
+
+            state.taken.extend(keys.iter().copied());
+            state.retained.extend(keys);
+            Ok(())
+        };
+        if let Err(error) = retained_result {
+            for (storage, parts) in created_local {
+                let _ = storage.release_segments(&parts);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Zero-copy maps existing retained segment parts `segments` from the Storage Server in
+    /// `Mode::Standby` without allocating new physical memory or zeroing their contents. Maps
+    /// only the contiguous leading prefix of `segments` still held by the server and releases
+    /// any non-contiguous tail keys immediately so the arena's mapped extent stays gap-free.
+    fn import_existing_segments(
+        &self,
+        config: &SegmentedConfig<'_>,
+        storage: &Storage,
+        segments: &[usize],
+    ) -> Result<usize> {
+        if segments.is_empty() {
+            return Ok(0);
+        }
+        let mut wanted_keys: Vec<(usize, Key)> = Vec::with_capacity(segments.len());
+        let found: BTreeMap<Key, OwnedFd> = {
+            let mut state = lock(&self.state);
+            let gpu = state.gpu(config.device)?;
+            let mut keys = Vec::with_capacity(segments.len());
+            let mut by_key = BTreeMap::new();
+            for &part_idx in segments {
+                let Some(part) = config.parts.get(part_idx) else {
+                    return Err(Error::Invalid(format!(
+                        "{} has no part {part_idx}",
+                        config.name
+                    )));
+                };
+                if part.kind == platform::SegmentKind::Guard || !part.is_retained() {
+                    break;
                 }
                 let key = self.part_key(config.name, part, &gpu)?;
-                requests.push((plane_idx, part_idx, key));
+                wanted_keys.push((part_idx, key));
                 keys.push(key);
+                by_key.insert(key, part_idx);
+            }
+            if keys.is_empty() {
+                return Ok(0);
+            }
+            let (got, descriptors) = state
+                .client
+                .get(keys, Mode::Standby, Vec::new())
+                .map_err(|error| storage_error("importing shared cache segments", error))?;
+            let mut storages: Vec<Option<(StorageRecord, OwnedFd)>> = got
+                .storages
+                .into_iter()
+                .zip(descriptors)
+                .map(Some)
+                .collect();
+            let mut found = BTreeMap::new();
+            for tensor in &got.tensors {
+                let (record, descriptor) = storages
+                    .get_mut(tensor.storage as usize)
+                    .and_then(Option::take)
+                    .ok_or_else(|| Error::Interface("a retained segment was named twice".into()))?;
+                let Some(&part_idx) = by_key.get(&tensor.key) else {
+                    return Err(Error::Interface("an unasked segment was found".into()));
+                };
+                let part_len = config.parts[part_idx].length as u64;
+                if tensor.offset != 0 || record.bytes != part_len {
+                    return Err(Error::Interface(
+                        "a retained segment does not match its storage".into(),
+                    ));
+                }
+                found.insert(tensor.key, descriptor);
+            }
+            found
+        };
+
+        // Keep only the contiguous leading prefix so mapped segments never contain a gap.
+        let mut found = found;
+        let mut imports: Vec<(usize, OwnedFd)> = Vec::new();
+        let mut kept_keys: Vec<Key> = Vec::new();
+        let mut skipped_keys: BTreeSet<Key> = BTreeSet::new();
+        let mut hit_gap = false;
+        for &(part_idx, key) in &wanted_keys {
+            if let Some(fd) = found.remove(&key) {
+                if hit_gap {
+                    skipped_keys.insert(key);
+                } else {
+                    imports.push((part_idx, fd));
+                    kept_keys.push(key);
+                }
+            } else {
+                hit_gap = true;
             }
         }
-        Self::create_and_publish_segments(&mut state, restores, &requests)?;
-
-        state.taken.extend(keys.iter().copied());
-        state.retained.extend(keys);
-        Ok(())
+        let mapped_count = imports.len();
+        if mapped_count > 0 {
+            let refs: Vec<(usize, &OwnedFd)> = imports.iter().map(|(idx, fd)| (*idx, fd)).collect();
+            if let Err(error) = storage.import_segments(&refs) {
+                let drop_keys: BTreeSet<Key> = kept_keys.into_iter().chain(skipped_keys).collect();
+                let mut state = lock(&self.state);
+                let _ = self.release_keys(&mut state, &drop_keys, "undoing failed shared import");
+                return Err(error);
+            }
+        }
+        {
+            let mut state = lock(&self.state);
+            state.taken.extend(kept_keys.iter().copied());
+            state.retained.extend(kept_keys);
+            if !skipped_keys.is_empty() {
+                let _ = self.release_keys(
+                    &mut state,
+                    &skipped_keys,
+                    "releasing non-contiguous shared segments",
+                );
+            }
+        }
+        Ok(mapped_count)
     }
 }
 

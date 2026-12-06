@@ -28,19 +28,13 @@ impl EngineClient {
             EngineOp::LoadAdapter { slot, path } => self.load_adapter(slot, path).await,
             EngineOp::UnloadAdapter { slot } => self.unload_adapter(slot).await,
             EngineOp::Tune(tuning) => self.tune(&tuning).await,
-            EngineOp::MeasureRoom { recapture, graphs } => {
-                self.measure_room(recapture, graphs.as_ref()).await
-            }
             EngineOp::ReadSpans { since } => self.read_spans(since).await,
             EngineOp::ReadTargetLost => self.read_target_lost().await,
             EngineOp::HoldShadow { held } => self.hold_shadow(held).await,
             EngineOp::ResizeCache(change) => self.resize_cache(change).await,
-            EngineOp::ReserveStorage(devices) => self.reserve_storage(devices).await,
-            EngineOp::LowerFractions {
-                deployment,
-                groups,
-                lent,
-            } => self.lower_fractions(deployment, groups, lent).await,
+            EngineOp::LowerFractions { deployment, groups } => {
+                self.lower_fractions(deployment, groups).await
+            }
             EngineOp::HandleBytes {
                 connection,
                 input,
@@ -199,7 +193,10 @@ impl EngineClient {
         media: Option<wire::JobMedia>,
         failure: Option<wire::JobFailure>,
     ) -> Result<EngineReply, String> {
-        if self.interface().is_some_and(|version| version < proto::JOBS) {
+        if self
+            .interface()
+            .is_some_and(|version| version < proto::JOBS)
+        {
             return Err("the engine's interface formats no job records".to_owned());
         }
         match self
@@ -430,27 +427,6 @@ impl EngineClient {
         }
     }
 
-    async fn measure_room(
-        &self,
-        recapture: bool,
-        graphs: Option<&proto::config::GraphOptions>,
-    ) -> Result<EngineReply, String> {
-        let graphs = graphs.map(wire::GraphOptions::from);
-        match self
-            .ask(move |id| {
-                wire::engine_command::Kind::MeasureRoom(wire::MeasureRoom {
-                    id,
-                    recapture,
-                    graphs,
-                })
-            })
-            .await?
-        {
-            Some(wire::operated::Reports::Rooms(rooms)) => Ok(EngineReply::Rooms(rooms.devices)),
-            other => Err(unexpected("measure_room", other)),
-        }
-    }
-
     /// What the engine's controllers state of a target lost once an epoch update's switch began:
     /// `Rollback` from an engine of a version before `TARGET_LOST`, which is not asked.
     async fn read_target_lost(&self) -> Result<EngineReply, String> {
@@ -546,63 +522,21 @@ impl EngineClient {
         .map(|_| EngineReply::Empty)
     }
 
-    /// Has the engine give back the tail of its KV cache until the quota of each GPU of
-    /// `devices` holds the bytes stated for it.
-    async fn reserve_storage(
-        &self,
-        devices: std::collections::BTreeMap<storage::manifest::Gpu, u64>,
-    ) -> Result<EngineReply, String> {
-        let device_bytes = devices
-            .into_iter()
-            .map(|(gpu, bytes)| wire::DeviceBytes {
-                gpu: gpu.to_vec(),
-                bytes,
-            })
-            .collect();
-        self.ask(|id| {
-            wire::engine_command::Kind::ResizeCache(wire::ResizeCache {
-                id,
-                change: wire::CacheChange::MakeRoom as i32,
-                device_bytes,
-                ..wire::ResizeCache::default()
-            })
-        })
-        .await
-        .map(|_| EngineReply::Empty)
-    }
-
-    /// States the engine's shares of its GPUs (`deployment`, each group's in `groups`) and the
-    /// fraction an epoch update lends its quota beside them (`lent`). The command states each
-    /// limit whole, the share with the lend added, and the lend apart (`ResizeCache::lent`): an
-    /// engine that knows the lend keeps its KV cache to the limit less the lend, and one that
-    /// knows none reads the limits as its shares, so the command needs no version of the engine
-    /// interface. The lend is at most what fits beside the largest share in the whole GPU, so
-    /// every share is its limit less the lend exactly.
+    /// States the engine's shares of its GPUs (`deployment`, each group's in `groups`).
     async fn lower_fractions(
         &self,
         deployment: f64,
         groups: std::collections::BTreeMap<String, f64>,
-        lent: f64,
     ) -> Result<EngineReply, String> {
-        let largest = groups.values().copied().fold(deployment, f64::max);
-        let lent = lent.min(1.0 - largest).max(0.0);
-        let groups: Vec<(String, f64)> = groups
-            .into_iter()
-            .map(|(group, share)| (group, share + lent))
-            .collect();
-        let deployment = deployment + lent;
         self.ask(move |id| {
             wire::engine_command::Kind::ResizeCache(wire::ResizeCache {
                 id,
                 change: wire::CacheChange::Fraction as i32,
                 deployment_fraction: deployment,
                 group_fractions: groups.into_iter().collect(),
-                lent,
-                ..wire::ResizeCache::default()
             })
         })
         .await
         .map(|_| EngineReply::Empty)
     }
-
 }

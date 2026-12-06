@@ -142,7 +142,6 @@ impl Replica {
                 .operate(EngineOp::LowerFractions {
                     deployment,
                     groups: groups.clone(),
-                    lent: 0.0,
                 })
                 .await
                 .map_err(|error| {
@@ -378,14 +377,33 @@ impl Replicas {
         let config = *config;
         let recorder = first.recorder();
         let deployment: Vec<Arc<Replica>> = self.list();
-        // The update ends with the serving engines serving on: each states its share without the
-        // lend again, but a replica `kept` on the target epoch, whose engine is a target that keeps
-        // its own shares, and each starts the shadow sandbox the update held ended.
+        // The update ends without committing: expire any pending Storage Server requests of the
+        // abandoned/rolled-back target epoch (lifting reclaim pressure on serving epochs),
+        // restore any temporarily raised GPU fractions on serving replicas that remain on the
+        // previous epoch, and release held shadow sandboxes.
         let restore_serving = |kept: Vec<Arc<Replica>>| {
+            let control = Arc::clone(&control);
             let deployment = deployment.clone();
             let raised = raised_fractions.clone();
             let held = held_shadows.clone();
             async move {
+                let expired = tokio::task::spawn_blocking(move || {
+                    control.node_op(NodeOp::ExpirePending { epoch })
+                })
+                .await;
+                match expired {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => warn!(
+                        epoch,
+                        error = format!("{error:#}"),
+                        "expiring pending Storage Server requests for ended target epoch failed"
+                    ),
+                    Err(error) => warn!(
+                        epoch,
+                        %error,
+                        "task expiring pending Storage Server requests failed"
+                    ),
+                }
                 futures::future::join_all(held.iter().map(|engine| release_shadow(engine))).await;
                 for (index, prev_dep, prev_groups) in raised {
                     let Some(replica) = deployment.get(index) else {
@@ -399,7 +417,6 @@ impl Replicas {
                             .operate(EngineOp::LowerFractions {
                                 deployment: prev_dep,
                                 groups: prev_groups,
-                                lent: 0.0,
                             })
                             .await;
                     }
@@ -449,6 +466,7 @@ impl Replicas {
                     proto::admin::FailureKind::PrepareFailed,
                     reason,
                 ));
+                restore_serving(Vec::new()).await;
                 return;
             }
         };

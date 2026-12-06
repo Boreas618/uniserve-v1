@@ -54,7 +54,7 @@ use crate::memory::pool::View;
 use crate::modules::kernels::StageCache;
 use crate::runner::model::Sampling;
 use host::{Files, Overwritten, Replaced, ShapeHost, TensorHost};
-pub(crate) use host::{OPEN_PRODUCER, element, package_element};
+pub(crate) use host::{element, package_element};
 use shapes::{
     COMPUTE_LOGITS, FORWARD, MODEL, NO_REQUESTS, NO_WORKSPACE, OPEN, ProbedShapes, lend_checkpoint,
     refused,
@@ -230,10 +230,7 @@ impl Next {
 
     /// What the request `waiting` states computes next: the function and the tokens that wait
     /// for it; `None` when the model ends the request.
-    pub(crate) fn next(
-        &mut self,
-        waiting: Waiting,
-    ) -> nn::Result<Option<hlse::model::Forward>> {
+    pub(crate) fn next(&mut self, waiting: Waiting) -> nn::Result<Option<hlse::model::Forward>> {
         lock(&self.host).begin_next(waiting);
         let raw = self
             .registry
@@ -390,12 +387,14 @@ pub(crate) fn open_checkpoint(
     let resolve = |cache: &StageCache<CheckpointCacheKey, nn::Checkpoint>,
                    key: CheckpointCacheKey,
                    own_error: &mut Option<nn::Error>| {
-        cache.resolve_one(key, || match open_checkpoint_uncached(root, base, drafter) {
-            Ok(checkpoint) => Ok(checkpoint),
-            Err(error) => {
-                let message = error.to_string();
-                *own_error = Some(error);
-                Err(anyhow::anyhow!("{message}"))
+        cache.resolve_one(key, || {
+            match open_checkpoint_uncached(root, base, drafter) {
+                Ok(checkpoint) => Ok(checkpoint),
+                Err(error) => {
+                    let message = error.to_string();
+                    *own_error = Some(error);
+                    Err(anyhow::anyhow!("{message}"))
+                }
             }
         })
     };

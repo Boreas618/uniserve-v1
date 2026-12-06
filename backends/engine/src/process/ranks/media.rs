@@ -26,11 +26,11 @@ use anyhow::{Context as _, Result, bail};
 use hlse::request::Media;
 
 use super::model::ModelRunner;
+pub(crate) use crate::batch::Placement;
 use crate::batch::StepMode;
 use crate::package::processor::{Modules, Processors};
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::step::StepConfig;
-pub(crate) use crate::batch::Placement;
 
 /// Every function of the blocks `declared`, in the order they declare them, and how the ranks
 /// of the group whose statement is `stated` compute each: every rank of a model-parallel block,

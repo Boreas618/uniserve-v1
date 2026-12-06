@@ -101,8 +101,7 @@ fn two_host_launches(
         hosts: vec!["host-0".to_owned()],
         ..Default::default()
     };
-    let mut config =
-        crate::config::engine_config(&options).expect("the configuration resolves");
+    let mut config = crate::config::engine_config(&options).expect("the configuration resolves");
     config.parallel.worker_groups = groups;
     let args = EngineArgs::new(config);
     let interfaces = Interfaces {
@@ -252,7 +251,6 @@ fn a_targets_launch_states_its_generation_and_whether_it_parks() {
 
     args.predecessor = Some(wire::Predecessor {
         epoch: 3,
-        lent: 0.0,
         ..Default::default()
     });
     let parked = control.target_world(&args, &[10]).unwrap();

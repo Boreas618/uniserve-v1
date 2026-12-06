@@ -129,7 +129,7 @@ impl Scheduler {
         let mut held_keys = HashSet::new();
         for &(key, class, tokens, _, held, hosts) in keys {
             let loadable = hosts & bit != 0
-                && self.hosted.contains(&class)
+                && (self.hosted.contains(&class) || self.switch_hosted.contains(&class))
                 && usize::from(tokens) >= self.block_size;
             if let (true, Some(context)) =
                 (loadable, self.contexts.iter().position(|of| *of == class))
@@ -181,6 +181,7 @@ impl Scheduler {
         let Completion::Listing { keys } = completion else {
             return;
         };
+        let mut all_held: HashSet<Key> = HashSet::new();
         for group in 0..self.groups.len() {
             let bit = u32::try_from(group)
                 .ok()
@@ -191,7 +192,26 @@ impl Scheduler {
                 .filter(|(.., held, _)| held & bit != 0)
                 .map(|(key, ..)| *key)
                 .collect();
+            all_held.extend(held.iter().copied());
             self.forget_unlisted(group, &held);
+        }
+        // Any key no longer held on any device group (for example, already evicted by a bound's
+        // `Request::Resize`) cannot be evicted again; drop stale retries so `self.aside` /
+        // `self.kept` never spin forever logging `kept` blocks.
+        let stale: HashSet<Key> = self
+            .pending_evicts
+            .iter()
+            .chain(self.kept.iter())
+            .chain(self.aside.iter())
+            .chain(self.asked_idle.iter())
+            .copied()
+            .filter(|key| !all_held.contains(key) && !self.committing(key))
+            .collect();
+        if !stale.is_empty() {
+            self.pending_evicts.retain(|key| !stale.contains(key));
+            self.kept.retain(|key| !stale.contains(key));
+            self.aside.retain(|key| !stale.contains(key));
+            self.asked_idle.retain(|key| !stale.contains(key));
         }
         self.perform();
     }
@@ -318,6 +338,11 @@ impl Scheduler {
             let Some(&class) = self.contexts.get(*context) else {
                 continue;
             };
+            // Never ask the buffer pool to load from a class whose temporary host tier was
+            // already detached.
+            if !self.hosted.contains(&class) && !self.switch_hosted.contains(&class) {
+                continue;
+            }
             let at = self.position(class, *index);
             let key = Key(digest.0);
             self.pair.submit(runtime::Request::Load {
@@ -340,6 +365,7 @@ impl Scheduler {
             short: Vec::new(),
             yielding: false,
             unfilled: Vec::new(),
+            started: Instant::now(),
         });
     }
 
@@ -597,9 +623,11 @@ impl Scheduler {
     fn migrate_away(&mut self, id: RequestId, message: String) {
         tracing::warn!(request = id.0, %message, "a request's copy failed: it migrates");
         if let Some(entry) = self.cache.get_mut(&id) {
-            entry.terminal.get_or_insert(super::super::types::migratable(
-                proto::request::MigrationCause::Transfer,
-            ));
+            entry
+                .terminal
+                .get_or_insert(super::super::types::migratable(
+                    proto::request::MigrationCause::Transfer,
+                ));
         }
         self.take(Input::Cancelled { request: id.0 });
     }
@@ -731,6 +759,10 @@ impl Scheduler {
     /// is responded to.
     pub(super) fn stored(&mut self, ended: impl IntoIterator<Item = (Key, StoreEnd)>) {
         for (key, end) in ended {
+            let block_bytes = self
+                .store_key_bytes
+                .get(&key)
+                .map_or(0, |&(_, bytes)| bytes);
             if let Some((group, bytes)) = self.store_key_bytes.remove(&key)
                 && let Some(in_flight) = self.store_bytes_in_flight.get_mut(&group)
             {
@@ -741,6 +773,12 @@ impl Scheduler {
             }
             let Some(store) = self.storing.remove(&key) else {
                 continue;
+            };
+            let class = self.blocks.class_of(store.block()).unwrap_or(0);
+            let measured_bytes = if block_bytes > 0 {
+                block_bytes
+            } else {
+                self.class_block_bytes(class)
             };
             match end {
                 StoreEnd::Held => self.take(store.stored()),
@@ -755,6 +793,18 @@ impl Scheduler {
             {
                 *demoted += 1;
             }
+            if let Some(demote) = self.demoting_unheld.as_mut()
+                && demote.pending.remove(&key)
+                && end == StoreEnd::Held
+            {
+                demote.blocks += 1;
+                demote.bytes = demote.bytes.saturating_add(measured_bytes);
+                let idx = usize::from(class);
+                if demote.by_class.len() <= idx {
+                    demote.by_class.resize(idx + 1, 0);
+                }
+                demote.by_class[idx] = demote.by_class[idx].saturating_add(1);
+            }
             self.bounds_stored(&key, end == StoreEnd::Failed);
         }
         // The reclaimed blocks whose stores ended give their device pages back now.
@@ -766,7 +816,7 @@ impl Scheduler {
                     .partition(|key| storing.contains_key(key));
             self.behind_stores = waiting;
             if !ended.is_empty() {
-                self.pair.submit_evicts(ended);
+                self.submit_evicts(ended);
             }
         }
         self.perform();
@@ -775,7 +825,7 @@ impl Scheduler {
         self.respond_to_drain();
     }
 
-    /// Replies to the `Demote` under way once every store it issued ended.
+    /// Replies to the `Demote` or `DemoteUnheld` under way once every store it issued ended.
     pub(in crate::scheduler) fn reply_to_demote(&mut self) {
         if self
             .demoting
@@ -784,6 +834,18 @@ impl Scheduler {
             && let Some((reply, _, demoted)) = self.demoting.take()
         {
             let _ = reply.send(demoted);
+        }
+        if self
+            .demoting_unheld
+            .as_ref()
+            .is_some_and(|demote| demote.pending.is_empty())
+            && let Some(demote) = self.demoting_unheld.take()
+        {
+            let _ = demote.reply.send(super::super::types::DemotedUnheld {
+                blocks: demote.blocks,
+                bytes: demote.bytes,
+                by_class: demote.by_class,
+            });
         }
     }
 
@@ -870,7 +932,7 @@ impl Scheduler {
     }
 
     /// Total device bytes of one block of context class `class`.
-    fn class_block_bytes(&self, class: u8) -> u64 {
+    pub(super) fn class_block_bytes(&self, class: u8) -> u64 {
         self.layout_classes
             .get(usize::from(class))
             .map_or(0, |class| {

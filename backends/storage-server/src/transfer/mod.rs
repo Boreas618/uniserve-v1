@@ -268,7 +268,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         ),
         network,
         finished,
-        reservations,
+        reservations: Some(reservations),
         responses: HashMap::new(),
         exposing: HashMap::new(),
         exposures: HashMap::new(),
@@ -277,6 +277,19 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         leases: Leases::default(),
         replies: Vec::new(),
     };
+    let granularities: Vec<([u8; 16], u64)> = server
+        .gpus
+        .iter()
+        .map(|gpu| {
+            let desc = platform::HandleType::Descriptor
+                .granularity(gpu.device)
+                .unwrap_or(1);
+            let fab = platform::HandleType::Fabric
+                .granularity(gpu.device)
+                .unwrap_or(desc);
+            (gpu.uuid, desc.max(fab) as u64)
+        })
+        .collect();
     let measured = Request::Measured {
         links: calibration.bandwidths(),
         ends: calibration.ends.clone(),
@@ -285,6 +298,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         platform: calibration.platform.clone(),
         pools: calibration.pools.clone(),
         rows: calibration.rows.clone(),
+        granularities,
     };
     server.send(&mut client, &measured)?;
     tracing::info!("the Transfer Server serves");
@@ -320,7 +334,11 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
                 server.send_with(&mut client, &report, &descriptors)?;
             }
         }
-        while let Ok(reservation) = server.reservations.try_recv() {
+        while let Some(reservation) = server
+            .reservations
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
             server.reserve(&mut client, reservation)?;
         }
         // A copy thread reports a link from another host when it starts, before
@@ -338,6 +356,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
                 platform: None,
                 pools: Vec::new(),
                 rows: Vec::new(),
+                granularities: Vec::new(),
             };
             server.send(&mut client, &measured)?;
         }
@@ -646,11 +665,15 @@ type TaskHolds = HashMap<DeviceId, Hold>;
 
 /// The Transfer Server's state on its main thread.
 struct TransferServer {
+    /// Dropped first (and explicitly closed at the start of `TransferServer::drop`) so any
+    /// background thread waiting on a reservation or measurement window RPC unblocks immediately
+    /// with `SendError`/`RecvError` before `threads`, `helpers`, and `contexts` join.
+    reservations: Option<mpsc::Receiver<Reservation>>,
+    /// Reservations placed whose respond to a thread waits for, by request.
+    responses: HashMap<u64, mpsc::SyncSender<Result<(), String>>>,
     gpus: Gpus,
     /// The host's calibration, which ranks the GPUs that may run a copy.
     calibration: Arc<Calibration>,
-    /// The GPUs' contexts, held while work needs them.
-    contexts: Arc<Contexts>,
     /// The allocations the server gave, until it takes them back.
     allocations: HashMap<Allocation, Arc<Mapping>>,
     /// The creating handles of the device storage this process created with
@@ -671,11 +694,6 @@ struct TransferServer {
     allocators: Allocators,
     /// What the helpers finished.
     finished: mpsc::Receiver<Done>,
-    /// The reservations of GPU contexts the main thread places in the server's
-    /// quotas.
-    reservations: mpsc::Receiver<Reservation>,
-    /// Reservations placed whose respond to a thread waits for, by request.
-    responses: HashMap<u64, mpsc::SyncSender<Result<(), String>>>,
     /// The tasks whose sources other hosts are exposing, with an atomic flag flipped on
     /// cancellation so helpers queued behind `Host` bail immediately without issuing remote RPCs.
     exposing: HashMap<u64, Arc<AtomicBool>>,
@@ -692,18 +710,26 @@ struct TransferServer {
     leases: Leases,
     /// Requests sent and not responded yet.
     replies: Vec<u64>,
+    /// The GPUs' contexts, held while work needs them; dropped last after every `Hold` and copy
+    /// thread has exited and `reservations`/`responses` have closed.
+    contexts: Arc<Contexts>,
 }
 
 impl Drop for TransferServer {
     fn drop(&mut self) {
+        // Mark contexts stopping FIRST so the idle reaper and any `Hold` dropped during teardown
+        // skip `WindowBegin`/`WindowEnd` RPCs immediately.
+        self.contexts.begin_shutdown();
+        // Close the reservation receiver and pending response senders BEFORE joining threads so
+        // any copy, helper, or context-starter thread blocked in `Slot::retain` / `Slot::release`
+        // / `Hold::reserve_staging` unblocks immediately instead of deadlocking.
+        self.reservations.take();
+        self.responses.clear();
         // Cancel any in-progress remote exposures and wake waiting helpers immediately.
         for cancelled in self.exposing.values() {
             cancelled.store(true, Ordering::Release);
         }
         self.network.notify_cancel();
-        // Drop pending reservation response channels before joining threads so any copy or helper
-        // thread blocked in `Slot::retain` sees the disconnect immediately instead of deadlocking.
-        self.responses.clear();
         self.threads.shutdown();
         self.allocators.shutdown();
         self.helpers.join_all();

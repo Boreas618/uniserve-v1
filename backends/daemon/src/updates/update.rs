@@ -501,17 +501,6 @@ fn report_to_core(report: &Report) -> Option<core::EngineReport> {
         Some(report::Kind::Shrunk(s)) => Some(core::EngineReport::Shrunk {
             host: s.host.clone(),
         }),
-        Some(report::Kind::RoomWanted(w)) => {
-            let devices = w
-                .devices
-                .iter()
-                .filter_map(|device| {
-                    let gpu: [u8; 16] = device.gpu.as_slice().try_into().ok()?;
-                    Some((gpu, device.bytes))
-                })
-                .collect();
-            Some(core::EngineReport::RoomWanted { id: w.id, devices })
-        }
         _ => Failure::of_report(report).map(|f| core::EngineReport::Fault(failure_to_core(f))),
     }
 }
@@ -551,9 +540,6 @@ pub(crate) fn command_from_core(
             lend,
         }),
         core::EngineCommand::Grow { .. } => command::Kind::Grow(process::Grow {}),
-        core::EngineCommand::Room { id, refused } => {
-            command::Kind::Room(process::Room { id, refused })
-        }
     };
     process::Command { kind: Some(kind) }
 }
@@ -1004,9 +990,6 @@ fn engine_command_json(launch: u64, command: &core::EngineCommand) -> Value {
             "complete": complete,
         }),
         core::EngineCommand::Grow { update } => json!({"k": "grow", "to": launch, "n": update}),
-        core::EngineCommand::Room { id, refused } => json!({
-            "k": "room", "to": launch, "id": id, "refused": !refused.is_empty(),
-        }),
     }
 }
 
@@ -1052,10 +1035,6 @@ pub(crate) fn output_json(output: &core::Output) -> Option<Value> {
             "k": "revoke", "ticket": revoke.ticket(), "launch": revoke.launch(),
             "epoch": revoke.epoch(),
         }),
-        core::Output::AskRoom(room) => json!({
-            "k": "ask_room", "ticket": room.ticket(), "update": room.update(), "host": room.host(),
-            "launch": room.launch(), "id": room.id(),
-        }),
         core::Output::Program(program) => json!({
             "k": "program", "ticket": program.ticket(), "launch": program.launch(),
             "build": program.builds(), "restore": program.restores(),
@@ -1098,12 +1077,6 @@ pub(crate) fn done_json(input: &core::Input) -> Value {
         }
         core::Effect::Relaunch { launch } => json!({"k": "relaunch", "launch": launch}),
         core::Effect::Revoke { launch } => json!({"k": "revoke", "launch": launch}),
-        core::Effect::Room {
-            update,
-            host,
-            launch,
-            id,
-        } => json!({"k": "room", "update": update, "host": host, "launch": launch, "id": id}),
         core::Effect::Program { launch, restore } => {
             json!({"k": "program", "launch": launch, "restore": restore})
         }

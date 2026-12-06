@@ -128,6 +128,8 @@ fn an_epoch_of_the_same_layout_resizes_the_shared_region_to_its_own_capacity() {
     assert_eq!(node.units_seen(READER), half);
 
     // The rollback: the node serves again, at its own size, and the target goes.
+    // Both `node` and `target` map all `whole` segments (neither withdrew segments), so `node`
+    // restores `whole` immediately without exposing any unmapped segment to `target`.
     promote(&node.schedulers, Some(&node.head), &node.binding, false).unwrap();
     assert_eq!(node.units_seen(READER), whole);
     drop(target);
@@ -146,11 +148,13 @@ fn an_epoch_of_the_same_layout_resizes_the_shared_region_to_its_own_capacity() {
     assert_eq!(node.units_seen(READER), whole);
 }
 
-/// A target of the same layout promoted over a tail its own ranks created grows the shared region
-/// into it; the rollback's promotion of the engine it succeeded, whose ranks never mapped that
-/// tail, shrinks the region back to the engine's own segments. The target's segment then lies
-/// outside every region, so it can leave the space once the target is gone, and the engine
-/// grants its own segment at the same units, as its next grow does.
+/// A target of the same layout that maps extra segments past a still-open predecessor's shrunk
+/// region must NOT grow the shared region into those extra segments while the predecessor's
+/// session is still open (otherwise the predecessor's in-flight allocations land in unmapped VAs
+/// and fault with `CUDA_ERROR_ILLEGAL_ADDRESS`). On rollback the predecessor keeps its own
+/// segments and the target's segment can be withdrawn once the target exits; on commit, once the
+/// predecessor closes its session, `grow_regions` expands the target cleanly into its extra
+/// segment.
 #[test]
 fn a_rollback_promotion_shrinks_the_region_off_the_targets_own_segments() {
     let node = Node::start();
@@ -163,7 +167,8 @@ fn a_rollback_promotion_shrinks_the_region_off_the_targets_own_segments() {
     release(&node.head, &node.binding, kv, 31).unwrap();
 
     // The target maps segments 0 and 1, and its ranks create segment 2 under the target's name,
-    // which its head grants; its promotion grows the region into it.
+    // which its head grants; while `node` is still open, `promote` caps at `node`'s live active
+    // units (`31`) so `node` never receives allocations inside `[31..47)`.
     let target = node.successor(2, KV_UNITS);
     let created = storage::Segment {
         epoch: 2,
@@ -179,7 +184,7 @@ fn a_rollback_promotion_shrinks_the_region_off_the_targets_own_segments() {
         false,
     )
     .unwrap();
-    assert_eq!(node.units_seen(READER), 3 * SEGMENT_UNITS - 1);
+    assert_eq!(node.units_seen(READER), 2 * SEGMENT_UNITS - 1);
 
     // The rollback: the node serves again over its own segments only.
     promote(&node.schedulers, Some(&node.head), &node.binding, false).unwrap();
@@ -201,6 +206,10 @@ fn a_rollback_promotion_shrinks_the_region_off_the_targets_own_segments() {
         node.segments_seen(READER),
         [segment(0), segment(1), segment(2)]
     );
+    // Once alone on the shared region (`sessions == 1`), `grow_regions` expands cleanly into
+    // segment 2.
+    super::grow_regions(&node.schedulers, &node.head).unwrap();
+    assert_eq!(node.units_seen(READER), 3 * SEGMENT_UNITS - 1);
 }
 
 /// The daemon is told of a release once per host whose devices gave memory back: this
@@ -271,5 +280,180 @@ fn unshared_kv_units_selects_only_regions_owned_solely_by_this_epoch() {
     assert_eq!(
         super::unshared_kv_units(&open, &ungranted, 0, 1),
         Vec::new()
+    );
+}
+
+/// When a predecessor withdraws tail segments of a shared region while a successor already holds
+/// a stale `opened.segments` table, `grant_held` reconciles against the Storage Server's
+/// authoritative table (`Request::Segments`) and grants every missing segment contiguously from
+/// the true tail with zero gap, while capping the local table to what this engine's ranks map.
+#[test]
+fn grant_held_reconciles_against_server_table_after_predecessor_withdrawal() {
+    use crate::memory::exclusive::CacheSegment;
+    use crate::memory::pool::info::CacheTable;
+
+    let node = Node::start();
+    let kv = node.kv();
+
+    // Epoch 2 opens while all 4 segments (`0..4`) are granted on the Storage Server.
+    let target = node.successor(2, KV_UNITS);
+    assert_eq!(
+        lock(&target.head).session().unwrap().1.segments[0].len(),
+        4,
+        "target initially caches all 4 segments from Open"
+    );
+
+    // Epoch 1 shrinks and withdraws segments 2 and 3 from the shared region (leaving `[0, 1]` on
+    // the Storage Server while `target`'s cached `opened.segments[0]` still has stale length 4).
+    let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 31, reply)).unwrap();
+    assert_eq!(reached, [31]);
+    release(&node.head, &node.binding, kv, 31).unwrap();
+    assert_eq!(node.segments_seen(READER), [segment(0), segment(1)]);
+
+    // Case A (`kv_ro` after `pre_reclaim`): target holds 3 segments (`0..3`, i.e. 1 newly created
+    // segment past server's 2) despite stale local length 4 -> must grant segment 2 (`granted=1`,
+    // never `0`) and trim local table strictly to `[0, 1, 2]`.
+    let make_table = |held: u32| CacheTable {
+        segments: (0..4)
+            .map(|ordinal| CacheSegment {
+                epoch: 1,
+                ordinal,
+                units: SEGMENT_UNITS,
+            })
+            .collect(),
+        held,
+    };
+    let granted = {
+        let mut head = lock(&target.head);
+        super::grant_held(&mut head, 0, &[Some(make_table(3))]).unwrap()
+    };
+    assert_eq!(granted, 1);
+    assert_eq!(
+        node.segments_seen(READER),
+        [segment(0), segment(1), segment(2)]
+    );
+    assert_eq!(
+        lock(&target.head).session().unwrap().1.segments[0],
+        [segment(0), segment(1), segment(2)]
+    );
+
+    // Case B (`kv_rw` after predecessor withdrew tail while successor kept all 4 local segments):
+    // Epoch 1 withdraws segment 2 again (server has `[0, 1]`), then target promotes with all 4
+    // local segments (`held = 4`) -> must re-grant `[2, 3]` contiguously with zero gap.
+    {
+        let mut head = lock(&node.head);
+        let region_name = super::session(&head).unwrap().0.regions[0].name.clone();
+        head.withdraw(&region_name, segment(2).0).unwrap();
+    }
+    assert_eq!(node.segments_seen(READER), [segment(0), segment(1)]);
+    let granted = {
+        let mut head = lock(&target.head);
+        super::grant_held(&mut head, 0, &[Some(make_table(4))]).unwrap()
+    };
+    assert_eq!(granted, 2);
+    assert_eq!(
+        node.segments_seen(READER),
+        [segment(0), segment(1), segment(2), segment(3)]
+    );
+    assert_eq!(
+        lock(&target.head).session().unwrap().1.segments[0],
+        [segment(0), segment(1), segment(2), segment(3)]
+    );
+
+    // Case C (rollback safety): if another epoch's segments lie above this engine's `held`,
+    // `grant_held` grants 0 and never extends this engine's local table past `held`.
+    let granted = {
+        let mut head = lock(&node.head);
+        super::grant_held(&mut head, 0, &[Some(make_table(2))]).unwrap()
+    };
+    assert_eq!(granted, 0);
+    assert_eq!(
+        lock(&node.head).session().unwrap().1.segments[0],
+        [segment(0), segment(1)]
+    );
+
+    // Case D (under-split stated.units on rollback/grow): when `stated.units` is lower than newly
+    // granted segments (`!missing.is_empty()`), `grant_held` raises `stated.units` to cover the
+    // mapped units; when `missing.is_empty()` (e.g. an explicit `arena_bytes` shrink), it leaves
+    // `stated.units` intact.
+    {
+        let mut head = lock(&target.head);
+        let region_name = super::session(&head).unwrap().0.regions[0].name.clone();
+        head.withdraw(&region_name, segment(3).0).unwrap();
+        head.set_region_units(0, 31).unwrap();
+        // `missing` is empty for `held = 3`: explicit smaller `stated.units` stays 31.
+        assert_eq!(
+            super::grant_held(&mut head, 0, &[Some(make_table(3))]).unwrap(),
+            0
+        );
+        assert_eq!(super::session(&head).unwrap().0.regions[0].units, 31);
+        // Granting newly created segment 3 (`held = 4`) raises `stated.units` to 63.
+        assert_eq!(
+            super::grant_held(&mut head, 0, &[Some(make_table(4))]).unwrap(),
+            1
+        );
+        assert_eq!(
+            super::session(&head).unwrap().0.regions[0].units,
+            KV_UNITS - 1
+        );
+    }
+}
+
+/// `withdraw_from_reclaim` never punches an interior gap in the Storage Server segment table when
+/// another epoch holds segments past this engine's tail: process-local (`retained = false`)
+/// updates only the local table so the rank can release its local VMM, while `retained = true`
+/// stops cleanly at the peer's tail.
+#[test]
+fn withdraw_from_reclaim_preserves_contiguous_server_table_below_peer_tail() {
+    let node = Node::start();
+    let kv = node.kv();
+    let target = node.successor(2, KV_UNITS);
+
+    // Shrink region to 1 segment so withdrawals are not blocked by active region units, and
+    // withdraw segment 3 from Epoch 1 so Epoch 1's local table is `[0, 1, 2]` while Epoch 2
+    // re-grants segment 3 at the tail of the Storage Server table (`[0, 1, 2, 3]`).
+    let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 15, reply)).unwrap();
+    assert_eq!(reached, [15]);
+    {
+        let mut head = lock(&node.head);
+        let (from, res) = super::withdraw_from_reclaim(&mut head, 0, 3, true);
+        res.unwrap();
+        assert_eq!(from, 3);
+    }
+    {
+        let mut head = lock(&target.head);
+        let region_name = super::session(&head).unwrap().0.regions[0].name.clone();
+        head.grant(&region_name, &[segment(3)]).unwrap();
+    }
+    assert_eq!(
+        node.segments_seen(READER),
+        [segment(0), segment(1), segment(2), segment(3)]
+    );
+
+    // Retained withdrawal on Epoch 1 from index 1 must NOT withdraw segment 2 out from under
+    // segment 3 (zero hole in server table).
+    {
+        let mut head = lock(&node.head);
+        let (from, res) = super::withdraw_from_reclaim(&mut head, 0, 1, true);
+        res.unwrap();
+        assert_eq!(from, 3);
+    }
+    assert_eq!(
+        node.segments_seen(READER),
+        [segment(0), segment(1), segment(2), segment(3)]
+    );
+
+    // Non-retained (process-local MutableArena) withdrawal on Epoch 1 from index 1 drops local
+    // entries `[1, 2]` so the rank frees its local VMM while keeping server table contiguous.
+    {
+        let mut head = lock(&node.head);
+        let (from, res) = super::withdraw_from_reclaim(&mut head, 0, 1, false);
+        res.unwrap();
+        assert_eq!(from, 1);
+        assert_eq!(super::session(&head).unwrap().1.segments[0], [segment(0)]);
+    }
+    assert_eq!(
+        node.segments_seen(READER),
+        [segment(0), segment(1), segment(2), segment(3)]
     );
 }

@@ -620,11 +620,6 @@ LEMMA SpawnAskS ==
   PROVE  WorldS(SpawnAsk(w, launch)) /\ U(SpawnAsk(w, launch)) = U(w)
   BY AskS DEF SpawnAsk
 
-LEMMA RefuseRoomS ==
-  ASSUME NEW w, WorldS(w), NEW launch, NEW r
-  PROVE  WorldS(RefuseRoom(w, launch, r)) /\ U(RefuseRoom(w, launch, r)) = U(w)
-  BY SendPlainS DEF RefuseRoom
-
 -----------------------------------------------------------------------------
 (* Epoch records, phases, the end of an update.                             *)
 
@@ -1690,13 +1685,9 @@ LEMMA GenerationReportS ==
     BY <1>1, <1>2, SetUNodesS, SetUS DEF UFields, SeqUFields, RouteUFields
   <1>4. WorldS(SetU(w, "acked", u.acked \cup {i}))
     BY SetUS DEF UFields, SeqUFields, RouteUFields
-  \* An engine's ask for room is asked of the leader, an effect that routes nothing, or refused.
-  <1>5. WorldS(Ask(w, [k |-> "ask_room", ticket |-> Ticket(w), update |-> u.n, host |-> u.nodes[i].host,
-                       launch |-> u.nodes[i].launch, id |-> r.id]))
-    BY AskS
   <1> HIDE DEF v
   <1> QED
-    BY <1>3, <1>4, <1>5, RefuseRoomS, AbandonS, RollBackS, FailsOnS DEF GenerationReport, v
+    BY <1>3, <1>4, AbandonS, RollBackS, FailsOnS DEF GenerationReport, v
 
 LEMMA TargetReportS ==
   ASSUME NEW w, WorldS(w), NEW j, NEW r,
@@ -1748,11 +1739,9 @@ LEMMA TargetReportS ==
   <1>7. /\ WorldS(SetU(w, "tleft", u.tleft \cup {j}))
         /\ WorldS(Stop(SetU(w, "tleft", u.tleft \cup {j}), t.launch))
     BY SetUS, StopS DEF UFields, SeqUFields, RouteUFields
-  <1>8. \A m : m.k = "ask_room" => WorldS(Ask(w, m))
-    BY AskS
   <1> HIDE DEF t, v
   <1> QED
-    BY <1>3, <1>5, <1>6, <1>7, <1>8, RefuseRoomS, AbandonS, RollBackS, FailsOnS DEF TargetReport, t, v
+    BY <1>3, <1>5, <1>6, <1>7, AbandonS, RollBackS, FailsOnS DEF TargetReport, t, v
 
 LEMMA PreviousReportS ==
   ASSUME NEW w, WorldS(w), NEW i \in DOMAIN U(w).nodes, NEW r
@@ -1805,7 +1794,7 @@ LEMMA ReportArrivedS ==
     BY <1>3, PreviousReportS
   <1> HIDE DEF at
   <1> QED
-    BY <1>4, <1>5, RefuseRoomS, GenerationReportS DEF ReportArrived, at
+    BY <1>4, <1>5, GenerationReportS DEF ReportArrived, at
 
 LEMMA HelloS ==
   ASSUME NEW w, WorldS(w), NEW host, NEW launch, NEW build
@@ -1879,34 +1868,10 @@ LEMMA EventsS ==
   <1> QED
     BY <1>3 DEF Events
 
-LEMMA RecoveryRoomS ==
-  ASSUME NEW w, WorldS(w), NEW e
-  PROVE  WorldS(RecoveryRoom(w, e))
-  BY AskS, RefuseRoomS DEF RecoveryRoom
-
 LEMMA AdvanceUpdaterS ==
   ASSUME NEW w, WorldS(w), NEW es, EventsOK(es), \A j \in 1..Len(es) : EventFact(es[j])
   PROVE  WorldS(AdvanceUpdater(w, es))
-  <1> DEFINE Op(x, e) == IF e.k = "report" THEN RefuseRoom(x, e.launch, e.r) ELSE x
-             RecoveryOp(x, e) == IF e.k = "report" THEN RecoveryRoom(x, e) ELSE x
-  <1>1. IsSeq(es)
-    BY DEF EventsOK
-  <1>2. \A acc : \A j \in 1..Len(es) : WorldS(acc) => WorldS(Op(acc, es[j]))
-    BY RefuseRoomS
-  <1>3. WorldS(Fold(es, w, Op))
-    <2> HIDE DEF Op
-    <2> QED
-      BY ONLY <1>1, <1>2, WorldS(w), FoldInv, IsaM("blast")
-  <1>2a. \A acc : \A j \in 1..Len(es) : WorldS(acc) => WorldS(RecoveryOp(acc, es[j]))
-    BY RecoveryRoomS
-  <1>3a. WorldS(Fold(es, w, RecoveryOp))
-    <2> HIDE DEF RecoveryOp
-    <2> QED
-      BY ONLY <1>1, <1>2a, WorldS(w), FoldInv, IsaM("blast")
-  <1>4. WorldS(Settle(Progress(ResolveStops(Events(w, es), 0))))
-    BY EventsS, ResolveStopsS, ProgressS, SettleS
-  <1> QED
-    BY <1>3, <1>3a, <1>4 DEF AdvanceUpdater
+  BY EventsS, ResolveStopsS, ProgressS, SettleS DEF AdvanceUpdater
 
 LEMMA ClaimPreparedS ==
   ASSUME NEW w, WorldS(w)
@@ -2538,16 +2503,6 @@ LEMMA RelaunchedS ==
   <1> QED
     BY <1>b, <1>c, <1>t DEF Relaunched, i, PL, w1, nodes
 
-LEMMA RoomMadeS ==
-  ASSUME NEW w, WorldS(w), NEW e, NEW outcome
-  PROVE  WorldS(RoomMade(w, e, outcome))
-  BY SendPlainS, AbandonS, SettleS DEF RoomMade
-
-LEMMA RecoveryRoomMadeS ==
-  ASSUME NEW w, WorldS(w), NEW e, NEW outcome
-  PROVE  WorldS(RecoveryRoomMade(w, e, outcome))
-  BY SendPlainS DEF RecoveryRoomMade
-
 LEMMA RevocationDoneS ==
   ASSUME NEW w, WorldS(w), NEW launch, NEW outcome
   PROVE  WorldS(RevocationDone(w, launch, outcome))
@@ -2572,8 +2527,8 @@ LEMMA HandleDoneS ==
     BY <1>1, RelaunchedS DEF DoneFact
   <1> HIDE DEF w0
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, RecoveryRoomMadeS, RecoveryPublishedS, RetentionKeptS,
-       RetentionStoppedS, ReplyS, RoomMadeS, ProgramDoneS
+    BY <1>1, <1>2, <1>3, <1>4, RecoveryPublishedS, RetentionKeptS,
+       RetentionStoppedS, ReplyS, ProgramDoneS
     DEF HandleDone, w0, DoneKinds
 
 LEMMA CommitUpdateS ==

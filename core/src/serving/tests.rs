@@ -1747,6 +1747,207 @@ fn a_row_is_set_aside_once_only_while_its_placement_is_outstanding_beside_anothe
     assert_eq!(s.refused, refused + 2, "a row aside is not set aside again");
 }
 
+/// `DualArenaReliefIsolation` and `NoZeroPagePreemption`: an `rw` (`Mutable`) shortage never
+/// evicts or credits `ro` (`Immutable`) cached blocks, post-preemption `reclaim_unheld` skips
+/// `Immutable`, and every victim selected by `plan_shortage_relief` holds strictly positive
+/// `held_rw` pages.
+#[test]
+fn dual_arena_relief_isolation_and_no_zero_page_preemption() {
+    assert!(!cache_role_reclaimable(
+        ArenaRole::Mutable,
+        ArenaRole::Immutable
+    ));
+    assert!(cache_role_reclaimable(
+        ArenaRole::Mutable,
+        ArenaRole::Mutable
+    ));
+    assert!(cache_role_reclaimable(
+        ArenaRole::Immutable,
+        ArenaRole::Immutable
+    ));
+    assert!(!reclaim_unheld_after_preempt_allowed(ArenaRole::Immutable));
+    assert!(reclaim_unheld_after_preempt_allowed(ArenaRole::Mutable));
+
+    let candidates = vec![
+        ReliefCandidate {
+            request: 1,
+            held_rw: 0,
+            held_ro: 16,
+            is_continuation: false,
+            waiting_room: true,
+            oversized: true,
+        },
+        ReliefCandidate {
+            request: 2,
+            held_rw: 4,
+            held_ro: 0,
+            is_continuation: false,
+            waiting_room: true,
+            oversized: true,
+        },
+        ReliefCandidate {
+            request: 3,
+            held_rw: 2,
+            held_ro: 0,
+            is_continuation: true,
+            waiting_room: true,
+            oversized: false,
+        },
+    ];
+    let plan = plan_shortage_relief(
+        1,
+        false,
+        ArenaRole::Mutable,
+        ArenaRole::Immutable,
+        &candidates,
+        true,
+        false,
+        false,
+        false,
+    );
+    assert!(!plan.evict_cache);
+    assert!(!plan.reclaim_unheld_after_preempt);
+    assert_eq!(plan.victims, vec![2]);
+
+    // Under `growing && import_deadlock`, non-continuation holders yield while zero-page
+    // candidates and continuations are excluded.
+    let plan_import = plan_shortage_relief(
+        3,
+        true,
+        ArenaRole::Mutable,
+        ArenaRole::Immutable,
+        &candidates,
+        true,
+        true,
+        false,
+        false,
+    );
+    assert_eq!(plan_import.victims, vec![2]);
+}
+
+/// `ShortWaitExclusionAndWake`: `Input::DeferShortage` removes a ready request from decision
+/// candidates while preserving its demand, and `Input::WakeShortage` restores it.
+#[test]
+fn shortage_defer_excludes_from_candidates_and_wake_restores_demand() {
+    let mut s = serving(2);
+    let out1 = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 2);
+    let _ = answer_next(&mut s, out1, 5);
+    let out2 = arrive(&mut s, 2, &[6, 7, 8, 9, 10], 2);
+    let _ = answer_next(&mut s, out2, 5);
+
+    let (ready, _) = s.candidates();
+    assert_eq!(ready, vec![1, 2]);
+
+    s.take(Input::DeferShortage { request: 1 });
+    let _ = settled(&mut s);
+    assert!(s.is_shortage_waiting(1));
+    assert!(!s.is_shortage_waiting(2));
+    let (ready, _) = s.candidates();
+    assert_eq!(ready, vec![2]);
+
+    s.take(Input::WakeShortage { group: None });
+    let _ = settled(&mut s);
+    assert!(!s.is_shortage_waiting(1));
+    let (ready, _) = s.candidates();
+    assert_eq!(ready, vec![1, 2]);
+}
+
+/// `NoZeroPlacedBusySpin`: `withheld_due_at` returns `None` while zero rows of the open answer
+/// are placed, and returns `Some(asked + bound)` once at least one row is placed beside an
+/// unplaced row (and `None` when paused).
+#[test]
+fn withheld_due_at_returns_none_when_zero_rows_placed() {
+    let mut s = serving(2);
+    let (first, second) = decided_pair(&mut s);
+    assert!(!s.has_deferrable_withheld());
+    assert_eq!(s.withheld_due_at(false, Some(1_000), 500), None);
+
+    s.take(first.placed());
+    let _ = settled(&mut s);
+    assert!(s.has_deferrable_withheld());
+    assert_eq!(s.withheld_due_at(false, Some(1_000), 500), Some(1_500));
+    assert_eq!(s.withheld_due_at(true, Some(1_000), 500), None);
+    assert_eq!(s.withheld_due_at(false, None, 500), None);
+
+    // Placing the last row launches the answer, so no withheld deadline remains.
+    s.take(second.placed());
+    let _ = settled(&mut s);
+    assert!(!s.has_deferrable_withheld());
+    assert_eq!(s.withheld_due_at(false, Some(1_000), 500), None);
+}
+
+/// Pending import ordering, admission gate, and submission/shortage-wait transitions live inside
+/// `Serving`.
+#[test]
+fn pending_import_order_and_admission_gate() {
+    let mut s = serving(2);
+    assert!(!s.has_pending_imports());
+    assert!(s.allow_admission(false));
+
+    let a = Arrival {
+        request: 10,
+        prompt: vec![1, 2, 3, 4, 5],
+        seed: 0,
+        stop: Stop {
+            max_tokens: 4,
+            min_tokens: 0,
+            ignore_eos: true,
+            eos: Vec::new(),
+        },
+        home: 0,
+        inputs: Vec::new(),
+        salt: Vec::new(),
+        skip_reading_prefix_cache: true,
+        no_write: false,
+        continues: false,
+        import: Some(4),
+        chain: None,
+    };
+    let b = Arrival {
+        request: 11,
+        prompt: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        seed: 0,
+        stop: Stop {
+            max_tokens: 4,
+            min_tokens: 0,
+            ignore_eos: true,
+            eos: Vec::new(),
+        },
+        home: 0,
+        inputs: Vec::new(),
+        salt: Vec::new(),
+        skip_reading_prefix_cache: true,
+        no_write: false,
+        continues: false,
+        import: Some(12),
+        chain: None,
+    };
+    s.take(Input::Arrived(a));
+    let _ = settled(&mut s);
+    s.take(Input::Arrived(b));
+    let _ = settled(&mut s);
+
+    assert!(s.has_pending_imports());
+    assert!(!s.allow_admission(false));
+    assert!(s.allow_admission(true));
+    assert_eq!(s.pending_import_order(), vec![(11, 0, 12), (10, 0, 4)]);
+
+    s.take(Input::ImportSubmitted { request: 11 });
+    let _ = settled(&mut s);
+    assert!(s.is_import_submitted(11));
+    assert_eq!(s.pending_import_order(), vec![(10, 0, 4)]);
+
+    s.take(Input::DeferShortage { request: 11 });
+    let _ = settled(&mut s);
+    assert!(!s.is_import_submitted(11));
+    assert!(s.is_shortage_waiting(11));
+    assert_eq!(s.pending_import_order(), vec![(10, 0, 4)]);
+
+    s.take(Input::WakeShortage { group: None });
+    let _ = settled(&mut s);
+    assert_eq!(s.pending_import_order(), vec![(11, 0, 12), (10, 0, 4)]);
+}
+
 // The tests of drains, of requests with inputs, of the host tier and of imports.
 mod drains;
 mod imports;

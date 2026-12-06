@@ -179,6 +179,12 @@ impl Communicator {
         }
         let began = std::time::Instant::now();
         let api = api()?;
+        let prior_process = crate::private::process_bytes(device);
+        let window = crate::private::MeasuredWindow::enter(
+            device,
+            crate::private::StorageTag::Process,
+            prior_process,
+        )?;
         let context = PrimaryContext::retain(device)?;
         let primary_ctx_ms = began.elapsed().as_millis() as u64;
         let _guard = context.enter()?;
@@ -193,6 +199,7 @@ impl Communicator {
         let nccl_init_ms = nccl_began.elapsed().as_millis() as u64;
         let pending = PendingCommunicator::new(api, raw);
         api.check_comm(status, "ncclCommInitRankConfig", pending.raw)?;
+        let _ = window.settle()?;
         Ok(Self {
             raw: pending.into_raw(),
             context,
@@ -610,6 +617,28 @@ impl Communicator {
             "ncclCommDestroy",
             self.raw,
         )
+    }
+
+    /// Aborts the communicator locally without waiting on peers (used when another rank hit OOM
+    /// during collective initialization and all ranks retry with a fresh [`UniqueId`]).
+    pub fn abort(mut self) -> Result<()> {
+        // Release private VMM symmetric buffers before entering the measurement window so their
+        // deferred teardown is flushed into the baseline before `ncclCommAbort`.
+        drop(self.symmetric.take());
+        let api = api()?;
+        let device = self.device();
+        let prior = crate::private::process_bytes(device);
+        let window = crate::private::MeasuredWindow::enter(
+            device,
+            crate::private::StorageTag::Process,
+            prior,
+        )?;
+        let _guard = self.context.enter()?;
+        // SAFETY: `self` is consumed and never used again.
+        let status = unsafe { (api.comm_abort)(self.raw) };
+        let res = api.check_comm(status, "ncclCommAbort", self.raw);
+        let _ = window.settle();
+        res
     }
 }
 

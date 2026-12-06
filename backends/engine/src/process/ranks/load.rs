@@ -12,7 +12,7 @@ use ops::collective::Meet;
 use platform::{DeviceId, Stream};
 use proto::config::EngineArgs;
 
-use super::memory::{Peaks, fewest_units, replaces};
+use super::memory::{Peaks, fewest_units};
 use super::model::{Collective, Member, ModelRunner, graph_buckets_with_modules, members};
 use super::text::{Keys, keys, profile};
 use crate::batch::Batch;
@@ -20,7 +20,6 @@ use crate::memory::client::StorageClient;
 use crate::memory::graph_pool::GraphPool;
 use crate::memory::pool::{CacheLayout, KvCacheMemory};
 use crate::memory::reload::MetaWeights;
-use crate::memory::room::RoomAsk;
 use crate::memory::weights::WeightStore;
 use crate::memory::weights::convert::Converter;
 use crate::parallel::{HostGroup, Rendezvous};
@@ -246,9 +245,6 @@ pub(crate) enum Backing<'a> {
     Serving {
         storage: &'a crate::memory::client::StorageLaunch,
         kernels: &'a Resolve<'a>,
-        /// Whom the rank asks for room in its GPU's quota where its start lacks it: the epoch
-        /// serving beside it, through the daemon (`crate::memory::room`).
-        room: &'a Arc<dyn RoomAsk>,
     },
     /// The engine's resident shadow sandbox (`process::shadow`) over the node's Storage Server:
     /// each rank forms its communicators, profiles, resolves its kernels and opens its model as
@@ -323,11 +319,13 @@ pub(crate) struct LoadedRank {
     pub(crate) keys: Keys,
     /// The generation the rank serves.
     pub(crate) kernels: Arc<Generation>,
-    /// The device bytes the rank's kernel modules took when its start loaded them, which a
-    /// generation of other kernel sources takes again beside them: the modules part of the
-    /// rank's standing update room (`crate::process::binding::Growth::modules`). Zero for a
-    /// meta or shadow start, which serves no update.
-    pub(crate) modules_bytes: u64,
+    /// RAII guard keeping this rank's device private-VMM budget callback and exclusive
+    /// measurement window hook registered while the rank lives; `None` for a meta start or a
+    /// secondary rank sharing an already-registered device.
+    pub(crate) private: Option<Arc<platform::private::AccountingGuard>>,
+    /// Primary CUDA context retained during Step 1 when startup preload deferred on OOM; kept
+    /// alive through `open_ranks` until streams and pools take over retention.
+    pub(crate) _context: Option<platform::PrimaryContext>,
     /// What the rank computes with.
     pub(crate) loaded: Loaded,
 }
@@ -440,28 +438,13 @@ impl LoadedRank {
             worker: Arc::downgrade(worker),
             device,
             fraction,
-            lent: self.model_runner.lent().min(fraction),
             client: Arc::clone(client),
             weights: Arc::clone(store),
             cache,
             graphs: Arc::clone(pool),
             stream: Stream::new(device)
                 .with_context(|| format!("creating device {}'s stream", device.0))?,
-            // A communicator states no bytes NVML attributes to no process (`ops::Group`).
-            unattributed: 0,
-            // What the graphs the warm-up's probe instantiated took: the start instantiates the
-            // rest once the ranks are bound, and states the room of every graph then
-            // (`WeightBinding::instantiate_graphs`).
-            update_reserve: worker.update_bytes(crate::worker::Recaptured::Every, Vec::new())?,
-            // The runners' storage part is measured with the graphs part
-            // (`WeightBinding::instantiate_graphs`).
-            growth_reserve: crate::process::binding::Growth {
-                modules: self.modules_bytes,
-                storage: 0,
-                published: store.package_bytes(&self.weights),
-            },
-            // Nothing is lent before the rank prepares a generation.
-            lent_bytes: 0,
+            _private: self.private.clone(),
             model: Arc::new(RankModel::new(self.model_runner.clone(), expert_layers)),
             serving: self.weights.clone(),
             encodes: self.encodes(),
@@ -568,12 +551,6 @@ pub(crate) fn load_ranks(
     // other blocks (a text encoder's rank beside a denoiser's) profile their own.
     let symmetric_tp = is_symmetric_tp(model_runners.iter());
     let shared_profile = symmetric_tp.then(|| Arc::new(ProfileShare::new()));
-    let room_batcher = match backing {
-        Backing::Serving { room, .. } if count > 1 => {
-            Some(Arc::new(RoomBatcher::new(count, Arc::clone(room))))
-        }
-        _ => None,
-    };
 
     // Each rank's profile pass runs over instances of its runner, the process's host threads
     // shared among its ranks when profiling independently, or bounded on rank 0 when shared.
@@ -618,9 +595,6 @@ pub(crate) fn load_ranks(
                 Some(share) => ProfileRole::Follower(Arc::clone(share)),
                 None => ProfileRole::Solo,
             };
-            let room_guard = room_batcher
-                .as_ref()
-                .map(|batcher| RoomGuard(Some(Arc::clone(batcher))));
             let host_share = host_shares
                 .next()
                 .context("a rank of this process has no share of the host's manifest")?;
@@ -633,7 +607,7 @@ pub(crate) fn load_ranks(
                         host,
                         union,
                         (meets, step_barrier),
-                        (backing, profilers, profile_role, room_guard),
+                        (backing, profilers, profile_role),
                         (index, host_share),
                     )
                 })
@@ -774,115 +748,6 @@ pub(crate) enum ProfileRole<T: Clone> {
     Solo,
     Lead(Arc<ProfileShare<T>>),
     Follower(Arc<ProfileShare<T>>),
-}
-
-/// Coalesces per-rank division room requests across all local ranks into one batched
-/// `RoomAsk::ask`, so the leader decides one ask for the process instead of `N`.
-struct RoomBatcher {
-    expected: usize,
-    room: Arc<dyn RoomAsk>,
-    state: Mutex<RoomBatchState>,
-    ready: std::sync::Condvar,
-}
-
-struct RoomBatchState {
-    arrived: usize,
-    wanted: Vec<([u8; 16], u64)>,
-    outcome: Option<std::result::Result<(), String>>,
-}
-
-impl RoomBatcher {
-    fn new(expected: usize, room: Arc<dyn RoomAsk>) -> Self {
-        Self {
-            expected,
-            room,
-            state: Mutex::new(RoomBatchState {
-                arrived: 0,
-                wanted: Vec::new(),
-                outcome: None,
-            }),
-            ready: std::sync::Condvar::new(),
-        }
-    }
-
-    fn submit(&self, need: Option<([u8; 16], u64)>) -> Result<()> {
-        let to_ask = {
-            let mut guard = service::lock(&self.state);
-            if let Some(outcome) = guard.outcome.as_ref() {
-                return outcome
-                    .clone()
-                    .map_err(|reason| anyhow::anyhow!("making room for the ranks: {reason}"));
-            }
-            if let Some(entry) = need {
-                guard.wanted.push(entry);
-            }
-            guard.arrived += 1;
-            if guard.arrived == self.expected {
-                Some(std::mem::take(&mut guard.wanted))
-            } else {
-                None
-            }
-        };
-
-        if let Some(devices) = to_ask {
-            let outcome = if devices.is_empty() {
-                Ok(())
-            } else {
-                self.room.ask(&devices)
-            };
-            let mut guard = service::lock(&self.state);
-            guard.outcome = Some(outcome.clone());
-            self.ready.notify_all();
-            return outcome.map_err(|reason| {
-                anyhow::anyhow!(
-                    "the ranks' division requires room on {} GPU(s), and no room was made: \
-                     {reason}",
-                    devices.len()
-                )
-            });
-        }
-
-        let mut guard = service::lock(&self.state);
-        loop {
-            if let Some(outcome) = guard.outcome.as_ref() {
-                return outcome
-                    .clone()
-                    .map_err(|reason| anyhow::anyhow!("making room for the ranks: {reason}"));
-            }
-            guard = self
-                .ready
-                .wait(guard)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-
-    fn abort(&self, reason: &str) {
-        let mut guard = service::lock(&self.state);
-        if guard.outcome.is_none() {
-            guard.outcome = Some(Err(reason.to_owned()));
-            self.ready.notify_all();
-        }
-    }
-}
-
-/// Ensures peer ranks waiting at [`RoomBatcher`] are woken if a rank returns early.
-struct RoomGuard(Option<Arc<RoomBatcher>>);
-
-impl RoomGuard {
-    fn submit(mut self, need: Option<([u8; 16], u64)>) -> Result<()> {
-        match self.0.take() {
-            Some(batcher) => batcher.submit(need),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for RoomGuard {
-    fn drop(&mut self) {
-        if let Some(batcher) = self.0.take() {
-            batcher.abort("a peer rank exited before division room negotiation");
-        }
-    }
 }
 
 /// What a member of a host group states of its process and its kernel selection roots
@@ -1053,12 +918,7 @@ fn load_rank(
     host: HostGroup,
     union: Option<(HostGroup, Members)>,
     (meets, step_barrier): (Vec<Option<Meet>>, Option<Arc<ops::collective::StepBarrier>>),
-    (backing, profilers, profile_role, mut room_guard): (
-        Backing<'_>,
-        usize,
-        ProfileRole<SharedProfile>,
-        Option<RoomGuard>,
-    ),
+    (backing, profilers, profile_role): (Backing<'_>, usize, ProfileRole<SharedProfile>),
     host_share: (usize, crate::memory::derive::host::HostShare),
 ) -> Result<LoadedRank> {
     let device = model_runner
@@ -1077,9 +937,10 @@ fn load_rank(
             .context("checking that the group's processes share kernel selections")?;
     }
 
-    // Step 1: the rank's Storage Server client, and the epoch's limit of its GPU: the shares of
-    // every rank the deployment places on the GPU, which each of them states alike.
-    let client = match backing {
+    // Step 1: the rank's Storage Server client, the epoch's limit of its GPU, and registration of
+    // this device's private VMM ledger (`Item::Private` / `Item::Shadow`) and exclusive
+    // measurement window hook BEFORE any CUDA context, NCCL communicator, or private allocation.
+    let (client, private, _context, replaces_local) = match backing {
         Backing::Serving { storage, .. } => {
             let client = StorageClient::connect_rank(
                 storage,
@@ -1089,22 +950,54 @@ fn load_rank(
             )
             .context("connecting to the Storage Server")?;
             let (_, fraction) = model_runner.fractions()?;
-            client
+            let replaces_local = client
                 .state_quota(device, fraction)
                 .context("stating this rank's quota of its device")?;
-            Some(client)
+            let private = client
+                .register_private_device(device, ::storage::StorageTag::Private)
+                .context("registering the serving rank's private VMM and window hooks")?
+                .map(Arc::new);
+            let initial = platform::private::settle_initial_driver_bytes(
+                device,
+                platform::private::StorageTag::Process,
+            )
+            .context("settling initial driver process bytes on device")?;
+            // If startup context preload deferred on OOM (or did not run), retain the primary
+            // context inside a measured window with OOM reclaim retry before NCCL or weights.
+            let context = if initial == 0 {
+                let (ctx, _) =
+                    platform::private::measure_process_with_oom_retry(device, 256 << 20, || {
+                        platform::PrimaryContext::retain(device)
+                    })
+                    .context("retaining CUDA primary context with measured reclaim retry")?;
+                Some(ctx)
+            } else {
+                None
+            };
+            (Some(client), private, context, replaces_local)
         }
-        // A shadow rank reads what the serving epoch retains and states no quota of its own.
-        Backing::Shadow { storage, .. } => Some(
-            StorageClient::connect_rank(
+        // A shadow rank reads what the serving epoch retains and books all its device storage
+        // under `Item::Shadow` (outside the deployment quota, bounded by whole-GPU room).
+        Backing::Shadow { storage, .. } => {
+            let client = StorageClient::connect_rank(
                 storage,
                 model_runner.group(),
                 model_runner.rank(),
                 super::SHADOW_ENGINE_ID,
             )
-            .context("connecting the shadow rank to the Storage Server")?,
-        ),
-        Backing::Meta { .. } => None,
+            .context("connecting the shadow rank to the Storage Server")?;
+            let private = client
+                .register_private_device(device, ::storage::StorageTag::Sanitizer)
+                .context("registering the shadow rank's private VMM and window hooks")?
+                .map(Arc::new);
+            platform::private::settle_initial_driver_bytes(
+                device,
+                platform::private::StorageTag::Sanitizer,
+            )
+            .context("settling initial shadow driver bytes on device")?;
+            (Some(client), private, None, false)
+        }
+        Backing::Meta { .. } => (None, None, None, false),
     };
     tracing::info!(
         rank = model_runner.rank(),
@@ -1413,17 +1306,23 @@ fn load_rank(
         "the rank's runner was profiled: the bytes of its region and inputs"
     );
 
-    let (storage, resolve, room) = match backing {
-        Backing::Serving {
-            storage,
-            kernels,
-            room,
-        } => (storage, kernels, room),
+    let (storage, resolve) = match backing {
+        Backing::Serving { storage, kernels } => (storage, kernels),
         Backing::Shadow {
             kernels: resolve, ..
         } => {
             let client = client.context("a shadow rank holds its Storage Server client")?;
+            let prior = platform::private::process_bytes(device);
+            let window = platform::private::MeasuredWindow::enter(
+                device,
+                platform::private::StorageTag::Process,
+                prior,
+            )
+            .context("entering measurement window for shadow rank kernel load")?;
             let modules = resolve(device, &keys).context("resolving the shadow rank's kernels")?;
+            let _ = window
+                .settle()
+                .context("settling shadow rank kernel module bytes")?;
             let kernels = Arc::new(
                 crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules),
             );
@@ -1451,7 +1350,8 @@ fn load_rank(
                 streams: Vec::new(),
                 keys,
                 kernels,
-                modules_bytes: 0,
+                private,
+                _context,
                 loaded: Loaded::Text(Box::new(TextRank {
                     model,
                     units,
@@ -1489,7 +1389,8 @@ fn load_rank(
                 streams: Vec::new(),
                 keys,
                 kernels: Arc::new(crate::modules::kernels::generation(FIRST_GENERATION)),
-                modules_bytes: 0,
+                private: None,
+                _context: None,
                 loaded: Loaded::Text(Box::new(TextRank {
                     model: meta,
                     units,
@@ -1514,43 +1415,48 @@ fn load_rank(
     };
     let client = client.context("a served rank holds its Storage Server client")?;
 
-    // Step 9: the generation the rank serves, every kernel it launches resolved. What the load
-    // grows the process by on the device (NVML's figure, which counts module images the driver
-    // places) is what a generation of other kernel sources loads again beside serving, which
-    // the rank's standing update room holds from its start.
-    // The gather of runs a derivation's conversions between layouts launch on the device is
-    // loaded with them, so the measured growth counts its images too.
+    // Step 9: resolve and eagerly load every kernel module (including the layout conversion
+    // gather-of-runs module) inside this GPU's exclusive measurement window with doubling OOM
+    // reclaim retry, settling exact driver bytes.
     let built = &model_runner.launch.engine_config;
     let sources = crate::modules::sources(&built.builtins, built.package.as_ref(), None)
         .context("reading the kernel sources of the weights' conversions")?;
-    let nvml = platform::Nvml::init()?;
-    let before = crate::memory::division::process_bytes(&nvml, device, 0, 0)?;
-    let modules = resolve(device, &keys).context("resolving the rank's kernels")?;
-    let converter = crate::modules::kernels::compiler()
-        .map(|compiler| Converter::new(compiler, &sources, device).map(Arc::new))
-        .transpose()
-        .context("loading the gather of runs of the weights' conversions")?;
-    let modules_bytes =
-        crate::memory::division::process_bytes(&nvml, device, 0, 0)?.saturating_sub(before);
+    let mut resolve_error: Option<anyhow::Error> = None;
+    let ((modules, converter), _modules_bytes) =
+        platform::private::measure_process_with_oom_retry(device, 64 << 20, || {
+            let loaded = (|| -> anyhow::Result<_> {
+                let modules = resolve(device, &keys).context("resolving the rank's kernels")?;
+                let converter = crate::modules::kernels::compiler()
+                    .map(|compiler| Converter::new(compiler, &sources, device).map(Arc::new))
+                    .transpose()
+                    .context("loading the gather of runs of the weights' conversions")?;
+                Ok((modules, converter))
+            })();
+            match loaded {
+                Ok(loaded) => Ok(loaded),
+                Err(error) => {
+                    if let Some(platform_err) = error.downcast_ref::<platform::Error>()
+                        && platform_err.is_out_of_memory()
+                    {
+                        return Err(platform_err.clone());
+                    }
+                    resolve_error = Some(error);
+                    Err(platform::Error::InvalidArgument(
+                        "non-OOM kernel resolution failure".to_owned(),
+                    ))
+                }
+            }
+        })
+        .map_err(|error| resolve_error.unwrap_or_else(|| anyhow::Error::new(error)))?;
     let kernels =
         Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
 
-    // Step 10: the weights, retained at the Storage Server and mapped on the device. A start
-    // beside a serving epoch asks it at once for the room of every weight the load adds, which a
-    // meta load of the model states; a publication the GPU's quota still refuses asks for its
-    // own room and is published again. A relaunch of a lost rank loads into the reservations the
-    // Storage Server kept for it, which no serving epoch can give back (`division::load_room`).
-    // The store converts weights between layouts on the rank's device with the built-in
-    // package's gather of runs, which a derivation from another epoch's copies may need.
-    let mut store = WeightStore::new(Arc::clone(&client), device)?.with_room(Arc::clone(room));
+    // Step 10: the weights, retained at the Storage Server and mapped on the device.
+    let mut store = WeightStore::new(Arc::clone(&client), device)?;
     if let Some(converter) = converter {
         store = store.with_converter(converter);
     }
     let store = Arc::new(store);
-    let available = {
-        let (quota, _) = client.usage(device)?;
-        client.load_room(&quota, device.memory_info()?.free)?
-    };
     // A rank whose blocks keep their weights in host storage holds its layer stack's matrices
     // there, as the meta load places them, before the load reads any (`memory::offload`).
     let loads = planned.into_loads();
@@ -1559,24 +1465,9 @@ fn load_rank(
             .offload(&loads, &scope)
             .context("placing the layer stack's weights in host storage")?;
     }
-    let asked = store
-        .ask_room(&loads, available)
-        .context("making room for the epoch's weights")?;
-    // The device's and the ledger's statement of the GPU once the room was made, before the
-    // derivation: what the load takes beside the ledger shows as `outside` growing.
+    // The device's and the ledger's statement of the GPU before derivation: what the load takes
+    // beside the ledger shows as `outside` growing.
     let (free, ledger, outside) = device_memory(&client, device)?;
-    if asked > 0 {
-        tracing::info!(
-            rank = model_runner.rank(),
-            device = %device,
-            asked,
-            available,
-            free,
-            ledger,
-            outside,
-            "the serving epoch made room for the weights the rank's load adds"
-        );
-    }
     // The weights another epoch retains on this host's GPUs or on peer hosts (`weight_peers`)
     // are derived on this rank's GPU from their copies, by the copy manifest the host's ranks
     // compute together, before the load maps them; the rest it reads.
@@ -1653,9 +1544,7 @@ fn load_rank(
         // allocating a second planning region beside serving (`Worker::measure`, `Graphs::over`,
         // `Graphs::plans`).
         if let Some(captured_peak) = pass.reached.values().copied().max() {
-            let standing = ops::allocator::ALIGNMENT
-                + pass.inputs.next_multiple_of(ops::allocator::ALIGNMENT)
-                + captured_peak;
+            let standing = pass.inputs.next_multiple_of(ops::allocator::ALIGNMENT) + captured_peak;
             pass.plan.region.grow_to(standing)?;
         }
         pass.plan.region.settle();
@@ -1744,35 +1633,12 @@ fn load_rank(
         None => 0,
     };
     regions.push(("expert transport", transport));
-    let tables = store.table_bytes();
-    let need = model_runner.division_room_needed(
-        &client,
-        device,
-        model.as_ref(),
-        &layout,
-        &regions,
-        tables,
-    )?;
-    if let Some(guard) = room_guard.take() {
-        guard.submit(need)?;
-    } else if let Some((gpu, wanted)) = need {
-        room.ask(&[(gpu, wanted)]).map_err(|reason| {
-            anyhow::anyhow!(
-                "the rank's division requires {wanted} bytes of room on its GPU, and no room was \
-                 made: {reason}"
-            )
-        })?;
-    }
-    let (slots, (units, first)) = model_runner.divide(
-        &client,
-        device,
-        &host,
-        model.as_ref(),
-        &layout,
-        &regions,
-        tables,
-    )?;
-    let replaces = replaces(&client, device, &host)?;
+    let (slots, (units, first)) =
+        model_runner.divide(&client, device, &host, model.as_ref(), &layout, &regions)?;
+    let replaces = host
+        .all_reduce_min(&[i64::from(!replaces_local)])
+        .context("agreeing whether the ranks replace processes of their epoch")?[0]
+        == 0;
 
     // A rank whose share holds fewer slots than the deployment runs serves with those: the
     // storages its slots take are sized by them from here on. Its buckets and its pools are the
@@ -1826,7 +1692,8 @@ fn load_rank(
         streams: Vec::new(),
         keys,
         kernels,
-        modules_bytes,
+        private,
+        _context,
         loaded: Loaded::Text(Box::new(TextRank {
             model,
             units,
@@ -2046,7 +1913,10 @@ fn profile_media(
     partitionings: &BTreeMap<String, crate::process::ranks::Partitioning>,
     records: &[Arc<hlse::request::Media>],
     profilers: usize,
-) -> Result<(crate::modules::kernels::Keys, crate::runner::media::Measured)> {
+) -> Result<(
+    crate::modules::kernels::Keys,
+    crate::runner::media::Measured,
+)> {
     let planned = MediaRunner::whole_plans(records);
     let count = profilers
         .clamp(1, MEDIA_PROFILERS)
@@ -2083,12 +1953,17 @@ fn profile_media(
                 .context("starting a thread of the rank's media profile")?;
             threads.push(thread);
         }
-        let mut found = vec![MediaRunner::profile(meta, functions, partitionings, &share(0))?];
+        let mut found = vec![MediaRunner::profile(
+            meta,
+            functions,
+            partitionings,
+            &share(0),
+        )?];
         for thread in threads {
             found.push(
-                thread
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("a thread of the rank's media profile panicked"))??,
+                thread.join().map_err(|_| {
+                    anyhow::anyhow!("a thread of the rank's media profile panicked")
+                })??,
             );
         }
         Ok(found)
@@ -2442,54 +2317,132 @@ fn communicator_over(
     let mut processes = vec![0u8; members * token.len()];
     host.all_gather_fixed(&token, &mut processes)?;
 
-    let mut own = None;
-    for (index, group) in collective.groups.iter().enumerate() {
-        let Some(&root) = group.first().filter(|_| group.len() > 1) else {
-            continue;
+    const MAX_NCCL_OOM_ATTEMPTS: usize = 6;
+    let mut reclaim_bytes: u64 = 256 << 20;
+    for attempt in 0..MAX_NCCL_OOM_ATTEMPTS {
+        let mut own = None;
+        for (index, group) in collective.groups.iter().enumerate() {
+            let Some(&root) = group.first().filter(|_| group.len() > 1) else {
+                continue;
+            };
+            let id = if host.rank() == root {
+                Some(platform::UniqueId::new()?)
+            } else {
+                None
+            };
+            let bytes = host.broadcast_bytes(id.as_ref().map(|id| &id.0[..]), root)?;
+            if mine.is_some_and(|(held, _)| held == index) {
+                own = Some(platform::UniqueId(bytes.try_into().map_err(
+                    |bytes: Vec<u8>| {
+                        anyhow::anyhow!("a communicator's id is 128 bytes, not {}", bytes.len())
+                    },
+                )?));
+            }
+        }
+
+        let mut outcome: Result<Option<platform::Communicator>, platform::Error> = Ok(None);
+        if let (Some((index, rank)), Some(id)) = (mine, own) {
+            let group = &collective.groups[index];
+            let all_local = group
+                .iter()
+                .all(|&m| &processes[m * token.len()..(m + 1) * token.len()] == token.as_slice());
+            let size = i32::try_from(group.len()).context("a group wider than NCCL addresses")?;
+            let member = i32::try_from(rank).context("a rank past what NCCL addresses")?;
+            let initialized = if all_local {
+                platform::Communicator::init_local(device, size, member, &id)
+            } else {
+                platform::Communicator::init(device, size, member, &id)
+            };
+            outcome = initialized.map(Some);
+        }
+
+        // All-gather per-rank init status across the host group so an OOM on any rank aborts
+        // every peer cleanly, triggers reclaim on the OOMing GPU(s), and retries with fresh IDs.
+        // Status codes: 0 = ok, 1 = OOM (retryable), 2 = non-OOM failure.
+        let status_byte: [u8; 1] = match &outcome {
+            Ok(_) => [0],
+            Err(err) if err.is_out_of_memory() => [1],
+            Err(_) => [2],
         };
-        let id = if host.rank() == root {
-            Some(platform::UniqueId::new()?)
-        } else {
-            None
+        let mut statuses = vec![0u8; members];
+        host.all_gather_fixed(&status_byte, &mut statuses)?;
+
+        let any_non_oom = statuses.contains(&2);
+        let any_oom = statuses.contains(&1);
+        if !any_non_oom && !any_oom {
+            let comm = outcome.context("joining a communicator")?;
+            if let Some(ref communicator) = comm
+                && let Some((index, rank)) = mine
+            {
+                let group = &collective.groups[index];
+                let all_local = group.iter().all(|&m| {
+                    &processes[m * token.len()..(m + 1) * token.len()] == token.as_slice()
+                });
+                let timing = communicator.init_timing();
+                tracing::info!(
+                    device = device.0,
+                    rank,
+                    size = group.len(),
+                    all_local,
+                    symmetric = communicator.symmetric().is_some(),
+                    primary_ctx_ms = timing.primary_ctx_ms,
+                    nccl_init_ms = timing.nccl_init_ms,
+                    multicast_ms = timing.multicast_ms,
+                    "communicator initialized"
+                );
+            }
+            return Ok(comm);
+        }
+
+        // Tear down any communicator that succeeded locally before retrying or failing.
+        let init_error = match outcome {
+            Ok(Some(comm)) => {
+                let _ = comm.abort();
+                None
+            }
+            Ok(None) => None,
+            Err(err) => Some(err),
         };
-        let bytes = host.broadcast_bytes(id.as_ref().map(|id| &id.0[..]), root)?;
-        if mine.is_some_and(|(held, _)| held == index) {
-            own = Some(platform::UniqueId(bytes.try_into().map_err(
-                |bytes: Vec<u8>| {
-                    anyhow::anyhow!("a communicator's id is 128 bytes, not {}", bytes.len())
-                },
-            )?));
+        let _ = platform::reclaim::flush();
+
+        if any_non_oom || attempt + 1 >= MAX_NCCL_OOM_ATTEMPTS {
+            match init_error {
+                Some(err) => return Err(err).context("joining a communicator"),
+                None => bail!(
+                    "joining a communicator failed on a peer rank (attempt {})",
+                    attempt + 1
+                ),
+            }
+        }
+
+        let mut reclaimed_local: u8 = 1;
+        if status_byte[0] == 1 {
+            tracing::warn!(
+                device = device.0,
+                attempt = attempt + 1,
+                reclaim_bytes,
+                "NCCL communicator initialization hit GPU OOM; requesting reclaim before collective retry"
+            );
+            let freed = platform::private::request_reclaim(device, reclaim_bytes)
+                .context("requesting GPU reclaim after NCCL communicator OOM")?;
+            let _ = platform::reclaim::flush();
+            reclaimed_local = u8::from(freed);
+            reclaim_bytes = reclaim_bytes.saturating_mul(2);
+        }
+        let mut reclaim_outcomes = vec![0u8; members];
+        host.all_gather_fixed(&[reclaimed_local], &mut reclaim_outcomes)?;
+        if reclaim_outcomes.contains(&0) {
+            match init_error {
+                Some(err) => {
+                    return Err(err).context("joining a communicator after reclaim exhausted");
+                }
+                None => {
+                    bail!("joining a communicator failed: peer GPU exhausted reclaim after OOM")
+                }
+            }
         }
     }
-    let (Some((index, rank)), Some(id)) = (mine, own) else {
-        return Ok(None);
-    };
-    let group = &collective.groups[index];
-    let all_local = group
-        .iter()
-        .all(|&m| &processes[m * token.len()..(m + 1) * token.len()] == token.as_slice());
-    let size = group.len();
-    let size = i32::try_from(size).context("a group wider than NCCL addresses")?;
-    let member = i32::try_from(rank).context("a rank past what NCCL addresses")?;
-    let communicator = if all_local {
-        platform::Communicator::init_local(device, size, member, &id)
-    } else {
-        platform::Communicator::init(device, size, member, &id)
-    }
-    .context("joining a communicator")?;
-    let timing = communicator.init_timing();
-    tracing::info!(
-        device = device.0,
-        rank = member,
-        size,
-        all_local,
-        symmetric = communicator.symmetric().is_some(),
-        primary_ctx_ms = timing.primary_ctx_ms,
-        nccl_init_ms = timing.nccl_init_ms,
-        multicast_ms = timing.multicast_ms,
-        "communicator initialized"
-    );
-    Ok(Some(communicator))
+    bail!("joining a communicator exhausted OOM retry attempts")
 }
 
 /// Process-unique 16-byte identity used to detect whether every member of a

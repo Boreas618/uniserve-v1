@@ -207,18 +207,47 @@ impl Scheduler {
     }
 
     /// Submits one import per listed owner of the runs its holder lacks, attaching a holder for
-    /// an owner that has none on the group with the most free slots. An owner no group has a
-    /// slot for is left to the switch.
+    /// an owner that has none on the group with the most free slots, skipping any owner whose
+    /// runs do not fit in the target arena's remaining free bytes so pre-copy never triggers
+    /// doomed `Shortage` round-trips when `rw` is still small before the switch.
     fn import_missing(&mut self, missing: Missing) {
         let Some(&transport) = self.transports.first() else {
             tracing::warn!("the Storage Server states no transport: nothing is pre-copied");
             return;
         };
+        let mut reserved: HashMap<u32, u64> = HashMap::new();
         for ((session, lent), runs) in missing {
+            let home = match self.holders.get(&(session, lent)) {
+                Some(holder) => holder.home,
+                None => match self.holder_home() {
+                    Some(home) => home,
+                    None => continue,
+                },
+            };
+            let mut needs: HashMap<u32, u64> = HashMap::new();
+            if let Some(group) = self.groups.get(home) {
+                for &(class, _, count) in &runs {
+                    if let Some(&region) = group.regions(class).first() {
+                        let arena = self.arena(region);
+                        let bytes = u64::from(count).saturating_mul(self.class_block_bytes(class));
+                        if bytes > 0 {
+                            *needs.entry(arena).or_insert(0) += bytes;
+                        }
+                    }
+                }
+            }
+            let fits = needs.iter().all(|(&arena, &need)| {
+                let (held, capacity) = self.allocator.usage(arena);
+                let in_round = reserved.get(&arena).copied().unwrap_or(0);
+                need <= capacity.saturating_sub(held).saturating_sub(in_round)
+            });
+            if !fits {
+                continue;
+            }
+            for (arena, bytes) in needs {
+                *reserved.entry(arena).or_insert(0) += bytes;
+            }
             if !self.holders.contains_key(&(session, lent)) {
-                let Some(home) = self.holder_home() else {
-                    continue;
-                };
                 let owner = OwnerId(self.next_owner);
                 self.next_owner += 1;
                 let group = self.groups[home].id();

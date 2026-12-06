@@ -19,8 +19,8 @@ use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceS
 use hlse_core::updater::{
     ActiveModel, Claim, Command, ContinuationModel, CopySource, EngineCommand, EngineEvent,
     EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure, FailureKind, Input, KeepWeights,
-    Node, Output, Program, ProgramModel, Publish, Relaunch, Restart, Revoke, RetentionModel, Room,
-    Scope, Spawn, Stop, TargetLaunch, Ticket, UpdateForm, UpdateSpec, Updater, WHOLE,
+    Node, Output, Program, ProgramModel, Publish, Relaunch, Restart, Revoke, RetentionModel, Scope,
+    Spawn, Stop, TargetLaunch, Ticket, UpdateForm, UpdateSpec, Updater, WHOLE,
 };
 
 // -------------------------------------------------------------------------------------------
@@ -436,12 +436,6 @@ fn command(launch: u64, c: &EngineCommand) -> JsonValue {
         EngineCommand::Grow { update } => {
             JsonValue::obj(vec![("k", s("grow")), ("to", JsonValue::uint(launch)), ("n", JsonValue::uint(*update))])
         }
-        EngineCommand::Room { id, refused } => JsonValue::obj(vec![
-            ("k", s("room")),
-            ("to", JsonValue::uint(launch)),
-            ("id", JsonValue::uint(*id)),
-            ("refused", JsonValue::Bool(!refused.is_empty())),
-        ]),
     }
 }
 
@@ -458,7 +452,6 @@ enum Held {
     Keep(KeepWeights),
     Relaunch(Relaunch),
     Revoke(Revoke),
-    Room(Room),
     Program(Program),
     Restart(Restart),
 }
@@ -549,17 +542,6 @@ impl Backend {
                     ]));
                     self.held.insert(r.ticket(), Held::Revoke(r));
                 }
-                Output::AskRoom(r) => {
-                    out.push(JsonValue::obj(vec![
-                        ("k", s("ask_room")),
-                        ("ticket", JsonValue::uint(r.ticket())),
-                        ("update", JsonValue::uint(r.update())),
-                        ("host", s(r.host())),
-                        ("launch", JsonValue::uint(r.launch())),
-                        ("id", JsonValue::uint(r.id())),
-                    ]));
-                    self.held.insert(r.ticket(), Held::Room(r));
-                }
                 Output::Program(p) => {
                     out.push(JsonValue::obj(vec![
                         ("k", s("program")),
@@ -638,8 +620,6 @@ impl Backend {
             }
             (Held::Revoke(r), "done") => r.revoked(now),
             (Held::Revoke(r), _) => r.failed(reason(), now),
-            (Held::Room(r), "done") => r.made(now),
-            (Held::Room(r), _) => r.refused(reason(), now),
             (Held::Program(p), "done") => p.swapped(now),
             (Held::Program(p), "declined") => p.declined(now),
             (Held::Program(p), _) => p.failed(reason(), now),
@@ -794,10 +774,6 @@ fn parse_event(v: &JsonValue) -> EngineEvent {
                 },
                 "shrunk" => EngineReport::Shrunk {
                     host: r.get("host").as_str().to_owned(),
-                },
-                "room_wanted" => EngineReport::RoomWanted {
-                    id: r.get("id").as_u64(),
-                    devices: Vec::new(),
                 },
                 "fault" => EngineReport::Fault(Failure::new(FailureKind::Fault, "fault".to_owned())),
                 "incorrect" => EngineReport::Fault(Failure::new(

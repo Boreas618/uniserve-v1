@@ -787,7 +787,6 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
             tracing::warn!(%device, %error, "trimming CUDA graph memory pool at generation boundary failed");
         }
         let after_graph = device.graph_memory_bytes().ok();
-        let free = device.memory_info().ok().map(|info| info.free);
         tracing::info!(
             %device,
             drained_buffers,
@@ -797,10 +796,13 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
             graph_reserved_before = before_graph.map(|(_, r)| r),
             graph_used_after = after_graph.map(|(u, _)| u),
             graph_reserved_after = after_graph.map(|(_, r)| r),
-            free_bytes = free,
             "reclaimed deferred CUDA resources and trimmed graph memory at batch boundary"
         );
     }
+
+    // Flush any deferred releases created by graph trimming before measuring and settling exact
+    // `Item::Process` bytes inside each device's exclusive measurement window.
+    let _ = platform::reclaim::flush();
 
     // The driver's host memory of the superseded generations' graphs, freed by the flush above,
     // lies in the capture arena: it goes back to the system off this thread, so the boundary's
@@ -808,7 +810,7 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
     crate::heap::release();
 
     // What the process holds is final for this boundary once the graph memory is trimmed: its
-    // reservation follows it.
+    // reservation follows the exact NVML reading inside each device's measurement window.
     binding
         .settle_process()
         .context("setting the process's reservation to what it holds once released")

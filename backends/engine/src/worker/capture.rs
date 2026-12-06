@@ -625,8 +625,8 @@ fn capture_bucket(
     let began = Instant::now();
     let resident = work.resident.get(&(runner, bucket.clone())).copied();
     let instantiated = match (work.serving.is_some(), device, resident) {
-        (true, Some(device), Some(bytes)) => {
-            graph.instantiate(device, Some(bytes))?;
+        (true, Some(device), Some(_)) => {
+            graph.instantiate(device, None)?;
             true
         }
         _ => false,

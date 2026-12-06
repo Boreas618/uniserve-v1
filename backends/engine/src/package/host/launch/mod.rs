@@ -198,7 +198,10 @@ impl TensorHost {
 
     /// The step's token history, lent read-only: the history the model's trace declared, which
     /// every step of a model that declares one lends.
-    pub(super) fn token_history(&mut self, handles: &mut Handles<ObjectEntry>) -> Result<u32, String> {
+    pub(super) fn token_history(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+    ) -> Result<u32, String> {
         let history = self
             .step()?
             .token_history
@@ -230,7 +233,11 @@ impl TensorHost {
         Ok(shape.into_iter().map(|extent| extent as u64).collect())
     }
 
-    pub(super) fn tensor_dtype(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> Result<u32, String> {
+    pub(super) fn tensor_dtype(
+        &self,
+        handles: &Handles<ObjectEntry>,
+        tensor: u32,
+    ) -> Result<u32, String> {
         match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor) | Slot::Opened(tensor, _)) => code(tensor.dtype()),
             Some(Slot::Pending(pending)) => code(pending.meta.dtype()),
@@ -253,7 +260,11 @@ impl TensorHost {
         Ok(strides.into_iter().map(|s| s as u64).collect())
     }
 
-    pub(super) fn tensor_offset(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> Result<u64, String> {
+    pub(super) fn tensor_offset(
+        &self,
+        handles: &Handles<ObjectEntry>,
+        tensor: u32,
+    ) -> Result<u64, String> {
         match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor) | Slot::Opened(tensor, _)) => {
                 Ok(tensor.layout().start_offset() as u64)
@@ -972,7 +983,10 @@ impl TensorHost {
 
     /// The rows one launch of the transport sends or takes back, `[tokens, hidden]`: at most one
     /// rank's block of it.
-    pub(super) fn exchanged_rows(tokens: usize, exchange: &nn::ExpertExchange) -> Result<u32, String> {
+    pub(super) fn exchanged_rows(
+        tokens: usize,
+        exchange: &nn::ExpertExchange,
+    ) -> Result<u32, String> {
         u32::try_from(tokens)
             .ok()
             .filter(|tokens| *tokens <= exchange.rank_rows)

@@ -861,6 +861,7 @@ fn the_lessee_moves_none_of_the_pages_another_session_s_tables_name() {
     while let Some(output) = fixture.pool.next_asked() {
         match output {
             Output::Move(token) => moved.push((token.owner(), token.page())),
+            Output::Fixed { fixed: true, .. } => {}
             Output::Refused { count, .. } => refused += count,
             other => panic!("{other:?}"),
         }
@@ -948,7 +949,11 @@ fn a_step_answered_after_its_session_closed_leaves_no_page_held() {
     assert!(free.remove(&(2 * PAGE)));
     crate::machine::Machine::take(&mut fixture.pool, question.answer(vec![Some(2 * PAGE)]));
 
-    // The page placed for the closed session returns to the lessee's allocator.
+    // The page placed for the closed session is retired (stated fixed) and then returned to the
+    // lessee's allocator.
+    assert!(
+        matches!(fixture.pool.next_asked(), Some(Output::Fixed { queue, pages, fixed: true }) if queue == QUEUE && pages == [page(2)])
+    );
     assert!(
         matches!(fixture.pool.next_asked(), Some(Output::Freed { queue, pages }) if queue == QUEUE && pages == [page(2)])
     );
@@ -1010,13 +1015,17 @@ fn a_resumed_move_goes_to_the_queue_pair_whose_allocator_named_it() {
 
     // The serving workers end it, their batch 1, which already ended, the last to read the old
     // place: the serving tables name the new place, which the lessee's allocator learns is
-    // fixed; the old place is free with the end, and the lessee's allocator learns it.
+    // fixed; the old place is free with the end, and the still-open previous mover learns it
+    // strictly before the new lessee's allocator (`NoStaleCarryReuse`).
     crate::machine::Machine::take(
         &mut fixture.pool,
         resumed.finished(true, vec![(GroupId(0), 1)]),
     );
     assert!(
         matches!(fixture.pool.next_asked(), Some(Output::Fixed { queue, pages, fixed: true }) if queue == target && pages == [page(4)])
+    );
+    assert!(
+        matches!(fixture.pool.next_asked(), Some(Output::Freed { queue, pages }) if queue == QUEUE && pages == [page(1)])
     );
     assert!(
         matches!(fixture.pool.next_asked(), Some(Output::Freed { queue, pages }) if queue == target && pages == [page(1)])
@@ -1101,6 +1110,7 @@ fn the_lessee_moves_no_page_another_session_pinned() {
     while let Some(output) = fixture.pool.next_asked() {
         match output {
             Output::Move(token) => moved.push((token.owner(), token.page())),
+            Output::Fixed { fixed: true, .. } => {}
             Output::Refused { count, .. } => refused += count,
             other => panic!("{other:?}"),
         }
@@ -1885,7 +1895,12 @@ fn re_admitting_a_client_while_a_previous_task_runs_does_not_overwrite_its_copie
         classes(),
         vec![(
             PREFILL,
-            group(0, 1, vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]], PART),
+            group(
+                0,
+                1,
+                vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]],
+                PART,
+            ),
         )],
     );
     fixture.pool.take(
@@ -1901,7 +1916,13 @@ fn re_admitting_a_client_while_a_previous_task_runs_does_not_overwrite_its_copie
     );
     assert_eq!(
         fixture.pool.next_completion(),
-        Some((QUEUE, req1, Completion::Refused { cause: Cause::Request }))
+        Some((
+            QUEUE,
+            req1,
+            Completion::Refused {
+                cause: Cause::Request
+            }
+        ))
     );
     fixture.checked();
 
@@ -2677,4 +2698,457 @@ fn dual_arena_shared_quota_enforces_cap_persists_image_and_conserves_segments() 
         )
         .expect("every ro segment withdraws cleanly");
     }
+}
+
+/// A move started by the previous lessee and retired across a `Lease` handoff delivers
+/// `Output::Freed` to the still-open previous mover strictly before delivering `Output::Freed` to
+/// the new lessee (`NoStaleCarryReuse`). If the previous mover already closed, only the new
+/// lessee receives `Output::Freed`.
+#[test]
+fn a_move_carried_across_lease_sends_freed_to_open_mover_before_lessee() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let target = (2, 0);
+
+    // SERVING starts moving page 1 -> page 4.
+    fixture.pool.advance(SERVING, GroupId(0), 1);
+    let Some(Output::Migrate(question)) = fixture.pool.next_asked() else {
+        panic!("a batch's end asks the lessee for its moves")
+    };
+    let moves = vec![(page(1), Location::Page(page(4)))];
+    crate::machine::Machine::take(&mut fixture.pool, question.answer(moves));
+    let Some(Output::Move(moving)) = fixture.pool.next_asked() else {
+        panic!("the ledger accepts the move")
+    };
+
+    // Target takes the lease while SERVING's move is in flight, then SERVING's move finishes
+    // waiting on SERVING step 2.
+    let lease_req = fixture.submit(
+        target,
+        Request::Lease {
+            arena: u32::from(UNITS),
+        },
+    );
+    assert_eq!(fixture.response(lease_req), Some(Completion::Done));
+    while fixture.pool.next_asked().is_some() {}
+
+    crate::machine::Machine::take(
+        &mut fixture.pool,
+        moving.finished(true, vec![(GroupId(0), 2)]),
+    );
+    while fixture.pool.next_asked().is_some() {}
+
+    // Advance SERVING to step 2 while SERVING is still open: SERVING must get Freed(page 1)
+    // strictly BEFORE target gets Freed(page 1).
+    fixture.pool.advance(SERVING, GroupId(0), 2);
+    let mut freed = Vec::new();
+    while let Some(out) = fixture.pool.next_asked() {
+        if let Output::Freed { queue, pages } = out {
+            freed.push((queue, pages));
+        }
+    }
+    assert_eq!(
+        freed,
+        vec![(QUEUE, vec![page(1)]), (target, vec![page(1)])],
+        "open previous mover must receive Freed strictly before new lessee"
+    );
+    fixture.checked();
+
+    // Closed previous mover case: once SERVING closes before the retirement comes due, only the
+    // new lessee receives Freed (never a closed session).
+    let mut fixture2 = paged_fixture();
+    fixture2.attach(1, GroupId(0));
+    assert_eq!(fixture2.allocate(1, 0, 1), [1]);
+    assert_eq!(
+        fixture2.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    admit_beside(&mut fixture2, 2, 2).unwrap();
+    fixture2.pool.advance(SERVING, GroupId(0), 1);
+    let Some(Output::Migrate(q2)) = fixture2.pool.next_asked() else {
+        panic!("migrate asked");
+    };
+    crate::machine::Machine::take(
+        &mut fixture2.pool,
+        q2.answer(vec![(page(1), Location::Page(page(4)))]),
+    );
+    let Some(Output::Move(mv2)) = fixture2.pool.next_asked() else {
+        panic!("move started");
+    };
+    let lr2 = fixture2.submit(
+        target,
+        Request::Lease {
+            arena: u32::from(UNITS),
+        },
+    );
+    assert_eq!(fixture2.response(lr2), Some(Completion::Done));
+    while fixture2.pool.next_asked().is_some() {}
+    crate::machine::Machine::take(
+        &mut fixture2.pool,
+        mv2.finished(true, vec![(GroupId(0), 2)]),
+    );
+    while fixture2.pool.next_asked().is_some() {}
+
+    // Close SERVING: SERVING's groups advance to u64::MAX, releasing page 1 to target alone.
+    fixture2.pool.end(SERVING);
+    let mut freed2 = Vec::new();
+    while let Some(out) = fixture2.pool.next_asked() {
+        if let Output::Freed { queue, pages } = out {
+            freed2.push((queue, pages));
+        }
+    }
+    assert_eq!(
+        freed2,
+        vec![(target, vec![page(1)])],
+        "closed previous mover must not receive Freed"
+    );
+    fixture2.checked();
+}
+
+/// Authoritative session-mapped cap (`ActiveWriterCapExact` + `NoAllocPastPeerMapped` +
+/// `DrainedLenderUnblocksSuccessor`):
+/// - An active-writer peer caps a segmented device region's `Resize` growth to its mapped units.
+/// - Once an older predecessor (`epoch 1 < epoch 2`) finishes lending all live owners, it becomes
+///   a passive read-only lender, `Output::RegionCapLifted` fires immediately, and epoch 2 grows
+///   uncapped without waiting for epoch 1 to close.
+/// - Epoch 1 cannot `Pin` a block placed past its mapped virtual range.
+/// - In the rollback/canary direction (`epoch 1 <= epoch 2`), epoch 2 remains an active writer
+///   even after lending.
+/// - `mapped` round-trips cleanly through `Snapshot` / `BufferPool::resume`.
+#[test]
+fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately() {
+    let mut pool = BufferPool::new((1_000, 1_000));
+    let mut layout1 = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    layout1.regions[0].units = 0;
+    layout1.regions[0].limit = 8;
+    layout1.regions[1].units = 4;
+    layout1.regions[1].limit = 5;
+    pool.admit(1, &layout1).unwrap();
+    let units_reg = pool.region_number("units").unwrap();
+
+    // Epoch 1 grants 8 units (segments 1/0 and 1/1), then Epoch 2 opens mapping all 8.
+    let seg1_0 = Segment {
+        epoch: 1,
+        ordinal: 0,
+    };
+    let seg1_1 = Segment {
+        epoch: 1,
+        ordinal: 1,
+    };
+    let seg2_1 = Segment {
+        epoch: 2,
+        ordinal: 1,
+    };
+    pool.grant_segments_for(units_reg, 0, &[(seg1_0, 4), (seg1_1, 4)], Some(1))
+        .unwrap();
+
+    let mut layout2 = layout1.clone();
+    layout2.epoch = 2;
+    pool.admit(2, &layout2).unwrap();
+
+    // Epoch 1 withdraws segment 1/1 (units 4..8), so Epoch 1 now maps only 4 units.
+    pool.withdraw_segment_for(units_reg, seg1_1, Some(1))
+        .unwrap();
+    assert_eq!(pool.active_peer_cap(2, units_reg), Some(4));
+
+    // Epoch 2 grants segment 2/1 at units 4..8 so quota has 8 units, while Epoch 1 still maps 4.
+    pool.grant_segments_for(units_reg, 4, &[(seg2_1, 4)], Some(2))
+        .unwrap();
+    assert_eq!(pool.active_peer_cap(2, units_reg), Some(4));
+
+    // Snapshot / resume preserves `mapped` and `active_peer_cap`.
+    while pool.next_asked().is_some() {}
+    let snap = pool.snapshot().unwrap();
+    let (mut pool, _) = BufferPool::resume(snap).unwrap();
+    assert_eq!(pool.active_peer_cap(2, units_reg), Some(4));
+
+    let q1 = (1, 0);
+    let q2 = (2, 0);
+    // Epoch 2 takes the lease and tries to grow to 8 units while Epoch 1 is still an active writer
+    // (has an unlent owner 1): Resize MUST cap at 4 units (`NoAllocPastPeerMapped`).
+    pool.take(
+        q1,
+        RequestId(1),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((q, RequestId(1), Completion::Attached { .. })) if q == q1
+    ));
+    pool.take(
+        q2,
+        RequestId(1),
+        Request::Lease {
+            arena: u32::from(units_reg),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(1), Completion::Done))
+    );
+    while pool.next_asked().is_some() {}
+
+    pool.take(
+        q2,
+        RequestId(2),
+        Request::Resize {
+            arena: u32::from(units_reg),
+            bytes: 8 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(2), Completion::Resized { bytes: 4 * PAGE }))
+    );
+
+    // Epoch 1 lends its only live owner -> transitions to passive read-only lender ->
+    // `Output::RegionCapLifted { client: 2, region: units_reg, cap_units: None }` fires immediately!
+    pool.take(
+        q1,
+        RequestId(2),
+        Request::Lend {
+            owner: OwnerId(1),
+            lease: 100,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(2), Completion::Done))
+    );
+    let mut saw_lift = false;
+    while let Some(out) = pool.next_asked() {
+        if out
+            == (Output::RegionCapLifted {
+                client: 2,
+                region: units_reg,
+                cap_units: None,
+            })
+        {
+            saw_lift = true;
+        }
+    }
+    assert!(
+        saw_lift,
+        "completing predecessor's final Lend must emit RegionCapLifted immediately"
+    );
+    assert_eq!(pool.active_peer_cap(2, units_reg), None);
+
+    // Now Epoch 2 retries Resize to 8 units -> succeeds uncapped (`DrainedLenderUnblocksSuccessor`)!
+    pool.take(
+        q2,
+        RequestId(3),
+        Request::Resize {
+            arena: u32::from(units_reg),
+            bytes: 8 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(3), Completion::Resized { bytes: 8 * PAGE }))
+    );
+
+    // Epoch 2 places and commits a block at offset `5 * PAGE` (past Epoch 1's 4 mapped units).
+    // Epoch 1 must NOT be able to pin it (`block_within_client_mapped` stops short).
+    pool.take(
+        q2,
+        RequestId(4),
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((q, RequestId(4), Completion::Attached { .. })) if q == q2
+    ));
+    pool.take(
+        q2,
+        RequestId(5),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(2), vec![(KV, 1)])],
+        },
+    );
+    let Some(Output::Allocate(alloc_q)) = pool.next_asked() else {
+        panic!("Grow asks Allocate");
+    };
+    crate::machine::Machine::take(&mut pool, alloc_q.answer(vec![Some(5 * PAGE)]));
+    let _ = pool.next_completion();
+    pool.take(
+        q2,
+        RequestId(6),
+        Request::Commit {
+            owner: OwnerId(2),
+            class: KV,
+            at: 0,
+            key: key(42),
+            tokens: 16,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(6), Completion::Committed))
+    );
+
+    pool.take(
+        q1,
+        RequestId(3),
+        Request::Attach {
+            owner: OwnerId(3),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((q, RequestId(3), Completion::Attached { .. })) if q == q1
+    ));
+    pool.take(
+        q1,
+        RequestId(4),
+        Request::Pin {
+            owner: OwnerId(3),
+            class: KV,
+            at: 0,
+            keys: vec![key(42)],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((
+            q1,
+            RequestId(4),
+            Completion::Pinned {
+                blocks: Vec::new(),
+                host: 0,
+            }
+        )),
+        "session must not pin a cached block past its mapped virtual range"
+    );
+
+    // Rollback/canary direction (`epoch 1 <= epoch 2`): even if Epoch 2 lends all its owners,
+    // Epoch 2 is newer so it still caps Epoch 1 (`active_peer_cap(1, units_reg) == Some(8)`).
+    pool.take(
+        q2,
+        RequestId(7),
+        Request::Lend {
+            owner: OwnerId(2),
+            lease: 100,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(7), Completion::Done))
+    );
+    assert_eq!(
+        pool.active_peer_cap(1, units_reg),
+        Some(8),
+        "newer peer epoch must still cap older caller epoch (canary/rollback safety)"
+    );
+    pool.check().unwrap();
+}
+
+/// Authoritative tail-reclaim queries (`running_reach`, `tail_unheld_blocks`,
+/// `plan_tail_reclaim`, `reclaimable_tail_order`) never cut below pinned active/retired/moving
+/// ranges (`NoReclaimBelowReach`) and always prioritize unpinned retained read-only cache before
+/// writable workspace (`NoReclaimRwBeforeRoUnpinned`).
+#[test]
+fn authoritative_tail_reclaim_respects_running_reach_and_orders_ro_before_rw() {
+    use crate::buffer_pool::{TailReclaimEntry, reclaimable_tail_order};
+
+    let mut fixture = paged_fixture();
+    // Owner 1 commits block 10 at offset `1 * PAGE` and releases/detaches -> unheld cached block.
+    // Owner 2 holds active block at offset `2 * PAGE` -> pinned (`running_reach == 3 * PAGE`).
+    // Owner 3 commits block 20 at offset `3 * PAGE` and releases/detaches -> unheld cached block
+    // strictly past `running_reach` (`region_reach == 4 * PAGE`).
+    fixture.attach(1, PREFILL);
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    assert_eq!(
+        fixture.commit(1, 0, 10, Vec::new()),
+        Some(Completion::Committed)
+    );
+    assert_eq!(fixture.release(1, 0, 1, Vec::new()), Some(Completion::Done));
+    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+
+    fixture.attach(2, PREFILL);
+    assert_eq!(fixture.allocate(2, 0, 1), [2]);
+
+    fixture.attach(3, PREFILL);
+    assert_eq!(fixture.allocate(3, 0, 1), [3]);
+    assert_eq!(
+        fixture.commit(3, 0, 20, Vec::new()),
+        Some(Completion::Committed)
+    );
+    assert_eq!(fixture.release(3, 0, 1, Vec::new()), Some(Completion::Done));
+    assert_eq!(fixture.detach(3, Vec::new()), Some(Completion::Done));
+    fixture.advance(PREFILL, 1);
+
+    fixture.checked();
+
+    assert_eq!(fixture.pool.region_reach(UNITS), 4 * PAGE);
+    assert_eq!(fixture.pool.running_reach(UNITS), 3 * PAGE);
+
+    let plan = fixture.pool.plan_tail_reclaim(UNITS, true, PAGE);
+    assert_eq!(plan.reach_bytes, 4 * PAGE);
+    assert_eq!(plan.running_reach_bytes, 3 * PAGE);
+    assert_eq!(
+        plan.safe_bound_bytes,
+        3 * PAGE,
+        "safe_bound_bytes must never drop below running_reach (NoReclaimBelowReach)"
+    );
+
+    let tail_unheld = fixture.pool.tail_unheld_blocks(UNITS, 3 * PAGE);
+    assert_eq!(tail_unheld.len(), 1);
+    assert_eq!(tail_unheld[0].1, key(20));
+
+    // Ordering: retained RO with unpinned tail strictly precedes RW workspace; completely pinned RO
+    // follows unpinned RW.
+    let rw_unpinned = TailReclaimEntry {
+        region: 0,
+        retained: false,
+        target_bytes: PAGE,
+        reach_bytes: PAGE,
+        running_reach_bytes: 0,
+        immediately_free_bytes: 4 * PAGE,
+        unpinned_tail_bytes: 4 * PAGE,
+        releasable_bytes: 4 * PAGE,
+    };
+    let ro_partial = TailReclaimEntry {
+        region: 1,
+        retained: true,
+        target_bytes: PAGE,
+        reach_bytes: 6 * PAGE,
+        running_reach_bytes: 3 * PAGE,
+        immediately_free_bytes: 0,
+        unpinned_tail_bytes: 3 * PAGE,
+        releasable_bytes: 5 * PAGE,
+    };
+    let ro_pinned = TailReclaimEntry {
+        region: 2,
+        retained: true,
+        target_bytes: PAGE,
+        reach_bytes: 6 * PAGE,
+        running_reach_bytes: 6 * PAGE,
+        immediately_free_bytes: 0,
+        unpinned_tail_bytes: 0,
+        releasable_bytes: 5 * PAGE,
+    };
+    let ordered = reclaimable_tail_order(&vec![ro_pinned, rw_unpinned, ro_partial]);
+    assert_eq!(
+        ordered.iter().map(|e| e.region).collect::<Vec<_>>(),
+        vec![1, 0, 2],
+        "unpinned retained RO (1) must precede RW (0), which precedes fully pinned RO (2)"
+    );
 }

@@ -348,9 +348,9 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         shipped_guards=(
             VerbatimGuard(
                 rel_path="backends/engine/src/process/epoch/mod.rs",
-                snippet="""        if let Err(refusal) = head.withdraw(&name, segment) {
-            return (from, Err(refusal));
-        }""",
+                snippet="""            if let Err(refusal) = head.withdraw(&name, segment) {
+                return (from, Err(refusal));
+            }""",
             ),
             VerbatimGuard(
                 rel_path="core/src/buffer_pool/sessions.rs",

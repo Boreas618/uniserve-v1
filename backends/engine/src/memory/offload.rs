@@ -539,11 +539,6 @@ impl HostLayers {
         self.plan.strays(key)
     }
 
-    /// The device bytes the stack takes: its slots.
-    pub(crate) fn device_bytes(&self) -> u64 {
-        self.plan.slot_bytes()
-    }
-
     /// The tensor of `shape` elements over `key`'s place in its layer's range.
     fn tensor(&self, key: &WeightKey, shape: &Shape) -> Result<Tensor> {
         let place = self.plan.places[key];

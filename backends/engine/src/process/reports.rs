@@ -18,10 +18,10 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context as _, Result};
 use crossbeam_channel::Sender;
 use proto::config::Tuning;
-use service::Connection;
+use service::{Connection, lock};
 
-use super::lifecycle::{self, Lifecycle, Update};
-use super::{Completed, Job, MainProcess, daemon, epoch, generation, operations, shapes};
+use super::lifecycle::{self, Lifecycle};
+use super::{Completed, Job, MainProcess, daemon, epoch, generation, operations};
 use crate::executor::messages::{RankOperation, RankReports};
 use crate::memory::client::StorageClient;
 use crate::process::binding::WeightsUpdated;
@@ -783,68 +783,6 @@ impl MainProcess {
         }));
     }
 
-    /// `MeasureRoom`: what a generation update that captures the graphs again (`recapture`) or
-    /// of the command's graph options would take on every rank's device beside the serving
-    /// graphs, measured on a thread of its own ([`generation::room`]); nothing is loaded.
-    pub(super) fn measure_room(
-        &mut self,
-        front: usize,
-        measure: proto::request::wire::MeasureRoom,
-    ) {
-        let Some(engine) = self.engine.as_ref() else {
-            return self.operated(front, measure.id, Err(starting()));
-        };
-        let workers = engine.workers.clone();
-        let binding = Arc::clone(&engine.binding);
-        let (id, recapture) = (measure.id, measure.recapture);
-        let stated = measure
-            .graphs
-            .map(proto::config::GraphOptions::try_from)
-            .transpose()
-            .map_err(|error| anyhow::anyhow!("the generation's graph options: {error}"));
-        let options = stated.and_then(|stated| match stated {
-            Some(stated) if stated != self.options => {
-                // A generation whose packages' probes attach to other device functions captures
-                // every graph again, with the stamps moved.
-                let recapture = crate::probes::device(&stated.builtins, stated.package.as_ref())
-                    != crate::probes::device(&self.options.builtins, self.options.package.as_ref());
-                let runners = shapes::runner_options(&self.launch.engine_config, &stated)?;
-                let reshapes = stated.reshapes(&self.options);
-                Ok(Some(generation::Options {
-                    stated,
-                    runners,
-                    reshapes,
-                    recapture,
-                    serving: self.options.clone(),
-                }))
-            }
-            _ => Ok(None),
-        });
-        let options = match options {
-            Ok(options) => options,
-            Err(error) => return self.operated(front, id, Err(error)),
-        };
-        self.work(Box::new(move || {
-            let rooms =
-                generation::room(&workers, &binding, (recapture, options.as_ref())).map(|rooms| {
-                    let devices = rooms
-                        .into_iter()
-                        .map(|room| wire::DeviceRoom {
-                            gpu: room.gpu.to_vec(),
-                            extra: room.extra,
-                            room: room.room,
-                        })
-                        .collect();
-                    Some(wire::operated::Reports::Rooms(wire::Rooms { devices }))
-                });
-            Completed::Operated {
-                front,
-                id,
-                result: Box::new(rooms),
-            }
-        }));
-    }
-
     /// An attach ended: the daemon at `address` is a further front, told what this engine is.
     /// When `process` is present (cross-host leader handover), the new leader's process link
     /// replaces the previous one before announcing `State` on the new request front.
@@ -973,68 +911,42 @@ impl MainProcess {
                     result: Box::new(woken.map(|_| None)),
                 }
             }),
-            Ok(wire::CacheChange::Grow) => Box::new(move || {
-                let grown = epoch::grow(&schedulers, &head, &binding);
-                Completed::Operated {
-                    front,
-                    id,
-                    result: Box::new(grown.map(|_| None)),
-                }
-            }),
-            Ok(wire::CacheChange::MakeRoom) => {
-                let room = resize.room_bytes;
-                let devices = match device_bytes(&resize.device_bytes) {
-                    Ok(devices) => devices,
-                    Err(error) => return self.operated(front, id, Err(error)),
-                };
-                // A device-targeted `MakeRoom` (`room == 0`) is a no-op for engines with no rank
-                // on any listed GPU; answer immediately instead of queuing behind an in-flight
-                // KV drain on this engine's own GPUs.
-                if room == 0 && !binding.touches_devices(&devices) {
-                    return self.operated(front, id, Ok(None));
-                }
-                // The KV cache gives no room while this engine prepares a generation: the
-                // segments it would give back would lie under the generation's instantiations.
-                if let Update::Preparing(generation) = self.update {
-                    return self.operated(
-                        front,
-                        id,
-                        Err(anyhow::anyhow!(
-                            "the engine prepares generation {generation}, and its KV cache gives \
-                             no room while a generation prepares"
-                        )),
-                    );
-                }
-                let wait = self.launch.engine_config.worker.compare_timeout;
+            Ok(wire::CacheChange::Grow) => {
+                let switch_host = Arc::clone(&self.switch_host);
                 Box::new(move || {
-                    let made = operations::make_room(
-                        &schedulers,
-                        &head,
-                        &binding,
-                        (room, &devices),
-                        false,
-                        wait,
-                    );
+                    let grown = epoch::grow(&schedulers, &head, &binding);
+                    if lock(&switch_host).ready_to_detach()
+                        && let Err(error) = operations::reclaim::detach_switch_host(
+                            &schedulers,
+                            &head,
+                            &binding,
+                            &switch_host,
+                        )
+                    {
+                        tracing::warn!(
+                            error = %format!("{error:#}"),
+                            "detaching temporary switch host regions after CacheChange::Grow failed"
+                        );
+                    }
                     Completed::Operated {
                         front,
                         id,
-                        result: Box::new(made.map(|()| None)),
+                        result: Box::new(grown.map(|_| None)),
                     }
                 })
             }
             Ok(wire::CacheChange::Fraction) => {
-                let (config, fractions, lent) =
-                    match lowered_shares(&self.launch.engine_config, resize) {
-                        Ok(lowered) => lowered,
-                        Err(error) => return self.operated(front, id, Err(error)),
-                    };
+                let (config, fractions) = match lowered_shares(&self.launch.engine_config, resize) {
+                    Ok(lowered) => lowered,
+                    Err(error) => return self.operated(front, id, Err(error)),
+                };
                 let wait = self.launch.engine_config.worker.compare_timeout;
                 Box::new(move || {
                     let lowered = operations::set_shares(
                         &schedulers,
                         &head,
                         &binding,
-                        (&fractions, lent),
+                        &fractions,
                         true,
                         wait,
                     );
@@ -1055,41 +967,31 @@ impl MainProcess {
     }
 }
 
-/// The engine configuration `resize` sets the shares of the GPUs of, every deployment rank's
-/// share of its GPU under it, by the rank's number (`WorkerGroupConfig::device_fraction`), and
-/// the fraction of each GPU an epoch update lends the quota beside the shares
-/// (`ResizeCache::lent`). The command states each limit whole, the deployment's and each
-/// group's, with the lend inside it, so an engine that knows no lend reads them as its shares;
-/// each share is the limit less the lend. The configuration states the shares alone, which a
-/// relaunch divides by: the lend is the update's, never the deployment's.
+/// The engine configuration `resize` sets the shares of the GPUs of, and every deployment rank's
+/// share of its GPU under it, by the rank's number (`WorkerGroupConfig::device_fraction`).
 ///
 /// # Errors
 ///
-/// A limit that is no fraction of a GPU, a lend that is none or leaves a limit no share, or a
-/// rank the configuration's groups do not place.
+/// A limit that is no fraction of a GPU in `(0, 1]`, or a rank the configuration's groups do not
+/// place.
 pub(super) fn lowered_shares(
     config: &proto::config::EngineConfig,
     resize: &wire::ResizeCache,
-) -> Result<(proto::config::EngineConfig, BTreeMap<u32, f64>, f64)> {
-    let lent = resize.lent;
-    anyhow::ensure!(
-        lent.is_finite() && (0.0..1.0).contains(&lent),
-        "the fraction an update lends must lie in [0, 1), not {lent}"
-    );
-    let limit = |fraction: f64| fraction.is_finite() && fraction > lent && fraction <= 1.0;
+) -> Result<(proto::config::EngineConfig, BTreeMap<u32, f64>)> {
+    let limit = |fraction: f64| fraction.is_finite() && fraction > 0.0 && fraction <= 1.0;
     anyhow::ensure!(
         limit(resize.deployment_fraction) && resize.group_fractions.values().copied().all(limit),
-        "the GPUs' limits must be fractions in ({lent}, 1], the lend {lent} within each"
+        "the GPUs' limits must be fractions in (0, 1]"
     );
     let mut lowered = config.clone();
-    lowered.mem_fraction_static = resize.deployment_fraction - lent;
+    lowered.mem_fraction_static = resize.deployment_fraction;
     for group in &mut lowered.parallel.worker_groups {
         if let Some(&fraction) = resize.group_fractions.get(group.id.0.as_str()) {
-            group.mem_fraction_static = Some(fraction - lent);
+            group.mem_fraction_static = Some(fraction);
         }
     }
     let fractions = device_fractions(&lowered)?;
-    Ok((lowered, fractions, resize.lent))
+    Ok((lowered, fractions))
 }
 
 /// The fraction of its GPU each rank of `config` states as its quota limit, by rank: its group's
@@ -1311,26 +1213,6 @@ fn rank_reports(reports: RankReports) -> Option<wire::operated::Reports> {
     })
 }
 
-/// The bytes a `MakeRoom` states for each GPU it names, by the GPU's identity.
-///
-/// # Errors
-///
-/// An identity that is not the sixteen bytes of a GPU's UUID.
-pub(super) fn device_bytes(devices: &[wire::DeviceBytes]) -> Result<BTreeMap<[u8; 16], u64>> {
-    devices
-        .iter()
-        .map(|device| {
-            let gpu: [u8; 16] = device.gpu.as_slice().try_into().map_err(|_| {
-                anyhow::anyhow!(
-                    "a GPU's identity is 16 bytes, and a room names one of {}",
-                    device.gpu.len()
-                )
-            })?;
-            Ok((gpu, device.bytes))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixStream;
@@ -1391,29 +1273,26 @@ mod tests {
         assert_eq!(frames, ["failed", "migratable"]);
     }
 
-    /// A fraction change states each GPU's limit whole with an epoch update's lend inside it: the
-    /// share every rank keeps its KV cache to, and the configuration a relaunch divides by, is the
-    /// limit less the lend, and a lend that leaves a limit no share is refused.
+    /// A fraction change sets each GPU's share directly and rejects fractions outside `(0, 1]`.
     #[test]
-    fn a_resize_states_each_share_as_its_limit_less_the_lend() {
+    fn a_resize_validates_and_lowers_shares() {
         let config = testkit::serving::launch().engine_config;
-        let resize = |deployment_fraction: f64, lent: f64| wire::ResizeCache {
+        let resize = |deployment_fraction: f64| wire::ResizeCache {
             change: wire::CacheChange::Fraction as i32,
             deployment_fraction,
-            lent,
             ..wire::ResizeCache::default()
         };
 
-        let (lowered, fractions, lent) = super::lowered_shares(&config, &resize(0.975, 0.125))
-            .expect("a limit that holds its lend");
+        let (lowered, fractions) =
+            super::lowered_shares(&config, &resize(0.85)).expect("a valid GPU share");
         assert!((lowered.mem_fraction_static - 0.85).abs() < 1e-12);
         assert!(!fractions.is_empty());
         assert!(
             fractions.values().all(|share| (share - 0.85).abs() < 1e-12),
             "{fractions:?}"
         );
-        assert!((lent - 0.125).abs() < 1e-12);
 
-        assert!(super::lowered_shares(&config, &resize(0.1, 0.125)).is_err());
+        assert!(super::lowered_shares(&config, &resize(0.0)).is_err());
+        assert!(super::lowered_shares(&config, &resize(1.5)).is_err());
     }
 }

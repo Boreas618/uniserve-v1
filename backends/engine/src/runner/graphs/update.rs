@@ -10,7 +10,8 @@ use ops::breaks::BREAK;
 use ops::collective::Meet;
 use ops::moe::{ExchangeTransport, ExpertLoad};
 use ops::{Context, Generation, Group};
-use platform::{DeviceAllocation, Event, Lease, Stream};
+use platform::private::{self, PrivateAllocation};
+use platform::{Event, Lease, Stream};
 use proto::report::KernelLaunch;
 use tensor::backend::Recording;
 use tensor::{DType, Device, Tensor};
@@ -41,7 +42,7 @@ pub(crate) struct PlanningRegion {
     device: platform::DeviceId,
     /// The memory itself: replaced by a larger allocation while the region grows, between two
     /// runs of the one walk holding its turn, which waited for the runs before.
-    memory: std::sync::Mutex<Arc<DeviceAllocation>>,
+    memory: std::sync::Mutex<PrivateAllocation>,
     /// Whether a walk grows the region: during the load's planning pass alone.
     grows: std::sync::atomic::AtomicBool,
     /// Held by the planning walk in the region, so no two use it at once.
@@ -53,7 +54,7 @@ impl PlanningRegion {
     pub(super) fn new(device: platform::DeviceId, bytes: usize) -> Result<Self> {
         Ok(Self {
             device,
-            memory: std::sync::Mutex::new(Arc::new(DeviceAllocation::linear(device, bytes)?)),
+            memory: std::sync::Mutex::new(private::allocate(device, bytes)?),
             grows: std::sync::atomic::AtomicBool::new(false),
             turn: std::sync::Mutex::new(()),
         })
@@ -86,7 +87,7 @@ impl PlanningRegion {
 
     /// The bytes of the region.
     pub(crate) fn bytes(&self) -> u64 {
-        service::lock(&self.memory).len() as u64
+        service::lock(&self.memory).bytes() as u64
     }
 
     /// The lease of the region's memory as it stands.
@@ -101,7 +102,7 @@ impl PlanningRegion {
     /// a tensor of the walk holds keeps it until the walk ends.
     fn grown(&self, wanted: u64) -> ops::Result<Lease> {
         let mut memory = service::lock(&self.memory);
-        let held = memory.len() as u64;
+        let held = memory.bytes() as u64;
         if wanted <= held {
             return Ok(memory.lease());
         }
@@ -121,7 +122,7 @@ impl PlanningRegion {
             used: held,
             capacity: usize::MAX as u64,
         })?;
-        *memory = Arc::new(DeviceAllocation::linear(self.device, bytes)?);
+        *memory = private::allocate(self.device, bytes)?;
         Ok(memory.lease())
     }
 }
@@ -349,23 +350,30 @@ pub(crate) struct RetargetPlan {
     /// The cloned graph templates, the images they launch and the images the retarget replaces
     /// in them; `None` for a graph that holds no templates.
     templates: Option<Templates>,
+    device: Option<platform::DeviceId>,
     pre_instantiate: bool,
 }
 
 impl RetargetPlan {
-    /// Clones and retargets the CUDA graph templates, and instantiates the copy when the serving
-    /// graph it replaces is instantiated ([`Graphs::plan_retarget`]).
+    /// Clones and retargets the CUDA graph templates, and instantiates the copy inside `device`'s
+    /// exclusive measurement window (with OOM retry) when the serving graph it replaces is
+    /// instantiated ([`Graphs::plan_retarget`]).
     ///
     /// # Errors
     ///
     /// Returns any CUDA driver error from cloning, retargeting, or instantiating the graph.
-    pub(crate) fn build(self) -> Result<(Graph, usize)> {
+    pub(crate) fn build(mut self) -> Result<(Graph, usize)> {
         let (executable, nodes) = match self.templates {
             Some((recording, kernels, pairs)) => {
                 let (retargeted, nodes) = ops::retarget(&*recording, &pairs)?;
                 let mut executable = Executable::new(retargeted, kernels);
                 if self.pre_instantiate {
-                    executable.refresh()?;
+                    match self.device {
+                        Some(device) => executable.refresh_costs(device, &mut self.costs)?,
+                        None => {
+                            executable.refresh()?;
+                        }
+                    }
                 }
                 (Some(executable), nodes)
             }
@@ -422,6 +430,7 @@ impl Graph {
         next: &Arc<Generation>,
         replaced: &BTreeMap<compile::Key, compile::Key>,
         pairs: Vec<(Arc<ops::Image>, Arc<ops::Image>)>,
+        device: Option<platform::DeviceId>,
         pre_instantiate: bool,
     ) -> Result<RetargetPlan> {
         let table: Table = self
@@ -457,6 +466,7 @@ impl Graph {
             next: Arc::clone(next),
             costs: self.costs,
             templates,
+            device,
             pre_instantiate,
         })
     }
@@ -769,7 +779,8 @@ impl Graphs {
                 .executable
                 .as_ref()
                 .is_some_and(|executable| executable.renewed().is_some());
-        graph.plan_retarget(&next, replaced, pairs, pre_instantiate)
+        let device = self.device.as_ref().map(|cuda| cuda.stream.device());
+        graph.plan_retarget(&next, replaced, pairs, device, pre_instantiate)
     }
 
     /// Begins preparing `next` beside the serving generation when the generation captures the
@@ -1006,111 +1017,6 @@ impl Graphs {
         Ok(())
     }
 
-    /// The device bytes a generation that captures `buckets` again (every bucket when `None`)
-    /// takes beside the serving graphs until its commit: the instantiations of their serving
-    /// graphs, each captured again for it and instantiated beside serving. Each graph's figure is
-    /// what its instantiation measured ([`Costs::bytes`]). The planning walks' memory is not counted:
-    /// it is held from the worker's start ([`Graphs::planning`]). With `None`, the graphs part
-    /// of the standing update room a rank reserves once its graphs are instantiated
-    /// (`WeightBinding::reserve_serving`).
-    pub(crate) fn update_bytes(&self, buckets: Option<&BTreeSet<Bucket>>) -> u64 {
-        let state = self.state.borrow();
-        let serving = state.serving.number();
-
-        state
-            .graphs
-            .iter()
-            .filter(|((bucket, generation), _)| {
-                let served = served(&state.graphs, serving, bucket).map(|(newest, _)| newest);
-                served == Some(*generation)
-                    && buckets.is_none_or(|buckets| buckets.contains(bucket))
-            })
-            .map(|(_, graph)| graph.costs.bytes.unwrap_or(0))
-            .sum()
-    }
-
-    /// The device bytes the instantiations of the graphs that launch a module of a key of
-    /// `replaced` take, each at what its serving graph's measured ([`Costs::bytes`]): what a
-    /// generation of other kernel sources takes beside the serving graphs when it copies each of
-    /// them ([`Graphs::retarget_bytes`]), known before its modules are compiled.
-    pub(crate) fn named_bytes(&self, replaced: &BTreeMap<compile::Key, compile::Key>) -> u64 {
-        let state = self.state.borrow();
-        let serving = state.serving.number();
-        state
-            .graphs
-            .iter()
-            .filter(|((bucket, generation), _)| {
-                served(&state.graphs, serving, bucket).map(|(newest, _)| newest)
-                    == Some(*generation)
-            })
-            .filter(|(_, graph)| {
-                graph.table.iter().any(|(_, entry, _)| {
-                    entry.split(' ').skip(2).any(|word| {
-                        compile::Key::parse(word).is_ok_and(|key| replaced.contains_key(&key))
-                    })
-                })
-            })
-            .map(|(_, graph)| graph.costs.bytes.unwrap_or(0))
-            .sum()
-    }
-
-    /// The device bytes generation `next`, of the serving modules and other kernel sources,
-    /// takes beside the serving graphs until its commit ([`Graphs::retargets`]): the
-    /// instantiation of each graph it copies or captures again, each at what its serving
-    /// graph's measured ([`Costs::bytes`]), as [`Graphs::update_bytes`] counts them. The buckets
-    /// it captures again plan in the runner's planning region, which is held from the
-    /// worker's start and so is not counted.
-    ///
-    /// # Errors
-    ///
-    /// As [`Graphs::retargets`].
-    pub(crate) fn retarget_bytes(
-        &self,
-        next: &Generation,
-        replaced: &BTreeMap<compile::Key, compile::Key>,
-    ) -> Result<u64> {
-        let state = self.state.borrow();
-        let serving = state.serving.number();
-
-        let mut graphs = 0;
-        for ((bucket, generation), graph) in &state.graphs {
-            let served = served(&state.graphs, serving, bucket).map(|(newest, _)| newest);
-            if served != Some(*generation) {
-                continue;
-            }
-            // A graph whose kernels the generation leaves as they are is kept, not copied; every
-            // other one is copied or captured again beside the serving one.
-            match retargeted_pairs(bucket, graph, next, replaced)? {
-                Some(pairs) if pairs.is_empty() => {}
-                _ => graphs += graph.costs.bytes.unwrap_or(0),
-            }
-        }
-        Ok(graphs)
-    }
-
-    /// The device bytes one graph of these graphs' instantiations takes, at the mean of the
-    /// serving graphs' whose instantiation was measured (`Costs::bytes`): what a generation that
-    /// captures the buckets of another shape of the runner counts for each of them beside the
-    /// serving graphs until it commits. Zero for graphs that hold no device, no graph or none
-    /// measured yet.
-    pub(crate) fn graph_bytes(&self) -> u64 {
-        let state = self.state.borrow();
-        let serving = state.serving.number();
-
-        let (mut bytes, mut graphs) = (0_u64, 0_u64);
-        for ((bucket, generation), graph) in &state.graphs {
-            let served = served(&state.graphs, serving, bucket).map(|(newest, _)| newest);
-            // A graph whose bytes no instantiation measured yet states none to average.
-            if served == Some(*generation)
-                && let Some(measured) = graph.costs.bytes
-            {
-                bytes += measured;
-                graphs += 1;
-            }
-        }
-        bytes.checked_div(graphs).unwrap_or(0)
-    }
-
     /// The launches of every captured bucket's graph the serving generation serves from
     /// ([`Graphs::served_launches`]), with the replays of the bucket since the graphs were made:
     /// what a generation's forward of each bucket is compared with before it is captured again.
@@ -1171,7 +1077,8 @@ impl Graphs {
         let device = cuda.stream.device();
 
         let mut state = self.state.borrow_mut();
-        // A graph installed to be instantiated at its first replay is left to it.
+        // Each graph is instantiated once in a measured per-GPU device window; no second
+        // throwaway executable pass is constructed.
         for graph in state
             .graphs
             .values_mut()
@@ -1181,26 +1088,6 @@ impl Graphs {
                 executable.refresh_costs(device, &mut graph.costs)?;
             }
         }
-
-        // A second executable of every graph, held together and then destroyed: the driver
-        // keeps the memory of a destroyed executable for its next instantiations, so the
-        // graphs a generation instantiates beside serving take memory the driver holds already
-        // rather than allocating it while the serving thread issues, which held the serving
-        // thread's driver calls for 75 to 1,160 ms in a process's first preparation. The memory
-        // is the standing update room's graphs part, which the measurement of the process then
-        // counts (`process::binding::Rank::update_reserve`).
-        let copies = state
-            .graphs
-            .values()
-            .filter(|graph| !graph.at_first_replay)
-            .filter_map(|graph| graph.executable.as_ref())
-            .map(|executable| {
-                let mut copy = executable.clone_templates()?;
-                copy.instantiate()?;
-                Ok(copy)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        drop(copies);
         Ok(())
     }
 
@@ -1260,8 +1147,7 @@ impl Graphs {
     pub fn peak(&self) -> u64 {
         let (adopted, _) = self.state.borrow().adopted;
 
-        // One alignment unit covers a region whose first address is not aligned.
-        ALIGNMENT + self.inputs.next_multiple_of(ALIGNMENT) + self.profile.peak().max(adopted)
+        self.inputs.next_multiple_of(ALIGNMENT) + self.profile.peak().max(adopted)
     }
 
     /// The bytes of the shadow region a per-operator comparison of the forwards of `buckets`
@@ -1407,22 +1293,26 @@ impl Graphs {
         )?)?;
         buffer.release(slot, &cuda.stream)?;
 
-        // Align all local ranks of a TP group right before `cuGraphLaunch` so Layer-0
-        // collectives never absorb host scheduling or input-copy stagger.
-        if let Some(align) = align_step.take()
-            && let Some(barrier) = self.launch_barrier.borrow().as_ref()
-        {
-            barrier.wait(align);
-        }
-
-        // The backend launches the recording on the stream of the context installed here.
+        // Resolve the backend before entering the collective launch barrier so nothing fallible
+        // runs between acquiring the collective submission gate and calling `cuGraphLaunch`.
         let step = step.take();
         let backend = backend(&cuda.stream)?;
+
+        // Align all local ranks of a TP group right before `cuGraphLaunch` and exclude
+        // driver-syncing CUDA calls (`cuGraphInstantiateWithFlags`, `cuMemUnmap`, deferred frees)
+        // across the collective submission window.
+        let _launch_permit = match (align_step.take(), self.launch_barrier.borrow().as_ref()) {
+            (Some(align), Some(barrier)) => Some(barrier.enter(align)?),
+            _ => None,
+        };
+
+        // The backend launches the recording on the stream of the context installed here.
         let _guard = cuda.launching.enter();
         if let Some(step_id) = step {
             cuda.launching.sync_step(step_id);
         }
         let launched = bracket(&cuda.stream, step, || executable.launch(&*backend));
+        drop(_launch_permit);
         drop(held);
         launched??;
         cuda.traced_forward()?;

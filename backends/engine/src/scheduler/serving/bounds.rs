@@ -49,8 +49,10 @@
 //! The reply ([`Bounded`]) comes at the `Resized` that states the region holds no more than the
 //! bound; at the deadline the caller states, with the region left at the quota it holds and the
 //! pages past the bound counted; or when a drain or a later `Resize` or `Bound` of the region ends
-//! the bound first. Moving the pages past the bound below it (compaction) would reach the bound
-//! without waiting for their requests; the bound waits for them instead.
+//! the bound first. While a bound is outstanding, movable pages past it are compacted below the
+//! bound via periodic `migrate(&[])` (`Move`) whenever free or LRU-evictable room exists below the
+//! bound; any remaining unmovable or tight-capacity pages wait for their requests without
+//! preempting them.
 //!
 //! A bound that yields (a generation update's room, which the update cannot wait out) does not
 //! wait for the requests that hold pages past it to end: it has them give way at once, their KV
@@ -73,7 +75,7 @@ use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, OwnerId};
 
-use super::super::types::Bounded;
+use super::super::types::{Bounded, TailState};
 use super::super::{Owed, Scheduler};
 
 /// A bound the scheduler waits for its region to reach.
@@ -104,6 +106,78 @@ pub(in crate::scheduler) struct Bound {
 }
 
 impl Scheduler {
+    /// `Message::InspectTail`: inspects occupancy past `units` on `region`, classifying the
+    /// authoritative unheld tail keys reported by the buffer pool into per-class counts so
+    /// switch-time reclaim sizes temporary host registration strictly to the tail.
+    pub(in crate::scheduler) fn inspect_tail(
+        &self,
+        region: u8,
+        units: u32,
+        unheld_keys: &[Key],
+        reply: Sender<TailState>,
+    ) {
+        let arena = u32::from(region);
+        let part = self.part(arena);
+        let bytes = u64::from(units).saturating_mul(part);
+        let (reach_bytes, _) = self.allocator.reach(arena);
+        let reach = u32::try_from(reach_bytes.div_ceil(part)).unwrap_or(u32::MAX);
+        let running = self.running_owners();
+        let running_reach_bytes = self
+            .allocator
+            .running_owner_reach(arena, |owner| running.contains_key(owner));
+        let running_reach = u32::try_from(running_reach_bytes.div_ceil(part)).unwrap_or(u32::MAX);
+        let (_, owners) = self.allocator.past(arena, bytes);
+        let past_running: BTreeSet<RequestId> = owners
+            .iter()
+            .filter_map(|owner| running.get(owner).copied())
+            .collect();
+        let past_unowned = self
+            .allocator
+            .past_unowned(arena, bytes, |owner| running.contains_key(owner));
+
+        let unheld_set: HashSet<Key> = unheld_keys.iter().copied().collect();
+        let mut tail_by_class: Vec<u32> = Vec::new();
+        let mut resident_by_class: Vec<u32> = Vec::new();
+        let mut seen_resident: HashSet<Key> = HashSet::new();
+        let mut seen_tail: HashSet<Key> = HashSet::new();
+        let contexts = self.serving.contexts();
+        for group in 0..self.groups.len() {
+            for (digest, shared) in contexts.shared_blocks(group) {
+                if shared.id.is_none() {
+                    continue;
+                }
+                let Some(&class) = self.contexts.get(shared.ctx) else {
+                    continue;
+                };
+                let key = Key(digest.0);
+                let idx = usize::from(class);
+                if seen_resident.insert(key) {
+                    if resident_by_class.len() <= idx {
+                        resident_by_class.resize(idx + 1, 0);
+                    }
+                    resident_by_class[idx] = resident_by_class[idx].saturating_add(1);
+                }
+                if unheld_set.contains(&key)
+                    && contexts.holder_count(group, &digest) == 0
+                    && seen_tail.insert(key)
+                {
+                    if tail_by_class.len() <= idx {
+                        tail_by_class.resize(idx + 1, 0);
+                    }
+                    tail_by_class[idx] = tail_by_class[idx].saturating_add(1);
+                }
+            }
+        }
+        let _ = reply.send(TailState {
+            reach,
+            running_reach,
+            past_unowned,
+            past_running: past_running.len(),
+            tail_by_class,
+            resident_by_class,
+        });
+    }
+
     /// `Message::Bound`: bounds region `region` (by number) to `units` from now on and answers
     /// `reply` once it holds no more than them, or at `deadline` ([`Bounded`]). An earlier
     /// bound of the region ends; a region that already holds no more than `units` is answered at
@@ -164,20 +238,10 @@ impl Scheduler {
 
     /// Bounds the allocator of arena `arena` to `bytes` for a `Message::Bound` answered on
     /// `reply`, at `deadline` at the latest, and moves the bound toward its region
-    /// ([`Self::approach_bounds`]).
-    fn begin_bound(
-        &mut self,
-        arena: u32,
-        bytes: u64,
-        deadline: Instant,
-        reply: Sender<Bounded>,
-    ) {
+    /// ([`Self::approach_bounds`]). The pool's `evict_past` evicts unheld cached blocks past
+    /// `bytes` atomically on `Request::Resize`.
+    fn begin_bound(&mut self, arena: u32, bytes: u64, deadline: Instant, reply: Sender<Bounded>) {
         self.allocator.bound(arena, Some(bytes));
-
-        // Nothing is evicted here: the shrink evicts the cached blocks past the bound once no
-        // running request holds a place there ([`Self::approach_bounds`]), and the requests that
-        // do grow within the bound by the reserve's and the relief's evictions, as many as their
-        // steps take.
         let mapping = self.running_owners().into_values().collect();
         self.bounds.push(Bound {
             arena,
@@ -188,7 +252,7 @@ impl Scheduler {
             mapping,
             keeping: None,
         });
-        self.approach_bounds(false);
+        self.approach_bounds(Some(&[]));
     }
 
     /// Has the running requests that hold pages past the bound of `arena` give way: the
@@ -205,7 +269,7 @@ impl Scheduler {
             // Only cached blocks no request maps lie past the bound: the shrink evicts them.
             return;
         }
-        if self.hosted.is_empty() {
+        if self.hosted.is_empty() && self.switch_hosted.is_empty() {
             self.unkept(arena, holders.len());
             return;
         }
@@ -302,30 +366,43 @@ impl Scheduler {
     /// past the bound that only the cache holds; a place something else still holds keeps it
     /// short, and it is asked again after the next `Freed`. Called as a bound begins, as the pool
     /// frees places and as it answers a resize short of a bound.
-    pub(in crate::scheduler) fn approach_bounds(&mut self, freed: bool) {
+    pub(in crate::scheduler) fn approach_bounds(
+        &mut self,
+        freed: Option<&[storage::runtime::Page]>,
+    ) {
         if self.bounds.is_empty() {
             return;
         }
         let running = self.running_owners();
-        let requests: BTreeSet<RequestId> = running.values().copied().collect();
         for index in 0..self.bounds.len() {
-            let (arena, bytes) = (self.bounds[index].arena, self.bounds[index].bytes);
-            self.bounds[index].freed |= freed;
-            let mapping = &mut self.bounds[index].mapping;
-            mapping.retain(|request| requests.contains(request));
-            let mapped = !mapping.is_empty();
+            let (arena, bytes, is_bound) = (
+                self.bounds[index].arena,
+                self.bounds[index].bytes,
+                self.bounds[index].reply.is_some(),
+            );
+            let freed_relevant = match freed {
+                None => true,
+                Some(pages) if is_bound => pages
+                    .iter()
+                    .any(|p| p.arena == arena && p.offset.saturating_add(p.bytes) > bytes),
+                Some(pages) => !pages.is_empty(),
+            };
+            self.bounds[index].freed |= freed_relevant;
 
-            // A running request's page past the bound leaves only as the request ends or gives
-            // way; every other place past it is a cached block, or a page another holder lets
-            // go of.
+            // A running request's own page past the bound leaves only as the request ends or gives
+            // way; every other place past it is a cached block or another holder's page. Submit
+            // `Request::Resize` immediately without waiting for unrelated running requests to end:
+            // `BufferPool::evict_past` only evicts unheld cached blocks (`refs == 1`, Verus-proven
+            // `held_eq`) and preserves every block still held by a running request.
             let (past, owners) = self.allocator.past(arena, bytes);
             if owners.iter().any(|owner| running.contains_key(owner)) {
                 continue;
             }
-            let cached = past > 0;
-            if cached && mapped {
-                continue;
-            }
+            // Any shrinking bound calls `BufferPool::evict_past`, which may evict published
+            // blocks placed past `bytes` after the scheduler's last allocator snapshot (for
+            // instance dual-arena publishes into `ImmutableArena`). Always relist after a
+            // shrinking bound so the machine forgets evicted blocks before later maps pin them.
+            let cached = past > 0 || bytes < self.allocator.bytes(arena);
             if !self.bounds[index].freed || self.resizing(arena) {
                 continue;
             }
@@ -341,7 +418,7 @@ impl Scheduler {
             return;
         };
         if bytes > self.bounds[position].bytes {
-            self.approach_bounds(false);
+            self.approach_bounds(Some(&[]));
             return;
         }
         let bound = self.bounds.remove(position);
@@ -422,6 +499,16 @@ impl Scheduler {
         })
     }
 
+    /// Active `Message::Bound` (`reply.is_some()`, excluding `hold_shrink`) byte limits as
+    /// `(arena, bound_bytes)`.
+    pub(super) fn active_bounds(&self) -> Vec<(u32, u64)> {
+        self.bounds
+            .iter()
+            .filter(|bound| bound.reply.is_some())
+            .map(|bound| (bound.arena, bound.bytes))
+            .collect()
+    }
+
     /// The earliest deadline of a bound still owed.
     pub(in crate::scheduler) fn bounds_due(&self) -> Option<Instant> {
         self.bounds.iter().filter_map(|bound| bound.deadline).min()
@@ -438,7 +525,7 @@ impl Scheduler {
     }
 
     /// The part bytes of arena `arena`: what its units are stated in (at least one).
-    fn part(&self, arena: u32) -> u64 {
+    pub(in crate::scheduler) fn part(&self, arena: u32) -> u64 {
         self.part_bytes.get(&arena).copied().unwrap_or(0).max(1)
     }
 

@@ -380,3 +380,132 @@ fn no_host_tier_states_no_host_region() {
         );
     }
 }
+
+/// Temporary switch-time host regions set sparse `limit` from observed resident blocks (clamped
+/// within `host_budget`), pin only page-aligned `needed` tail blocks upfront, and grow `units`
+/// incrementally in place when later reclaims in the same switch need more slots.
+#[test]
+fn switch_host_attachments_size_from_tail_and_grow_incrementally() {
+    const PAGE_SIZE: u64 = 65_536;
+    let mut launch = layout_launch(2, 1);
+    launch.engine_config.kv_cache.host_tier = false;
+    let cache = rank_cache(2, DType::BF16);
+    let bytes = block_bytes(&cache);
+    let open = session(&launch, &cache, 2);
+
+    // 6,785 resident blocks in class 0, but only 12 tail blocks past the reclaim bound -> sparse
+    // limit = 6,785 while active pinned units = page_aligned(12), NOT 6,785! Class 1 has 0 tail
+    // blocks so it is not attached at all.
+    let none = std::collections::BTreeMap::new();
+    let first = super::super::layout::switch_host_attachments(
+        &launch.engine_config,
+        &cache,
+        &open,
+        &[12, 0],
+        &[6_785, 500],
+        &none,
+        1 << 40,
+        PAGE_SIZE,
+    )
+    .unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].class, 0);
+    assert!(!first[0].is_growth);
+    assert_eq!(first[0].attachment.region.limit, 6_785);
+    let expected_first_active =
+        crate::memory::pool::host_pages::page_aligned_units(12, 6_785, bytes[0], PAGE_SIZE);
+    assert_eq!(first[0].attachment.region.units, expected_first_active);
+    assert!(first[0].attachment.region.units < 6_785);
+    assert_eq!(first[0].limit_bytes, 6_785 * bytes[0] * 2);
+
+    // A follow-up reclaim still covered by already-pinned units emits no growth for class 0, while
+    // newly needed class 1 attaches at its exact tail count.
+    let attached = std::collections::BTreeMap::from([(0u8, (expected_first_active, 6_785u32))]);
+    let second = super::super::layout::switch_host_attachments(
+        &launch.engine_config,
+        &cache,
+        &open,
+        &[expected_first_active, 5],
+        &[6_785, 500],
+        &attached,
+        1 << 40,
+        PAGE_SIZE,
+    )
+    .unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].class, 1);
+    assert!(!second[0].is_growth);
+    assert_eq!(second[0].attachment.region.limit, 500);
+    let expected_class1_active =
+        crate::memory::pool::host_pages::page_aligned_units(5, 500, bytes[1], PAGE_SIZE);
+    assert_eq!(second[0].attachment.region.units, expected_class1_active);
+
+    // Growing class 0 past `expected_first_active` emits an in-place growth plan with `limit_bytes = 0`.
+    let grown = super::super::layout::switch_host_attachments(
+        &launch.engine_config,
+        &cache,
+        &open,
+        &[expected_first_active + 40, 0],
+        &[6_785, 500],
+        &attached,
+        1 << 40,
+        PAGE_SIZE,
+    )
+    .unwrap();
+    assert_eq!(grown.len(), 1);
+    assert_eq!(grown[0].class, 0);
+    assert!(grown[0].is_growth);
+    assert_eq!(grown[0].limit_bytes, 0);
+    assert_eq!(grown[0].attachment.region.limit, 6_785);
+    assert!(grown[0].attachment.region.units >= expected_first_active + 40);
+
+    // Tight host budget proportionally clamps both classes so combined limit bytes stay within budget.
+    let full = 20 * bytes[0] * 2 + 10 * bytes[1] * 2;
+    let budget = full / 4;
+    let clamped = super::super::layout::switch_host_attachments(
+        &launch.engine_config,
+        &cache,
+        &open,
+        &[4, 2],
+        &[20, 10],
+        &none,
+        budget,
+        PAGE_SIZE,
+    )
+    .unwrap();
+    assert_eq!(clamped.len(), 2);
+    let total: u64 = clamped.iter().map(|plan| plan.limit_bytes).sum();
+    assert!(total <= budget, "total {total} exceeded budget {budget}");
+}
+
+#[test]
+fn page_aligned_units_matches_gdn_and_kv_arm64_page_boundaries() {
+    use crate::memory::pool::host_pages::page_aligned_units;
+
+    const ARM64_PAGE: u64 = 65_536;
+    // Attention KV (`655,360 B` = 10 × 64 KiB): stride = 1 unit (exact).
+    assert_eq!(page_aligned_units(17, 11_276, 655_360, ARM64_PAGE), 17);
+    // GDN (`16,097,280 B`, gcd with 65,536 is 8,192): stride = 8 units (122.8 MiB), so every block
+    // lies strictly inside one `cuMemHostRegister_v2` slice without crossing a boundary.
+    assert_eq!(page_aligned_units(1, 6_785, 16_097_280, ARM64_PAGE), 8);
+    assert_eq!(page_aligned_units(20, 6_785, 16_097_280, ARM64_PAGE), 24);
+    assert_eq!(page_aligned_units(88, 6_785, 16_097_280, ARM64_PAGE), 88);
+    assert_eq!(
+        (u64::from(page_aligned_units(20, 6_785, 16_097_280, ARM64_PAGE)) * 16_097_280)
+            % ARM64_PAGE,
+        0
+    );
+    // Final cap clamps cleanly at `limit` when the next page-aligned multiple exceeds `limit`.
+    assert_eq!(
+        page_aligned_units(6_784, 6_785, 16_097_280, ARM64_PAGE),
+        6_784
+    );
+    assert_eq!(
+        page_aligned_units(6_785, 6_785, 16_097_280, ARM64_PAGE),
+        6_785
+    );
+    assert_eq!(
+        page_aligned_units(6_781, 6_782, 16_097_280, ARM64_PAGE),
+        6_782
+    );
+}

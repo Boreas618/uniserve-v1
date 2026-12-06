@@ -1419,7 +1419,7 @@ impl Server {
                     }
                     Some(Role::Head {
                         deployment, epoch, ..
-                    }) if *epoch > 0 => Some((cid, deployment.clone(), *epoch, true)),
+                    }) => Some((cid, deployment.clone(), *epoch, *epoch > 0)),
                     _ => None,
                 }
             })

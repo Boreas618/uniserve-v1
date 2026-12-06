@@ -420,7 +420,6 @@ impl Failure {
             | Kind::RolledBack(_)
             | Kind::Drained(_)
             | Kind::Shrunk(_)
-            | Kind::RoomWanted(_)
             | Kind::Dial(_)
             | Kind::Send(_)
             | Kind::Receive(_)

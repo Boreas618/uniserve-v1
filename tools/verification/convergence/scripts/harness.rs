@@ -6,17 +6,28 @@ use hlse_core::machine::Machine;
 use hlse_core::replay::violate as fail;
 use hlse_core::updater::{
     EngineCommand, EngineEvent, EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure,
-    FailureKind, Input, Node, Output, Scope, Stage, TargetLaunch, UpdateForm,
-    UpdateSpec, Updater,
+    FailureKind, Input, Node, Output, Scope, Stage, TargetLaunch, UpdateForm, UpdateSpec, Updater,
 };
 
 /// What the updater gave, as the environment sees it: the fields of an effect the nodes carried
 /// out, or any other output as given.
 enum Seen {
-    Command { launch: u64, command: EngineCommand },
-    Spawn { launch: u64 },
-    Claim { host: String, epoch: u64, scopes: Vec<Scope>, retire: Vec<u64> },
-    Stop { launch: u64 },
+    Command {
+        launch: u64,
+        command: EngineCommand,
+    },
+    Spawn {
+        launch: u64,
+    },
+    Claim {
+        host: String,
+        epoch: u64,
+        scopes: Vec<Scope>,
+        retire: Vec<u64>,
+    },
+    Stop {
+        launch: u64,
+    },
     Other(Output),
 }
 
@@ -348,7 +359,13 @@ impl GenEnv {
             self.stream.push(StreamJob::Release { g: kept });
         }
         let update = self.tag.get(&1).copied().unwrap_or(0);
-        self.wake_report(1, EngineReport::Switched { generation: g, update });
+        self.wake_report(
+            1,
+            EngineReport::Switched {
+                generation: g,
+                update,
+            },
+        );
     }
 
     fn form_batch(&mut self, b: &'static str) {
@@ -410,7 +427,10 @@ impl GenEnv {
         }
         // HeldGraphs
         if self.misrun {
-            fail("HeldGraphs", "rank ran batch on uninstalled or released graph");
+            fail(
+                "HeldGraphs",
+                "rank ran batch on uninstalled or released graph",
+            );
         }
         // NoNewAfterRollback
         for &(idx, r, g) in &self.ran {
@@ -1123,7 +1143,10 @@ impl EpochEnv {
             if pre_r.st == "running" && post_r.st == "running" && post_r.epoch != pre_r.epoch {
                 fail(
                     "KeptEpoch",
-                    &format!("running request {q} rebound from epoch {} to {}", pre_r.epoch, post_r.epoch),
+                    &format!(
+                        "running request {q} rebound from epoch {} to {}",
+                        pre_r.epoch, post_r.epoch
+                    ),
                 );
             }
         }
@@ -1153,7 +1176,10 @@ impl EpochEnv {
 
     fn check_c2_c3(&self) {
         if self.late {
-            fail("NoNewAfterRollback", "request computed on a rolled-back target");
+            fail(
+                "NoNewAfterRollback",
+                "request computed on a rolled-back target",
+            );
         }
         if self.misread {
             fail("Faithful", "request read content mismatching its key");
@@ -1381,7 +1407,12 @@ impl RevisionStore {
     fn numbers(&self) -> Vec<u64> {
         let mut nums = Vec::new();
         for e in fs::read_dir(self.root.join("revisions")).expect("read_dir") {
-            if let Some(n) = e.expect("e").file_name().to_str().and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(n) = e
+                .expect("e")
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 nums.push(n);
             }
         }
@@ -1443,7 +1474,11 @@ impl RevisionStore {
             self.ended_rev(n, RevStatus::RolledBack);
             return;
         }
-        fs::write(self.rev_dir(n).join("revision.toml"), RevStatus::Converged.as_str()).expect("w");
+        fs::write(
+            self.rev_dir(n).join("revision.toml"),
+            RevStatus::Converged.as_str(),
+        )
+        .expect("w");
         self.set_current_link(n);
         self.prune(kept);
         self.serves = n;
@@ -1471,8 +1506,11 @@ impl RevisionStore {
         self.leader = true;
         for n in self.numbers() {
             if self.status(n) == Some(RevStatus::Converging) {
-                fs::write(self.rev_dir(n).join("revision.toml"), RevStatus::Abandoned.as_str())
-                    .expect("w");
+                fs::write(
+                    self.rev_dir(n).join("revision.toml"),
+                    RevStatus::Abandoned.as_str(),
+                )
+                .expect("w");
             }
         }
         // GUARD:StartNewest (mirrors `node/serve.rs::start` loading `self.revisions.current()?`, not newest)
@@ -1487,7 +1525,9 @@ impl RevisionStore {
                 Some(RevStatus::Converged) => {}
                 other => fail(
                     "CurrentConverged",
-                    &format!("current revision {cur} has status {other:?} (not stored & converged)"),
+                    &format!(
+                        "current revision {cur} has status {other:?} (not stored & converged)"
+                    ),
                 ),
             }
             if self
@@ -1637,7 +1677,6 @@ impl Ends {
             }
             Output::Relaunch(relaunch) => Some(relaunch.failed("no engine to start".to_owned(), 0)),
             Output::Program(program) => Some(program.swapped(0)),
-            Output::AskRoom(room) => Some(room.made(0)),
             Output::Restart(restart) => {
                 if self.starts_fail {
                     Some(restart.failed("the replica's engine did not start".to_owned(), 0))
@@ -1662,13 +1701,17 @@ impl Ends {
         if self.retired.iter().any(taken) {
             fail(
                 "Holding",
-                &format!("a claim retired epoch {epoch} on {host} while engine {launch} may still hold its page"),
+                &format!(
+                    "a claim retired epoch {epoch} on {host} while engine {launch} may still hold its page"
+                ),
             );
         }
         if self.kept.iter().any(taken) {
             fail(
                 "Holding",
-                &format!("a retention released epoch {epoch} on {host} while engine {launch} may still hold its page"),
+                &format!(
+                    "a retention released epoch {epoch} on {host} while engine {launch} may still hold its page"
+                ),
             );
         }
     }
@@ -1676,7 +1719,10 @@ impl Ends {
     /// `RoutedStarted`: requests are routed only to an epoch an engine of which started.
     fn check_routed_started(&self, epoch: u64) {
         if self.served.contains(&epoch) && self.started.is_empty() {
-            fail("RoutedStarted", &format!("requests are routed to epoch {epoch}, which no engine started"));
+            fail(
+                "RoutedStarted",
+                &format!("requests are routed to epoch {epoch}, which no engine started"),
+            );
         }
     }
 }
@@ -1725,7 +1771,13 @@ fn check_unproven_scenarios() {
                 bystanders: Vec::new(),
             })),
         };
-        ends.take(&mut u, Input::Apply { spec, now_ns: 1_000 });
+        ends.take(
+            &mut u,
+            Input::Apply {
+                spec,
+                now_ns: 1_000,
+            },
+        );
         let events = vec![
             EngineEvent::Hello {
                 host: h(1),
@@ -1741,13 +1793,25 @@ fn check_unproven_scenarios() {
                 },
             },
         ];
-        ends.take(&mut u, Input::Events { events, now_ns: 2_000 });
+        ends.take(
+            &mut u,
+            Input::Events {
+                events,
+                now_ns: 2_000,
+            },
+        );
         let serving = vec![EngineEvent::Report {
             host: h(1),
             launch: 9,
             report: EngineReport::Serving { generation: 1 },
         }];
-        ends.take(&mut u, Input::Events { events: serving, now_ns: 3_000 });
+        ends.take(
+            &mut u,
+            Input::Events {
+                events: serving,
+                now_ns: 3_000,
+            },
+        );
         ends.take(&mut u, Input::Commit { now_ns: 4_000 });
         ends.check_holding(&h(1), 1, 1);
     }
@@ -1792,7 +1856,13 @@ fn check_unproven_scenarios() {
                 hosts: vec![h(1)],
             },
         };
-        ends.take(&mut u, Input::Apply { spec, now_ns: 1_000 });
+        ends.take(
+            &mut u,
+            Input::Apply {
+                spec,
+                now_ns: 1_000,
+            },
+        );
         ends.check_routed_started(3);
     }
 }

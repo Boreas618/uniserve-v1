@@ -54,7 +54,6 @@ BASE = {
     "ClaimAskW",
     "ProgramAskW",
     "SpawnAskW",
-    "RefuseRoomW",
     "RecordW",
     "SetRecW",
     "RecordOpsW",

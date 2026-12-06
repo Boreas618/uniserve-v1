@@ -1255,13 +1255,13 @@ fn planning_peaks_replace_the_profiled_peaks_of_the_walked_buckets() {
     let inputs = 100;
     assert_eq!(
         profiles.region_bytes(inputs),
-        ALIGNMENT + inputs.next_multiple_of(ALIGNMENT) + 2_500
+        inputs.next_multiple_of(ALIGNMENT) + 2_500
     );
 
     // With a walk that reaches past every profiled forward, the region follows it.
     profiles.plan_peaks(&std::collections::HashMap::from([(eager, 9_000)]));
     assert_eq!(
         profiles.region_bytes(inputs),
-        ALIGNMENT + inputs.next_multiple_of(ALIGNMENT) + 9_000
+        inputs.next_multiple_of(ALIGNMENT) + 9_000
     );
 }

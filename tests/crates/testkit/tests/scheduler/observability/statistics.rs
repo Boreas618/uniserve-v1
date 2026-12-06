@@ -527,3 +527,34 @@ fn a_call_left_out_of_a_step_for_its_late_blocks_is_counted() {
 
     assert!(left_out(&harness.reports()) >= 1);
 }
+
+/// When every row of an open answer is waiting for placement (zero rows placed), `defer_withheld`
+/// waits for the pool without deferring anything, so the scheduler loop must park cleanly instead
+/// of busy-spinning `withheld_due()` at wall-clock zero timeout.
+#[test]
+fn a_sole_withheld_placement_does_not_busy_spin_scheduler_steps() {
+    let mut harness = Deployment::tokens().build();
+    let only = harness.submit(token(1, 9, 40));
+    harness.run_until(60, |harness| harness.tokens(only).len() >= 2);
+
+    let owner = harness.owner(only, A);
+    harness.pool.withhold(move |request, completion| {
+        matches!(request, Request::Grow { .. })
+            && matches!(completion, Completion::Place { owner: of, .. } if Some(*of) == owner)
+    });
+    harness.run_until(60, |harness| harness.pool.withheld() > 0);
+    // Advance the scheduler's logical clock past `withheld_bound()` so the bug condition
+    // (`asked + withheld_bound <= now` with 0 placed rows) holds, then sleep 40 ms on wall clock.
+    harness.step();
+    harness.next_report();
+    let before = harness.reports().last().map_or(0, |r| r.steps);
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    harness.next_report();
+    let after = harness.reports().last().map_or(0, |r| r.steps);
+
+    let delta = after.saturating_sub(before);
+    assert!(
+        delta < 50,
+        "scheduler must park when zero rows are placed (observed {delta} steps during 40 ms wait)"
+    );
+}

@@ -12,8 +12,8 @@ use hlse_core::key::{Key, page_key, page_root, page_seed, page_seed_with_writer}
 use hlse_core::machine::Machine;
 use hlse_core::replay::violate;
 use hlse_core::storage::{
-    Class, Completion, Context, Group, GroupId, Medium, Open, OwnerId, Region as OpenRegion,
-    Request, RequestId, VERSIONS,
+    Class, Completion, Context, Group, GroupId, Location, Medium, Open, OwnerId, Page,
+    Region as OpenRegion, Request, RequestId, VERSIONS,
 };
 
 const PAGE: u64 = 64;
@@ -159,7 +159,9 @@ impl MiniPool {
                     }
                     continue;
                 }
-                Output::Refused { .. } => continue,
+                Output::Refused { .. }
+                | Output::Fixed { .. }
+                | Output::RegionCapLifted { .. } => continue,
                 other => panic!("unexpected allocator output: {other:?}"),
             };
             Machine::take(&mut self.pool, input);
@@ -290,9 +292,126 @@ fn check_borrow_requires_standing_lend() {
     }
 }
 
+/// `NoStaleCarryReuse` (`StaleCarriedAfterLease`): after a lease handoff while a
+/// move is in flight, retiring the moved-from source must emit `Output::Freed` to
+/// the still-open previous mover strictly before the new lessee.
+fn check_stale_carried_after_lease() {
+    let mut pool = BufferPool::new((1_000, 1_000));
+    let make_open = |epoch: u64, slots: &str, space: &str| Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch,
+        trial: false,
+        regions: vec![
+            OpenRegion {
+                name: "kv-shared".to_owned(),
+                tier: Medium::Device,
+                space: "dev-shared".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 5,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            OpenRegion {
+                name: slots.to_owned(),
+                tier: Medium::Device,
+                space: space.to_owned(),
+                unit_bytes: 8,
+                part_bytes: 8,
+                reserved: 1,
+                units: 4,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [0u8; 32],
+            encoding: [0u8; 32],
+            context: Some(Context::Appended { positions: 1 }),
+            pages: vec![(PAGE, PAGE)],
+        }],
+        trajectory: 0,
+        groups: vec![Group {
+            id: GroupId(0),
+            memory: "m0".to_owned(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: vec![Vec::new()],
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
+    let nums = pool.admit(1, &make_open(1, "slots-1", "slot-1")).expect("admit 1");
+    let kv = nums[0].0;
+    let _ = pool.admit(2, &make_open(2, "slots-2", "slot-2")).expect("admit 2");
+    let q1 = (1u32, 0u16);
+    let q2 = (2u32, 0u16);
+
+    pool.take(q1, RequestId(1), Request::Attach { owner: OwnerId(1), group: GroupId(0) });
+    let _ = pool.next_completion();
+    pool.take(
+        q1,
+        RequestId(2),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    let Some(Output::Allocate(alloc_q)) = pool.next_asked() else {
+        panic!("expected Allocate");
+    };
+    Machine::take(&mut pool, alloc_q.answer(vec![Some(PAGE)]));
+    let _ = pool.next_completion();
+
+    pool.advance(1, GroupId(0), 1);
+    let Some(Output::Migrate(mig_q)) = pool.next_asked() else {
+        panic!("expected Migrate");
+    };
+    let src = Page { arena: u32::from(kv), offset: PAGE, bytes: PAGE };
+    let dst = Page { arena: u32::from(kv), offset: 2 * PAGE, bytes: PAGE };
+    Machine::take(&mut pool, mig_q.answer(vec![(src, Location::Page(dst))]));
+    let mut mv = None;
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(token) = out {
+            mv = Some(token);
+        }
+    }
+    let mv = mv.expect("expected accepted Move");
+
+    pool.take(q2, RequestId(1), Request::Lease { arena: u32::from(kv) });
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    Machine::take(&mut pool, mv.finished(true, vec![(GroupId(0), 2)]));
+    while pool.next_asked().is_some() {}
+    pool.advance(1, GroupId(0), 2);
+    let mut freed_queues = Vec::new();
+    while let Some(out) = pool.next_asked() {
+        if let Output::Freed { queue, pages } = out {
+            if pages == vec![src] {
+                freed_queues.push(queue);
+            }
+        }
+    }
+    if freed_queues != vec![q1, q2] {
+        violate(
+            "NoStaleCarryReuse",
+            "StaleCarriedAfterLease: moved source freed without notifying open previous mover first",
+        );
+    }
+}
+
 fn main() {
     check_content_keys();
     check_unfenced_borrow_revocation();
     check_lend_lease_expiry();
     check_borrow_requires_standing_lend();
+    check_stale_carried_after_lease();
 }

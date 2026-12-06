@@ -71,7 +71,7 @@ pub(super) fn described(rank: &Rank, class: u8) -> Option<&ArenaClass> {
 ///
 /// A rank that describes no page of a block's class, or holds its arena on no GPU; a block of
 /// another count of pages than a side describes, or a page of other bytes; an appended class's
-/// blocks that are not consecutive, hold no position below `top`, or whose positions a part's
+/// blocks that hold no position below `top`, or whose positions a part's
 /// entries do not divide; a byte no run of its rank holds; a region of a destination part no
 /// lender's rank holds over a measured link (stated with both layouts); a part whose encoding
 /// converts between the two sides.
@@ -385,13 +385,52 @@ fn epoch(
                     };
                     if description.appended() {
                         let positions = (description.positions, top);
-                        storages.push(appended(
-                            layout,
-                            held,
-                            (&pieces, &page_scales),
-                            positions,
-                            &owner,
-                        )?);
+                        let mut keys = held.keys().copied().enumerate();
+                        let Some((mut run_idx, mut run_first)) = keys.next() else {
+                            return Err("an appended class's import of no block".into());
+                        };
+                        let mut prev = run_first;
+                        let mut run_len = 1_usize;
+                        let mut added = 0_usize;
+                        let first_entry = u64::from(run_first) * layout.per_page;
+                        // Partition `held` into maximal consecutive block runs so cross-layout
+                        // imports whose blocks are split across dual-arena regions (`kv_ro` and
+                        // `kv_rw`) or partial adoptions emit one logical slice per run.
+                        let mut emit_run =
+                            |first_pos: u32, idx: usize, len: usize| -> Result<(), String> {
+                                let run_pieces = &pieces[idx..idx + len];
+                                let run_scales = page_scales.get(idx..idx + len).unwrap_or(&[]);
+                                if let Some(storage) = appended(
+                                    layout,
+                                    (first_pos, len),
+                                    (run_pieces, run_scales),
+                                    positions,
+                                    &owner,
+                                )? {
+                                    storages.push(storage);
+                                    added += 1;
+                                }
+                                Ok(())
+                            };
+                        for (idx, pos) in keys {
+                            if pos == prev + 1 {
+                                prev = pos;
+                                run_len += 1;
+                            } else {
+                                emit_run(run_first, run_idx, run_len)?;
+                                run_first = pos;
+                                run_idx = idx;
+                                prev = pos;
+                                run_len = 1;
+                            }
+                        }
+                        emit_run(run_first, run_idx, run_len)?;
+                        if added == 0 {
+                            return Err(format!(
+                                "the blocks from entry {first_entry} hold no position below the \
+                                 import's top {top}"
+                            ));
+                        }
                     } else {
                         // An overwritten class's block is one state: a storage of one entry,
                         // its logical tensors named apart by the block's position.
@@ -421,26 +460,22 @@ fn epoch(
     Ok(Epoch { ranks: stated })
 }
 
-/// The storage of an appended class's part over its consecutive blocks `held`, whose pages'
-/// pieces and scales are `pieces` and `scales`, a block holding `positions` request positions:
-/// the entries of the positions below `top`, entry `e` holding positions `e · every` to
-/// `(e + 1) · every` where `every = positions / per_page`. A last block that `top` ends inside
-/// holds fewer entries than its pages: its pages past them take no part, and an E4M3 page's
-/// scale ranges over its held entries alone. `instance` follows every tensor's name.
+/// The storage of an appended class's part over a consecutive run of `run_len` blocks starting
+/// at block `run_first`, whose pages' pieces and scales are `pieces` and `scales`, a block
+/// holding `positions` request positions: the entries of the positions below `top`, entry `e`
+/// holding positions `e · every` to `(e + 1) · every` where `every = positions / per_page`.
+/// Returns `Ok(None)` when the run lies completely at or past `top`. A last block that `top` ends
+/// inside holds fewer entries than its pages: its pages past them take no part, and an E4M3
+/// page's scale ranges over its held entries alone. `instance` follows every tensor's name.
 fn appended(
     layout: &Part,
-    held: &BTreeMap<u32, &[NamedPage]>,
+    (run_first, run_len): (u32, usize),
     (pieces, scales): (&[Vec<Piece>], &[Piece]),
     (positions, top): (u64, u32),
     instance: &str,
-) -> Result<Storage, String> {
-    let (Some(&first), Some(&last)) = (held.keys().next(), held.keys().next_back()) else {
+) -> Result<Option<Storage>, String> {
+    if run_len == 0 {
         return Err("an appended class's import of no block".into());
-    };
-    if u64::from(last - first) + 1 != held.len() as u64 {
-        return Err(format!(
-            "the blocks of an appended class at {first} to {last} are not consecutive"
-        ));
     }
     if layout.per_page == 0 || positions == 0 || !positions.is_multiple_of(layout.per_page) {
         return Err(format!(
@@ -449,14 +484,12 @@ fn appended(
         ));
     }
     let every = positions / layout.per_page;
-    let first = u64::from(first) * layout.per_page;
+    let first = u64::from(run_first) * layout.per_page;
     // The entries below `top`, of those the blocks hold.
     let below = u64::from(top).div_ceil(every);
-    let entries = (held.len() as u64 * layout.per_page).min(below.saturating_sub(first));
+    let entries = (run_len as u64 * layout.per_page).min(below.saturating_sub(first));
     if entries == 0 {
-        return Err(format!(
-            "the blocks from entry {first} hold no position below the import's top {top}"
-        ));
+        return Ok(None);
     }
     let pages = entries.div_ceil(layout.per_page) as usize;
     let one = Held {
@@ -468,6 +501,7 @@ fn appended(
     };
     layout
         .storage(one, instance)
+        .map(Some)
         .map_err(|error| error.to_string())
 }
 
@@ -1358,5 +1392,27 @@ mod tests {
             };
             assert!(refused.contains("converts"), "{refused}");
         }
+    }
+
+    /// Non-consecutive appended blocks (for instance when dual-arena regions split a request's
+    /// blocks between `kv_ro` and `kv_rw`, or when partial adoption leaves gaps) are partitioned
+    /// into maximal consecutive runs and copied bit-for-bit across differing TP layouts.
+    #[test]
+    fn non_consecutive_appended_blocks_plan_across_tp_layouts() {
+        // Non-consecutive block positions: run [0..=1] and isolated block [5].
+        let lent = (vec![0, 1, 5], vec![vec![0], vec![1024], vec![2048]]);
+        let imported = (vec![0, 1, 5], vec![vec![4096], vec![5120], vec![6144]]);
+        let pages = (
+            (&lent.0[..], &lent.1[..]),
+            (&imported.0[..], &imported.1[..]),
+        );
+        transfer(
+            (&attention_ranks(2, 4, false), &attention_ranks(1, 4, false)),
+            pages,
+        );
+        transfer(
+            (&attention_ranks(1, 4, false), &attention_ranks(2, 4, false)),
+            pages,
+        );
     }
 }

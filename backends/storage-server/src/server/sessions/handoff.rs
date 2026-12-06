@@ -19,9 +19,11 @@ use super::hosts::Here;
 use super::polling;
 use crate::buffer_pool::{NamedPage, NamedRun};
 
-/// Where a rank states the units of a device region lie: its deployment, the
-/// region, the device memory and the part (the rank's index in its group).
-pub(in crate::server) type Place = (String, String, String, u32);
+/// Where a rank states the units of a region lie: its deployment, its epoch (`Some(epoch)` for
+/// a device region, so two epochs sharing a region name such as dual-arena `kv_rw` keep distinct
+/// placements; `None` for a host region, whose parts are shared across epochs), the region, the
+/// device memory or host name, and the part (the rank's index in its group).
+pub(in crate::server) type Place = (String, Option<u64>, String, String, u32);
 
 /// Where a part of a host region lies: its index, the endpoint of its host's
 /// Storage Server (none for this host) and its bytes of a unit.
@@ -203,17 +205,32 @@ fn runs(
         .collect()
 }
 
-/// The ranks of a deployment's memory that placed a region's units, by rank index.
+/// The ranks of a deployment's memory that placed a region's units, by rank index. When `epoch`
+/// is `Some(epoch)`, matches only placements of that epoch; when `None`, falls back to the newest
+/// epoch that placed `(deployment, region, memory)`.
 pub(super) fn ranks<'a>(
     places: &'a BTreeMap<Place, Rank>,
     deployment: &str,
+    epoch: Option<u64>,
     region: &str,
     memory: &str,
 ) -> BTreeMap<u32, &'a Rank> {
+    let target = epoch.or_else(|| {
+        places
+            .keys()
+            .filter(|(of, _, name, at, _)| of == deployment && name == region && at == memory)
+            .filter_map(|(_, at_epoch, ..)| *at_epoch)
+            .max()
+    });
+    let Some(target) = target else {
+        return BTreeMap::new();
+    };
     places
         .iter()
-        .filter(|((of, name, at, _), _)| of == deployment && name == region && at == memory)
-        .map(|((_, _, _, rank), placed)| (*rank, placed))
+        .filter(|((of, at_epoch, name, at, _), _)| {
+            of == deployment && *at_epoch == Some(target) && name == region && at == memory
+        })
+        .map(|((_, _, _, _, rank), placed)| (*rank, placed))
         .collect()
 }
 
@@ -231,7 +248,7 @@ pub(super) fn run_bytes(
         return page_bytes(places, deployment, memories, pages);
     };
     let mut bytes = Vec::new();
-    for ((of, region, memory, _), rank) in places {
+    for ((of, _, region, memory, _), rank) in places {
         if of != deployment
             || rank.endpoint.is_some()
             || !(memories.is_empty() || memories.iter().any(|named| named == memory))
@@ -269,7 +286,7 @@ fn page_bytes(
     pages: &[NamedPage],
 ) -> Vec<(Key, storage::Location, u64, u64)> {
     let mut bytes = Vec::new();
-    for ((of, region, memory, _), rank) in places {
+    for ((of, _, region, memory, _), rank) in places {
         if of != deployment
             || rank.endpoint.is_some()
             || !(memories.is_empty() || memories.iter().any(|named| named == memory))
@@ -315,6 +332,7 @@ pub(super) fn transfer_blocks(
     part_bytes: &BTreeMap<(String, String), u64>,
     places: &BTreeMap<Place, Rank>,
     deployment: &str,
+    epoch: u64,
     copies: &[polling::Copy],
 ) -> Result<PlannedTransfers, String> {
     let mut tasks: PlannedTransfers = BTreeMap::new();
@@ -347,12 +365,21 @@ pub(super) fn transfer_blocks(
                 ));
             }
 
-            // The content is read from a memory that holds it and whose
-            // ranks placed the region's units.
-            let destinations = ranks(places, deployment, region, to);
+            // The content is read from a memory that holds it and whose ranks placed the region's
+            // units: prefer the requesting session's epoch, falling back to any placed epoch for
+            // cross-epoch crossings such as media `Replicate`.
+            let resolve = |region: &str, memory: &str| {
+                let own = ranks(places, deployment, Some(epoch), region, memory);
+                if !own.is_empty() {
+                    own
+                } else {
+                    ranks(places, deployment, None, region, memory)
+                }
+            };
+            let destinations = resolve(region, to);
             let source = from
                 .iter()
-                .map(|memory| (memory, ranks(places, deployment, source_region, memory)))
+                .map(|memory| (memory, resolve(source_region, memory)))
                 .find(|(_, sources)| !sources.is_empty());
             let Some((from, sources)) = source else {
                 if destinations.is_empty() && read == write {

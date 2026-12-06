@@ -1068,8 +1068,11 @@ __device__ __forceinline__ void advance(Tiles& sh, StateFragment& state, const A
 
     if constexpr (kOutputs) {
       if (in.checkpoint == chunk_end) {
-        store_state(state, emit.state_ptr + page_elements(*emit.checkpoint_page) + emit.head_offset,
-                    in.v_base, warp, lane);
+        const int64_t ckpt_page = *emit.checkpoint_page;
+        if (ckpt_page >= 0) {
+          store_state(state, emit.state_ptr + page_elements(ckpt_page) + emit.head_offset,
+                      in.v_base, warp, lane);
+        }
       }
 
       // The chunk's outputs, rows `16w + g (+ 8)`, columns `8nt + 2t (+ 1)`.
@@ -1432,8 +1435,11 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) gdn_chunk_kernel(
 #endif
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     if (checkpoint == end) {
-      store_state(state, state_ptr + page_elements(checkpoint_pages_ptr[row]) + head_offset,
-                  v_base, warp, lane);
+      const int64_t ckpt_page = checkpoint_pages_ptr[row];
+      if (ckpt_page >= 0) {
+        store_state(state, state_ptr + page_elements(ckpt_page) + head_offset,
+                    v_base, warp, lane);
+      }
     }
     store_state(state, held_ptr, v_base, warp, lane);
     return;

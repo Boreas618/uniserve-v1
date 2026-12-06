@@ -194,6 +194,29 @@ impl Scheduler {
         }
         self.reject_waiting();
 
+        if !self.serving.allow_admission(false) {
+            // While handoff imports are pending in `Serving`, admit only waiting continuations so
+            // brand-new prefills never starve or deadlock pending handoffs inside a tight
+            // post-switch `kv_rw` arena.
+            let continuations: Vec<RequestId> = self
+                .waiting
+                .iter()
+                .copied()
+                .filter(|id| {
+                    let is_cont = self
+                        .cache
+                        .get(id)
+                        .is_some_and(|entry| entry.input.lend.is_some());
+                    self.serving.allow_admission(is_cont)
+                })
+                .collect();
+            for id in continuations {
+                if self.enter(id, None) == Entering::Waits {
+                    break;
+                }
+            }
+            return;
+        }
         if self.contended() {
             // A prompt no group can ever hold still ends now, not when a schedule names it.
             let ids: Vec<RequestId> = self.waiting.iter().copied().collect();
@@ -327,6 +350,13 @@ impl Scheduler {
             self.unqueue(id);
             return Entering::Ended;
         }
+        let is_continuation = self
+            .cache
+            .get(&id)
+            .is_some_and(|entry| entry.input.lend.is_some());
+        if !self.serving.allow_admission(is_continuation) {
+            return Entering::Waits;
+        }
         let Some(homes) = self.homes(id) else {
             self.exceeds_capacity(id);
             return Entering::Ended;
@@ -400,53 +430,58 @@ impl Scheduler {
             return Entering::Ended;
         };
         let eos = self.groups[home].capacity.eos_token_ids.clone();
+        let prompt = entry.prompt.clone();
         let input = &entry.input;
         let resumed = input.generated_token_ids.len();
+        let max_tokens =
+            u32::try_from(input.max_und_tokens.saturating_sub(resumed)).unwrap_or(u32::MAX);
+        let min_tokens =
+            u32::try_from(input.sampling.min_tokens.saturating_sub(resumed)).unwrap_or(u32::MAX);
+        let seed = input.sampling.seed.unwrap_or(0);
+        let ignore_eos = input.sampling.ignore_eos;
+        let cache_read = input.cache.read;
+        let is_migrated = input.is_migrated();
+        let prompt_logprobs = input.sampling.prompt_logprobs_requested();
+        let lent_here = input.lend.as_ref().is_some_and(|lend| self.lent_here(lend));
+        let writes = entry.writes;
+        let continues = !input.generated_token_ids.is_empty() || self.lists_first();
+        let import = input
+            .lend
+            .as_ref()
+            .map(|lend| (lend.tokens as usize).min(prompt.len()));
+        let salt = salt(&self.key_root(home), input);
+        let chain = self.chains.take(id);
+        let skip_reading_prefix_cache = !cache_read
+            || !(caching || is_migrated)
+            || prompt_logprobs
+            || adopted
+            || lent_here
+            || self.bounded(home);
         let arrival = Arrival {
             request: id.0,
-            prompt: entry.prompt.clone(),
-            seed: input.sampling.seed.unwrap_or(0),
+            prompt,
+            seed,
             stop: Stop {
-                max_tokens: u32::try_from(input.max_und_tokens.saturating_sub(resumed))
-                    .unwrap_or(u32::MAX),
-                min_tokens: u32::try_from(input.sampling.min_tokens.saturating_sub(resumed))
-                    .unwrap_or(u32::MAX),
+                max_tokens,
+                min_tokens,
                 eos,
-                ignore_eos: input.sampling.ignore_eos,
+                ignore_eos,
             },
             home: u32::try_from(home).unwrap_or(u32::MAX),
             inputs,
-            salt: salt(&self.key_root(home), input),
-            // A request whose policy reads no cache, or one that scores its prompt (every
-            // prompt position must be computed to score it), maps no cached prefix; nor does
-            // one admitted while its group's arena has a bound outstanding, so that the
-            // cached blocks past the bound are let go ([`Scheduler::bound`]). While the
-            // deployment caches no prefixes only a migrated request reads the cache: its
-            // prompt holds what another engine generated, whose blocks it continues from.
-            skip_reading_prefix_cache: !input.cache.read
-                || !(caching || input.is_migrated())
-                || input.sampling.prompt_logprobs_requested()
-                || self.bounded(home)
-                // A continuation of a lend of this pool (whether it took a pre-copy holder or
-                // will take its lent owner's committed blocks in place by position) starts from
-                // position 0 without reading the prefix cache, so no stale catalogue entry is
-                // mapped over its own lent positions.
-                || adopted
-                || input.lend.as_ref().is_some_and(|lend| self.lent_here(lend)),
+            salt,
+            skip_reading_prefix_cache,
             // A request whose policy writes no cache, or one admitted while the deployment
             // caches no prefixes, publishes nothing it commits.
-            no_write: !entry.writes,
+            no_write: !writes,
             // A migrated request's prompt holds what another engine generated: its blocks
             // are in the pool, published through that engine's catalogue after this scheduler
             // learned it (`Scheduler::learn_catalogue`).
-            continues: !input.generated_token_ids.is_empty() || self.lists_first(),
+            continues,
             // P/D: a request whose prompt a prefill replica computed imports the positions
             // its lend holds.
-            import: input
-                .lend
-                .as_ref()
-                .map(|lend| (lend.tokens as usize).min(entry.prompt.len())),
-            chain: self.chains.take(id),
+            import,
+            chain,
         };
         // A holder was counted on its group when it was attached.
         if !adopted {
@@ -530,14 +565,17 @@ impl Scheduler {
     }
 
     /// When the open answer's withheld rows are due to be set aside, on the wall clock the loop
-    /// waits on; `None` while no answer is open or the scheduler is paused.
+    /// waits on; `None` while no answer is open, the scheduler is paused, or no row of the open
+    /// answer is placed yet (since `defer_withheld` waits for the pool whenever zero rows are
+    /// placed, returning `Some(now)` would busy-spin the scheduler loop).
     pub(in crate::scheduler) fn withheld_due(&self) -> Option<Instant> {
-        if self.paused {
-            return None;
-        }
-        let left = self.answer_asked.map(|asked| {
-            (asked + self.withheld_bound()).saturating_duration_since(self.clock.now())
-        })?;
+        let asked_ns = self.answer_asked.map(registry::clock::at);
+        let bound_ns = u64::try_from(self.withheld_bound().as_nanos()).unwrap_or(u64::MAX);
+        let due_ns = self
+            .serving
+            .withheld_due_at(self.paused, asked_ns, bound_ns)?;
+        let now_ns = registry::clock::at(self.clock.now());
+        let left = Duration::from_nanos(due_ns.saturating_sub(now_ns));
         Some(Instant::now() + left)
     }
 
@@ -564,10 +602,10 @@ impl Scheduler {
         if self.paused || now.duration_since(asked) < self.withheld_bound() {
             return;
         }
-        let rows = self.serving.open_rows();
-        if !rows.iter().any(|(_, placed)| *placed) {
+        if !self.serving.has_deferrable_withheld() {
             return;
         }
+        let rows = self.serving.open_rows();
         let mut left_out = 0;
         for (request, placed) in rows {
             if !placed {
@@ -608,6 +646,7 @@ impl Scheduler {
         if self.paused || self.serving.deciding() {
             return false;
         }
+        self.preempt_yielding();
         self.take(Input::Tick { now: self.step });
         self.perform();
         // The rows set aside that the pool placed since launch first, as the open answer of this
@@ -618,16 +657,46 @@ impl Scheduler {
             self.answer_opened();
             return false;
         }
-        let (requests, groups) = self.serving.candidates();
-        // A request is judged for starvation only while it is ready and a group has room.
+        // Break a mutual shortage-wait stall before asking `Serving` for ready candidates.
+        if self.serving.resolve_shortage_stall(self.returning()) {
+            self.perform();
+        }
+        let (active_requests, groups) = self.serving.candidates();
+        // A request is judged for starvation only while it is ready (not shortage-parked inside
+        // `Serving`) and a group has room.
         self.passed_over
-            .retain(|request, _| !groups.is_empty() && requests.contains(&request.0));
+            .retain(|request, _| !groups.is_empty() && active_requests.contains(&request.0));
         // The requests the scheduler preempted that wait still: one that ended meanwhile (a
-        // cancellation, a drain) is forgotten.
+        // cancellation, a drain) is forgotten. While handoff imports are pending, defer
+        // re-admitting brand-new non-continuations so they do not re-fill `kv_rw` ahead of imports.
         let waiting: HashSet<u64> = self.serving.preempted().into_iter().collect();
         self.preempted
             .retain(|request| waiting.contains(&request.0));
-        let mut preempted: Vec<u64> = self.preempted.iter().map(|request| request.0).collect();
+        let mut preempted: Vec<u64> = self
+            .preempted
+            .iter()
+            .filter(|id| {
+                let is_continuation = self
+                    .cache
+                    .get(id)
+                    .is_some_and(|entry| entry.input.lend.is_some());
+                if !self.serving.allow_admission(is_continuation) {
+                    return false;
+                }
+                // While arena growth is still outstanding, do not immediately re-admit a
+                // preempted prompt whose full prompt still exceeds the arena's current mapped
+                // capacity; doing so would thrash it back into `Shortage` before smaller
+                // requests finish and before growth arrives.
+                if let (Some(&home), Some(entry)) = (self.homes.get(id), self.cache.get(id))
+                    && self.below_reach(home)
+                    && !self.fits_now(home, entry.prompt.len(), entry.writes)
+                {
+                    return false;
+                }
+                true
+            })
+            .map(|request| request.0)
+            .collect();
         preempted.sort_unstable();
         // The arrivals that contend for the slots, in arrival order ([`Scheduler::contended`]):
         // the answer chooses which enter, as it chooses a preempted request's readmission. A
@@ -637,7 +706,8 @@ impl Scheduler {
         } else {
             Vec::new()
         };
-        if (requests.is_empty() && preempted.is_empty() && arrivals.is_empty()) || groups.is_empty()
+        if (active_requests.is_empty() && preempted.is_empty() && arrivals.is_empty())
+            || groups.is_empty()
         {
             return false;
         }
@@ -646,7 +716,7 @@ impl Scheduler {
                 .view(id)
                 .map(|view| view.computed.saturating_add(view.in_flight))
         };
-        let before: Vec<(u64, Option<usize>)> = requests
+        let before: Vec<(u64, Option<usize>)> = active_requests
             .iter()
             .map(|&id| (id, reached(&self.serving, id)))
             .collect();
@@ -655,9 +725,9 @@ impl Scheduler {
         self.schedule.serve(inputs);
         let budget = self.step_budget();
         // A pick of a request with images holds its blocks whole (`images::hold_whole`).
-        let reaches = self.reaches(&requests);
+        let reaches = self.reaches(&active_requests);
         let tokens = budget.tokens;
-        let homes: HashMap<u64, u32> = requests
+        let homes: HashMap<u64, u32> = active_requests
             .iter()
             .map(|&id| {
                 let home = self.homes.get(&RequestId(id)).copied().unwrap_or(0);
@@ -773,7 +843,8 @@ impl Scheduler {
                         })
                         .collect();
                     let ids: Vec<u64> = requests.iter().map(|(_, id)| *id).collect();
-                    let answered = super::super::images::hold_whole(answered, &ids, &reaches, tokens);
+                    let answered =
+                        super::super::images::hold_whole(answered, &ids, &reaches, tokens);
                     answer(requests, groups, answered)
                 }
                 Err(error) => {
@@ -782,7 +853,8 @@ impl Scheduler {
                 }
             }
         });
-        self.ledger.add(super::super::cost::Operation::Decide, 1, started);
+        self.ledger
+            .add(super::super::cost::Operation::Decide, 1, started);
         let answered = service::span::now();
         // The machine refuses an answer outside the interface whole, as the schedule's fault
         // (`Output::Fault`, counted when performed): the admissions it named are refused with it.
@@ -843,7 +915,6 @@ impl Scheduler {
         }
     }
 }
-
 
 /// What became of a waiting request offered to the machine ([`Scheduler::enter`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

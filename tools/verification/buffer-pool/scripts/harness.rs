@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hlse_core::Machine;
-use hlse_core::buffer_pool::{BufferPool, Class, Output};
+use hlse_core::buffer_pool::{
+    BufferPool, Class, Output, TailReclaimEntry, reclaimable_tail_order, safe_reclaim_bound,
+};
 use hlse_core::key::Key;
 use hlse_core::replay::violate as fail;
 use hlse_core::storage::{
-    Cause, Completion, Context, GroupId, Lender, Medium, Open, OwnerId, Region as OpenRegion,
-    Request, RequestId, TransportCode, VERSIONS,
+    Cause, Completion, Context, GroupId, Lender, Location, Medium, Open, OwnerId, Page,
+    Region as OpenRegion, Request, RequestId, Segment, TransportCode, VERSIONS,
 };
 
 /// The bytes of a KV page: one page a block of the paged KV class.
@@ -185,7 +187,9 @@ impl Rig {
                     }
                     continue;
                 }
-                Output::Refused { .. } | Output::Fixed { .. } => continue,
+                Output::Refused { .. }
+                | Output::Fixed { .. }
+                | Output::RegionCapLifted { .. } => continue,
                 other => panic!("the rig's allocator carries out no {other:?}"),
             };
             Machine::take(&mut self.pool, input);
@@ -718,5 +722,254 @@ fn main() {
         rig.settle();
         assert!(matches!(rig.completion(q, replicate), Some(Completion::Replicated { .. })));
         assert!(rig.pool.check().is_ok());
+    }
+
+    // =========================================================================
+    // 12. `StaleCarriedAfterLease` (`NoStaleCarryReuse`): after a lease handoff
+    //     while a move is in flight, completing the move and advancing readers
+    //     must emit `Output::Freed` to the still-open previous mover strictly
+    //     before the new lessee's `Output::Freed`.
+    // =========================================================================
+    {
+        let mut pool = BufferPool::new((1_000_000, 1_000_000));
+        let make_open = |epoch: u64, slot_name: &str, slot_space: &str| Open {
+            oldest: VERSIONS.oldest(),
+            newest: Some(VERSIONS.newest()),
+            epoch,
+            trial: false,
+            regions: vec![
+                arena("kv-shared".to_owned(), "dev-shared".to_owned(), 4),
+                rows(slot_name.to_owned(), slot_space.to_owned(), 2),
+            ],
+            classes: vec![kv_class(None)],
+            trajectory: 0,
+            groups: vec![hlse_core::storage::Group {
+                id: GroupId(0),
+                memory: "m0".to_owned(),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: vec![vec![("host".to_owned(), 0)]],
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        };
+        let nums = pool
+            .admit(1, &make_open(1, "slots-1", "slot-space-1"))
+            .expect("admit 1");
+        let kv = nums[0].0;
+        let _ = pool
+            .admit(2, &make_open(2, "slots-2", "slot-space-2"))
+            .expect("admit 2");
+        let q1 = (1u32, 0u16);
+        let q2 = (2u32, 0u16);
+
+        pool.take(q1, RequestId(1), Request::Attach { owner: OwnerId(1), group: GroupId(0) });
+        let _ = pool.next_completion();
+        pool.take(
+            q1,
+            RequestId(2),
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(1), vec![(0, 1)])],
+            },
+        );
+        let Some(Output::Allocate(alloc_q)) = pool.next_asked() else {
+            panic!("expected Allocate");
+        };
+        Machine::take(&mut pool, alloc_q.answer(vec![Some(PAGE)]));
+        let _ = pool.next_completion();
+
+        // Batch 1 finishes on session 1; allocator proposes moving PAGE -> 2*PAGE.
+        pool.advance(1, GroupId(0), 1);
+        let Some(Output::Migrate(mig_q)) = pool.next_asked() else {
+            panic!("expected Migrate");
+        };
+        let src = Page { arena: u32::from(kv), offset: PAGE, bytes: PAGE };
+        let dst = Page { arena: u32::from(kv), offset: 2 * PAGE, bytes: PAGE };
+        Machine::take(&mut pool, mig_q.answer(vec![(src, Location::Page(dst))]));
+        let mut mv = None;
+        while let Some(out) = pool.next_asked() {
+            if let Output::Move(token) = out {
+                mv = Some(token);
+            }
+        }
+        let mv = mv.expect("expected accepted Move");
+
+        // Session 2 takes the lease while session 1's move is still in flight.
+        pool.take(q2, RequestId(1), Request::Lease { arena: u32::from(kv) });
+        let _ = pool.next_completion();
+        while pool.next_asked().is_some() {}
+
+        // Session 1 completes the move with reader stamp 2, then advances past stamp 2.
+        Machine::take(&mut pool, mv.finished(true, vec![(GroupId(0), 2)]));
+        while pool.next_asked().is_some() {}
+        pool.advance(1, GroupId(0), 2);
+        let mut freed_queues = Vec::new();
+        while let Some(out) = pool.next_asked() {
+            if let Output::Freed { queue, pages } = out {
+                if pages == vec![src] {
+                    freed_queues.push(queue);
+                }
+            }
+        }
+        if freed_queues != vec![q1, q2] {
+            fail(
+                "NoStaleCarryReuse",
+                &format!(
+                    "expected Freed for moved source to notify previous mover {q1:?} before lessee {q2:?}, got {freed_queues:?}"
+                ),
+            );
+        }
+        assert!(pool.check().is_ok());
+    }
+
+    // =========================================================================
+    // 13 & 14. `UncappedSharedResizePastPeerMapped` (`ActiveWriterCapExact`)
+    //          and `DeadlockedDrainedLenderCap` (`DrainedLenderUnblocksSuccessor`):
+    //          active-writer peer caps Resize; lending its last live owner
+    //          lifts the cap immediately so the successor grows uncapped.
+    // =========================================================================
+    {
+        let mut pool = BufferPool::new((1_000_000, 1_000_000));
+        let make_seg_open = |epoch: u64, slot_name: &str, slot_space: &str| Open {
+            oldest: VERSIONS.oldest(),
+            newest: Some(VERSIONS.newest()),
+            epoch,
+            trial: false,
+            regions: vec![
+                OpenRegion {
+                    name: "kv-seg".to_owned(),
+                    tier: Medium::Device,
+                    space: "dev-seg".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 0,
+                    limit: 8,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                rows(slot_name.to_owned(), slot_space.to_owned(), 2),
+            ],
+            classes: vec![kv_class(None)],
+            trajectory: 0,
+            groups: vec![hlse_core::storage::Group {
+                id: GroupId(0),
+                memory: "m0".to_owned(),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: vec![vec![("host".to_owned(), 0)]],
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        };
+        let nums = pool
+            .admit(1, &make_seg_open(1, "slots-s1", "slot-s1"))
+            .expect("admit 1");
+        let kv = nums[0].0;
+        let seg1_0 = Segment { epoch: 1, ordinal: 0 };
+        let seg1_1 = Segment { epoch: 1, ordinal: 1 };
+        let seg2_1 = Segment { epoch: 2, ordinal: 1 };
+        pool.grant_segments_for(kv, 0, &[(seg1_0, 4), (seg1_1, 4)], Some(1))
+            .expect("grant s1");
+        let _ = pool
+            .admit(2, &make_seg_open(2, "slots-s2", "slot-s2"))
+            .expect("admit 2");
+        pool.withdraw_segment_for(kv, seg1_1, Some(1))
+            .expect("withdraw s1");
+        pool.grant_segments_for(kv, 4, &[(seg2_1, 4)], Some(2))
+            .expect("grant s2");
+
+        let q1 = (1u32, 0u16);
+        let q2 = (2u32, 0u16);
+        pool.take(q1, RequestId(1), Request::Attach { owner: OwnerId(1), group: GroupId(0) });
+        let _ = pool.next_completion();
+        pool.take(q2, RequestId(1), Request::Lease { arena: u32::from(kv) });
+        let _ = pool.next_completion();
+        while pool.next_asked().is_some() {}
+
+        // Session 1 has an active unlent owner and maps 4 units -> Resize(8*PAGE) must cap at 4*PAGE.
+        pool.take(
+            q2,
+            RequestId(2),
+            Request::Resize { arena: u32::from(kv), bytes: 8 * PAGE },
+        );
+        match pool.next_completion() {
+            Some((q, RequestId(2), Completion::Resized { bytes })) if q == q2 && bytes <= 4 * PAGE => {}
+            other => fail(
+                "ActiveWriterCapExact",
+                &format!("shared Resize exceeded active-writer peer's 4 mapped units: {other:?}"),
+            ),
+        }
+
+        // Session 1 lends its sole owner -> cap lifts immediately and Resize(8*PAGE) reaches 8*PAGE.
+        pool.take(
+            q1,
+            RequestId(2),
+            Request::Lend { owner: OwnerId(1), lease: 100, after: Vec::new() },
+        );
+        let _ = pool.next_completion();
+        while pool.next_asked().is_some() {}
+        pool.take(
+            q2,
+            RequestId(3),
+            Request::Resize { arena: u32::from(kv), bytes: 8 * PAGE },
+        );
+        match pool.next_completion() {
+            Some((q, RequestId(3), Completion::Resized { bytes })) if q == q2 && bytes == 8 * PAGE => {}
+            other => fail(
+                "DrainedLenderUnblocksSuccessor",
+                &format!("drained predecessor still capped successor Resize: {other:?}"),
+            ),
+        }
+        assert!(pool.check().is_ok());
+    }
+
+    // =========================================================================
+    // 15 & 16. `ReclaimBelowReach` and `ReclaimRwBeforeRoUnpinned`
+    //          (`TailReclaimSafe`): safe_reclaim_bound never cuts below
+    //          running_reach, and reclaimable_tail_order prioritizes unpinned
+    //          retained RO cache strictly ahead of RW workspace.
+    // =========================================================================
+    {
+        let bound = safe_reclaim_bound(4 * PAGE, 2 * PAGE);
+        if bound < 4 * PAGE {
+            fail(
+                "TailReclaimSafe",
+                &format!("safe_reclaim_bound cut below running_reach: got {bound} < {}", 4 * PAGE),
+            );
+        }
+
+        let rw_unpinned = TailReclaimEntry {
+            region: 0,
+            retained: false,
+            target_bytes: PAGE,
+            reach_bytes: PAGE,
+            running_reach_bytes: 0,
+            immediately_free_bytes: 4 * PAGE,
+            unpinned_tail_bytes: 4 * PAGE,
+            releasable_bytes: 4 * PAGE,
+        };
+        let ro_unpinned = TailReclaimEntry {
+            region: 1,
+            retained: true,
+            target_bytes: PAGE,
+            reach_bytes: 6 * PAGE,
+            running_reach_bytes: 3 * PAGE,
+            immediately_free_bytes: 0,
+            unpinned_tail_bytes: 3 * PAGE,
+            releasable_bytes: 5 * PAGE,
+        };
+        let ordered = reclaimable_tail_order(&vec![rw_unpinned, ro_unpinned]);
+        if ordered.first().map(|e| e.region) != Some(1) {
+            fail(
+                "TailReclaimSafe",
+                &format!(
+                    "reclaimable_tail_order placed RW before unpinned retained RO: {:?}",
+                    ordered.iter().map(|e| e.region).collect::<Vec<_>>()
+                ),
+            );
+        }
     }
 }

@@ -831,6 +831,40 @@ impl ClaimHolder {
         Ok(())
     }
 
+    /// Expires every pending GPU admission or reclaim request held by `epoch` of `deployment` at
+    /// this node's Storage Server (`Request::ExpirePending`), lifting any reclaim demands held
+    /// solely for that epoch. Returns `Ok(0)` when this node holds no claim of `deployment` yet.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the server cannot be reached or refuses the request.
+    pub(crate) fn expire_pending(&mut self, deployment: &str, epoch: u64) -> anyhow::Result<u64> {
+        let Some((client, _)) = self
+            .claim
+            .as_mut()
+            .filter(|_| deployment == self.deployment)
+        else {
+            tracing::debug!(
+                deployment,
+                epoch,
+                "no claim of the deployment: no pending requests to expire"
+            );
+            return Ok(0);
+        };
+        let expired = client
+            .expire_pending(epoch)
+            .with_context(|| format!("expiring pending requests of {deployment} epoch {epoch}"))?;
+        if expired > 0 {
+            tracing::info!(
+                deployment,
+                epoch,
+                expired,
+                "expired pending Storage Server requests and lifted reclaim demands"
+            );
+        }
+        Ok(expired)
+    }
+
     /// The epochs currently retaining device storage on this node's Storage Server, used to verify
     /// reconstructed GPU retention when adopting from an older daemon image. Returns an empty set
     /// when no Storage Server is running, and `None` when the server cannot be queried.

@@ -402,6 +402,7 @@ impl VirtualRange {
         properties: &sys::CUmemAllocationProp,
     ) -> Result<u64> {
         let driver = driver()?;
+        let _gate = crate::driver_gate::enter_driver_op();
         let mut handle = 0;
         driver.check(
             // SAFETY: the driver reads the borrowed properties and writes one handle
@@ -563,6 +564,7 @@ impl VirtualRange {
             segments.push(((address - source_base) as usize, bytes, handle));
         }
         while let Some(&(address, bytes)) = self.mapped.last() {
+            let _gate = crate::driver_gate::enter_driver_op();
             driver.check(
                 // SAFETY: this range owns the mapping and all users drained it.
                 unsafe { (driver.mem_unmap)(address, bytes) },
@@ -676,6 +678,7 @@ fn create_local_allocation(device: DeviceId, bytes: usize) -> Result<OwnedAlloca
     let driver = driver()?;
     let properties =
         sys::CUmemAllocationProp::device(device.handle()?, sys::CU_MEM_HANDLE_TYPE_NONE);
+    let _gate = crate::driver_gate::enter_driver_op();
     let mut handle = 0;
     driver.check(
         // SAFETY: the driver reads `properties` and writes one fresh handle to `handle`.
@@ -733,6 +736,7 @@ impl VirtualRange {
                     if reclaim::discarding() {
                         return result;
                     }
+                    let _gate = crate::driver_gate::enter_driver_op();
                     // SAFETY: each segment was mapped by this range.
                     let status = unsafe { (driver.mem_unmap)(segment, bytes) };
                     result = result.and(driver.check(status, "cuMemUnmap"));
@@ -741,6 +745,7 @@ impl VirtualRange {
                     if reclaim::discarding() {
                         return result;
                     }
+                    let _gate = crate::driver_gate::enter_driver_op();
                     // SAFETY: the range was reserved by this owner.
                     let status = unsafe { (driver.mem_address_free)(address, reserved) };
                     result = result.and(driver.check(status, "cuMemAddressFree"));
@@ -749,6 +754,7 @@ impl VirtualRange {
                     if reclaim::discarding() {
                         return result;
                     }
+                    let _gate = crate::driver_gate::enter_driver_op();
                     // SAFETY: each handle is one reference owned by this range.
                     let status = unsafe { (driver.mem_release)(handle) };
                     result = result.and(driver.check(status, "cuMemRelease"));
@@ -921,12 +927,15 @@ impl PhysicalAllocation {
         // Caller holds `_window`, keeping `cuMemCreate` + `count_created` atomic against
         // in-process NVML window sampling so `nvml - created_bytes` never observes an uncounted
         // handle.
-        driver.check(
-            // SAFETY: the driver reads the borrowed properties and writes one
-            // handle to the local `handle`.
-            unsafe { (driver.mem_create)(&mut handle, bytes, &properties, 0) },
-            "cuMemCreate",
-        )?;
+        {
+            let _gate = crate::driver_gate::enter_driver_op();
+            driver.check(
+                // SAFETY: the driver reads the borrowed properties and writes one
+                // handle to the local `handle`.
+                unsafe { (driver.mem_create)(&mut handle, bytes, &properties, 0) },
+                "cuMemCreate",
+            )?;
+        }
         count_created(device, bytes, true);
         // From here on dropping `created` releases the handle, on every error
         // path as well.
@@ -994,6 +1003,7 @@ impl PhysicalAllocation {
         // Serialize `cuMemRelease` + `count_created` against in-process NVML window sampling so
         // `nvml.process_storage(device) - created_bytes(device)` never skews mid-release.
         let _local = super::private::lock_device_window(self.device);
+        let _gate = crate::driver_gate::enter_driver_op();
         // SAFETY: the creating handle is this value's own reference, taken out
         // above so that the drop releases nothing more; `cuMemRelease` needs no
         // current context.
@@ -1033,6 +1043,7 @@ impl Drop for PhysicalAllocation {
                 return Ok(());
             }
             let driver = driver()?;
+            let _gate = crate::driver_gate::enter_driver_op();
             // SAFETY: the creating handle is this value's own reference,
             // released once; `cuMemRelease` needs no current context.
             let released = driver.check(unsafe { (driver.mem_release)(handle) }, "cuMemRelease");
@@ -1441,37 +1452,40 @@ impl SegmentedMapping {
 
         let mut result = Ok(());
         for (address, bytes, handle, created, reservation) in to_release {
-            // SAFETY: the segment was mapped by this mapping.
-            let unmapped =
-                driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap");
-            if unmapped.is_ok() {
-                crate::trace::release(crate::trace::Range::Address(address));
-                crate::trace::unmap(crate::trace::Range::Address(address));
-            }
-            result = result.and(unmapped);
-            if let Some(owned) = Arc::into_inner(handle) {
-                // SAFETY: this was the last segment referencing the imported handle.
-                let released = driver.check(
-                    unsafe { (driver.mem_release)(owned.into_raw()) },
-                    "cuMemRelease",
-                );
-                result = result.and(released);
-            }
-            if let Some(created) = created {
-                // Release the creating handle synchronously when this mapping is its
-                // last owner, avoiding a flood of per-segment reclaimer closures.
-                if let Some(mut unique) = Arc::into_inner(created) {
-                    let (creating, created_bytes) = unique.take_created();
-                    if let Some(creating) = creating {
-                        // SAFETY: `unique` was the sole owner of the creating handle.
-                        let creating_released =
-                            driver.check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
-                        if creating_released.is_ok() && created_bytes > 0 {
-                            count_created(self.device, created_bytes, false);
+            {
+                let _gate = crate::driver_gate::enter_driver_op();
+                // SAFETY: the segment was mapped by this mapping.
+                let unmapped =
+                    driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap");
+                if unmapped.is_ok() {
+                    crate::trace::release(crate::trace::Range::Address(address));
+                    crate::trace::unmap(crate::trace::Range::Address(address));
+                }
+                result = result.and(unmapped);
+                if let Some(owned) = Arc::into_inner(handle) {
+                    // SAFETY: this was the last segment referencing the imported handle.
+                    let released = driver.check(
+                        unsafe { (driver.mem_release)(owned.into_raw()) },
+                        "cuMemRelease",
+                    );
+                    result = result.and(released);
+                }
+                if let Some(created) = created {
+                    // Release the creating handle synchronously when this mapping is its
+                    // last owner, avoiding a flood of per-segment reclaimer closures.
+                    if let Some(mut unique) = Arc::into_inner(created) {
+                        let (creating, created_bytes) = unique.take_created();
+                        if let Some(creating) = creating {
+                            // SAFETY: `unique` was the sole owner of the creating handle.
+                            let creating_released = driver
+                                .check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
+                            if creating_released.is_ok() && created_bytes > 0 {
+                                count_created(self.device, created_bytes, false);
+                            }
+                            result = result.and(creating_released);
                         }
-                        result = result.and(creating_released);
+                        drop(unique);
                     }
-                    drop(unique);
                 }
             }
             // Drop reservation after `cuMemRelease` completes so `Item::Private` lowers after HBM
@@ -2579,51 +2593,56 @@ impl DualMapping {
         }
 
         for (kernel_addr, rw_addr, bytes, backing, reservation) in to_release {
-            if let Some(rw_addr) = rw_addr {
-                // SAFETY: `rw_addr` was mapped by this mapping for `bytes`.
-                let unmapped_rw =
-                    driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap");
-                if unmapped_rw.is_ok() {
-                    crate::trace::release(crate::trace::Range::Address(rw_addr));
-                    crate::trace::unmap(crate::trace::Range::Address(rw_addr));
-                }
-                result = result.and(unmapped_rw);
-            }
-            // SAFETY: `kernel_addr` was mapped by this mapping for `bytes`.
-            let unmapped_kernel = driver.check(
-                unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
-                "cuMemUnmap",
-            );
-            if unmapped_kernel.is_ok() {
-                crate::trace::release(crate::trace::Range::Address(kernel_addr));
-                crate::trace::unmap(crate::trace::Range::Address(kernel_addr));
-            }
-            result = result.and(unmapped_kernel);
-
-            match backing {
-                SegmentBacking::Owned(handle) => {
-                    if let Some(owned) = Arc::into_inner(handle) {
-                        // SAFETY: last owner of this physical handle after both aliases unmapped.
-                        let released = driver.check(
-                            unsafe { (driver.mem_release)(owned.into_raw()) },
-                            "cuMemRelease",
-                        );
-                        result = result.and(released);
+            {
+                let _gate = crate::driver_gate::enter_driver_op();
+                if let Some(rw_addr) = rw_addr {
+                    // SAFETY: `rw_addr` was mapped by this mapping for `bytes`.
+                    let unmapped_rw =
+                        driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap");
+                    if unmapped_rw.is_ok() {
+                        crate::trace::release(crate::trace::Range::Address(rw_addr));
+                        crate::trace::unmap(crate::trace::Range::Address(rw_addr));
                     }
+                    result = result.and(unmapped_rw);
                 }
-                SegmentBacking::Created(created) => {
-                    if let Some(mut unique) = Arc::into_inner(created) {
-                        let (creating, created_bytes) = unique.take_created();
-                        if let Some(creating) = creating {
-                            // SAFETY: sole owner of creating handle after both aliases unmapped.
-                            let released = driver
-                                .check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
-                            if released.is_ok() && created_bytes > 0 {
-                                count_created(self.device, created_bytes, false);
-                            }
+                // SAFETY: `kernel_addr` was mapped by this mapping for `bytes`.
+                let unmapped_kernel = driver.check(
+                    unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
+                    "cuMemUnmap",
+                );
+                if unmapped_kernel.is_ok() {
+                    crate::trace::release(crate::trace::Range::Address(kernel_addr));
+                    crate::trace::unmap(crate::trace::Range::Address(kernel_addr));
+                }
+                result = result.and(unmapped_kernel);
+
+                match backing {
+                    SegmentBacking::Owned(handle) => {
+                        if let Some(owned) = Arc::into_inner(handle) {
+                            // SAFETY: last owner of this physical handle after both aliases unmapped.
+                            let released = driver.check(
+                                unsafe { (driver.mem_release)(owned.into_raw()) },
+                                "cuMemRelease",
+                            );
                             result = result.and(released);
                         }
-                        drop(unique);
+                    }
+                    SegmentBacking::Created(created) => {
+                        if let Some(mut unique) = Arc::into_inner(created) {
+                            let (creating, created_bytes) = unique.take_created();
+                            if let Some(creating) = creating {
+                                // SAFETY: sole owner of creating handle after both aliases unmapped.
+                                let released = driver.check(
+                                    unsafe { (driver.mem_release)(creating) },
+                                    "cuMemRelease",
+                                );
+                                if released.is_ok() && created_bytes > 0 {
+                                    count_created(self.device, created_bytes, false);
+                                }
+                                result = result.and(released);
+                            }
+                            drop(unique);
+                        }
                     }
                 }
             }
@@ -2695,19 +2714,22 @@ impl DualMapping {
             (kernel_addr, rw_addr, mapped, backing, reservation)
         };
 
-        if let Some(rw_addr) = rw_addr {
-            // SAFETY: `rw_addr` was mapped by this mapping for `bytes`.
-            driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap")?;
-            crate::trace::release(crate::trace::Range::Address(rw_addr));
-            crate::trace::unmap(crate::trace::Range::Address(rw_addr));
+        {
+            let _gate = crate::driver_gate::enter_driver_op();
+            if let Some(rw_addr) = rw_addr {
+                // SAFETY: `rw_addr` was mapped by this mapping for `bytes`.
+                driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap")?;
+                crate::trace::release(crate::trace::Range::Address(rw_addr));
+                crate::trace::unmap(crate::trace::Range::Address(rw_addr));
+            }
+            driver.check(
+                // SAFETY: `kernel_addr` was mapped by this mapping for `bytes`.
+                unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
+                "cuMemUnmap",
+            )?;
+            crate::trace::release(crate::trace::Range::Address(kernel_addr));
+            crate::trace::unmap(crate::trace::Range::Address(kernel_addr));
         }
-        driver.check(
-            // SAFETY: `kernel_addr` was mapped by this mapping for `bytes`.
-            unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
-            "cuMemUnmap",
-        )?;
-        crate::trace::release(crate::trace::Range::Address(kernel_addr));
-        crate::trace::unmap(crate::trace::Range::Address(kernel_addr));
 
         self.map_segment(to, bytes, backing)?;
         self.segments[to].reservation = reservation;

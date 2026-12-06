@@ -95,9 +95,8 @@ async fn an_epoch_change_sides_a_serving_replica_without_holding_its_lock() {
         replicas.iter().all(|replica| replica.client().is_some()),
         "every replica has an engine"
     );
-    let launch = proto::config::EngineArgs::new(
-        crate::config::engine_config(&Config::default()).unwrap(),
-    );
+    let launch =
+        proto::config::EngineArgs::new(crate::config::engine_config(&Config::default()).unwrap());
     for replica in &replicas {
         replica.set_served(launch.clone());
     }
@@ -174,8 +173,7 @@ fn the_daemons_own_step_options_send_no_step_values() {
             target.scheduler_config.starvation_timeout = Duration::from_secs(45);
         }),
         changed(&|target| {
-            target.scheduler_config.schedule_fuel =
-                std::num::NonZeroU64::new(25_000_000).unwrap();
+            target.scheduler_config.schedule_fuel = std::num::NonZeroU64::new(25_000_000).unwrap();
         }),
         changed(&|target| target.kv_cache_config.lease = Duration::from_secs(90)),
     ] {
@@ -237,8 +235,7 @@ fn a_layout_is_the_parallel_configuration_slots_and_kv_layout() {
         &|target| target.kv_cache.block_size = std::num::NonZeroU32::new(32)
     ));
     assert!(same(&|target| {
-        target.cuda_graph.decode_batch_sizes =
-            Some(vec![std::num::NonZeroU32::new(2).unwrap()]);
+        target.cuda_graph.decode_batch_sizes = Some(vec![std::num::NonZeroU32::new(2).unwrap()]);
     }));
 }
 
@@ -335,69 +332,6 @@ async fn an_epoch_change_beside_a_busy_operations_thread_keeps_the_serving_engin
         "the replica serves, not closed: {:?}",
         replica.status().engine
     );
-}
-
-/// A recovery's starts take their room from the closed epochs it retained: the first ask on a
-/// host retires them there by a claim of the recovery's epoch that keeps the recovery's scopes
-/// on the host, and an ask on that host while or after it does waits for that one
-/// retirement. With no closed epoch proven ended, no room is made and nothing is retired.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_recoverys_room_retires_the_closed_epochs_once_per_host() {
-    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
-    let directory = tempfile::tempdir().unwrap();
-    let control = Arc::new(
-        EngineControl::new(
-            &directory.path().join("requests.sock"),
-            supervision.endpoint.to_string(),
-            "host-0".to_owned(),
-            "test".to_owned(),
-        )
-        .unwrap(),
-    );
-    let scope = proto::process::Scope {
-        group: "model".to_owned(),
-        rank: 0,
-    };
-    let room = RecoveryRoom::new(
-        7,
-        3,
-        Ok(vec![1, 2]),
-        BTreeMap::from([("host-0".to_owned(), vec![scope.clone()])]),
-    );
-
-    let (first, second) = tokio::join!(
-        room.make(Arc::clone(&control), "host-0"),
-        room.make(Arc::clone(&control), "host-0")
-    );
-    assert_eq!((first, second), (Ok(()), Ok(())));
-    assert_eq!(room.make(Arc::clone(&control), "host-0").await, Ok(()));
-    let claims = supervision.claims();
-    assert_eq!(claims.len(), 1, "one retirement for the host: {claims:?}");
-    let claim = &claims[0];
-    assert_eq!(
-        (
-            claim.host.as_str(),
-            claim.epoch,
-            claim.scopes.as_slice(),
-            claim.retire.as_slice()
-        ),
-        ("host-0", 3, [scope].as_slice(), [1, 2].as_slice())
-    );
-
-    let unproven = RecoveryRoom::new(
-        7,
-        3,
-        Err("the stop of launch 4 ended without proof".to_owned()),
-        BTreeMap::new(),
-    );
-    let refused = unproven.make(control, "host-0").await;
-    assert!(
-        refused
-            .as_ref()
-            .is_err_and(|reason| reason.contains("launch 4")),
-        "{refused:?}"
-    );
-    assert_eq!(supervision.claims().len(), 1, "nothing more retired");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -518,10 +452,7 @@ fn explicit_worker_groups_on_another_host_defaults_engine_host() {
                     device: proto::config::RankDevice::cuda(gpu),
                 })
                 .collect(),
-            blocks: proto::config::WorkerGroupConfig::single_block(
-                proto::config::DEFAULT_BLOCK,
-                4,
-            ),
+            blocks: proto::config::WorkerGroupConfig::single_block(proto::config::DEFAULT_BLOCK, 4),
             queue_depth: 1,
             mem_fraction_static: None,
         }]),
@@ -533,137 +464,6 @@ fn explicit_worker_groups_on_another_host_defaults_engine_host() {
     assert_eq!(hosts.len(), 1);
     assert_eq!(hosts[0].host, "10.0.0.2");
     assert_eq!(hosts[0].devices, vec![0, 1, 2, 3]);
-}
-
-/// `transfer_deficit_devices` selects only GPUs of the deployment on weight-peer hosts whose
-/// usage plus Transfer Server headroom (unheld `transfer_context` + `transfer_staging`)
-/// exceeds their quota limit, requesting `1` byte so `MakeRoom` clears `quota_deficit`.
-#[test]
-fn transfer_deficit_devices_flags_only_peer_host_gpus_with_transfer_headroom_deficit() {
-    let gib = 1_u64 << 30;
-    let mib = 1_u64 << 20;
-    let quota = |gpu: [u8; 16],
-                 deployment: Option<&str>,
-                 limit: Option<u64>,
-                 kv_bytes: u64,
-                 held_ctx: Option<u64>,
-                 transfer_context: u64,
-                 transfer_staging: u64| {
-        let mut reservations = vec![storage::protocol::Reservation {
-            tag: storage::StorageTag::CacheSegment,
-            scope: None,
-            epochs: vec![1],
-            segment: None,
-            bytes: kv_bytes,
-        }];
-        if let Some(bytes) = held_ctx {
-            reservations.push(storage::protocol::Reservation {
-                tag: storage::StorageTag::TransferContext,
-                scope: None,
-                epochs: Vec::new(),
-                segment: None,
-                bytes,
-            });
-        }
-        storage::protocol::Quota {
-            gpu,
-            deployment: deployment.map(str::to_owned),
-            total: 100 * gib,
-            limit,
-            reservations,
-            host_link_bytes_per_second: None,
-            transfer_context,
-            transfer_staging,
-        }
-    };
-
-    let gpu_deficit = [1; 16];
-    let gpu_held_ctx_fits = [2; 16];
-    let gpu_slack = [3; 16];
-    let gpu_other_dep = [4; 16];
-    let gpu_no_limit = [5; 16];
-    let gpu_non_peer = [6; 16];
-
-    let reports = vec![
-        proto::admin::NodeUsage {
-            host: "host-a".to_owned(),
-            quotas: vec![
-                // Grown single-node server: filled to limit - transfer_context, now
-                // transfer_staging (512 MiB) creates a 512 MiB deficit.
-                quota(
-                    gpu_deficit,
-                    Some("dep"),
-                    Some(90 * gib),
-                    90 * gib - 300 * mib,
-                    None,
-                    300 * mib,
-                    512 * mib,
-                ),
-                // Context already reserved in `reservations`: must not be double-counted.
-                quota(
-                    gpu_held_ctx_fits,
-                    Some("dep"),
-                    Some(90 * gib),
-                    89 * gib,
-                    Some(300 * mib),
-                    300 * mib,
-                    512 * mib,
-                ),
-                // Fits with unheld context + staging.
-                quota(
-                    gpu_slack,
-                    Some("dep"),
-                    Some(90 * gib),
-                    88 * gib,
-                    None,
-                    300 * mib,
-                    512 * mib,
-                ),
-                // Another deployment on the same host: ignored.
-                quota(
-                    gpu_other_dep,
-                    Some("other"),
-                    Some(90 * gib),
-                    90 * gib,
-                    None,
-                    300 * mib,
-                    512 * mib,
-                ),
-                // No quota limit: ignored.
-                quota(
-                    gpu_no_limit,
-                    Some("dep"),
-                    None,
-                    90 * gib,
-                    None,
-                    300 * mib,
-                    512 * mib,
-                ),
-            ],
-            host_storage: storage::protocol::HostStorage::default(),
-            tasks: Vec::new(),
-            devices: Vec::new(),
-        },
-        proto::admin::NodeUsage {
-            host: "host-b".to_owned(),
-            quotas: vec![quota(
-                gpu_non_peer,
-                Some("dep"),
-                Some(90 * gib),
-                90 * gib,
-                None,
-                300 * mib,
-                512 * mib,
-            )],
-            host_storage: storage::protocol::HostStorage::default(),
-            tasks: Vec::new(),
-            devices: Vec::new(),
-        },
-    ];
-
-    let peers = BTreeSet::from(["host-a".to_owned()]);
-    let devices = transfer_deficit_devices(&reports, "dep", &peers);
-    assert_eq!(devices, BTreeMap::from([(gpu_deficit, 1)]));
 }
 
 /// A program update whose command ends while the first replica's engine still builds the
@@ -756,84 +556,6 @@ async fn an_abandoned_program_update_restores_a_build_that_landed_after_it() {
     assert!(ended.is_ok(), "the update ends once the restore was taken");
     assert_eq!(updates.phase_of(number), Some(Phase::Abandoned));
     leader.shutdown().await.unwrap();
-}
-
-/// One node's report of a GPU of 100 GiB whose deployment's quota is limited to `limit` GiB and
-/// holds `held` GiB of cache, whose Transfer Server's context of one GiB is not held now, and
-/// whose device NVML read with `free` GiB free; no memory is stated when `free` is `None`.
-fn memory_report(
-    gpu: [u8; 16],
-    limit: u64,
-    held: u64,
-    free: Option<u64>,
-) -> proto::admin::NodeUsage {
-    const GIB: u64 = 1 << 30;
-    proto::admin::NodeUsage {
-        host: "host-a".to_owned(),
-        quotas: vec![storage::protocol::Quota {
-            gpu,
-            deployment: Some("dep".to_owned()),
-            total: 100 * GIB,
-            limit: Some(limit * GIB),
-            reservations: vec![storage::protocol::Reservation {
-                tag: storage::StorageTag::CacheSegment,
-                scope: None,
-                epochs: vec![1],
-                segment: None,
-                bytes: held * GIB,
-            }],
-            host_link_bytes_per_second: None,
-            transfer_context: GIB,
-            transfer_staging: 0,
-        }],
-        host_storage: Default::default(),
-        tasks: Vec::new(),
-        devices: free
-            .map(|free| proto::admin::GpuMemory {
-                gpu,
-                total: 100 * GIB,
-                free: free * GIB,
-            })
-            .into_iter()
-            .collect(),
-    }
-}
-
-/// An update lends the quota what every GPU of the deployment holds free outside its quotas:
-/// NVML's free bytes less what each quota may still take of its limit (the Transfer Server's
-/// context counted though not held), the least over the GPUs, and less what a target of a larger
-/// fraction raises the limit by first. A GPU of no stated memory lends nothing.
-#[test]
-fn an_update_lends_only_the_memory_free_outside_every_quota() {
-    // A limit of 90 GiB, 80 of them held and one kept for the Transfer Server's context: 9 GiB of
-    // the limit are still the quota's, so of 15 GiB free 6 lie outside it.
-    let first = memory_report([1; 16], 90, 80, Some(15));
-    assert_eq!(lendable(std::slice::from_ref(&first), "dep", 0.9), 0.06);
-
-    // The least over the GPUs: a second GPU of 4 GiB outside its quota bounds both.
-    let second = memory_report([2; 16], 90, 80, Some(13));
-    assert_eq!(lendable(&[first.clone(), second], "dep", 0.9), 0.04);
-
-    // A target that states 92 % of the GPU raises the limit by 2 GiB of those outside it first,
-    // and the lend is rounded down to the thousandth below what is left.
-    let raised = lendable(std::slice::from_ref(&first), "dep", 0.92);
-    assert!((0.039..0.04).contains(&raised), "{raised}");
-
-    // A device whose free memory the quota's room covers lends nothing, nor does one NVML did not
-    // read, nor another deployment's quota.
-    assert_eq!(
-        lendable(&[memory_report([3; 16], 90, 80, Some(9))], "dep", 0.9),
-        0.0
-    );
-    assert_eq!(
-        lendable(
-            &[first.clone(), memory_report([4; 16], 90, 80, None)],
-            "dep",
-            0.9
-        ),
-        0.0
-    );
-    assert_eq!(lendable(&[first], "other", 0.9), 0.0);
 }
 
 /// An epoch update hands every request over at one step boundary, so it refuses, by the option's
@@ -1404,7 +1126,6 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
     launch.engine = SUCCESSOR;
     launch.predecessor = Some(proto::request::wire::Predecessor {
         epoch: 1,
-        lent: 0.0,
         ..Default::default()
     });
     let mut record = epochs.get(1).expect("the serving record");

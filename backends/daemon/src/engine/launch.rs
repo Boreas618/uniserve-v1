@@ -72,7 +72,6 @@ mod tests {
             replica: 1,
             predecessor: Some(Predecessor {
                 epoch: 11,
-                lent: 0.0,
                 ..Default::default()
             }),
             host: "host-0".to_owned(),

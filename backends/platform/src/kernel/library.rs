@@ -47,6 +47,7 @@ impl Drop for LoadedLibrary {
             }
             let driver = driver::driver()?;
             let _context = device.enter()?;
+            let _gate = crate::driver_gate::enter_driver_op();
             driver.check(
                 // SAFETY: the library is owned and unloaded once.
                 unsafe { (driver.library_unload)(raw as Handle) },
@@ -87,6 +88,7 @@ impl Library {
 
         let driver = driver::driver()?;
         let _context = device.enter()?;
+        let _gate = crate::driver_gate::enter_driver_op();
         let mut raw = std::ptr::null_mut();
         driver.check(
             // SAFETY: the image is live for the call and NUL-terminated; no
@@ -276,6 +278,7 @@ impl Function {
     pub fn set_attribute(&self, attribute: FunctionAttribute, value: i32) -> Result<()> {
         let driver = driver::driver()?;
         let _context = self.device.enter()?;
+        let _gate = crate::driver_gate::enter_driver_op();
         driver.check(
             // SAFETY: the function is live while its library is; the value is
             // passed by value.

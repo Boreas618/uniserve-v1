@@ -118,6 +118,7 @@ impl Machine for Contexts {
             Input::Load { group, block, digest } => spec_load(pre, post, group, block, digest),
             Input::Demote { block } => spec_demote(pre, post, block),
             Input::TierLearned { key } => spec_tier_learned(pre, post, key.spec_view(), key.spec_digest()),
+            Input::TierEvict { digest } => spec_tier_evict(pre, post, digest),
         }
     }
 
@@ -149,6 +150,7 @@ impl Machine for Contexts {
             Input::Load { group, block, digest } => self.load(group, block, digest),
             Input::Demote { block } => self.demote(block),
             Input::TierLearned { key } => self.tier_learned(key),
+            Input::TierEvict { digest } => self.tier_evict(digest),
         }
     }
 

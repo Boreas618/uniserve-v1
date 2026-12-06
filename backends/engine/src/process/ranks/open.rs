@@ -18,7 +18,7 @@ use crate::executor::peers::Remote;
 use crate::memory::client::unit_runs;
 use crate::memory::graph_pool::GraphPool;
 use crate::memory::pool::host_pages::HostParts;
-use crate::memory::pool::{CacheRegions, KvCacheMemory, Placement};
+use crate::memory::pool::{CacheRegions, KvCacheMemory, Placement, Subregion as ArenaSubregion};
 use crate::memory::tables::BlockTables;
 use crate::process::binding::{self, Served};
 use crate::runner::buckets::Bucket;
@@ -195,7 +195,8 @@ fn open_rank(
     let epoch = model_runner.epoch();
     let standing_by = model_runner.is_standby();
     let creates_past = |table: &Segments| !standing_by && (!rank.replaces || table.is_empty());
-    let (segments, created_rw, created_ro, initial_rw_segments) = match region {
+    let (segments, created_rw, created_ro, initial_rw_segments, defer_shared_prefix) = match region
+    {
         Some(((_, rw_table), ro_spec)) => {
             // In dual-arena mode (`ro_spec.is_some()`), `ImmutableArena` (`ro_table`) retains the
             // StorageServer-backed segments while `MutableArena` (`rw_table`) holds the remaining
@@ -214,10 +215,31 @@ fn open_rank(
                 let kv_cfg = &model_runner.engine_config().kv_cache;
                 let (ideal_ro, _) =
                     crate::memory::pool::initial_dual_split(target_total, kv_cfg.mutable_fraction);
-                let target_ro = ideal_ro
-                    .max(existing_ro)
-                    .min(target_total.saturating_sub(existing_rw));
-                let target_rw = target_total.saturating_sub(target_ro);
+                let (target_ro, target_rw) =
+                    if existing_ro == 0 && existing_rw == 0 && target_total > 0 {
+                        // When starting a fresh dual-arena region with fewer than `units` segments,
+                        // fund `MutableArena` first (leaving 1 segment for `ImmutableArena` when
+                        // `target_total >= 2`) so switch imports and precopy do not starve behind an
+                        // empty `ImmutableArena`. Derive `rw_share` from `ideal_ro` without repeating
+                        // config field lookups.
+                        let rw_share = if target_total > 0 {
+                            f64::from(target_total.saturating_sub(ideal_ro))
+                                / f64::from(target_total)
+                        } else {
+                            0.0
+                        };
+                        crate::memory::pool::initial_dual_targets(
+                            units,
+                            (existing_ro, existing_rw),
+                            target_total,
+                            rw_share,
+                        )
+                    } else {
+                        let ro = ideal_ro
+                            .max(existing_ro)
+                            .min(target_total.saturating_sub(existing_rw));
+                        (ro, target_total.saturating_sub(ro))
+                    };
 
                 let (ro_segs, ro_new) = if target_ro == 0 && ro_table.is_empty() && target_rw > 0 {
                     // With `target_total == 1`, all physical segments belong to `MutableArena`;
@@ -239,7 +261,22 @@ fn open_rank(
                 let (rw_segs, rw_new) =
                     plane_segments(epoch, (units, target_rw), rank.unit, rank.unit, rw_table)?;
                 let rw_held_segs = rw_segs.iter().filter(|p| p.create).count() as u32;
-                (Some(ro_segs), rw_new, Some(ro_new), Some(rw_held_segs))
+                // On a same-layout switch beside a live predecessor (`!standing_by && !replaces`),
+                // map only segment 0 of `ImmutableArena` before warm-up/graph instantiation so the
+                // predecessor keeps `1..` unshared and reclaimable while `Slots` and graphs settle;
+                // `epoch::settle_warm` zero-copy imports the remaining shared segments afterward.
+                let defer_shared = (!standing_by
+                    && !rank.replaces
+                    && ro_table.len() > 1
+                    && ro_table.iter().any(|(seg, ..)| seg.epoch != epoch))
+                .then_some(1);
+                (
+                    Some(ro_segs),
+                    rw_new,
+                    Some(ro_new),
+                    Some(rw_held_segs),
+                    defer_shared,
+                )
             } else {
                 let held = if creates_past(rw_table) {
                     rank.first
@@ -248,10 +285,32 @@ fn open_rank(
                 };
                 let (segs, created) =
                     plane_segments(epoch, (units, held), rank.unit, rank.unit, rw_table)?;
-                (Some(segs), created, None, None)
+                // On a same-layout switch in single-arena mode (`Off`/`Trial`), map only the fewest
+                // leading predecessor segments covering `rank.first` units before warm-up so the
+                // rest of the predecessor's KV segments remain unshared and reclaimable while
+                // `step_pages`, `Slots`, warm-up, and CUDA graph instantiation settle.
+                let defer_shared = if !standing_by
+                    && !rank.replaces
+                    && rw_table.iter().any(|(seg, ..)| seg.epoch != epoch)
+                {
+                    let mut covered = 0u32;
+                    let mut keep = 0u32;
+                    for &(_, _, u) in rw_table {
+                        keep += 1;
+                        covered = covered.saturating_add(u);
+                        if covered >= rank.first.max(1) {
+                            break;
+                        }
+                    }
+                    (usize::try_from(keep).unwrap_or(usize::MAX) < rw_table.len())
+                        .then_some(keep.max(1))
+                } else {
+                    None
+                };
+                (Some(segs), created, None, None, defer_shared)
             }
         }
-        None => (None, Segments::new(), None, None),
+        None => (None, Segments::new(), None, None, None),
     };
     let created = (created_rw, created_ro);
     let cache_config =
@@ -330,6 +389,7 @@ fn open_rank(
     let cache = KvCacheMemory::open_with_rw(
         cache_config,
         initial_rw_segments,
+        defer_shared_prefix,
         (device, &kv_peers, epoch),
         &*client,
         &stream,
@@ -622,26 +682,42 @@ pub(crate) fn bind(
             continue;
         };
 
-        // The rank's part of its scheduler's arena in its group's memory. In dual-arena mode,
-        // `ImmutableArena` (`kv_ro`) carries the StorageServer-retained runs while `MutableArena`
-        // (`kv`) is worker-local ephemeral.
+        // The rank's part of its scheduler's arena(s) in its group's memory. In dual-arena mode,
+        // place BOTH `ImmutableArena` (`kv_ro`) and `MutableArena` (`kv`) so TransferServer
+        // handoff imports can read and write both committed blocks (`kv_ro`) and live tail/state
+        // blocks (`kv_rw`).
         let part = rank.model_runner.part();
-        let retained_idx = kv_ro.unwrap_or(kv);
-        let region = layout.regions[usize::from(retained_idx)].name.clone();
-        let (runs, pages) = {
-            let cache = service::lock(&text.cache);
-            (unit_runs(cache.plane_runs()), cache.unit_layout())
+        let remote = match placing {
+            Placing::Here => None,
+            Placing::Head(endpoint) => Some(endpoint.to_owned()),
         };
-        stated((region.clone(), group.memory.clone(), part, runs, pages))?;
-        service::lock(&text.cache).set_placement(Placement {
-            region,
-            memory: group.memory.clone(),
-            part,
-            remote: match placing {
-                Placing::Here => None,
-                Placing::Head(endpoint) => Some(endpoint.to_owned()),
-            },
-        });
+        let subregions: Vec<(ArenaSubregion, u8)> = match kv_ro {
+            Some(ro_idx) => vec![
+                (ArenaSubregion::Immutable, ro_idx),
+                (ArenaSubregion::Mutable, kv),
+            ],
+            None => vec![(ArenaSubregion::Main, kv)],
+        };
+        for (subregion, region_idx) in subregions {
+            let region = layout.regions[usize::from(region_idx)].name.clone();
+            let (runs, pages) = {
+                let cache = service::lock(&text.cache);
+                (
+                    unit_runs(cache.plane_runs_of(subregion)),
+                    cache.unit_layout_of(subregion),
+                )
+            };
+            stated((region.clone(), group.memory.clone(), part, runs, pages))?;
+            service::lock(&text.cache).add_placement(
+                subregion,
+                Placement {
+                    region,
+                    memory: group.memory.clone(),
+                    part,
+                    remote: remote.clone(),
+                },
+            );
+        }
 
         for entry in mapped_host {
             stated(entry)?;
@@ -1105,10 +1181,6 @@ pub(crate) struct ShadowRankMemory {
     pub(crate) stream: Stream,
 }
 
-/// What a shadow rank's region holds beside its profile run's peak, so a candidate whose forwards
-/// allocate a little more computes in the same region.
-const SHADOW_HEADROOM: usize = 32 * 1024 * 1024;
-
 /// The bytes of one unit of a shadow rank's arena: the largest alignment a page lies at, so its
 /// region holds the probe blocks in whole units.
 const SHADOW_UNIT: u64 = crate::memory::pool::layout::MAX_ALIGN;
@@ -1199,8 +1271,7 @@ fn open_shadow_rank(
     text.unit = SHADOW_UNIT;
 
     let inputs = StepRunner::input_bytes(&config, text.model.as_ref())?;
-    let region_bytes =
-        (text.peaks.graph as usize + SHADOW_HEADROOM).next_multiple_of(2 * 1024 * 1024);
+    let region_bytes = (text.peaks.graph as usize).max(1);
     let region = crate::memory::allocation::Storage::linear(device, region_bytes)
         .context("allocating the shadow rank's region")?;
     let graphs = Graphs::new(
@@ -1258,9 +1329,6 @@ fn open_shadow_rank(
     })
 }
 
-/// The least bytes a shadow rank's comparison region holds, whatever its profiles state.
-const SHADOW_COMPARISON_FLOOR: usize = 16 * 1024 * 1024;
-
 /// The comparison region of a shadow rank whose runner computes with `graphs`, and its bytes: the
 /// most one compared call of the profiled probe step of any of `buckets` carves
 /// ([`Graphs::shadow_peak`]), allocated when the rank opens (or its runner is replaced), outside
@@ -1278,8 +1346,7 @@ pub(crate) fn shadow_comparison(
 ) -> Result<(Arc<crate::memory::allocation::Storage>, usize)> {
     let bytes = usize::try_from(graphs.shadow_peak(buckets))
         .context("a shadow rank's comparison region exceeds the address space")?
-        .max(SHADOW_COMPARISON_FLOOR)
-        .next_multiple_of(2 * 1024 * 1024);
+        .max(1);
     let region = crate::memory::allocation::Storage::linear(device, bytes).with_context(|| {
         format!("allocating the shadow rank's comparison region of {bytes} bytes")
     })?;

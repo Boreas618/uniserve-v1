@@ -1,7 +1,6 @@
 //! Pure allocation sizing, packed-weight offset, byte-length, and naming helpers for
 //! [`super::WeightStore`].
 
-use std::collections::BTreeSet;
 use std::ops::Range;
 
 use nn::{Shape, WeightKey};
@@ -74,26 +73,6 @@ pub(crate) fn refusal(key: &WeightKey, error: Error) -> nn::Error {
             problem: report(&other),
         },
     }
-}
-
-/// The weights of a load of `weights` (`(key, writable, length)` in its order) that it publishes
-/// or allocates beside what the Storage Server retains: those whose copy on the device, keyed by
-/// `device`, is not in `retained`, each key once, and every table the model writes, which is
-/// device storage of the loading process.
-pub(super) fn unretained(
-    weights: &[(WeightKey, bool, u64)],
-    retained: &BTreeSet<Key>,
-    device: impl Fn(&WeightKey) -> Key,
-) -> Vec<(WeightKey, bool, u64)> {
-    let mut seen = BTreeSet::new();
-    weights
-        .iter()
-        .filter(|(key, writable, _)| {
-            let copy = device(key);
-            *writable || (!retained.contains(&copy) && seen.insert(copy))
-        })
-        .cloned()
-        .collect()
 }
 
 /// The name a weight's record is listed under at the Storage Server.

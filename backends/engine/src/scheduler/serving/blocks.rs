@@ -1,6 +1,7 @@
 //! Shared prefix-cache blocks, publishing, pinning, releases, P/D handoff (lend/import), and
 //! cross-group migration.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use hlse_core::serving::{Input, Map, Publish, Reclaim, Release};
@@ -534,6 +535,22 @@ impl Scheduler {
         true
     }
 
+    /// Whether `id` has submitted admission-map pins, clones, or takes whose answers have not
+    /// been read from the buffer pool yet. Preempting while such requests are in flight would
+    /// submit a `Release` before the pool's short/full `Pinned` count is known, causing
+    /// `Cause::Position` refusals and stale `mapping_pins` collisions on resumption.
+    pub(super) fn has_in_flight_pins(&self, id: RequestId) -> bool {
+        let Some(entry) = self.cache.get(&id) else {
+            return false;
+        };
+        if entry.unanswered > 0 {
+            return true;
+        }
+        entry
+            .owner
+            .is_some_and(|(owner, _)| self.mapping_pins.iter().any(|(of, ..)| *of == owner))
+    }
+
     /// Every run of `owner`'s admission map answered (its pins, and its clones' copies), the
     /// request goes on. With every block mapped, it forms its steps once nothing else holds it.
     /// With runs short of blocks another session evicted ([`Scheduler::map_short`]), or a tail
@@ -552,7 +569,12 @@ impl Scheduler {
             return;
         };
         // A run of the map that waits for its blocks' commits is pinned, and answered, later.
+        // If a shortage already marked this request to give way and every submitted pin/clone has
+        // answered, preempt it immediately without waiting for other owners' commits.
         if self.pinning.iter().any(|run| run.request == id) {
+            if self.yielding.contains(&id) && !self.has_in_flight_pins(id) {
+                self.preempt_yielding();
+            }
             return;
         }
         let missing = match self.cache.get_mut(&id) {
@@ -560,6 +582,10 @@ impl Scheduler {
             None => return,
         };
         if missing.is_empty() {
+            if self.yielding.contains(&id) && !self.has_in_flight_pins(id) {
+                self.preempt_yielding();
+                return;
+            }
             if self.cache.get(&id).is_some_and(|entry| entry.pins == 0) {
                 self.release_held(id);
             }
@@ -592,6 +618,7 @@ impl Scheduler {
         if let Some(entry) = self.cache.get_mut(&id) {
             entry.missed = true;
         }
+        self.yielding.remove(&id);
         let spans = self.unpinned.entry(owner).or_default();
         spans.extend(
             missing
@@ -607,16 +634,35 @@ impl Scheduler {
             .into_iter()
             .map(|(digest, _)| digest)
             .collect();
+        let mut evict_tier = Vec::new();
         for block in missing.into_iter().flat_map(|(.., blocks)| blocks) {
             let Some(key) = self.blocks.key_of(block) else {
                 continue;
             };
             self.vanished.insert(block);
-            if tier.contains(&hlse_core::key::Key(key.0)) {
+            let digest = hlse_core::key::Key(key.0);
+            let class = self.blocks.class_of(block);
+            let hosted =
+                class.is_some_and(|c| self.hosted.contains(&c) || self.switch_hosted.contains(&c));
+            if self.unfilled_loaded.remove(&key) || !hosted {
+                // Either this block entered `shared` via an empty `Completion::Loaded` (neither
+                // device nor host held it) or its class has no host tier attached: forget it from
+                // both device and host tier so resumption cannot livelock re-loading a missing
+                // block.
+                self.take(Input::Reclaim { block });
+                if tier.contains(&digest) {
+                    evict_tier.push(digest);
+                }
+            } else if tier.contains(&digest) {
                 self.take(Input::Demote { block });
             } else {
                 self.take(Input::Reclaim { block });
             }
+        }
+        if !evict_tier.is_empty() {
+            self.take(Input::ForgetTier {
+                digests: evict_tier,
+            });
         }
         self.perform();
     }
@@ -826,15 +872,39 @@ impl Scheduler {
             // The runs of shared blocks its maps named that wait for their commits are the
             // preempted request's no more: the machine took back every cell they would enter,
             // and a pin submitted once the commit lands would map those blocks into the slot
-            // again, under the positions its resumption places anew.
-            self.pinning.retain(|run| run.request != id);
+            // again, under the positions its resumption places anew. Because these runs were
+            // never submitted to the buffer pool, record their positions in `self.unpinned` so
+            // the `Release` below leaves them out rather than failing with `Cause::Position`
+            // (which would leave any adjacent pinned prefix stuck in the pool while
+            // `BlockTables::apply` clears it on the device).
+            let mut dropped_spans = Vec::new();
+            self.pinning.retain(|run| {
+                if run.request != id {
+                    return true;
+                }
+                let len = u32::try_from(run.keys.len()).unwrap_or(u32::MAX);
+                dropped_spans.push((run.class, run.at, run.at.saturating_add(len)));
+                false
+            });
+            // Also drain any short-pin spans recorded before preemption (for instance when a
+            // yielding request preempted while another run still waited in `self.pinning`).
+            self.deferred_misses.remove(&owner);
             // The checkpoint its admission's map pinned leaves with every other cell, so no row
             // restores it: a resumption's map that continues a cached prefix names the
             // checkpoint it pins anew ([`Scheduler::map`]), and one that maps none computes the
             // state from the record's start.
             if let Some(entry) = self.cache.get_mut(&id) {
+                for (class, first, end, _) in std::mem::take(&mut entry.missing) {
+                    dropped_spans.push((class, first, end));
+                }
                 entry.pins = 0;
                 entry.restore = None;
+            }
+            if !dropped_spans.is_empty() {
+                self.unpinned
+                    .entry(owner)
+                    .or_default()
+                    .extend(dropped_spans);
             }
         }
         let mut strays: Vec<(u8, u32)> = Vec::new();
@@ -924,12 +994,21 @@ impl Scheduler {
     pub(super) fn lend(&mut self, lend: hlse_core::serving::Lend) {
         let id = RequestId(lend.request());
         // A drain does not lend a request whose positions are still being copied to another
-        // group (`Migrate`): the copy has not filled its owner's pages yet. The refusal ends it
-        // as the drain evicts.
+        // group (`Migrate`) or whose overwritten live state page (position 0) was never placed on
+        // this engine (for example, a request that only mapped a cached prefix and hit `Shortage`
+        // on its first `Grow`, so `BufferPool::import` would fail looking up position 0). The
+        // refusal evicts it cleanly without pinning a doomed lend lease.
         let Some((owner, _)) = self
             .cache
             .get(&id)
-            .filter(|entry| !(lend.drains() && entry.moving))
+            .filter(|entry| {
+                !(lend.drains()
+                    && (entry.moving
+                        || !self
+                            .overwritten
+                            .iter()
+                            .all(|&class| entry.strays.contains(&(class, 0)))))
+            })
             .and_then(|entry| entry.owner)
         else {
             self.take(lend.refused());
@@ -1056,6 +1135,8 @@ impl Scheduler {
             realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
             "a handoff's import starts"
         );
+        let index = import.group() as usize;
+        let needs = self.import_needs(index, &tables);
         let request = runtime::Request::Import {
             owner,
             tables,
@@ -1069,62 +1150,136 @@ impl Scheduler {
             transport,
             trace,
         };
-        let index = import.group() as usize;
-        self.importing.insert(owner, import);
-        self.import_rooms
-            .insert(owner, (request, index, top, Instant::now(), None));
+        self.importing.insert(
+            owner,
+            super::super::PendingImport {
+                token: import,
+                request,
+                began: Instant::now(),
+                submitted_at: None,
+                needs,
+            },
+        );
         self.submit_roomed_imports();
     }
 
-    /// Submits each import waiting for room whose group's arenas hold its pages now, and starts
-    /// its bound then: the bound times the copy of the positions it moves, never the wait for the
-    /// room its pages are placed in (a promoted target's arena growing into its predecessor's
-    /// memory, a release of another request's pages). An import whose pages its group's arenas
-    /// cannot hold even at the size their regions are numbered to, or one waiting while the
-    /// scheduler drains, is given up: its request computes its prompt here.
+    /// Exact byte needs per target arena for an `Import`'s `tables` on group `index`:
+    /// `BufferPool::import` always allocates into `group.regions(class)[0]` (`rw` in dual-arena
+    /// mode), never across `joint_usage(rw + ro)`.
+    fn import_needs(&self, index: usize, tables: &[(u8, u32, u32)]) -> HashMap<u32, u64> {
+        let mut needs = HashMap::new();
+        let Some(group) = self.groups.get(index) else {
+            return needs;
+        };
+        for &(class, _, count) in tables {
+            let Some(&region) = group.regions(class).first() else {
+                continue;
+            };
+            let arena = self.arena(region);
+            let bytes = u64::from(count).saturating_mul(self.class_block_bytes(class));
+            if bytes > 0 {
+                *needs.entry(arena).or_insert(0) += bytes;
+            }
+        }
+        needs
+    }
+
+    /// Wakes shortage-parked imports and ready requests in `Serving` after an arena grows or pages
+    /// free so they are reconsidered on the next step.
+    pub(in crate::scheduler) fn wake_short_imports(&mut self) {
+        self.take(Input::WakeShortage { group: None });
+        self.perform();
+    }
+
+    /// Submits pending imports in `Serving::pending_import_order()` (most-progressed first) whose
+    /// target arenas hold their pages now, subtracting already-submitted in-flight imports so
+    /// dual-arena `rw` pipelines imports cleanly. An import whose pages its group's arenas cannot
+    /// hold even at the size their regions are numbered to, or one waiting while the scheduler
+    /// drains, is given up so its request computes its prompt here.
     pub(in crate::scheduler) fn submit_roomed_imports(&mut self) {
-        let waiting: Vec<(OwnerId, usize, usize)> = self
-            .import_rooms
-            .iter()
-            .filter(|(_, (_, _, _, _, submitted))| submitted.is_none())
-            .map(|(owner, (_, index, top, _, _))| (*owner, *index, *top))
-            .collect();
-        for (owner, index, top) in waiting {
+        if !self.serving.has_pending_imports() {
+            return;
+        }
+        let mut in_flight: HashMap<u32, u64> = HashMap::new();
+        for pending in self.importing.values() {
+            if self.serving.is_import_submitted(pending.token.request()) {
+                for (&arena, &bytes) in &pending.needs {
+                    *in_flight.entry(arena).or_insert(0) += bytes;
+                }
+            }
+        }
+
+        let order = self.serving.pending_import_order();
+        let mut short_groups: Vec<usize> = Vec::new();
+        for (req_id, group, top) in order {
+            let index = group as usize;
+            let Some(owner) = self
+                .cache
+                .get(&RequestId(req_id))
+                .and_then(|entry| entry.owner)
+                .map(|(owner, _)| owner)
+            else {
+                continue;
+            };
             let never = !self.numbered_holds(index, top, true) || self.draining.is_some();
             if never {
-                self.import_rooms.remove(&owner);
-                if let Some(import) = self.importing.remove(&owner) {
+                if let Some(pending) = self.importing.remove(&owner) {
                     tracing::warn!(
-                        request = import.request(),
+                        request = pending.token.request(),
                         "no room will hold the pages of an import: the request computes its \
                          prompt here"
                     );
                     self.count_import(None);
                     self.release_adopted(owner);
-                    self.take(import.failed());
+                    self.take(pending.token.failed());
                     self.perform();
+                }
+                if !self.serving.has_pending_imports() {
+                    self.admit();
                 }
                 continue;
             }
-            if !self.free_holds(index, top, true) {
+            let fits_now = self.importing.get(&owner).is_some_and(|pending| {
+                pending.needs.iter().all(|(&arena, &need)| {
+                    let (held, capacity) = self.allocator.usage(arena);
+                    let reserved = in_flight.get(&arena).copied().unwrap_or(0);
+                    need <= capacity.saturating_sub(held).saturating_sub(reserved)
+                })
+            });
+            if !fits_now {
+                if !short_groups.contains(&index) {
+                    short_groups.push(index);
+                }
                 continue;
             }
-            let Some((request, _, _, _, submitted)) = self.import_rooms.get_mut(&owner) else {
+            let Some(pending) = self.importing.get_mut(&owner) else {
                 continue;
             };
-            *submitted = Some(Instant::now());
-            self.pair.submit(request.clone());
+            for (&arena, &bytes) in &pending.needs {
+                *in_flight.entry(arena).or_insert(0) += bytes;
+            }
+            pending.submitted_at = Some(Instant::now());
+            let rpc = pending.request.clone();
+            self.pair.submit(rpc);
+            self.take(Input::ImportSubmitted { request: req_id });
+        }
+        for index in short_groups {
+            self.yield_non_continuations_for_imports(index);
         }
     }
 
     /// The pool answered the import of `owner` short of room for its pages, which it gave up
-    /// whole: the import waits for the room again, and is submitted anew once its group's arenas
-    /// hold its pages ([`Scheduler::submit_roomed_imports`]).
+    /// whole: park the import in `Serving` until a room-increasing completion (`Resized`, `Freed`,
+    /// `Imported`, or `Evicted`) wakes it.
     pub(super) fn import_short(&mut self, owner: OwnerId) {
-        if let Some((_, _, _, _, submitted)) = self.import_rooms.get_mut(&owner) {
-            *submitted = None;
+        let info = self.importing.get_mut(&owner).map(|pending| {
+            pending.submitted_at = None;
+            (pending.token.request(), pending.token.group() as usize)
+        });
+        if let Some((req_id, index)) = info {
+            self.take(Input::DeferShortage { request: req_id });
+            self.yield_non_continuations_for_imports(index);
         }
-        self.submit_roomed_imports();
     }
 
     /// The table position of the checkpoint a step of request `id` over the positions
