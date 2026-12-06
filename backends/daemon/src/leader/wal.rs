@@ -1,15 +1,40 @@
-//! Layer 4 host-RAM write-ahead log (`WriteAheadLog`) extending daemon request tracking with
-//! explicit committed-block/checkpoint boundaries, `emitted_cursor` visibility tracking, and
-//! honest soft-fault and hard-GPU-fault recovery plans.
+//! Single authoritative host-RAM request WAL, migration, and recovery module (`Wal`).
 //!
-//! Lives exclusively in daemon control-plane host RAM and is never persisted to disk. Detached
-//! from any worker CUDA context so it survives both soft generation rollbacks and sticky hard GPU
-//! faults (`CUDA_ERROR_ILLEGAL_ADDRESS`).
+//! Holds each in-flight request's record (`prompt_token_ids`, `generated_token_ids`, seed,
+//! and `CacheResume` position) **once** in daemon host RAM alongside its lightweight
+//! [`RecoveryCursor`], shared between the request's event stream ([`RequestEvents`]) and the
+//! leader's recovery control plane ([`Wal`]).
+//!
+//! Detached from any worker CUDA context and never persisted to disk, this state survives:
+//! - transparent engine migrations (drains, handoffs, losses, failed transfers),
+//! - daemon in-place `exec` upgrades (carrying [`RecoveryCursor`] inside [`Continuity`]),
+//! - soft-fault generation/epoch rollbacks (cleanly terminating streams whose trial tokens
+//!   crossed `emitted_cursor`, and computing checkpoint + sub-block tail recovery for clean
+//!   streams without ever cloning token vectors on the hot path), and
+//! - sticky hard GPU faults (`CUDA_ERROR_ILLEGAL_ADDRESS`), terminating active streams cleanly
+//!   while the respawned worker zero-copy re-imports `ImmutableArena` from `StorageServer`.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::task::{Context, Poll, ready};
+use std::time::Instant;
 
-use proto::request::RequestId;
+use proto::replay::{ReplayKind, ReplayRow};
+use proto::request::{
+    CachePolicy, CacheResume, Event, GenerationRequest, Lend, MigrationCause, Request, RequestId,
+    SamplingParams, wire,
+};
+use serde::{Deserialize, Serialize};
+
+use super::replay_buffer::ReplayBuffer;
+use crate::engine::client::{EventStream, StateSeeds, StreamCancelCause, SubmitError};
+use crate::engine::hold::RequestHold;
+
+#[cfg(test)]
+mod tests;
 
 /// One committed full KV block whose pages live in `ImmutableArena`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,54 +54,48 @@ pub struct CheckpointRef {
     pub token_len: u32,
 }
 
-/// Authoritative per-request host-RAM WAL state maintained by [`WriteAheadLog`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RequestLog {
-    /// Daemon-side identifier of the request (or stream key).
-    pub request_id: RequestId,
-    /// Original prompt token IDs.
-    pub prompt_tokens: Vec<u32>,
-    /// All generated tokens observed so far.
-    pub generated_tokens: Vec<u32>,
+/// Lightweight per-request recovery cursor embedded inside [`Wal`] and serialized across daemon
+/// `exec` upgrades inside [`Continuity`].
+///
+/// Stores only scalar watermarks and trial/termination state; committed blocks, latest
+/// checkpoint, and uncommitted tail slices are derived lazily from this cursor and the single
+/// authoritative `Request` token slices (zero token-vector duplication).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryCursor {
     /// KV block size in tokens used for committed-block boundary tracking.
+    #[serde(default)]
     pub block_size: u32,
     /// Periodic recurrent-state checkpoint interval in tokens (`kv_cache_config.checkpoint_interval`).
+    #[serde(default)]
     pub checkpoint_interval: u32,
     /// Total sequence length (prompt + generated) durably committed in `ImmutableArena`.
+    #[serde(default)]
     pub committed_len: u32,
-    /// Full blocks durably committed in `ImmutableArena` (`token_end <= committed_len`).
-    pub committed_blocks: Vec<BlockRef>,
-    /// Latest durably committed recurrent/gated-delta checkpoint in `ImmutableArena`.
-    pub latest_checkpoint: Option<CheckpointRef>,
-    /// Tokens strictly past the last committed full block boundary (`committed_len`), recomputed
-    /// after checkpoint restore on a soft fault.
-    pub uncommitted_tail: Vec<u32>,
     /// Number of generated tokens already emitted to the HTTP/SSE consumer stream.
+    #[serde(default)]
     pub emitted_cursor: u32,
-    /// Value of `emitted_cursor` when an active `Trial` generation started; `Some(c)` means any
+    /// Value of `emitted_cursor` when an active trial generation started; `Some(c)` means any
     /// generated token emitted beyond `c` originated from the uncommitted trial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial_start_emitted: Option<u32>,
-    /// Whether any generated token was produced while an uncommitted `Trial` generation was active.
+    /// Whether any event or token was observed while an uncommitted trial generation was active.
+    #[serde(default)]
     pub trial_tainted: bool,
     /// If non-`None`, this stream MUST be terminated cleanly with this error message instead of
     /// migrating or stitching contradictory text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminated_reason: Option<String>,
 }
 
-impl RequestLog {
-    /// Total prompt + generated tokens observed so far.
-    pub fn total_tokens(&self) -> u32 {
-        u32::try_from(
-            self.prompt_tokens
-                .len()
-                .saturating_add(self.generated_tokens.len()),
-        )
-        .unwrap_or(u32::MAX)
+impl RecoveryCursor {
+    /// Whether this request is currently observing an uncommitted trial generation.
+    pub const fn in_trial(&self) -> bool {
+        self.trial_start_emitted.is_some()
     }
 
     /// Whether corrupted or uncommitted trial tokens have already crossed `emitted_cursor` to the
     /// client stream.
-    pub fn crossed_emitted_cursor(&self) -> bool {
+    pub const fn crossed_emitted_cursor(&self) -> bool {
         if !self.trial_tainted {
             return false;
         }
@@ -86,75 +105,90 @@ impl RequestLog {
         }
     }
 
-    /// Recomputes `committed_blocks`, `latest_checkpoint`, and `uncommitted_tail` for a given
-    /// committed token length `committed_len` (rounded down to full block boundaries when not
-    /// explicitly committed).
-    fn sync_committed(&mut self, committed_len: u32) {
+    /// Number of full blocks durably committed in `ImmutableArena`.
+    pub const fn committed_block_count(&self) -> u32 {
+        let block = if self.block_size == 0 {
+            1
+        } else {
+            self.block_size
+        };
+        self.committed_len / block
+    }
+
+    /// Exclusive token position covered by the last committed full block.
+    pub const fn durable_prefix_len(&self) -> usize {
+        let block = if self.block_size == 0 {
+            1
+        } else {
+            self.block_size
+        };
+        (self.committed_block_count() as usize).saturating_mul(block as usize)
+    }
+
+    /// Lazy iterator over all committed full KV blocks (`token_end <= committed_len`).
+    pub fn committed_blocks(&self) -> impl Iterator<Item = BlockRef> + '_ {
         let block = self.block_size.max(1);
-        let ckpt_interval = self.checkpoint_interval.max(1);
-        let total = self.total_tokens();
-        let clamped = committed_len.min(total);
+        (0..self.committed_block_count()).map(move |block_index| BlockRef {
+            block_index,
+            token_end: (block_index + 1).saturating_mul(block),
+        })
+    }
+
+    /// Latest durably committed recurrent/gated-delta checkpoint aligned on a committed block
+    /// boundary.
+    pub fn latest_checkpoint(&self) -> Option<CheckpointRef> {
+        let block = self.block_size.max(1);
+        let ckpt_step = self.checkpoint_interval.max(block);
+        let ckpt_tokens = (self.committed_len / ckpt_step).saturating_mul(ckpt_step);
+        (ckpt_tokens > 0).then(|| CheckpointRef {
+            column: (ckpt_tokens / block).max(1),
+            token_len: ckpt_tokens,
+        })
+    }
+
+    /// Zero-copy view of the uncommitted sub-block tail strictly beyond [`Self::durable_prefix_len`],
+    /// borrowed directly from the request's single authoritative `prompt` and `generated` slices.
+    pub fn uncommitted_tail<'a>(
+        &self,
+        prompt: &'a [u32],
+        generated: &'a [u32],
+    ) -> (&'a [u32], &'a [u32]) {
+        let durable = self.durable_prefix_len();
+        if durable < prompt.len() {
+            (&prompt[durable..], generated)
+        } else {
+            let gen_start = durable.saturating_sub(prompt.len()).min(generated.len());
+            (&[], &generated[gen_start..])
+        }
+    }
+
+    fn advance_committed(&mut self, committed_len: u32, total_tokens: u32) {
+        let clamped = committed_len.min(total_tokens);
         if clamped > self.committed_len {
             self.committed_len = clamped;
         }
-
-        let full_blocks = self.committed_len / block;
-        let existing_blocks = self.committed_blocks.len() as u32;
-        for idx in existing_blocks..full_blocks {
-            self.committed_blocks.push(BlockRef {
-                block_index: idx,
-                token_end: (idx + 1).saturating_mul(block),
-            });
-        }
-
-        // Advance latest_checkpoint whenever committed_len crosses a checkpoint_interval aligned
-        // on a committed block boundary.
-        let ckpt_step = ckpt_interval.max(block);
-        let ckpt_tokens = (self.committed_len / ckpt_step).saturating_mul(ckpt_step);
-        if ckpt_tokens > 0 {
-            let column = ckpt_tokens / block;
-            if self
-                .latest_checkpoint
-                .is_none_or(|prev| ckpt_tokens > prev.token_len)
-            {
-                self.latest_checkpoint = Some(CheckpointRef {
-                    column: column.max(1),
-                    token_len: ckpt_tokens,
-                });
-            }
-        }
-
-        self.rebuild_tail();
     }
 
-    /// Rebuilds `uncommitted_tail` from the tokens strictly beyond the last committed full block
-    /// boundary (`committed_blocks.len() * block_size`), ensuring recovery recomputes only the
-    /// uncommitted sub-block tail.
-    fn rebuild_tail(&mut self) {
-        let durable_prefix = self
-            .committed_blocks
-            .last()
-            .map_or(0usize, |b| b.token_end as usize);
-        self.uncommitted_tail.clear();
-        let prompt_len = self.prompt_tokens.len();
-        if durable_prefix < prompt_len {
-            self.uncommitted_tail
-                .extend_from_slice(&self.prompt_tokens[durable_prefix..]);
-            self.uncommitted_tail
-                .extend_from_slice(&self.generated_tokens);
-        } else {
-            let gen_start = durable_prefix.saturating_sub(prompt_len);
-            if gen_start < self.generated_tokens.len() {
-                self.uncommitted_tail
-                    .extend_from_slice(&self.generated_tokens[gen_start..]);
-            }
+    fn promote_full_blocks(&mut self, total_tokens: u32) {
+        let computed = total_tokens.saturating_sub(1);
+        let block = self.block_size.max(1);
+        let full_committed = (computed / block).saturating_mul(block);
+        self.advance_committed(full_committed, total_tokens);
+    }
+
+    fn normalize_bounds(&mut self, fallback_block: u32, fallback_checkpoint: u32) {
+        if self.block_size == 0 {
+            self.block_size = fallback_block.max(1);
+        }
+        if self.checkpoint_interval == 0 {
+            self.checkpoint_interval = fallback_checkpoint.max(1);
         }
     }
 }
 
-/// Per-request recovery action computed by [`WriteAheadLog::plan_soft_fault_recovery`].
+/// Per-request recovery action computed by [`Wal::plan_soft_fault_recovery`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RequestRecoveryAction {
+pub enum RecoveryAction {
     /// Cleanly terminate the HTTP/SSE stream with an explicit error rather than stitching
     /// contradictory text because corrupted/trial tokens already crossed `emitted_cursor`.
     TerminateStream {
@@ -178,18 +212,18 @@ pub enum RequestRecoveryAction {
 /// Complete honest soft-fault recovery plan produced on trial degradation, NaN, or explicit
 /// generation rollback while the worker CUDA context remains healthy.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SoftFaultRecoveryPlan {
+pub struct SoftFaultRecovery {
     pub reason: String,
     pub rolled_back_trial: Option<u64>,
-    pub actions: Vec<RequestRecoveryAction>,
+    pub actions: Vec<RecoveryAction>,
 }
 
-impl SoftFaultRecoveryPlan {
+impl SoftFaultRecovery {
     /// Number of streams cleanly terminated because corrupted/trial tokens crossed `emitted_cursor`.
     pub fn terminated_count(&self) -> usize {
         self.actions
             .iter()
-            .filter(|a| matches!(a, RequestRecoveryAction::TerminateStream { .. }))
+            .filter(|a| matches!(a, RecoveryAction::TerminateStream { .. }))
             .count()
     }
 
@@ -197,7 +231,7 @@ impl SoftFaultRecoveryPlan {
     pub fn restored_count(&self) -> usize {
         self.actions
             .iter()
-            .filter(|a| matches!(a, RequestRecoveryAction::RestoreAndRecomputeTail { .. }))
+            .filter(|a| matches!(a, RecoveryAction::RestoreAndRecomputeTail { .. }))
             .count()
     }
 }
@@ -205,7 +239,7 @@ impl SoftFaultRecoveryPlan {
 /// Complete honest hard-GPU-fault recovery plan produced when an illegal address or sticky CUDA
 /// error poisons the worker's CUDA context.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HardFaultRecoveryPlan {
+pub struct HardFaultRecovery {
     pub reason: String,
     /// In-flight streams cleanly terminated so clients retry cleanly.
     pub terminated_requests: Vec<RequestId>,
@@ -214,32 +248,147 @@ pub struct HardFaultRecoveryPlan {
     pub reimport_immutable_from_storage_server: bool,
 }
 
+/// Single authoritative host-RAM record for one in-flight request, shared via `Arc<Mutex<_>>`
+/// between [`RequestEvents`] (the stream hot path) and [`Wal`] (leader recovery control plane).
+///
+/// Lock order invariant: whenever both locks are needed, [`Wal::state`] is ALWAYS acquired before
+/// [`WalEntry`]; [`RequestEvents`] NEVER acquires [`Wal::state`] while holding a [`WalEntry`]
+/// lock. Because `cursor.trial_start_emitted.is_some()` reflects the serialized trial state of
+/// each entry, the per-token hot path locks ONLY this uncontended per-request entry.
+struct WalEntry {
+    request_id: RequestId,
+    /// Authoritative request record kept for migration, replay, and recovery; `None` for a
+    /// taken-over stream without a record or once the stream finished/handed over.
+    request: Option<Request>,
+    /// Highest context position stated by any engine serving this request (`CacheResume`).
+    num_computed_tokens: u32,
+    /// Authoritative recovery cursor (`committed_len`, `emitted_cursor`, trial/termination state).
+    cursor: RecoveryCursor,
+}
+
+impl WalEntry {
+    fn new(
+        request_id: RequestId,
+        request: Option<Request>,
+        num_computed_tokens: u32,
+        cursor: RecoveryCursor,
+    ) -> Self {
+        Self {
+            request_id,
+            request,
+            num_computed_tokens,
+            cursor,
+        }
+    }
+
+    fn total_tokens(&self) -> u32 {
+        match &self.request {
+            Some(Request::Generation(generation)) => u32::try_from(
+                generation
+                    .prompt_token_ids
+                    .len()
+                    .saturating_add(generation.generated_token_ids.len()),
+            )
+            .unwrap_or(u32::MAX),
+            _ => 0,
+        }
+    }
+
+    fn record_scheduled(&mut self, cached_tokens: u32) {
+        self.num_computed_tokens = self.num_computed_tokens.max(cached_tokens);
+        let total = self.total_tokens();
+        self.cursor.advance_committed(cached_tokens, total);
+    }
+
+    fn record_commit(&mut self, num_computed_tokens: u32) {
+        self.num_computed_tokens = self.num_computed_tokens.max(num_computed_tokens);
+        if !self.cursor.in_trial() {
+            let total = self.total_tokens();
+            self.cursor.advance_committed(num_computed_tokens, total);
+        } else {
+            self.cursor.trial_tainted = true;
+        }
+    }
+
+    fn record_tokens(&mut self, ids: &[u32], emitted: bool) {
+        if let Some(Request::Generation(generation)) = &mut self.request {
+            generation.generated_token_ids.extend_from_slice(ids);
+            let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+            if emitted {
+                self.cursor.emitted_cursor = self.cursor.emitted_cursor.saturating_add(count);
+            }
+            let total = u32::try_from(
+                generation
+                    .prompt_token_ids
+                    .len()
+                    .saturating_add(generation.generated_token_ids.len()),
+            )
+            .unwrap_or(u32::MAX);
+            // A committed token's every position before it is computed.
+            let position = total.saturating_sub(1);
+            self.num_computed_tokens = self.num_computed_tokens.max(position);
+            if self.cursor.in_trial() {
+                self.cursor.trial_tainted = true;
+            } else {
+                self.cursor.promote_full_blocks(total);
+            }
+        }
+    }
+
+    fn collect_uncommitted_tail(&self) -> Vec<u32> {
+        let Some(Request::Generation(generation)) = &self.request else {
+            return Vec::new();
+        };
+        let (prompt_tail, gen_tail) = self.cursor.uncommitted_tail(
+            &generation.prompt_token_ids,
+            &generation.generated_token_ids,
+        );
+        let mut out = Vec::with_capacity(prompt_tail.len().saturating_add(gen_tail.len()));
+        out.extend_from_slice(prompt_tail);
+        out.extend_from_slice(gen_tail);
+        out
+    }
+
+    /// Consumes `self.request` for daemon exec handover and encodes it to protobuf wire bytes
+    /// with its latest `CacheResume` provenance and `num_computed_tokens` (zero token-vector
+    /// cloning).
+    fn take_encoded_record(&mut self, provenance: Option<CacheResume>) -> Option<Vec<u8>> {
+        let mut record = self.request.take()?;
+        reach_cache(record.cache_mut(), provenance, self.num_computed_tokens);
+        Some(prost::Message::encode_to_vec(&record.to_wire()))
+    }
+}
+
+fn lock_entry(entry: &Mutex<WalEntry>) -> MutexGuard<'_, WalEntry> {
+    entry.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Default)]
 struct WalState {
     active_trial: Option<u64>,
-    requests: BTreeMap<RequestId, RequestLog>,
+    entries: BTreeMap<RequestId, Arc<Mutex<WalEntry>>>,
 }
 
 /// Pure host-RAM write-ahead log owned by [`super::Leader`], tracking all in-flight requests
-/// independently of worker CUDA contexts.
+/// independently of worker CUDA contexts with zero duplicate token storage.
 #[derive(Default)]
-pub struct WriteAheadLog {
+pub struct Wal {
     state: Mutex<WalState>,
 }
 
-impl WriteAheadLog {
+impl Wal {
     /// Creates an empty host-RAM WAL.
     pub fn new() -> Self {
         Self::default()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, WalState> {
+    fn lock(&self) -> MutexGuard<'_, WalState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Number of active requests tracked in host RAM.
     pub fn active_count(&self) -> usize {
-        self.lock().requests.len()
+        self.lock().entries.len()
     }
 
     /// Active trial generation, if any.
@@ -247,7 +396,35 @@ impl WriteAheadLog {
         self.lock().active_trial
     }
 
-    /// Registers a newly submitted request in host RAM.
+    /// Attaches an existing [`WalEntry`] (shared with [`RequestEvents`]) into the leader's index,
+    /// syncing `trial_start_emitted` atomically if a trial is already active and the entry did
+    /// not carry an inherited trial cursor across daemon exec.
+    fn register_entry(&self, request_id: RequestId, entry: Arc<Mutex<WalEntry>>) {
+        let mut state = self.lock();
+        {
+            let mut guard = lock_entry(&entry);
+            if state.active_trial.is_some() && guard.cursor.trial_start_emitted.is_none() {
+                guard.cursor.trial_start_emitted = Some(guard.cursor.emitted_cursor);
+            }
+        }
+        state.entries.insert(request_id, entry);
+    }
+
+    /// Removes `request_id` only if the slot still points to `entry`, preventing a dropped
+    /// handed-over [`RequestEvents`] from evicting a newly taken-over stream that reused the ID.
+    fn unregister_entry(&self, request_id: RequestId, entry: &Arc<Mutex<WalEntry>>) {
+        let mut state = self.lock();
+        if state
+            .entries
+            .get(&request_id)
+            .is_some_and(|existing| Arc::ptr_eq(existing, entry))
+        {
+            state.entries.remove(&request_id);
+        }
+    }
+
+    /// Registers a standalone generation request directly in host RAM (moving `prompt_tokens` and
+    /// `generated_tokens` without cloning).
     pub fn open_request(
         &self,
         request_id: RequestId,
@@ -256,101 +433,92 @@ impl WriteAheadLog {
         block_size: u32,
         checkpoint_interval: u32,
     ) {
-        let mut state = self.lock();
         let emitted_cursor = u32::try_from(generated_tokens.len()).unwrap_or(u32::MAX);
-        let trial_start_emitted = state.active_trial.map(|_| emitted_cursor);
-        let mut log = RequestLog {
+        let request = Request::Generation(Box::new(GenerationRequest {
             request_id,
-            prompt_tokens,
-            generated_tokens,
+            trace: 0,
+            prompt_token_ids: prompt_tokens,
+            multimodal_inputs: Default::default(),
+            sampling: SamplingParams::default(),
+            max_und_tokens: 0,
+            priority: 0,
+            cache: CachePolicy::default(),
+            generated_token_ids: generated_tokens,
+            adapter: 0,
+            transfer: false,
+            lend: None,
+        }));
+        let cursor = RecoveryCursor {
             block_size: block_size.max(1),
             checkpoint_interval: checkpoint_interval.max(1),
             committed_len: 0,
-            committed_blocks: Vec::new(),
-            latest_checkpoint: None,
-            uncommitted_tail: Vec::new(),
             emitted_cursor,
-            trial_start_emitted,
+            trial_start_emitted: None,
             trial_tainted: false,
             terminated_reason: None,
         };
-        log.rebuild_tail();
-        state.requests.insert(request_id, log);
+        let entry = Arc::new(Mutex::new(WalEntry::new(
+            request_id,
+            Some(request),
+            0,
+            cursor,
+        )));
+        self.register_entry(request_id, entry);
     }
 
     /// Records `Event::Scheduled { cached_tokens }` for `request_id`: cached prefix tokens are
     /// already backed by `ImmutableArena`.
     pub fn record_scheduled(&self, request_id: RequestId, cached_tokens: u32) {
-        let mut state = self.lock();
-        if let Some(log) = state.requests.get_mut(&request_id) {
-            log.sync_committed(cached_tokens);
+        let entry = self.lock().entries.get(&request_id).cloned();
+        if let Some(entry) = entry {
+            lock_entry(&entry).record_scheduled(cached_tokens);
         }
     }
 
     /// Records `Event::Commit { num_computed_tokens }` for `request_id`.
     ///
-    /// While an uncommitted `Trial` generation is active, `Trial` blocks remain in `MutableArena`
-    /// and never publish into `ImmutableArena` before `commit_trial`, so `committed_len` is NOT
-    /// advanced past the pre-trial durable watermark during a trial.
+    /// While an uncommitted trial generation is active, trial blocks stay in `MutableArena` and
+    /// never publish into `ImmutableArena` before [`Self::commit_trial`], so `committed_len` does
+    /// not advance past the pre-trial durable watermark.
     pub fn record_commit(&self, request_id: RequestId, num_computed_tokens: u32) {
-        let mut state = self.lock();
-        let in_trial = state.active_trial.is_some();
-        if let Some(log) = state.requests.get_mut(&request_id) {
-            if !in_trial {
-                log.sync_committed(num_computed_tokens);
-            } else {
-                log.trial_tainted = true;
-            }
+        let entry = self.lock().entries.get(&request_id).cloned();
+        if let Some(entry) = entry {
+            lock_entry(&entry).record_commit(num_computed_tokens);
         }
     }
 
     /// Records a newly generated token (`Event::TextToken`) and advances `emitted_cursor` if
     /// `emitted` is `true` (token delivered to the HTTP/SSE client).
-    ///
-    /// Outside a `Trial`, crossing full block boundaries advances `committed_len`,
-    /// `committed_blocks`, and `latest_checkpoint`. Inside a `Trial`, newly generated blocks stay
-    /// in `uncommitted_tail` until [`Self::commit_trial`].
     pub fn record_token(&self, request_id: RequestId, token_id: u32, emitted: bool) {
-        let mut state = self.lock();
-        let in_trial = state.active_trial.is_some();
-        if let Some(log) = state.requests.get_mut(&request_id) {
-            log.generated_tokens.push(token_id);
-            if emitted {
-                log.emitted_cursor = log.emitted_cursor.saturating_add(1);
-            }
-            if in_trial {
-                log.trial_tainted = true;
-                log.rebuild_tail();
-            } else {
-                let computed = log.total_tokens().saturating_sub(1);
-                let block = log.block_size.max(1);
-                let full_committed = (computed / block).saturating_mul(block);
-                log.sync_committed(full_committed);
-            }
+        let entry = self.lock().entries.get(&request_id).cloned();
+        if let Some(entry) = entry {
+            lock_entry(&entry).record_tokens(&[token_id], emitted);
         }
     }
 
     /// Advances `emitted_cursor` when `count` tokens have been flushed to the client stream.
     pub fn advance_emitted_cursor(&self, request_id: RequestId, count: u32) {
-        let mut state = self.lock();
-        if let Some(log) = state.requests.get_mut(&request_id) {
-            log.emitted_cursor = log.emitted_cursor.saturating_add(count);
+        let entry = self.lock().entries.get(&request_id).cloned();
+        if let Some(entry) = entry {
+            let mut guard = lock_entry(&entry);
+            guard.cursor.emitted_cursor = guard.cursor.emitted_cursor.saturating_add(count);
         }
     }
 
-    /// Marks the start of a `Trial` generation, recording each active request's pre-trial
+    /// Marks the start of a trial generation, recording each active request's pre-trial
     /// `emitted_cursor` so rollback can tell with certainty whether any trial token escaped to the
     /// client stream.
     pub fn enter_trial(&self, generation: u64) {
         let mut state = self.lock();
         state.active_trial = Some(generation);
-        for log in state.requests.values_mut() {
-            log.trial_start_emitted = Some(log.emitted_cursor);
-            log.trial_tainted = false;
+        for entry in state.entries.values() {
+            let mut guard = lock_entry(entry);
+            guard.cursor.trial_start_emitted = Some(guard.cursor.emitted_cursor);
+            guard.cursor.trial_tainted = false;
         }
     }
 
-    /// Commits the active `Trial` generation: trial-generated full blocks become eligible for
+    /// Commits the active trial generation: trial-generated full blocks become eligible for
     /// `ImmutableArena` publication and trial taint clears across all live requests.
     pub fn commit_trial(&self, generation: u64) {
         let mut state = self.lock();
@@ -358,13 +526,12 @@ impl WriteAheadLog {
             return;
         }
         state.active_trial = None;
-        for log in state.requests.values_mut() {
-            log.trial_start_emitted = None;
-            log.trial_tainted = false;
-            let computed = log.total_tokens().saturating_sub(1);
-            let block = log.block_size.max(1);
-            let full_committed = (computed / block).saturating_mul(block);
-            log.sync_committed(full_committed);
+        for entry in state.entries.values() {
+            let mut guard = lock_entry(entry);
+            guard.cursor.trial_start_emitted = None;
+            guard.cursor.trial_tainted = false;
+            let total = guard.total_tokens();
+            guard.cursor.promote_full_blocks(total);
         }
     }
 
@@ -374,50 +541,60 @@ impl WriteAheadLog {
     /// - Requests whose trial/corrupted tokens already crossed `emitted_cursor` are marked for
     ///   clean stream termination with an explicit error (never stitching contradictory text).
     /// - Untainted requests (or requests whose trial tokens never crossed `emitted_cursor`) roll
-    ///   back their uncommitted trial tokens cleanly to `committed_blocks` + `latest_checkpoint`
-    ///   + `uncommitted_tail` for checkpoint restore (`KvCacheMemory::copy_states`) and tail
-    ///     recomputation on the promoted `kept` predecessor.
-    pub fn plan_soft_fault_recovery(&self, reason: impl Into<String>) -> SoftFaultRecoveryPlan {
+    ///   back their uncommitted trial tokens cleanly to `committed_blocks`, `latest_checkpoint`,
+    ///   and `recompute_tail_tokens` for checkpoint restore (`KvCacheMemory::copy_states`) and
+    ///   tail recomputation on the promoted `kept` predecessor.
+    pub fn plan_soft_fault_recovery(&self, reason: impl Into<String>) -> SoftFaultRecovery {
         let reason = reason.into();
         let mut state = self.lock();
         let rolled_back_trial = state.active_trial.take();
-        let mut actions = Vec::with_capacity(state.requests.len());
+        let mut actions = Vec::with_capacity(state.entries.len());
 
-        for log in state.requests.values_mut() {
-            if log.crossed_emitted_cursor() {
-                let start = log.trial_start_emitted.unwrap_or(0);
+        for entry in state.entries.values() {
+            let mut guard = lock_entry(entry);
+            if guard.cursor.crossed_emitted_cursor() {
+                let start = guard.cursor.trial_start_emitted.unwrap_or(0);
                 let msg = format!(
                     "stream terminated after soft-fault rollback ({reason}): \
                      trial tokens were already emitted past cursor {start} (emitted {})",
-                    log.emitted_cursor
+                    guard.cursor.emitted_cursor
                 );
-                log.terminated_reason = Some(msg.clone());
-                actions.push(RequestRecoveryAction::TerminateStream {
-                    request_id: log.request_id,
-                    emitted_cursor: log.emitted_cursor,
+                guard.cursor.terminated_reason = Some(msg.clone());
+                actions.push(RecoveryAction::TerminateStream {
+                    request_id: guard.request_id,
+                    emitted_cursor: guard.cursor.emitted_cursor,
                     trial_start_emitted: start,
                     reason: msg,
                 });
             } else {
                 // Trim any unemitted trial-generated tokens back to the pre-trial emitted cursor
                 // so recomputation continues seamlessly from the last clean token.
-                if let Some(start) = log.trial_start_emitted {
-                    log.generated_tokens.truncate(start as usize);
+                if let Some(start) = guard.cursor.trial_start_emitted {
+                    if let Some(Request::Generation(generation)) = &mut guard.request {
+                        generation.generated_token_ids.truncate(start as usize);
+                    }
+                    let clean_pos = guard
+                        .total_tokens()
+                        .saturating_sub(1)
+                        .max(guard.cursor.committed_len);
+                    guard.num_computed_tokens = guard.num_computed_tokens.min(clean_pos);
                 }
-                log.trial_start_emitted = None;
-                log.trial_tainted = false;
-                log.rebuild_tail();
-                actions.push(RequestRecoveryAction::RestoreAndRecomputeTail {
-                    request_id: log.request_id,
-                    committed_len: log.committed_len,
-                    committed_blocks: log.committed_blocks.clone(),
-                    latest_checkpoint: log.latest_checkpoint,
-                    recompute_tail_tokens: log.uncommitted_tail.clone(),
+                guard.cursor.trial_start_emitted = None;
+                guard.cursor.trial_tainted = false;
+                let committed_blocks: Vec<BlockRef> = guard.cursor.committed_blocks().collect();
+                let latest_checkpoint = guard.cursor.latest_checkpoint();
+                let recompute_tail_tokens = guard.collect_uncommitted_tail();
+                actions.push(RecoveryAction::RestoreAndRecomputeTail {
+                    request_id: guard.request_id,
+                    committed_len: guard.cursor.committed_len,
+                    committed_blocks,
+                    latest_checkpoint,
+                    recompute_tail_tokens,
                 });
             }
         }
 
-        SoftFaultRecoveryPlan {
+        SoftFaultRecovery {
             reason,
             rolled_back_trial,
             actions,
@@ -428,7 +605,7 @@ impl WriteAheadLog {
     /// fault poisoning the worker context): marks every active in-flight stream for clean error
     /// termination so clients retry cleanly while the respawned `kept` worker binary zero-copy
     /// re-imports `WeightStore` + `ImmutableArena` from `StorageServer` via `ShareableHandle`.
-    pub fn plan_hard_fault_recovery(&self, reason: impl Into<String>) -> HardFaultRecoveryPlan {
+    pub fn plan_hard_fault_recovery(&self, reason: impl Into<String>) -> HardFaultRecovery {
         let reason = reason.into();
         let mut state = self.lock();
         state.active_trial = None;
@@ -436,12 +613,12 @@ impl WriteAheadLog {
             "stream terminated due to worker hard GPU fault ({reason}); \
              worker restarting with zero-copy ImmutableArena re-import — retry request"
         );
-        let mut terminated_requests = Vec::with_capacity(state.requests.len());
-        for (&id, log) in &mut state.requests {
-            log.terminated_reason = Some(msg.clone());
+        let mut terminated_requests = Vec::with_capacity(state.entries.len());
+        for (&id, entry) in &state.entries {
+            lock_entry(entry).cursor.terminated_reason = Some(msg.clone());
             terminated_requests.push(id);
         }
-        HardFaultRecoveryPlan {
+        HardFaultRecovery {
             reason,
             terminated_requests,
             reimport_immutable_from_storage_server: true,
@@ -451,21 +628,26 @@ impl WriteAheadLog {
     /// Returns the termination error if `request_id` was terminated by soft-fault or hard-fault
     /// recovery.
     pub fn termination_reason(&self, request_id: RequestId) -> Option<String> {
-        self.lock()
-            .requests
-            .get(&request_id)
-            .and_then(|log| log.terminated_reason.clone())
+        let entry = self.lock().entries.get(&request_id).cloned()?;
+        lock_entry(&entry).cursor.terminated_reason.clone()
     }
 
-    /// Returns a cloned snapshot of `request_id`'s WAL entry, if active.
-    pub fn snapshot(&self, request_id: RequestId) -> Option<RequestLog> {
-        self.lock().requests.get(&request_id).cloned()
+    /// Returns a lightweight copy of `request_id`'s [`RecoveryCursor`] (zero token cloning).
+    pub fn cursor(&self, request_id: RequestId) -> Option<RecoveryCursor> {
+        let entry = self.lock().entries.get(&request_id).cloned()?;
+        Some(lock_entry(&entry).cursor.clone())
+    }
+
+    /// Materializes `request_id`'s current uncommitted sub-block tail on demand.
+    pub fn uncommitted_tail(&self, request_id: RequestId) -> Option<Vec<u32>> {
+        let entry = self.lock().entries.get(&request_id).cloned()?;
+        Some(lock_entry(&entry).collect_uncommitted_tail())
     }
 
     /// Removes a completed or cancelled request from host RAM so memory stays strictly bounded to
     /// live requests.
     pub fn finish_request(&self, request_id: RequestId) {
-        self.lock().requests.remove(&request_id);
+        self.lock().entries.remove(&request_id);
     }
 }
 
@@ -484,146 +666,992 @@ pub fn is_hard_gpu_fault(reason: &str) -> bool {
         || lower.contains("misaligned address")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Routes a migrated request's continuation to the next serving replica target.
+pub(crate) trait Router: Send + Sync {
+    fn route<'a>(
+        &'a self,
+        request: &'a Request,
+        named: Option<(u32, u32)>,
+    ) -> Pin<Box<dyn Future<Output = Result<Target, SubmitError>> + Send + 'a>>;
+}
 
-    #[test]
-    fn wal_tracks_committed_blocks_checkpoints_and_sub_block_tail() {
-        let wal = WriteAheadLog::new();
-        let req = RequestId(1);
-        let prompt: Vec<u32> = (0..130).collect();
-        wal.open_request(req, prompt, Vec::new(), 64, 64);
+/// Where a request goes next: the hold of a replica's engine, and the route's coordinates of the
+/// scheduler it names, the replica and the scheduler's index in its engine.
+#[derive(Clone)]
+pub struct Next {
+    pub hold: Arc<RequestHold>,
+    pub replica: u32,
+    pub scheduler: u32,
+}
 
-        // Cached 128 prompt tokens -> 2 full committed blocks + checkpoint at 128 + 2-token tail.
-        wal.record_scheduled(req, 128);
-        let snap = wal.snapshot(req).unwrap();
-        assert_eq!(snap.committed_len, 128);
-        assert_eq!(snap.committed_blocks.len(), 2);
-        assert_eq!(
-            snap.latest_checkpoint,
-            Some(CheckpointRef {
-                column: 2,
-                token_len: 128,
-            })
-        );
-        assert_eq!(snap.uncommitted_tail, vec![128, 129]);
-        assert_eq!(snap.emitted_cursor, 0);
+/// Where a request goes: the replica that computes its prompt, and the replica
+/// that generates its tokens when that is another one, to which it is passed
+/// off once its first token is sampled.
+#[derive(Clone)]
+pub struct Target {
+    pub first: Next,
+    pub decode: Option<Next>,
+}
 
-        // Generate 3 tokens outside a trial -> still inside block 2 (tokens 128..133).
-        for tok in [500, 501, 502] {
-            wal.record_token(req, tok, true);
+/// Submits the leader's requests, registers them in [`Wal`], and moves token/media requests
+/// transparently across engine boundaries.
+pub struct Migrator {
+    hold: Arc<RequestHold>,
+    /// The deployment's replicas, through whose routing a request a loss or a handoff moves
+    /// continues ([`Router::route`]); a migrator outlives no deployment it serves.
+    routes: Option<Weak<dyn Router>>,
+    /// Migrations caused by losses or failed transfers a request survives, updated in place when
+    /// `migration_config.max_migrations` changes (`Effect::Step`).
+    max_migrations: AtomicU32,
+    /// Optional host-RAM write-ahead log shared across the deployment's leader.
+    wal: Option<Arc<Wal>>,
+    /// Optional pure host-RAM replay ring buffer recording real traffic for `Sanitizer`.
+    replay_buffer: Option<Arc<ReplayBuffer>>,
+    /// KV block size in tokens for WAL block-boundary tracking.
+    block_size: AtomicU32,
+    /// Periodic recurrent-state checkpoint interval in tokens for WAL checkpoint tracking.
+    checkpoint_interval: AtomicU32,
+}
+
+impl Migrator {
+    /// A migrator that submits through `hold`, under which a request survives
+    /// `max_migrations` migrations caused by losses or failed transfers, and that routes the
+    /// continuations of losses and handoffs over the deployment's replicas `routes`.
+    pub(crate) fn new(
+        hold: Arc<RequestHold>,
+        max_migrations: u32,
+        routes: Option<Weak<dyn Router>>,
+    ) -> Self {
+        Self {
+            hold,
+            routes,
+            max_migrations: AtomicU32::new(max_migrations),
+            wal: None,
+            replay_buffer: None,
+            block_size: AtomicU32::new(proto::config::DEFAULT_BLOCK_SIZE),
+            checkpoint_interval: AtomicU32::new(proto::config::DEFAULT_CHECKPOINT_INTERVAL.get()),
         }
-        let snap = wal.snapshot(req).unwrap();
-        assert_eq!(snap.emitted_cursor, 3);
-        assert_eq!(snap.committed_blocks.len(), 2);
-        assert_eq!(snap.uncommitted_tail, vec![128, 129, 500, 501, 502]);
     }
 
-    #[test]
-    fn soft_fault_terminates_emitted_trial_stream_and_restores_clean_stream() {
-        let wal = WriteAheadLog::new();
-        let emitted_req = RequestId(10);
-        let clean_req = RequestId(20);
-
-        wal.open_request(emitted_req, (0..70).collect(), Vec::new(), 64, 64);
-        wal.record_scheduled(emitted_req, 64);
-        wal.record_token(emitted_req, 1001, true);
-
-        wal.open_request(clean_req, (0..70).collect(), Vec::new(), 64, 64);
-        wal.record_scheduled(clean_req, 64);
-        wal.record_token(clean_req, 2001, true);
-
-        // Enter Trial generation 7: trial blocks stay uncommitted.
-        wal.enter_trial(7);
-        // emitted_req emits a trial-tainted token past emitted_cursor!
-        wal.record_token(emitted_req, 9999, true);
-        // clean_req generates a trial token that has NOT crossed emitted_cursor yet.
-        wal.record_token(clean_req, 8888, false);
-
-        // Trial blocks must NOT have advanced committed_len.
-        assert_eq!(wal.snapshot(emitted_req).unwrap().committed_len, 64);
-        assert_eq!(wal.snapshot(clean_req).unwrap().committed_len, 64);
-
-        let plan = wal.plan_soft_fault_recovery("NaN detected in trial generation");
-        assert_eq!(plan.rolled_back_trial, Some(7));
-        assert_eq!(plan.terminated_count(), 1);
-        assert_eq!(plan.restored_count(), 1);
-
-        // emitted_req MUST be terminated cleanly instead of stitching contradictory text.
-        assert!(matches!(
-            &plan.actions[0],
-            RequestRecoveryAction::TerminateStream {
-                request_id,
-                emitted_cursor: 2,
-                trial_start_emitted: 1,
-                ..
-            } if *request_id == emitted_req
-        ));
-        assert!(wal.termination_reason(emitted_req).is_some());
-
-        // clean_req restores from ImmutableArena block 0 + checkpoint at 64 + recomputes only
-        // its clean uncommitted tail [64..70, 2001] (excluding unemitted trial token 8888).
-        assert!(matches!(
-            &plan.actions[1],
-            RequestRecoveryAction::RestoreAndRecomputeTail {
-                request_id,
-                committed_len: 64,
-                latest_checkpoint: Some(CheckpointRef { column: 1, token_len: 64 }),
-                recompute_tail_tokens,
-                ..
-            } if *request_id == clean_req && recompute_tail_tokens == &vec![64, 65, 66, 67, 68, 69, 2001]
-        ));
-        assert!(wal.termination_reason(clean_req).is_none());
+    /// Attaches the leader's host-RAM [`Wal`], [`ReplayBuffer`], and KV boundary sizing to this
+    /// migrator.
+    pub(crate) fn with_wal_and_replay(
+        mut self,
+        wal: Arc<Wal>,
+        replay_buffer: Arc<ReplayBuffer>,
+        block_size: u32,
+        checkpoint_interval: u32,
+    ) -> Self {
+        self.wal = Some(wal);
+        self.replay_buffer = Some(replay_buffer);
+        self.block_size.store(block_size.max(1), Ordering::Relaxed);
+        self.checkpoint_interval
+            .store(checkpoint_interval.max(1), Ordering::Relaxed);
+        self
     }
 
-    #[test]
-    fn trial_commit_promotes_accumulated_full_blocks_to_committed() {
-        let wal = WriteAheadLog::new();
-        let req = RequestId(3);
-        wal.open_request(req, (0..64).collect(), Vec::new(), 64, 64);
-        wal.record_scheduled(req, 64);
-        wal.enter_trial(2);
-        // Generate 65 tokens during trial (crossing block boundary at 128).
-        for tok in 0..65 {
-            wal.record_token(req, 1000 + tok, true);
+    /// Updates the step-reloaded checkpoint interval tracked in newly opened WAL entries.
+    pub(crate) fn set_checkpoint_interval(&self, checkpoint_interval: u32) {
+        self.checkpoint_interval
+            .store(checkpoint_interval.max(1), Ordering::Relaxed);
+    }
+
+    /// Updates the migration limit applied to newly submitted requests from the next request on.
+    pub fn set_max_migrations(&self, max_migrations: u32) {
+        self.max_migrations.store(max_migrations, Ordering::Relaxed);
+    }
+
+    /// Submits `request` through the hold to `scheduler` and returns its [`RequestEvents`]
+    /// backed by a single shared [`WalEntry`] (no secondary prompt/generated token copy).
+    ///
+    /// # Errors
+    ///
+    /// Fails as `RequestHold::submit` fails.
+    pub async fn submit(
+        &self,
+        mut request: Request,
+        scheduler: Option<u32>,
+        decode: Option<Next>,
+    ) -> Result<(RequestEvents, Option<u32>), SubmitError> {
+        // A token request transfers to its decode replica; a media request has no handoff.
+        if let Request::Generation(generation) = &mut request {
+            generation.transfer = decode.is_some();
         }
-        // Still uncommitted before commit_trial.
-        assert_eq!(wal.snapshot(req).unwrap().committed_len, 64);
-        assert_eq!(wal.snapshot(req).unwrap().committed_blocks.len(), 1);
-
-        wal.commit_trial(2);
-        let snap = wal.snapshot(req).unwrap();
-        assert_eq!(snap.committed_len, 128);
-        assert_eq!(snap.committed_blocks.len(), 2);
-        assert_eq!(
-            snap.latest_checkpoint,
-            Some(CheckpointRef {
-                column: 2,
-                token_len: 128,
-            })
-        );
-        assert!(!snap.trial_tainted);
+        let record = request.clone();
+        let (stream, scheduler) = self.hold.submit(request, scheduler).await?;
+        let wal_id = stream.id();
+        let is_generation = matches!(&record, Request::Generation(_));
+        let emitted_cursor = match &record {
+            Request::Generation(generation) => {
+                u32::try_from(generation.generated_token_ids.len()).unwrap_or(u32::MAX)
+            }
+            Request::Media(_) => 0,
+        };
+        let cursor = RecoveryCursor {
+            block_size: self.block_size.load(Ordering::Relaxed).max(1),
+            checkpoint_interval: self.checkpoint_interval.load(Ordering::Relaxed).max(1),
+            committed_len: 0,
+            emitted_cursor,
+            trial_start_emitted: None,
+            trial_tainted: false,
+            terminated_reason: None,
+        };
+        let entry = Arc::new(Mutex::new(WalEntry::new(wal_id, Some(record), 0, cursor)));
+        if let (Some(wal), true) = (&self.wal, is_generation) {
+            wal.register_entry(wal_id, Arc::clone(&entry));
+        }
+        let events = RequestEvents {
+            stream: Some(stream),
+            entry,
+            hold: Some(Arc::clone(&self.hold)),
+            routes: self.routes.clone(),
+            decode: decode.map(|next| (next.replica, next.scheduler)),
+            max_migrations: self.max_migrations.load(Ordering::Relaxed),
+            counted: 0,
+            pending: None,
+            resumed: false,
+            scheduled: false,
+            prompt_positions: 0,
+            repeated_positions: 0,
+            migrated_at: None,
+            open: true,
+            wal_id,
+            wal: self.wal.clone(),
+            replay_buffer: self.replay_buffer.clone(),
+            prefill_recorded: false,
+        };
+        Ok((events, scheduler))
     }
 
-    #[test]
-    fn hard_gpu_fault_terminates_all_streams_and_requests_zero_copy_reimport() {
-        let wal = WriteAheadLog::new();
-        wal.open_request(RequestId(1), vec![1, 2, 3], Vec::new(), 64, 64);
-        wal.open_request(RequestId(2), vec![4, 5, 6], Vec::new(), 64, 64);
+    /// Takes over an in-flight request across a daemon `exec`: restores its [`RecoveryCursor`]
+    /// from `continuity.recovery` (falling back to `record`'s progress when upgrading from an
+    /// older image) and registers the single authoritative [`WalEntry`] without cloning token
+    /// vectors.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the handed migration is no migratable event this build reads.
+    pub(crate) fn take_over(
+        &self,
+        stream: Option<EventStream>,
+        consumed: u64,
+        record: Option<Request>,
+        continuity: &Continuity,
+    ) -> Result<RequestEvents, SubmitError> {
+        let num_computed_tokens = record
+            .as_ref()
+            .and_then(|record| record.cache().resume)
+            .map_or(0, |resume| resume.num_computed_tokens);
+        let pending = continuity.migration()?;
+        if let Some(migration) = &pending {
+            tracing::info!(
+                cause = ?migration.cause,
+                "a request handed over with its migration pending continues from its record"
+            );
+        }
+        let scheduled = continuity.scheduled.unwrap_or(consumed > 0);
+        let wal_id = stream
+            .as_ref()
+            .map(EventStream::id)
+            .or_else(|| record.as_ref().map(Request::request_id))
+            .unwrap_or(RequestId(0));
+        let has_record = record.is_some();
+        let is_generation = matches!(&record, Some(Request::Generation(_)));
+        let fallback_block = self.block_size.load(Ordering::Relaxed).max(1);
+        let fallback_checkpoint = self.checkpoint_interval.load(Ordering::Relaxed).max(1);
+        let mut cursor = match &continuity.recovery {
+            Some(inherited) => {
+                let mut restored = inherited.clone();
+                restored.normalize_bounds(fallback_block, fallback_checkpoint);
+                restored
+            }
+            None => {
+                let emitted_cursor = match &record {
+                    Some(Request::Generation(generation)) => {
+                        u32::try_from(generation.generated_token_ids.len()).unwrap_or(u32::MAX)
+                    }
+                    _ => 0,
+                };
+                RecoveryCursor {
+                    block_size: fallback_block,
+                    checkpoint_interval: fallback_checkpoint,
+                    committed_len: 0,
+                    emitted_cursor,
+                    trial_start_emitted: None,
+                    trial_tainted: false,
+                    terminated_reason: None,
+                }
+            }
+        };
+        if let Some(Request::Generation(generation)) = &record {
+            let total = u32::try_from(
+                generation
+                    .prompt_token_ids
+                    .len()
+                    .saturating_add(generation.generated_token_ids.len()),
+            )
+            .unwrap_or(u32::MAX);
+            if !cursor.in_trial() && num_computed_tokens > 0 {
+                cursor.advance_committed(num_computed_tokens, total);
+            }
+        }
+        let entry = Arc::new(Mutex::new(WalEntry::new(
+            wal_id,
+            record,
+            num_computed_tokens,
+            cursor,
+        )));
+        if let (Some(wal), true) = (&self.wal, is_generation) {
+            wal.register_entry(wal_id, Arc::clone(&entry));
+        }
+        Ok(RequestEvents {
+            stream,
+            entry,
+            hold: has_record.then(|| Arc::clone(&self.hold)),
+            routes: self.routes.clone(),
+            decode: continuity.decode,
+            max_migrations: self.max_migrations.load(Ordering::Relaxed),
+            counted: continuity.counted,
+            pending,
+            resumed: scheduled,
+            scheduled,
+            prompt_positions: usize::try_from(continuity.prompt_positions).unwrap_or(usize::MAX),
+            repeated_positions: usize::try_from(continuity.repeated_positions)
+                .unwrap_or(usize::MAX),
+            migrated_at: None,
+            open: true,
+            wal_id,
+            wal: self.wal.clone(),
+            replay_buffer: self.replay_buffer.clone(),
+            prefill_recorded: consumed > 0,
+        })
+    }
+}
 
-        assert!(is_hard_gpu_fault(
-            "the engine failed: CUDA_ERROR_ILLEGAL_ADDRESS on device 0"
-        ));
-        assert!(is_hard_gpu_fault(
-            "an illegal memory access was encountered"
-        ));
-        assert!(!is_hard_gpu_fault("request cancelled by client"));
+/// What one step of a request's events resolved to; an event's tokens are
+/// already kept as the request's facts.
+#[derive(Debug)]
+pub enum Step {
+    /// One event ready for the consumer.
+    Event(Event),
+    /// The stream paused on a migratable boundary; call [`RequestEvents::migrate_pending`].
+    Migrate,
+    /// The stream ended.
+    Ended,
+}
 
-        let plan = wal.plan_hard_fault_recovery("CUDA_ERROR_ILLEGAL_ADDRESS");
-        assert!(plan.reimport_immutable_from_storage_server);
-        assert_eq!(plan.terminated_requests, vec![RequestId(1), RequestId(2)]);
-        assert!(wal.termination_reason(RequestId(1)).is_some());
-        assert!(wal.termination_reason(RequestId(2)).is_some());
+/// Makes `record`, a request's record, the continuation `migration` submits, and returns it: a
+/// token request with the tokens it committed and the position its contexts reached
+/// (`num_computed_tokens`), its previous life's private pages named by `provenance` (none for a
+/// request its engine did not admit) unless an earlier migration named them already; a media
+/// request with the calls it computed (`num_computed_tokens`, its positions) and its previous
+/// life's pages named the same way, whose trajectory the engine that serves next finds by key.
+/// `kept` is the state an epoch change keeps of the requests in flight (`in_flight = keep`),
+/// which the request continues with when the epoch that serves next computes other numerics.
+/// The next migration continues from what this one submits.
+fn continuation(
+    record: &mut Request,
+    migration: &Migration,
+    kept: Option<StateSeeds>,
+    provenance: Option<CacheResume>,
+    num_computed_tokens: u32,
+) -> Request {
+    let cause = migration.cause;
+    match record {
+        Request::Generation(request) => {
+            // A request that generated a token received its prompt's every score before it.
+            // One that generated none keeps asking for them: it may have left in the
+            // middle of its prefill, and `RequestEvents` passes on only the positions its
+            // consumer did not receive.
+            if !request.generated_token_ids.is_empty() {
+                request.sampling.return_prompt_logprobs = false;
+                request.sampling.n_prompt_logprobs = 0;
+            }
+            // A handoff's continuation imports what the prefill replica lent and hands
+            // nothing off again; a later migration finds no lend, which its import ended.
+            if cause == MigrationCause::Handoff {
+                request.transfer = false;
+            }
+            request.lend = migration.lend.clone();
+            reach(request, provenance, num_computed_tokens);
+            // It reads the state it reached and publishes later pages
+            // only to its private continuation: they are neither epoch's.
+            if let Some(seeds) = kept.and_then(|kept| kept.prefix_seeds) {
+                request.cache.state_seeds = seeds;
+                request.cache.write = false;
+            }
+            tracing::info!(
+                ?cause,
+                generated = request.generated_token_ids.len(),
+                num_computed_tokens,
+                "a request migrated to the engine that serves next"
+            );
+        }
+        // A media request continues from the calls its previous life computed: the engine that
+        // serves next finds their trajectory by key and computes the rest.
+        Request::Media(request) => {
+            reach_cache(&mut request.cache, provenance, num_computed_tokens);
+            tracing::info!(
+                ?cause,
+                num_computed_calls = num_computed_tokens,
+                "a media request migrated to the engine that serves next"
+            );
+        }
+    }
+    record.clone()
+}
+
+/// States in a token request's record the private pages its previous life computed, by
+/// `provenance` unless an earlier life named them already, and the position its contexts
+/// reached, `num_computed_tokens`, which never goes back.
+fn reach(
+    request: &mut GenerationRequest,
+    provenance: Option<CacheResume>,
+    num_computed_tokens: u32,
+) {
+    reach_cache(&mut request.cache, provenance, num_computed_tokens);
+}
+
+/// States in a request's cache policy the private pages its previous life computed, by
+/// `provenance` unless an earlier life named them already, and the positions it reached (a
+/// media request's: its calls), which never go back.
+fn reach_cache(cache: &mut CachePolicy, provenance: Option<CacheResume>, num_computed: u32) {
+    if cache.resume.is_none() {
+        cache.resume = provenance;
+    }
+    if let Some(resume) = &mut cache.resume {
+        resume.num_computed_tokens = resume.num_computed_tokens.max(num_computed);
+    }
+}
+
+/// Why a request left its engine, what the engine stored of it (`Event::Migratable`), and the
+/// engine it left.
+#[derive(Clone)]
+struct Migration {
+    /// The migratable event as the engine stated it, which a handoff carries
+    /// ([`Continuity::migratable`]).
+    event: Event,
+    cause: MigrationCause,
+    /// The KV a prefill replica lent at a handoff, which the continuation
+    /// imports.
+    lend: Option<Lend>,
+    /// The epoch of the engine the request left, from which a drain's continuation moves.
+    epoch: u64,
+    /// The private pages the request's life on that engine computed (`EventStream::cache_resume`);
+    /// `None` for an engine that did not admit it, or once the record names them (a migration an
+    /// exec handed over: the handed record states them).
+    provenance: Option<CacheResume>,
+}
+
+impl Migration {
+    /// The migration `event` states, for a request that left the engine of epoch `epoch`, whose
+    /// life there computed the private pages `provenance` names; `None` for any other event.
+    fn of(event: &Event, epoch: u64, provenance: Option<CacheResume>) -> Option<Self> {
+        match event {
+            Event::Migratable { cause, lend, .. } => Some(Self {
+                event: event.clone(),
+                cause: *cause,
+                lend: lend.clone(),
+                epoch,
+                provenance,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// What a request's events carry across a daemon exec beside the engine stream they read and the
+/// request's record ([`RequestEvents::hand_over`], [`Migrator::take_over`]): the pending
+/// migration, consumer progress, migration count, and authoritative [`RecoveryCursor`]. Every
+/// field defaults to what an image that wrote none of them meant.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Continuity {
+    /// The migratable event the request left its engine with, prost-encoded (`wire::Event`),
+    /// while its continuation is not submitted: the next image submits it, and takes no engine
+    /// stream over, the engine having ended the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) migratable: Option<Vec<u8>>,
+    /// The epoch of the engine that event came from, from which a drain's continuation moves.
+    #[serde(default)]
+    pub(crate) epoch: u64,
+    /// Whether the consumer received the request's scheduling event; `None` from an image that
+    /// stated none, which meant that it did once it consumed an event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scheduled: Option<bool>,
+    /// The route's coordinates of the decode replica a handoff continues the request on: the
+    /// replica and its scheduler's index in its engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) decode: Option<(u32, u32)>,
+    /// The prompt positions whose scores the consumer received, from every engine that served
+    /// the request.
+    #[serde(default)]
+    pub(crate) prompt_positions: u64,
+    /// The positions the engine serving now scores again that the consumer received from one
+    /// before it, which the stream still drops.
+    #[serde(default)]
+    pub(crate) repeated_positions: u64,
+    /// The migrations counted against `max_migrations` the request survived, caused by losses
+    /// and failed transfers on every engine that served it; a migration still pending is not
+    /// among them until its continuation is submitted.
+    #[serde(default)]
+    pub(crate) counted: u32,
+    /// Authoritative WAL recovery cursor persisted across daemon upgrades so committed-block
+    /// watermarks, `emitted_cursor`, and trial/termination state survive `exec` intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recovery: Option<RecoveryCursor>,
+}
+
+impl Continuity {
+    /// The migration the handoff carries.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the carried event is no migratable event this build reads.
+    fn migration(&self) -> Result<Option<Migration>, SubmitError> {
+        let Some(encoded) = &self.migratable else {
+            return Ok(None);
+        };
+        let refused =
+            |error: String| SubmitError::Unavailable(format!("the handed migration: {error}"));
+        let wire: wire::Event = prost::Message::decode(encoded.as_slice())
+            .map_err(|error| refused(error.to_string()))?;
+        let (_, event) =
+            Event::from_wire(wire, None).map_err(|error| refused(error.to_string()))?;
+        Migration::of(&event, self.epoch, None)
+            .map(Some)
+            .ok_or_else(|| refused("not a migratable event".to_owned()))
+    }
+}
+
+/// A request's events as an exec hands them to the next image ([`RequestEvents::hand_over`]).
+pub(crate) struct Handed {
+    /// The engine's identity of the request whose stream the next image takes over; `None` while
+    /// a migration is pending, whose continuation the next image submits instead.
+    pub(crate) engine_request: Option<RequestId>,
+    /// The events the consumer took from that stream.
+    pub(crate) consumed: u64,
+    /// The request's record, the request interface's message (`hlse.request.Request`).
+    pub(crate) record: Option<Vec<u8>>,
+    pub(crate) continuity: Continuity,
+}
+
+/// One request's events across the engines that serve it, sharing its single authoritative
+/// [`WalEntry`] with [`Wal`].
+///
+/// An `Event::Migratable` never reaches its consumer: the stream submits the request again and
+/// goes on with the next engine's events, or ends with an `Event::Error` when the request does
+/// not migrate or when [`Wal`] terminated the stream for honest soft/hard-fault recovery.
+/// Dropping it before its terminal event cancels the request on the engine that serves it.
+pub struct RequestEvents {
+    /// The events of the engine that serves the request now; `None` for a request an exec handed
+    /// over while its migration was pending, until that migration submits it.
+    stream: Option<EventStream>,
+    /// Single authoritative host-RAM record and [`RecoveryCursor`] shared with [`Wal`].
+    entry: Arc<Mutex<WalEntry>>,
+    /// The hold of the replica that serves the request now, through which a drain or a failed
+    /// transfer continues it; `None` for a request this process took over without its record,
+    /// which the engine that serves it admitted.
+    hold: Option<Arc<RequestHold>>,
+    /// The deployment's replicas, whose routing places a continuation a loss or a handoff moves.
+    routes: Option<Weak<dyn Router>>,
+    /// The route's coordinates of the decode replica a handoff continues the request on: the
+    /// replica and its scheduler's index in its engine (`Next`).
+    decode: Option<(u32, u32)>,
+    max_migrations: u32,
+    /// Migrations counted against `max_migrations` so far: those caused by
+    /// losses and by failed transfers.
+    counted: u32,
+    /// The migration the request left its engine for, which the next `recv` or
+    /// `migrate_pending` carries out. It stays here until its continuation is submitted or
+    /// refused: a caller may drop the future carrying it out (a keep-alive's timeout, an exec's
+    /// pause), and the next `recv`, or the next image, carries it out again from the start.
+    pending: Option<Migration>,
+    /// Whether the stream resumed on another engine, whose scheduling event
+    /// repeats one the consumer received.
+    resumed: bool,
+    /// Whether the consumer received the request's scheduling event.
+    scheduled: bool,
+    /// The prompt positions whose scores the consumer received, from every
+    /// engine that served the request.
+    prompt_positions: usize,
+    /// The positions the engine serving now scores that the consumer received
+    /// from one before it: an engine scores a continuation's prompt from its
+    /// first scored position again, and the stream drops these first ones.
+    repeated_positions: usize,
+    /// When the request's last migration began, until the engine that serves
+    /// it next delivers its first token.
+    migrated_at: Option<Instant>,
+    /// Whether the request may still be cancelled.
+    open: bool,
+    /// Stable request key used in [`Wal`] and [`ReplayBuffer`].
+    wal_id: RequestId,
+    /// Host-RAM write-ahead log shared with the leader daemon, if attached.
+    wal: Option<Arc<Wal>>,
+    /// Host-RAM replay ring buffer shared with the leader daemon, if attached.
+    replay_buffer: Option<Arc<ReplayBuffer>>,
+    /// Whether this request's initial real prefill step has been recorded into [`Self::replay_buffer`].
+    prefill_recorded: bool,
+}
+
+impl RequestEvents {
+    /// Checks whether soft-fault rollback (`emitted_cursor` crossed) or a hard GPU fault
+    /// terminated this stream in [`Wal`]; when so, closes the stream and returns the terminal
+    /// `Event::Error` cleanly without stitching contradictory text.
+    fn take_wal_termination(&mut self) -> Option<Event> {
+        let message = lock_entry(&self.entry).cursor.terminated_reason.clone()?;
+        self.close(StreamCancelCause::DroppedStream);
+        Some(Event::Error { message })
+    }
+
+    /// Receives the next event, carrying out any migration on the way;
+    /// `None` once the request ended.
+    async fn next_event(&mut self) -> Option<Event> {
+        loop {
+            if let Some(error) = self.take_wal_termination() {
+                return Some(error);
+            }
+            if self.pending.is_some() {
+                match self.carry_out().await {
+                    Ok(()) => continue,
+                    Err(event) => return self.deliver(Some(event)),
+                }
+            }
+            let Some(stream) = self.stream.as_mut() else {
+                return self.deliver(None);
+            };
+            match stream.recv().await {
+                Some(event) => {
+                    if let Some(error) = self.take_wal_termination() {
+                        return Some(error);
+                    }
+                    if let Some(event) = self.pends(event) {
+                        return self.deliver(Some(event));
+                    }
+                }
+                None => return self.deliver(None),
+            }
+        }
+    }
+
+    /// Takes `event` as a migration or a commit boundary when it is one, and returns
+    /// what the consumer receives of it otherwise ([`Self::unrepeated`]).
+    fn pends(&mut self, event: Event) -> Option<Event> {
+        match event {
+            // A media request's continuation finds its trajectory by key: the stored steps
+            // the event states are not part of its record.
+            Event::Migratable { .. } => {
+                let (epoch, provenance) = self
+                    .stream
+                    .as_ref()
+                    .map_or((0, None), |stream| (stream.epoch(), stream.cache_resume()));
+                self.pending = Migration::of(&event, epoch, provenance);
+                None
+            }
+            // The record's alone: its consumer reads tokens and scores.
+            Event::Commit {
+                num_computed_tokens,
+            } => {
+                lock_entry(&self.entry).record_commit(num_computed_tokens);
+                None
+            }
+            event => self.unrepeated(event),
+        }
+    }
+
+    /// Carries out the pending migration, which stays pending until its continuation is
+    /// submitted or refused: dropping this future leaves it for the next call.
+    async fn carry_out(&mut self) -> Result<(), Event> {
+        let Some(migration) = self.pending.clone() else {
+            return Ok(());
+        };
+        let carried = self.migrate(migration).await;
+        self.pending = None;
+        carried
+    }
+
+    /// What the consumer receives of `event`, less what it received from an
+    /// engine before: nothing of a resumed request's scheduling it read, and of
+    /// a continuation's prompt scores the positions after those it received,
+    /// nothing when it received all of the event's.
+    fn unrepeated(&mut self, event: Event) -> Option<Event> {
+        match event {
+            Event::Scheduled { .. } if self.resumed && self.scheduled => {
+                self.resumed = false;
+                None
+            }
+            Event::PromptLogprobs { mut positions } if self.repeated_positions > 0 => {
+                let repeated = self.repeated_positions.min(positions.len());
+                self.repeated_positions -= repeated;
+                positions.drain(..repeated);
+                (!positions.is_empty()).then_some(Event::PromptLogprobs { positions })
+            }
+            event => Some(event),
+        }
+    }
+
+    /// Goes on with `stream`, the events of the engine that serves the
+    /// request from here on, which scores again every prompt position the
+    /// consumer received (`repeated_positions`).
+    fn continue_on(&mut self, stream: EventStream) {
+        self.stream = Some(stream);
+        self.repeated_positions = self.prompt_positions;
+    }
+
+    /// Hands `event` to the consumer, keeping the tokens it carries.
+    fn deliver(&mut self, event: Option<Event>) -> Option<Event> {
+        match &event {
+            Some(event) => self.observe(event),
+            None => self.finish(),
+        }
+        event
+    }
+
+    /// Keeps the tokens of `event` and counts the prompt positions it scores,
+    /// and finishes on a terminal event.
+    fn observe(&mut self, event: &Event) {
+        match event {
+            Event::Scheduled { cached_tokens, .. } => {
+                self.scheduled = true;
+                let cached = u32::try_from(*cached_tokens).unwrap_or(u32::MAX);
+                lock_entry(&self.entry).record_scheduled(cached);
+            }
+            Event::PromptLogprobs { positions } => self.prompt_positions += positions.len(),
+            Event::TextToken { id, .. } => self.keep(&[*id]),
+            event if event.is_terminal() => self.finish(),
+            _ => {}
+        }
+    }
+
+    /// Appends generated tokens once to the single authoritative [`WalEntry`], records real
+    /// prefill/decode steps into [`ReplayBuffer`] if attached, and advances the recovery cursor.
+    fn keep(&mut self, ids: &[u32]) {
+        if let Some(migrated_at) = self.migrated_at.take() {
+            tracing::info!(
+                wait_ms = migrated_at.elapsed().as_millis() as u64,
+                "a migrated request generates on the engine that serves it"
+            );
+        }
+        let mut entry = lock_entry(&self.entry);
+        if let Some(Request::Generation(request)) = &entry.request
+            && let Some(replay) = &self.replay_buffer
+        {
+            let has_multimodal = !request.multimodal_inputs.images.is_empty();
+            let seed = request.sampling.seed;
+            if !self.prefill_recorded && !request.prompt_token_ids.is_empty() {
+                self.prefill_recorded = true;
+                replay.record_request_step(ReplayRow {
+                    request_id: self.wal_id.0,
+                    prefix_tokens: Vec::new(),
+                    step_tokens: request.prompt_token_ids.clone(),
+                    followup_tokens: Vec::new(),
+                    seed,
+                    kind: ReplayKind::Prefill,
+                    has_multimodal,
+                });
+            }
+            if let Some(&prev) = request.generated_token_ids.last() {
+                let prior_gen = &request.generated_token_ids
+                    [..request.generated_token_ids.len().saturating_sub(1)];
+                let mut prefix = Vec::with_capacity(
+                    request
+                        .prompt_token_ids
+                        .len()
+                        .saturating_add(prior_gen.len()),
+                );
+                prefix.extend_from_slice(&request.prompt_token_ids);
+                prefix.extend_from_slice(prior_gen);
+                replay.record_request_step(ReplayRow {
+                    request_id: self.wal_id.0,
+                    prefix_tokens: prefix,
+                    step_tokens: vec![prev],
+                    followup_tokens: Vec::new(),
+                    seed,
+                    kind: ReplayKind::Decode,
+                    has_multimodal,
+                });
+            }
+        }
+        entry.record_tokens(ids, true);
+    }
+
+    /// Closes generation after the tokens received, as
+    /// `EventStream::cancel_at_consumed_prefix` does; a request whose
+    /// migration is pending is not submitted again.
+    fn close(&mut self, cause: StreamCancelCause) {
+        self.open = false;
+        self.pending = None;
+        lock_entry(&self.entry).request = None;
+        if let Some(wal) = &self.wal {
+            wal.unregister_entry(self.wal_id, &self.entry);
+        }
+        if let Some(stream) = &mut self.stream {
+            stream.cancel_at_consumed_prefix(cause);
+        }
+    }
+
+    /// Submits the request again, with its generated tokens or the
+    /// trajectory steps the engine stored, to the engine that serves next,
+    /// and goes on with that engine's events.
+    ///
+    /// Nothing of the request's events changes before the continuation is submitted: the record
+    /// the continuation is made from, the hold and decode replica a route names, and the count of
+    /// migrations against `max_migrations` follow the submission. A caller that drops this future
+    /// at any of its awaits therefore leaves the request as the migratable event left it, and
+    /// the migration is carried out again from the start.
+    ///
+    /// # Errors
+    ///
+    /// Returns the terminal event the consumer receives instead: the
+    /// request does not resume, was cancelled, lost its engine more often
+    /// than it may, or could not be submitted again.
+    async fn migrate(&mut self, migration: Migration) -> Result<(), Event> {
+        let cause = migration.cause;
+        let started = Instant::now();
+        tracing::info!(
+            ?cause,
+            request = self.stream.as_ref().map(|stream| stream.id().0),
+            "a response migrates to the engine that serves it now"
+        );
+        let failed = |message: String| Event::Error { message };
+        if !self.open {
+            return Err(failed(
+                "the request was cancelled while it migrated".to_owned(),
+            ));
+        }
+        let (record_opt, num_computed_tokens) = {
+            let entry = lock_entry(&self.entry);
+            (entry.request.clone(), entry.num_computed_tokens)
+        };
+        let (Some(mut record), Some(hold)) = (record_opt, &self.hold) else {
+            return Err(failed(
+                "the request's engine stopped serving it, and it does not migrate".to_owned(),
+            ));
+        };
+        let hold = Arc::clone(hold);
+        // A loss and a failed transfer are failures the next attempt may meet
+        // again; a drain and a handoff are the deployment's own decisions.
+        let counted = matches!(cause, MigrationCause::Loss | MigrationCause::Transfer);
+        if counted && self.counted >= self.max_migrations {
+            return Err(failed(format!(
+                "the request's workers were lost or its transfers failed {} times",
+                self.counted + 1
+            )));
+        }
+        let (client, continuation, scheduler, routed) =
+            match cause {
+                MigrationCause::Drain | MigrationCause::Transfer => {
+                    let previous_epoch =
+                        (cause == MigrationCause::Drain).then_some(migration.epoch);
+                    let (client, kept) = hold.ready(previous_epoch).await.map_err(|error| {
+                        failed(format!("the request could not migrate: {error}"))
+                    })?;
+                    let continuation = continuation(
+                        &mut record,
+                        &migration,
+                        kept,
+                        migration.provenance,
+                        num_computed_tokens,
+                    );
+                    (client, continuation, None, None)
+                }
+                MigrationCause::Loss | MigrationCause::Handoff => {
+                    let named = match cause {
+                        MigrationCause::Handoff => self.decode,
+                        _ => None,
+                    };
+                    let mut continuation = continuation(
+                        &mut record,
+                        &migration,
+                        None,
+                        migration.provenance,
+                        num_computed_tokens,
+                    );
+                    let routes = self
+                        .routes
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .ok_or_else(|| {
+                            failed(
+                                "the request could not migrate: the deployment serves no more"
+                                    .to_owned(),
+                            )
+                        })?;
+                    let target = routes.route(&continuation, named).await.map_err(|error| {
+                        failed(format!("the request could not migrate: {error}"))
+                    })?;
+                    drop(routes);
+                    let transfer = target.decode.is_some();
+                    if let Request::Generation(record) = &mut record {
+                        record.transfer = transfer;
+                    }
+                    if let Request::Generation(submitted) = &mut continuation {
+                        submitted.transfer = transfer;
+                    }
+                    let (client, _) = target.first.hold.ready(None).await.map_err(|error| {
+                        failed(format!("the request could not migrate: {error}"))
+                    })?;
+                    let scheduler = Some(target.first.scheduler);
+                    (client, continuation, scheduler, Some(target))
+                }
+            };
+        let (stream, _scheduler) = client
+            .submit(continuation, scheduler)
+            .await
+            .map_err(|error| failed(format!("the request could not migrate: {error}")))?;
+        // The continuation is submitted: the record, the replica a route chose and the count
+        // follow it.
+        lock_entry(&self.entry).request = Some(record);
+        if counted {
+            self.counted += 1;
+        }
+        if let Some(target) = routed {
+            self.hold = Some(target.first.hold);
+            self.decode = target.decode.map(|next| (next.replica, next.scheduler));
+        }
+        self.continue_on(stream);
+        self.resumed = true;
+        self.migrated_at = Some(started);
+        Ok(())
+    }
+
+    /// Ends the stream on its side.
+    fn finish(&mut self) {
+        self.open = false;
+        lock_entry(&self.entry).request = None;
+        if let Some(wal) = &self.wal {
+            wal.unregister_entry(self.wal_id, &self.entry);
+        }
+    }
+}
+
+impl Drop for RequestEvents {
+    fn drop(&mut self) {
+        if let Some(wal) = &self.wal {
+            wal.unregister_entry(self.wal_id, &self.entry);
+        }
+    }
+}
+
+impl RequestEvents {
+    /// Polls for the next event, migration boundary, or stream end.
+    pub fn poll_step(&mut self, cx: &mut Context<'_>) -> Poll<Step> {
+        loop {
+            if let Some(error) = self.take_wal_termination() {
+                return Poll::Ready(Step::Event(error));
+            }
+            if self.pending.is_some() {
+                return Poll::Ready(Step::Migrate);
+            }
+            let Some(stream) = self.stream.as_mut() else {
+                self.finish();
+                return Poll::Ready(Step::Ended);
+            };
+            match ready!(stream.poll_recv(cx)) {
+                Some(event) => {
+                    if let Some(error) = self.take_wal_termination() {
+                        return Poll::Ready(Step::Event(error));
+                    }
+                    if let Some(event) = self.pends(event) {
+                        self.observe(&event);
+                        return Poll::Ready(Step::Event(event));
+                    }
+                }
+                None => {
+                    self.finish();
+                    return Poll::Ready(Step::Ended);
+                }
+            }
+        }
+    }
+
+    /// Receives the next event, transparently migrating across engine boundaries.
+    ///
+    /// Waiting is cancel-safe: a migration in progress stays pending when the future is
+    /// dropped, and the next call carries it out.
+    pub async fn recv(&mut self) -> Option<Event> {
+        self.next_event().await
+    }
+
+    /// The next event of the unit the last received event came with (`EventStream::same_step`),
+    /// without waiting.
+    ///
+    /// Stops and returns `None` if a migration boundary is pending or encountered so the next
+    /// [`Self::recv`] drives the migration cleanly.
+    pub fn same_step(&mut self) -> Option<Event> {
+        loop {
+            if let Some(error) = self.take_wal_termination() {
+                return Some(error);
+            }
+            if self.pending.is_some() {
+                return None;
+            }
+            let event = self.stream.as_mut()?.same_step()?;
+            if let Some(event) = self.pends(event) {
+                self.observe(&event);
+                return Some(event);
+            }
+        }
+    }
+
+    /// Executes a pending migration discovered by [`Self::poll_step`].
+    pub async fn migrate_pending(&mut self) -> Result<(), Event> {
+        self.carry_out().await
+    }
+
+    /// Cancels the stream on consumer disconnect or early handler completion.
+    pub fn cancel(&mut self) {
+        self.close(StreamCancelCause::DroppedStream);
+    }
+
+    /// Detaches the request for a daemon exec and states what the next image goes on from
+    /// ([`Migrator::take_over`]): the engine stream it takes over, at the events the consumer
+    /// took, the request's record, and what its events carry (including [`RecoveryCursor`]);
+    /// `None` for a request that ended, or that an engine dropped before admitting it.
+    pub(crate) fn hand_over(&mut self) -> Option<Handed> {
+        if !self.open {
+            return None;
+        }
+        let engine_request = match &self.pending {
+            Some(_) => None,
+            None => Some(self.stream.as_ref()?.engine_id()?),
+        };
+        let migratable = self.pending.as_ref().map(|migration| {
+            let (event, _) = migration.event.to_wire(RequestId(0));
+            prost::Message::encode_to_vec(&event)
+        });
+        let provenance = match &self.pending {
+            Some(migration) => migration.provenance,
+            None => self.stream.as_ref().and_then(EventStream::cache_resume),
+        };
+        let (record, recovery) = {
+            let mut entry = lock_entry(&self.entry);
+            let record = entry.take_encoded_record(provenance);
+            let recovery = Some(entry.cursor.clone());
+            (record, recovery)
+        };
+        let handed = Handed {
+            engine_request,
+            consumed: self.stream.as_ref().map_or(0, EventStream::consumed),
+            record,
+            continuity: Continuity {
+                migratable,
+                epoch: self.pending.as_ref().map_or(0, |migration| migration.epoch),
+                scheduled: Some(self.scheduled),
+                decode: self.decode,
+                prompt_positions: self.prompt_positions as u64,
+                repeated_positions: self.repeated_positions as u64,
+                counted: self.counted,
+                recovery,
+            },
+        };
+        self.open = false;
+        self.pending = None;
+        if let Some(wal) = &self.wal {
+            wal.unregister_entry(self.wal_id, &self.entry);
+        }
+        if let Some(stream) = &mut self.stream {
+            stream.hand_over();
+        }
+        Some(handed)
     }
 }

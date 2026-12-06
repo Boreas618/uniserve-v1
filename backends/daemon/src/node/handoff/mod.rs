@@ -162,7 +162,7 @@ pub(crate) struct StreamHandoff {
     /// What the stream's events carry across the succession beside the stream and the record,
     /// for a response of one choice.
     #[serde(default)]
-    pub(crate) continuity: crate::leader::migration::Continuity,
+    pub(crate) continuity: crate::leader::wal::Continuity,
     #[serde(with = "serde_bytes")]
     pub(crate) session: Vec<u8>,
     pub(crate) streamed: bool,

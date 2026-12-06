@@ -17,11 +17,10 @@ use proto::request::{Request, wire};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
-use super::migration::{Continuity, Migrator, Next, RequestEvents, Router};
 use super::prepare::stats_sink;
 use super::replay_buffer::ReplayBuffer;
 use super::standby::{Action, MainProcess, StandbyOptions, StandbyRoom, Standbys, Storage, rooms};
-use super::wal::{self, WriteAheadLog};
+use super::wal::{self, Continuity, Migrator, Next, RequestEvents, Router, Wal};
 use crate::config::Config;
 use crate::engine::client::{
     EngineClient, EngineOp, EngineReply, EngineState, Program, StateSeeds, SubmitError,
@@ -216,7 +215,7 @@ pub(crate) struct Replica {
     /// executes again starts it, or this one once its launches are released.
     relaunch: AtomicBool,
     /// Host-RAM write-ahead log shared across the leader daemon's replicas.
-    pub(super) wal: Arc<WriteAheadLog>,
+    pub(super) wal: Arc<Wal>,
 }
 
 /// How long a replica's engine may take a program: building the target's modules compiles them.
@@ -295,7 +294,7 @@ impl Replica {
         updates: std::sync::Weak<crate::updates::Updater>,
         adapters: Arc<std::sync::Mutex<BTreeMap<String, Adapter>>>,
         routes: std::sync::Weak<dyn Router>,
-        wal: Arc<WriteAheadLog>,
+        wal: Arc<Wal>,
         replay_buffer: Arc<ReplayBuffer>,
     ) -> Arc<Self> {
         let hold = Arc::new(RequestHold::new());

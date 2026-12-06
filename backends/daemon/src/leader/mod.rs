@@ -8,7 +8,6 @@
 
 pub mod experts;
 pub(crate) mod jobs;
-pub mod migration;
 pub(crate) mod prepare;
 pub mod replay_buffer;
 pub(crate) mod replica;
@@ -48,9 +47,9 @@ use proto::request::Request;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use self::migration::{Continuity, RequestEvents};
 use self::prepare::{Checkpoints, epoch_hosts, epoch_launches, installed_media, prepare_engine};
 use self::replicas::Replicas;
+use self::wal::{Continuity, RequestEvents, Wal};
 use crate::config::{Config, ModelKind, Stated};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, SubmitError};
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
@@ -83,7 +82,7 @@ pub struct Leader {
     /// The recovery in flight whose starts take room from the closed epochs' storage.
     recovery_room: updates::RecoveryRooms,
     /// Pure host-RAM authoritative request WAL surviving soft rollbacks and hard GPU faults.
-    wal: Arc<wal::WriteAheadLog>,
+    wal: Arc<Wal>,
     /// Pure host-RAM real-batch replay ring consumed by `Sanitizer` (strictly real batches, no
     /// synthetic fallback).
     replay_buffer: Arc<replay_buffer::ReplayBuffer>,
@@ -606,7 +605,7 @@ impl Leader {
             served_model_name: Some(served_model_name.clone()),
             ..options.clone()
         };
-        let wal = Arc::new(wal::WriteAheadLog::new());
+        let wal = Arc::new(Wal::new());
         let replay_buffer = Arc::new(replay_buffer::ReplayBuffer::default());
         let replicas = Replicas::new_optional(
             clients,
@@ -645,7 +644,7 @@ impl Leader {
 
     /// Pure host-RAM write-ahead log tracking in-flight request commit boundaries and
     /// `emitted_cursor` visibility.
-    pub fn wal(&self) -> &Arc<wal::WriteAheadLog> {
+    pub fn wal(&self) -> &Arc<Wal> {
         &self.wal
     }
 
