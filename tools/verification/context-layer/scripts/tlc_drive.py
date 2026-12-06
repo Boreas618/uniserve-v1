@@ -65,9 +65,6 @@ import tool_paths  # noqa: E402
 shared_hazards = tool_paths.load_module(
     "_ctx_shared_rust_hazards", VERIF_ROOT / "rust_hazards.py"
 )
-shared_drive = tool_paths.load_module(
-    "_ctx_shared_tlc_drive", VERIF_ROOT / "tlc_drive.py"
-)
 tlc_sim = tool_paths.load_module("_ctx_shared_tlc_sim", VERIF_ROOT / "tlc_sim.py")
 
 ALL_CONFIGS: tuple[str, ...] = (
@@ -476,7 +473,7 @@ def simulate_config(
 # `KeyForm` and `Token` in scope.
 KEY_DIGEST_RS = (HERE / "key_digest.rs").read_text()
 
-CONTEXTS_DRIVER_RS = shared_drive.RUST_JSON_PARSER + KEY_DIGEST_RS + (HERE / "driver.rs").read_text()
+CONTEXTS_DRIVER_RS = KEY_DIGEST_RS + (HERE / "driver.rs").read_text()
 
 
 def compile_driver(
@@ -484,10 +481,12 @@ def compile_driver(
 ) -> Path:
     """Compiles the isolated `hlse_core` crate and the replay driver."""
     src_dir = tmp_path / "src"
-    shared_hazards.copy_core_subset(("contexts",), src_dir)
+    shared_hazards.copy_core_subset(("contexts",), src_dir, CONTEXTS_DRIVER_RS)
 
     core_rlib = tmp_path / "libhlse_core.rlib"
-    res = shared_hazards.compile_core_rlib(src_dir, core_rlib, deps_tuple)
+    res = shared_hazards.compile_core_rlib(
+        src_dir, core_rlib, deps_tuple, verification=True
+    )
     if res.returncode != 0:
         raise RuntimeError(f"compiling hlse_core failed:\n{res.stderr}")
 

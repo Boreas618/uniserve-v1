@@ -29,22 +29,18 @@ import tlc_sim  # noqa: E402
 
 REPO = HERE.parents[1]
 
-# Shared dependency-free recursive-descent JSON parser for Rust replay drivers.
-RUST_JSON_PARSER = (HERE / "scripts" / "json_parser.rs").read_text()
-
-
 # ===========================================================================
 # 1. Registry TLC -> Rust Driver (`Handles`, `Registry`, `Binding`)
 # ===========================================================================
 
-REGISTRY_DRIVER_RS = RUST_JSON_PARSER + (HERE / "registry" / "scripts" / "driver.rs").read_text()
+REGISTRY_DRIVER_RS = (HERE / "registry" / "scripts" / "driver.rs").read_text()
 
 
 # ===========================================================================
 # 2. Requests TLC -> Rust Driver (`Requests`)
 # ===========================================================================
 
-REQUESTS_DRIVER_RS = RUST_JSON_PARSER + (HERE / "requests" / "scripts" / "driver.rs").read_text()
+REQUESTS_DRIVER_RS = (HERE / "requests" / "scripts" / "driver.rs").read_text()
 
 
 @dataclasses.dataclass(frozen=True)

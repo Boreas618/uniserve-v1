@@ -7,8 +7,7 @@
 // transition `{"pre", "input", "out", "post"}` in the model's terms, which `tlc_drive.py`
 // compares with the behaviour and `steps.py` checks to be a step of `Updater.tla`.
 //
-// The JSON parser `JVal`/`JParser` is the shared one of `tools/verification/tlc_drive.py`,
-// prepended by `tlc_drive.py`.
+// Uses `hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep}`.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -16,6 +15,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use hlse_core::machine::Machine;
+use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
 use hlse_core::updater::{
     ActiveModel, Claim, Command, ContinuationModel, CopySource, EngineCommand, EngineEvent,
     EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure, FailureKind, Input, KeepWeights,
@@ -27,126 +27,48 @@ use hlse_core::updater::{
 // JSON written in the model's terms (the daemon's projection, `backends/daemon/src/updates/`)
 // -------------------------------------------------------------------------------------------
 
-enum J {
-    Bool(bool),
-    Int(u64),
-    Str(String),
-    Arr(Vec<J>),
-    Obj(Vec<(&'static str, J)>),
-    Map(Vec<(String, J)>),
-    Null,
+fn s(v: &str) -> JsonValue {
+    JsonValue::str(v)
 }
 
-impl J {
-    fn write(&self, out: &mut String) {
-        match self {
-            J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            J::Int(n) => out.push_str(&n.to_string()),
-            J::Null => out.push_str("null"),
-            J::Str(s) => {
-                out.push('"');
-                for ch in s.chars() {
-                    match ch {
-                        '"' => out.push_str("\\\""),
-                        '\\' => out.push_str("\\\\"),
-                        '\n' => out.push_str("\\n"),
-                        c => out.push(c),
-                    }
-                }
-                out.push('"');
-            }
-            J::Arr(items) => {
-                out.push('[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    item.write(out);
-                }
-                out.push(']');
-            }
-            J::Obj(fields) => {
-                out.push('{');
-                for (i, (k, v)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    J::Str((*k).to_owned()).write(out);
-                    out.push(':');
-                    v.write(out);
-                }
-                out.push('}');
-            }
-            J::Map(fields) => {
-                out.push('{');
-                for (i, (k, v)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    J::Str(k.clone()).write(out);
-                    out.push(':');
-                    v.write(out);
-                }
-                out.push('}');
-            }
-        }
-    }
-
-    fn text(&self) -> String {
-        let mut out = String::new();
-        self.write(&mut out);
-        out
-    }
-}
-
-fn s(v: &str) -> J {
-    J::Str(v.to_owned())
-}
-
-fn ints(items: impl IntoIterator<Item = u64>) -> J {
-    J::Arr(items.into_iter().map(J::Int).collect())
+fn ints(items: impl IntoIterator<Item = u64>) -> JsonValue {
+    JsonValue::Arr(items.into_iter().map(JsonValue::uint).collect())
 }
 
 /// `items` sorted and deduplicated: a set of the model.
-fn int_set(items: &[u64]) -> J {
-    let mut items = items.to_vec();
-    items.sort_unstable();
-    items.dedup();
-    ints(items)
+fn int_set(items: &[u64]) -> JsonValue {
+    JsonValue::int_set(items)
 }
 
-fn str_set(items: &[String]) -> J {
-    let mut items = items.to_vec();
-    items.sort();
-    items.dedup();
-    J::Arr(items.into_iter().map(J::Str).collect())
+fn str_set(items: &[String]) -> JsonValue {
+    JsonValue::str_set(items)
 }
 
-fn strs(items: &[String]) -> J {
-    J::Arr(items.iter().map(|h| s(h)).collect())
+fn strs(items: &[String]) -> JsonValue {
+    JsonValue::Arr(items.iter().map(|h| s(h)).collect())
 }
 
-fn scopes(scopes: &[Scope]) -> J {
+fn scopes(scopes: &[Scope]) -> JsonValue {
     let names: Vec<String> = scopes.iter().map(|x| format!("{}/{}", x.group, x.rank)).collect();
     str_set(&names)
 }
 
 /// The model's (1-based) indices of a set of machine (0-based) indices.
-fn indices(set: impl IntoIterator<Item = usize>) -> J {
+fn indices(set: impl IntoIterator<Item = usize>) -> JsonValue {
     let mut items: Vec<u64> = set.into_iter().map(|i| i as u64 + 1).collect();
     items.sort_unstable();
     ints(items)
 }
 
-fn node(n: &Node) -> J {
-    J::Obj(vec![
-        ("launch", J::Int(n.launch)),
+fn node(n: &Node) -> JsonValue {
+    JsonValue::obj(vec![
+        ("launch", JsonValue::uint(n.launch)),
         ("host", s(&n.host)),
-        ("head", J::Int(n.head)),
+        ("head", JsonValue::uint(n.head)),
         ("layout", s(&n.layout)),
-        ("epoch", J::Int(n.epoch)),
+        ("epoch", JsonValue::uint(n.epoch)),
         ("scopes", scopes(&n.scopes)),
-        ("gen", J::Int(n.generation.unwrap_or(0))),
+        ("gen", JsonValue::uint(n.generation.unwrap_or(0))),
         (
             "shares",
             s(match n.shares {
@@ -158,57 +80,57 @@ fn node(n: &Node) -> J {
     ])
 }
 
-fn nodes(ns: &[Node]) -> J {
-    J::Arr(ns.iter().map(node).collect())
+fn nodes(ns: &[Node]) -> JsonValue {
+    JsonValue::Arr(ns.iter().map(node).collect())
 }
 
-fn launch(l: &TargetLaunch) -> J {
-    J::Obj(vec![
-        ("launch", J::Int(l.launch)),
+fn launch(l: &TargetLaunch) -> JsonValue {
+    JsonValue::obj(vec![
+        ("launch", JsonValue::uint(l.launch)),
         ("host", s(&l.host)),
-        ("head", J::Int(l.head)),
+        ("head", JsonValue::uint(l.head)),
         ("layout", s(&l.layout)),
-        ("epoch", J::Int(l.epoch)),
+        ("epoch", JsonValue::uint(l.epoch)),
         ("scopes", scopes(&l.scopes)),
     ])
 }
 
-fn engines(es: &[(String, u64)]) -> J {
-    J::Arr(
+fn engines(es: &[(String, u64)]) -> JsonValue {
+    JsonValue::Arr(
         es.iter()
-            .map(|(h, l)| J::Obj(vec![("host", s(h)), ("launch", J::Int(*l))]))
+            .map(|(h, l)| JsonValue::obj(vec![("host", s(h)), ("launch", JsonValue::uint(*l))]))
             .collect(),
     )
 }
 
-fn program(p: Option<&ProgramModel>) -> J {
+fn program(p: Option<&ProgramModel>) -> JsonValue {
     match p {
-        Some(swap) => J::Obj(vec![
-            ("on", J::Bool(true)),
+        Some(swap) => JsonValue::obj(vec![
+            ("on", JsonValue::Bool(true)),
             ("replicas", engines(&swap.replicas)),
             ("swapped", ints(swap.swapped.iter().map(|i| *i as u64))),
-            ("switched", J::Bool(swap.switched)),
+            ("switched", JsonValue::Bool(swap.switched)),
             ("standbys", engines(&swap.standbys)),
         ]),
-        None => J::Obj(vec![
-            ("on", J::Bool(false)),
-            ("replicas", J::Arr(Vec::new())),
-            ("swapped", J::Arr(Vec::new())),
-            ("switched", J::Bool(false)),
-            ("standbys", J::Arr(Vec::new())),
+        None => JsonValue::obj(vec![
+            ("on", JsonValue::Bool(false)),
+            ("replicas", JsonValue::Arr(Vec::new())),
+            ("swapped", JsonValue::Arr(Vec::new())),
+            ("switched", JsonValue::Bool(false)),
+            ("standbys", JsonValue::Arr(Vec::new())),
         ]),
     }
 }
 
-fn recovery_replicas(rs: &[(u64, String)]) -> J {
-    J::Arr(
+fn recovery_replicas(rs: &[(u64, String)]) -> JsonValue {
+    JsonValue::Arr(
         rs.iter()
-            .map(|(r, h)| J::Obj(vec![("replica", J::Int(*r)), ("host", s(h))]))
+            .map(|(r, h)| JsonValue::obj(vec![("replica", JsonValue::uint(*r)), ("host", s(h))]))
             .collect(),
     )
 }
 
-fn active(m: &ActiveModel) -> J {
+fn active(m: &ActiveModel) -> JsonValue {
     let form = if m.is_epoch {
         "epoch"
     } else if m.recovery.is_some() {
@@ -216,23 +138,23 @@ fn active(m: &ActiveModel) -> J {
     } else {
         "generation"
     };
-    let mut fields: Vec<(&'static str, J)> = vec![
-        ("n", J::Int(m.number)),
+    let mut fields: Vec<(&'static str, JsonValue)> = vec![
+        ("n", JsonValue::uint(m.number)),
         ("form", s(form)),
         ("digest", s(&m.digest)),
-        ("se", J::Int(m.serving_epoch)),
+        ("se", JsonValue::uint(m.serving_epoch)),
         ("phase", s(m.stage.name())),
-        ("back", J::Bool(m.back)),
-        ("failed", J::Bool(m.failed)),
-        ("incorrect", J::Bool(m.incorrect)),
-        ("commitAsked", J::Bool(m.commit_asked)),
-        ("rollbackAsked", J::Bool(m.rollback_asked)),
-        ("trialBegan", J::Bool(m.trial_began)),
-        ("switchBegan", J::Bool(m.switch_began)),
+        ("back", JsonValue::Bool(m.back)),
+        ("failed", JsonValue::Bool(m.failed)),
+        ("incorrect", JsonValue::Bool(m.incorrect)),
+        ("commitAsked", JsonValue::Bool(m.commit_asked)),
+        ("rollbackAsked", JsonValue::Bool(m.rollback_asked)),
+        ("trialBegan", JsonValue::Bool(m.trial_began)),
+        ("switchBegan", JsonValue::Bool(m.switch_began)),
         ("nodes", nodes(&m.nodes)),
         ("acked", indices(m.acknowledged.iter().copied())),
         ("tmods", s(&m.target_modules)),
-        ("source", J::Bool(m.has_package_source)),
+        ("source", JsonValue::Bool(m.has_package_source)),
         ("program", program(m.program.as_ref())),
     ];
     let (te, replicas, rhosts, started, rfailed) = match &m.recovery {
@@ -243,37 +165,37 @@ fn active(m: &ActiveModel) -> J {
                 r.epoch,
                 recovery_replicas(&r.replicas),
                 strs(&r.hosts),
-                J::Arr(
+                JsonValue::Arr(
                     st.iter()
-                        .map(|(rep, l)| J::Obj(vec![("replica", J::Int(*rep)), ("launch", J::Int(*l))]))
+                        .map(|(rep, l)| JsonValue::obj(vec![("replica", JsonValue::uint(*rep)), ("launch", JsonValue::uint(*l))]))
                         .collect(),
                 ),
                 !r.failed.is_empty(),
             )
         }
-        None => (0, J::Arr(Vec::new()), J::Arr(Vec::new()), J::Arr(Vec::new()), false),
+        None => (0, JsonValue::Arr(Vec::new()), JsonValue::Arr(Vec::new()), JsonValue::Arr(Vec::new()), false),
     };
-    fields.extend([("replicas", replicas), ("rhosts", rhosts), ("started", started), ("rfailed", J::Bool(rfailed))]);
+    fields.extend([("replicas", replicas), ("rhosts", rhosts), ("started", started), ("rfailed", JsonValue::Bool(rfailed))]);
     match &m.epoch {
         Some(ep) => fields.extend([
-            ("te", J::Int(ep.target_epoch)),
-            ("launches", J::Arr(ep.launches.iter().map(launch).collect())),
+            ("te", JsonValue::uint(ep.target_epoch)),
+            ("launches", JsonValue::Arr(ep.launches.iter().map(launch).collect())),
             ("targets", nodes(&ep.targets)),
             ("build", s(ep.build.as_deref().unwrap_or(""))),
             ("parked", indices(ep.parked.iter().copied())),
             ("tserving", indices(ep.serving.iter().copied())),
-            ("draining", J::Bool(ep.draining)),
+            ("draining", JsonValue::Bool(ep.draining)),
             ("drained", indices(ep.drained.iter().copied())),
-            ("tdraining", J::Bool(ep.targets_draining)),
+            ("tdraining", JsonValue::Bool(ep.targets_draining)),
             ("tleft", indices(ep.target_left.iter().copied())),
             ("texited", int_set(&ep.targets_exited)),
             ("prevExited", indices(ep.previous_exited.iter().copied())),
             ("relaunchDue", indices(ep.relaunch_due.iter().copied())),
-            ("claimed", J::Bool(ep.claimed)),
-            ("recompute", J::Bool(ep.recompute)),
-            ("complete", J::Bool(ep.complete)),
-            ("share", J::Int(u64::from(ep.share))),
-            ("relaunch", J::Bool(ep.relaunch)),
+            ("claimed", JsonValue::Bool(ep.claimed)),
+            ("recompute", JsonValue::Bool(ep.recompute)),
+            ("complete", JsonValue::Bool(ep.complete)),
+            ("share", JsonValue::uint(u64::from(ep.share))),
+            ("relaunch", JsonValue::Bool(ep.relaunch)),
             ("tlost", indices(ep.lost.iter().copied())),
             ("trelaunchDue", indices(ep.relaunching.iter().copied())),
             ("tstaying", int_set(&ep.staying)),
@@ -282,110 +204,110 @@ fn active(m: &ActiveModel) -> J {
             ("bystanders", nodes(&ep.bystanders)),
         ]),
         None => fields.extend([
-            ("te", J::Int(te)),
-            ("launches", J::Arr(Vec::new())),
-            ("targets", J::Arr(Vec::new())),
+            ("te", JsonValue::uint(te)),
+            ("launches", JsonValue::Arr(Vec::new())),
+            ("targets", JsonValue::Arr(Vec::new())),
             ("build", s("")),
-            ("parked", J::Arr(Vec::new())),
-            ("tserving", J::Arr(Vec::new())),
-            ("draining", J::Bool(false)),
-            ("drained", J::Arr(Vec::new())),
-            ("tdraining", J::Bool(false)),
-            ("tleft", J::Arr(Vec::new())),
-            ("texited", J::Arr(Vec::new())),
-            ("prevExited", J::Arr(Vec::new())),
-            ("relaunchDue", J::Arr(Vec::new())),
-            ("claimed", J::Bool(false)),
-            ("recompute", J::Bool(false)),
-            ("complete", J::Bool(false)),
-            ("share", J::Int(u64::from(WHOLE))),
-            ("relaunch", J::Bool(false)),
-            ("tlost", J::Arr(Vec::new())),
-            ("trelaunchDue", J::Arr(Vec::new())),
-            ("tstaying", J::Arr(Vec::new())),
-            ("tlayouts", J::Arr(Vec::new())),
-            ("retire", J::Arr(Vec::new())),
-            ("bystanders", J::Arr(Vec::new())),
+            ("parked", JsonValue::Arr(Vec::new())),
+            ("tserving", JsonValue::Arr(Vec::new())),
+            ("draining", JsonValue::Bool(false)),
+            ("drained", JsonValue::Arr(Vec::new())),
+            ("tdraining", JsonValue::Bool(false)),
+            ("tleft", JsonValue::Arr(Vec::new())),
+            ("texited", JsonValue::Arr(Vec::new())),
+            ("prevExited", JsonValue::Arr(Vec::new())),
+            ("relaunchDue", JsonValue::Arr(Vec::new())),
+            ("claimed", JsonValue::Bool(false)),
+            ("recompute", JsonValue::Bool(false)),
+            ("complete", JsonValue::Bool(false)),
+            ("share", JsonValue::uint(u64::from(WHOLE))),
+            ("relaunch", JsonValue::Bool(false)),
+            ("tlost", JsonValue::Arr(Vec::new())),
+            ("trelaunchDue", JsonValue::Arr(Vec::new())),
+            ("tstaying", JsonValue::Arr(Vec::new())),
+            ("tlayouts", JsonValue::Arr(Vec::new())),
+            ("retire", JsonValue::Arr(Vec::new())),
+            ("bystanders", JsonValue::Arr(Vec::new())),
         ]),
     }
-    J::Obj(fields)
+    JsonValue::obj(fields)
 }
 
-fn continuation(c: Option<&ContinuationModel>) -> J {
+fn continuation(c: Option<&ContinuationModel>) -> JsonValue {
     let Some(c) = c else {
-        return J::Obj(vec![
+        return JsonValue::obj(vec![
             ("k", s("none")),
-            ("ticket", J::Int(0)),
-            ("next", J::Int(0)),
-            ("hosts", J::Arr(Vec::new())),
-            ("steps", J::Arr(Vec::new())),
-            ("cursor", J::Int(0)),
-            ("err", J::Bool(false)),
+            ("ticket", JsonValue::uint(0)),
+            ("next", JsonValue::uint(0)),
+            ("hosts", JsonValue::Arr(Vec::new())),
+            ("steps", JsonValue::Arr(Vec::new())),
+            ("cursor", JsonValue::uint(0)),
+            ("err", JsonValue::Bool(false)),
             (
                 "finish",
-                J::Obj(vec![
+                JsonValue::obj(vec![
                     ("k", s("none")),
-                    ("retire", J::Arr(Vec::new())),
-                    ("engines", J::Arr(Vec::new())),
-                    ("growHosts", J::Arr(Vec::new())),
-                    ("epoch", J::Int(0)),
-                    ("claimed", J::Bool(false)),
+                    ("retire", JsonValue::Arr(Vec::new())),
+                    ("engines", JsonValue::Arr(Vec::new())),
+                    ("growHosts", JsonValue::Arr(Vec::new())),
+                    ("epoch", JsonValue::uint(0)),
+                    ("claimed", JsonValue::Bool(false)),
                 ]),
             ),
-            ("stopped", J::Arr(Vec::new())),
-            ("awaiting", J::Arr(Vec::new())),
-            ("pending", J::Arr(Vec::new())),
+            ("stopped", JsonValue::Arr(Vec::new())),
+            ("awaiting", JsonValue::Arr(Vec::new())),
+            ("pending", JsonValue::Arr(Vec::new())),
         ]);
     };
-    J::Obj(vec![
+    JsonValue::obj(vec![
         ("k", s(c.kind)),
-        ("ticket", J::Int(c.ticket)),
-        ("next", J::Int(c.next as u64)),
+        ("ticket", JsonValue::uint(c.ticket)),
+        ("next", JsonValue::uint(c.next as u64)),
         ("hosts", strs(&c.hosts)),
         (
             "steps",
-            J::Arr(
+            JsonValue::Arr(
                 c.steps
                     .iter()
                     .map(|step| {
-                        J::Obj(vec![
+                        JsonValue::obj(vec![
                             ("host", s(&step.host)),
-                            ("epoch", J::Int(step.epoch)),
+                            ("epoch", JsonValue::uint(step.epoch)),
                             ("scopes", scopes(&step.scopes)),
                             ("retire", int_set(&step.retire)),
                             ("release", scopes(&step.release)),
-                            ("batch", J::Int(step.batch as u64)),
+                            ("batch", JsonValue::uint(step.batch as u64)),
                         ])
                     })
                     .collect(),
             ),
         ),
-        ("cursor", J::Int(c.cursor as u64)),
-        ("err", J::Bool(c.err)),
+        ("cursor", JsonValue::uint(c.cursor as u64)),
+        ("err", JsonValue::Bool(c.err)),
         (
             "finish",
-            J::Obj(vec![
+            JsonValue::obj(vec![
                 ("k", s(c.finish.kind)),
                 ("retire", int_set(&c.finish.retire)),
                 ("engines", nodes(&c.finish.engines)),
                 ("growHosts", str_set(&c.finish.hosts)),
-                ("epoch", J::Int(c.finish.epoch)),
-                ("claimed", J::Bool(c.finish.claimed)),
+                ("epoch", JsonValue::uint(c.finish.epoch)),
+                ("claimed", JsonValue::Bool(c.finish.claimed)),
             ]),
         ),
         ("stopped", int_set(&c.stopped)),
         ("awaiting", int_set(&c.awaiting)),
         (
             "pending",
-            J::Arr(
+            JsonValue::Arr(
                 c.pending
                     .iter()
                     .map(|p| {
-                        J::Obj(vec![
-                            ("ticket", J::Int(p.ticket)),
-                            ("index", J::Int(p.index as u64)),
-                            ("restore", J::Bool(p.restore)),
-                            ("replica", J::Int(p.replica)),
+                        JsonValue::obj(vec![
+                            ("ticket", JsonValue::uint(p.ticket)),
+                            ("index", JsonValue::uint(p.index as u64)),
+                            ("restore", JsonValue::Bool(p.restore)),
+                            ("replica", JsonValue::uint(p.replica)),
                         ])
                     })
                     .collect(),
@@ -394,108 +316,108 @@ fn continuation(c: Option<&ContinuationModel>) -> J {
     ])
 }
 
-fn retention(r: Option<&RetentionModel>) -> J {
+fn retention(r: Option<&RetentionModel>) -> JsonValue {
     match r {
-        Some(r) => J::Obj(vec![
-            ("on", J::Bool(true)),
+        Some(r) => JsonValue::obj(vec![
+            ("on", JsonValue::Bool(true)),
             ("epochs", ints(r.epochs.iter().copied())),
             ("hosts", strs(&r.hosts)),
             (
                 "stopping",
-                J::Arr(
+                JsonValue::Arr(
                     r.stopping
                         .iter()
-                        .map(|(t, l)| J::Obj(vec![("ticket", J::Int(*t)), ("launch", J::Int(*l))]))
+                        .map(|(t, l)| JsonValue::obj(vec![("ticket", JsonValue::uint(*t)), ("launch", JsonValue::uint(*l))]))
                         .collect(),
                 ),
             ),
-            ("unproven", J::Bool(r.unproven)),
-            ("began", J::Bool(r.began)),
+            ("unproven", JsonValue::Bool(r.unproven)),
+            ("began", JsonValue::Bool(r.began)),
             ("keeping", ints(r.keeping.iter().copied())),
-            ("failed", J::Bool(r.failed)),
+            ("failed", JsonValue::Bool(r.failed)),
         ]),
-        None => J::Obj(vec![
-            ("on", J::Bool(false)),
-            ("epochs", J::Arr(Vec::new())),
-            ("hosts", J::Arr(Vec::new())),
-            ("stopping", J::Arr(Vec::new())),
-            ("unproven", J::Bool(false)),
-            ("began", J::Bool(false)),
-            ("keeping", J::Arr(Vec::new())),
-            ("failed", J::Bool(false)),
+        None => JsonValue::obj(vec![
+            ("on", JsonValue::Bool(false)),
+            ("epochs", JsonValue::Arr(Vec::new())),
+            ("hosts", JsonValue::Arr(Vec::new())),
+            ("stopping", JsonValue::Arr(Vec::new())),
+            ("unproven", JsonValue::Bool(false)),
+            ("began", JsonValue::Bool(false)),
+            ("keeping", JsonValue::Arr(Vec::new())),
+            ("failed", JsonValue::Bool(false)),
         ]),
     }
 }
 
 /// The updater's state `d` of `Updater.tla` (no revision moves in these behaviours).
-fn daemon(u: &Updater) -> J {
+fn daemon(u: &Updater) -> JsonValue {
     let recs = u
         .epochs()
         .into_iter()
         .map(|(e, r)| {
             (
                 e.to_string(),
-                J::Obj(vec![
+                JsonValue::obj(vec![
                     ("status", s(r.status.name())),
                     ("mods", s(&r.modules)),
                     ("prev", s(r.previous.as_deref().unwrap_or("none"))),
-                    ("gen", J::Int(r.generation.unwrap_or(0))),
+                    ("gen", JsonValue::uint(r.generation.unwrap_or(0))),
                 ]),
             )
         })
         .collect();
     let unavailable: Vec<String> = u.unavailable_marks().keys().cloned().collect();
-    J::Obj(vec![
-        ("active", J::Bool(u.is_active())),
-        ("u", u.active_model().as_ref().map_or(J::Null, active)),
+    JsonValue::obj(vec![
+        ("active", JsonValue::Bool(u.is_active())),
+        ("u", u.active_model().as_ref().map_or(JsonValue::Null, active)),
         ("asked", int_set(&u.asked())),
-        ("ticket", J::Int(u.next_ticket())),
+        ("ticket", JsonValue::uint(u.next_ticket())),
         ("cont", continuation(u.continuation_model().as_ref())),
         ("retention", retention(u.retention_model().as_ref())),
-        ("refusals", J::Int(u.refusals())),
+        ("refusals", JsonValue::uint(u.refusals())),
         (
             "ended",
-            J::Arr(
+            JsonValue::Arr(
                 u.ended_updates()
                     .iter()
-                    .map(|(n, st)| J::Arr(vec![J::Int(*n), s(st.name())]))
+                    .map(|(n, st)| JsonValue::Arr(vec![JsonValue::uint(*n), s(st.name())]))
                     .collect(),
             ),
         ),
         ("unavailable", str_set(&unavailable)),
         ("retire", int_set(u.retiring())),
-        ("recs", J::Map(recs)),
-        ("trial", J::Bool(u.trial_observing())),
-        ("cur", J::Int(0)),
-        ("revs", J::Map(Vec::new())),
+        ("recs", JsonValue::Obj(recs)),
+        ("trial", JsonValue::Bool(u.trial_observing())),
+        ("cur", JsonValue::uint(0)),
+        ("revs", JsonValue::Obj(Vec::new())),
     ])
 }
 
-fn command(launch: u64, c: &EngineCommand) -> J {
+fn command(launch: u64, c: &EngineCommand) -> JsonValue {
     match c {
-        EngineCommand::Prepare { update, generation } => J::Obj(vec![
+        EngineCommand::Prepare { update, generation } => JsonValue::obj(vec![
             ("k", s("prepare")),
-            ("to", J::Int(launch)),
-            ("n", J::Int(*update)),
-            ("g", J::Int(*generation)),
+            ("to", JsonValue::uint(launch)),
+            ("n", JsonValue::uint(*update)),
+            ("g", JsonValue::uint(*generation)),
         ]),
-        EngineCommand::Switch { generation, update } => J::Obj(vec![
+        EngineCommand::Switch { generation, update } => JsonValue::obj(vec![
             ("k", s("switch")),
-            ("to", J::Int(launch)),
-            ("g", J::Int(*generation)),
-            ("n", J::Int(*update)),
+            ("to", JsonValue::uint(launch)),
+            ("g", JsonValue::uint(*generation)),
+            ("n", JsonValue::uint(*update)),
         ]),
         EngineCommand::Commit { update } => {
-            J::Obj(vec![("k", s("commit")), ("to", J::Int(launch)), ("n", J::Int(*update))])
+            JsonValue::obj(vec![("k", s("commit")), ("to", JsonValue::uint(launch)), ("n", JsonValue::uint(*update))])
         }
         EngineCommand::Rollback { update, .. } => {
-            J::Obj(vec![("k", s("rollback")), ("to", J::Int(launch)), ("n", J::Int(*update))])
+            JsonValue::obj(vec![("k", s("rollback")), ("to", JsonValue::uint(launch)), ("n", JsonValue::uint(*update))])
         }
-        EngineCommand::Promote { recompute, grow } => J::Obj(vec![
+        EngineCommand::Promote { recompute, grow } => JsonValue::obj(vec![
             ("k", s("promote")),
-            ("to", J::Int(launch)),
-            ("recompute", J::Bool(*recompute)),
-            ("grow", J::Bool(*grow)),
+            ("to", JsonValue::uint(launch)),
+            ("recompute", JsonValue::Bool(*recompute)),
+            ("grow", JsonValue::Bool(*grow)),
         ]),
         EngineCommand::Drain {
             epoch,
@@ -503,22 +425,22 @@ fn command(launch: u64, c: &EngineCommand) -> J {
             lend,
             complete,
             ..
-        } => J::Obj(vec![
+        } => JsonValue::obj(vec![
             ("k", s("drain")),
-            ("to", J::Int(launch)),
-            ("epoch", J::Int(*epoch)),
-            ("shrink", J::Bool(*shrink)),
-            ("lend", J::Bool(*lend)),
-            ("complete", J::Bool(*complete)),
+            ("to", JsonValue::uint(launch)),
+            ("epoch", JsonValue::uint(*epoch)),
+            ("shrink", JsonValue::Bool(*shrink)),
+            ("lend", JsonValue::Bool(*lend)),
+            ("complete", JsonValue::Bool(*complete)),
         ]),
         EngineCommand::Grow { update } => {
-            J::Obj(vec![("k", s("grow")), ("to", J::Int(launch)), ("n", J::Int(*update))])
+            JsonValue::obj(vec![("k", s("grow")), ("to", JsonValue::uint(launch)), ("n", JsonValue::uint(*update))])
         }
-        EngineCommand::Room { id, refused } => J::Obj(vec![
+        EngineCommand::Room { id, refused } => JsonValue::obj(vec![
             ("k", s("room")),
-            ("to", J::Int(launch)),
-            ("id", J::Int(*id)),
-            ("refused", J::Bool(!refused.is_empty())),
+            ("to", JsonValue::uint(launch)),
+            ("id", JsonValue::uint(*id)),
+            ("refused", JsonValue::Bool(!refused.is_empty())),
         ]),
     }
 }
@@ -553,7 +475,7 @@ struct Backend {
 impl Backend {
     /// Takes every output `u` gave, in order, holding each effect; returns `out` in the model's
     /// terms.
-    fn collect(&mut self, u: &mut Updater) -> Vec<J> {
+    fn collect(&mut self, u: &mut Updater) -> Vec<JsonValue> {
         let mut out = Vec::new();
         while let Some(o) = u.next() {
             match o {
@@ -561,13 +483,13 @@ impl Backend {
                     launch,
                     epoch: Some(epoch),
                     ..
-                } => out.push(J::Obj(vec![("k", s("adopt")), ("launch", J::Int(launch)), ("epoch", J::Int(epoch))])),
+                } => out.push(JsonValue::obj(vec![("k", s("adopt")), ("launch", JsonValue::uint(launch)), ("epoch", JsonValue::uint(epoch))])),
                 Output::CopySource(c) => {
-                    out.push(J::Obj(vec![("k", s("copy")), ("ticket", J::Int(c.ticket())), ("host", s(c.host()))]));
+                    out.push(JsonValue::obj(vec![("k", s("copy")), ("ticket", JsonValue::uint(c.ticket())), ("host", s(c.host()))]));
                     self.held.insert(c.ticket(), Held::Copy(c));
                 }
                 Output::Spawn(sp) => {
-                    out.push(J::Obj(vec![("k", s("spawn")), ("ticket", J::Int(sp.ticket())), ("launch", J::Int(sp.launch()))]));
+                    out.push(JsonValue::obj(vec![("k", s("spawn")), ("ticket", JsonValue::uint(sp.ticket())), ("launch", JsonValue::uint(sp.launch()))]));
                     self.held.insert(sp.ticket(), Held::Spawn(sp));
                 }
                 Output::Command(c) => {
@@ -575,20 +497,20 @@ impl Backend {
                     self.commands.entry(c.launch()).or_default().push_back(c);
                 }
                 Output::Stop(st) => {
-                    out.push(J::Obj(vec![("k", s("stop")), ("ticket", J::Int(st.ticket())), ("launch", J::Int(st.launch()))]));
+                    out.push(JsonValue::obj(vec![("k", s("stop")), ("ticket", JsonValue::uint(st.ticket())), ("launch", JsonValue::uint(st.launch()))]));
                     self.held.insert(st.ticket(), Held::Stop(st));
                 }
-                Output::Route { epoch, share } => out.push(J::Obj(vec![
+                Output::Route { epoch, share } => out.push(JsonValue::obj(vec![
                     ("k", s("route")),
-                    ("epoch", J::Int(epoch)),
-                    ("share", J::Int(u64::from(share))),
+                    ("epoch", JsonValue::uint(epoch)),
+                    ("share", JsonValue::uint(u64::from(share))),
                 ])),
                 Output::Claim(c) => {
-                    out.push(J::Obj(vec![
+                    out.push(JsonValue::obj(vec![
                         ("k", s("claim")),
-                        ("ticket", J::Int(c.ticket())),
+                        ("ticket", JsonValue::uint(c.ticket())),
                         ("host", s(c.host())),
-                        ("epoch", J::Int(c.epoch())),
+                        ("epoch", JsonValue::uint(c.epoch())),
                         ("scopes", scopes(c.scopes())),
                         ("retire", int_set(c.retire())),
                         ("release", scopes(c.release())),
@@ -596,68 +518,68 @@ impl Backend {
                     self.held.insert(c.ticket(), Held::Claim(c));
                 }
                 Output::Publish(p) => {
-                    out.push(J::Obj(vec![
+                    out.push(JsonValue::obj(vec![
                         ("k", s("publish")),
-                        ("ticket", J::Int(p.ticket())),
+                        ("ticket", JsonValue::uint(p.ticket())),
                         ("host", s(p.host())),
-                        ("epoch", J::Int(p.epoch())),
+                        ("epoch", JsonValue::uint(p.epoch())),
                     ]));
                     self.held.insert(p.ticket(), Held::Publish(p));
                 }
                 Output::KeepWeights(k) => {
-                    out.push(J::Obj(vec![
+                    out.push(JsonValue::obj(vec![
                         ("k", s("keep")),
-                        ("ticket", J::Int(k.ticket())),
+                        ("ticket", JsonValue::uint(k.ticket())),
                         ("host", s(k.host())),
-                        ("epoch", J::Int(k.epoch())),
-                        ("toHost", J::Bool(k.to_host())),
+                        ("epoch", JsonValue::uint(k.epoch())),
+                        ("toHost", JsonValue::Bool(k.to_host())),
                     ]));
                     self.held.insert(k.ticket(), Held::Keep(k));
                 }
                 Output::Relaunch(r) => {
-                    out.push(J::Obj(vec![("k", s("relaunch")), ("ticket", J::Int(r.ticket())), ("launch", J::Int(r.launch()))]));
+                    out.push(JsonValue::obj(vec![("k", s("relaunch")), ("ticket", JsonValue::uint(r.ticket())), ("launch", JsonValue::uint(r.launch()))]));
                     self.held.insert(r.ticket(), Held::Relaunch(r));
                 }
                 Output::Revoke(r) => {
-                    out.push(J::Obj(vec![
+                    out.push(JsonValue::obj(vec![
                         ("k", s("revoke")),
-                        ("ticket", J::Int(r.ticket())),
-                        ("launch", J::Int(r.launch())),
-                        ("epoch", J::Int(r.epoch())),
+                        ("ticket", JsonValue::uint(r.ticket())),
+                        ("launch", JsonValue::uint(r.launch())),
+                        ("epoch", JsonValue::uint(r.epoch())),
                     ]));
                     self.held.insert(r.ticket(), Held::Revoke(r));
                 }
                 Output::AskRoom(r) => {
-                    out.push(J::Obj(vec![
+                    out.push(JsonValue::obj(vec![
                         ("k", s("ask_room")),
-                        ("ticket", J::Int(r.ticket())),
-                        ("update", J::Int(r.update())),
+                        ("ticket", JsonValue::uint(r.ticket())),
+                        ("update", JsonValue::uint(r.update())),
                         ("host", s(r.host())),
-                        ("launch", J::Int(r.launch())),
-                        ("id", J::Int(r.id())),
+                        ("launch", JsonValue::uint(r.launch())),
+                        ("id", JsonValue::uint(r.id())),
                     ]));
                     self.held.insert(r.ticket(), Held::Room(r));
                 }
                 Output::Program(p) => {
-                    out.push(J::Obj(vec![
+                    out.push(JsonValue::obj(vec![
                         ("k", s("program")),
-                        ("ticket", J::Int(p.ticket())),
-                        ("launch", J::Int(p.launch())),
-                        ("build", J::Bool(p.builds())),
-                        ("restore", J::Bool(p.restores())),
+                        ("ticket", JsonValue::uint(p.ticket())),
+                        ("launch", JsonValue::uint(p.launch())),
+                        ("build", JsonValue::Bool(p.builds())),
+                        ("restore", JsonValue::Bool(p.restores())),
                     ]));
                     self.held.insert(p.ticket(), Held::Program(p));
                 }
                 Output::Restart(r) => {
-                    out.push(J::Obj(vec![
+                    out.push(JsonValue::obj(vec![
                         ("k", s("restart")),
-                        ("ticket", J::Int(r.ticket())),
-                        ("replica", J::Int(r.replica())),
-                        ("epoch", J::Int(r.epoch())),
+                        ("ticket", JsonValue::uint(r.ticket())),
+                        ("replica", JsonValue::uint(r.replica())),
+                        ("epoch", JsonValue::uint(r.epoch())),
                     ]));
                     self.held.insert(r.ticket(), Held::Restart(r));
                 }
-                Output::Retained { kept, .. } => out.push(J::Obj(vec![("k", s("retained")), ("kept", J::Bool(kept))])),
+                Output::Retained { kept, .. } => out.push(JsonValue::obj(vec![("k", s("retained")), ("kept", JsonValue::Bool(kept))])),
                 _ => {}
             }
         }
@@ -666,7 +588,7 @@ impl Backend {
 
     /// The end the behaviour states (`done`: ticket, effect, outcome), made by consuming the
     /// effect it ends.
-    fn end(&mut self, v: &JVal, now: u64, ctx: &str) -> Input {
+    fn end(&mut self, v: &JsonValue, now: u64, ctx: &str) -> Input {
         let ticket = v.get("ticket").as_u64();
         let effect = v.get("effect");
         let outcome = v.get("outcome");
@@ -706,7 +628,7 @@ impl Backend {
                     .get("beside")
                     .as_arr()
                     .iter()
-                    .map(JVal::as_u64)
+                    .map(JsonValue::as_u64)
                     .collect();
                 if beside.is_empty() {
                     r.failed(reason(), now)
@@ -731,7 +653,7 @@ impl Backend {
 // The model's inputs as the machine's
 // -------------------------------------------------------------------------------------------
 
-fn parse_scope(v: &JVal) -> Scope {
+fn parse_scope(v: &JsonValue) -> Scope {
     let (group, rank) = v.as_str().rsplit_once('/').expect("scope group/rank");
     Scope {
         group: group.to_owned(),
@@ -739,7 +661,7 @@ fn parse_scope(v: &JVal) -> Scope {
     }
 }
 
-fn parse_node(v: &JVal) -> Node {
+fn parse_node(v: &JsonValue) -> Node {
     let scopes: Vec<Scope> = v.get("scopes").as_arr().iter().map(parse_scope).collect();
     let rank = scopes.first().map_or(0, |x| x.rank);
     Node::new(
@@ -753,7 +675,7 @@ fn parse_node(v: &JVal) -> Node {
     )
 }
 
-fn parse_launch(v: &JVal) -> TargetLaunch {
+fn parse_launch(v: &JsonValue) -> TargetLaunch {
     let scopes: Vec<Scope> = v.get("scopes").as_arr().iter().map(parse_scope).collect();
     TargetLaunch {
         host: v.get("host").as_str().to_owned(),
@@ -766,7 +688,7 @@ fn parse_launch(v: &JVal) -> TargetLaunch {
     }
 }
 
-fn apply_spec(v: &JVal) -> UpdateSpec {
+fn apply_spec(v: &JsonValue) -> UpdateSpec {
     let tmods = v.get("tmods").as_str().to_owned();
     let form = match v.get("form").as_str() {
         "generation" => UpdateForm::Generation,
@@ -817,11 +739,11 @@ fn apply_spec(v: &JVal) -> UpdateSpec {
 }
 
 /// The update a report names (`n`); 0, an untagged report, when the behaviour states none.
-fn tag(r: &JVal) -> u64 {
-    r.try_get("n").map_or(0, JVal::as_u64)
+fn tag(r: &JsonValue) -> u64 {
+    r.try_get("n").map_or(0, JsonValue::as_u64)
 }
 
-fn parse_event(v: &JVal) -> EngineEvent {
+fn parse_event(v: &JsonValue) -> EngineEvent {
     let host = v.get("host").as_str().to_owned();
     let launch = v.get("launch").as_u64();
     match v.get("k").as_str() {
@@ -891,7 +813,7 @@ fn parse_event(v: &JVal) -> EngineEvent {
 }
 
 /// The machine's input for the model's input `v` (a `done` made by consuming its effect).
-fn input_of(v: &JVal, backend: &mut Backend, number: u64, now: u64, ctx: &str) -> Input {
+fn input_of(v: &JsonValue, backend: &mut Backend, number: u64, now: u64, ctx: &str) -> Input {
     match v.get("k").as_str() {
         "apply" => Input::Apply {
             spec: apply_spec(v),
@@ -925,8 +847,8 @@ fn input_of(v: &JVal, backend: &mut Backend, number: u64, now: u64, ctx: &str) -
                 .iter()
                 .map(|l| ("engine".to_owned(), l.as_u64()))
                 .collect(),
-            ended: v.get("reaped").as_arr().iter().map(JVal::as_u64).collect(),
-            epochs: v.get("epochs").as_arr().iter().map(JVal::as_u64).collect(),
+            ended: v.get("reaped").as_arr().iter().map(JsonValue::as_u64).collect(),
+            epochs: v.get("epochs").as_arr().iter().map(JsonValue::as_u64).collect(),
             hosts: v.get("hosts").as_arr().iter().map(|h| h.as_str().to_owned()).collect(),
         },
         "promote" => Input::PromoteStandby {
@@ -940,13 +862,36 @@ fn input_of(v: &JVal, backend: &mut Backend, number: u64, now: u64, ctx: &str) -
     }
 }
 
-/// Replays each behaviour of `root` (`{"traces": [{"recs", "steps"}]}`), writing its
-/// transitions to `export`.
-fn run_convergence(root: &JVal, export: &Path) {
-    let mut file = fs::File::create(export).expect("the transitions' file");
-    let config = root.get("config").as_str();
-    let mut inputs = 0usize;
-    for (ti, trace) in root.get("traces").as_arr().iter().enumerate() {
+struct ConvergenceTraceState {
+    updater: Updater,
+    backend: Backend,
+    now: u64,
+}
+
+struct ConvergenceReplay {
+    file: fs::File,
+    inputs: usize,
+}
+
+impl TraceReplay for ConvergenceReplay {
+    type State = ConvergenceTraceState;
+
+    fn trace_steps<'a>(&self, trace: &'a JsonValue) -> &'a [JsonValue] {
+        trace.get("steps").as_arr()
+    }
+
+    fn has_init_step(&self) -> bool {
+        false
+    }
+
+    fn begin_trace(
+        &mut self,
+        _root: &JsonValue,
+        trace: &JsonValue,
+        _steps: &[JsonValue],
+        _trace_index: usize,
+        _init_ctx: &str,
+    ) -> Self::State {
         let mut u = Updater::new();
         let records: Vec<(u64, EpochRecord)> = trace
             .get("recs")
@@ -975,92 +920,68 @@ fn run_convergence(root: &JVal, export: &Path) {
             unavailable: Vec::new(),
         });
         while u.next().is_some() {}
-        let mut backend = Backend::default();
-        let mut now = 1_000u64;
-        for (si, step) in trace.get("steps").as_arr().iter().enumerate() {
-            let ctx = format!("{config} trace#{ti} step#{si}");
-            now += 1_000;
-            match step.get("kind").as_str() {
-                // An engine took the command at the head of its queue.
-                "receive" => {
-                    let launch = step.get("launch").as_u64();
-                    backend.commands.get_mut(&launch).and_then(VecDeque::pop_front);
-                }
-                // The command at the head of an engine's queue did not reach it.
-                "undeliver" => {
-                    let launch = step.get("launch").as_u64();
-                    let c = backend
-                        .commands
-                        .get_mut(&launch)
-                        .and_then(VecDeque::pop_front)
-                        .unwrap_or_else(|| panic!("{ctx}: no command queued at launch {launch}"));
-                    backend.undelivered.entry(launch).or_default().push_back(c);
-                }
-                "input" => {
-                    let v = step.get("input");
-                    let pre = daemon(&u);
-                    let number = u.in_flight().map_or(0, |(n, _)| n);
-                    let input = input_of(v, &mut backend, number, now, &ctx);
-                    u.take(input);
-                    let out = backend.collect(&mut u);
-                    u.check().unwrap_or_else(|e| panic!("{ctx}: Updater::check: {e}"));
-                    let post = daemon(&u);
-                    writeln!(
-                        file,
-                        "{{\"trace\":{ti},\"step\":{},\"pre\":{},\"input\":{},\"out\":{},\"post\":{}}}",
-                        step.get("index").as_u64(),
-                        pre.text(),
-                        jval_text(v),
-                        J::Arr(out).text(),
-                        post.text()
-                    )
-                    .expect("a transition is written");
-                    inputs += 1;
-                }
-                other => panic!("{ctx}: unknown step {other:?}"),
-            }
+        ConvergenceTraceState {
+            updater: u,
+            backend: Backend::default(),
+            now: 1_000,
         }
     }
-    eprintln!("{config}: {inputs} inputs replayed");
-}
 
-/// `v` written back as JSON.
-fn jval_text(v: &JVal) -> String {
-    match v {
-        JVal::Null => "null".to_owned(),
-        JVal::Bool(b) => b.to_string(),
-        JVal::Int(n) => n.to_string(),
-        JVal::Str(x) => J::Str(x.clone()).text(),
-        JVal::Arr(items) => format!("[{}]", items.iter().map(jval_text).collect::<Vec<_>>().join(",")),
-        JVal::Obj(fields) => format!(
-            "{{{}}}",
-            fields
-                .iter()
-                .map(|(k, x)| format!("{}:{}", J::Str(k.clone()).text(), jval_text(x)))
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
+    fn step(&mut self, state: &mut Self::State, step: &TraceStep<'_>) -> StepAction {
+        let ctx = format!("{} trace#{} step#{}", step.config, step.trace_index, step.step_index);
+        state.now += 1_000;
+        let u = &mut state.updater;
+        let backend = &mut state.backend;
+        match step.action {
+            // An engine took the command at the head of its queue.
+            "receive" => {
+                let launch = step.step.get("launch").as_u64();
+                backend.commands.get_mut(&launch).and_then(VecDeque::pop_front);
+            }
+            // The command at the head of an engine's queue did not reach it.
+            "undeliver" => {
+                let launch = step.step.get("launch").as_u64();
+                let c = backend
+                    .commands
+                    .get_mut(&launch)
+                    .and_then(VecDeque::pop_front)
+                    .unwrap_or_else(|| panic!("{ctx}: no command queued at launch {launch}"));
+                backend.undelivered.entry(launch).or_default().push_back(c);
+            }
+            "input" => {
+                let v = step.step.get("input");
+                let pre = daemon(u);
+                let number = u.in_flight().map_or(0, |(n, _)| n);
+                let input = input_of(v, backend, number, state.now, &ctx);
+                u.take(input);
+                let out = backend.collect(u);
+                u.check().unwrap_or_else(|e| panic!("{ctx}: Updater::check: {e}"));
+                let post = daemon(u);
+                writeln!(
+                    self.file,
+                    "{{\"trace\":{},\"step\":{},\"pre\":{},\"input\":{},\"out\":{},\"post\":{}}}",
+                    step.trace_index,
+                    step.step.get("index").as_u64(),
+                    pre.to_json(),
+                    v.to_json(),
+                    JsonValue::Arr(out).to_json(),
+                    post.to_json(),
+                )
+                .expect("a transition is written");
+                self.inputs += 1;
+            }
+            other => panic!("{ctx}: unknown step {other:?}"),
+        }
+        StepAction::Continue
     }
 }
 
-/// A TLA+ function keyed by numbers, as `tlc_sim.py` parses it.
-fn tla_int_fn(v: &JVal) -> Vec<(u64, &JVal)> {
-    if let Some(arr) = v.try_get("$fn") {
-        arr.as_arr()
-            .iter()
-            .map(|pair| {
-                let p = pair.as_arr();
-                let k = match &p[0] {
-                    JVal::Int(n) => *n as u64,
-                    JVal::Str(x) => x.parse().expect("an int key"),
-                    other => panic!("unexpected key {other:?}"),
-                };
-                (k, &p[1])
-            })
-            .collect()
-    } else if let JVal::Arr(items) = v {
-        items.iter().enumerate().map(|(i, x)| ((i + 1) as u64, x)).collect()
-    } else {
-        panic!("expected a TLA+ function, got {v:?}")
-    }
+/// Replays each behaviour of `root` (`{"traces": [{"recs", "steps"}]}`), writing its
+/// transitions to `export`.
+fn run_convergence(root: &JsonValue, export: &Path) {
+    let file = fs::File::create(export).expect("the transitions' file");
+    let mut driver = ReplayDriver::new(ConvergenceReplay { file, inputs: 0 });
+    let report = driver.run(root);
+    let inputs = driver.into_inner().inputs;
+    eprintln!("{}: {inputs} inputs replayed", report.config);
 }

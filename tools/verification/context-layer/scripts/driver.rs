@@ -5,6 +5,7 @@ use hlse_core::contexts::{
 };
 use hlse_core::key::{Digest, Key, page_key};
 use hlse_core::machine::{Machine, drain};
+use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
 
 // ---------------------------------------------------------------------------
 // The TLA state in the driver's numbering (requests, groups, contexts and
@@ -64,7 +65,7 @@ impl TState {
     }
 }
 
-fn parse_tokens(v: &JVal) -> Vec<Token> {
+fn parse_tokens(v: &JsonValue) -> Vec<Token> {
     v.as_arr().iter().map(|x| x.as_usize() as Token).collect()
 }
 
@@ -78,7 +79,7 @@ fn parse_form(s: &str) -> KeyForm {
     }
 }
 
-fn parse_key(v: &JVal) -> TKey {
+fn parse_key(v: &JsonValue) -> TKey {
     let a = v.as_arr();
     assert_eq!(a.len(), 5, "key {v:?}");
     TKey {
@@ -90,7 +91,7 @@ fn parse_key(v: &JVal) -> TKey {
     }
 }
 
-fn parse_cell(v: &JVal) -> TCell {
+fn parse_cell(v: &JsonValue) -> TCell {
     match v.as_arr().len() {
         0 => TCell::None,
         1 => {
@@ -111,7 +112,7 @@ fn parse_phase(s: &str) -> RequestState {
     }
 }
 
-fn parse_state(v: &JVal) -> TState {
+fn parse_state(v: &JsonValue) -> TState {
     TState {
         phase: v.get("phase").as_arr().iter().map(|p| parse_phase(p.as_str())).collect(),
         rec: v.get("rec").as_arr().iter().map(parse_tokens).collect(),
@@ -300,7 +301,7 @@ struct Driver {
 }
 
 impl Driver {
-    fn new(meta: &JVal, decls: &[ContextDecl]) -> Self {
+    fn new(meta: &JsonValue, decls: &[ContextDecl]) -> Self {
         let b = meta.get("b").as_usize();
         let max_len = meta.get("max_len").as_usize();
         let groups = meta.get("groups").as_arr().len();
@@ -693,7 +694,7 @@ impl Driver {
     }
 
     /// Replays one TLA step from `pre` to `post`.
-    fn step(&mut self, act: &str, v: &JVal, pre: &TState, post: &TState, ctx: &str) {
+    fn step(&mut self, act: &str, v: &JsonValue, pre: &TState, post: &TState, ctx: &str) {
         let r = v.try_get("r").map(|x| x.as_usize());
         let s = r.map(|r| self.slot[r]);
         match act {
@@ -1007,13 +1008,68 @@ impl Driver {
     }
 }
 
+struct ContextsTraceState {
+    driver: Driver,
+    pre: TState,
+}
+
+struct ContextsReplay<'a> {
+    meta: &'a JsonValue,
+    decls: Vec<ContextDecl>,
+    cover: BTreeMap<&'static str, usize>,
+}
+
+impl TraceReplay for ContextsReplay<'_> {
+    type State = ContextsTraceState;
+
+    fn begin_trace(
+        &mut self,
+        _root: &JsonValue,
+        _trace: &JsonValue,
+        steps: &[JsonValue],
+        _trace_index: usize,
+        init_ctx: &str,
+    ) -> Self::State {
+        let mut d = Driver::new(self.meta, &self.decls);
+        // TLA requests start waiting: they arrive in Rust first, in slots `0 ..`.
+        let init = parse_state(steps[0].get("s"));
+        for r in 0..init.phase.len() {
+            assert_eq!(init.rec[r], d.prompts[r], "{init_ctx}: prompt of r{r}");
+            assert_eq!(init.grp[r], d.homes[r], "{init_ctx}: home of r{r}");
+            let (home, prompt, salt) = (d.homes[r], d.prompts[r].clone(), d.salts[r].clone());
+            let skip_reading_prefix_cache = d.skips[r];
+            let no_write = d.no_writes[r];
+            d.expect(
+                Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache, no_write, chain: None },
+                vec![Output::Added { request: r }],
+                init_ctx,
+            );
+        }
+        d.compare(&init, init_ctx);
+        ContextsTraceState { driver: d, pre: init }
+    }
+
+    fn step(&mut self, state: &mut Self::State, step: &TraceStep<'_>) -> StepAction {
+        let post = parse_state(step.step.get("s"));
+        let ctx = step.context();
+        state.driver.step(step.action, step.step, &state.pre, &post, &ctx);
+        state.driver.compare(&post, &ctx);
+        state.pre = post;
+        StepAction::Continue
+    }
+
+    fn finish_trace(&mut self, state: Self::State, _trace_index: usize) {
+        for (what, n) in &state.driver.cover {
+            *self.cover.entry(what).or_default() += n;
+        }
+    }
+}
+
 fn main() {
     let path = std::env::args().nth(1).expect("JSON path");
     let raw = std::fs::read_to_string(&path).expect("read JSON");
-    let root = JParser::new(&raw).parse();
-    let cfg = root.get("config").as_str().to_owned();
+    let root = JsonValue::parse(&raw).expect("parse JSON");
     let meta = root.get("meta");
-    let traces = root.get("traces").as_arr();
 
     let decls: Vec<ContextDecl> = meta
         .get("contexts")
@@ -1031,53 +1087,22 @@ fn main() {
         })
         .collect();
 
-    let mut steps_total = 0usize;
-    let mut actions: BTreeMap<String, usize> = BTreeMap::new();
-    let mut cover: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for (ti, tr) in traces.iter().enumerate() {
-        let steps = tr.as_arr();
-        let mut d = Driver::new(meta, &decls);
+    let mut driver = ReplayDriver::new(ContextsReplay {
+        meta,
+        decls,
+        cover: BTreeMap::new(),
+    });
+    let report = driver.run(&root);
+    let cover = driver.into_inner().cover;
 
-        // TLA requests start waiting: they arrive in Rust first, in slots `0 ..`.
-        let init = parse_state(steps[0].get("s"));
-        let ctx0 = format!("{cfg} trace#{ti} Init");
-        for r in 0..init.phase.len() {
-            assert_eq!(init.rec[r], d.prompts[r], "{ctx0}: prompt of r{r}");
-            assert_eq!(init.grp[r], d.homes[r], "{ctx0}: home of r{r}");
-            let (home, prompt, salt) = (d.homes[r], d.prompts[r].clone(), d.salts[r].clone());
-            let skip_reading_prefix_cache = d.skips[r];
-            let no_write = d.no_writes[r];
-            d.expect(
-                Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache, no_write, chain: None },
-                vec![Output::Added { request: r }],
-                &ctx0,
-            );
-        }
-        d.compare(&init, &ctx0);
-
-        let mut pre = init;
-        for (si, v) in steps.iter().enumerate().skip(1) {
-            let act = v.get("act").as_str();
-            let post = parse_state(v.get("s"));
-            let ctx = format!("{cfg} trace#{ti} step#{si} {act}");
-            d.step(act, v, &pre, &post, &ctx);
-            d.compare(&post, &ctx);
-            *actions.entry(act.to_owned()).or_default() += 1;
-            steps_total += 1;
-            pre = post;
-        }
-        for (what, n) in &d.cover {
-            *cover.entry(what).or_default() += n;
-        }
-    }
-
-    let shown: Vec<String> = actions.iter().map(|(a, n)| format!("{a}:{n}")).collect();
+    let shown: Vec<String> = report.actions.iter().map(|(a, n)| format!("{a}:{n}")).collect();
     let reached: Vec<String> = cover.iter().map(|(a, n)| format!("{a}:{n}")).collect();
     println!(
-        "ok    tlc->rust context-layer {cfg}: {} traces, {} steps, {} actions ({}), 0 mismatches; reached {}",
-        traces.len(),
-        steps_total,
-        actions.len(),
+        "ok    tlc->rust context-layer {}: {} traces, {} steps, {} actions ({}), 0 mismatches; reached {}",
+        report.config,
+        report.traces,
+        report.steps,
+        report.actions.len(),
         shown.join(" "),
         reached.join(" "),
     );

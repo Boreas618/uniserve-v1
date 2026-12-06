@@ -3,16 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use hlse_core::machine::Machine;
+use hlse_core::replay::violate as fail;
 use hlse_core::updater::{
     EngineCommand, EngineEvent, EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure,
     FailureKind, Input, Node, Output, Scope, Stage, TargetLaunch, UpdateForm,
     UpdateSpec, Updater,
 };
-
-fn fail(prop: &str, msg: &str) -> ! {
-    println!("VIOLATED:{prop}: {msg}");
-    std::process::exit(1);
-}
 
 /// What the updater gave, as the environment sees it: the fields of an effect the nodes carried
 /// out, or any other output as given.

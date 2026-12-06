@@ -1,7 +1,7 @@
 // The revisions of `MC_Revisions` replayed on a state directory on disk that follows the rules of
 // `backends/daemon/src/package/revision.rs` and `backends/daemon/src/node/serve.rs`: each step's
 // `cur`, `revs`, `ended`, `serves` and `leader` are checked against the behaviour's state, and the
-// C1 invariants on it. `tlc_drive.py` appends it after `replay.rs`, whose `tla_int_fn` it uses.
+// C1 invariants on it. `tlc_drive.py` appends it after `replay.rs`.
 
 use std::collections::BTreeSet;
 
@@ -135,181 +135,205 @@ impl FsRevisions {
     }
 }
 
-fn run_revisions_replay(root: &JVal, tmp_dir: &Path) {
-    let cfg_name = root.get("config").as_str();
-    let traces = root.get("traces").as_arr();
-    let mut total_steps = 0usize;
-    let mut actions_seen: BTreeSet<String> = BTreeSet::new();
+struct RevisionsTraceState {
+    revs: FsRevisions,
+    ended: Vec<(u64, String)>,
+    serves: u64,
+    leader: bool,
+    // The update in flight: its revision and phase (`d.active`, `d.u` of the model).
+    flight: Option<(u64, String)>,
+}
 
-    for (ti, tr) in traces.iter().enumerate() {
-        let steps = tr.as_arr();
-        let state_dir = tmp_dir.join(format!("revs-trace-{ti}"));
+struct RevisionsReplay<'a> {
+    tmp_dir: &'a Path,
+}
+
+impl TraceReplay for RevisionsReplay<'_> {
+    type State = RevisionsTraceState;
+
+    fn begin_trace(
+        &mut self,
+        _root: &JsonValue,
+        _trace: &JsonValue,
+        _steps: &[JsonValue],
+        trace_index: usize,
+        _init_ctx: &str,
+    ) -> Self::State {
+        let state_dir = self.tmp_dir.join(format!("revs-trace-{trace_index}"));
         let _ = fs::remove_dir_all(&state_dir);
-        let revs = FsRevisions::open(state_dir);
-        let mut ended: Vec<(u64, String)> = Vec::new();
-        let mut serves: u64 = 0;
-        let mut leader: bool = true;
-        // The update in flight: its revision and phase (`d.active`, `d.u` of the model).
-        let mut flight: Option<(u64, String)> = None;
-
-        for si in 1..steps.len() {
-            let step = &steps[si];
-            let post_st = step.get("state");
-            let act = step.get("action").as_str();
-            let args = step.get("args").as_arr();
-            let ctx = format!("{cfg_name} trace#{ti} step#{si} {act}");
-            actions_seen.insert(act.to_owned());
-            total_steps += 1;
-
-            match act {
-                "Begin" => {
-                    assert!(leader, "{ctx}: Begin while leader down");
-                    let nums = revs.numbers();
-                    let next = match nums.last() {
-                        Some(&last) => last + 1,
-                        None => revs.current().unwrap_or(0) + 1,
-                    };
-                    revs.begin(next);
-                }
-                "Moves" => {
-                    assert!(leader, "{ctx}: Moves while leader down");
-                    let phase = args[0].as_str().to_owned();
-                    let conv = revs
-                        .numbers()
-                        .into_iter()
-                        .find(|&n| revs.status(n) == RevStatus::Converging)
-                        .expect("converging rev for Moves");
-                    if let Some((n, was)) = &flight {
-                        assert!(*n == conv && was != "committed", "{ctx}: a committed update moved");
-                    }
-                    flight = Some((conv, phase));
-                }
-                "Ends" => {
-                    assert!(leader, "{ctx}: Ends while leader down");
-                    let phase = args[0].as_str().to_owned();
-                    let conv = match flight.take() {
-                        Some((n, was)) => {
-                            assert!(was != "committed" || phase == "committed", "{ctx}: a committed update did not commit");
-                            n
-                        }
-                        None => revs
-                            .numbers()
-                            .into_iter()
-                            .find(|&n| revs.status(n) == RevStatus::Converging)
-                            .expect("converging rev for Ends"),
-                    };
-                    ended.push((conv, phase));
-                }
-                "Converge" => {
-                    assert!(leader, "{ctx}: Converge while leader down");
-                    let conv = revs
-                        .numbers()
-                        .into_iter()
-                        .find(|&n| revs.status(n) == RevStatus::Converging)
-                        .expect("converging rev for Converge");
-                    let failed = ended
-                        .iter()
-                        .any(|(n, ph)| *n == conv && (ph == "rolled_back" || ph == "abandoned"));
-                    assert!(!failed, "{ctx}: UncheckedConverge guard breached");
-                    // A revision converges with its update in flight only once it committed.
-                    if let Some((n, phase)) = &flight {
-                        assert!(*n != conv || phase == "committed", "{ctx}: ConvergeInFlight guard breached");
-                    }
-                    revs.converged(conv, 64);
-                    serves = conv;
-                }
-                "End" => {
-                    assert!(leader, "{ctx}: End while leader down");
-                    let conv = revs
-                        .numbers()
-                        .into_iter()
-                        .find(|&n| revs.status(n) == RevStatus::Converging)
-                        .expect("converging rev for End");
-                    revs.ended(conv, RevStatus::RolledBack);
-                }
-                "Discard" => {
-                    let n = args[0].as_u64();
-                    revs.discard(n);
-                }
-                "Recover" => {
-                    // An update no revision names ends among the revisions' updates.
-                    assert!(leader, "{ctx}: Recover while leader down");
-                    ended.push((0, "committed".to_owned()));
-                }
-                "Crash" => {
-                    assert!(leader);
-                    leader = false;
-                }
-                "Restart" => {
-                    // The update in flight went with the leader.
-                    flight = None;
-                    assert!(!leader);
-                    leader = true;
-                    revs.abandon();
-                    serves = match revs.current() {
-                        None => 0,
-                        Some(cur) => {
-                            assert!(revs.numbers().contains(&cur), "{ctx}: current missing on Restart");
-                            cur
-                        }
-                    };
-                }
-                other => panic!("{ctx}: unhandled Revisions action {other:?}"),
-            }
-
-            // Assert full post-state agreement with TLC + C1 invariants.
-            let td = post_st.get("d");
-            let cur = revs.current().unwrap_or(0);
-            assert_eq!(cur, td.get("cur").as_u64(), "{ctx}: cur mismatch");
-            assert_eq!(serves, post_st.get("serves").as_u64(), "{ctx}: serves mismatch");
-            assert_eq!(leader, post_st.get("leader").as_bool(), "{ctx}: leader mismatch");
-            assert_eq!(flight.is_some(), td.get("active").as_bool(), "{ctx}: update in flight mismatch");
-
-            let mut rust_revs: BTreeMap<u64, String> = BTreeMap::new();
-            for n in revs.numbers() {
-                rust_revs.insert(n, revs.status(n).as_str().to_owned());
-            }
-            let mut tla_revs: BTreeMap<u64, String> = BTreeMap::new();
-            for (k, v) in tla_int_fn(td.get("revs")) {
-                tla_revs.insert(k, v.get("result").as_str().to_owned());
-            }
-            assert_eq!(rust_revs, tla_revs, "{ctx}: revs mismatch");
-
-            let tla_ended: Vec<(u64, String)> = td
-                .get("ended")
-                .as_arr()
-                .iter()
-                .map(|p| {
-                    let a = p.as_arr();
-                    (a[0].as_u64(), a[1].as_str().to_owned())
-                })
-                .collect();
-            assert_eq!(ended, tla_ended, "{ctx}: ended mismatch");
-
-            // C1 invariants
-            if cur != 0 {
-                assert_eq!(
-                    rust_revs.get(&cur).map(String::as_str),
-                    Some("converged"),
-                    "{ctx}: CurrentConverged violated"
-                );
-                assert!(
-                    !ended
-                        .iter()
-                        .any(|(n, ph)| *n == cur && (ph == "rolled_back" || ph == "abandoned")),
-                    "{ctx}: CurrentCommitted violated"
-                );
-            }
-            if leader {
-                assert_eq!(serves, cur, "{ctx}: ServesCurrent violated");
-            }
+        RevisionsTraceState {
+            revs: FsRevisions::open(state_dir),
+            ended: Vec::new(),
+            serves: 0,
+            leader: true,
+            flight: None,
         }
     }
 
+    fn step(&mut self, state: &mut Self::State, step: &TraceStep<'_>) -> StepAction {
+        let post_st = step.post_state();
+        let act = step.action;
+        let args = step.args();
+        let ctx = step.context();
+        let revs = &state.revs;
+        let ended = &mut state.ended;
+        let serves = &mut state.serves;
+        let leader = &mut state.leader;
+        let flight = &mut state.flight;
+
+        match act {
+            "Begin" => {
+                assert!(*leader, "{ctx}: Begin while leader down");
+                let nums = revs.numbers();
+                let next = match nums.last() {
+                    Some(&last) => last + 1,
+                    None => revs.current().unwrap_or(0) + 1,
+                };
+                revs.begin(next);
+            }
+            "Moves" => {
+                assert!(*leader, "{ctx}: Moves while leader down");
+                let phase = args[0].as_str().to_owned();
+                let conv = revs
+                    .numbers()
+                    .into_iter()
+                    .find(|&n| revs.status(n) == RevStatus::Converging)
+                    .expect("converging rev for Moves");
+                if let Some((n, was)) = &*flight {
+                    assert!(*n == conv && was != "committed", "{ctx}: a committed update moved");
+                }
+                *flight = Some((conv, phase));
+            }
+            "Ends" => {
+                assert!(*leader, "{ctx}: Ends while leader down");
+                let phase = args[0].as_str().to_owned();
+                let conv = match flight.take() {
+                    Some((n, was)) => {
+                        assert!(was != "committed" || phase == "committed", "{ctx}: a committed update did not commit");
+                        n
+                    }
+                    None => revs
+                        .numbers()
+                        .into_iter()
+                        .find(|&n| revs.status(n) == RevStatus::Converging)
+                        .expect("converging rev for Ends"),
+                };
+                ended.push((conv, phase));
+            }
+            "Converge" => {
+                assert!(*leader, "{ctx}: Converge while leader down");
+                let conv = revs
+                    .numbers()
+                    .into_iter()
+                    .find(|&n| revs.status(n) == RevStatus::Converging)
+                    .expect("converging rev for Converge");
+                let failed = ended
+                    .iter()
+                    .any(|(n, ph)| *n == conv && (ph == "rolled_back" || ph == "abandoned"));
+                assert!(!failed, "{ctx}: UncheckedConverge guard breached");
+                // A revision converges with its update in flight only once it committed.
+                if let Some((n, phase)) = &*flight {
+                    assert!(*n != conv || phase == "committed", "{ctx}: ConvergeInFlight guard breached");
+                }
+                revs.converged(conv, 64);
+                *serves = conv;
+            }
+            "End" => {
+                assert!(*leader, "{ctx}: End while leader down");
+                let conv = revs
+                    .numbers()
+                    .into_iter()
+                    .find(|&n| revs.status(n) == RevStatus::Converging)
+                    .expect("converging rev for End");
+                revs.ended(conv, RevStatus::RolledBack);
+            }
+            "Discard" => {
+                let n = args[0].as_u64();
+                revs.discard(n);
+            }
+            "Recover" => {
+                // An update no revision names ends among the revisions' updates.
+                assert!(*leader, "{ctx}: Recover while leader down");
+                ended.push((0, "committed".to_owned()));
+            }
+            "Crash" => {
+                assert!(*leader);
+                *leader = false;
+            }
+            "Restart" => {
+                // The update in flight went with the leader.
+                *flight = None;
+                assert!(!*leader);
+                *leader = true;
+                revs.abandon();
+                *serves = match revs.current() {
+                    None => 0,
+                    Some(cur) => {
+                        assert!(revs.numbers().contains(&cur), "{ctx}: current missing on Restart");
+                        cur
+                    }
+                };
+            }
+            other => panic!("{ctx}: unhandled Revisions action {other:?}"),
+        }
+
+        // Assert full post-state agreement with TLC + C1 invariants.
+        let td = post_st.get("d");
+        let cur = revs.current().unwrap_or(0);
+        assert_eq!(cur, td.get("cur").as_u64(), "{ctx}: cur mismatch");
+        assert_eq!(*serves, post_st.get("serves").as_u64(), "{ctx}: serves mismatch");
+        assert_eq!(*leader, post_st.get("leader").as_bool(), "{ctx}: leader mismatch");
+        assert_eq!(flight.is_some(), td.get("active").as_bool(), "{ctx}: update in flight mismatch");
+
+        let mut rust_revs: BTreeMap<u64, String> = BTreeMap::new();
+        for n in revs.numbers() {
+            rust_revs.insert(n, revs.status(n).as_str().to_owned());
+        }
+        let mut tla_revs: BTreeMap<u64, String> = BTreeMap::new();
+        for (k, v) in td.get("revs").as_tla_int_fn() {
+            tla_revs.insert(k, v.get("result").as_str().to_owned());
+        }
+        assert_eq!(rust_revs, tla_revs, "{ctx}: revs mismatch");
+
+        let tla_ended: Vec<(u64, String)> = td
+            .get("ended")
+            .as_arr()
+            .iter()
+            .map(|p| {
+                let a = p.as_arr();
+                (a[0].as_u64(), a[1].as_str().to_owned())
+            })
+            .collect();
+        assert_eq!(*ended, tla_ended, "{ctx}: ended mismatch");
+
+        // C1 invariants
+        if cur != 0 {
+            assert_eq!(
+                rust_revs.get(&cur).map(String::as_str),
+                Some("converged"),
+                "{ctx}: CurrentConverged violated"
+            );
+            assert!(
+                !ended
+                    .iter()
+                    .any(|(n, ph)| *n == cur && (ph == "rolled_back" || ph == "abandoned")),
+                "{ctx}: CurrentCommitted violated"
+            );
+        }
+        if *leader {
+            assert_eq!(*serves, cur, "{ctx}: ServesCurrent violated");
+        }
+        StepAction::Continue
+    }
+}
+
+fn run_revisions_replay(root: &JsonValue, tmp_dir: &Path) {
+    let report = ReplayDriver::new(RevisionsReplay { tmp_dir }).run(root);
     println!(
-        "ok    tlc->rust convergence {cfg_name}: {} traces, {} steps, actions=({}), 0 mismatches",
-        traces.len(),
-        total_steps,
-        actions_seen.into_iter().collect::<Vec<_>>().join(",")
+        "ok    tlc->rust convergence {}: {} traces, {} steps, actions=({}), 0 mismatches",
+        report.config,
+        report.traces,
+        report.steps,
+        report.action_names(),
     );
 }

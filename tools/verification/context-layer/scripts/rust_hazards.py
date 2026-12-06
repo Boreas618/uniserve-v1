@@ -663,11 +663,16 @@ def build(
     `None`, or an error message as the second element on failure.
     """
     src = tmp / "src"
-    shared_hazards.copy_core_subset(CORE_ROOTS, src)
+    if harness:
+        shared_hazards.copy_core_subset(CORE_ROOTS, src, HARNESS_RS)
+    else:
+        shared_hazards.copy_core_subset(CORE_ROOTS, src)
     shared_hazards.apply_mutations(src, mutations)
 
     lib = tmp / "libhlse_core.rlib"
-    res = shared_hazards.compile_core_rlib(src, lib, deps_tuple)
+    res = shared_hazards.compile_core_rlib(
+        src, lib, deps_tuple, verification=harness
+    )
     if res.returncode != 0:
         return src / "lib.rs", f"crate compile failed:\n{res.stderr[-1500:]}"
     if not harness:

@@ -9,11 +9,7 @@ use hlse_core::device_storage::{
 };
 use hlse_core::key::Key;
 use hlse_core::machine::{Machine, drain};
-
-fn violated(prop: &str, msg: String) -> ! {
-    println!("VIOLATED:{prop}: {msg}");
-    exit(1);
-}
+use hlse_core::replay::violate as violated;
 
 /// A scenario's own premise failed: the run shows nothing about a property.
 fn premise(ok: bool, msg: &str) {

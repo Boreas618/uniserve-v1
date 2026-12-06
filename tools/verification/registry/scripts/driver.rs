@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use hlse_core::fault::Fault;
 use hlse_core::handles::{Access, Extent, Handle, Handles};
 use hlse_core::ledger::Term;
 use hlse_core::registry::{Binding, Registry};
+use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
 
 const REG_IFACE: &str = "Op";
 
@@ -27,12 +28,12 @@ fn parse_term(s: &str) -> Term {
 }
 
 /// A TLA+ extent `<<offset, length>>`.
-fn parse_extent(v: &JVal) -> Extent {
+fn parse_extent(v: &JsonValue) -> Extent {
     let pair = v.as_arr();
     Extent { offset: pair[0].as_u64(), length: pair[1].as_u64() }
 }
 
-fn build_reg_from_tla_table(tbl: &JVal) -> Registry<String> {
+fn build_reg_from_tla_table(tbl: &JsonValue) -> Registry<String> {
     let mut r = Registry::new();
     for (p_v, seq_v) in tbl.as_tla_fn() {
         let p = p_v.as_str();
@@ -43,7 +44,7 @@ fn build_reg_from_tla_table(tbl: &JVal) -> Registry<String> {
     r
 }
 
-fn assert_registry_matches_tla(reg: &Registry<String>, tla_tbl: &JVal, step_ctx: &str) {
+fn assert_registry_matches_tla(reg: &Registry<String>, tla_tbl: &JsonValue, step_ctx: &str) {
     // Collect all TLA paths and stacks, compute expected best path for each path,
     // and assert Rust `resolve_with_path` matches TLA+ on every path.
     let entries = tla_tbl.as_tla_fn();
@@ -74,7 +75,7 @@ fn assert_registry_matches_tla(reg: &Registry<String>, tla_tbl: &JVal, step_ctx:
 fn assert_handles_match_tla(
     handles: &BTreeMap<String, Handles<String>>,
     bijection: &BTreeMap<(String, String), Handle>,
-    tla_htable: &JVal,
+    tla_htable: &JsonValue,
     step_ctx: &str,
 ) {
     for (inst_v, hmap_v) in tla_htable.as_tla_fn() {
@@ -129,40 +130,53 @@ fn assert_handles_match_tla(
     }
 }
 
-fn main() {
-    let path = std::env::args().nth(1).expect("JSON path");
-    let raw = std::fs::read_to_string(&path).expect("read JSON");
-    let root = JParser::new(&raw).parse();
-    let cfg_name = root.get("config").as_str();
-    let traces = root.get("traces").as_arr();
+struct RegistryTraceState {
+    binding: Binding<Registry<String>>,
+    handles: BTreeMap<String, Handles<String>>,
+    bijection: BTreeMap<(String, String), Handle>,
+    lent_tla: BTreeMap<String, Vec<String>>,
+}
 
-    let mut total_steps = 0usize;
-    let mut actions_seen: BTreeSet<String> = BTreeSet::new();
+struct RegistryReplay;
 
-    for (ti, tr) in traces.iter().enumerate() {
-        let steps = tr.as_arr();
+impl TraceReplay for RegistryReplay {
+    type State = RegistryTraceState;
+
+    fn begin_trace(
+        &mut self,
+        _root: &JsonValue,
+        _trace: &JsonValue,
+        steps: &[JsonValue],
+        _trace_index: usize,
+        _init_ctx: &str,
+    ) -> Self::State {
         let init_st = steps[0].get("state");
         let init_serving = init_st.get("servingReg").as_str();
         let init_reg_tbl = init_st.get("regTable").tla_fn_get(init_serving);
         let mut init_reg = build_reg_from_tla_table(init_reg_tbl);
         init_reg.seal();
-        let mut binding = Binding::new(init_reg);
         let mut handles: BTreeMap<String, Handles<String>> = BTreeMap::new();
         for (inst_v, _) in init_st.get("htable").as_tla_fn() {
             handles.insert(inst_v.as_str().to_owned(), Handles::new());
         }
-        let mut bijection: BTreeMap<(String, String), Handle> = BTreeMap::new();
-        let mut lent_tla: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        RegistryTraceState {
+            binding: Binding::new(init_reg),
+            handles,
+            bijection: BTreeMap::new(),
+            lent_tla: BTreeMap::new(),
+        }
+    }
 
-        for si in 1..steps.len() {
-            let step = &steps[si];
-            let prev_st = steps[si - 1].get("state");
-            let post_st = step.get("state");
-            let act = step.get("action").as_str();
-            let args = step.get("args").as_arr();
-            let ctx = format!("{cfg_name} trace#{ti} step#{si} {act}");
-            actions_seen.insert(act.to_owned());
-            total_steps += 1;
+    fn step(&mut self, state: &mut Self::State, step: &TraceStep<'_>) -> StepAction {
+        let prev_st = step.prev_state();
+        let post_st = step.post_state();
+        let act = step.action;
+        let args = step.args();
+        let ctx = step.context();
+        let binding = &mut state.binding;
+        let handles = &mut state.handles;
+        let bijection = &mut state.bijection;
+        let lent_tla = &mut state.lent_tla;
 
             match act {
                 "BeginStep" | "EndStep" => {}
@@ -363,15 +377,14 @@ fn main() {
                     &ctx,
                 );
             }
-            assert_handles_match_tla(&handles, &bijection, post_st.get("htable"), &ctx);
-        }
+            assert_handles_match_tla(handles, bijection, post_st.get("htable"), &ctx);
+            StepAction::Continue
     }
+}
 
-    println!(
-        "ok    tlc->rust registry {cfg_name}: {} traces, {} steps, {} actions ({}), 0 mismatches",
-        traces.len(),
-        total_steps,
-        actions_seen.len(),
-        actions_seen.into_iter().collect::<Vec<_>>().join(",")
-    );
+fn main() {
+    let path = std::env::args().nth(1).expect("JSON path");
+    let raw = std::fs::read_to_string(&path).expect("read JSON");
+    let report = ReplayDriver::new(RegistryReplay).run_str(&raw).expect("parse JSON");
+    println!("{}", report.summary_line("registry"));
 }

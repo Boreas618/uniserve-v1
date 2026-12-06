@@ -1,11 +1,7 @@
 use std::collections::BTreeMap;
 use hlse_core::machine::{Machine, drain};
+use hlse_core::replay::violate as fail;
 use hlse_core::requests::{Input, Output, RecordState, Requests, Stop, Token};
-
-fn fail(prop: &str, msg: &str) -> ! {
-    println!("VIOLATED:{prop}: {msg}");
-    std::process::exit(1);
-}
 
 /// What Q2 and Q5_EndsOnce compare across one input: each record's tokens and state.
 struct Snapshot {

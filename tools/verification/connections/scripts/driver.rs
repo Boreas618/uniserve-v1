@@ -3,8 +3,11 @@ use hlse_core::connections::{
     AcceptFlight, ConnId, ConnState, Connections, Input, ListenerId, Output, recorded,
 };
 use hlse_core::machine::{Machine, drain};
+use hlse_core::replay::{
+    JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep, numbered_ids,
+};
 
-fn parse_bytes(arr: &[JVal], byte_ids: &BTreeMap<String, u8>) -> Vec<u8> {
+fn parse_bytes(arr: &[JsonValue], byte_ids: &BTreeMap<String, u8>) -> Vec<u8> {
     arr.iter()
         .map(|v| *byte_ids.get(v.as_str()).unwrap_or_else(|| {
             panic!("unknown TLA byte symbol {:?}", v)
@@ -23,7 +26,7 @@ fn parse_cstate(s: &str) -> ConnState {
 
 fn assert_state_matches_tla(
     m: &Connections,
-    st: &JVal,
+    st: &JsonValue,
     listener_ids: &BTreeMap<String, ListenerId>,
     conn_ids: &BTreeMap<String, ConnId>,
     byte_ids: &BTreeMap<String, u8>,
@@ -125,70 +128,64 @@ fn assert_state_matches_tla(
     assert_eq!(m.live_count(), exp_open.len(), "{ctx}: live_count");
 }
 
-fn main() {
-    let path = std::env::args().nth(1).expect("JSON path");
-    let raw = std::fs::read_to_string(&path).expect("read JSON");
-    let root = JParser::new(&raw).parse();
-    let cfg_name = root.get("config").as_str();
-    let traces = root.get("traces").as_arr();
+struct ConnectionsTraceState {
+    listener_ids: BTreeMap<String, ListenerId>,
+    conn_ids: BTreeMap<String, ConnId>,
+    conn_by_id: Vec<(ConnId, String)>,
+    m: Connections,
+    obs_delivered: BTreeMap<ConnId, Vec<u8>>,
+    obs_written: BTreeMap<ConnId, Vec<u8>>,
+    obs_peeked: BTreeMap<ConnId, Vec<u8>>,
+}
 
-    // Collect all byte symbols appearing across all traces for deterministic byte IDs.
-    let mut all_bytes: BTreeSet<String> = BTreeSet::new();
-    for tr in traces {
-        for step in tr.as_arr() {
-            let act = step.get("action").as_str();
-            let args = step.get("args").as_arr();
-            if matches!(act, "SocketRead" | "HandlerRespond") {
-                all_bytes.insert(args[1].as_str().to_owned());
-            }
-            let st = step.get("state");
-            for field in ["rxBuf", "txBuf", "delivered", "written", "peeked"] {
-                for (_, seq_v) in st.get(field).as_tla_fn() {
-                    for b in seq_v.as_arr() {
-                        all_bytes.insert(b.as_str().to_owned());
+struct ConnectionsReplay {
+    byte_ids: BTreeMap<String, u8>,
+}
+
+impl ConnectionsReplay {
+    fn from_root(root: &JsonValue) -> Self {
+        let mut all_bytes: BTreeSet<String> = BTreeSet::new();
+        for tr in root.get("traces").as_arr() {
+            for step in tr.as_arr() {
+                let act = step.get("action").as_str();
+                let args = step.get("args").as_arr();
+                if matches!(act, "SocketRead" | "HandlerRespond") {
+                    all_bytes.insert(args[1].as_str().to_owned());
+                }
+                let st = step.get("state");
+                for field in ["rxBuf", "txBuf", "delivered", "written", "peeked"] {
+                    for (_, seq_v) in st.get(field).as_tla_fn() {
+                        for b in seq_v.as_arr() {
+                            all_bytes.insert(b.as_str().to_owned());
+                        }
                     }
                 }
             }
         }
+        Self {
+            byte_ids: numbered_ids(all_bytes, 1),
+        }
     }
-    let byte_ids: BTreeMap<String, u8> = all_bytes
-        .into_iter()
-        .enumerate()
-        .map(|(i, s)| (s, (i + 1) as u8))
-        .collect();
+}
 
-    let mut total_steps = 0usize;
-    let mut actions_seen: BTreeSet<String> = BTreeSet::new();
+impl TraceReplay for ConnectionsReplay {
+    type State = ConnectionsTraceState;
 
-    for (ti, tr) in traces.iter().enumerate() {
-        let steps = tr.as_arr();
+    fn begin_trace(
+        &mut self,
+        _root: &JsonValue,
+        _trace: &JsonValue,
+        steps: &[JsonValue],
+        _trace_index: usize,
+        init_ctx: &str,
+    ) -> Self::State {
         let init_st = steps[0].get("state");
-
-        let mut listener_syms: Vec<String> = init_st
-            .get("listeners")
-            .as_tla_set()
-            .iter()
-            .map(|v| v.as_str().to_owned())
-            .collect();
-        listener_syms.sort();
-        let listener_ids: BTreeMap<String, ListenerId> = listener_syms
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.clone(), (i + 1) as ListenerId))
-            .collect();
-
-        let mut conn_syms: Vec<String> = init_st
-            .get("cstate")
-            .as_tla_fn()
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        conn_syms.sort();
-        let conn_ids: BTreeMap<String, ConnId> = conn_syms
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.clone(), (i + 1) as ConnId))
-            .collect();
+        let listener_ids: BTreeMap<String, ListenerId> =
+            numbered_ids(init_st.get("listeners").tla_str_set(), 1);
+        let conn_ids: BTreeMap<String, ConnId> = numbered_ids(
+            init_st.get("cstate").as_tla_fn().into_iter().map(|(k, _)| k),
+            1,
+        );
         let conn_by_id: Vec<(ConnId, String)> = conn_ids
             .iter()
             .map(|(s, &id)| (id, s.clone()))
@@ -196,32 +193,49 @@ fn main() {
             .into_iter()
             .collect();
 
-        let mut m = Connections::new(listener_ids.values().copied());
-        let mut obs_delivered: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
-        let mut obs_written: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
-        let mut obs_peeked: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
+        let m = Connections::new(listener_ids.values().copied());
+        let obs_delivered = BTreeMap::new();
+        let obs_written = BTreeMap::new();
+        let obs_peeked = BTreeMap::new();
 
         assert_state_matches_tla(
             &m,
             init_st,
             &listener_ids,
             &conn_ids,
-            &byte_ids,
+            &self.byte_ids,
             &obs_delivered,
             &obs_written,
             &obs_peeked,
-            &format!("{cfg_name} trace#{ti} Init"),
+            init_ctx,
         );
 
-        for si in 1..steps.len() {
-            let step = &steps[si];
-            let prev_st = steps[si - 1].get("state");
-            let post_st = step.get("state");
-            let act = step.get("action").as_str();
-            let args = step.get("args").as_arr();
-            let ctx = format!("{cfg_name} trace#{ti} step#{si} {act}");
-            actions_seen.insert(act.to_owned());
-            total_steps += 1;
+        ConnectionsTraceState {
+            listener_ids,
+            conn_ids,
+            conn_by_id,
+            m,
+            obs_delivered,
+            obs_written,
+            obs_peeked,
+        }
+    }
+
+    fn step(&mut self, state: &mut Self::State, step: &TraceStep<'_>) -> StepAction {
+        let si = step.step_index;
+        let prev_st = step.prev_state();
+        let post_st = step.post_state();
+        let act = step.action;
+        let args = step.args();
+        let ctx = step.context();
+        let byte_ids = &self.byte_ids;
+        let listener_ids = &state.listener_ids;
+        let conn_ids = &state.conn_ids;
+        let conn_by_id = &state.conn_by_id;
+        let m = &mut state.m;
+        let obs_delivered = &mut state.obs_delivered;
+        let obs_written = &mut state.obs_written;
+        let obs_peeked = &mut state.obs_peeked;
 
             let expected_out: Vec<Output> = match act {
                 "Take" => {
@@ -368,7 +382,7 @@ fn main() {
                         m.take(recorded::exec_cancel(exec_count));
                         vec![Output::ExecCancelled { exec_count }]
                     };
-                    for (cid, c_str) in &conn_by_id {
+                    for (cid, c_str) in conn_by_id {
                         let st_name = post_st.get("cstate").tla_fn_get(c_str).as_str();
                         if st_name == "open" {
                             let tx_off = post_st.get("txOff").tla_fn_get(c_str).as_usize();
@@ -396,7 +410,7 @@ fn main() {
                 other => panic!("{ctx}: unhandled Connections action {other:?}"),
             };
 
-            let got_out = drain(&mut m);
+            let got_out = drain(m);
             assert_eq!(got_out, expected_out, "{ctx}: item-for-item Output mismatch");
 
             // The handler of a closed connection or of a lost engine holds no frame.
@@ -435,24 +449,25 @@ fn main() {
             }
 
             assert_state_matches_tla(
-                &m,
+                m,
                 post_st,
-                &listener_ids,
-                &conn_ids,
-                &byte_ids,
-                &obs_delivered,
-                &obs_written,
-                &obs_peeked,
+                listener_ids,
+                conn_ids,
+                byte_ids,
+                obs_delivered,
+                obs_written,
+                obs_peeked,
                 &ctx,
             );
-        }
+            StepAction::Continue
     }
+}
 
-    println!(
-        "ok    tlc->rust connections {cfg_name}: {} traces, {} steps, {} actions ({}), 0 mismatches",
-        traces.len(),
-        total_steps,
-        actions_seen.len(),
-        actions_seen.into_iter().collect::<Vec<_>>().join(",")
-    );
+fn main() {
+    let path = std::env::args().nth(1).expect("JSON path");
+    let raw = std::fs::read_to_string(&path).expect("read JSON");
+    let root = JsonValue::parse(&raw).expect("parse JSON");
+    let replay = ConnectionsReplay::from_root(&root);
+    let report = ReplayDriver::new(replay).run(&root);
+    println!("{}", report.summary_line("connections"));
 }

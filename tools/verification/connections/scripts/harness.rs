@@ -3,11 +3,7 @@ use hlse_core::connections::{
     ConnId, ConnState, ConnectionFault, Connections, Input, ListenerId, Output, recorded,
 };
 use hlse_core::machine::{Machine, drain};
-
-fn fail(prop: &str, msg: &str) -> ! {
-    println!("VIOLATED:{prop}: {msg}");
-    std::process::exit(1);
-}
+use hlse_core::replay::violate as fail;
 
 struct ConnSnap {
     state: ConnState,

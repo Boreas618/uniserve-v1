@@ -316,13 +316,13 @@ def as_inputs(
     return steps
 
 
-SCHEDULER_DRIVER_RS = shared_tlc_drive.RUST_JSON_PARSER + core_rs.COMMON_RS + (HERE / "scheduler_driver.rs").read_text()
+SCHEDULER_DRIVER_RS = core_rs.COMMON_RS + (HERE / "scheduler_driver.rs").read_text()
 
 # ---------------------------------------------------------------------------
 # `KvExecutor.tla` behaviours against the executor's parties
 # ---------------------------------------------------------------------------
 
-EXECUTOR_DRIVER_RS = shared_tlc_drive.RUST_JSON_PARSER + (HERE / "executor_driver.rs").read_text()
+EXECUTOR_DRIVER_RS = (HERE / "executor_driver.rs").read_text()
 
 
 # Each replay: its driver, the configurations it simulates (traces, depth), and the JSON a trace

@@ -2,11 +2,7 @@ use hlse_core::fault::Fault;
 use hlse_core::handles::{Access, Extent, Handle, Handles};
 use hlse_core::ledger::Term;
 use hlse_core::registry::{Binding, Registry};
-
-fn fail(prop: &str, msg: &str) -> ! {
-    println!("VIOLATED:{prop}: {msg}");
-    std::process::exit(1);
-}
+use hlse_core::replay::violate as fail;
 
 /// Lends `object` whole to `table` with `access` until `term` ends.
 fn lend(

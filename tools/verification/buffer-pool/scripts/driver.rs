@@ -3,6 +3,7 @@ use hlse_core::buffer_pool::model::SessionNames;
 use hlse_core::buffer_pool::{BufferPool, ClientId, Memories, Output, QueueId, Revoke};
 use hlse_core::key::Key;
 use hlse_core::machine::Machine;
+use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
 use hlse_core::storage::{
     BlockState, Cause, Class, Completion, Context, GroupId, Lender, Medium, Open, OwnerId, Page,
     Region, Request, RequestId, Stamps, TransportCode, VERSIONS,
@@ -106,7 +107,7 @@ fn is_due_or_sweep(act: &str) -> bool {
     )
 }
 
-fn tla_completed_of(st: &JVal, g: &str) -> u64 {
+fn tla_completed_of(st: &JsonValue, g: &str) -> u64 {
     let launched = st.get("launched").tla_fn_get(g).as_u64();
     let mut min_seq: Option<u64> = None;
     for b in st.get("inflight").as_tla_set() {
@@ -124,7 +125,7 @@ fn tla_completed_of(st: &JVal, g: &str) -> u64 {
     }
 }
 
-fn tla_after_reached(st: &JVal, after: &JVal, groups: &[GroupMeta]) -> bool {
+fn tla_after_reached(st: &JsonValue, after: &JsonValue, groups: &[GroupMeta]) -> bool {
     for gm in groups {
         let stamp = after.tla_fn_get(&gm.name).as_u64();
         if stamp > tla_completed_of(st, &gm.name) {
@@ -134,7 +135,7 @@ fn tla_after_reached(st: &JVal, after: &JVal, groups: &[GroupMeta]) -> bool {
     true
 }
 
-fn tla_after_stamps(cfg: &ConfigMeta, epoch: &str, after: &JVal) -> Stamps {
+fn tla_after_stamps(cfg: &ConfigMeta, epoch: &str, after: &JsonValue) -> Stamps {
     let mut out = Vec::new();
     for gm in &cfg.groups {
         if gm.epoch == epoch {
@@ -147,7 +148,7 @@ fn tla_after_stamps(cfg: &ConfigMeta, epoch: &str, after: &JVal) -> Stamps {
     out
 }
 
-fn jval_set_diff<'a>(prev: &'a [JVal], post: &'a [JVal]) -> Vec<&'a JVal> {
+fn jval_set_diff<'a>(prev: &'a [JsonValue], post: &'a [JsonValue]) -> Vec<&'a JsonValue> {
     let mut out = Vec::new();
     for x in prev {
         if !post.iter().any(|y| y == x) {
@@ -157,7 +158,7 @@ fn jval_set_diff<'a>(prev: &'a [JVal], post: &'a [JVal]) -> Vec<&'a JVal> {
     out
 }
 
-fn tla_task_key(t: &JVal) -> TaskKey {
+fn tla_task_key(t: &JsonValue) -> TaskKey {
     let mut writes: Vec<String> = t
         .get("writes")
         .as_tla_set()
@@ -187,7 +188,7 @@ fn tla_task_key(t: &JVal) -> TaskKey {
     }
 }
 
-fn tla_free_set(st: &JVal) -> BTreeSet<String> {
+fn tla_free_set(st: &JsonValue) -> BTreeSet<String> {
     st.get("free")
         .as_tla_set()
         .iter()
@@ -195,7 +196,7 @@ fn tla_free_set(st: &JVal) -> BTreeSet<String> {
         .collect()
 }
 
-fn tla_member_set(st: &JVal) -> BTreeSet<String> {
+fn tla_member_set(st: &JsonValue) -> BTreeSet<String> {
     st.get("member")
         .as_tla_set()
         .iter()
@@ -253,7 +254,7 @@ struct Driver {
 }
 
 impl Driver {
-    fn new(cfg_j: &JVal, trace: &[JVal]) -> Self {
+    fn new(cfg_j: &JsonValue, trace: &[JsonValue]) -> Self {
         let name = cfg_j.get("name").as_str().to_owned();
         let epochs: Vec<String> = cfg_j
             .get("epochs")
@@ -301,7 +302,7 @@ impl Driver {
         }
 
         let mut readers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        if let JVal::Obj(entries) = cfg_j.get("readers") {
+        if let JsonValue::Obj(entries) = cfg_j.get("readers") {
             for (k, v) in entries {
                 let s: BTreeSet<String> = v
                     .as_arr()
@@ -746,7 +747,7 @@ impl Driver {
 
     /// Aligns the bijection when Rust picked `rust_unit` in `region` while TLC picked `tla_unit`,
     /// asserting both were indistinguishable free/outside units before the transition.
-    fn align_unit(&mut self, prev: &JVal, tla_unit: &str, rust_reg: u8, rust_u: u32, must_be_free: bool) {
+    fn align_unit(&mut self, prev: &JsonValue, tla_unit: &str, rust_reg: u8, rust_u: u32, must_be_free: bool) {
         let cur = self.tla_unit_to_rust[tla_unit];
         assert_eq!(cur.0, rust_reg, "unit {tla_unit} region mismatch: expected {}, got {rust_reg}", cur.0);
         if cur.1 == rust_u {
@@ -815,7 +816,7 @@ impl Driver {
         format!("e{}", self.epoch_to_num[tla_e])
     }
 
-    fn run_step(&mut self, step_idx: usize, act: &str, args: &[JVal], prev: &JVal, post: &JVal) {
+    fn run_step(&mut self, step_idx: usize, act: &str, args: &[JsonValue], prev: &JsonValue, post: &JsonValue) {
         match act {
             "SimIssue" | "SimExecStamp" | "SimExecMap" | "SimDropCompletion" | "SimLaunch"
             | "SimExecFinish" => {
@@ -1891,7 +1892,7 @@ impl Driver {
                 // (the same blocks borrowed again and closed before): the borrow taken is the
                 // one that left `tasks` unexpired.
                 let removed = jval_set_diff(prev.get("tasks").as_tla_set(), post.get("tasks").as_tla_set());
-                let gone: Vec<&JVal> = removed
+                let gone: Vec<&JsonValue> = removed
                     .into_iter()
                     .filter(|t| t.get("kind").as_str() == "borrow" && !t.get("expired").as_bool())
                     .collect();
@@ -2332,7 +2333,7 @@ impl Driver {
         }
     }
 
-    fn is_moving_tla(&self, st: &JVal, o: &str) -> bool {
+    fn is_moving_tla(&self, st: &JsonValue, o: &str) -> bool {
         st.get("tasks")
             .as_tla_set()
             .iter()
@@ -2367,7 +2368,7 @@ impl Driver {
         out
     }
 
-    fn rust_free_units_from_tla(&self, st: &JVal, region: u8) -> BTreeSet<u32> {
+    fn rust_free_units_from_tla(&self, st: &JsonValue, region: u8) -> BTreeSet<u32> {
         let mut out = BTreeSet::new();
         for u in tla_free_set(st) {
             if let Some(&(r, idx)) = self.tla_unit_to_rust.get(&u) {
@@ -2381,7 +2382,7 @@ impl Driver {
 
     /// Asserts exact output equality, `pool.check().is_ok()`, P7 capacity identity per region,
     /// and line-for-line canonical `replay_stated` agreement against TLC `st`.
-    fn verify_settled(&mut self, trace_idx: usize, step_idx: usize, act: &str, st: &JVal) {
+    fn verify_settled(&mut self, trace_idx: usize, step_idx: usize, act: &str, st: &JsonValue) {
         // 1. Structural invariant check on real `BufferPool`.
         if let Err(err) = self.pool.check() {
             panic!(
@@ -2496,7 +2497,7 @@ impl Driver {
     }
 
     /// Projects TLC state `st` into the exact canonical line format of `BufferPool::replay_stated`.
-    fn tla_to_stated(&self, st: &JVal) -> String {
+    fn tla_to_stated(&self, st: &JsonValue) -> String {
         let mut lines: Vec<String> = Vec::new();
         let ncopy = st.get("ncopy").as_u64();
         lines.push(format!("ncopy {ncopy}"));
@@ -2651,7 +2652,7 @@ impl Driver {
         }
 
         // Helper for pending stamps formatting
-        let format_pending = |ep: &str, after: &JVal| -> String {
+        let format_pending = |ep: &str, after: &JsonValue| -> String {
             let mut waits: BTreeMap<String, u64> = BTreeMap::new();
             for gm in &self.cfg.groups {
                 if gm.epoch == ep {
@@ -2669,7 +2670,7 @@ impl Driver {
         };
 
         // Helper for `copy_line`
-        let copy_line = |c: &JVal| -> String {
+        let copy_line = |c: &JsonValue| -> String {
             let kind = c.get("kind").as_str();
             let g = c.get("g").as_str();
             let gm = &self.cfg.groups[self.group_by_name[g]];
@@ -2972,7 +2973,7 @@ impl Driver {
 /// Pre-scans a TLC trace to match each `SimPrefetch` / `SimStoreRemote` step with the
 /// future `SimDeadline` step (if any) that expires its task, assigning deadline
 /// `1_000_000 + deadline_step_idx * 10`.
-fn compute_step_deadlines(trace: &[JVal]) -> BTreeMap<usize, u64> {
+fn compute_step_deadlines(trace: &[JsonValue]) -> BTreeMap<usize, u64> {
     let mut active_start: BTreeMap<TaskKey, usize> = BTreeMap::new();
     let mut out: BTreeMap<usize, u64> = BTreeMap::new();
 
@@ -3007,69 +3008,79 @@ fn compute_step_deadlines(trace: &[JVal]) -> BTreeMap<usize, u64> {
     out
 }
 
+struct BufferPoolReplay;
+
+impl TraceReplay for BufferPoolReplay {
+    type State = Driver;
+
+    fn config_name<'a>(&self, root: &'a JsonValue) -> &'a str {
+        root.get("meta").get("name").as_str()
+    }
+
+    fn begin_trace(
+        &mut self,
+        root: &JsonValue,
+        _trace: &JsonValue,
+        steps: &[JsonValue],
+        trace_index: usize,
+        _init_ctx: &str,
+    ) -> Self::State {
+        let mut drv = Driver::new(root.get("meta"), steps);
+        drv.verify_settled(trace_index, 0, "Init", steps[0].get("state"));
+        drv
+    }
+
+    fn step(&mut self, drv: &mut Self::State, step: &TraceStep<'_>) -> StepAction {
+        let act = step.action;
+        let args = step.args();
+        let prev = step.prev_state();
+        let post = step.post_state();
+
+        if std::env::var_os("BP_TRACE").is_some() {
+            eprintln!("trace {} step {}: {act} {args:?}", step.trace_index, step.step_index);
+        }
+        // The model's control plane evicts at any time, the pool only on a request of an
+        // open session's queue pair: once every session is closed, an eviction has no
+        // counterpart, and the trace is compared up to the state before it.
+        if act == "SimEvict" && !drv.any_session_open() {
+            return StepAction::StopEarly;
+        }
+        drv.run_step(step.step_index, act, args, prev, post);
+
+        // Check whether the next TLC step continues an eager settle/sweep burst.
+        let next_is_due = step
+            .next
+            .is_some_and(|next_step| is_due_or_sweep(next_step.get("action").as_str()));
+
+        if !next_is_due {
+            // If the trace was truncated by `-depth` while TLC still had due work or
+            // rolled-back copies awaiting sweep, Rust already ran them eagerly; still
+            // verify `pool.check().is_ok()`.
+            let truncated_mid_burst = step.next.is_none() && drv.has_tla_due_or_sweep(post);
+            if truncated_mid_burst {
+                drv.pool.check().expect("BufferPool::check() at truncated depth");
+            } else {
+                drv.verify_settled(step.trace_index, step.step_index, act, post);
+            }
+        }
+        StepAction::Continue
+    }
+}
+
 fn main() {
     let path = std::env::args().nth(1).expect("usage: driver <sim.json>");
     let text = std::fs::read_to_string(&path).expect("read sim json");
-    let root = JParser::new(&text).parse();
-    let cfg_j = root.get("meta");
-    let cfg_name = cfg_j.get("name").as_str();
-    let traces = root.get("traces").as_arr();
-
-    let mut total_steps: usize = 0;
-    let mut actions_seen: BTreeSet<String> = BTreeSet::new();
-    // Traces whose comparison ends at a step the pool's interface cannot be offered.
-    let mut ended_early: usize = 0;
-
-    for (ti, tr) in traces.iter().enumerate() {
-        let steps = tr.as_arr();
-        let mut drv = Driver::new(cfg_j, steps);
-        drv.verify_settled(ti, 0, "Init", steps[0].get("state"));
-
-        for si in 1..steps.len() {
-            let act = steps[si].get("action").as_str();
-            let args = steps[si].get("args").as_arr();
-            let prev = steps[si - 1].get("state");
-            let post = steps[si].get("state");
-
-            if std::env::var_os("BP_TRACE").is_some() {
-                eprintln!("trace {ti} step {si}: {act} {args:?}");
-            }
-            // The model's control plane evicts at any time, the pool only on a request of an
-            // open session's queue pair: once every session is closed, an eviction has no
-            // counterpart, and the trace is compared up to the state before it.
-            if act == "SimEvict" && !drv.any_session_open() {
-                ended_early += 1;
-                break;
-            }
-            drv.run_step(si, act, args, prev, post);
-            actions_seen.insert(act.to_owned());
-            total_steps += 1;
-
-            // Check whether the next TLC step continues an eager settle/sweep burst.
-            let next_is_due = si + 1 < steps.len()
-                && is_due_or_sweep(steps[si + 1].get("action").as_str());
-
-            if !next_is_due {
-                // If the trace was truncated by `-depth` while TLC still had due work or
-                // rolled-back copies awaiting sweep, Rust already ran them eagerly; still
-                // verify `pool.check().is_ok()`.
-                let truncated_mid_burst = si + 1 == steps.len()
-                    && (drv.has_tla_due_or_sweep(post));
-                if truncated_mid_burst {
-                    drv.pool.check().expect("BufferPool::check() at truncated depth");
-                } else {
-                    drv.verify_settled(ti, si, act, post);
-                }
-            }
-        }
-    }
-
-    let act_list: Vec<&str> = actions_seen.iter().map(String::as_str).collect();
+    let report = ReplayDriver::new(BufferPoolReplay)
+        .run_str(&text)
+        .expect("parse sim json");
     println!(
-        "ok    tlc->rust buffer-pool {cfg_name}: {} traces ({ended_early} ended at an eviction with no session open), {total_steps} steps, {} actions ({}), 0 mismatches",
-        traces.len(),
-        act_list.len(),
-        act_list.join(",")
+        "ok    tlc->rust buffer-pool {}: {} traces ({} ended at an eviction with no session open), {} steps, {} actions ({}), 0 mismatches",
+        report.config,
+        report.traces,
+        report.ended_early,
+        report.steps,
+        report.actions.len(),
+        report.action_names(),
     );
 }
 
@@ -3083,7 +3094,7 @@ impl Driver {
             .any(|ep| self.pool.has_session(self.epoch_to_client[ep]))
     }
 
-    fn has_tla_due_or_sweep(&self, st: &JVal) -> bool {
+    fn has_tla_due_or_sweep(&self, st: &JsonValue) -> bool {
         for d in st.get("deferred").as_tla_set() {
             if tla_after_reached(st, d.get("after"), &self.cfg.groups) {
                 if d.get("kind").as_str() != "replicate" {
