@@ -1210,6 +1210,98 @@ pub(crate) fn take_units(
     taken
 }
 
+/// Takes up to `max_units` whole units of `unit_bytes` bytes from the high end of `ranges`,
+/// returning `(taken_units, taken_ranges)` where each returned range is an exact `(offset, bytes)`
+/// interval removed from `ranges` (highest first so LIFO return restores the lowest frontier first).
+pub(crate) fn take_quota_from_high(
+    ranges: &mut Vec<(u64, u64)>,
+    unit_bytes: u64,
+    max_units: u32,
+) -> (res: (u32, Vec<(u64, u64)>))
+    requires
+        ranges_wf(old(ranges)@),
+    ensures
+        ranges_wf(final(ranges)@),
+        res.0 <= max_units,
+        ranges_byte_set(final(ranges)@).subset_of(ranges_byte_set(old(ranges)@)),
+        res.0 > 0 ==> unit_bytes > 0,
+        forall|k: int| 0 <= k < res.1@.len() ==>
+            res.1@[k].0 as int + res.1@[k].1 as int <= u64::MAX as int,
+{
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    if unit_bytes == 0 || max_units == 0 {
+        return (0, out);
+    }
+    let mut taken: u32 = 0;
+    while taken < max_units
+        invariant
+            unit_bytes > 0,
+            ranges_wf(ranges@),
+            taken <= max_units,
+            ranges_byte_set(ranges@).subset_of(ranges_byte_set(old(ranges)@)),
+            forall|k: int| 0 <= k < out@.len() ==>
+                out@[k].0 as int + out@[k].1 as int <= u64::MAX as int,
+        decreases max_units - taken,
+    {
+        let mut found: Option<usize> = None;
+        let mut idx = ranges.len();
+        while idx > 0
+            invariant_except_break
+                found.is_none(),
+            invariant
+                0 <= idx <= ranges@.len(),
+                ranges_wf(ranges@),
+            ensures
+                match found {
+                    Some(p) => p < ranges@.len() && ranges@[p as int].1 >= unit_bytes,
+                    None => true,
+                },
+            decreases idx,
+        {
+            idx = idx - 1;
+            if ranges[idx].1 >= unit_bytes {
+                found = Some(idx);
+                break;
+            }
+        }
+        let p = match found {
+            Some(p) => p,
+            None => break,
+        };
+        let (start, len) = ranges[p];
+        let avail = len / unit_bytes;
+        let rem = (max_units - taken) as u64;
+        let chunk_u64 = if avail < rem { avail } else { rem };
+        let chunk_u32 = chunk_u64 as u32;
+        proof {
+            assert(avail >= 1) by (nonlinear_arith)
+                requires
+                    len >= unit_bytes,
+                    unit_bytes > 0,
+                    avail == len / unit_bytes;
+            assert(chunk_u64 >= 1 && chunk_u64 <= avail && chunk_u64 <= rem);
+            assert(chunk_u64 * unit_bytes <= len && chunk_u64 * unit_bytes > 0) by (nonlinear_arith)
+                requires
+                    unit_bytes > 0,
+                    avail == len / unit_bytes,
+                    1 <= chunk_u64 <= avail;
+            assert(start as int + len as int <= u64::MAX as int);
+        }
+        let chunk_bytes = chunk_u64 * unit_bytes;
+        let take_off = start + (len - chunk_bytes);
+        proof {
+            assert(take_off as int + chunk_bytes as int == start as int + len as int);
+        }
+        let ok = remove_range(ranges, take_off, chunk_bytes);
+        if !ok {
+            break;
+        }
+        out.push((take_off, chunk_bytes));
+        taken = taken + chunk_u32;
+    }
+    (taken, out)
+}
+
 /// Checks whether a session's `Open` version window shares a version with [`VERSIONS`], the
 /// window of the buffer pool's interface this build speaks; returns the newest version both
 /// speak, or the refusal naming both windows.

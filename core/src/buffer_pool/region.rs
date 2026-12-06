@@ -12,7 +12,7 @@ use crate::storage::Medium;
 
 #[cfg(verus_keep_ghost)]
 use super::util::{byte_interval, ranges_byte_set, ranges_wf};
-use super::util::{sat_add_u32, take_units};
+use super::util::{insert_range, sat_add_u32, take_units};
 
 verus! {
 
@@ -2261,6 +2261,54 @@ impl Region {
             assert(runs_sum(Seq::<Run>::empty()) == 0);
         }
         left
+    }
+
+    /// Collects sorted disjoint byte ranges for up to `count` lowest units currently in `outside`.
+    pub(crate) fn outside_byte_ranges(&self, count: u32) -> (res: (u32, Vec<(u64, u64)>))
+        requires
+            self.wf(self.id),
+            (self.span.1 as int) * (self.unit_bytes as int) <= u64::MAX as int,
+        ensures
+            ranges_wf(res.1@),
+            res.0 <= count,
+    {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        if self.unit_bytes == 0 || count == 0 {
+            return (0, out);
+        }
+        let mut acc: u32 = 0;
+        let mut i: usize = 0;
+        while i < self.outside.len() && acc < count
+            invariant
+                self.wf(self.id),
+                (self.span.1 as int) * (self.unit_bytes as int) <= u64::MAX as int,
+                ranges_wf(out@),
+                0 <= i <= self.outside@.len(),
+                acc <= count,
+            decreases self.outside@.len() - i,
+        {
+            let run = self.outside[i];
+            let rem = count - acc;
+            let take = if run.count < rem { run.count } else { rem };
+            proof {
+                assert(run.first as int + take as int <= self.span.1 as int);
+                assert((run.first as int) * (self.unit_bytes as int)
+                    + (take as int) * (self.unit_bytes as int)
+                    == (run.first as int + take as int) * (self.unit_bytes as int))
+                    by (nonlinear_arith);
+                assert((run.first as int + take as int) * (self.unit_bytes as int)
+                    <= (self.span.1 as int) * (self.unit_bytes as int))
+                    by (nonlinear_arith)
+                    requires
+                        run.first as int + take as int <= self.span.1 as int;
+            }
+            let off = (run.first as u64) * self.unit_bytes;
+            let bytes = (take as u64) * self.unit_bytes;
+            insert_range(&mut out, off, bytes);
+            acc = acc + take;
+            i = i + 1;
+        }
+        (acc, out)
     }
 
     /// Grows the region by up to `count` units from `outside` whose bytes `quota` grants

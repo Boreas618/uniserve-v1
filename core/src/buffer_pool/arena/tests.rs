@@ -532,7 +532,7 @@ fn replay(arenas: &mut Arenas, allocator: &mut FirstFit, requests: &[usize]) -> 
                         }
                         waiting.push_front(request);
                     }
-                    Output::Refused(_) => {}
+                    Output::Refused(_) | Output::Unpublished(_) => {}
                     Output::Move(_) | Output::Repointed(_) => panic!("the allocator moves nothing"),
                     Output::Fixed(_) => panic!("one queue pair names nothing"),
                 }
@@ -573,7 +573,7 @@ fn replay(arenas: &mut Arenas, allocator: &mut FirstFit, requests: &[usize]) -> 
                         let offsets = allocator.allocate(question.demands());
                         events.push_back(question.answer(offsets));
                     }
-                    Output::Refused(_) => {}
+                    Output::Refused(_) | Output::Unpublished(_) => {}
                     other => panic!("{other:?} after a step's end"),
                 }
             }
@@ -841,4 +841,145 @@ fn a_move_of_a_block_fixed_after_the_question_is_dropped_without_a_refusal() {
     assert_eq!(arenas.refusals(), 0);
     assert_eq!(hold_at(&arenas, PAGE), Some(Hold::Live(1)));
     assert_eq!(hold_at(&arenas, AWAY), None);
+}
+
+#[test]
+fn publish_relocates_pages_and_handles_full_evicted_priority_and_snapshot() {
+    let mut arenas = ledger(1 << 20, 8192);
+    place(
+        &mut arenas,
+        1,
+        vec![demand(1, DEVICE, 4096, 4096)],
+        vec![Some(0)],
+    );
+    place(
+        &mut arenas,
+        2,
+        vec![demand(2, DEVICE, 4096, 4096)],
+        vec![Some(4096)],
+    );
+    let src1 = Page {
+        arena: DEVICE,
+        offset: 0,
+        bytes: 4096,
+    };
+    let src2 = Page {
+        arena: DEVICE,
+        offset: 4096,
+        bytes: 4096,
+    };
+    let mut pub1 = demand(1, HOST, 4096, 4096);
+    pub1.copy_of = Some(Location::Page(src1));
+    let mut pub2 = demand(2, HOST, 4096, 4096);
+    pub2.copy_of = Some(Location::Page(src2));
+
+    // Publish 1 asks Allocate; while it is open, queue publish 2 AND a Step for block 3.
+    // Step (`pending`) must take strict priority over `pending_publishes`.
+    arenas.take(Input::Publish {
+        demands: vec![pub1],
+    });
+    let Some(Output::Allocate(q_pub1)) = arenas.next() else {
+        panic!("publish asks allocate");
+    };
+    assert_eq!(q_pub1.demands(), &[pub1]);
+
+    // Round-trip `ImageLedger` while `Question::Publish` and `pending_publishes` are live.
+    arenas.take(Input::Publish {
+        demands: vec![pub2],
+    });
+    let image = arenas.stated().expect("outputs drained before snapshot");
+    let mut arenas = Arenas::restore(&image).expect("image with Publish restores");
+    assert_eq!(arenas.outstanding().len(), 1);
+
+    let step3 = demand(3, DEVICE, 4096, 4096);
+    arenas.take(Input::Step {
+        stamp: stamp(2),
+        queue: OWNER,
+        demands: vec![step3],
+    });
+
+    // Answer publish 1 with a valid offset in HOST: Move starts, AND next question is Step 3
+    // (NOT publish 2) because active Step demands preempt background publishes.
+    arenas.take(q_pub1.answer(vec![Some(0)]));
+    let mut outs = drain(&mut arenas).into_iter();
+    let Some(Output::Move(mv1)) = outs.next() else {
+        panic!("publish starts a move");
+    };
+    assert_eq!(mv1.page(), src1);
+    assert_eq!(
+        mv1.to(),
+        Location::Page(Page {
+            arena: HOST,
+            offset: 0,
+            bytes: 4096,
+        })
+    );
+    let Some(Output::Allocate(q_step3)) = outs.next() else {
+        panic!("queued Step preempts queued Publish");
+    };
+    assert_eq!(q_step3.demands(), &[step3]);
+
+    // Finish Step 3 -> now publish 2 is asked.
+    arenas.take(q_step3.answer(vec![Some(8192)]));
+    let mut outs = drain(&mut arenas).into_iter();
+    assert!(matches!(outs.next(), Some(Output::Place(_))));
+    let Some(Output::Allocate(q_pub2)) = outs.next() else {
+        panic!("queued Publish runs after pending Steps drain");
+    };
+    assert_eq!(q_pub2.demands(), &[pub2]);
+
+    // Answer publish 2 with `None` (destination full): emits `Unpublished`, NOT `Shortage`, and
+    // keeps `src2` live in DEVICE.
+    arenas.take(q_pub2.answer(vec![None]));
+    let outs = drain(&mut arenas);
+    assert!(matches!(&outs[..], [Output::Unpublished(u)] if u.demands() == [pub2]));
+    assert_eq!(hold_at(&arenas, src2), Some(Hold::Live(2)));
+
+    // Complete move 1: Repointed fires immediately, and source `src1` frees on Advance.
+    arenas.take(mv1.finished(true, vec![stamp(3)]));
+    assert!(matches!(drain(&mut arenas)[..], [Output::Repointed(_)]));
+    arenas.take(Input::Advance {
+        client: OWNER.0,
+        group: GROUP,
+        completed: 3,
+    });
+    let outs = drain(&mut arenas);
+    assert!(
+        outs.iter()
+            .any(|output| matches!(output, Output::Deallocate(d) if d.pages() == [src1])),
+        "expected Deallocate(src1), got: {outs:?}"
+    );
+    assert_eq!(hold_at(&arenas, src1), None);
+    // Answer the step-end Migrate question opened by Advance so the question slot is idle again.
+    if let Some(Output::Migrate(q_mig)) = outs
+        .into_iter()
+        .find(|output| matches!(output, Output::Migrate(_)))
+    {
+        arenas.take(q_mig.answer(Vec::new()));
+        assert!(drain(&mut arenas).is_empty());
+    }
+
+    // If a source block is released while its Publish question is open, answering with a valid
+    // offset immediately Deallocates the destination offset (zero leak, zero refusals).
+    arenas.take(Input::Publish {
+        demands: vec![pub2],
+    });
+    let Some(Output::Allocate(q_pub2_evicted)) = arenas.next() else {
+        panic!("retry publish asks allocate");
+    };
+    arenas.take(Input::Release {
+        block: 2,
+        pages: vec![src2],
+        after: vec![],
+    });
+    assert!(drain(&mut arenas).is_empty());
+    assert!(matches!(hold_at(&arenas, src2), Some(Hold::Retired { .. })));
+    arenas.take(q_pub2_evicted.answer(vec![Some(4096)]));
+    let outs = drain(&mut arenas);
+    assert!(
+        matches!(&outs[..], [Output::Deallocate(d)] if d.pages() == [Page { arena: HOST, offset: 4096, bytes: 4096 }]),
+        "unexpected outputs: {outs:?}"
+    );
+    assert_eq!(arenas.refusals(), 0);
+    assert_apart(&arenas);
 }

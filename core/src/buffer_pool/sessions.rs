@@ -11,11 +11,11 @@ use crate::collections::{
     lemma_seq_sum_update, seq_sum,
 };
 use crate::key::Key;
-use crate::storage::{GROUPS, GroupId, Medium, Open, Segment, Segments};
+use crate::storage::{GROUPS, GroupId, Medium, Open, OwnerId, Segment, Segments};
 
 #[cfg(verus_keep_ghost)]
 use super::{
-    BlockId, QueueId, bid_seq_count, block_refs_ok_fields, block_roles_ok_fields, cache_entries_wf,
+    QueueId, bid_seq_count, block_refs_ok_fields, block_roles_ok_fields, cache_entries_wf,
     entry_refs, f_bid_count, f_deferred_pair_commit_refs, f_deferred_pair_refs, f_device_refs,
     f_entry_device_refs, f_entry_host_refs, f_entry_refs, f_placing_block_refs,
     fill_copies_cache_wf, group_refs, held_at, held_eq, lemma_bid_seq_count_suffix_step,
@@ -30,7 +30,7 @@ use super::util::{
     medium_eq, memory_desc_eq, push_u64, remove_range, sat_add_u32, sat_sub_u32, sat_sub_usize,
     segment_eq, sort_task_keys, str_eq, versions_agree,
 };
-use super::{BufferPool, Class, ClientId, Group, Memories, Validity};
+use super::{BlockId, BufferPool, Class, ClientId, Group, Memories, Validity};
 
 verus! {
 
@@ -976,7 +976,7 @@ impl BufferPool {
         if (region as usize) >= self.regions.len() {
             return;
         }
-        let mut cached: Vec<Key> = Vec::new();
+        let mut cached: Vec<(Key, u8)> = Vec::new();
         let mut i: usize = 0;
         while i < self.cache.len()
             invariant
@@ -989,7 +989,24 @@ impl BufferPool {
             decreases self.cache.keys_spec().len() - i,
         {
             if self.entry_copy_in_at(i, region).is_some() {
-                cached.push(*self.cache.key_at(i));
+                cached.push((*self.cache.key_at(i), region));
+            }
+            let entry = self.cache.val_at(i);
+            let mut d: usize = 0;
+            while d < entry.device.len()
+                invariant
+                    self.inv(),
+                    i < self.cache.keys_spec().len(),
+                    entry == self.cache.vals_spec()[i as int],
+                    0 <= d <= entry.device@.len(),
+                decreases entry.device@.len() - d,
+            {
+                let id = entry.device[d].0;
+                let blk_region = self.block_region(id);
+                if blk_region != region && self.block_has_page_in(id, region as u32) {
+                    cached.push((*self.cache.key_at(i), blk_region));
+                }
+                d = d + 1;
             }
             i = i + 1;
         }
@@ -1006,7 +1023,7 @@ impl BufferPool {
                 0 <= ci <= cached@.len(),
             decreases cached@.len() - ci,
         {
-            let _ = self.evict_in(&cached[ci], region);
+            let _ = self.evict_in(&cached[ci].0, cached[ci].1);
             ci = ci + 1;
         }
         self.close_region_and_return_quota(region);
@@ -3732,6 +3749,7 @@ impl BufferPool {
         if let Some(tidx) = self.trial.find(&epoch) {
             self.trial.set_val(tidx, false);
         }
+        let mut promoted: Vec<(BlockId, u8)> = Vec::new();
         let mut i: usize = 0;
         while i < self.cache.len()
             invariant
@@ -3785,6 +3803,7 @@ impl BufferPool {
                 if entry.device[d].1 == Some(epoch) {
                     let bid = entry.device[d].0;
                     entry.device.set(d, (bid, None));
+                    promoted.push((bid, entry.class));
                 }
                 d = d + 1;
             }
@@ -3982,6 +4001,25 @@ impl BufferPool {
                     0 <= idx < self.cache.keys_spec().len() && self.cache.keys_spec()[idx] == k;
                 self.cache.lemma_map_view_at(idx);
             };
+        }
+        let mut pi: usize = 0;
+        while pi < promoted.len()
+            invariant
+                self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                super::keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                self.trial_cleared_spec(epoch),
+                self.cache_clears_epoch_spec(epoch),
+                0 <= pi <= promoted@.len(),
+            decreases promoted@.len() - pi,
+        {
+            let (bid, class) = promoted[pi];
+            self.publish_block_if_dual(OwnerId(0), class, 0, bid);
+            pi = pi + 1;
         }
     }
 
