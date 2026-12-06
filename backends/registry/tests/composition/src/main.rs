@@ -7,12 +7,12 @@
 //!   `tenants/seven`, where nothing is mounted, and every other request to `tenants/others`, where
 //!   `Arrival` is.
 
-use arrival::Arrival;
-use hierarchical::{DECODE, Division, Hierarchical, PREFILL};
 use hlse::decision::{Candidates, Pick};
 use hlse::register;
 use hlse::request::Request;
 use hlse::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
+use schedules::arrival::Arrival;
+use schedules::hierarchical::{self, DECODE, Division, Hierarchical, PREFILL};
 
 /// The request whose decision makes the decode child trap.
 const MARKED: u64 = 999;

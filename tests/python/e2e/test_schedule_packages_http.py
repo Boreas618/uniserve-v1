@@ -95,14 +95,16 @@ Record = Callable[[str, object], None]
 
 def crate(repository: Path, name: str) -> dict[str, Any]:
     """The ``dependencies`` and ``main`` of a deployment crate whose schedule
-    is the package `name`: the interface crate and ``packages/<name>``, and
-    the ``main`` of ``tests/deployments/<name>``, which registers it.
+    is the policy `name` from ``packages/schedules``, and the ``main`` of
+    ``tests/deployments/<name>``, which registers it.
     """  # noqa: D205
     main = repository / "tests" / "deployments" / name / "src" / "main.rs"
     return {
         "dependencies": {
             "hlse": {"path": str(repository / "sdk" / "hlse")},
-            name: {"path": str(packages.package_dir(repository, name))},
+            "schedules": {
+                "path": str(packages.package_dir(repository, "schedules"))
+            },
         },
         "main": main.read_text(),
     }
@@ -626,8 +628,12 @@ def test_pd_schedule_and_chunk_read_the_deployments_latencies(
         name=name,
         dependencies={
             "hlse": {"path": str(repository / "sdk" / "hlse")},
-            name: {"path": str(packages.package_dir(repository, name))},
-            "chunk": {"path": str(packages.package_dir(repository, "chunk"))},
+            "schedules": {
+                "path": str(packages.package_dir(repository, "schedules"))
+            },
+            "controllers": {
+                "path": str(packages.package_dir(repository, "controllers"))
+            },
         },
         main=main.read_text(),
         calibration=deployments.calibration(),

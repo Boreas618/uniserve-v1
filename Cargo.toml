@@ -46,8 +46,7 @@ members = [
 
     # Layer 3: WebAssembly packages
     "packages/layers",
-    "packages/allocators/bands",
-    "packages/allocators/slab",
+    "packages/allocators",
     "packages/chat",
     "packages/builtins",
     "packages/kernels/builtin-kernels",
@@ -66,27 +65,11 @@ members = [
     "packages/protocols/openai",
     "packages/protocols/sql-query",
     "packages/protocols/telemetry",
-    "packages/schedules/arrival",
-    "packages/schedules/cache-aware",
-    "packages/schedules/chunked-prefill",
-    "packages/schedules/deadline",
-    "packages/schedules/disaggregation",
-    "packages/schedules/hierarchical",
-    "packages/schedules/pd-schedule",
-    "packages/schedules/prefill-share",
-    "packages/schedules/priority",
-    "packages/schedules/reclaim",
-    "packages/schedules/shortest-first",
-    "packages/schedules/speculation",
+    "packages/schedules",
     "packages/runners/graph-runner",
-    "packages/controllers/agreement",
-    "packages/controllers/chunk",
-    "packages/controllers/layout",
-    "packages/controllers/trial",
-    "packages/probes/latency",
+    "packages/controllers",
+    "packages/probes",
     "packages/tiers/host",
-    "packages/probes/request-probes",
-    "packages/probes/step-probes",
 
     # Test support & test-only packages
     "tests/crates/testkit",
@@ -144,8 +127,7 @@ builder = { path = "backends/builder" }
 
 # ---- Layer 3: WebAssembly packages ----
 layers = { path = "packages/layers" }
-bands = { path = "packages/allocators/bands" }
-slab = { path = "packages/allocators/slab" }
+allocators = { path = "packages/allocators" }
 chat = { path = "packages/chat" }
 accept = { path = "packages/kernels/accept" }
 builtin-kernels = { path = "packages/kernels/builtin-kernels" }
@@ -160,15 +142,11 @@ kv-events = { path = "packages/protocols/kv-events" }
 openai = { path = "packages/protocols/openai" }
 sql-query = { path = "packages/protocols/sql-query" }
 telemetry = { path = "packages/protocols/telemetry" }
-arrival = { path = "packages/schedules/arrival" }
-hierarchical = { path = "packages/schedules/hierarchical" }
+schedules = { path = "packages/schedules" }
 graph-runner = { path = "packages/runners/graph-runner" }
-latency = { path = "packages/probes/latency" }
+probes = { path = "packages/probes" }
 host-tier = { path = "packages/tiers/host" }
-request-probes = { path = "packages/probes/request-probes" }
-step-probes = { path = "packages/probes/step-probes" }
-trial = { path = "packages/controllers/trial" }
-agreement = { path = "packages/controllers/agreement" }
+controllers = { path = "packages/controllers" }
 
 # ---- Test support & test packages ----
 testkit = { path = "tests/crates/testkit" }
@@ -374,13 +352,9 @@ wiring = ["hlse-cli", "engine", "daemon"]
 plugin = [
     "hlse-builtins",
     "layers",
-    "bands",
-    "slab",
+    "allocators",
     "chat",
-    "agreement",
-    "chunk",
-    "layout",
-    "trial",
+    "controllers",
     "accept",
     "builtin-kernels",
     "fused-layers",
@@ -391,9 +365,7 @@ plugin = [
     "qwen3-vl",
     "qwen36",
     "qwen4-exp",
-    "latency",
-    "request-probes",
-    "step-probes",
+    "probes",
     "dynamo",
     "http-api",
     "kv-events",
@@ -402,18 +374,7 @@ plugin = [
     "telemetry",
     "graph-runner",
     "host-tier",
-    "arrival",
-    "cache-aware",
-    "chunked-prefill",
-    "deadline",
-    "disaggregation",
-    "hierarchical",
-    "pd-schedule",
-    "prefill-share",
-    "priority",
-    "reclaim",
-    "shortest-first",
-    "speculation",
+    "schedules",
     "chunked-gated-delta",
     "chunked-rms-norm",
     "f16-weights",

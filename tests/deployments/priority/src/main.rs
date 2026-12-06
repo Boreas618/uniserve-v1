@@ -4,5 +4,5 @@
 //! The model is the engine's own family for the checkpoint the deployment serves.
 
 fn main() {
-    priority::register();
+    schedules::priority::register();
 }

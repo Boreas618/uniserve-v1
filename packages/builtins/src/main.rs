@@ -16,9 +16,9 @@ fn main() {
     // Speculative decoding's acceptance, the kernel package a deployment may replace.
     accept::register();
     host_tier::register();
-    arrival::register();
+    schedules::arrival::register();
     // The pages of every arena, with a recurrent state's copy kept every 256 positions.
-    slab::register(256);
+    allocators::slab::register(256);
     graph_runner::register();
     qwen3::register();
     qwen36::register();
@@ -29,9 +29,8 @@ fn main() {
     telemetry::register();
     kv_events::register();
     dynamo::register();
-    step_probes::register();
-    request_probes::register();
+    probes::register_builtins();
     // The update trial controller with no threshold but a lost target and the comparison
     // tolerance: a deployment states its own by registering `trial` again in its `main`.
-    trial::register(trial::Thresholds::default());
+    controllers::trial::register(controllers::trial::Thresholds::default());
 }

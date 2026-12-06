@@ -7,8 +7,8 @@ publish = false
 description = "A deployment whose schedule is the package `chunked-prefill`, which the end-to-end cases serve as `package`."
 
 [dependencies]
-chunked-prefill = { path = "../../../packages/schedules/chunked-prefill" }
 hlse.workspace = true
+schedules.workspace = true
 
 [lints]
 workspace = true

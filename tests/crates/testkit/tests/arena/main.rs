@@ -113,7 +113,7 @@ fn the_workloads_are_the_published_traces() {
 /// `slab` serves every workload with the published measures, the core refusing no offset.
 #[test]
 fn slab_serves_every_workload_as_published() {
-    let replays = every_seed(|seed| replayed(seed, &mut slab::Slabs::new(INTERVAL)));
+    let replays = every_seed(|seed| replayed(seed, &mut allocators::slab::Slabs::new(INTERVAL)));
 
     assert_eq!(replays, SLAB.map(measures));
 }
@@ -121,7 +121,7 @@ fn slab_serves_every_workload_as_published() {
 /// `bands` serves every workload with the published measures, the core refusing no offset.
 #[test]
 fn bands_serves_every_workload_as_published() {
-    let replays = every_seed(|seed| replayed(seed, &mut bands::Bands::new()));
+    let replays = every_seed(|seed| replayed(seed, &mut allocators::bands::Bands::new()));
 
     assert_eq!(replays, BANDS.map(measures));
 }
@@ -129,7 +129,7 @@ fn bands_serves_every_workload_as_published() {
 /// Asks the indexed allocator and the scanning rule every question of a replay, and requires
 /// the same answer of both.
 struct Lockstep {
-    indexed: slab::Slabs,
+    indexed: allocators::slab::Slabs,
     scanning: scan::Slabs,
     /// The calls asked so far, which names the first that differs.
     calls: u64,
@@ -174,11 +174,11 @@ impl Allocator for Lockstep {
 #[test]
 #[ignore = "the scanning rule takes about fifteen CPU-minutes a workload in an optimized build: \
             cargo test -p testkit --test arena --config profile.dev.package.testkit.opt-level=3 \
-            --config profile.dev.package.slab.opt-level=3 -- --ignored"]
+            --config profile.dev.package.allocators.opt-level=3 -- --ignored"]
 fn slab_answers_every_call_as_the_scan_of_every_slab() {
     let replays = every_seed(|seed| {
         let mut lockstep = Lockstep {
-            indexed: slab::Slabs::new(INTERVAL),
+            indexed: allocators::slab::Slabs::new(INTERVAL),
             scanning: scan::Slabs::new(INTERVAL),
             calls: 0,
         };

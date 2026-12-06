@@ -8,9 +8,9 @@
 
 #![cfg(test)]
 
-use registry::{Budget, Closed, Kind, Record, Runtime, Sample, Unread, close_probe};
 use hlse::probe::{Batch, Function, Probe, Work};
 use hlse::request::RequestId;
+use registry::{Budget, Closed, Kind, Record, Runtime, Sample, Unread, close_probe};
 
 const MS: u64 = 1_000_000;
 
@@ -139,7 +139,7 @@ mod step_probes {
 }
 
 mod latency {
-    use ::latency::{KernelTime, Latency};
+    use probes::latency::{KernelTime, Latency};
 
     use super::*;
 
@@ -171,7 +171,7 @@ mod latency {
 }
 
 mod agreement {
-    use ::agreement::Agreement;
+    use controllers::agreement::Agreement;
 
     use super::*;
 

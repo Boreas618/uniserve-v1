@@ -43,10 +43,13 @@ rust-version = "1.96"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+controllers = { path = "../../packages/controllers" }
 hlse = { path = "../../sdk/hlse" }
 layers = { path = "../../packages/layers" }
+probes = { path = "../../packages/probes" }
 qwen3 = { path = "../../packages/models/qwen3" }
 qwen36 = { path = "../../packages/models/qwen36" }
+schedules = { path = "../../packages/schedules" }
 mock = { path = "../packages/mock" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.145", features = ["preserve_order"] }

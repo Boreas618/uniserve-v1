@@ -56,9 +56,9 @@ pub(crate) fn ranked() -> registry::Module {
     registry::Module::new(bytes).expect("the module compiles")
 }
 
-/// The module of the deployment `tests/deployments/reclaim`, whose schedule is the package
-/// `reclaim` (`packages/schedules/reclaim`), built once for wasm32 with the cargo that runs the
-/// suite.
+/// The module of the deployment `tests/deployments/reclaim`, whose schedule is
+/// `schedules::reclaim` (`packages/schedules`), built once for wasm32 with the cargo that runs
+/// the suite.
 pub(crate) fn reclaim() -> registry::Module {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
 

@@ -19,10 +19,11 @@ from hlse_testing import admin, chat
 from hlse_testing.assets import CHECKPOINTS
 from hlse_testing.servers import Server
 
-#: The ``main`` of a deployment whose schedule is ``disaggregation``, and of
-#: one whose schedule is the built-in ``arrival``, which hands nothing off.
-DISAGGREGATED = "fn main() {\n    disaggregation::register();\n}\n"
-UNDIVIDED = "fn main() {\n    arrival::register();\n}\n"
+#: The ``main`` of a deployment whose schedule is ``schedules::disaggregation``,
+#: and of one whose schedule is the built-in ``schedules::arrival``, which
+#: hands nothing off.
+DISAGGREGATED = "fn main() {\n    schedules::disaggregation::register();\n}\n"
+UNDIVIDED = "fn main() {\n    schedules::arrival::register();\n}\n"
 
 #: The decode replica's import counters: the imports responded ``Imported``
 #: and those responded ``Failed``.
@@ -77,14 +78,7 @@ def schedule(repository: Path) -> dict[str, Any]:
     return {
         "dependencies": {
             "hlse": {"path": str(repository / "sdk" / "hlse")},
-            "disaggregation": {
-                "path": str(
-                    repository / "packages" / "schedules" / "disaggregation"
-                )
-            },
-            "arrival": {
-                "path": str(repository / "packages" / "schedules" / "arrival")
-            },
+            "schedules": {"path": str(repository / "packages" / "schedules")},
         },
         "main": DISAGGREGATED,
     }

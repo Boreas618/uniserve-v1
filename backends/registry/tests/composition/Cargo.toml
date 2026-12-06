@@ -7,9 +7,8 @@ publish = false
 description = "A deployment the registry's tests build into a module: a hierarchical schedule by role with a child at each of its child paths, one of which traps on a marked request, and one by tenant with a child path nothing is mounted at."
 
 [dependencies]
-arrival.workspace = true
-hierarchical.workspace = true
 hlse.workspace = true
+schedules.workspace = true
 
 [lints]
 workspace = true
