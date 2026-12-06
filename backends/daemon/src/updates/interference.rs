@@ -64,14 +64,14 @@ fn step(sample: &Sample) -> Option<(f64, u32)> {
 
 /// Each scheduler's step time before a change, per batch-size range.
 #[derive(Debug)]
-pub(crate) struct Baseline {
+pub(crate) struct InterferenceBaseline {
     /// Batch microseconds and batches, by scheduler and range.
     steps: BTreeMap<(u32, u32), (u64, u64)>,
     /// The fewest batches of a range that make its baseline.
     batches: NonZeroU32,
 }
 
-impl Baseline {
+impl InterferenceBaseline {
     /// `epoch`'s baseline from its reports in `[from, until)`, of the ranges whose reports hold
     /// `batches` batches.
     pub(crate) fn of(
@@ -103,21 +103,49 @@ impl Baseline {
     }
 }
 
-/// What the reports read at one decision ask of the transfers' budgets.
+/// Backoff action produced by a [`RateLimiter`] when protecting live serving latency from
+/// background work (epoch transfer traffic in the daemon, aligned with `SanitizerPacer` backoff in
+/// the engine).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Decision {
-    Halve,
+pub(crate) enum Backoff {
+    /// Yield background budget (halve transfer link budgets) while live serving is slowed.
+    Yield,
+    /// Restore background budget once live serving recovered within tolerance.
     Restore,
 }
 
-/// The control of one epoch change's preparation: the serving epoch's
-/// baseline and whether the budgets stand halved.
-pub(crate) struct Throttling {
+/// Rate-limiting policy deciding when background work must back off for live serving based on
+/// observed step latency against a steady-state baseline.
+///
+/// Shares the same latency-backoff contract (`evaluate`, `is_throttled`, `latest_ratio`,
+/// `tolerance`) as the engine's `SanitizerPacer` so daemon transfer throttling and engine
+/// sanitizer pacing follow one uniform interface.
+pub(crate) trait RateLimiter: Send {
+    type Source: ?Sized;
+    type Action;
+
+    /// Evaluates newly arrived observations from `source`, returning a backoff transition when
+    /// background pacing must change.
+    fn evaluate(&mut self, source: &Self::Source) -> Option<Self::Action>;
+
+    /// Whether background work currently stands throttled / backed off.
+    fn is_throttled(&self) -> bool;
+
+    /// Largest step-to-baseline ratio from the latest evaluation that had a baseline.
+    fn latest_ratio(&self) -> Option<f64>;
+
+    /// Configured slowdown tolerance fraction above baseline (`1.0 + tolerance`).
+    fn tolerance(&self) -> f64;
+}
+
+/// Step-time rate limiter for one epoch change's preparation: compares live step durations against
+/// the serving epoch's [`InterferenceBaseline`] per batch-size range.
+pub(crate) struct StepRateLimiter {
     epoch: u64,
     /// The slowdown tolerated: a step may take `1 + slowdown` times its
     /// baseline.
     slowdown: f64,
-    baseline: Baseline,
+    baseline: InterferenceBaseline,
     /// Where the previous decision stopped reading.
     read: Instant,
     halved: bool,
@@ -126,11 +154,10 @@ pub(crate) struct Throttling {
     ratio: Option<f64>,
 }
 
-impl Throttling {
-    /// The control of `epoch`, the serving epoch's, whose target began
-    /// preparing at `preparing`, tolerating steps `1 + slowdown` times their
-    /// baseline, which `options` state the span and batches of
-    /// (`update_config`).
+impl StepRateLimiter {
+    /// Creates a rate limiter for serving `epoch`, whose target began preparing at `preparing`,
+    /// tolerating steps up to `1 + slowdown` times their baseline over the span and batch floor in
+    /// `options` (`update_config`).
     pub(crate) fn new(
         observer: &Observer,
         epoch: u64,
@@ -142,19 +169,29 @@ impl Throttling {
         Self {
             epoch,
             slowdown,
-            baseline: Baseline::of(observer, epoch, from, preparing, options.baseline_batches),
+            baseline: InterferenceBaseline::of(
+                observer,
+                epoch,
+                from,
+                preparing,
+                options.baseline_batches,
+            ),
             read: preparing,
             halved: false,
             ratio: None,
         }
     }
+}
 
-    /// The decision of the reports that arrived since the previous one,
-    /// with the largest step-to-baseline ratio among them: a halving while a
-    /// scheduler's step is past the tolerated slowdown, a restoration once
-    /// none is after a halving, and nothing otherwise or without a report
-    /// that has a baseline.
-    pub(crate) fn decide(&mut self, observer: &Observer) -> Option<(Decision, f64)> {
+impl RateLimiter for StepRateLimiter {
+    type Source = Observer;
+    type Action = (Backoff, f64);
+
+    /// Evaluates the reports that arrived since the previous check, returning the largest
+    /// step-to-baseline ratio with [`Backoff::Yield`] while any scheduler exceeds tolerance,
+    /// [`Backoff::Restore`] once all recover after a yield, and `None` otherwise or without a
+    /// baseline.
+    fn evaluate(&mut self, observer: &Observer) -> Option<(Backoff, f64)> {
         let now = Instant::now();
         let mut slowest: Option<f64> = None;
         observer.samples(self.epoch, self.read, now, |sample| {
@@ -174,19 +211,25 @@ impl Throttling {
         self.ratio = Some(ratio);
         if ratio > 1.0 + self.slowdown {
             self.halved = true;
-            Some((Decision::Halve, ratio))
+            Some((Backoff::Yield, ratio))
         } else if self.halved {
             self.halved = false;
-            Some((Decision::Restore, ratio))
+            Some((Backoff::Restore, ratio))
         } else {
             None
         }
     }
 
-    /// Whether the budgets stand halved, which the end of the preparation
-    /// restores.
-    pub(crate) fn halved(&self) -> bool {
+    fn is_throttled(&self) -> bool {
         self.halved
+    }
+
+    fn latest_ratio(&self) -> Option<f64> {
+        self.ratio
+    }
+
+    fn tolerance(&self) -> f64 {
+        self.slowdown
     }
 }
 
@@ -210,23 +253,25 @@ async fn pass_on(throttle: &Arc<dyn Throttle>, halve: bool) -> Result<Vec<String
         .map_err(|error| error.to_string())?
 }
 
-/// Runs `throttling` as each report of its observers arrives until `done`,
-/// sending its decisions through `throttle`, and restores the budgets at the
-/// end when they stand halved; returns the throttles that were passed on. A
-/// throttle that cannot be passed on is logged: the preparation goes on, at
-/// the budgets the Transfer Servers keep, and the change's report counts only
-/// the throttles that were taken. After each decision `steps` holds the serving
-/// epoch's steps against their baseline as read.
-pub(crate) async fn control(
+/// Runs each observer's [`RateLimiter`] as reports arrive until `done`, forwarding backoff
+/// transitions through `throttle`, and restores the budgets on exit when they stand throttled;
+/// returns the throttles that were passed on. A throttle that cannot be passed on is logged: the
+/// preparation goes on at the budgets the Transfer Servers keep, and the change's report counts
+/// only the throttles that were taken. After each decision `steps` holds the serving epoch's steps
+/// against their baseline as read.
+pub(crate) async fn control<L>(
     throttle: Arc<dyn Throttle>,
-    mut observed: Vec<(Arc<Observer>, Throttling)>,
+    mut observed: Vec<(Arc<Observer>, L)>,
     done: CancellationToken,
     steps: Arc<std::sync::Mutex<StepTime>>,
-) -> Throttles {
+) -> Throttles
+where
+    L: RateLimiter<Source = Observer, Action = (Backoff, f64)>,
+{
     let mut throttled = Throttles::default();
     service::lock(&steps).slowdown = observed
         .iter()
-        .map(|(_, throttling)| throttling.slowdown)
+        .map(|(_, limiter)| limiter.tolerance())
         .fold(0.0, f64::max);
     let mut records: Vec<_> = observed
         .iter()
@@ -242,30 +287,24 @@ pub(crate) async fn control(
                 () = super::observe::next_record(&mut records) => {}
             }
         }
-        let decisions: Vec<_> = observed
+        let actions: Vec<_> = observed
             .iter_mut()
-            .filter_map(|(observer, throttling)| throttling.decide(observer))
+            .filter_map(|(observer, limiter)| limiter.evaluate(observer))
             .collect();
-        let decision = if decisions
+        let action = if actions.iter().any(|(action, _)| *action == Backoff::Yield) {
+            Some(Backoff::Yield)
+        } else if actions
             .iter()
-            .any(|(decision, _)| *decision == Decision::Halve)
+            .any(|(action, _)| *action == Backoff::Restore)
+            && observed.iter().all(|(_, limiter)| !limiter.is_throttled())
         {
-            Some(Decision::Halve)
-        } else if decisions
-            .iter()
-            .any(|(decision, _)| *decision == Decision::Restore)
-            && observed.iter().all(|(_, throttling)| !throttling.halved())
-        {
-            Some(Decision::Restore)
+            Some(Backoff::Restore)
         } else {
             None
         };
-        if let Some(decision) = decision {
-            let ratio = decisions
-                .iter()
-                .map(|(_, ratio)| *ratio)
-                .fold(0.0, f64::max);
-            let halve = decision == Decision::Halve;
+        if let Some(action) = action {
+            let ratio = actions.iter().map(|(_, ratio)| *ratio).fold(0.0, f64::max);
+            let halve = action == Backoff::Yield;
             match pass_on(&throttle, halve).await {
                 Ok(hosts) => {
                     if halve {
@@ -274,28 +313,28 @@ pub(crate) async fn control(
                         throttled.restorations += 1;
                     }
                     info!(
-                        ?decision,
+                        ?action,
                         ratio,
                         ?hosts,
                         "the serving epoch's steps against their baseline changed the \
                          transfers' budgets"
                     );
                 }
-                Err(error) => warn!(?decision, %error, "the transfers' budgets did not change"),
+                Err(error) => warn!(?action, %error, "the transfers' budgets did not change"),
             }
         }
         let mut read = service::lock(&steps);
         if let Some(ratio) = observed
             .iter()
-            .filter_map(|(_, throttling)| throttling.ratio)
+            .filter_map(|(_, limiter)| limiter.latest_ratio())
             .reduce(f64::max)
         {
             read.ratio = Some(ratio);
         }
-        read.halved = observed.iter().any(|(_, throttling)| throttling.halved());
+        read.halved = observed.iter().any(|(_, limiter)| limiter.is_throttled());
         read.throttled = throttled;
     }
-    if observed.iter().any(|(_, throttling)| throttling.halved()) {
+    if observed.iter().any(|(_, limiter)| limiter.is_throttled()) {
         match pass_on(&throttle, false).await {
             Ok(_) => throttled.restorations += 1,
             Err(error) => {
@@ -343,7 +382,7 @@ mod tests {
             observer.record(1, 0, &report(10_000, 10, 32));
             observer.record(1, 0, &report(30_000, 10, 256));
         }
-        let mut throttling = Throttling::new(
+        let mut limiter = StepRateLimiter::new(
             &observer,
             1,
             SLOWDOWN,
@@ -352,21 +391,23 @@ mod tests {
         );
 
         observer.record(1, 0, &report(30_000, 10, 250));
-        assert_eq!(throttling.decide(&observer), None);
+        assert_eq!(limiter.evaluate(&observer), None);
         observer.record(1, 0, &report(90_000, 10, 2048));
-        assert_eq!(throttling.decide(&observer), None);
+        assert_eq!(limiter.evaluate(&observer), None);
         observer.record(1, 0, &report(13_000, 10, 30));
         assert_eq!(
-            throttling.decide(&observer).map(|(decision, _)| decision),
-            Some(Decision::Halve)
+            limiter.evaluate(&observer).map(|(action, _)| action),
+            Some(Backoff::Yield)
         );
+        assert!(limiter.is_throttled());
         // Another scheduler's baseline is its own.
         observer.record(1, 1, &report(13_000, 10, 30));
         observer.record(1, 0, &report(10_500, 10, 30));
         assert_eq!(
-            throttling.decide(&observer).map(|(decision, _)| decision),
-            Some(Decision::Restore)
+            limiter.evaluate(&observer).map(|(action, _)| action),
+            Some(Backoff::Restore)
         );
+        assert!(!limiter.is_throttled());
     }
 
     /// A throttle that sends what it was told.
@@ -392,7 +433,7 @@ mod tests {
         for _ in 0..60 {
             observer.record(1, 0, &report(10_000, 25, 32));
         }
-        let throttling = Throttling::new(
+        let limiter = StepRateLimiter::new(
             &observer,
             1,
             SLOWDOWN,
@@ -403,7 +444,7 @@ mod tests {
         let steps = Arc::new(std::sync::Mutex::new(StepTime::default()));
         let control = tokio::spawn(control(
             Arc::new(Recorded(told)),
-            vec![(Arc::clone(&observer), throttling)],
+            vec![(Arc::clone(&observer), limiter)],
             done.clone(),
             Arc::clone(&steps),
         ));

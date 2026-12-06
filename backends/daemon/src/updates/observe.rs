@@ -218,13 +218,13 @@ pub(crate) async fn next_record(records: &mut [watch::Receiver<u64>]) {
 }
 
 /// One replica's reports a trial reads: the epoch serving it and its pre-switch baseline.
-pub(crate) struct Baseline {
+pub(crate) struct TrialBaseline {
     pub(crate) observer: Arc<Observer>,
     pub(crate) epoch: u64,
     pub(crate) baseline: Option<Rates>,
 }
 
-impl Baseline {
+impl TrialBaseline {
     /// Captures `previous`'s rates over the `span` up to `switch`, when the switch began (the
     /// deployment's `update_config.baseline`).
     pub(crate) fn new(
@@ -388,7 +388,7 @@ pub(crate) fn tuned_config(
 /// trial (`hlse::controller::TRIAL_*`) and states in the update's status ([`TrialReport`]).
 /// It decides nothing: the thresholds are the judging controller's own.
 pub(crate) struct Trial {
-    baselines: Vec<Baseline>,
+    baselines: Vec<TrialBaseline>,
     /// The deployment's writer of its series, which the trial's readings are published to.
     recorder: Option<Recorder>,
     began: Instant,
@@ -409,7 +409,7 @@ impl Trial {
     /// Starts the measurement of an update's trial over `baselines`, the requests having ended
     /// and failed `counts` so far.
     pub(crate) fn begin(
-        baselines: Vec<Baseline>,
+        baselines: Vec<TrialBaseline>,
         counts: (u64, u64),
         target_options: hlse::options::Options,
         kept_options: hlse::options::Options,
@@ -652,7 +652,7 @@ mod tests {
         observer.record(1, 0, &stats(20_000, 10, 500));
         observer.record(1, 0, &stats(20_000, 10, 500));
         let switch = Instant::now();
-        let baseline = Baseline::new(
+        let baseline = TrialBaseline::new(
             Arc::clone(&observer),
             2,
             Some(1),

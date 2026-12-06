@@ -17,7 +17,7 @@ use crate::supervision::processes::Processes;
 use crate::test_support::{Engines, Seen};
 use crate::updates::change::{Serving, Sides};
 use crate::updates::observe::Observer;
-use crate::updates::observe::{Baseline, Trial};
+use crate::updates::observe::{Trial, TrialBaseline};
 use crate::updates::update::{EpochSwitch, Node, Recovery, Update};
 use crate::updates::{Transition, Updater};
 
