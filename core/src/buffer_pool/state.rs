@@ -4240,7 +4240,7 @@ impl BufferPool {
     }
 
     /// Validates all concrete P1 (Isolation) and P2 (Integrity) role invariants (`roles_inv`)
-    /// when restoring a pool from a [`PoolImage`].
+    /// when restoring a pool from a [`Snapshot`].
     pub(crate) fn validate_roles(&self) -> (res: Result<(), String>)
         requires
             self.struct_inv(),

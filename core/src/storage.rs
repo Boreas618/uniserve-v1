@@ -404,6 +404,8 @@ pub struct Segment {
 
 /// A request's number on its queue pair, drawn by the scheduler from a counter and never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(transparent))]
 pub struct RequestId(pub u64);
 
 impl TableKey for RequestId {
@@ -522,6 +524,7 @@ pub enum Medium {
 
 /// What a refused request named that does not fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub enum Cause {
     Owner,
     Position,
@@ -973,6 +976,7 @@ pub enum Request {
 /// `Upcall`, `Move`, `Freed`, `Fixed` and `Returned` respond to no request: they are written under
 /// request number 0, which no request takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub enum Completion {
     Done,
     Refused {

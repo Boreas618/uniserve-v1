@@ -57,7 +57,9 @@ use crate::storage::{
 /// A kind of block, as a session states it in its layout; the pool keeps
 /// its host region by the pool's number of that region.
 pub use crate::storage::Class;
-pub use image::FORMATS;
+
+pub use arena::ArenaState;
+pub use image::{FORMATS, Snapshot};
 pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked};
 
 use arena::Arenas;
@@ -97,6 +99,7 @@ pub(crate) type Taken = Result<Option<Completion>, Cause>;
 /// [`BufferPool::memories`]: what a copy writes, the host parts a group copies with, and where
 /// a block's content is valid ([`Validity`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Memories(pub(crate) u64);
 
 impl Memories {
@@ -441,6 +444,7 @@ impl Memories {
 
 /// Where a block's content is valid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub enum Validity {
     /// In every memory that maps its region: a slot row, which lies in memory of the ranks' own
     /// processes.
@@ -579,6 +583,8 @@ impl Validity {
 /// its group ([`PageTable`]); otherwise runs of units: one run for an encoder output, a trajectory
 /// or a host copy, one run per backing rank of a product, and one more in each memory a `Replicate`
 /// brought it to.
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Block {
     /// The session class it is a block of; `None` for a slot row.
     pub(crate) class: Option<u8>,
@@ -728,6 +734,7 @@ impl Block {
 
 /// One entry of an owner's table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum Held {
     Private(BlockId),
     Shared(BlockId),
@@ -1433,6 +1440,8 @@ pub(crate) fn table_count_in_range(table: &[(u32, Held)], at: u32, end: u32) -> 
 }
 
 /// A request's attachment to one worker group.
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Owner {
     pub(crate) group: GroupId,
     pub(crate) slot: BlockId,
@@ -1443,6 +1452,8 @@ pub(crate) struct Owner {
 }
 
 /// A key's content, per tier.
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Entry {
     pub(crate) class: u8,
     /// One per region that holds a device copy: the block and the epoch on trial that made it.
@@ -1457,6 +1468,8 @@ pub(crate) struct Entry {
 
 /// Work that waits until a worker group's `completed` reaches a stamp. The
 /// stamps of the other groups it still waits for are `rest`.
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum Deferred {
     Release {
         blocks: Vec<BlockId>,
@@ -1504,6 +1517,8 @@ pub(crate) enum Deferred {
 }
 
 /// One worker group of one engine epoch.
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Group {
     /// The device memory its ranks address, as the number of its bit in a
     /// block's validity.
@@ -1580,6 +1595,7 @@ impl Group {
 
 /// Where the result of a copy goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum Target {
     /// An entry of an owner's table: a private clone, or with a key a block
     /// that is cached and pinned for the owner.
@@ -1612,6 +1628,8 @@ pub(crate) enum Target {
 
 /// A copy in flight, run by a worker, the Transfer Server or the
 /// connector. It holds what it reads and what it writes until it has ended.
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Copy {
     pub(crate) memory: Memories,
     pub(crate) reads: Vec<BlockId>,
@@ -1623,6 +1641,7 @@ pub(crate) struct Copy {
 
 /// When a task's copies stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum Deadline {
     /// At this time, in nanoseconds of the host's monotonic clock.
     At(u64),

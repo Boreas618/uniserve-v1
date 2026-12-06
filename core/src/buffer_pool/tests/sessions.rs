@@ -996,7 +996,7 @@ fn a_resumed_move_goes_to_the_queue_pair_whose_allocator_named_it() {
 
     // The target is promoted while the page moves, and the Storage Server passes itself on.
     fixture.lease(target);
-    let image = fixture.pool.to_image().unwrap();
+    let image = fixture.pool.snapshot().unwrap();
     let (pool, outstanding) = BufferPool::resume(image).unwrap();
     fixture.pool = pool;
     let mut tokens = outstanding.into_iter();
@@ -1913,14 +1913,17 @@ fn re_admitting_a_client_while_a_previous_task_runs_does_not_overwrite_its_copie
 /// Restoring an image that holds a live block with zero holders across all holder tables must fail
 /// instead of fabricating a synthetic reference count and violating `safe_inv`.
 #[test]
-fn from_image_rejects_an_image_with_an_unheld_block() {
+fn from_snapshot_rejects_a_snapshot_with_an_unheld_block() {
     let mut fixture = Fixture::new();
     fixture.cached(1, 7);
-    let mut image = fixture.pool.to_image().expect("pool produces a valid image");
-    assert!(!image.blocks.is_empty());
+    let mut snapshot = fixture
+        .pool
+        .snapshot()
+        .expect("pool produces a valid snapshot");
+    assert!(!snapshot.blocks.is_empty());
     // Clear the cache entry holding the cached device block so block 0 has zero holders.
-    image.cache.clear();
-    let err = match BufferPool::from_image(image) {
+    snapshot.cache.clear();
+    let err = match BufferPool::from_snapshot(snapshot) {
         Ok(_) => panic!("unheld block must be rejected"),
         Err(msg) => msg,
     };
@@ -2583,7 +2586,7 @@ fn dual_arena_unpublished_retries_on_resize_and_freed() {
 }
 
 /// Shared physical quota across `[rw, ro]` enforces `units(rw) + units(ro) <= total_granted`
-/// across elastic resizes in both directions, persists borrowed ranges through `PoolImage`, and
+/// across elastic resizes in both directions, persists borrowed ranges through `Snapshot`, and
 /// returns exact original byte intervals so every granted segment withdraws cleanly.
 #[test]
 fn dual_arena_shared_quota_enforces_cap_persists_image_and_conserves_segments() {
@@ -2606,10 +2609,10 @@ fn dual_arena_shared_quota_enforces_cap_persists_image_and_conserves_segments() 
         Some((q, RequestId(10), Completion::Resized { bytes: 4 * PAGE }))
     );
 
-    // Round-trip `PoolImage` with active borrowed ranges, then shrink `ro` down to 1 unit:
+    // Round-trip `Snapshot` with active borrowed ranges, then shrink `ro` down to 1 unit:
     // the 2 borrowed units return to `rw`'s space and 1 own unit returns to `ro`'s space.
-    let img = pool.to_image().expect("to_image");
-    let (mut pool, _) = BufferPool::resume(img).expect("resume preserves dual_borrowed");
+    let snap = pool.snapshot().expect("snapshot");
+    let (mut pool, _) = BufferPool::resume(snap).expect("resume preserves dual_borrowed");
 
     pool.take(
         q,

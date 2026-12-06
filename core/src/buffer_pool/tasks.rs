@@ -1675,6 +1675,103 @@ impl BufferPool {
         Ok(None)
     }
 
+    /// Records one completed prefetch or store copy in the cache and response list while the
+    /// task's response entry is still live.
+    fn done_record_cache(
+        &mut self,
+        task: (QueueId, RequestId),
+        write: BlockId,
+        memory: Memories,
+        key: Key,
+        remote: bool,
+        tokens: u16,
+    )
+        requires
+            old(self).inv(),
+            held_at(old(self).ghost_held@, write) >= 1,
+            (write as int) < old(self).blocks@.len(),
+            old(self).blocks@[write as int].is_some(),
+            !remote ==> held_at(old(self).ghost_priv@, write) == 1,
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            held_eq(final(self).ghost_commit@, old(self).ghost_commit@),
+            final(self).ghost_closing@ == old(self).ghost_closing@,
+            forall|b: BlockId|
+                b != write ==> held_at(final(self).ghost_priv@, b)
+                    == held_at(old(self).ghost_priv@, b),
+            held_at(final(self).ghost_priv@, write) <= held_at(old(self).ghost_priv@, write),
+            remote ==> held_at(final(self).ghost_priv@, write)
+                == held_at(old(self).ghost_priv@, write),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).copies == old(self).copies,
+    {
+        if self.responses_find(task).is_none() {
+            return;
+        }
+        let class = self.block_class(write);
+        let written: Option<(u8, Encoding)> = match class {
+            Some(c) => match self.class(task.0.0, c) {
+                Ok(found) => Some((c, (found.tensors, found.encoding))),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        let done_ok = match self.cache_find(&key) {
+            Some(eidx) if remote => {
+                let same = match self.cache.val_at(eidx).host {
+                    Some((hid, _, _)) => hid == write,
+                    None => false,
+                };
+                if same {
+                    self.cache_mark_remote(eidx);
+                }
+                same
+            }
+            None if remote => false,
+            Some(eidx) => {
+                let entry_class = self.cache.val_at(eidx).class;
+                let has_host = self.cache.val_at(eidx).host.is_some();
+                if !has_host && class == Some(entry_class) {
+                    match written {
+                        Some((_, encoding)) => {
+                            self.retain_block(write);
+                            self.cache_set_host(eidx, Some((write, None, encoding)));
+                            self.set_block_cached(write, Some(key));
+                            self.set_block_valid(write, Validity::In(memory));
+                            true
+                        }
+                        None => false,
+                    }
+                } else {
+                    let (maker, holds) = match self.cache.val_at(eidx).host {
+                        Some((hid, m, _)) => (m, self.block_valid(hid).holds(memory)),
+                        None => (None, false),
+                    };
+                    class == Some(entry_class) && self.visible(maker, task.0.0) && holds
+                }
+            }
+            None => match written {
+                None => false,
+                Some((c, encoding)) => {
+                    self.retain_block(write);
+                    self.set_block_cached(write, Some(key));
+                    self.set_block_valid(write, Validity::In(memory));
+                    let eidx = self.cache_ensure(key, c, tokens);
+                    self.cache_set_host(eidx, Some((write, None, encoding)));
+                    true
+                }
+            },
+        };
+        if done_ok {
+            if let Some(ridx) = self.responses_find(task) {
+                self.responses_push(ridx, key);
+            }
+        }
+    }
+
     /// The next key of a prefetch or of a put is done.
     #[verifier::spinoff_prover]
     pub fn done(&mut self, task: (QueueId, RequestId), tokens: u16)
@@ -1765,67 +1862,7 @@ impl BufferPool {
         }
 
         // A task responded at its deadline caches nothing more.
-        if self.responses_find(task).is_some() {
-            let class = self.block_class(copy.write);
-            let written: Option<(u8, Encoding)> = match class {
-                Some(c) => match self.class(task.0.0, c) {
-                    Ok(found) => Some((c, (found.tensors, found.encoding))),
-                    Err(_) => None,
-                },
-                None => None,
-            };
-            let done_ok = match self.cache_find(&key) {
-                Some(eidx) if remote => {
-                    let same = match self.cache.val_at(eidx).host {
-                        Some((hid, _, _)) => hid == copy.write,
-                        None => false,
-                    };
-                    if same {
-                        self.cache_mark_remote(eidx);
-                    }
-                    same
-                }
-                None if remote => false,
-                Some(eidx) => {
-                    let entry_class = self.cache.val_at(eidx).class;
-                    let has_host = self.cache.val_at(eidx).host.is_some();
-                    if !has_host && class == Some(entry_class) {
-                        match written {
-                            Some((_, encoding)) => {
-                                self.retain_block(copy.write);
-                                self.cache_set_host(eidx, Some((copy.write, None, encoding)));
-                                self.set_block_cached(copy.write, Some(key));
-                                self.set_block_valid(copy.write, Validity::In(copy.memory));
-                                true
-                            }
-                            None => false,
-                        }
-                    } else {
-                        let (maker, holds) = match self.cache.val_at(eidx).host {
-                            Some((hid, m, _)) => (m, self.block_valid(hid).holds(copy.memory)),
-                            None => (None, false),
-                        };
-                        class == Some(entry_class) && self.visible(maker, task.0.0) && holds
-                    }
-                }
-                None => match written {
-                    None => false,
-                    Some((c, encoding)) => {
-                        self.retain_block(copy.write);
-                        self.set_block_cached(copy.write, Some(key));
-                        self.set_block_valid(copy.write, Validity::In(copy.memory));
-                        let eidx = self.cache_ensure(key, c, tokens);
-                        self.cache_set_host(eidx, Some((copy.write, None, encoding)));
-                        true
-                    }
-                },
-            };
-            if done_ok {
-                if let Some(ridx) = self.responses_find(task) {
-                    self.responses_push(ridx, key);
-                }
-            }
-        }
+        self.done_record_cache(task, copy.write, copy.memory, key, remote, tokens);
         proof {
             assert forall|b: BlockId|
                 (if copy_is_priv_write(copy) && b == copy.write {

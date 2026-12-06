@@ -131,9 +131,8 @@ SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "SameRank",
-        "backends/storage-server/src/server/sessions/handoff.rs",
-        "layout.kv_head_offset <= head "
-        "&& head < layout.kv_head_offset + layout.kv_heads",
+        "backends/storage-server/src/server/sessions/arena.rs",
+        "let manifest = Manifest::compute(&request)",
     ),
     (
         "KeyedTail",

@@ -366,7 +366,7 @@ pub enum Question {
 /// One arena: memory mapped once, a GPU's or a host's share, whose bytes its owner's allocator
 /// places.
 #[derive(Debug)]
-pub struct Arena {
+pub struct ArenaState {
     index: u32,
     medium: Medium,
     bytes: u64,
@@ -1429,7 +1429,7 @@ pub struct Arenas {
     /// without a refusal ([`Arenas::refusals`]). Empty while no `migrate` question is open. It
     /// decides only what is counted, so the abstraction leaves it out.
     late: Vec<BlockId>,
-    arenas: Vec<Arena>,
+    arenas: Vec<ArenaState>,
     /// Per group, the last batch its workers ended; a group not listed has ended none.
     completed: Vec<Stamp>,
     /// Per group, the last batch stated to write the owner's pages.
@@ -1481,7 +1481,7 @@ pub ghost struct ArenasView {
     pub outputs: Seq<Output>,
 }
 
-impl Arena {
+impl ArenaState {
     pub closed spec fn view(&self) -> ArenaView {
         ArenaView {
             index: self.index,
@@ -2425,7 +2425,7 @@ proof fn lemma_arena_unique(v: ArenasView, a: int, b: int, index: u32)
     }
 }
 
-fn position(arenas: &Vec<Arena>, index: u32) -> (res: Option<usize>)
+fn position(arenas: &Vec<ArenaState>, index: u32) -> (res: Option<usize>)
     ensures
         match res {
             Some(a) => a < arenas@.len() && arenas@[a as int].index == index,
@@ -2836,7 +2836,7 @@ impl Arenas {
                 None => true,
             },
     {
-        let mut out: Vec<Arena> = Vec::new();
+        let mut out: Vec<ArenaState> = Vec::new();
         let mut i: usize = 0;
         while i < arenas.len()
             invariant
@@ -2860,7 +2860,7 @@ impl Arenas {
             if position(&out, index).is_some() {
                 return None;
             }
-            out.push(Arena { index, medium, bytes, owner, held: Extents::new() });
+            out.push(ArenaState { index, medium, bytes, owner, held: Extents::new() });
             i = i + 1;
         }
         let m = Arenas {
@@ -3064,7 +3064,7 @@ impl Arenas {
     }
 
     /// The arenas, in the order they were stated.
-    pub fn arenas(&self) -> (arenas: &[Arena])
+    pub fn arenas(&self) -> (arenas: &[ArenaState])
         ensures
             arenas@.len() == self.view().arenas.len(),
             forall|a: int| 0 <= a < arenas@.len() ==> (#[trigger] arenas@[a]).view() == self.view().arenas[a],
@@ -10219,7 +10219,7 @@ impl Machine for Arenas {
 #[cfg_attr(not(verus_keep_ghost), derive(Clone))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
-pub struct ImageArena {
+pub struct ArenaSnapshot {
     pub index: u32,
     pub medium: Medium,
     pub bytes: u64,
@@ -10233,7 +10233,7 @@ pub struct ImageArena {
 #[cfg_attr(not(verus_keep_ghost), derive(Clone))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
-pub struct ImageLedger {
+pub struct LedgerSnapshot {
     pub owner: QueueId,
     pub lessee: QueueId,
     /// Every name: a block and a queue pair whose tables name its pages.
@@ -10241,7 +10241,7 @@ pub struct ImageLedger {
     pub lessee_open: bool,
     /// The blocks stated fixed while the open `migrate` question waits for its answer.
     pub late: Vec<BlockId>,
-    pub arenas: Vec<ImageArena>,
+    pub arenas: Vec<ArenaSnapshot>,
     pub completed: Vec<Stamp>,
     pub writers: Vec<Stamp>,
     pub retirements: Vec<Retirement>,
@@ -10317,7 +10317,7 @@ pub open spec fn arena_state(a: ArenaView) -> (u32, Medium, u64, Seq<Held>) {
     (a.index, a.medium, a.bytes, a.held)
 }
 
-pub open spec fn image_arena_state(a: ImageArena) -> (u32, Medium, u64, Seq<Held>) {
+pub open spec fn arena_snapshot_state(a: ArenaSnapshot) -> (u32, Medium, u64, Seq<Held>) {
     (a.index, a.medium, a.bytes, a.held@)
 }
 
@@ -10351,15 +10351,15 @@ pub open spec fn ledger_state(v: ArenasView) -> LedgerState {
     }
 }
 
-impl ImageLedger {
-    /// The ledger's state the image states.
+impl LedgerSnapshot {
+    /// The ledger's state the snapshot states.
     pub open spec fn state(&self) -> LedgerState {
         LedgerState {
             owner: self.owner,
             lessee: self.lessee,
             names: ISet::new(|e: (BlockId, QueueId)| self.names@.contains(e)),
             lessee_open: self.lessee_open,
-            arenas: self.arenas@.map_values(|a: ImageArena| image_arena_state(a)),
+            arenas: self.arenas@.map_values(|a: ArenaSnapshot| arena_snapshot_state(a)),
             completed: self.completed@,
             writers: self.writers@,
             retirements: self.retirements@.map_values(|r: Retirement| retirement_state(r)),
@@ -10511,7 +10511,7 @@ impl Arenas {
     /// held for it, every retired range waiting for a retirement and every moving range the
     /// destination of a move, and no demand waiting while no question is open. Its outputs are
     /// none.
-    pub fn restore(image: &ImageLedger) -> (res: Option<Arenas>)
+    pub fn restore(image: &LedgerSnapshot) -> (res: Option<Arenas>)
         ensures
             match res {
                 Some(m) => m.wf() && ledger_state(m.view()) == image.state(),
@@ -10519,7 +10519,7 @@ impl Arenas {
             },
     {
         let owner = image.owner;
-        let mut arenas: Vec<Arena> = Vec::new();
+        let mut arenas: Vec<ArenaState> = Vec::new();
         let mut a: usize = 0;
         while a < image.arenas.len()
             invariant
@@ -10528,7 +10528,7 @@ impl Arenas {
                 forall|x: int| 0 <= x < a ==> {
                     &&& (#[trigger] arenas@[x]).owner == owner
                     &&& arena_wf(arenas@[x].held@, arenas@[x].bytes)
-                    &&& arena_state(arenas@[x].view()) == image_arena_state(image.arenas@[x])
+                    &&& arena_state(arenas@[x].view()) == arena_snapshot_state(image.arenas@[x])
                 },
                 forall|x: int, y: int|
                     #![trigger arenas@[x], arenas@[y]]
@@ -10542,7 +10542,7 @@ impl Arenas {
             if position(&arenas, stated.index).is_some() {
                 return None;
             }
-            arenas.push(Arena {
+            arenas.push(ArenaState {
                 index: stated.index,
                 medium: stated.medium,
                 bytes: stated.bytes,
@@ -11028,11 +11028,11 @@ impl Arenas {
 impl Arenas {
     /// The ledger as an image states it ([`Arenas::restore`]); `None` while outputs wait to be
     /// taken, which an image does not keep.
-    pub fn stated(&self) -> Option<ImageLedger> {
+    pub fn stated(&self) -> Option<LedgerSnapshot> {
         if !self.outputs.is_empty() {
             return None;
         }
-        Some(ImageLedger {
+        Some(LedgerSnapshot {
             owner: self.owner,
             lessee: self.lessee,
             names: self
@@ -11045,7 +11045,7 @@ impl Arenas {
             arenas: self
                 .arenas
                 .iter()
-                .map(|arena| ImageArena {
+                .map(|arena| ArenaSnapshot {
                     index: arena.index,
                     medium: arena.medium,
                     bytes: arena.bytes,
