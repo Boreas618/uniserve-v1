@@ -447,25 +447,6 @@ pub(crate) const PAGES: Lending<11> = Lending {
     ],
 };
 
-/// `hlse::context::Pages` in compact per-page mode (`PerPageStrategy::Compact`): removes kernel
-/// write access to `scales` (global `pool_scales` in `table_ro`) and `written` (`table_ro`,
-/// maintained by the base at publish/reset).
-pub(crate) const PAGES_COMPACT: Lending<11> = Lending {
-    access: [
-        Access::Write,
-        Access::Read,
-        Access::Read,
-        Access::Read,
-        Access::Read,
-        Access::Read,
-        Access::Read,
-        Access::Read,
-        Access::Write,
-        Access::Read,
-        Access::Write,
-    ],
-};
-
 /// `hlse::context::Field`: the requests' span offsets, lengths, pages, checkpoints and
 /// checkpoint pages (read-only), the field's view of the device arena (writable), the page after
 /// each token and the requests' query counts (read-only).
