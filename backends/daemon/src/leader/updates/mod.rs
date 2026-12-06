@@ -7,7 +7,7 @@
 //! - an epoch (engines of another build, build configuration, checkpoint) or replaced Storage
 //!   Server: an update in its epoch form, target engines started beside the serving ones;
 //! - an edit of host code alone in the modules (the root package's or the built-in packages': a
-//!   `Schedule`, `Handler`, `Controller`, `Processor`, `KvPolicy` or `Probe`, in whichever crate
+//!   `Schedule`, `Handler`, `Controller`, `Processor`, `KvConnector` or `Probe`, in whichever crate
 //!   it lies), which leaves every module's device slice and the device probes as they were: an
 //!   update in its program form, each replica's engine taking the program at its next step
 //!   boundary (`Effect::Program`), the updater deciding from each replica's end whether the

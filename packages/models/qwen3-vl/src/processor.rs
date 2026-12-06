@@ -818,7 +818,7 @@ mod tests {
     /// it states the size of the image whose bytes are `width:height`, and refuses any other.
     struct Probe;
 
-    impl hlse::objects::MediaObject for Probe {
+    impl hlse::objects::Media for Probe {
         fn decode_image(&self, _bytes: &[u8]) -> SdkResult<(u32, u32, Vec<u8>)> {
             Err(Error::new("a processor probes images, it decodes none"))
         }
@@ -911,8 +911,8 @@ mod tests {
         ) -> SdkResult<Vec<u8>> {
             use hlse::interface::Interface;
             assert_eq!(interface, "Media");
-            let mut probe: Box<dyn hlse::objects::MediaObject> = Box::new(Probe);
-            <dyn hlse::objects::MediaObject as Interface>::dispatch(&mut *probe, method, input)
+            let mut probe: Box<dyn hlse::objects::Media> = Box::new(Probe);
+            <dyn hlse::objects::Media as Interface>::dispatch(&mut *probe, method, input)
         }
 
         fn startup(&mut self, interface: &str) -> SdkResult<u32> {
@@ -1083,7 +1083,7 @@ mod tests {
         image: Option<&'static str>,
     }
 
-    impl hlse::objects::CheckpointObject for Files {
+    impl hlse::objects::Checkpoint for Files {
         fn file(&self, name: &str) -> SdkResult<Vec<u8>> {
             match (name, self.image) {
                 ("chat_template.jinja", _) => Ok(TEMPLATE.as_bytes().to_vec()),
@@ -1092,45 +1092,8 @@ mod tests {
             }
         }
 
-        fn holds(&self, _name: &str) -> SdkResult<bool> {
-            Ok(false)
-        }
-
-        fn tensor(
-            &self,
-            _name: &str,
-            _axis: u32,
-            _split: hlse::mesh::Split,
-            _dtype: u32,
-            _layout: hlse::checkpoint::Layout,
-        ) -> SdkResult<u32> {
-            Err(Error::new("a processor reads no tensor"))
-        }
-
-        fn select(
-            &self,
-            _parts: &[hlse::abi::Part],
-            _shape: &[u64],
-            _dtype: u32,
-            _layout: hlse::checkpoint::Layout,
-        ) -> SdkResult<u32> {
-            Err(Error::new("a processor reads no tensor"))
-        }
-
-        fn mesh(&self, _block: &str) -> SdkResult<hlse::mesh::DeviceMesh> {
-            Err(Error::new("a processor is placed in no block"))
-        }
-
         fn format(&self) -> String {
             "safetensors".to_owned()
-        }
-
-        fn drafts(&self) -> u32 {
-            0
-        }
-
-        fn acceptance(&self) -> hlse::progress::Acceptance {
-            hlse::progress::Acceptance::default()
         }
 
         fn chat(&self) -> SdkResult<hlse::processor::ChatOptions> {
@@ -1151,12 +1114,12 @@ mod tests {
             input: &[u8],
         ) -> SdkResult<Vec<u8>> {
             use hlse::interface::Interface;
-            use hlse::objects::CheckpointObject;
+            use hlse::objects::Checkpoint;
 
             match interface {
                 "Checkpoint" => {
                     assert_eq!(handle, 7);
-                    <dyn CheckpointObject as Interface>::dispatch(&mut self.0, method, input)
+                    <dyn Checkpoint as Interface>::dispatch(&mut self.0, method, input)
                 }
                 _ => Media.call(handle, interface, method, input),
             }

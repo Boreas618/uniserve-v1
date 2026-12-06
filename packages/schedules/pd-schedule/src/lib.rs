@@ -190,6 +190,8 @@ fn prefill_group(step: &Packing<'_>, range: Range<usize>, request: &Request) -> 
     range.min_by_key(|&group| (Reverse(groups[group].hit(request)), step.load(group), group))
 }
 
+impl hlse::Checkpointable for Disaggregated {}
+
 impl Schedule for Disaggregated {
     fn pick<'s>(
         &mut self,
@@ -245,7 +247,7 @@ impl Schedule for Disaggregated {
                 else {
                     continue;
                 };
-                step.handoff(held, index);
+                step.transfer(held, index);
                 index
             };
 
@@ -301,7 +303,7 @@ impl Schedule for Disaggregated {
 /// Registers the schedule with the deployment's targets: `pinned` prefill groups when stated
 /// (a static split), as many as the latencies ask otherwise.
 pub fn register(targets: Targets, pinned: Option<usize>) {
-    register::schedule(Disaggregated::new(targets, pinned));
+    register::policy::schedule(Disaggregated::new(targets, pinned));
 }
 
 #[cfg(test)]

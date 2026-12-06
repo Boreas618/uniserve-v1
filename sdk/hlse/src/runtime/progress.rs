@@ -821,8 +821,9 @@ impl Op for CommitEntries {
 /// others'.
 ///
 /// The package that registers the field's writer (the paged-attention kernels' `KvWrite`)
-/// answers it ([`crate::register::answer`]), on the host with the selector its write takes: the
-/// answer is a value the base keeps with the runner, so asking it launches nothing.
+/// answers it through [`Kernel::query`](crate::kernel::Kernel::query), on the host with the
+/// selector its write takes: the answer is a value the base keeps with the runner, so asking it
+/// launches nothing.
 pub struct KeptEntries;
 
 /// The arguments of [`KeptEntries`]: what the base's layout of the field states.
@@ -839,6 +840,7 @@ pub struct KeptEntriesArgs {
 }
 
 impl Query for KeptEntries {
+    const KERNEL: &'static str = "kv_write";
     const NAME: &'static str = "kept_entries";
     type Args = KeptEntriesArgs;
     type Answer = bool;

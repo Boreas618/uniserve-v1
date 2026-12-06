@@ -11,6 +11,8 @@ use hlse::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 /// The schedule that decides nothing.
 struct Starvation;
 
+impl hlse::Checkpointable for Starvation {}
+
 impl Schedule for Starvation {
     fn pick<'s>(
         &mut self,
@@ -36,5 +38,5 @@ impl Schedule for Starvation {
 }
 
 fn main() {
-    register::schedule(Starvation);
+    register::policy::schedule(Starvation);
 }

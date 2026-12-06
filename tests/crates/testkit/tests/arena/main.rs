@@ -135,6 +135,8 @@ struct Lockstep {
     calls: u64,
 }
 
+impl hlse::Checkpointable for Lockstep {}
+
 impl Allocator for Lockstep {
     fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
         self.calls += 1;

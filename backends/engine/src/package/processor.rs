@@ -7,14 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hlse::interface::Interface;
-use hlse::objects::{CheckpointObject, MediaObject, VocabularyObject};
+use hlse::objects::{Checkpoint, Media};
 use hlse::processor::{
     ChatOptions, Completion, Decoded, Messages, Muxing, Prompt, Refusal, Served, Video,
 };
 use hlse::request::Media as Record;
-use registry::{
-    Access, Budget, Extent, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Term,
-};
+use registry::{Access, Budget, Extent, Handle, Handles, HostObject, Module, ObjectEntry, Term};
 use registry::{Registry, decode_borrowed, reply};
 use serde::{Deserialize, Serialize};
 use service::lock;
@@ -33,8 +31,11 @@ const CAPABILITIES: u32 = 5;
 const DUMMY_REQUESTS: u32 = 6;
 const DELIMITERS: u32 = 7;
 
-/// The ordinal of `CheckpointObject::chat`, the deployment's chat options.
+/// Method ordinals of `Checkpoint` served by a processor's checkpoint handle (`sdk/hlse`).
+const FILE: u32 = 0;
 const CHAT: u32 = 8;
+const TOKEN_ID: u32 = 9;
+const ENCODE: u32 = 10;
 
 /// The generations whose pools stay open: the serving one and those requests in flight still
 /// name, as an update leaves at most one generation on trial beside the kept one.
@@ -292,11 +293,17 @@ impl Processors {
             return Ok(());
         };
         let mut objects = crate::stats::objects();
-        objects.register_backend(FileBackend {
+        let files = FileBackend {
             files: Files::over(self.checkpoint.clone(), self.base.clone()),
             chat: Arc::clone(&self.chat),
-        });
-        objects.register_charged_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
+            vocabulary: self.vocabulary.clone(),
+        };
+        if self.vocabulary.is_some() {
+            objects.register_backend_service(files, Access::Read);
+        } else {
+            objects.register_backend(files);
+        }
+        objects.register_charged_service::<dyn Media>(Box::new(HostMedia), Access::Read);
         let mut registry = Registry::with_builtins(
             &pool.builtins,
             pool.package.as_ref(),
@@ -453,19 +460,20 @@ impl Pool {
 
     fn open(&self) -> Result<Instance, String> {
         let mut objects = crate::stats::objects();
-        objects.register_backend(FileBackend {
+        // A processor that tokenizes prompts of its own (`Processor::process`) reads the
+        // checkpoint's tokenizer, or its base's, parsed once for every instance and exposed on
+        // the `Checkpoint` startup service alongside the per-call lent handle.
+        let files = FileBackend {
             files: Files::over(self.checkpoint.clone(), self.base.clone()),
             chat: Arc::clone(&self.chat),
-        });
-        objects.register_charged_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
-        // A processor that tokenizes prompts of its own (`Processor::process`) reads the
-        // checkpoint's tokenizer, or its base's, parsed once for every instance.
-        if let Some(vocabulary) = &self.vocabulary {
-            objects.register_service::<dyn VocabularyObject>(
-                Box::new(vocabulary.clone()),
-                Access::Read,
-            );
+            vocabulary: self.vocabulary.clone(),
+        };
+        if self.vocabulary.is_some() {
+            objects.register_backend_service(files, Access::Read);
+        } else {
+            objects.register_backend(files);
         }
+        objects.register_charged_service::<dyn Media>(Box::new(HostMedia), Access::Read);
         let mut registry = Registry::with_builtins(
             &self.builtins,
             self.package.as_ref(),
@@ -515,16 +523,16 @@ impl Vocabulary {
     }
 }
 
-impl VocabularyObject for Vocabulary {
+impl Vocabulary {
     fn token_id(&self, token: &str) -> Option<u32> {
         self.0.token_to_id(token)
     }
 
-    fn encode(&self, text: &str) -> hlse::Result<Vec<u32>> {
+    fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
         self.0
             .encode(text, false)
             .map(|encoding| encoding.get_ids().to_vec())
-            .map_err(|error| hlse::Error::new(format!("tokenizing a prompt: {error}")))
+            .map_err(|error| format!("tokenizing a prompt: {error}"))
     }
 }
 
@@ -534,7 +542,7 @@ fn lend_checkpoint(registry: &mut Registry, architecture: &str) -> Result<Handle
     registry
         .objects_for(PROCESSOR, architecture)
         .lend_payload(
-            <dyn CheckpointObject as Interface>::NAME,
+            <dyn Checkpoint as Interface>::NAME,
             (),
             Extent::whole(),
             Access::Read,
@@ -543,20 +551,21 @@ fn lend_checkpoint(registry: &mut Registry, architecture: &str) -> Result<Handle
         .map_err(|fault| format!("lending the processor of {architecture} its checkpoint: {fault}"))
 }
 
-/// The checkpoint a processor is opened over: its files and the deployment's chat options, and
-/// no tensor.
+/// The checkpoint a processor is opened over: its files, the deployment's chat options, and
+/// (when serving media) its tokenizer vocabulary, with no tensor weights.
 struct FileBackend {
     files: Files,
     chat: Arc<ChatOptions>,
+    vocabulary: Option<Vocabulary>,
 }
 
-impl InterfaceBackend for FileBackend {
+impl HostObject for FileBackend {
     fn interface(&self) -> &'static str {
-        <dyn CheckpointObject as Interface>::NAME
+        <dyn Checkpoint as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        <dyn CheckpointObject as Interface>::ACCESS
+        <dyn Checkpoint as Interface>::ACCESS
             .get(method as usize)
             .copied()
             .unwrap_or(Access::Read)
@@ -570,13 +579,29 @@ impl InterfaceBackend for FileBackend {
         input: &[u8],
     ) -> hlse::Result<Vec<u8>> {
         match method {
-            0 => {
+            FILE => {
                 let (name,): (&str,) = decode_borrowed(input)?;
                 reply(self.files.read(name))
             }
             CHAT => reply::<ChatOptions>(Ok(self.chat.as_ref().clone())),
+            TOKEN_ID => {
+                let (token,): (&str,) = decode_borrowed(input)?;
+                reply::<Option<u32>>(Ok(self
+                    .vocabulary
+                    .as_ref()
+                    .and_then(|vocab| vocab.token_id(token))))
+            }
+            ENCODE => {
+                let (text,): (&str,) = decode_borrowed(input)?;
+                match &self.vocabulary {
+                    Some(vocab) => reply(vocab.encode(text)),
+                    None => {
+                        reply::<Vec<u32>>(Err("this checkpoint serves no vocabulary".to_owned()))
+                    }
+                }
+            }
             other => Err(hlse::Error::new(format!(
-                "a processor's checkpoint lends its files and chat options alone, not method {other} of {}",
+                "a processor's checkpoint lends its files, chat options, and vocabulary alone, not method {other} of {}",
                 self.interface()
             ))),
         }

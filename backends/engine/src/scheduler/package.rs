@@ -50,10 +50,11 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use hlse::Checkpointable;
 use hlse::decision::Brand;
 use hlse::interface::Stub;
 use hlse::model::Forward;
-use hlse::objects::{ClockObject, QueueObject, RequestStoreObject};
+use hlse::objects::Scheduler as SchedulerHost;
 use hlse::options::Options;
 use hlse::request::Request as View;
 use hlse::schedule::{Block, Bucket, Budget, Group, Schedule as _, Shortage};
@@ -131,8 +132,28 @@ pub(crate) struct Inputs {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Records(Arc<Mutex<Inputs>>);
 
-impl RequestStoreObject for Records {
-    fn field(&self, request: u64, field: u32) -> u64 {
+impl Records {
+    /// A schedule reads the base's clock at the step's instant: one instant through the whole
+    /// call, on the clock its requests' instants are stated in.
+    pub(super) fn now(&self) -> u64 {
+        lock(&self.0).now.unwrap_or_else(registry::clock::now)
+    }
+}
+
+impl SchedulerHost for Records {
+    fn options(&self) -> Vec<u8> {
+        lock(&self.0).options.clone()
+    }
+
+    fn group_hit(&self, group: u32, request: u64) -> u32 {
+        lock(&self.0)
+            .hits
+            .get(&(group, request))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn request_field(&self, request: u64, field: u32) -> u64 {
         let inputs = lock(&self.0);
         let Some(fields) = inputs.fields.get(&request) else {
             return 0;
@@ -151,39 +172,17 @@ impl RequestStoreObject for Records {
         }
     }
 
-    fn output(&self, _request: u64, _name: &str) -> Vec<f32> {
+    fn request_output(&self, _request: u64, _name: &str) -> Vec<f32> {
         Vec::new()
     }
 
-    fn extra(&self, request: u64, name: &str) -> Option<String> {
+    fn request_extra(&self, request: u64, name: &str) -> Option<String> {
         let inputs = lock(&self.0);
         let extras = inputs.extras.get(&request)?;
         extras
             .iter()
             .find(|(field, _)| field == name)
             .map(|(_, value)| value.clone())
-    }
-}
-
-/// A schedule reads the base's clock at the step's instant: one instant through the whole call,
-/// on the clock its requests' instants are stated in.
-impl ClockObject for Records {
-    fn now(&self) -> u64 {
-        lock(&self.0).now.unwrap_or_else(registry::clock::now)
-    }
-}
-
-impl QueueObject for Records {
-    fn options(&self) -> Vec<u8> {
-        lock(&self.0).options.clone()
-    }
-
-    fn group_hit(&self, group: u32, request: u64) -> u32 {
-        lock(&self.0)
-            .hits
-            .get(&(group, request))
-            .copied()
-            .unwrap_or(0)
     }
 }
 
@@ -827,13 +826,12 @@ fn opened(
 }
 
 /// The object table of a schedule's instance: what every host lends (`crate::stats::objects`),
-/// with the scheduler's queue and the requests it states (`Queue`, `RequestStore`), and the
-/// clock at the step's instant.
+/// with the scheduler's queue and requests (`Scheduler`), and the clock at the step's instant.
 pub(crate) fn objects(records: &Records) -> Objects {
     let mut objects = crate::stats::objects();
-    objects.register_service::<dyn QueueObject>(Box::new(records.clone()), Access::Read);
-    objects.register_service::<dyn RequestStoreObject>(Box::new(records.clone()), Access::Read);
-    objects.register_service::<dyn ClockObject>(Box::new(records.clone()), Access::Read);
+    objects.register_service::<dyn SchedulerHost>(Box::new(records.clone()), Access::Read);
+    let clock = records.clone();
+    objects.set_clock(move || clock.now());
     objects
 }
 

@@ -6,10 +6,10 @@
 //! crate declares operators (such as `layers`), and any package registers kernels for them.
 //!
 //! A query is what the base asks a package's kernels on the host, before it computes with them:
-//! a type implementing [`Query`] (a name, typed arguments and a typed answer), answered by an
-//! [`Answer<Q>`] registered under `Q::NAME[/path]` beside the kernels it speaks for. An answer
-//! is a value computed from its arguments, the device's properties and what the package
-//! registered, so asking one launches nothing and lends no tensor.
+//! a type implementing [`Query`] (a target kernel path, query kind, typed arguments and a typed
+//! answer), answered by [`Kernel::query`] on the registered kernel itself. An answer is computed
+//! from its arguments, the device's properties and the kernel's own configuration, launching
+//! nothing and lending no tensor.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -394,12 +394,18 @@ pub fn listed<'a, const N: usize>(operator: &str, arguments: Vec<Arg<'a>>) -> Re
 pub trait Kernel<O: Op>: 'static {
     /// Computes the operator on `arguments`.
     fn launch(&self, arguments: O::Args<'_>) -> Result<()>;
+
+    /// Answers a host-side static query (`kind`, encoded `input`) about this kernel without
+    /// launching device work, returning `Ok(None)` when this kernel does not answer `kind`.
+    fn query(&self, _kind: &str, _input: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
 }
 
 impl<O: Op> Interface for dyn Kernel<O> {
     const NAME: &'static str = "Kernel";
-    const METHODS: &'static [&'static str] = &["launch", "launch_arguments"];
-    const ACCESS: &'static [Access] = &[Access::Read, Access::Read];
+    const METHODS: &'static [&'static str] = &["launch", "launch_arguments", "query"];
+    const ACCESS: &'static [Access] = &[Access::Read, Access::Read, Access::Read];
 
     fn dispatch(kernel: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
         match method {
@@ -420,6 +426,10 @@ impl<O: Op> Interface for dyn Kernel<O> {
                 let listed: Vec<Argument> = abi::decode(input)?;
                 let made = O::launch_listed(&*kernel, &listed)?;
                 output(&made)
+            }
+            2 => {
+                let (kind, payload): (String, Vec<u8>) = abi::decode(input)?;
+                output(&kernel.query(&kind, &payload)?)
             }
             _ => Err(unknown(Self::NAME, method)),
         }
@@ -526,49 +536,35 @@ pub fn call<O: Op>(arguments: O::Args<'_>) -> Result<()> {
     Ok(())
 }
 
-/// A question the base asks on the host about the kernels a package registered, such as whether
-/// a cache writer keeps a verification's drafts ([`crate::progress::KeptEntries`]). The base
-/// asks it at `Self::NAME`, where the answer registered at the longest covering path
-/// ([`crate::register::answer`]) replies with a value.
+/// A question the base asks on the host about a registered kernel, such as whether a cache writer
+/// keeps a verification's drafts ([`crate::progress::KeptEntries`]). The base resolves the kernel
+/// registered at the longest covering path for [`Self::KERNEL`] and calls [`Kernel::query`] with
+/// [`Self::NAME`].
 pub trait Query: 'static {
-    /// The query's name, the first segment of its answers' keys.
+    /// The operator kernel path prefix that answers this query (for example `"kv_write"`).
+    const KERNEL: &'static str;
+
+    /// The query kind passed to [`Kernel::query`].
     const NAME: &'static str;
 
     /// What the base asks with: plain values, no tensor.
     type Args: Serialize + DeserializeOwned;
 
-    /// What an answer replies.
+    /// What the kernel replies.
     type Answer: Serialize + DeserializeOwned;
 }
 
-/// A package's answer to the query `Q`.
-///
-/// The base asks before it computes with the package's kernels (while it builds a runner, before
-/// a generation has loaded any kernel module), so an answer is decided on the host: from its
-/// arguments, the device's properties ([`crate::compute::properties`]) and what the package
-/// registered, launching no kernel and calling no operator.
-pub trait Answer<Q: Query>: 'static {
-    /// The answer to `arguments`.
-    ///
-    /// # Errors
-    ///
-    /// Arguments the package answers nothing for.
-    fn answer(&self, arguments: Q::Args) -> Result<Q::Answer>;
-}
-
-impl<Q: Query> Interface for dyn Answer<Q> {
-    const NAME: &'static str = "Answer";
-    const METHODS: &'static [&'static str] = &["answer"];
-    const ACCESS: &'static [Access] = &[Access::Read];
-
-    fn dispatch(answer: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
-        match method {
-            0 => {
-                let arguments: Q::Args = abi::decode(input)?;
-
-                output(&answer.answer(arguments)?)
-            }
-            _ => Err(unknown(Self::NAME, method)),
-        }
+/// Decodes `input` as `Q::Args`, runs `answer`, and encodes the reply when `kind == Q::NAME`;
+/// returns `Ok(None)` for any other query kind.
+pub fn answer_query<Q: Query>(
+    kind: &str,
+    input: &[u8],
+    answer: impl FnOnce(Q::Args) -> Result<Q::Answer>,
+) -> Result<Option<Vec<u8>>> {
+    if kind != Q::NAME {
+        return Ok(None);
     }
+    let arguments: Q::Args = abi::decode(input)?;
+    let reply = answer(arguments)?;
+    Ok(Some(abi::encode(&reply)?))
 }

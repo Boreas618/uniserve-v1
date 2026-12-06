@@ -2,7 +2,8 @@
 //! model's prompt and parses what the model generates back into the message the API returns.
 //!
 //! A model package implements [`Processor`] beside its [`Model`](crate::model::Model) and
-//! registers it at the architecture its checkpoints declare (`hlse::register::processor`).
+//! registers them together at the architecture its checkpoints declare
+//! (`hlse::register::model::with_processor`).
 //! The base opens it once per checkpoint, over the checkpoint's files (its chat template, its
 //! tokenizer's special tokens), and calls it for every chat request of the architecture:
 //!

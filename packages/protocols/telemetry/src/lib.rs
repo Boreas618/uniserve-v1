@@ -209,14 +209,14 @@ fn rows<T: serde::de::DeserializeOwned>(
 
 /// Registers the Prometheus `/metrics` handler.
 pub fn register() {
-    hlse::register::handler("/metrics", Prometheus);
+    hlse::register::protocol::handler("/metrics", Prometheus);
 }
 
 /// Registers the Prometheus `/metrics` handler and the push of the deployment's series and
 /// events to the OTLP collector `config` states (`telemetry.otlp`), from a deployment's `main`.
 pub fn register_with(config: OtlpConfig) {
     register();
-    hlse::register::probe("telemetry.otlp", OtlpProbe::new(config));
+    hlse::register::protocol::probe("telemetry.otlp", OtlpProbe::new(config));
 }
 
 #[cfg(test)]

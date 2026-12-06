@@ -1,4 +1,4 @@
-//! Model-agnostic `MediaObject` host backend over `backends/media`.
+//! Model-agnostic `Media` host backend over `backends/media`.
 //!
 //! Exposes pure container decoding, probing, LANCZOS image resizing, H.264/AAC encoding, and MP4
 //! muxing to host-side WebAssembly packages (`Processor`, `Handler`) with zero model knowledge,
@@ -20,7 +20,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use hlse::objects::MediaObject;
+use hlse::objects::Media;
 use hlse::{Error, Result};
 use media::codec::{Rgb24Frames, encode_audio_track, encode_video_unit};
 use media::mux::Container;
@@ -125,7 +125,7 @@ fn result_bytes(what: &str, factors: &[u64]) -> Result<usize> {
         })
 }
 
-/// Stateless host service implementing [`MediaObject`] over `backends/media`.
+/// Stateless host service implementing [`Media`] over `backends/media`.
 ///
 /// A call made while a handler handles a request (the request attached to its thread,
 /// `service::span::attach`) is a stage of that request: reading a medium (a probe or a decode)
@@ -139,7 +139,7 @@ fn stage(stage: Stage) -> Option<span::Guard> {
     span::request(stage, span::current())
 }
 
-impl MediaObject for HostMedia {
+impl Media for HostMedia {
     fn decode_image(&self, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         let _fetch = stage(Stage::Fetch);
         // The probe checks the format and the size the header states against the readers' pixel

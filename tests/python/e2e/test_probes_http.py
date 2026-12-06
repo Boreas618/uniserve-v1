@@ -112,7 +112,7 @@ impl Probe for ForwardTime {
 }
 
 pub fn register() {
-    register::probe("forward_time", ForwardTime);
+    register::protocol::probe("forward_time", ForwardTime);
 }
 """
 

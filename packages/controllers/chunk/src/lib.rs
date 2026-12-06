@@ -57,6 +57,8 @@ impl Chunk {
 /// How often the controller reads and the span it reads over.
 const PERIOD: Duration = secs(10);
 
+impl hlse::Checkpointable for Chunk {}
+
 impl Controller for Chunk {
     fn period(&self) -> Duration {
         PERIOD
@@ -100,7 +102,7 @@ impl Controller for Chunk {
 
 /// Registers the controller `chunk` with `bounds`.
 pub fn register(bounds: Bounds) {
-    register::controller("chunk", Chunk::new(bounds));
+    register::policy::controller("chunk", Chunk::new(bounds));
 }
 
 #[cfg(test)]

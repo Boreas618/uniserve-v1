@@ -150,7 +150,7 @@ impl Handler for Greedy {
 
 fn main() {
     qwen3::register();
-    hlse::register::handler("/v1/echo", Echo);
+    hlse::register::protocol::handler("/v1/echo", Echo);
     // At the built-in chat endpoint's own path: the deployment's registration covers it.
-    hlse::register::handler("/v1/chat/completions", Greedy);
+    hlse::register::protocol::handler("/v1/chat/completions", Greedy);
 }

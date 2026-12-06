@@ -1,19 +1,17 @@
-//! Wire-protocol [`InterfaceBackend`], [`RequestStoreObject`], and [`OperatorBackend`] adapters
-//! shared across [`TensorHost`] and [`super::ShapeHost`], plus [`tensor_objects`].
+//! Wire-protocol [`HostObject`], [`Scheduler`], [`Tracer`], and [`sanitizer::CompareHook`]
+//! adapters shared across [`TensorHost`] and [`super::ShapeHost`], plus [`tensor_objects`].
 
 use std::sync::{Arc, Mutex};
 
 use hlse::checkpoint::Layout;
 use hlse::interface::Interface;
 use hlse::mesh::{DeviceMesh, Split};
-use hlse::objects::{
-    CheckpointObject, DeviceObject, GraphObject, ModuleObject, RequestStoreObject, TensorObject,
-};
+use hlse::objects::{Checkpoint, Device, Module, Runner, Scheduler, Tensor};
 use hlse::progress::Acceptance;
 use registry::{
-    Access, Argument, Fault, Handle, Handles, InterfaceBackend, ObjectEntry, Objects,
-    OperatorBackend, check_operator_arguments, decode_borrowed, module_extra_borrows, ok_reply,
-    reply, tensor_extra_borrows,
+    Access, Argument, Fault, Handle, Handles, HostObject, ObjectEntry, Objects, Tracer,
+    check_operator_arguments, decode_borrowed, module_extra_borrows, ok_reply, reply, sanitizer,
+    tensor_extra_borrows,
 };
 use service::lock;
 use tensor::DType;
@@ -22,7 +20,7 @@ use super::launch::axis_of;
 use super::{Record, TensorHost, dtype, record_field};
 
 /// Looks up the receiver access right for `method` on `I`, falling back to `default` for
-/// out-of-range method ids (which [`InterfaceBackend::call`] rejects as unknown).
+/// out-of-range method ids (which [`HostObject::call`] rejects as unknown).
 pub(super) fn interface_access<I: Interface + ?Sized>(method: u32, default: Access) -> Access {
     I::ACCESS.get(method as usize).copied().unwrap_or(default)
 }
@@ -53,16 +51,16 @@ pub(super) trait CheckpointHost: Send + 'static {
     fn checkpoint_acceptance(&self) -> &Acceptance;
 }
 
-/// Generic [`CheckpointObject`] wire adapter shared by CUDA and meta device hosts.
+/// Generic [`Checkpoint`] wire adapter shared by CUDA and meta device hosts.
 pub(super) struct CheckpointBackend<H>(pub(super) Arc<Mutex<H>>);
 
-impl<H: CheckpointHost> InterfaceBackend for CheckpointBackend<H> {
+impl<H: CheckpointHost> HostObject for CheckpointBackend<H> {
     fn interface(&self) -> &'static str {
-        <dyn CheckpointObject as Interface>::NAME
+        <dyn Checkpoint as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        interface_access::<dyn CheckpointObject>(method, Access::Read)
+        interface_access::<dyn Checkpoint>(method, Access::Read)
     }
 
     fn call(
@@ -113,16 +111,16 @@ impl<H: CheckpointHost> InterfaceBackend for CheckpointBackend<H> {
     }
 }
 
-/// No-op [`GraphObject`] wire adapter shared by CUDA and meta device hosts.
+/// No-op [`Runner`] graph replay adapter shared by CUDA and meta device hosts.
 pub(super) struct GraphBackend;
 
-impl InterfaceBackend for GraphBackend {
+impl HostObject for GraphBackend {
     fn interface(&self) -> &'static str {
-        <dyn GraphObject as Interface>::NAME
+        <dyn Runner as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        interface_access::<dyn GraphObject>(method, Access::Read)
+        interface_access::<dyn Runner>(method, Access::Read)
     }
 
     fn call(
@@ -133,7 +131,8 @@ impl InterfaceBackend for GraphBackend {
         _input: &[u8],
     ) -> hlse::Result<Vec<u8>> {
         match method {
-            0 => ok_reply(&()),
+            // Runner::replay
+            3 => ok_reply(&()),
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
@@ -145,25 +144,21 @@ pub(super) trait RequestRecords: Send + 'static {
     fn request_record(&self, request: u64) -> Option<&Record>;
 }
 
-/// Generic [`RequestStoreObject`] service adapter shared by CUDA and meta device hosts.
+/// Generic [`Scheduler`] request-record service adapter shared by CUDA and meta device hosts.
 pub(super) struct RequestStoreBackend<H>(pub(super) Arc<Mutex<H>>);
 
-impl<H: RequestRecords> RequestStoreObject for RequestStoreBackend<H> {
-    fn field(&self, request: u64, field: u32) -> u64 {
+impl<H: RequestRecords> Scheduler for RequestStoreBackend<H> {
+    fn request_field(&self, request: u64, field: u32) -> u64 {
         let host = lock(&self.0);
         record_field(host.request_record(request), field)
     }
 
-    fn output(&self, _request: u64, _name: &str) -> Vec<f32> {
-        Vec::new()
-    }
-
-    fn extra(&self, request: u64, name: &str) -> Option<String> {
+    fn request_extra(&self, request: u64, name: &str) -> Option<String> {
         let host = lock(&self.0);
         host.request_record(request)?.extra.get(name).cloned()
     }
 
-    fn media(&self, request: u64) -> Option<hlse::request::Media> {
+    fn request_media(&self, request: u64) -> Option<hlse::request::Media> {
         let host = lock(&self.0);
         host.request_record(request)?.media.as_deref().cloned()
     }
@@ -236,11 +231,12 @@ pub(crate) fn tensor_objects(host: TensorHost) -> (Objects, Arc<Mutex<TensorHost
     objects.register_backend_service(DeviceBackend(Arc::clone(&host)), Access::Write);
     objects.register_backend(ModuleBackend(Arc::clone(&host)));
     objects.register_backend(GraphBackend);
-    objects.register_service::<dyn RequestStoreObject>(
+    objects.register_service::<dyn Scheduler>(
         Box::new(RequestStoreBackend(Arc::clone(&host))),
         Access::Read,
     );
-    objects.set_operators(TensorOperators(Arc::clone(&host)));
+    objects.set_tracer(TensorTracer);
+    objects.set_sanitizer_compare(TensorCompare(Arc::clone(&host)));
     let probe_host = Arc::clone(&host);
     objects.set_probe(move |function, exit| {
         lock(&probe_host).bracket(function, exit);
@@ -250,13 +246,13 @@ pub(crate) fn tensor_objects(host: TensorHost) -> (Objects, Arc<Mutex<TensorHost
 
 struct TensorBackend(Arc<Mutex<TensorHost>>);
 
-impl InterfaceBackend for TensorBackend {
+impl HostObject for TensorBackend {
     fn interface(&self) -> &'static str {
-        <dyn TensorObject as Interface>::NAME
+        <dyn Tensor as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        interface_access::<dyn TensorObject>(method, Access::Write)
+        interface_access::<dyn Tensor>(method, Access::Write)
     }
 
     fn extra_borrows(
@@ -442,13 +438,13 @@ impl InterfaceBackend for TensorBackend {
 
 struct DeviceBackend(Arc<Mutex<TensorHost>>);
 
-impl InterfaceBackend for DeviceBackend {
+impl HostObject for DeviceBackend {
     fn interface(&self) -> &'static str {
-        <dyn DeviceObject as Interface>::NAME
+        <dyn Device as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        interface_access::<dyn DeviceObject>(method, Access::Write)
+        interface_access::<dyn Device>(method, Access::Write)
     }
 
     fn call(
@@ -520,13 +516,13 @@ impl InterfaceBackend for DeviceBackend {
 
 struct ModuleBackend(Arc<Mutex<TensorHost>>);
 
-impl InterfaceBackend for ModuleBackend {
+impl HostObject for ModuleBackend {
     fn interface(&self) -> &'static str {
-        <dyn ModuleObject as Interface>::NAME
+        <dyn Module as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        interface_access::<dyn ModuleObject>(method, Access::Read)
+        interface_access::<dyn Module>(method, Access::Read)
     }
 
     fn extra_borrows(
@@ -631,17 +627,24 @@ impl InterfaceBackend for ModuleBackend {
     }
 }
 
-struct TensorOperators(Arc<Mutex<TensorHost>>);
+/// Pure performance-tracing adapter installed on [`Objects::set_tracer`].
+struct TensorTracer;
 
-impl OperatorBackend for TensorOperators {
+impl Tracer for TensorTracer {
     fn begin_call(&mut self, key: &str, _path: &str) -> Result<(), String> {
         ops::begin_call(key).map_err(|error| error.to_string())
     }
 
-    fn end_call(&mut self, _key: &str, path: &str, shadow: u64) -> Result<(), String> {
-        ops::end_call(path, ops::PACKAGE, shadow).map_err(|error| error.to_string())
+    fn end_call(&mut self, _key: &str, path: &str) -> Result<(), String> {
+        ops::end_call(path, ops::PACKAGE, 0).map_err(|error| error.to_string())
     }
+}
 
+/// Isolated offline operator-level comparison hook installed via
+/// [`Objects::set_sanitizer_compare`], invoked only during diagnostic comparisons or profiling.
+struct TensorCompare(Arc<Mutex<TensorHost>>);
+
+impl sanitizer::CompareHook for TensorCompare {
     fn records(&mut self) -> bool {
         ops::recording()
     }
@@ -654,6 +657,10 @@ impl OperatorBackend for TensorOperators {
         written: &[u32],
     ) -> u64 {
         lock(&self.0).shadow_bytes(handles, (key, arguments), written)
+    }
+
+    fn end_recorded(&mut self, _key: &str, path: &str, shadow: u64) -> Result<(), String> {
+        ops::end_call(path, ops::PACKAGE, shadow).map_err(|error| error.to_string())
     }
 
     fn compares(&mut self, key: &str) -> bool {

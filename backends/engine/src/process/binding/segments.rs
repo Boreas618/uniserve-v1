@@ -835,7 +835,7 @@ impl WeightBinding {
                 .map(
                     |(device, client, cache, worker, part, placement, needs_stream)| {
                         scope.spawn(move || -> Result<()> {
-                            let mapped = crate::memory::pool::HostTier::map_temporary(
+                            let mapped = crate::memory::pool::HostCache::map_temporary(
                                 (host_parts, &client),
                                 device,
                                 map_entries,

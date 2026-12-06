@@ -82,7 +82,7 @@ pub(crate) use self::arena::{
 };
 pub use self::arena::{MigrationDirection, View};
 pub use self::blocks::Blocks;
-pub(crate) use self::host::{HostTier, MappedTemporaryHost};
+pub(crate) use self::host::{HostCache, MappedTemporaryHost};
 use self::host_pages::HostParts;
 pub use self::layout::{CacheLayout, Stored};
 pub use self::per_page::PerPageLayout;
@@ -348,7 +348,7 @@ pub struct KvCacheMemory {
     regions: Option<CacheRegions>,
     /// The host tier, once the rank's parts of the host regions are mapped
     /// ([`Self::map_host_parts`]).
-    host: Option<HostTier>,
+    host: Option<HostCache>,
     /// Where the rank's part of each arena subregion's units is stated at a Storage Server, once
     /// its open stated it ([`Self::set_placement`], [`Self::add_placement`]).
     placements: Vec<(ArenaSubregion, Placement)>,
@@ -1660,7 +1660,7 @@ impl KvCacheMemory {
         let device = self.arena.device_id().ok_or(Error::State(
             "the arena holds no device to copy host pages with",
         ))?;
-        let mut host = HostTier::map((mapped, client), device, (regions, part), stream)?;
+        let mut host = HostCache::map((mapped, client), device, (regions, part), stream)?;
         if let Some(stated) = &self.regions {
             host.numbered(&stated.host);
         }
@@ -1694,7 +1694,7 @@ impl KvCacheMemory {
                     Some(stream) => stream,
                     None => Stream::new(device)?,
                 };
-                self.host.insert(HostTier::empty(classes, stream))
+                self.host.insert(HostCache::empty(classes, stream))
             }
         };
         let numbers: Vec<(u8, u8)> = mapped

@@ -568,7 +568,7 @@ impl Probe for KvEventsProbe {
 
 /// Registers the built-in KV events probe.
 pub fn register() {
-    hlse::register::probe("kv-events", KvEventsProbe::new());
+    hlse::register::protocol::probe("kv-events", KvEventsProbe::new());
 }
 
 #[cfg(test)]

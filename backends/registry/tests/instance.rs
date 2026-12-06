@@ -21,10 +21,7 @@ use hlse::context::Context;
 use hlse::interface::Interface;
 use hlse::mesh::{DeviceMesh, Split};
 use hlse::model::Forward;
-use hlse::objects::{
-    CheckpointObject, DeviceObject, MediaObject, ModuleObject, QueueObject, RequestStoreObject,
-    SpanStoreObject, StatsObject, TensorObject,
-};
+use hlse::objects::{Checkpoint, Device, Media, Metrics, Scheduler, Tensor};
 use hlse::request::{Request, RequestId};
 use hlse::decision::Brand;
 use hlse::interface::Stub;
@@ -33,8 +30,8 @@ use hlse::tensor::DType;
 use hlse::tier::Key;
 use hlse::time::Instant;
 use registry::{
-    Access, Argument, Budget, Error, Extent, Fault, Handle, Handles, Instance, InterfaceBackend,
-    Module, ObjectEntry, Objects, Registry, Span, Term, module_extra_borrows, ok_reply,
+    Access, Argument, Budget, Error, Extent, Fault, Handle, Handles, HostObject, Instance, Module,
+    ObjectEntry, Objects, Registry, Span, Term, module_extra_borrows, ok_reply,
     tensor_extra_borrows,
 };
 use serde::Deserialize;
@@ -174,13 +171,13 @@ impl Default for TestCheckpoint {
     }
 }
 
-impl InterfaceBackend for TestCheckpoint {
+impl HostObject for TestCheckpoint {
     fn interface(&self) -> &'static str {
-        <dyn CheckpointObject as Interface>::NAME
+        <dyn Checkpoint as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        <dyn CheckpointObject as Interface>::ACCESS[method as usize]
+        <dyn Checkpoint as Interface>::ACCESS[method as usize]
     }
 
     fn call(
@@ -232,13 +229,13 @@ struct TestTensor {
     launched: Arc<Mutex<Vec<String>>>,
 }
 
-impl InterfaceBackend for TestTensor {
+impl HostObject for TestTensor {
     fn interface(&self) -> &'static str {
-        <dyn TensorObject as Interface>::NAME
+        <dyn Tensor as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        <dyn TensorObject as Interface>::ACCESS[method as usize]
+        <dyn Tensor as Interface>::ACCESS[method as usize]
     }
 
     fn extra_borrows(
@@ -444,13 +441,13 @@ impl InterfaceBackend for TestTensor {
 #[derive(Default)]
 struct TestDevice;
 
-impl InterfaceBackend for TestDevice {
+impl HostObject for TestDevice {
     fn interface(&self) -> &'static str {
-        <dyn DeviceObject as Interface>::NAME
+        <dyn Device as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        <dyn DeviceObject as Interface>::ACCESS[method as usize]
+        <dyn Device as Interface>::ACCESS[method as usize]
     }
 
     fn call(
@@ -505,7 +502,7 @@ impl InterfaceBackend for TestDevice {
                 };
                 let compiled = handles
                     .lend(
-                        <dyn ModuleObject as Interface>::NAME,
+                        <dyn hlse::objects::Module as Interface>::NAME,
                         ObjectEntry::Payload(Box::new(label)),
                         Extent::whole(),
                         Access::Read,
@@ -538,13 +535,13 @@ struct TestModule {
     launched: Arc<Mutex<Vec<String>>>,
 }
 
-impl InterfaceBackend for TestModule {
+impl HostObject for TestModule {
     fn interface(&self) -> &'static str {
-        <dyn ModuleObject as Interface>::NAME
+        <dyn hlse::objects::Module as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        <dyn ModuleObject as Interface>::ACCESS[method as usize]
+        <dyn hlse::objects::Module as Interface>::ACCESS[method as usize]
     }
 
     fn extra_borrows(
@@ -580,28 +577,9 @@ impl InterfaceBackend for TestModule {
     }
 }
 
-struct TestRequests;
+struct TestScheduler;
 
-impl RequestStoreObject for TestRequests {
-    fn field(&self, _request: u64, field: u32) -> u64 {
-        match field {
-            4 => 3, // pending = 3
-            _ => 0,
-        }
-    }
-
-    fn output(&self, _request: u64, _name: &str) -> Vec<f32> {
-        Vec::new()
-    }
-
-    fn extra(&self, _request: u64, _name: &str) -> Option<String> {
-        None
-    }
-}
-
-struct TestQueue;
-
-impl QueueObject for TestQueue {
+impl Scheduler for TestScheduler {
     fn options(&self) -> Vec<u8> {
         hlse::abi::encode(&hlse::options::Options {
             model: "toy".to_owned(),
@@ -616,8 +594,11 @@ impl QueueObject for TestQueue {
         .expect("options encode")
     }
 
-    fn group_hit(&self, _group: u32, _request: u64) -> u32 {
-        0
+    fn request_field(&self, _request: u64, field: u32) -> u64 {
+        match field {
+            4 => 3, // pending = 3
+            _ => 0,
+        }
     }
 }
 
@@ -643,7 +624,7 @@ fn model_objects_with(
     });
     objects.register_backend_service(TestDevice, Access::Write);
     objects.register_backend(TestModule { launched });
-    objects.register_service::<dyn RequestStoreObject>(Box::new(TestRequests), Access::Read);
+    objects.register_service::<dyn Scheduler>(Box::new(TestScheduler), Access::Read);
     objects
 }
 
@@ -652,7 +633,7 @@ fn lend_checkpoint(registry: &mut Registry) -> Handle {
     registry
         .objects_for("Model", "ToyForCausalLM")
         .lend_payload(
-            <dyn CheckpointObject as Interface>::NAME,
+            <dyn Checkpoint as Interface>::NAME,
             (),
             Extent::whole(),
             Access::Read,
@@ -726,8 +707,7 @@ fn schedule_objects() -> Objects {
         std::sync::Arc::new(registry::Discard),
         std::sync::Arc::new(registry::Unreachable),
     );
-    objects.register_service::<dyn QueueObject>(Box::new(TestQueue), Access::Read);
-    objects.register_service::<dyn RequestStoreObject>(Box::new(TestRequests), Access::Read);
+    objects.register_service::<dyn Scheduler>(Box::new(TestScheduler), Access::Read);
     objects
 }
 
@@ -1237,7 +1217,7 @@ impl HeldMedia {
     }
 }
 
-impl MediaObject for HeldMedia {
+impl Media for HeldMedia {
     fn decode_image(&self, _: &[u8]) -> hlse::Result<(u32, u32, Vec<u8>)> {
         self.refused()
     }
@@ -1313,9 +1293,9 @@ fn a_charged_service_spends_the_deadline_of_the_call_that_uses_it() {
         let mut objects = model_objects(Arc::clone(&launched));
         let media = Box::new(HeldMedia { hold });
         if charged {
-            objects.register_charged_service::<dyn MediaObject>(media, Access::Read);
+            objects.register_charged_service::<dyn Media>(media, Access::Read);
         } else {
-            objects.register_service::<dyn MediaObject>(media, Access::Read);
+            objects.register_service::<dyn Media>(media, Access::Read);
         }
         let mut registry = Registry::with_builtins(
             registry::tree_builtins().expect("the built-in packages build"),
@@ -1655,8 +1635,20 @@ struct ProbeState {
     metrics: Arc<Mutex<Vec<(u32, String, f64)>>>,
 }
 
-impl SpanStoreObject for ProbeState {
-    fn field(&self, _span: u64, field: u32) -> Vec<u8> {
+impl Metrics for ProbeState {
+    fn metric(&mut self, kind: u32, message: &[u8], value: f64) {
+        let (name, labels): (String, Vec<(String, String)>) =
+            hlse::abi::decode(message).expect("metric message");
+        let labelled = labels.iter().fold(name, |name, (key, value)| {
+            format!("{name}{{{key}={value}}}")
+        });
+        self.metrics
+            .lock()
+            .expect("metrics")
+            .push((kind, labelled, value));
+    }
+
+    fn span_field(&self, _span: u64, field: u32) -> Vec<u8> {
         match field {
             0 => self
                 .function
@@ -1677,24 +1669,6 @@ impl SpanStoreObject for ProbeState {
     }
 }
 
-impl StatsObject for ProbeState {
-    fn series(&mut self, _name: &str) -> u32 {
-        0
-    }
-
-    fn metric(&mut self, kind: u32, message: &[u8], value: f64) {
-        let (name, labels): (String, Vec<(String, String)>) =
-            hlse::abi::decode(message).expect("metric message");
-        let labelled = labels.iter().fold(name, |name, (key, value)| {
-            format!("{name}{{{key}={value}}}")
-        });
-        self.metrics
-            .lock()
-            .expect("metrics")
-            .push((kind, labelled, value));
-    }
-}
-
 const WAITING_FIRST: &str = "registry_deployment::waiting_first";
 
 #[test]
@@ -1709,8 +1683,7 @@ fn probes_attach_rewrite_and_close_spans_without_host_trait() {
         std::sync::Arc::new(registry::Discard),
         std::sync::Arc::new(registry::Unreachable),
     );
-    objects.register_service::<dyn SpanStoreObject>(Box::new(state.clone()), Access::Read);
-    objects.register_service::<dyn StatsObject>(Box::new(state.clone()), Access::Write);
+    objects.register_service::<dyn Metrics>(Box::new(state.clone()), Access::Write);
     let mut registry = Registry::new(None, Some(&module), objects, BUDGET).expect("registers");
 
     let mut known: Vec<hlse::probe::Function> =

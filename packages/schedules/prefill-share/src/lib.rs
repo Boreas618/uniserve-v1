@@ -45,6 +45,8 @@ impl PrefillShare {
     }
 }
 
+impl hlse::Checkpointable for PrefillShare {}
+
 impl Schedule for PrefillShare {
     fn pick<'s>(
         &mut self,
@@ -111,7 +113,7 @@ impl Schedule for PrefillShare {
 
 /// Registers the schedule that gives prefill at most `share` of a step's tokens.
 pub fn register(share: f64) {
-    register::schedule(PrefillShare::new(share));
+    register::policy::schedule(PrefillShare::new(share));
 }
 
 #[cfg(test)]

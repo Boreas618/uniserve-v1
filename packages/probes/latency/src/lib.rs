@@ -32,6 +32,6 @@ impl Probe for KernelTime {
 
 /// Attaches the two probes.
 pub fn register() {
-    register::probe("latency", Latency);
-    register::probe("kernel_time", KernelTime);
+    register::protocol::probe("latency", Latency);
+    register::protocol::probe("kernel_time", KernelTime);
 }

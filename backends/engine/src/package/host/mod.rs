@@ -539,7 +539,7 @@ pub(super) fn is_cuda_device(device: &tensor::Device) -> bool {
 }
 
 /// A content-keyed context's lent fields: each `(field_name, tensor, access)` entry
-/// `TensorObject::context_content` returns.
+/// `Tensor::context_content` returns.
 type ContentFields = Vec<(String, Tensor, Access)>;
 
 /// An appended context lent to a step: the identity of its present half, its cache blocks and
@@ -569,7 +569,7 @@ pub(crate) struct TensorHost {
     pages: Vec<(Koid, *const Blocks, Vec<String>)>,
     /// Each content-keyed context lent for the step in progress: the identity of its present
     /// half and the `(field_name, tensor, access)` entries returned by
-    /// `TensorObject::context_content`.
+    /// `Tensor::context_content`.
     content: Vec<(Koid, ContentFields)>,
     /// The sampling record the step in progress lends the `sample` operator's kernel.
     sampling: Option<*const Sampling>,
@@ -1310,7 +1310,7 @@ impl TensorHost {
     /// The present half of a context of the step, on `device`: a tensor of no elements at no
     /// address, which reads and writes nothing. Lent writable, it names the context's writes
     /// for the step, which the kernels reach only through the fields the base lends for it
-    /// (`TensorObject::context_pages`, `TensorObject::context_field`) with each tensor's own
+    /// (`Tensor::context_pages`, `Tensor::context_field`) with each tensor's own
     /// access, so no control data of the base (the slots, the block tables, the lengths) is
     /// lent writable through it.
     ///

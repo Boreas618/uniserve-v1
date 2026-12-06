@@ -470,9 +470,9 @@ fn compared_module(
         .collect();
 
     let lent = {
-        let (handles, operators) = caller.data_mut().objects.handles_and_operators();
-        match operators {
-            Some(operators) => operators.lend(handles, (key, arguments), (&written, &clobbered)),
+        let (handles, compare) = caller.data_mut().objects.handles_and_sanitizer_compare();
+        match compare {
+            Some(compare) => compare.lend(handles, (key, arguments), (&written, &clobbered)),
             None => return Ok(Err("this host does not compare updates".to_owned())),
         }
     };
@@ -508,41 +508,41 @@ fn compared_module(
         Err(error) => Err(error),
     };
 
-    let (handles, operators) = caller.data_mut().objects.handles_and_operators();
-    let Some(operators) = operators else {
+    let (handles, compare) = caller.data_mut().objects.handles_and_sanitizer_compare();
+    let Some(compare) = compare else {
         return Ok(Err("this host does not compare updates".to_owned()));
     };
     // The real tensors are bound again whatever the candidate did; a restore that fails leaves
     // the call's tensors unknown, which no reference can go on from.
-    if let Err(error) = operators.restore(handles, &written) {
+    if let Err(error) = compare.restore(handles, &written) {
         return Ok(Err(error));
     }
-    if !operators.reruns(key) {
+    if !compare.reruns(key) {
         return Ok(match candidate {
-            Ok(()) => operators.compare(handles, key, arguments, &written),
-            Err(reason) => operators.refuse(handles, key, arguments, &reason),
+            Ok(()) => compare.compare(handles, key, arguments, &written),
+            Err(reason) => compare.refuse(handles, key, arguments, &reason),
         });
     }
 
     // A generation that keeps the model computes the call's reference by the call's own kernel
     // launched again over the real tensors, under the kept generation, whose modules the
     // compared generation replaces.
-    if let Err(error) = operators.keep(true) {
+    if let Err(error) = compare.keep(true) {
         return Ok(Err(error));
     }
     // Method 0 (`launch_same_instance`) consumes `typed` once on the candidate launch; invoke
     // method 1 (`launch_cross_instance`) for the reference rerun so `arguments` are decoded cleanly.
     let reference = launch_cross_instance(caller, caller_mem, entry, arguments, outputs, key);
-    let (handles, operators) = caller.data_mut().objects.handles_and_operators();
-    let Some(operators) = operators else {
+    let (handles, compare) = caller.data_mut().objects.handles_and_sanitizer_compare();
+    let Some(compare) = compare else {
         return Ok(Err("this host does not compare updates".to_owned()));
     };
-    let left = operators.keep(false);
+    let left = compare.keep(false);
     let reference = reference?;
     if let Err(error) = left {
         return Ok(Err(error));
     }
-    Ok(operators.rerun(handles, key, &written, (candidate, reference)))
+    Ok(compare.rerun(handles, key, &written, (candidate, reference)))
 }
 
 /// Inline stack buffer size for zero-allocation kernel key reads on the hot `hlse::call` path.
@@ -757,8 +757,9 @@ fn call(
     };
 
     let observed = caller.data().observer.is_some();
-    let has_operators = caller.data().objects.has_operators();
-    let needs_path = observed || has_operators;
+    let has_tracer = caller.data().objects.has_tracer();
+    let has_compare = caller.data().objects.has_sanitizer_compare();
+    let needs_path = observed || has_tracer || has_compare;
     let start = observed.then(Clock::now);
 
     let caller_origin = caller.data().active_origin;
@@ -771,45 +772,44 @@ fn call(
     let (path, module, result) = match resolved {
         Some((path, entry)) => {
             let path_str = path.as_deref().unwrap_or("");
-            if let Some(operators) = caller.data_mut().objects.operators_mut()
-                && let Err(error) = operators.begin_call(key, path_str)
+            if let Some(tracer) = caller.data_mut().objects.tracer_mut()
+                && let Err(error) = tracer.begin_call(key, path_str)
             {
                 return Ok(failed(&mut caller, error));
             }
             let same_instance = entry.origin == caller_origin;
 
-            // A profile records what a comparison of the call carves for the tensors it may
-            // write, read from its arguments before it launches.
-            let records = has_operators
+            // Offline profile sizing and sanitizer operator comparisons stay strictly off the
+            // hot path unless a sanitizer CompareHook is installed and active.
+            let recorded_shadow = if has_compare
                 && caller
                     .data_mut()
                     .objects
-                    .operators_mut()
-                    .is_some_and(|operators| operators.records());
-            let shadow = match records {
-                true => {
-                    let (arguments, _) = decode_arguments(&mut caller, &memory, entries, count)?;
-                    let written: Vec<u32> = arguments
-                        .iter()
-                        .filter_map(|argument| match argument {
-                            Argument::Write(handle) | Argument::Clobber(handle) => Some(*handle),
-                            _ => None,
-                        })
-                        .collect();
-                    let (handles, operators) = caller.data_mut().objects.handles_and_operators();
-                    operators.map_or(0, |operators| {
-                        operators.shadow_bytes(handles, key, &arguments, &written)
+                    .sanitizer_compare_mut()
+                    .is_some_and(|compare| compare.records())
+            {
+                let (arguments, _) = decode_arguments(&mut caller, &memory, entries, count)?;
+                let written: Vec<u32> = arguments
+                    .iter()
+                    .filter_map(|argument| match argument {
+                        Argument::Write(handle) | Argument::Clobber(handle) => Some(*handle),
+                        _ => None,
                     })
-                }
-                false => 0,
+                    .collect();
+                let (handles, compare) = caller.data_mut().objects.handles_and_sanitizer_compare();
+                Some(compare.map_or(0, |compare| {
+                    compare.shadow_bytes(handles, key, &arguments, &written)
+                }))
+            } else {
+                None
             };
 
-            let compares = has_operators
+            let compares = has_compare
                 && caller
                     .data_mut()
                     .objects
-                    .operators_mut()
-                    .is_some_and(|operators| operators.compares(key));
+                    .sanitizer_compare_mut()
+                    .is_some_and(|compare| compare.compares(key));
 
             // A trap out of the kernel's call is the fault of the innermost kernel of the
             // deployment's module it unwound, which the registry takes down.
@@ -838,15 +838,22 @@ fn call(
                 }
             })?;
 
-            let ended = if has_operators {
+            let ended = if let Some(shadow) = recorded_shadow {
                 let path_str = path.as_deref().unwrap_or("");
                 caller
                     .data_mut()
                     .objects
-                    .operators_mut()
-                    .map_or(Ok(()), |operators| {
-                        operators.end_call(key, path_str, shadow)
+                    .sanitizer_compare_mut()
+                    .map_or(Ok(()), |compare| {
+                        compare.end_recorded(key, path_str, shadow)
                     })
+            } else if has_tracer {
+                let path_str = path.as_deref().unwrap_or("");
+                caller
+                    .data_mut()
+                    .objects
+                    .tracer_mut()
+                    .map_or(Ok(()), |tracer| tracer.end_call(key, path_str))
             } else {
                 Ok(())
             };

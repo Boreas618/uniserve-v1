@@ -25,6 +25,5 @@ pub const ARCHITECTURE: &str = "DeepseekV41ForCausalLM";
 /// [`ARCHITECTURE`].
 pub fn register() {
     kernels::register();
-    register::model::<DeepseekV41>(ARCHITECTURE);
-    register::processor::<processor::Encoding>(ARCHITECTURE);
+    register::model::with_processor::<DeepseekV41, processor::Encoding>(ARCHITECTURE);
 }

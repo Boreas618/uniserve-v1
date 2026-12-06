@@ -90,7 +90,7 @@ fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connecti
     }
     assert!(conns.unread(1).is_empty());
 
-    // 3. `GET /v1/models` reads served model list through `HandlerHostObject` handle!
+    // 3. `GET /v1/models` reads served model list through `Checkpoint` handle!
     let models_req = b"GET /v1/models HTTP/1.1\r\nHost: local\r\n\r\n";
     match host.accept(models_req).expect("accept /v1/models") {
         AcceptedFrame::Reply { bytes, .. } => {

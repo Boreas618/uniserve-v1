@@ -1,12 +1,12 @@
 //! The connections every host lends its packages (`hlse::base::connect`,
 //! `connection_write`, `connection_read`, `connection_close`, `listen`, `listener_accept`,
-//! `listener_close`): a `Connection` service whose `connect` lends the calling instance a handle
-//! of the connection it dialed, and whose `listen` lends a handle of a listener whose `accept`
-//! lends a handle of each connection it takes, each until the instance ends ([`Term::Mount`]).
+//! `listener_close`): an `Io` service whose `connect` lends the calling instance a handle of the
+//! connection it dialed, and whose `listen` lends a handle of a listener whose `accept` lends a
+//! handle of each connection it takes, each until the instance ends ([`Term::Mount`]).
 //!
 //! The base dials and listens on nothing itself: a host's [`Egress`] carries each call to the daemon that holds
 //! the deployment's connections (the engine's process link) and waits for its answer. Every call
-//! is charged to the calling instance ([`InterfaceBackend::charged`]): the time a call waits for
+//! is charged to the calling instance ([`HostObject::charged`]): the time a call waits for
 //! the daemon counts against the deadline of the base's call into the instance, and each wait is
 //! bounded by what that deadline leaves ([`remaining`]), so a package that dials an unreachable
 //! peer traps at its deadline as one that loops would.
@@ -16,10 +16,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hlse::interface::Interface;
-use hlse::objects::ConnectionObject;
+use hlse::objects::Io;
 use hlse_core::{Access, Extent, Handle, Handles, Term};
 
-use crate::objects::{InterfaceBackend, ObjectEntry, decode_borrowed, ok_reply, reply};
+use crate::objects::{HostObject, ObjectEntry, decode_borrowed, ok_reply, reply};
 
 /// How long a call waits for the daemon when the calling instance runs under no deadline
 /// (`Budget::deadline_ms == 0`): the daemon's own dial bound with room for its answer.
@@ -147,12 +147,12 @@ impl Drop for Listening {
     }
 }
 
-/// Lends the calling instance `entry` under a handle of the `Connection` interface, until the
+/// Lends the calling instance `entry` under a handle of the `Io` interface, until the
 /// instance ends.
 fn lend(handles: &mut Handles<ObjectEntry>, entry: ObjectEntry) -> hlse::Result<Vec<u8>> {
     let lent = handles
         .lend(
-            <dyn ConnectionObject as Interface>::NAME,
+            <dyn Io as Interface>::NAME,
             entry,
             Extent::whole(),
             Access::Write,
@@ -162,22 +162,22 @@ fn lend(handles: &mut Handles<ObjectEntry>, entry: ObjectEntry) -> hlse::Result<
     ok_reply(&lent)
 }
 
-/// The `Connection` service and the connection and listener handles it lends, carried by the
-/// host's [`Egress`].
-pub(crate) struct ConnectionBackend(pub(crate) Arc<dyn Egress>);
+/// The `Io` service and the connection and listener handles it lends, carried by the host's
+/// [`Egress`].
+pub(crate) struct IoBackend(pub(crate) Arc<dyn Egress>);
 
 /// The error a package's call returns.
 fn refused(reason: String) -> hlse::Error {
     hlse::Error::new(reason)
 }
 
-impl InterfaceBackend for ConnectionBackend {
+impl HostObject for IoBackend {
     fn interface(&self) -> &'static str {
-        <dyn ConnectionObject as Interface>::NAME
+        <dyn Io as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        <dyn ConnectionObject as Interface>::ACCESS
+        <dyn Io as Interface>::ACCESS
             .get(method as usize)
             .copied()
             .unwrap_or(Access::Write)
@@ -228,8 +228,7 @@ impl InterfaceBackend for ConnectionBackend {
             return match method {
                 // accept(&mut self) -> Result<Option<u32>>
                 5 => {
-                    let Some(connection) =
-                        self.0.accept(listener, remaining()).map_err(refused)?
+                    let Some(connection) = self.0.accept(listener, remaining()).map_err(refused)?
                     else {
                         return ok_reply(&None::<u32>);
                     };

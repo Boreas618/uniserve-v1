@@ -688,7 +688,7 @@ fn probed(
     media_facts(&facts).map_err(unreadable)
 }
 
-/// The facts a probe states (`MediaObject::probe`'s JSON) as the request rules read them.
+/// The facts a probe states (`Media::probe`'s JSON) as the request rules read them.
 fn media_facts(facts: &Value) -> Result<MediaMetadata, String> {
     let number = |value: &Value, key: &str| {
         value

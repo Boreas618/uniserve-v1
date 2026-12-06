@@ -9,14 +9,14 @@ use hlse::tensor::Tensor;
 use hlse::tier::{Key, Tier};
 use hlse::{Error, Result, base, register};
 
-/// The blocks the tier holds, by key. A module's instance runs one call at a time, so the map
-/// is borrowed by one call at a time.
+/// The blocks the host cache holds, by key. A module's instance runs one call at a time, so the
+/// map is borrowed by one call at a time.
 #[derive(Default)]
-pub struct HostTier {
+pub struct HostCache {
     blocks: RefCell<BTreeMap<Key, Vec<u8>>>,
 }
 
-impl Tier for HostTier {
+impl Tier for HostCache {
     fn holds(&self, key: &Key) -> bool {
         self.blocks.borrow().contains_key(key)
     }
@@ -39,7 +39,7 @@ impl Tier for HostTier {
     }
 }
 
-/// Registers the tier at `"host"`.
+/// Registers the host cache tier at `"host"`.
 pub fn register() {
-    register::tier("host", HostTier::default());
+    register::tier("host", HostCache::default());
 }

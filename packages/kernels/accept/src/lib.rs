@@ -252,7 +252,7 @@ mod tests {
     use hlse::abi::{self, Argument};
     use hlse::base::test_objects::{self, Dispatcher};
     use hlse::interface::{Interface, output};
-    use hlse::objects::{DeviceObject, ModuleObject, TensorObject};
+    use hlse::objects::{Device, Module, Tensor as TensorApi};
     use hlse::tensor::Tensor;
 
     use super::*;
@@ -273,13 +273,13 @@ mod tests {
         ) -> Result<Vec<u8>> {
             let idx = method as usize;
             match interface {
-                "Tensor" => match <dyn TensorObject as Interface>::METHODS.get(idx).copied() {
+                "Tensor" => match <dyn TensorApi as Interface>::METHODS.get(idx).copied() {
                     Some("shape") => output(&self.shapes[&handle].0),
                     Some("dtype") => output(&abi::dtype_code(self.shapes[&handle].1)),
                     Some("release") => output(&()),
                     other => Err(Error::new(format!("unexpected Tensor method {other:?}"))),
                 },
-                "Device" => match <dyn DeviceObject as Interface>::METHODS.get(idx).copied() {
+                "Device" => match <dyn Device as Interface>::METHODS.get(idx).copied() {
                     Some("tensor_new") => {
                         let (shape, dtype_code): (Vec<u64>, u32) = abi::decode(input)?;
                         let dtype = abi::dtype_of(dtype_code)
@@ -292,7 +292,7 @@ mod tests {
                     Some("compile_module") => output(&100_u32),
                     other => Err(Error::new(format!("unexpected Device method {other:?}"))),
                 },
-                "Module" => match <dyn ModuleObject as Interface>::METHODS.get(idx).copied() {
+                "Module" => match <dyn Module as Interface>::METHODS.get(idx).copied() {
                     Some("launch") => {
                         let (grid, args): ([u64; 3], Vec<Argument>) = abi::decode(input)?;
                         self.launches.push((grid, args));

@@ -1,8 +1,7 @@
 //! A base for the unit tests of packages.
 //!
-//! [`Base`] implements the base-object `#[interface]` traits (`QueueObject`, `RequestStoreObject`,
-//! `AllocatorHostObject`, `StatsObject`, `SeriesObject`, `ClockObject`, `ControllerHostObject`,
-//! `ConnectionObject`, `LogObject`) directly over in-memory test records, and installs them
+//! [`Base`] implements the base-object `#[interface]` traits (`Scheduler`, `Metrics`, `Io`)
+//! directly over in-memory test records, and installs them
 //! safely on the test thread via [`hlse::base::test_objects`] while a package's method runs.
 //! The outbound connections reach the network peers a test states ([`Base::serve`]), the
 //! boundary a package's clients cross.
@@ -16,10 +15,7 @@ use hlse::base::test_objects::{Dispatcher, scope};
 use hlse::controller::{Event, Trial};
 use hlse::decision::Brand;
 use hlse::interface::Interface;
-use hlse::objects::{
-    AllocatorHostObject, ClockObject, ConnectionObject, ControllerHostObject, LogObject,
-    QueueObject, RequestStoreObject, SeriesObject, StatsObject,
-};
+use hlse::objects::{Io, Metrics, Scheduler};
 use hlse::options::Options;
 use hlse::request::{Request, RequestId};
 use hlse::schedule::{Block, Budget, Group, GroupId, Queue, Schedule, Shortage, Victim};
@@ -384,35 +380,24 @@ struct SharedBase(std::sync::Arc<std::sync::Mutex<Base>>);
 
 impl Dispatcher for SharedBase {
     fn call(&mut self, handle: u32, interface: &str, method: u32, input: &[u8]) -> Result<Vec<u8>> {
-        if interface == "Connection" {
+        if interface == "Io" {
             let mut connection = Connection {
                 base: Arc::clone(&self.0),
                 handle,
             };
-            return <dyn ConnectionObject as Interface>::dispatch(&mut connection, method, input);
+            return <dyn Io as Interface>::dispatch(&mut connection, method, input);
         }
         let mut base = self
             .0
             .lock()
             .map_err(|_| Error::new("test base mutex poisoned"))?;
         match interface {
-            "Queue" => <dyn QueueObject as Interface>::dispatch(&mut *base, method, input),
-            "RequestStore" => {
-                <dyn RequestStoreObject as Interface>::dispatch(&mut *base, method, input)
-            }
-            "AllocatorHost" => {
-                <dyn AllocatorHostObject as Interface>::dispatch(&mut *base, method, input)
-            }
-            "Stats" => <dyn StatsObject as Interface>::dispatch(&mut *base, method, input),
-            "Series" => {
+            "Scheduler" => <dyn Scheduler as Interface>::dispatch(&mut *base, method, input),
+            "Metrics" if handle != u32::MAX => {
                 let mut reader = SeriesReader(base.read_opt(handle));
-                <dyn SeriesObject as Interface>::dispatch(&mut reader, method, input)
+                <dyn Metrics as Interface>::dispatch(&mut reader, method, input)
             }
-            "Clock" => <dyn ClockObject as Interface>::dispatch(&mut *base, method, input),
-            "ControllerHost" => {
-                <dyn ControllerHostObject as Interface>::dispatch(&mut *base, method, input)
-            }
-            "Log" => <dyn LogObject as Interface>::dispatch(&mut *base, method, input),
+            "Metrics" => <dyn Metrics as Interface>::dispatch(&mut *base, method, input),
             other => Err(Error::new(format!(
                 "test base holds no handle for `{other}`"
             ))),
@@ -422,8 +407,7 @@ impl Dispatcher for SharedBase {
     fn startup(&mut self, interface: &str) -> Result<u32> {
         // Every service the test base serves is named by one handle, which no series has.
         match interface {
-            "Queue" | "RequestStore" | "AllocatorHost" | "Stats" | "Clock" | "ControllerHost"
-            | "Connection" | "Log" => Ok(u32::MAX),
+            "Scheduler" | "Metrics" | "Io" => Ok(u32::MAX),
             other => Err(Error::new(format!("test base lends no `{other}`"))),
         }
     }
@@ -452,7 +436,7 @@ impl Connection {
     }
 }
 
-impl ConnectionObject for Connection {
+impl Io for Connection {
     fn connect(&mut self, address: &str) -> Result<u32> {
         let mut base = self.base()?;
         if !base.peers.contains_key(address) {
@@ -528,7 +512,7 @@ impl ConnectionObject for Connection {
 
 struct SeriesReader(Option<f64>);
 
-impl SeriesObject for SeriesReader {
+impl Metrics for SeriesReader {
     fn quantile(&self, _window_ns: u64, _quantile: f64) -> f64 {
         self.0.unwrap_or(0.0)
     }
@@ -550,17 +534,7 @@ impl SeriesObject for SeriesReader {
     }
 }
 
-impl ControllerHostObject for Base {
-    fn trial(&self) -> Option<Trial> {
-        self.trial.clone()
-    }
-
-    fn events(&self) -> Vec<Event> {
-        self.events.clone()
-    }
-}
-
-impl QueueObject for Base {
+impl Scheduler for Base {
     #[expect(
         clippy::expect_used,
         reason = "the options are a plain struct, whose encoding cannot fail"
@@ -572,10 +546,8 @@ impl QueueObject for Base {
     fn group_hit(&self, group: u32, request: u64) -> u32 {
         self.hits.get(&(group, request)).copied().unwrap_or(0)
     }
-}
 
-impl RequestStoreObject for Base {
-    fn field(&self, request: u64, field: u32) -> u64 {
+    fn request_field(&self, request: u64, field: u32) -> u64 {
         let Some(record) = self.records.get(&request) else {
             return 0;
         };
@@ -598,7 +570,7 @@ impl RequestStoreObject for Base {
         }
     }
 
-    fn output(&self, request: u64, name: &str) -> Vec<f32> {
+    fn request_output(&self, request: u64, name: &str) -> Vec<f32> {
         self.records
             .get(&request)
             .and_then(|record| record.outputs.iter().find(|(output, _)| output == name))
@@ -606,7 +578,7 @@ impl RequestStoreObject for Base {
             .unwrap_or_default()
     }
 
-    fn extra(&self, request: u64, name: &str) -> Option<String> {
+    fn request_extra(&self, request: u64, name: &str) -> Option<String> {
         self.records
             .get(&request)?
             .extras
@@ -615,12 +587,10 @@ impl RequestStoreObject for Base {
             .map(|(_, value)| value.clone())
     }
 
-    fn media(&self, request: u64) -> Option<hlse::request::Media> {
+    fn request_media(&self, request: u64) -> Option<hlse::request::Media> {
         self.records.get(&request)?.media.clone()
     }
-}
 
-impl AllocatorHostObject for Base {
     fn arenas(&self) -> Vec<Arena> {
         self.arenas.clone()
     }
@@ -638,9 +608,17 @@ impl AllocatorHostObject for Base {
 
         pages
     }
+
+    fn trial(&self) -> Option<Trial> {
+        self.trial.clone()
+    }
+
+    fn events(&self) -> Vec<Event> {
+        self.events.clone()
+    }
 }
 
-impl StatsObject for Base {
+impl Metrics for Base {
     fn series(&mut self, name: &str) -> u32 {
         let index = match self.series.iter().position(|(series, _)| series == name) {
             Some(index) => index,
@@ -653,15 +631,11 @@ impl StatsObject for Base {
     }
 
     fn metric(&mut self, _kind: u32, _message: &[u8], _value: f64) {}
-}
 
-impl LogObject for Base {
     fn log(&mut self, level: u32, message: &str) {
         self.logged.push((level, message.to_owned()));
     }
-}
 
-impl ClockObject for Base {
     fn now(&self) -> u64 {
         self.now
     }

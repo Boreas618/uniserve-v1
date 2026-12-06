@@ -2341,7 +2341,7 @@ impl MainProcess {
     }
 
     /// `Notify`: responds to one batch of a subscription's events through the engine-hosted
-    /// wasm `Handler` that accepted it, which reads the batch through the `ObservationObject`
+    /// wasm `Handler` that accepted it, which reads the batch through the `Metrics`
     /// (`hlse::base::observation_events`), on the admin pool as the request's acceptance ran.
     /// The response's bytes are the batch's message (none when its rows are none), and it
     /// finishes the subscription when the handler ends the stream.

@@ -85,6 +85,8 @@ impl Disaggregation {
     }
 }
 
+impl hlse::Checkpointable for Disaggregation {}
+
 impl Schedule for Disaggregation {
     fn pick<'s>(
         &mut self,
@@ -128,7 +130,7 @@ impl Schedule for Disaggregation {
                 else {
                     continue;
                 };
-                step.handoff(held, index);
+                step.transfer(held, index);
                 index
             };
 
@@ -162,7 +164,7 @@ impl Schedule for Disaggregation {
 
 /// Registers the schedule.
 pub fn register() {
-    register::schedule(Disaggregation::default());
+    register::policy::schedule(Disaggregation::default());
 }
 
 #[cfg(test)]

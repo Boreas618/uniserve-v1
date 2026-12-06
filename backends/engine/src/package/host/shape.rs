@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex};
 use hlse::checkpoint::Layout;
 use hlse::interface::Interface;
 use hlse::mesh::{DeviceMesh, Split};
-use hlse::objects::{DeviceObject, ModuleObject, RequestStoreObject, TensorObject};
+use hlse::objects::{Device, Module, Scheduler, Tensor};
 use hlse::progress::Acceptance;
 use nn::family::{ExpertOrder, ExpertShape};
 use registry::{
-    Access, Extent, Fault, Handle, Handles, InterfaceBackend, Koid, ObjectEntry, Objects, Term,
+    Access, Extent, Fault, Handle, Handles, HostObject, Koid, ObjectEntry, Objects, Term,
     decode_borrowed, koid, module_extra_borrows, ok_reply, reply, tensor_extra_borrows,
 };
 use service::lock;
@@ -422,7 +422,7 @@ impl ShapeHost {
     }
 
     /// Registers `Checkpoint`, `Tensor`, `Device` (`"meta"`), `Module` (no-op), `Graph` (no-op),
-    /// and `RequestStore` backends into [`Objects`]. Zero `OperatorBackend` is installed: every
+    /// and `Scheduler` backends into [`Objects`]. Zero `Tracer` or compare hook is installed: every
     /// operator executes through registered wasm kernels.
     ///
     /// The device is a service every module instance of the store is lent when it starts; the
@@ -437,7 +437,7 @@ impl ShapeHost {
         objects.register_backend_service(ShapeDeviceBackend(Arc::clone(&host)), Access::Write);
         objects.register_backend(ShapeModuleBackend);
         objects.register_backend(GraphBackend);
-        objects.register_service::<dyn RequestStoreObject>(
+        objects.register_service::<dyn Scheduler>(
             Box::new(RequestStoreBackend(Arc::clone(&host))),
             Access::Read,
         );
@@ -965,13 +965,13 @@ impl RequestRecords for ShapeHost {
 
 struct ShapeTensorBackend(Arc<Mutex<ShapeHost>>);
 
-impl InterfaceBackend for ShapeTensorBackend {
+impl HostObject for ShapeTensorBackend {
     fn interface(&self) -> &'static str {
-        <dyn TensorObject as Interface>::NAME
+        <dyn Tensor as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        interface_access::<dyn TensorObject>(method, Access::Write)
+        interface_access::<dyn Tensor>(method, Access::Write)
     }
 
     fn extra_borrows(
@@ -1110,13 +1110,13 @@ fn dispatched(
 
 struct ShapeDeviceBackend(Arc<Mutex<ShapeHost>>);
 
-impl InterfaceBackend for ShapeDeviceBackend {
+impl HostObject for ShapeDeviceBackend {
     fn interface(&self) -> &'static str {
-        <dyn DeviceObject as Interface>::NAME
+        <dyn Device as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        interface_access::<dyn DeviceObject>(method, Access::Write)
+        interface_access::<dyn Device>(method, Access::Write)
     }
 
     fn call(
@@ -1205,13 +1205,13 @@ impl InterfaceBackend for ShapeDeviceBackend {
 
 struct ShapeModuleBackend;
 
-impl InterfaceBackend for ShapeModuleBackend {
+impl HostObject for ShapeModuleBackend {
     fn interface(&self) -> &'static str {
-        <dyn ModuleObject as Interface>::NAME
+        <dyn Module as Interface>::NAME
     }
 
     fn access(&self, method: u32) -> Access {
-        interface_access::<dyn ModuleObject>(method, Access::Read)
+        interface_access::<dyn Module>(method, Access::Read)
     }
 
     fn extra_borrows(

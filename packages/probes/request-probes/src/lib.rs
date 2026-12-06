@@ -76,6 +76,6 @@ impl Probe for Requests {
 
 /// Registers both probes.
 pub fn register() {
-    register::probe("latency", Latency);
-    register::probe("requests", Requests);
+    register::protocol::probe("latency", Latency);
+    register::protocol::probe("requests", Requests);
 }

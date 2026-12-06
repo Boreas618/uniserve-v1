@@ -1719,14 +1719,14 @@ impl PackageModel {
         Arc::clone(&self.kernels) as Arc<dyn ops::Packages>
     }
 
-    /// The answer of the model's packages to the query `Q`, decided on the host by the answer
-    /// registered at the most specific path covering `Q::NAME` (`hlse::kernel::Answer`).
+    /// The answer of the model's packages to the query `Q`, decided on the host by the kernel
+    /// registered at the most specific path covering `Q::KERNEL` (`hlse::kernel::Kernel::query`).
     ///
     /// # Errors
     ///
-    /// No package answers `Q`, or the answer's refusal.
-    pub fn answer<Q: hlse::kernel::Query>(&self, arguments: &Q::Args) -> nn::Result<Q::Answer> {
-        self.kernels.answer::<Q>(arguments).map_err(refused)
+    /// No package kernel answers `Q`, or the kernel's refusal.
+    pub fn query<Q: hlse::kernel::Query>(&self, arguments: &Q::Args) -> nn::Result<Q::Answer> {
+        self.kernels.query::<Q>(arguments).map_err(refused)
     }
 }
 

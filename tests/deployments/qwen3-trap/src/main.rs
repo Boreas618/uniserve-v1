@@ -53,5 +53,5 @@ impl Model for Trapping {
 }
 
 fn main() {
-    register::model::<Trapping>(qwen3::ARCHITECTURE);
+    register::model::register::<Trapping>(qwen3::ARCHITECTURE);
 }

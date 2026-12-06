@@ -134,7 +134,7 @@ impl Probe for Egress {
 
 fn main() {
     qwen3::register();
-    hlse::register::probe("egress", Egress::default());
+    hlse::register::protocol::probe("egress", Egress::default());
 }
 """
 

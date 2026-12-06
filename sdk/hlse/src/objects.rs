@@ -1,9 +1,8 @@
-//! The base's objects as `#[interface]` traits.
+//! The base's objects as nine `#[interface]` Host APIs.
 //!
-//! Every base object a package reaches across the module boundary (`Checkpoint`, `Tensor`,
-//! `Device`, `Module`, `RunnerHost`, `Graph`, `Queue`, `RequestStore`, `AllocatorHost`, `Stats`,
-//! `Series`, `SpanStore`, `HandlerHost`, `Log`, `Clock`, `Connection`, `Observation`) is declared
-//! here as an ordinary `#[interface]` trait. The macro generates both sides:
+//! Every base object a package reaches across the module boundary belongs to one of nine classic
+//! host capability interfaces (`Checkpoint`, `Device`, `Tensor`, `Module`, `Runner`, `Scheduler`,
+//! `Metrics`, `Io`, `Media`). The `#[interface]` macro generates both sides:
 //!
 //! - On the package side, `Proxy<dyn Trait>` encodes arguments and calls the single `object`
 //!   boundary import with the receiver handle.
@@ -12,98 +11,108 @@
 //!   implementation only after `hlse_core::Handles` verifies handle existence, interface type,
 //!   and access rights.
 
-use crate::Result;
 use crate::abi::{Argument, Part};
 use crate::boundary::{
-    Acceptance, Arena, ChatOptions, Event, Layout, Media, Page, Properties, Trial,
+    Acceptance, Arena, ChatOptions, Event, Layout, Media as MediaRecord, Page, Properties, Trial,
 };
 use crate::interface;
 use crate::mesh::{DeviceMesh, Split};
+use crate::{Error, Result};
 
-/// A checkpoint lent to `Model::open`.
-#[interface(name = "Checkpoint")]
-pub trait CheckpointObject: Send {
-    fn file(&self, name: &str) -> Result<Vec<u8>>;
-    fn holds(&self, name: &str) -> Result<bool>;
+/// Checkpoint files, weights, vocabulary, and served model metadata lent to models, processors,
+/// and API handlers (`Checkpoint` host API).
+#[interface]
+pub trait Checkpoint: Send {
+    /// Reads file `name` from the checkpoint directory (for example `config.json`).
+    fn file(&self, name: &str) -> Result<Vec<u8>> {
+        let _ = name;
+        Err(Error::new("this checkpoint serves no files"))
+    }
+
+    /// Whether the checkpoint stores a tensor named `name`.
+    fn holds(&self, name: &str) -> Result<bool> {
+        let _ = name;
+        Ok(false)
+    }
+
     /// The tensor `name`, whole or the part `split` of axis `axis`, read in element type
     /// `dtype` (a floating tensor stored in another floating type converted, any other read as
     /// stored) and laid out as `layout` states.
     fn tensor(&self, name: &str, axis: u32, split: Split, dtype: u32, layout: Layout)
-    -> Result<u32>;
+    -> Result<u32> {
+        let _ = (name, axis, split, dtype, layout);
+        Err(Error::new("this checkpoint serves no tensors"))
+    }
+
     /// The entries `parts` names, concatenated along their first axis and viewed with the
     /// extents `shape`, read in element type `dtype` and laid out as `layout` states.
-    fn select(&self, parts: &[Part], shape: &[u64], dtype: u32, layout: Layout) -> Result<u32>;
+    fn select(&self, parts: &[Part], shape: &[u64], dtype: u32, layout: Layout) -> Result<u32> {
+        let _ = (parts, shape, dtype, layout);
+        Err(Error::new("this checkpoint serves no tensor selections"))
+    }
+
     /// This rank's place in the model's block `block`, as the deployment places it.
-    fn mesh(&self, block: &str) -> Result<DeviceMesh>;
+    fn mesh(&self, block: &str) -> Result<DeviceMesh> {
+        let _ = block;
+        Err(Error::new("this checkpoint serves no device mesh"))
+    }
+
     /// The deployment's weight load format (`load_format`, such as `"safetensors"` or `"dummy"`).
-    fn format(&self) -> String;
+    fn format(&self) -> String {
+        String::new()
+    }
+
     /// Maximum speculative draft tokens configured for the deployment (`0` when disabled).
-    fn drafts(&self) -> u32;
+    fn drafts(&self) -> u32 {
+        0
+    }
+
     /// How the deployment's verifications accept drafts (`speculative_config`): the rule, how
     /// the drafter drafts, and the synthetic rule's rates.
-    fn acceptance(&self) -> Acceptance;
+    fn acceptance(&self) -> Acceptance {
+        Acceptance::default()
+    }
+
     /// How the deployment renders and parses chat requests (`chat_config`): lent to a
     /// processor's checkpoint alone.
-    fn chat(&self) -> Result<ChatOptions>;
-}
+    fn chat(&self) -> Result<ChatOptions> {
+        Err(Error::new("this checkpoint serves no chat options"))
+    }
 
-/// A tensor handle in the instance's handle table.
-///
-/// Read-only methods (`&self`) require `Access::Read`; mutating methods (`&mut self`) require
-/// `Access::Write`, so weights, `past` contexts, and published `open` tensors cannot be written.
-#[interface(name = "Tensor")]
-pub trait TensorObject: Send {
-    fn shape(&self) -> Result<Vec<u64>>;
-    fn dtype(&self) -> Result<u32>;
-    fn reshape(&self, shape: &[u64]) -> Result<u32>;
-    fn narrow(&self, axis: u32, start: u64, len: u64) -> Result<u32>;
-    fn release(&self);
-    fn copy_from(&mut self, from: u32) -> Result<()>;
-    fn all_reduce(&mut self, axis: u32) -> Result<()>;
-    fn all_gather_into(&mut self, axis: u32, send: u32) -> Result<()>;
-    fn all_to_all_into(&mut self, axis: u32, send: u32) -> Result<()>;
-    fn start_all_to_all_into(&mut self, axis: u32, send: u32) -> Result<u32>;
-    fn start_gather_rows(&mut self, axis: u32, own: u64, first: u64, count: u64) -> Result<u32>;
-    fn broadcast(&self, axis: u32, root: u32) -> Result<u32>;
-    /// The field `name` of layer `layer` of the overwritten context whose present half this
-    /// is: its eight lent tensors (`context::Field`), and its page and span.
-    fn context_field(&mut self, layer: u64, name: &str) -> Result<(Vec<u32>, Vec<u64>)>;
-    /// Element strides along each axis of this tensor view.
-    fn strides(&self) -> Result<Vec<u64>>;
-    /// Element offset into the underlying storage where this tensor view starts.
-    fn offset(&self) -> Result<u64>;
-    /// A derived view swapping `first` and `second`.
-    fn transpose(&self, first: u32, second: u32) -> Result<u32>;
-    /// A derived view reordering axes according to `dims`.
-    fn permute(&self, dims: &[u32]) -> Result<u32>;
-    /// A derived view broadcast to `shape` (stride 0 on expanded axes).
-    fn broadcast_as(&self, shape: &[u64]) -> Result<u32>;
-    /// A derived view reinterpreting bytes as element type `dtype`.
-    fn view_as(&self, dtype: u32) -> Result<u32>;
-    /// Raw little-endian element bytes of a host-resident tensor.
-    fn read_bytes(&self) -> Result<Vec<u8>>;
-    /// The field `name` of layer `layer` of the appended context whose present half this is:
-    /// its ten lent tensors (`context::Pages`), and the positions one block holds and the
-    /// step's span.
-    fn context_pages(&mut self, layer: u64, name: &str) -> Result<(Vec<u32>, Vec<u64>)>;
-    /// Dispatches this tensor's rows, `[tokens, hidden]`, with their routes `ids` and `weights`
-    /// (`[tokens, top]` U32 slots and F32 weights) along axis `axis`, and returns the rows the
-    /// rank received (`collective::Dispatched`): its rows, ids, weights and live count lent
-    /// read-only, and the sums its experts write, lent writable.
-    fn dispatch(&self, axis: u32, ids: u32, weights: u32) -> Result<Vec<u32>>;
-    /// Combines into this tensor, `[tokens, hidden]`, written whole, the sums every rank of axis
-    /// `axis` computed of this rank's rows, which they wrote into the `sums` of their dispatch.
-    fn combine_into(&mut self, axis: u32, sums: u32) -> Result<()>;
-    /// The declared fields of the content-keyed context whose present half this is:
-    /// each `(name, tensor_handle)` lent writable on write calls or read-only on read calls.
-    fn context_content(&mut self) -> Result<Vec<(String, u32)>>;
+    /// The token identifier whose text is exactly `token` in the checkpoint tokenizer's
+    /// vocabulary, if present.
+    fn token_id(&self, token: &str) -> Option<u32> {
+        let _ = token;
+        None
+    }
+
+    /// Encodes `text` into token identifiers without adding special tokens.
+    fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        let _ = text;
+        Err(Error::new("this checkpoint serves no vocabulary"))
+    }
+
+    /// The names a request may name the served model by, the served model name first.
+    fn models(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// What the base serves a video model with, as JSON; empty for any other model.
+    fn capabilities(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// The checkpoint's `generation_config.json` bytes, or empty when absent.
+    fn generation_config(&self) -> Vec<u8> {
+        Vec::new()
+    }
 }
 
 /// A rank's device capability: allocating tensors, compiling kernel modules, declaring routed
 /// blocks, querying step metadata handles, and waiting on asynchronous collectives. Held only by
-/// rank/model instances.
-#[interface(name = "Device")]
-pub trait DeviceObject: Send {
+/// rank/model instances (`Device` host API).
+#[interface]
+pub trait Device: Send {
     fn tensor_temporary(&mut self, shape: &[u64], dtype: u32) -> Result<u32>;
     fn tensor_new(&mut self, shape: &[u64], dtype: u32) -> Result<u32>;
     fn tensor_host(&mut self, shape: &[u64], dtype: u32, bytes: &[u8]) -> Result<u32>;
@@ -171,9 +180,61 @@ pub trait DeviceObject: Send {
     fn loads_modules(&self) -> Result<bool>;
 }
 
-/// A compiled kernel module (`compute::module`), launched over tensor handles.
-#[interface(name = "Module")]
-pub trait ModuleObject: Send {
+/// A tensor handle in the instance's handle table (`Tensor` host API).
+///
+/// Read-only methods (`&self`) require `Access::Read`; mutating methods (`&mut self`) require
+/// `Access::Write`, so weights, `past` contexts, and published `open` tensors cannot be written.
+#[interface]
+pub trait Tensor: Send {
+    fn shape(&self) -> Result<Vec<u64>>;
+    fn dtype(&self) -> Result<u32>;
+    fn reshape(&self, shape: &[u64]) -> Result<u32>;
+    fn narrow(&self, axis: u32, start: u64, len: u64) -> Result<u32>;
+    fn release(&self);
+    fn copy_from(&mut self, from: u32) -> Result<()>;
+    fn all_reduce(&mut self, axis: u32) -> Result<()>;
+    fn all_gather_into(&mut self, axis: u32, send: u32) -> Result<()>;
+    fn all_to_all_into(&mut self, axis: u32, send: u32) -> Result<()>;
+    fn start_all_to_all_into(&mut self, axis: u32, send: u32) -> Result<u32>;
+    fn start_gather_rows(&mut self, axis: u32, own: u64, first: u64, count: u64) -> Result<u32>;
+    fn broadcast(&self, axis: u32, root: u32) -> Result<u32>;
+    /// The field `name` of layer `layer` of the overwritten context whose present half this
+    /// is: its eight lent tensors (`context::Field`), and its page and span.
+    fn context_field(&mut self, layer: u64, name: &str) -> Result<(Vec<u32>, Vec<u64>)>;
+    /// Element strides along each axis of this tensor view.
+    fn strides(&self) -> Result<Vec<u64>>;
+    /// Element offset into the underlying storage where this tensor view starts.
+    fn offset(&self) -> Result<u64>;
+    /// A derived view swapping `first` and `second`.
+    fn transpose(&self, first: u32, second: u32) -> Result<u32>;
+    /// A derived view reordering axes according to `dims`.
+    fn permute(&self, dims: &[u32]) -> Result<u32>;
+    /// A derived view broadcast to `shape` (stride 0 on expanded axes).
+    fn broadcast_as(&self, shape: &[u64]) -> Result<u32>;
+    /// A derived view reinterpreting bytes as element type `dtype`.
+    fn view_as(&self, dtype: u32) -> Result<u32>;
+    /// Raw little-endian element bytes of a host-resident tensor.
+    fn read_bytes(&self) -> Result<Vec<u8>>;
+    /// The field `name` of layer `layer` of the appended context whose present half this is:
+    /// its ten lent tensors (`context::Pages`), and the positions one block holds and the
+    /// step's span.
+    fn context_pages(&mut self, layer: u64, name: &str) -> Result<(Vec<u32>, Vec<u64>)>;
+    /// Dispatches this tensor's rows, `[tokens, hidden]`, with their routes `ids` and `weights`
+    /// (`[tokens, top]` U32 slots and F32 weights) along axis `axis`, and returns the rows the
+    /// rank received (`collective::Dispatched`): its rows, ids, weights and live count lent
+    /// read-only, and the sums its experts write, lent writable.
+    fn dispatch(&self, axis: u32, ids: u32, weights: u32) -> Result<Vec<u32>>;
+    /// Combines into this tensor, `[tokens, hidden]`, written whole, the sums every rank of axis
+    /// `axis` computed of this rank's rows, which they wrote into the `sums` of their dispatch.
+    fn combine_into(&mut self, axis: u32, sums: u32) -> Result<()>;
+    /// The declared fields of the content-keyed context whose present half this is:
+    /// each `(name, tensor_handle)` lent writable on write calls or read-only on read calls.
+    fn context_content(&mut self) -> Result<Vec<(String, u32)>>;
+}
+
+/// A compiled kernel module (`compute::module`), launched over tensor handles (`Module` host API).
+#[interface]
+pub trait Module: Send {
     fn launch(&self, grid: [u64; 3], arguments: &[Argument]) -> Result<()>;
     /// Launches the module as a collective of the ranks of axis `axis`: every rank launches it
     /// in the same order, and the base issues it where it issues the axis's collectives.
@@ -191,112 +252,177 @@ pub trait ModuleObject: Send {
     fn plan(&self, arguments: &[Argument]) -> Result<u64>;
 }
 
-/// The runner backend: capturing prepared shapes into graphs, executing steps, and exposing
-/// runner sizing options.
-#[interface(name = "RunnerHost")]
-pub trait RunnerHostObject: Send {
+/// Step execution and captured-graph replay (`Runner` host API).
+///
+/// The startup service handle holds `Access::Write` (`capture`, `execute`, `options`), while each
+/// captured graph handle returned by [`Self::capture`] is lent with `Access::Read` (`replay`).
+#[interface]
+pub trait Runner: Send {
     fn capture(&mut self, bucket: &[u8]) -> Result<u32>;
     fn execute(&mut self, call: &[u8], batch: u32) -> Result<()>;
     fn options(&self) -> Vec<u8>;
-}
-
-/// A captured graph (`compute::capture`), replayed on a batch.
-#[interface(name = "Graph")]
-pub trait GraphObject: Send {
     fn replay(&self, batch: u32) -> Result<()>;
 }
 
-/// The scheduling queue's read-only view of serving options and prefix cache hits.
-#[interface(name = "Queue")]
-pub trait QueueObject: Send {
-    fn options(&self) -> Vec<u8>;
-    fn group_hit(&self, group: u32, request: u64) -> u32;
-}
+/// Read-only scheduling, request, allocator, and controller host context (`Scheduler` host API).
+///
+/// Every method requires `Access::Read`. Each host role implements only the subset relevant to
+/// its packages; omitted methods return empty defaults.
+#[interface]
+pub trait Scheduler: Send {
+    /// Encoded serving options read by schedules (`schedule::options`).
+    fn options(&self) -> Vec<u8> {
+        Vec::new()
+    }
 
-/// Request record fields, named outputs, handler extras and the record of a media request, read
-/// by schedules, models, and probes.
-#[interface(name = "RequestStore")]
-pub trait RequestStoreObject: Send {
-    fn field(&self, request: u64, field: u32) -> u64;
-    fn output(&self, request: u64, name: &str) -> Vec<f32>;
-    fn extra(&self, request: u64, name: &str) -> Option<String>;
-    /// The record of the media request `request` (`Request::media`); `None` for a token
-    /// request, and from a store that holds no media request (the default).
-    fn media(&self, request: u64) -> Option<Media> {
+    /// How many leading positions `request` reads next `group` already holds in its prefix cache.
+    fn group_hit(&self, group: u32, request: u64) -> u32 {
+        let _ = (group, request);
+        0
+    }
+
+    /// Scalar field `field` of `request` (`base::RequestField` ordinals).
+    fn request_field(&self, request: u64, field: u32) -> u64 {
+        let _ = (request, field);
+        0
+    }
+
+    /// Named output vector `name` produced by `request`'s last step.
+    fn request_output(&self, request: u64, name: &str) -> Vec<f32> {
+        let _ = (request, name);
+        Vec::new()
+    }
+
+    /// Handler-attached extra string `name` of `request`.
+    fn request_extra(&self, request: u64, name: &str) -> Option<String> {
+        let _ = (request, name);
+        None
+    }
+
+    /// Media request record of `request`; `None` for token requests.
+    fn request_media(&self, request: u64) -> Option<MediaRecord> {
         let _ = request;
         None
     }
+
+    /// Every storage arena of the host, by arena index (`allocator::arenas`).
+    fn arenas(&self) -> Vec<Arena> {
+        Vec::new()
+    }
+
+    /// Next batch of held pages in `arena` starting at byte `from` or later (`allocator::held`).
+    fn held(&self, arena: u32, from: u64) -> Vec<Page> {
+        let _ = (arena, from);
+        Vec::new()
+    }
+
+    /// Active update trial context read by controllers (`controller::trial`).
+    fn trial(&self) -> Option<Trial> {
+        None
+    }
+
+    /// Lifecycle events lent to controllers (`controller::events`).
+    fn events(&self) -> Vec<Event> {
+        Vec::new()
+    }
 }
 
-/// The arenas of the host and the pages the base holds in each, read by an allocator
-/// (`allocator::arenas`, `allocator::held`).
-#[interface(name = "AllocatorHost")]
-pub trait AllocatorHostObject: Send {
-    fn arenas(&self) -> Vec<Arena>;
-    /// The pages the base holds in arena `arena` that start at byte `from` or later, by offset: the
-    /// first [`crate::allocator::FETCH_MAX_PAGES`] of them, none once none is left. Each batch is
-    /// input the calling instance processes, so a host that serves it from a call replenishes the
-    /// call's budget for the pages it delivers there the first time (`registry::replenish_budget`).
-    fn held(&self, arena: u32, from: u64) -> Vec<Page>;
+/// Metrics, time series, structured logging, clock, probe spans, and observation tables
+/// (`Metrics` host API).
+///
+/// The startup service handle holds `Access::Write` (`series`, `metric`, `log`, plus all read
+/// methods), while handles returned by [`Self::series`] are lent with `Access::Read` (`quantile`,
+/// `rate`, `sum`, `max`, `count`).
+#[interface]
+pub trait Metrics: Send {
+    /// Opens a read-only series handle for metric `name`.
+    fn series(&mut self, name: &str) -> u32 {
+        let _ = name;
+        0
+    }
+
+    /// Records `value` for the metric encoded in `message` with instrument `kind`.
+    fn metric(&mut self, kind: u32, message: &[u8], value: f64) {
+        let _ = (kind, message, value);
+    }
+
+    /// Quantile over the last `window_ns` nanoseconds of a series handle.
+    fn quantile(&self, window_ns: u64, quantile: f64) -> f64 {
+        let _ = (window_ns, quantile);
+        f64::NAN
+    }
+
+    /// Increase per second over the last `window_ns` nanoseconds of a series handle.
+    fn rate(&self, window_ns: u64) -> f64 {
+        let _ = window_ns;
+        f64::NAN
+    }
+
+    /// Sum over the last `window_ns` nanoseconds of a series handle.
+    fn sum(&self, window_ns: u64) -> f64 {
+        let _ = window_ns;
+        0.0
+    }
+
+    /// Maximum over the last `window_ns` nanoseconds of a series handle.
+    fn max(&self, window_ns: u64) -> f64 {
+        let _ = window_ns;
+        f64::NAN
+    }
+
+    /// Observation count over the last `window_ns` nanoseconds of a series handle.
+    fn count(&self, window_ns: u64) -> u64 {
+        let _ = window_ns;
+        0
+    }
+
+    /// Emits a structured log record at wire severity `level`.
+    fn log(&mut self, level: u32, message: &str) {
+        let _ = (level, message);
+    }
+
+    /// Current base clock reading in nanoseconds since the UNIX epoch.
+    fn now(&self) -> u64 {
+        0
+    }
+
+    /// Encoded field `field` of the closing probe span `span`.
+    fn span_field(&self, span: u64, field: u32) -> Vec<u8> {
+        let _ = (span, field);
+        Vec::new()
+    }
+
+    /// JSON snapshot of exported series filtered by `names` (empty means all).
+    fn stats_snapshot(&self, names: &[String]) -> Result<Vec<u8>> {
+        let _ = names;
+        Err(Error::new("this host serves no stats snapshot"))
+    }
+
+    /// Next JSON rows of the `stats` observation cursor `cursor`.
+    fn fetch_stats(&self, cursor: u32, names: &[String]) -> Result<Vec<u8>> {
+        let _ = (cursor, names);
+        Err(Error::new("this host serves no stats cursor"))
+    }
+
+    /// Next JSON rows of the `events` observation cursor `cursor`.
+    fn fetch_events(&self, cursor: u32, kinds: &[String]) -> Result<Vec<u8>> {
+        let _ = (cursor, kinds);
+        Err(Error::new("this host serves no events cursor"))
+    }
+
+    /// JSON snapshot of `events` rows filtered by `kinds`, after `after_id`, capped at `limit`.
+    fn events_snapshot(&self, kinds: &[String], after_id: u64, limit: u32) -> Result<Vec<u8>> {
+        let _ = (kinds, after_id, limit);
+        Err(Error::new("this host serves no events snapshot"))
+    }
 }
 
-/// Time-series lookup and metric recording for schedules, controllers, and probes.
-#[interface(name = "Stats")]
-pub trait StatsObject: Send {
-    fn series(&mut self, name: &str) -> u32;
-    fn metric(&mut self, kind: u32, message: &[u8], value: f64);
-}
-
-/// One time series handle returned by [`StatsObject::series`].
-#[interface(name = "Series")]
-pub trait SeriesObject: Send {
-    fn quantile(&self, window_ns: u64, quantile: f64) -> f64;
-    fn rate(&self, window_ns: u64) -> f64;
-    fn sum(&self, window_ns: u64) -> f64;
-    fn max(&self, window_ns: u64) -> f64;
-    fn count(&self, window_ns: u64) -> u64;
-}
-
-/// Active update trial context and lifecycle events read by controllers (`controller::trial()`,
-/// `controller::events()`).
-#[interface(name = "ControllerHost")]
-pub trait ControllerHostObject: Send {
-    fn trial(&self) -> Option<Trial>;
-    fn events(&self) -> Vec<Event>;
-}
-
-/// The span currently closing during `Probe::on_close`.
-#[interface(name = "SpanStore")]
-pub trait SpanStoreObject: Send {
-    fn field(&self, span: u64, field: u32) -> Vec<u8>;
-}
-
-/// Served model names, video capabilities, and checkpoint generation defaults read by API handlers.
-#[interface(name = "HandlerHost")]
-pub trait HandlerHostObject: Send {
-    fn models(&self) -> Vec<String>;
-    fn capabilities(&self) -> Vec<u8>;
-    fn generation_config(&self) -> Vec<u8>;
-}
-
-/// Structured logging sink.
-#[interface(name = "Log")]
-pub trait LogObject: Send {
-    fn log(&mut self, level: u32, message: &str);
-}
-
-/// The base's clock.
-#[interface(name = "Clock")]
-pub trait ClockObject: Send {
-    fn now(&self) -> u64;
-}
-
-/// Connection handle backed by the daemon's `Connections` OS socket backend: used by protocol
-/// packages (etcd, OTLP collector, Dynamo response streams, ZMQ PUB/SUB and replay sockets)
-/// without linking networking stacks into the base. A handle names a connection (dialed, or
-/// accepted from a listener) or a listener.
-#[interface(name = "Connection")]
-pub trait ConnectionObject: Send {
+/// Outbound and inbound socket I/O backed by the daemon's `Connections` OS backend (`Io` host API).
+///
+/// A handle names either the startup I/O service (`connect`, `listen`), a dialed/accepted
+/// connection (`write`, `read`, `close`), or a listener (`accept`, `close`).
+#[interface]
+pub trait Io: Send {
     /// Opens an outbound TCP/Unix connection to `address` and returns its handle.
     fn connect(&mut self, address: &str) -> Result<u32>;
     /// Appends outbound bytes to this connection's send buffer.
@@ -313,52 +439,13 @@ pub trait ConnectionObject: Send {
     fn accept(&mut self) -> Result<Option<u32>>;
 }
 
-/// Read-only access to the daemon's two observation tables (`stats` and `events`), serialized as
-/// JSON rows for protocol packages (`sql-query`, `telemetry`, `dynamo`).
-#[interface(name = "Observation")]
-pub trait ObservationObject: Send {
-    /// Returns a JSON snapshot of the series the deployment exports at `/metrics`, filtered by
-    /// metric `names` (empty means all), in the schema of the `stats` rows; the base reads them
-    /// from the daemon for the call. The `stats` table itself is read through cursors
-    /// ([`Self::fetch_stats`]).
-    fn stats_snapshot(&self, names: &[String]) -> Result<Vec<u8>>;
-    /// Returns the next rows of the `stats` cursor `cursor` as a JSON array, an empty one once the
-    /// cursor read every row. The first fetch of a cursor number within a request declares it
-    /// over the metrics `names` (every metric when empty); a later fetch of it reads on, its
-    /// `names` ignored. Each fetch is a message of rows at most, each series' rows read at one
-    /// instant, so a table of any size is read whole.
-    fn fetch_stats(&self, cursor: u32, names: &[String]) -> Result<Vec<u8>>;
-    /// Returns the next rows of the `events` cursor `cursor` as a JSON array, an empty one once
-    /// the cursor read every row: as [`Self::fetch_stats`], its first fetch declaring it over the
-    /// event `kinds` (every kind when empty), the events appended up to then and the spans the
-    /// deployment's processes hold then.
-    fn fetch_events(&self, cursor: u32, kinds: &[String]) -> Result<Vec<u8>>;
-    /// Returns a JSON snapshot of `events` rows filtered by `kinds` (empty means all), after
-    /// `after_id`, capped at `limit`: the rows the request was handed, which on an admin request
-    /// are none (it fetches them, [`Self::fetch_events`]).
-    fn events_snapshot(&self, kinds: &[String], after_id: u64, limit: u32) -> Result<Vec<u8>>;
-}
-
-/// The checkpoint tokenizer's vocabulary, a service the base lends request processors that frame
-/// and tokenize prompts of their own (`Processor::process`).
-#[interface(name = "Vocabulary")]
-pub trait VocabularyObject: Send {
-    /// The token identifier whose text is exactly `token`, if present in the vocabulary.
-    fn token_id(&self, token: &str) -> Option<u32>;
-    /// Encodes `text` into token identifiers without adding special tokens.
-    fn encode(&self, text: &str) -> Result<Vec<u32>>;
-}
-
 /// Model-agnostic media container decoding, probing, resizing, encoding, and MP4 muxing lent by
-/// the base (`backends/media`) to host-side packages (`Processor` and `Handler`).
-#[interface(name = "Media")]
-pub trait MediaObject: Send {
+/// the base (`backends/media`) to host-side packages (`Media` host API).
+#[interface]
+pub trait Media: Send {
     /// Decodes an image container (EXIF orientation applied) into `(width, height, rgb24)`.
     fn decode_image(&self, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)>;
     /// Probes an `"image"`, `"video"`, or `"audio"` container and returns JSON metadata bytes.
-    /// An image's are `{"kind": "image", "width", "height"}`, its displayed size (EXIF
-    /// orientation applied), the size [`Self::decode_image`] decodes it to; an image the base
-    /// would not decode (an unread format, more pixels than its decoder reads) is refused here.
     fn probe(&self, kind: &str, bytes: &[u8]) -> Result<Vec<u8>>;
     /// Resizes `rgb` (`src = (w, h)`) with LANCZOS to `resized = (w, h)` and keeps
     /// `crop = (left, top, width, height)`.

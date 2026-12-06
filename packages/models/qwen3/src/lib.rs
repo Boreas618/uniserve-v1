@@ -36,7 +36,6 @@ pub const MOE_ARCHITECTURE: &str = "Qwen3MoeForCausalLM";
 /// [`MOE_ARCHITECTURE`].
 pub fn register() {
     for architecture in [ARCHITECTURE, MOE_ARCHITECTURE] {
-        register::model::<Qwen3>(architecture);
-        register::processor::<Qwen3Processor>(architecture);
+        register::model::with_processor::<Qwen3, Qwen3Processor>(architecture);
     }
 }

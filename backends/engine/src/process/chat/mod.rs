@@ -52,7 +52,7 @@ pub(super) struct ChatEngine {
     /// The model packages' processors of the checkpoint, by the generation that registers them.
     processors: Processors,
     /// Raw bytes of `generation_config.json` (empty when absent), exposed to protocol `Handler`s
-    /// through `HandlerHostObject::generation_config`.
+    /// through `Checkpoint::generation_config`.
     generation_config: Vec<u8>,
     max_model_len: u32,
     /// The largest token identifier a prompt may state: the larger of the tokenizer's largest

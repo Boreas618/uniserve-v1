@@ -387,7 +387,9 @@ impl Schedule for Hierarchical {
         }
         rejected
     }
+}
 
+impl hlse::Checkpointable for Hierarchical {
     fn save(&mut self) -> Vec<u8> {
         let children = self
             .division
@@ -424,13 +426,13 @@ impl Schedule for Hierarchical {
 
 /// Registers `Hierarchical` of `division` at `"schedule"`.
 pub fn register(division: Division) {
-    register::schedule(Hierarchical::new(division));
+    register::policy::schedule(Hierarchical::new(division));
 }
 
 /// Registers `schedule` at the child path `path`, where a [`Hierarchical`] mounted above it lends
 /// it the decisions of its part.
 pub fn register_child(path: &str, schedule: impl Schedule + 'static) {
-    register::schedule_at(path, schedule);
+    register::policy::schedule_at(path, schedule);
 }
 
 #[cfg(test)]

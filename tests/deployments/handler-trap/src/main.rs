@@ -27,5 +27,5 @@ impl Handler for Trapping {
 }
 
 fn main() {
-    register::handler("/v1/chat/completions", Trapping);
+    register::protocol::handler("/v1/chat/completions", Trapping);
 }

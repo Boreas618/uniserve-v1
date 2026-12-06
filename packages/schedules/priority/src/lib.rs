@@ -38,6 +38,8 @@ fn order(request: &Request) -> (i32, u32, Instant) {
     )
 }
 
+impl hlse::Checkpointable for Priority {}
+
 impl Schedule for Priority {
     fn pick<'s>(
         &mut self,
@@ -116,7 +118,7 @@ impl Schedule for Priority {
 
 /// Registers the schedule.
 pub fn register() {
-    register::schedule(Priority);
+    register::policy::schedule(Priority);
 }
 
 #[cfg(test)]

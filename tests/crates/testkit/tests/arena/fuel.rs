@@ -4,7 +4,7 @@
 
 use hlse::abi;
 use hlse::allocator::{Allocator, Arena, Demand, Medium, Move, Page};
-use hlse::objects::AllocatorHostObject;
+use hlse::objects::Scheduler;
 
 use crate::replay::{Model, replay};
 use crate::trace::{self, SEEDS};
@@ -14,7 +14,7 @@ use crate::{ARENA, SLAB, measures};
 /// page before the allocator names it.
 struct Host;
 
-impl AllocatorHostObject for Host {
+impl Scheduler for Host {
     fn arenas(&self) -> Vec<Arena> {
         vec![Arena {
             index: 0,
@@ -43,6 +43,8 @@ impl Hosted {
         reply.unwrap_or_else(|error| panic!("Allocator method {method}: {error}"))
     }
 }
+
+impl hlse::Checkpointable for Hosted {}
 
 impl Allocator for Hosted {
     fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
@@ -81,7 +83,7 @@ fn the_built_in_allocator_answers_every_call_within_a_schedules_fuel() {
         std::sync::Arc::new(registry::Discard),
         std::sync::Arc::new(registry::Unreachable),
     );
-    objects.register_service::<dyn AllocatorHostObject>(Box::new(Host), registry::Access::Read);
+    objects.register_service::<dyn Scheduler>(Box::new(Host), registry::Access::Read);
     let builtins = registry::tree_builtins().expect("the built-in packages build");
     let registry =
         registry::Registry::with_builtins(builtins, None, objects, registry::Budget::SCHEDULE)
@@ -106,7 +108,7 @@ const FETCH_SIZE: u64 = 512;
 /// allocator names it.
 struct Sized(u64);
 
-impl AllocatorHostObject for Sized {
+impl Scheduler for Sized {
     fn arenas(&self) -> Vec<Arena> {
         vec![Arena {
             index: 0,
@@ -140,7 +142,7 @@ fn a_migration_that_empties_no_window_answers_within_its_fuel() {
         std::sync::Arc::new(registry::Discard),
         std::sync::Arc::new(registry::Unreachable),
     );
-    objects.register_service::<dyn AllocatorHostObject>(
+    objects.register_service::<dyn Scheduler>(
         Box::new(Sized(SLABS * hlse::allocator::GRANULARITY)),
         registry::Access::Read,
     );

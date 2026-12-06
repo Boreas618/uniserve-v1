@@ -645,7 +645,8 @@ impl Response {
     }
 }
 
-/// A wire-protocol endpoint registered at its path or listener key (`hlse::register::handler`).
+/// A wire-protocol endpoint registered at its path or listener key
+/// (`hlse::register::protocol::handler`).
 ///
 /// `accept` receives raw unread connection bytes from the shared-memory receive buffer and returns:
 /// - `Ok(None)` when more bytes must arrive before one request is complete;

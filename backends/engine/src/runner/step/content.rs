@@ -22,7 +22,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use hlse::objects::MediaObject as _;
+use hlse::objects::Media as _;
 use nn::ContentBatch;
 use ops::allocator::ALIGNMENT;
 use platform::Stream;

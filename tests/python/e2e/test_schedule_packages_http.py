@@ -833,6 +833,8 @@ use hlse::schedule::{
 
 struct Excess;
 
+impl hlse::Checkpointable for Excess {}
+
 impl Schedule for Excess {
     fn pick<'s>(
         &mut self,
@@ -895,7 +897,7 @@ impl Schedule for Excess {
 }
 
 fn main() {
-    register::schedule(Excess);
+    register::policy::schedule(Excess);
 }
 """
 
@@ -1035,6 +1037,8 @@ struct Trapping {
     picks: u32,
 }
 
+impl hlse::Checkpointable for Trapping {}
+
 impl Schedule for Trapping {
     fn pick<'s>(
         &mut self,
@@ -1072,7 +1076,7 @@ impl Schedule for Trapping {
 }
 
 fn main() {
-    register::schedule(Trapping::default());
+    register::policy::schedule(Trapping::default());
 }
 """
 

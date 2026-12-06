@@ -116,6 +116,17 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
     let mut proxy_methods = Vec::new();
     let mut stub_methods = Vec::new();
     let mut decides = false;
+    let checkpointable = item.supertraits.iter().any(|bound| {
+        matches!(
+            bound,
+            syn::TypeParamBound::Trait(trait_bound)
+                if trait_bound
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.ident == "Checkpointable")
+        )
+    });
 
     for (index, method) in item
         .items
@@ -334,6 +345,67 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
         });
     }
 
+    let checkpointable_impl = if checkpointable {
+        let save_index = methods.len() as u32;
+        let restore_index = save_index + 1;
+        methods.push("save".to_owned());
+        methods.push("restore".to_owned());
+        accesses.push(quote!(::hlse::interface::Access::Write));
+        accesses.push(quote!(::hlse::interface::Access::Write));
+        arms.push(quote! {
+            #save_index => {
+                let (): () = ::hlse::abi::decode(input)?;
+                let result = ::hlse::Checkpointable::save(implementation);
+                ::hlse::interface::output(&result)
+            }
+        });
+        arms.push(quote! {
+            #restore_index => {
+                let (state,): (::std::vec::Vec<u8>,) = ::hlse::abi::decode(input)?;
+                ::hlse::Checkpointable::restore(implementation, state);
+                ::hlse::interface::output(&())
+            }
+        });
+        if decides {
+            quote! {
+                impl<'stub, E> ::hlse::Checkpointable for ::hlse::interface::Stub<'stub, dyn #name, E>
+                where
+                    E: ::std::convert::From<::hlse::Error>,
+                {
+                    fn save(&mut self) -> ::std::vec::Vec<u8> {
+                        self.invoke(#save_index, &()).unwrap_or_default()
+                    }
+
+                    fn restore(&mut self, state: ::std::vec::Vec<u8>) {
+                        let _: ::std::option::Option<()> = self.invoke(#restore_index, &(state,));
+                    }
+                }
+            }
+        } else {
+            quote! {
+                impl ::hlse::Checkpointable for ::hlse::interface::Proxy<dyn #name> {
+                    fn save(&mut self) -> ::std::vec::Vec<u8> {
+                        ::hlse::interface::proxy_value::<dyn #name, _, _>(
+                            self.handle(),
+                            #save_index,
+                            &(),
+                        )
+                    }
+
+                    fn restore(&mut self, state: ::std::vec::Vec<u8>) {
+                        ::hlse::interface::proxy_unit::<dyn #name, _>(
+                            self.handle(),
+                            #restore_index,
+                            &(state,),
+                        )
+                    }
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
+
     // A decision interface is implemented on the host by the stub alone, and by no base object.
     let sides = if decides {
         quote! {
@@ -343,12 +415,16 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
             {
                 #(#stub_methods)*
             }
+
+            #checkpointable_impl
         }
     } else {
         quote! {
             impl #name for ::hlse::interface::Proxy<dyn #name> {
                 #(#proxy_methods)*
             }
+
+            #checkpointable_impl
         }
     };
 

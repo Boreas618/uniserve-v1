@@ -21,6 +21,8 @@ const MARKED: u64 = 999;
 #[derive(Default)]
 struct Trapping(Arrival);
 
+impl hlse::Checkpointable for Trapping {}
+
 impl Schedule for Trapping {
     fn pick<'s>(
         &mut self,
@@ -53,7 +55,7 @@ fn main() {
     hierarchical::register_child(PREFILL, Arrival::default());
     hierarchical::register_child(DECODE, Trapping::default());
 
-    register::schedule_at(
+    register::policy::schedule_at(
         "tenants",
         Hierarchical::new(Division::Tenant {
             tenants: vec![("7".to_owned(), "tenants/seven".to_owned())],

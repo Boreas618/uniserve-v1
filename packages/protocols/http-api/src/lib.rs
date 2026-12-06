@@ -78,7 +78,7 @@ impl Handler for HttpApi {
 
 /// Registers the root handler at `/`.
 pub fn register() {
-    hlse::register::handler("/", HttpApi);
+    hlse::register::protocol::handler("/", HttpApi);
 }
 
 #[cfg(test)]

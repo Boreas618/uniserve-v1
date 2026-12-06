@@ -142,7 +142,9 @@ impl Schedule for Arrival {
             Reverse((request.priority(), request.arrived_at()))
         })
     }
+}
 
+impl hlse::Checkpointable for Arrival {
     fn save(&mut self) -> Vec<u8> {
         hlse::abi::encode(&(STATE, &*self)).unwrap_or_default()
     }
@@ -180,11 +182,12 @@ impl Arrival {
 
 /// Registers the schedule at `"schedule"`.
 pub fn register() {
-    register::schedule(Arrival::default());
+    register::policy::schedule(Arrival::default());
 }
 
 #[cfg(test)]
 mod tests {
+    use hlse::Checkpointable;
     use hlse::schedule::BlockId;
     use hlse::time::Instant;
     use hlse_testing::{Base, Record, budget};

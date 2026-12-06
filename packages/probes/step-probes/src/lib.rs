@@ -31,5 +31,5 @@ impl Probe for Steps {
 
 /// Registers the probe.
 pub fn register() {
-    register::probe("steps", Steps);
+    register::protocol::probe("steps", Steps);
 }

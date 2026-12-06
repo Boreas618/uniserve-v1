@@ -44,6 +44,5 @@ pub const ARCHITECTURE: &str = "ErgoForCausalLM";
 
 /// Registers the model and its processor for checkpoints of [`ARCHITECTURE`].
 pub fn register() {
-    register::model::<Ergo>(ARCHITECTURE);
-    register::processor::<ErgoProcessor>(ARCHITECTURE);
+    register::model::with_processor::<Ergo, ErgoProcessor>(ARCHITECTURE);
 }

@@ -107,6 +107,8 @@ impl Layout {
     }
 }
 
+impl hlse::Checkpointable for Layout {}
+
 impl Controller for Layout {
     fn period(&self) -> Duration {
         PERIOD
@@ -169,7 +171,7 @@ impl Controller for Layout {
 
 /// Registers the controller `layout` with `bounds`.
 pub fn register(bounds: Bounds) {
-    register::controller("layout", Layout::new(bounds));
+    register::policy::controller("layout", Layout::new(bounds));
 }
 
 #[cfg(test)]

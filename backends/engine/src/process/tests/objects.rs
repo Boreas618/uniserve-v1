@@ -5,7 +5,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hlse::interface::Interface;
-use hlse::objects::{ClockObject, ConnectionObject, SeriesObject, StatsObject};
+use hlse::objects::{Io, Metrics};
 use proto::request::wire;
 use registry::{Handle, Objects};
 use serde::Serialize;
@@ -71,7 +71,7 @@ fn service(objects: &Objects, interface: &str) -> Handle {
 /// than the time the readings took.
 #[test]
 fn every_host_lends_the_one_clock() {
-    const CLOCK: &str = <dyn ClockObject as Interface>::NAME;
+    const METRICS: &str = <dyn Metrics as Interface>::NAME;
 
     let before = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -80,8 +80,9 @@ fn every_host_lends_the_one_clock() {
         .into_iter()
         .map(|(host, mut objects)| {
             instance(&mut objects);
-            let clock = service(&objects, CLOCK);
-            (host, call::<u64>(&mut objects, clock, CLOCK, 0, &()))
+            let metrics = service(&objects, METRICS);
+            // `Metrics::now` is method 8 (`hlse::objects::Metrics`).
+            (host, call::<u64>(&mut objects, metrics, METRICS, 8, &()))
         })
         .collect();
     let after = SystemTime::now()
@@ -104,13 +105,13 @@ fn every_host_lends_the_one_clock() {
 /// dials through the same service, which the process's link to its daemon carries.
 #[test]
 fn every_host_lends_outbound_connections() {
-    const CONNECTION: &str = <dyn ConnectionObject as Interface>::NAME;
+    const IO: &str = <dyn Io as Interface>::NAME;
 
     for (host, mut objects) in hosts(ControllerContext::default()) {
         instance(&mut objects);
         assert!(
-            objects.startup(CONNECTION).is_some(),
-            "the {host} host lends no {CONNECTION}"
+            objects.startup(IO).is_some(),
+            "the {host} host lends no {IO}"
         );
     }
 }
@@ -119,8 +120,7 @@ fn every_host_lends_outbound_connections() {
 /// over the window it asks; a controller reads a name its call lends as the call lends it.
 #[test]
 fn every_host_reads_the_deployments_series_over_its_window() {
-    const STATS: &str = <dyn StatsObject as Interface>::NAME;
-    const SERIES: &str = <dyn SeriesObject as Interface>::NAME;
+    const METRICS: &str = <dyn Metrics as Interface>::NAME;
     // A name no other test of the process feeds: the store is the process's.
     const TOKENS: &str = "process_tests_every_host_tokens";
     const JUDGED: &str = "process_tests_every_host_judged";
@@ -153,16 +153,16 @@ fn every_host_reads_the_deployments_series_over_its_window() {
     let window = |seconds: u64| Duration::from_secs(seconds).as_nanos() as u64;
     for (host, mut objects) in hosts(lent) {
         instance(&mut objects);
-        let stats = service(&objects, STATS);
-        let tokens: Handle = call(&mut objects, stats, STATS, 0, &(TOKENS,));
+        let metrics = service(&objects, METRICS);
+        let tokens: Handle = call(&mut objects, metrics, METRICS, 0, &(TOKENS,));
 
-        // `Series::sum` is method 2 (`hlse::objects::SeriesObject`).
+        // `Metrics::sum` is method 4 (`hlse::objects::Metrics`).
         let sums = [5, 10, 60]
-            .map(|seconds| call::<f64>(&mut objects, tokens, SERIES, 2, &(window(seconds),)));
+            .map(|seconds| call::<f64>(&mut objects, tokens, METRICS, 4, &(window(seconds),)));
         assert_eq!(sums, [7.0, 17.0, 117.0], "the {host} host's sums");
 
-        let judged: Handle = call(&mut objects, stats, STATS, 0, &(JUDGED,));
-        let sum = call::<f64>(&mut objects, judged, SERIES, 2, &(window(10),));
+        let judged: Handle = call(&mut objects, metrics, METRICS, 0, &(JUDGED,));
+        let sum = call::<f64>(&mut objects, judged, METRICS, 4, &(window(10),));
         let expected = if host == "controller" { 5.0 } else { 1.0 };
         assert_eq!(sum, expected, "the {host} host's sum of {JUDGED}");
     }

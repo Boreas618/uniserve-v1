@@ -1651,7 +1651,7 @@ impl MediaRunner {
                     let thread = std::thread::Builder::new()
                         .name("media-encode-audio".to_owned())
                         .spawn(move || {
-                            use hlse::objects::MediaObject as _;
+                            use hlse::objects::Media as _;
                             crate::package::media::HostMedia.encode_audio(&input, sample_rate)
                         })
                         .map_err(|error| {
@@ -1686,7 +1686,7 @@ impl MediaRunner {
             let unit = std::thread::Builder::new()
                 .name("media-encode".to_owned())
                 .spawn(move || {
-                    use hlse::objects::MediaObject as _;
+                    use hlse::objects::Media as _;
                     crate::package::media::HostMedia
                         .encode_video(&pixels, width, height, count, frame_rate)
                 })
@@ -1732,7 +1732,7 @@ impl MediaRunner {
 ///
 /// A container other than the base's MP4, or media the codec refuses.
 fn mp4(decoded: &Decoded, muxing: &Muxing, rgb: &[u8], pcm: &[u8]) -> Result<Vec<u8>> {
-    use hlse::objects::MediaObject as _;
+    use hlse::objects::Media as _;
 
     if muxing.content_type != MP4 {
         return Err(Error::Unsupported(format!(
@@ -1813,7 +1813,7 @@ fn mux_units(
     units: Vec<Vec<u8>>,
     (pcm, encoded): (&[u8], Option<hlse::Result<Vec<u8>>>),
 ) -> Result<Vec<u8>> {
-    use hlse::objects::MediaObject as _;
+    use hlse::objects::Media as _;
 
     if muxing.content_type != MP4 {
         return Err(Error::Unsupported(format!(

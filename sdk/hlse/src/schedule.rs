@@ -63,7 +63,7 @@ use crate::time::Instant;
 /// nothing else about the step is open. Which waiting requests end without running is decided
 /// before it (`reject`), and what gives way in a shortage when it arises (`preempt`).
 #[interface]
-pub trait Schedule {
+pub trait Schedule: crate::Checkpointable {
     /// Every step: the batch of each group, of the `requests` that may compute in the step (the
     /// running ones, each on the group that holds it, then the waiting ones, each in arrival
     /// order) on the `groups` that may take a batch, within `budget`.
@@ -97,22 +97,6 @@ pub trait Schedule {
     /// A schedule that rejects nothing keeps every waiting request waiting.
     fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
         Vec::new()
-    }
-
-    /// The schedule's soft state (statistics, cached orderings, turns), encoded for the
-    /// implementation that replaces it at its mount point: the base calls it on the serving
-    /// implementation when an update replaces it, and hands the bytes to the new one's
-    /// [`Schedule::restore`]. A schedule holds no request's state, only what improves its
-    /// decisions, so a schedule that saves nothing is replaced correctly too.
-    fn save(&mut self) -> Vec<u8> {
-        Vec::new()
-    }
-
-    /// Takes over `state`, what the implementation this one replaces saved, where the two agree
-    /// on its encoding; a schedule that does not read it starts with soft state of its own,
-    /// which affects the quality of its decisions and not their correctness.
-    fn restore(&mut self, state: Vec<u8>) {
-        let _ = state;
     }
 }
 
@@ -245,7 +229,7 @@ impl<'s> Packing<'s> {
     }
 
     /// Computes up to `wanted` tokens of the running request `pick` on group `index`, the one
-    /// that holds it or the one a handoff moves it to ([`Packing::handoff`]), within what the
+    /// that holds it or the one a transfer moves it to ([`Packing::transfer`]), within what the
     /// step has left; its tokens take as many of the group's positions. Returns the tokens
     /// given, `None` (and nothing given) when none are wanted or the step has none left.
     pub fn place(
@@ -340,10 +324,10 @@ impl<'s> Packing<'s> {
         admitted
     }
 
-    /// Counts a running request moving from group `from` to group `to` (a handoff): one request
+    /// Counts a running request moving from group `from` to group `to` (a transfer): one request
     /// less on the first, one more on the second. Its work is then given to `to`
     /// ([`Packing::place`]).
-    pub fn handoff(&mut self, from: usize, to: usize) {
+    pub fn transfer(&mut self, from: usize, to: usize) {
         self.load[from] = self.load[from].saturating_sub(1);
         self.load[to] += 1;
     }

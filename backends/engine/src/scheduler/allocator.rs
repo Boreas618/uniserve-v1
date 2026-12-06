@@ -75,7 +75,7 @@ use std::sync::{Arc, Mutex};
 use hlse::allocator::{
     Arena, Demand, FETCH_MAX_PAGES, Fit, GRANULARITY, Location, Medium, Move, Page, Room, Vacancy,
 };
-use hlse::objects::{AllocatorHostObject, ClockObject, RequestStoreObject};
+use hlse::objects::Scheduler;
 use hlse::request::{Request as View, RequestId as ViewId};
 use proto::request::RequestId;
 use registry::{Access, Module, Registry};
@@ -162,10 +162,37 @@ impl Places {
     }
 }
 
-impl AllocatorHostObject for Host {
+/// Combines the allocator's arena host and the scheduler's request records into the single
+/// `Scheduler` Host API served to allocator packages.
+struct AllocatorScheduler {
+    host: Host,
+    records: Records,
+}
+
+impl Scheduler for AllocatorScheduler {
+    fn options(&self) -> Vec<u8> {
+        self.records.options()
+    }
+
+    fn group_hit(&self, group: u32, request: u64) -> u32 {
+        self.records.group_hit(group, request)
+    }
+
+    fn request_field(&self, request: u64, field: u32) -> u64 {
+        self.records.request_field(request, field)
+    }
+
+    fn request_output(&self, request: u64, name: &str) -> Vec<f32> {
+        self.records.request_output(request, name)
+    }
+
+    fn request_extra(&self, request: u64, name: &str) -> Option<String> {
+        self.records.request_extra(request, name)
+    }
+
     /// The arenas with the bytes the allocator places within: a bounded arena's bound.
     fn arenas(&self) -> Vec<Arena> {
-        let places = lock(&self.0);
+        let places = lock(&self.host.0);
         places
             .arenas
             .iter()
@@ -177,7 +204,7 @@ impl AllocatorHostObject for Host {
     }
 
     fn held(&self, arena: u32, from: u64) -> Vec<Page> {
-        let mut places = lock(&self.0);
+        let mut places = lock(&self.host.0);
         let pages: Vec<Page> = places
             .held
             .range((arena, from)..=(arena, u64::MAX))
@@ -1074,12 +1101,18 @@ fn instance(
         memory: MEMORY,
         deadline_ms: registry::Budget::SCHEDULE.deadline_ms,
     };
-    // What every host lends (`crate::stats::objects`), with the allocator's base objects and
-    // the requests and clock the schedule's calls read.
+    // What every host lends (`crate::stats::objects`), with the allocator's arenas, the
+    // scheduler's request fields (`Scheduler`), and the step's frozen clock.
     let mut objects = crate::stats::objects();
-    objects.register_service::<dyn AllocatorHostObject>(Box::new(host.clone()), Access::Read);
-    objects.register_service::<dyn RequestStoreObject>(Box::new(records.clone()), Access::Read);
-    objects.register_service::<dyn ClockObject>(Box::new(records.clone()), Access::Read);
+    objects.register_service::<dyn Scheduler>(
+        Box::new(AllocatorScheduler {
+            host: host.clone(),
+            records: records.clone(),
+        }),
+        Access::Read,
+    );
+    let clock = records.clone();
+    objects.set_clock(move || clock.now());
     let registry =
         Registry::with_builtins(builtins, module, objects, budget).map_err(Fault::Package)?;
     if !registry.resolves(INTERFACE, KEY) {

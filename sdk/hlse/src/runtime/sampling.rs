@@ -232,7 +232,7 @@ mod tests {
     use super::*;
     use crate::base::test_objects::{Dispatcher, scope};
     use crate::interface::{Interface, output};
-    use crate::objects::{DeviceObject, TensorObject};
+    use crate::objects::{Device, Tensor as TensorObject};
 
     /// Lends a step's sampling record of the handles `record`, and releases what it lent.
     struct Step {
@@ -249,7 +249,7 @@ mod tests {
         ) -> Result<Vec<u8>> {
             let method = method as usize;
             match interface {
-                "Device" if <dyn DeviceObject as Interface>::METHODS[method] == "sampling" => {
+                "Device" if <dyn Device as Interface>::METHODS[method] == "sampling" => {
                     output(&Some(self.record.clone()))
                 }
                 "Tensor" if <dyn TensorObject as Interface>::METHODS[method] == "release" => {
