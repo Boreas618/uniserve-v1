@@ -44,7 +44,7 @@
 //!
 //! - A peer's staging on a GPU ([`super::staging`]) is device storage the Transfer Server
 //!   creates for that peer alone, so its bytes count in every quota of the GPU too, as
-//!   [`Item::Staging`]: a chunk is reserved before it is created ([`Hold::reserve_staging`]),
+//!   [`StorageTag::Staging`]: a chunk is reserved before it is created ([`Hold::reserve_staging`]),
 //!   and its reservation ends once the chunk's storage is released. The chunk's hold keeps the
 //!   GPU's session, and so its context's reservation, while the peer's staging lives.
 //!
@@ -61,7 +61,7 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use ::storage::protocol::Item;
+use ::storage::protocol::StorageTag;
 use hlse::kv::Transport;
 use platform::{DeviceId, DeviceRange, HostRegistration, PeerMapping, PrimaryContext};
 
@@ -96,11 +96,11 @@ pub(super) struct GpuContext {
 /// A ledger or device-window operation the Transfer Server's worker threads ask its main thread
 /// to submit to the Storage Server.
 pub(super) enum Reservation {
-    /// Direct quota reservation (`Item::Staging` exact pre-booked chunks).
+    /// Direct quota reservation (`StorageTag::Staging` exact pre-booked chunks).
     Quota {
         gpu: [u8; 16],
         total: u64,
-        item: Item,
+        item: StorageTag,
         bytes: u64,
         response: Option<mpsc::SyncSender<Result<(), String>>>,
     },
@@ -109,12 +109,12 @@ pub(super) enum Reservation {
         gpu: [u8; 16],
         response: mpsc::SyncSender<Result<(), String>>,
     },
-    /// Exit the per-GPU device measurement window and settle `item` to its measured physical
+    /// Exit the per-GPU device measurement window and settle `tag` to its measured physical
     /// `bytes` (`Request::WindowEnd`).
     WindowEnd {
         gpu: [u8; 16],
         total: u64,
-        item: Item,
+        tag: StorageTag,
         bytes: u64,
         response: Option<mpsc::SyncSender<Result<(), String>>>,
     },
@@ -451,7 +451,7 @@ impl Slot {
     /// The moment the Transfer Server starts to hold the GPU's context: it enters the GPU's
     /// exclusive device measurement window, retains and enters the primary context, flushes
     /// deferred driver calls, measures this process's NVML storage minus its already-accounted
-    /// `cuMemCreate` and private VMM handles, and settles `Item::TransferContext` to that exact
+    /// `cuMemCreate` and private VMM handles, and settles `StorageTag::TransferContext` to that exact
     /// driver-context size. On CUDA OOM, it exits the window, requests doubling-segment reclaim on
     /// the GPU, and retries.
     fn retain(&self) -> Result<Arc<Session>, String> {
@@ -514,7 +514,7 @@ impl Slot {
                     self.reservations.send(Reservation::WindowEnd {
                         gpu: self.gpu.uuid,
                         total: self.gpu.total,
-                        item: Item::TransferContext,
+                        tag: StorageTag::TransferContext,
                         bytes: measured,
                         response: Some(end_tx),
                     })?;
@@ -574,7 +574,7 @@ impl Slot {
 
     /// The moment the Transfer Server stops holding the GPU's context: inside the GPU's exclusive
     /// device window, closes registrations, mappings, and the context, flushes deferred driver
-    /// calls so physical HBM is free, and exits the window settling `Item::TransferContext` to 0.
+    /// calls so physical HBM is free, and exits the window settling `StorageTag::TransferContext` to 0.
     fn release(&self, session: &Session) {
         let started = Instant::now();
         let (win_tx, win_rx) = mpsc::sync_channel(1);
@@ -607,7 +607,7 @@ impl Slot {
         let _ = self.reservations.send(Reservation::WindowEnd {
             gpu: self.gpu.uuid,
             total: self.gpu.total,
-            item: Item::TransferContext,
+            tag: StorageTag::TransferContext,
             bytes,
             response: None,
         });
@@ -618,7 +618,7 @@ impl Slot {
         let _ = self.reservations.send(Reservation::Quota {
             gpu: self.gpu.uuid,
             total: self.gpu.total,
-            item: Item::TransferContext,
+            item: StorageTag::TransferContext,
             bytes: 0,
             response: None,
         });
@@ -719,7 +719,7 @@ impl Hold {
         slot.reservations.send(Reservation::Quota {
             gpu: slot.gpu.uuid,
             total: slot.gpu.total,
-            item: Item::Staging,
+            item: StorageTag::Staging,
             bytes: total,
             response: Some(response),
         })?;
@@ -760,7 +760,7 @@ impl Drop for StagingReservation {
         let _ = self.slot.reservations.send(Reservation::Quota {
             gpu: self.slot.gpu.uuid,
             total: self.slot.gpu.total,
-            item: Item::Staging,
+            item: StorageTag::Staging,
             bytes: *reserved,
             response: None,
         });
@@ -943,7 +943,7 @@ impl Session {
 ///
 /// Without a primary context NVML omits the Transfer Server from its compute process table (`0`),
 /// so subtracting a pre-retain NVML reading would falsely fold all previously created fabric
-/// weight and KV-cache handles into `Item::TransferContext` when the context is re-retained.
+/// weight and KV-cache handles into `StorageTag::TransferContext` when the context is re-retained.
 fn driver_context_bytes(nvml_bytes: u64, created_bytes: u64, private_bytes: u64) -> u64 {
     nvml_bytes.saturating_sub(created_bytes.saturating_add(private_bytes))
 }

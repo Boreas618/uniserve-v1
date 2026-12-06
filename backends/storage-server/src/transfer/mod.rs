@@ -612,14 +612,14 @@ impl TransferServer {
             Reservation::WindowEnd {
                 gpu,
                 total,
-                item,
+                tag,
                 bytes,
                 response,
             } => (
                 Request::WindowEnd {
                     gpu,
                     total,
-                    item,
+                    tag,
                     bytes,
                 },
                 response,

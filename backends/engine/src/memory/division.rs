@@ -33,14 +33,14 @@
 //!
 //! ## After the division
 //!
-//! The pools reserve what they map as [`storage::Item::GraphPool`] ([`super::graph_pool`]).
+//! The pools reserve what they map as [`storage::StorageTag::GraphPool`] ([`super::graph_pool`]).
 //! The division measures the process before the warm-up, which adds instantiated graphs and the
 //! libraries' state to it. A text rank creates its cache's segments the quota holds now before
 //! the warm-up, whose growth lies outside the quota meanwhile, and what fills a share last is
 //! settled once the rank is warm, from [`process_bytes`] measured again: a media rank keeps the
 //! request slots whose storages fit beside its warm process ([`excess`]) and gives the storages
 //! of the rest back; a text rank gives back the tail segments of its cache whose bytes cover the
-//! same excess; then the process's first rank on each device reserves [`storage::Item::Process`]
+//! same excess; then the process's first rank on each device reserves [`storage::StorageTag::Process`]
 //! at that figure, the process's whole there, and its other ranks on the device reserve none,
 //! through
 //! [`StorageClient::reserve`](super::client::StorageClient::reserve). The growth is measured,
@@ -51,7 +51,7 @@
 //! allocator; no room is kept for it.
 
 use platform::{DeviceId, Nvml};
-use storage::{Item, Quota, Scope};
+use storage::{Quota, Scope, StorageTag};
 
 use crate::error::{Error, Result};
 use crate::parallel::HostGroup;
@@ -196,7 +196,7 @@ pub(crate) fn load_room(quota: &Quota, scope: &Scope, epoch: u64, free: u64) -> 
 }
 
 /// The bytes the processes of `scope` reserved themselves in `epoch` on the GPU of `quota`: their
-/// graph pools, process storage and staging ([`Item::of_process`]).
+/// graph pools, process storage and staging ([`StorageTag::of_process`]).
 ///
 /// A starting rank reserves none of them before its graph pool, so until then they are another
 /// process's of its scope and epoch, the one it replaces: a lost rank's, which the Storage Server
@@ -205,7 +205,7 @@ pub(crate) fn load_room(quota: &Quota, scope: &Scope, epoch: u64, free: u64) -> 
 /// start.
 pub(crate) fn reserved_by(quota: &Quota, scope: &Scope, epoch: u64) -> u64 {
     quota.bytes(|reservation| {
-        reservation.item.of_process()
+        reservation.quota_class().of_process()
             && reservation.scope.as_ref() == Some(scope)
             && reservation.epochs == [epoch]
     })
@@ -226,7 +226,7 @@ pub(crate) fn transfer_headroom(quota: &Quota) -> u64 {
     let held = quota
         .reservations
         .iter()
-        .any(|reservation| reservation.item == Item::TransferContext);
+        .any(|reservation| reservation.tag == StorageTag::TransferContext);
     let context = if held { 0 } else { quota.transfer_context };
 
     context.saturating_add(quota.transfer_staging)
@@ -251,8 +251,9 @@ pub(crate) fn excess(quota: &Quota, epoch: u64, process: u64) -> Result<u64> {
         "the GPU's quota states no limit: the epoch states its fraction first",
     ))?;
 
-    let reserved = quota
-        .bytes(|reservation| reservation.item == Item::Process && reservation.epochs == [epoch]);
+    let reserved = quota.bytes(|reservation| {
+        reservation.tag == StorageTag::Process && reservation.epochs == [epoch]
+    });
     let transfers = transfer_headroom(quota);
 
     Ok(quota
@@ -466,9 +467,14 @@ mod tests {
         }
     }
 
-    fn reservation(item: Item, scope: Option<Scope>, epochs: &[u64], bytes: u64) -> Reservation {
+    fn reservation(
+        tag: StorageTag,
+        scope: Option<Scope>,
+        epochs: &[u64],
+        bytes: u64,
+    ) -> Reservation {
         Reservation {
-            item,
+            tag,
             scope,
             epochs: epochs.to_vec(),
             segment: None,
@@ -558,8 +564,8 @@ mod tests {
         let mut quota = quota(
             70 * GIB,
             vec![
-                reservation(Item::Weights, None, &[1], 40 * GIB),
-                reservation(Item::GraphPool, Some(rank.clone()), &[1], 24 * GIB),
+                reservation(StorageTag::Weights, None, &[1], 40 * GIB),
+                reservation(StorageTag::GraphPool, Some(rank.clone()), &[1], 24 * GIB),
             ],
         );
 
@@ -569,9 +575,12 @@ mod tests {
 
         // The process the epoch reserved before is replaced, under whichever of its ranks'
         // scopes it was stated: its ranks on the GPU share the one process.
-        quota
-            .reservations
-            .push(reservation(Item::Process, Some(scope(1)), &[1], 3 * GIB));
+        quota.reservations.push(reservation(
+            StorageTag::Process,
+            Some(scope(1)),
+            &[1],
+            3 * GIB,
+        ));
         assert_eq!(excess(&quota, 1, 7 * GIB).unwrap(), GIB);
 
         // Another epoch's process is another process, which stays.
@@ -584,7 +593,7 @@ mod tests {
 
     #[test]
     fn a_first_epoch_divides_its_limit_less_what_it_holds_already() {
-        let weights = reservation(Item::Weights, None, &[1], 20 * GIB);
+        let weights = reservation(StorageTag::Weights, None, &[1], 20 * GIB);
         let quota = quota(70 * GIB, vec![weights]);
 
         // The limit less the weights the server retains and the process the rank measured.
@@ -600,10 +609,15 @@ mod tests {
         let quota = quota(
             70 * GIB,
             vec![
-                reservation(Item::Weights, None, &[1, 2], 20 * GIB),
-                reservation(Item::CacheSegment, Some(first.clone()), &[1], 30 * GIB),
-                reservation(Item::GraphPool, Some(first.clone()), &[1], 4 * GIB),
-                reservation(Item::Process, Some(first), &[1], GIB),
+                reservation(StorageTag::Weights, None, &[1, 2], 20 * GIB),
+                reservation(
+                    StorageTag::CacheSegment,
+                    Some(first.clone()),
+                    &[1],
+                    30 * GIB,
+                ),
+                reservation(StorageTag::GraphPool, Some(first.clone()), &[1], 4 * GIB),
+                reservation(StorageTag::Process, Some(first), &[1], GIB),
             ],
         );
 
@@ -625,11 +639,16 @@ mod tests {
         let mut quota = quota(
             70 * GIB,
             vec![
-                reservation(Item::Weights, None, &[1, 2], 20 * GIB),
-                reservation(Item::CacheSegment, Some(first.clone()), &[1], 30 * GIB),
-                reservation(Item::GraphPool, Some(first.clone()), &[1], 4 * GIB),
-                reservation(Item::Process, Some(first), &[1], GIB),
-                reservation(Item::TransferContext, None, &[], GIB),
+                reservation(StorageTag::Weights, None, &[1, 2], 20 * GIB),
+                reservation(
+                    StorageTag::CacheSegment,
+                    Some(first.clone()),
+                    &[1],
+                    30 * GIB,
+                ),
+                reservation(StorageTag::GraphPool, Some(first.clone()), &[1], 4 * GIB),
+                reservation(StorageTag::Process, Some(first), &[1], GIB),
+                reservation(StorageTag::TransferContext, None, &[], GIB),
             ],
         );
         quota.transfer_context = GIB;
@@ -657,12 +676,12 @@ mod tests {
         let quota = quota(
             70 * GIB,
             vec![
-                reservation(Item::Weights, None, &[1], 20 * GIB),
-                reservation(Item::Exclusive, Some(own.clone()), &[1], 6 * GIB),
-                reservation(Item::GraphPool, Some(own.clone()), &[1], 4 * GIB),
-                reservation(Item::Process, Some(own), &[1], 2 * GIB),
+                reservation(StorageTag::Weights, None, &[1], 20 * GIB),
+                reservation(StorageTag::Exclusive, Some(own.clone()), &[1], 6 * GIB),
+                reservation(StorageTag::GraphPool, Some(own.clone()), &[1], 4 * GIB),
+                reservation(StorageTag::Process, Some(own), &[1], 2 * GIB),
                 // Another rank's process is not this rank's to take.
-                reservation(Item::Process, Some(scope(1)), &[1], 2 * GIB),
+                reservation(StorageTag::Process, Some(scope(1)), &[1], 2 * GIB),
             ],
         );
 
@@ -699,10 +718,10 @@ mod tests {
         let own = scope(0);
         let lost = |rank: Scope| {
             vec![
-                reservation(Item::Weights, None, &[2], WEIGHTS),
-                reservation(Item::CacheSegment, Some(own.clone()), &[2], segments),
-                reservation(Item::GraphPool, Some(rank.clone()), &[2], POOL),
-                reservation(Item::Process, Some(rank), &[2], PROCESS),
+                reservation(StorageTag::Weights, None, &[2], WEIGHTS),
+                reservation(StorageTag::CacheSegment, Some(own.clone()), &[2], segments),
+                reservation(StorageTag::GraphPool, Some(rank.clone()), &[2], POOL),
+                reservation(StorageTag::Process, Some(rank), &[2], PROCESS),
             ]
         };
         let full = quota(LIMIT, lost(own.clone()));
@@ -724,7 +743,10 @@ mod tests {
 
         // An epoch's first start finds no reservation of its own; a quota of no limit leaves
         // what the device has.
-        let fresh = quota(LIMIT, vec![reservation(Item::Weights, None, &[2], WEIGHTS)]);
+        let fresh = quota(
+            LIMIT,
+            vec![reservation(StorageTag::Weights, None, &[2], WEIGHTS)],
+        );
         assert_eq!(load_room(&fresh, &own, 2, 200 * GIB), LIMIT - WEIGHTS);
         let mut unlimited = fresh;
         unlimited.limit = None;
@@ -742,7 +764,7 @@ mod tests {
 
         let mut held = quota(
             70 * GIB,
-            vec![reservation(Item::TransferContext, None, &[], GIB)],
+            vec![reservation(StorageTag::TransferContext, None, &[], GIB)],
         );
         held.transfer_context = GIB;
         assert_eq!(
@@ -769,7 +791,7 @@ mod tests {
         // A chunk of a quarter of the staging is reserved: what it takes left the room.
         quota
             .reservations
-            .push(reservation(Item::Staging, None, &[], GIB / 4));
+            .push(reservation(StorageTag::Staging, None, &[], GIB / 4));
         quota.transfer_staging = GIB / 4;
         assert_eq!(
             unreserved(&quota, &scope(0), 1, 0, 0, 100 * GIB).unwrap(),
@@ -815,7 +837,7 @@ mod tests {
         let quota = quota(
             limit,
             vec![reservation(
-                Item::CacheSegment,
+                StorageTag::CacheSegment,
                 Some(serving.clone()),
                 &[1],
                 held,
@@ -836,7 +858,7 @@ mod tests {
         let after = self::quota(
             limit,
             vec![reservation(
-                Item::CacheSegment,
+                StorageTag::CacheSegment,
                 Some(serving),
                 &[1],
                 limit - wanted,

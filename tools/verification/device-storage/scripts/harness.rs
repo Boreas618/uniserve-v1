@@ -3,9 +3,9 @@ use std::process::exit;
 
 use hlse_core::device_storage::{
     Allocate, Close, DeploymentId, DeviceStorage, EpochId, GetMode, HeadId, Image, Input, ItemId,
-    Kill, LocationId, Move, Open, Output, ProcId, ProcIdentity, ProcLifecycle, Put, Retainer,
-    SHADOW_ITEM, ScopeId, SessionId, ShootState, StorageId, StorageState, TensorAccess,
-    TensorRecord,
+    Kill, LocationId, Move, Open, Output, ProcId, ProcIdentity, ProcLifecycle, Put, ReclaimInput,
+    ReclaimOutput, ReclaimQueue, ReclaimRefusal, Retainer, SHADOW_ITEM, ScopeId, SessionId,
+    ShootState, StorageId, StorageState, TensorAccess, TensorRecord, WindowOwner,
 };
 use hlse_core::key::Key;
 use hlse_core::machine::{Machine, drain};
@@ -645,8 +645,206 @@ fn no_device_admission() {
     r.allocate(1, GPU, 2);
 }
 
+fn step_reclaim(q: &mut ReclaimQueue, input: ReclaimInput) -> Vec<ReclaimOutput> {
+    q.take(input);
+    drain(q)
+}
+
+/// Promoting a zero-shortfall FIFO head whose targets are all already exhausted must immediately
+/// refuse it rather than leaving an exhausted positive-shortfall entry stuck in the queue.
+fn no_exhausted_check_on_promote() {
+    let mut q = ReclaimQueue::new();
+    step_reclaim(
+        &mut q,
+        ReclaimInput::ProcConnected { proc_id: 1, deployment: 1, epoch: 1, reclaimable: true },
+    );
+    step_reclaim(
+        &mut q,
+        ReclaimInput::ProcConnected { proc_id: 2, deployment: 1, epoch: 2, reclaimable: true },
+    );
+    step_reclaim(
+        &mut q,
+        ReclaimInput::SetOverrun {
+            owner: WindowOwner::Proc(1),
+            gpu: GPU,
+            item: 1,
+            bytes: 100,
+            targets: vec![(1, 2)],
+        },
+    );
+    step_reclaim(&mut q, ReclaimInput::Reclaimed { proc_id: 2, gpu: GPU, exhausted: true });
+    premise(
+        q.demands().iter().any(|d| d.gpu == GPU && d.deployment == 1 && d.epoch == 2 && d.exhausted),
+        "target epoch is marked exhausted under standing overrun demand",
+    );
+    step_reclaim(
+        &mut q,
+        ReclaimInput::Enqueue {
+            id: 1,
+            requester: WindowOwner::Proc(1),
+            gpu: GPU,
+            deployment: Some(1),
+            epoch: Some(1),
+            bytes: 0,
+            targets: Vec::new(),
+        },
+    );
+    premise(q.pending_on(GPU) == vec![1], "zero-shortfall waiter queued");
+    let outs = step_reclaim(
+        &mut q,
+        ReclaimInput::Promote { id: 1, bytes: 50, targets: vec![(1, 2)] },
+    );
+    if !q.pending_on(GPU).is_empty()
+        || !outs.iter().any(|o| matches!(
+            o,
+            ReclaimOutput::PendingRefused { id: 1, reason: ReclaimRefusal::Exhausted, .. }
+        ))
+    {
+        violated(
+            "NoExhaustedPending",
+            format!("promoted request 1 remained pending with exhausted target: pending={:?} outs={outs:?}", q.pending_on(GPU)),
+        );
+    }
+}
+
+/// Reporting target exhaustion must never refuse a zero-shortfall FIFO waiter (`bytes == 0`,
+/// empty targets) that is waiting on the window/queue rather than on reclaim.
+fn refuse_zero_shortfall_on_exhausted() {
+    let mut q = ReclaimQueue::new();
+    step_reclaim(
+        &mut q,
+        ReclaimInput::ProcConnected { proc_id: 1, deployment: 1, epoch: 1, reclaimable: true },
+    );
+    step_reclaim(
+        &mut q,
+        ReclaimInput::ProcConnected { proc_id: 2, deployment: 1, epoch: 2, reclaimable: true },
+    );
+    step_reclaim(
+        &mut q,
+        ReclaimInput::SetOverrun {
+            owner: WindowOwner::Proc(1),
+            gpu: GPU,
+            item: 1,
+            bytes: 100,
+            targets: vec![(1, 2)],
+        },
+    );
+    step_reclaim(
+        &mut q,
+        ReclaimInput::Enqueue {
+            id: 1,
+            requester: WindowOwner::Proc(1),
+            gpu: GPU,
+            deployment: Some(1),
+            epoch: Some(1),
+            bytes: 0,
+            targets: Vec::new(),
+        },
+    );
+    premise(q.pending_on(GPU) == vec![1], "zero-shortfall waiter queued");
+    let outs = step_reclaim(&mut q, ReclaimInput::Reclaimed { proc_id: 2, gpu: GPU, exhausted: true });
+    if !q.pending_on(GPU).contains(&1)
+        || outs.iter().any(|o| matches!(o, ReclaimOutput::PendingRefused { id: 1, .. }))
+    {
+        violated(
+            "NoZeroShortfallExhaustedRefusal",
+            format!("zero-shortfall waiter 1 was refused on exhausted report: outs={outs:?}"),
+        );
+    }
+}
+
+/// An overrun standing demand targeting a predecessor epoch must survive that predecessor's
+/// disconnect and re-deliver `SendReclaim` when a replacement process of that epoch connects.
+fn drop_overrun_demand_on_death() {
+    let mut q = ReclaimQueue::new();
+    step_reclaim(
+        &mut q,
+        ReclaimInput::ProcConnected { proc_id: 1, deployment: 1, epoch: 1, reclaimable: true },
+    );
+    step_reclaim(
+        &mut q,
+        ReclaimInput::ProcConnected { proc_id: 2, deployment: 1, epoch: 2, reclaimable: true },
+    );
+    step_reclaim(
+        &mut q,
+        ReclaimInput::SetOverrun {
+            owner: WindowOwner::Proc(1),
+            gpu: GPU,
+            item: 1,
+            bytes: 100,
+            targets: vec![(1, 2)],
+        },
+    );
+    premise(
+        q.demands().iter().any(|d| d.gpu == GPU && d.deployment == 1 && d.epoch == 2 && d.bytes == 100),
+        "overrun demand stands against predecessor epoch 2",
+    );
+    step_reclaim(&mut q, ReclaimInput::ProcGone { proc_id: 2 });
+    if !q.demands().iter().any(|d| d.gpu == GPU && d.deployment == 1 && d.epoch == 2 && d.bytes == 100) {
+        violated(
+            "OverrunDemandKept",
+            format!("overrun demand against epoch 2 dropped on predecessor death: demands={:?}", q.demands()),
+        );
+    }
+    let outs = step_reclaim(
+        &mut q,
+        ReclaimInput::ProcConnected { proc_id: 3, deployment: 1, epoch: 2, reclaimable: true },
+    );
+    if !outs.iter().any(|o| matches!(
+        o,
+        ReclaimOutput::SendReclaim { proc_id: 3, gpu, deployment: 1, epoch: 2, bytes: 100 } if *gpu == GPU
+    )) {
+        violated(
+            "OverrunDemandKept",
+            format!("restarting predecessor proc 3 did not receive overrun reclaim demand: outs={outs:?}"),
+        );
+    }
+}
+
+/// A zero-shortfall request blocked behind an active measurement window must queue FIFO rather
+/// than being dropped/refused.
+fn window_block_drops_request() {
+    let mut q = ReclaimQueue::new();
+    step_reclaim(
+        &mut q,
+        ReclaimInput::ProcConnected { proc_id: 1, deployment: 1, epoch: 1, reclaimable: true },
+    );
+    step_reclaim(
+        &mut q,
+        ReclaimInput::ProcConnected { proc_id: 2, deployment: 1, epoch: 2, reclaimable: true },
+    );
+    let enter = step_reclaim(
+        &mut q,
+        ReclaimInput::EnterWindow { owner: WindowOwner::Proc(2), gpu: GPU, tag: 1 },
+    );
+    premise(
+        enter.iter().any(|o| matches!(o, ReclaimOutput::WindowGranted { owner: WindowOwner::Proc(2), .. })),
+        "proc 2 holds the GPU window",
+    );
+    let outs = step_reclaim(
+        &mut q,
+        ReclaimInput::Enqueue {
+            id: 1,
+            requester: WindowOwner::Proc(1),
+            gpu: GPU,
+            deployment: Some(1),
+            epoch: Some(1),
+            bytes: 0,
+            targets: Vec::new(),
+        },
+    );
+    if q.pending_on(GPU) != vec![1]
+        || outs.iter().any(|o| matches!(o, ReclaimOutput::PendingRefused { id: 1, .. }))
+    {
+        violated(
+            "NoWindowBlockDrop",
+            format!("zero-shortfall request 1 behind active window was dropped: outs={outs:?}"),
+        );
+    }
+}
+
 fn main() {
-    let scenarios: [(&str, fn()); 17] = [
+    let scenarios: [(&str, fn()); 21] = [
         ("ShrinkingLimit", shrinking_limit),
         ("NoAdmission", no_admission),
         ("StatedAdmission", stated_admission),
@@ -664,6 +862,10 @@ fn main() {
         ("UnclaimedSession", unclaimed_session),
         ("DiscardedReuse", discarded_reuse),
         ("NoDeviceAdmission", no_device_admission),
+        ("NoExhaustedCheckOnPromote", no_exhausted_check_on_promote),
+        ("RefuseZeroShortfallOnExhausted", refuse_zero_shortfall_on_exhausted),
+        ("DropOverrunDemandOnDeath", drop_overrun_demand_on_death),
+        ("WindowBlockDropsRequest", window_block_drops_request),
     ];
     let only = std::env::args().nth(1);
     for (name, run) in scenarios {

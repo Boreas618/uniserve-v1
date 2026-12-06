@@ -125,8 +125,8 @@ pub use ledger::*;
 pub use ops::*;
 pub use queries::{Device, Quota};
 pub use reclaim::{
-    PendingEntry, PendingId, ReclaimDemand, ReclaimInput, ReclaimOutput, ReclaimQueue,
-    ReclaimRefusal, WindowOwner,
+    OverrunEntry, PendingEntry, PendingId, ReclaimDemand, ReclaimInput, ReclaimOutput,
+    ReclaimQueue, ReclaimRefusal, WindowOwner,
 };
 pub use spec::*;
 pub use types::*;

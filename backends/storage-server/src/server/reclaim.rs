@@ -1,33 +1,25 @@
 //! Non-blocking per-GPU reclaim coordination, FIFO pending admission queue, and exclusive
 //! per-GPU device measurement windows for the Storage Server.
 //!
-//! All state transitions for windows, pending entries, and standing reclaim demands are driven by
-//! the Verus-verified [`ReclaimQueue`] state machine (`hlse_core::device_storage::ReclaimQueue`).
-//! The main server loop never blocks: a request that hits `QuotaExceeded` / `DeviceExceeded` when
-//! reclaimable engine epochs hold memory on the GPU (or while another process holds the GPU's
-//! device window) is held via [`Handling::Held`] and retried in FIFO order as memory frees or the
-//! window exits, bounded by a monotonic [`Timer`] and explicit [`Request::ExpirePending`].
-//!
-//! When a driver operation inside a device measurement window succeeds physically past a
-//! deployment's soft quota limit or the startup device room, the server books up to the exact
-//! available headroom inside [`DeviceStorage`] (preserving `QuotaBound` and `DeviceBound`
-//! unweakened) and records the exact positive residual in [`Coordinator::overruns`], including it
-//! in every [`Quota`] listing, blocking guarded raises on that GPU, triggering reclaim, and
-//! absorbing the residual into [`DeviceStorage`] as soon as space frees.
+//! All state transitions for windows, pending entries, unabsorbed driver overruns, reclaimable
+//! engine epochs, and unified standing reclaim demands live in the Verus-verified [`ReclaimQueue`]
+//! state machine (`hlse_core::device_storage::ReclaimQueue`). This module is a thin RPC and timer
+//! shell around [`ReclaimQueue`]: it holds only the per-request [`Waiter`] payload and monotonic
+//! deadline timer while a client is suspended via [`Handling::Held`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::time::{Duration, Instant};
 
-use ::storage::protocol::{ErrorKind, Event, Item, Location, Response, Role, Segment, Usage};
+use ::storage::protocol::{ErrorKind, Event, Location, Response, Role, Segment, StorageTag, Usage};
 use hlse_core::device_storage::{
-    DeploymentId, Done, ItemId, LocationId, ReclaimInput, ReclaimOutput, ReclaimQueue,
-    ReclaimRefusal, Refusal, WindowOwner,
+    DeploymentId, Done, ItemId, LocationId, OverrunEntry, ReclaimInput, ReclaimOutput,
+    ReclaimQueue, ReclaimRefusal, Refusal, WindowOwner, item_quota_class_exec,
 };
 use hlse_core::machine::Machine as _;
 
-use super::ledger::{Answer, GPUS, Input, item_id, refused};
+use super::ledger::{Answer, GPUS, Input, refused};
 use super::tensors::Reserver;
 use super::{ClientId, Handling, Server};
 use crate::control::{invalid, resource};
@@ -37,60 +29,238 @@ use crate::timer::Timer;
 /// standing reclaim demands.
 const DEFAULT_PENDING_DEADLINE: Duration = Duration::from_secs(30);
 
-/// What a held pending request in [`ReclaimQueue`] is waiting to perform.
-pub(super) enum PendingKind {
-    Allocate {
-        location: LocationId,
-        gpu: [u8; 16],
-        bytes: u64,
-        segment: Option<Segment>,
-    },
-    Quota {
-        reserver: Reserver,
-        gpu: [u8; 16],
-        location: LocationId,
-        total: u64,
-        limit: Option<u64>,
-        items: Vec<(Item, u64)>,
-    },
-    RequestReclaim {
-        gpu: [u8; 16],
-        location: LocationId,
-        bytes: u64,
-        baseline: u64,
-    },
+/// Outcome of re-evaluating a [`Waiter`] at the FIFO head of its GPU's pending queue.
+pub(super) enum WaiterOutcome {
+    /// Request completed and sent a reply to `client`; resume serving `client`'s queue.
+    Replied(ClientId),
+    /// Request handed off to an asynchronous Transfer Server follow-up (e.g. device `Allocate`);
+    /// remove from [`ReclaimQueue`] while keeping the client held until the follow-up replies.
+    HandedOff,
+    /// Request still cannot complete; remain at the FIFO head (`quota_refused` is true when
+    /// refusal came from `QuotaExceeded`/`DeviceExceeded` so a zero-shortfall head can promote).
+    RetryLater { quota_refused: bool },
 }
 
-/// Payload held beside a [`ReclaimQueue`] pending entry while its client is [`Handling::Held`].
-struct PendingEntry {
-    client: ClientId,
-    request_id: u64,
-    deadline: Instant,
-    kind: PendingKind,
+/// Polymorphic pending request suspended in [`ReclaimQueue`] while its client is [`Handling::Held`].
+pub(super) trait Waiter: Send {
+    /// GPU location this waiter is queued on.
+    fn location(&self) -> LocationId;
+
+    /// Whether this waiter belongs to the Transfer Server (dropped on Transfer Server exit).
+    fn is_transfer_server(&self) -> bool {
+        false
+    }
+
+    /// Caller's `(deployment, epoch)` for reclaim target filtering (`None` for Transfer Server).
+    fn caller_dep_epoch(&self, server: &Server, client: ClientId) -> Option<(DeploymentId, u64)> {
+        server.proc_dep_epoch(client)
+    }
+
+    /// Exact additional bytes and whether they count inside deployment quota, used when promoting
+    /// a zero-shortfall FIFO head waiter in place (`ReclaimInput::Promote`).
+    fn promotion_need(&self, _server: &Server, _client: ClientId) -> Option<(u64, bool)> {
+        None
+    }
+
+    /// Attempts to complete this waiter immediately against [`Server`] without re-enqueuing.
+    fn try_complete(
+        &mut self,
+        server: &mut Server,
+        client: ClientId,
+        request_id: u64,
+    ) -> WaiterOutcome;
+
+    /// Builds the refusal (or partial reclaim) reply when [`ReclaimQueue`] drops this waiter.
+    fn refuse_response(&self, server: &Server, reason_str: &str) -> Response;
 }
 
-/// Canonical map key for a [`WindowOwner`]: `Some(proc_id)` for a worker, `None` for the
-/// Transfer Server.
-pub(super) fn owner_key(owner: WindowOwner) -> Option<ClientId> {
-    match owner {
-        WindowOwner::Proc(id) => Some(id),
-        WindowOwner::TransferServer => None,
+/// Pending device storage allocation (`Request::Allocate`) waiting in [`ReclaimQueue`].
+pub(super) struct AllocateWaiter {
+    pub(super) location: LocationId,
+    pub(super) gpu: [u8; 16],
+    pub(super) bytes: u64,
+    pub(super) segment: Option<Segment>,
+}
+
+impl Waiter for AllocateWaiter {
+    fn location(&self) -> LocationId {
+        self.location
+    }
+
+    fn promotion_need(&self, _server: &Server, _client: ClientId) -> Option<(u64, bool)> {
+        Some((self.bytes, true))
+    }
+
+    fn try_complete(
+        &mut self,
+        server: &mut Server,
+        client: ClientId,
+        request_id: u64,
+    ) -> WaiterOutcome {
+        match server.try_allocate_immediate(
+            (client, request_id),
+            Location::Device { gpu: self.gpu },
+            self.bytes,
+            self.segment,
+        ) {
+            Ok(Handling::Held) => WaiterOutcome::HandedOff,
+            Ok(Handling::Response(reply, attachments)) => {
+                server.clear_client_held(client);
+                server.respond(client, request_id, reply, &attachments);
+                WaiterOutcome::Replied(client)
+            }
+            Ok(Handling::Wait) => WaiterOutcome::RetryLater {
+                quota_refused: false,
+            },
+            Err((ErrorKind::Quota, _)) => WaiterOutcome::RetryLater {
+                quota_refused: true,
+            },
+            Err((kind, message)) => {
+                server.clear_client_held(client);
+                server.respond(client, request_id, Response::Error { kind, message }, &[]);
+                WaiterOutcome::Replied(client)
+            }
+            Ok(_) => WaiterOutcome::Replied(client),
+        }
+    }
+
+    fn refuse_response(&self, server: &Server, reason_str: &str) -> Response {
+        let what = format!("allocating {} bytes of storage ({reason_str})", self.bytes);
+        let (kind, message) = server.device_refusal(self.location, &what);
+        Response::Error { kind, message }
     }
 }
 
-/// Server-side owner of [`ReclaimQueue`], pending payloads, waiting window entries, exact
-/// physical overruns, and the monotonic deadline timer.
+/// Pending quota reservation (`Request::Quota`) waiting in [`ReclaimQueue`].
+pub(super) struct QuotaWaiter {
+    pub(super) reserver: Reserver,
+    pub(super) gpu: [u8; 16],
+    pub(super) location: LocationId,
+    pub(super) total: u64,
+    pub(super) limit: Option<u64>,
+    pub(super) tags: Vec<(StorageTag, u64)>,
+}
+
+impl Waiter for QuotaWaiter {
+    fn location(&self) -> LocationId {
+        self.location
+    }
+
+    fn is_transfer_server(&self) -> bool {
+        matches!(self.reserver, Reserver::Transfer)
+    }
+
+    fn caller_dep_epoch(&self, server: &Server, client: ClientId) -> Option<(DeploymentId, u64)> {
+        match self.reserver {
+            Reserver::Worker { .. } => server.proc_dep_epoch(client),
+            Reserver::Transfer => None,
+        }
+    }
+
+    fn promotion_need(&self, server: &Server, client: ClientId) -> Option<(u64, bool)> {
+        let (add, in_quota) =
+            server.reservation_raise_delta(client, &self.reserver, self.location, &self.tags);
+        (add > 0).then_some((add, in_quota))
+    }
+
+    fn try_complete(
+        &mut self,
+        server: &mut Server,
+        client: ClientId,
+        request_id: u64,
+    ) -> WaiterOutcome {
+        match server.try_reserve_immediate(
+            client,
+            self.reserver.clone(),
+            self.gpu,
+            (self.total, self.limit),
+            &self.tags,
+        ) {
+            Ok(Handling::Response(reply, attachments)) => {
+                server.clear_client_held(client);
+                server.respond(client, request_id, reply, &attachments);
+                WaiterOutcome::Replied(client)
+            }
+            Err((ErrorKind::Quota, _)) => WaiterOutcome::RetryLater {
+                quota_refused: true,
+            },
+            Err((kind, message)) => {
+                server.clear_client_held(client);
+                server.respond(client, request_id, Response::Error { kind, message }, &[]);
+                WaiterOutcome::Replied(client)
+            }
+            Ok(_) => WaiterOutcome::Replied(client),
+        }
+    }
+
+    fn refuse_response(&self, server: &Server, reason_str: &str) -> Response {
+        let what = format!(
+            "reserving on GPU {} ({reason_str})",
+            ::storage::protocol::gpu_name(&self.gpu)
+        );
+        let (kind, message) = server.device_refusal(self.location, &what);
+        Response::Error { kind, message }
+    }
+}
+
+/// Pending explicit OOM reclaim request (`Request::RequestReclaim`) waiting in [`ReclaimQueue`].
+struct ReclaimWaiter {
+    location: LocationId,
+    bytes: u64,
+    baseline: u64,
+    is_transfer: bool,
+}
+
+impl Waiter for ReclaimWaiter {
+    fn location(&self) -> LocationId {
+        self.location
+    }
+
+    fn is_transfer_server(&self) -> bool {
+        self.is_transfer
+    }
+
+    fn try_complete(
+        &mut self,
+        server: &mut Server,
+        client: ClientId,
+        request_id: u64,
+    ) -> WaiterOutcome {
+        let current = server.device_total_usage(self.location);
+        let freed = self.baseline.saturating_sub(current);
+        if freed >= self.bytes {
+            server.clear_client_held(client);
+            server.respond(client, request_id, Response::ReclaimSettled { freed }, &[]);
+            WaiterOutcome::Replied(client)
+        } else {
+            WaiterOutcome::RetryLater {
+                quota_refused: false,
+            }
+        }
+    }
+
+    fn refuse_response(&self, server: &Server, _reason_str: &str) -> Response {
+        let freed = self
+            .baseline
+            .saturating_sub(server.device_total_usage(self.location));
+        Response::ReclaimSettled { freed }
+    }
+}
+
+/// Payload held beside a [`ReclaimQueue`] pending entry while its client is [`Handling::Held`].
+struct PendingPayload {
+    client: ClientId,
+    request_id: u64,
+    deadline: Instant,
+    waiter: Box<dyn Waiter>,
+}
+
+/// Thin RPC and timer shell owning [`ReclaimQueue`], suspended [`Waiter`] payloads, and the
+/// monotonic deadline timer.
 pub(super) struct Coordinator {
     queue: ReclaimQueue,
     next_req: u64,
-    pending: BTreeMap<u64, PendingEntry>,
-    /// Exact driver-measured overrun bytes (positive residual above soft `limit` or startup
-    /// `device_room`) awaiting reclaim so they can be absorbed into `DeviceStorage`.
-    overruns: BTreeMap<(Option<ClientId>, LocationId, ItemId), u64>,
-    /// `(deployment, epoch)` pairs that currently have or previously had a connected engine head
-    /// or open session (cleared when the epoch is retired). Only these epochs can receive
-    /// `Event::Reclaim` and offload/withdraw KV cache segments.
-    engine_epochs: BTreeSet<(DeploymentId, u64)>,
+    pending: BTreeMap<u64, PendingPayload>,
     /// GPUs where device storage or reservations were freed since the last drain.
     freed_gpus: BTreeSet<LocationId>,
     timer: Timer,
@@ -103,8 +273,6 @@ impl Coordinator {
             queue: ReclaimQueue::new(),
             next_req: 1,
             pending: BTreeMap::new(),
-            overruns: BTreeMap::new(),
-            engine_epochs: BTreeSet::new(),
             freed_gpus: BTreeSet::new(),
             timer: Timer::new()?,
             pending_deadline: DEFAULT_PENDING_DEADLINE,
@@ -113,6 +281,10 @@ impl Coordinator {
 
     pub(super) fn note_freed_gpu(&mut self, location: LocationId) {
         self.freed_gpus.insert(location);
+    }
+
+    pub(super) fn has_freed_gpus(&self) -> bool {
+        !self.freed_gpus.is_empty()
     }
 
     pub(super) fn timer(&self) -> Option<BorrowedFd<'_>> {
@@ -125,25 +297,12 @@ impl Coordinator {
             && !(0..GPUS).any(|g| self.queue.window_holder(g).is_some())
     }
 
-    pub(super) fn overruns(&self) -> &BTreeMap<(Option<ClientId>, LocationId, ItemId), u64> {
-        &self.overruns
-    }
-
-    pub(super) fn clear_overrun(
-        &mut self,
-        owner: Option<ClientId>,
-        location: LocationId,
-        item: ItemId,
-    ) {
-        self.overruns.remove(&(owner, location, item));
+    pub(super) fn overruns(&self) -> &[OverrunEntry] {
+        self.queue.overruns()
     }
 
     pub(super) fn overrun_on(&self, location: LocationId) -> u64 {
-        self.overruns
-            .iter()
-            .filter(|&(&(_, loc, _), _)| loc == location)
-            .map(|(_, &bytes)| bytes)
-            .sum()
+        self.queue.overrun_on(location)
     }
 
     fn arm_timer(&self) {
@@ -163,29 +322,28 @@ impl Coordinator {
         epoch: u64,
         is_engine_head: bool,
     ) {
-        if is_engine_head {
-            self.engine_epochs.insert((deployment, epoch));
-        }
         self.queue.take(ReclaimInput::ProcConnected {
             proc_id,
             deployment,
             epoch,
+            reclaimable: is_engine_head,
         });
         while self.queue.next().is_some() {}
-    }
-
-    /// Overrides the pending deadline (for deterministic integration tests).
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(super) fn set_pending_deadline(&mut self, deadline: Duration) {
-        self.pending_deadline = deadline;
     }
 }
 
 impl Server {
-    /// Registers a connected worker or engine head (`epoch > 0`) with [`ReclaimQueue`].
-    /// If `is_engine_head` is true, records `(deployment, epoch)` as reclaimable and immediately
-    /// delivers any standing [`Event::Reclaim`] demand (covering dead/restarting predecessors).
+    /// Clears `client.held` if `client` is still connected.
+    pub(super) fn clear_client_held(&mut self, client: ClientId) {
+        if let Some(c) = self.clients.get_mut(&client) {
+            c.held = false;
+        }
+    }
+
+    /// Registers a connected worker or head with [`ReclaimQueue`].
+    /// If `is_engine_head` is true, records `(deployment, epoch)` as reclaimable inside
+    /// [`ReclaimQueue`] and immediately delivers any standing [`Event::Reclaim`] demand (covering
+    /// both pending waits and physical overruns for dead/restarting predecessors).
     pub(super) fn reclaim_proc_connected(
         &mut self,
         proc_id: ClientId,
@@ -193,30 +351,26 @@ impl Server {
         epoch: u64,
         is_engine_head: bool,
     ) {
-        if is_engine_head {
-            self.reclaim.engine_epochs.insert((deployment, epoch));
-        }
         self.step_reclaim(ReclaimInput::ProcConnected {
             proc_id,
             deployment,
             epoch,
+            reclaimable: is_engine_head,
         });
     }
 
     /// Cleans up any device windows, pending entries, or overruns owned by disconnected client
     /// `proc_id`, promoting the next window waiter and lifting orphaned reclaim demands.
     pub(super) fn reclaim_client_gone(&mut self, proc_id: ClientId) {
-        let key = Some(proc_id);
+        let owner = WindowOwner::Proc(proc_id);
         let overrun_gpus: BTreeSet<LocationId> = self
             .reclaim
-            .overruns
-            .keys()
-            .filter(|&&(w_owner, _, _)| w_owner == key)
-            .map(|&(_, loc, _)| loc)
+            .queue
+            .overruns()
+            .iter()
+            .filter(|ov| ov.owner == owner)
+            .map(|ov| ov.gpu)
             .collect();
-        self.reclaim
-            .overruns
-            .retain(|&(w_owner, _, _), _| w_owner != key);
         self.reclaim
             .pending
             .retain(|_, entry| entry.client != proc_id);
@@ -229,26 +383,17 @@ impl Server {
 
     /// Cleans up any device windows, pending entries, or overruns owned by a lost Transfer Server.
     pub(super) fn reclaim_transfer_server_gone(&mut self) {
-        let key: Option<ClientId> = None;
         let overrun_gpus: BTreeSet<LocationId> = self
             .reclaim
-            .overruns
-            .keys()
-            .filter(|&&(w_owner, _, _)| w_owner == key)
-            .map(|&(_, loc, _)| loc)
+            .queue
+            .overruns()
+            .iter()
+            .filter(|ov| ov.owner == WindowOwner::TransferServer)
+            .map(|ov| ov.gpu)
             .collect();
         self.reclaim
-            .overruns
-            .retain(|&(w_owner, _, _), _| w_owner != key);
-        self.reclaim.pending.retain(|_, entry| {
-            !matches!(
-                entry.kind,
-                PendingKind::Quota {
-                    reserver: Reserver::Transfer,
-                    ..
-                }
-            )
-        });
+            .pending
+            .retain(|_, entry| !entry.waiter.is_transfer_server());
         self.reclaim.arm_timer();
         self.step_reclaim(ReclaimInput::TransferServerGone);
         for loc in overrun_gpus {
@@ -256,33 +401,57 @@ impl Server {
         }
     }
 
-    /// Forgets retired `(deployment, epoch)` from the reclaimable engine-epoch set.
+    /// Forgets retired `(deployment, epoch)` from [`ReclaimQueue`]'s reclaimable engine epochs.
     pub(super) fn reclaim_epoch_retired(&mut self, deployment: DeploymentId, epoch: u64) {
-        self.reclaim.engine_epochs.remove(&(deployment, epoch));
+        self.step_reclaim(ReclaimInput::EpochRetired { deployment, epoch });
+    }
+
+    /// Clears any recorded driver overrun for `(owner, location, item)` via [`ReclaimQueue`],
+    /// lifting any overrun-only reclaim demands automatically.
+    pub(super) fn clear_overrun(&mut self, owner: WindowOwner, location: LocationId, item: ItemId) {
+        if self
+            .reclaim
+            .queue
+            .overruns()
+            .iter()
+            .any(|ov| ov.owner == owner && ov.gpu == location && ov.item == item)
+        {
+            self.step_reclaim(ReclaimInput::SetOverrun {
+                owner,
+                gpu: location,
+                item,
+                bytes: 0,
+                targets: Vec::new(),
+            });
+        }
     }
 
     /// Called whenever storage or reservations are freed on `location`: absorbs any driver
-    /// overruns into [`DeviceStorage`] first, then wakes FIFO pending requests on `location`.
+    /// overruns into [`DeviceStorage`] first, notifies [`ReclaimQueue`] of any target epoch that
+    /// no longer holds memory on `location`, and wakes FIFO pending requests on `location`.
     pub(super) fn on_gpu_space_freed(&mut self, location: LocationId) {
         self.absorb_overruns(location);
+        let holders: BTreeSet<(DeploymentId, u64)> = self
+            .ledger
+            .gpu_epoch_holders(location)
+            .into_iter()
+            .collect();
+        let released_targets: Vec<(DeploymentId, u64)> = self
+            .reclaim
+            .queue
+            .demands()
+            .iter()
+            .filter(|d| d.gpu == location && !holders.contains(&(d.deployment, d.epoch)))
+            .map(|d| (d.deployment, d.epoch))
+            .collect();
+        for (dep, epoch) in released_targets {
+            self.step_reclaim(ReclaimInput::TargetReleased {
+                gpu: location,
+                deployment: dep,
+                epoch,
+            });
+        }
         if !self.reclaim.queue.pending_on(location).is_empty() {
-            // Re-evaluate FIFO pending requests on `location` directly (plus clear any exhausted
-            // flag on targets that freed storage via `TargetReleased` when applicable).
-            let targets: Vec<(DeploymentId, u64)> = self
-                .reclaim
-                .queue
-                .demands()
-                .iter()
-                .filter(|d| d.gpu == location)
-                .map(|d| (d.deployment, d.epoch))
-                .collect();
-            for (dep, epoch) in targets {
-                self.step_reclaim(ReclaimInput::TargetReleased {
-                    gpu: location,
-                    deployment: dep,
-                    epoch,
-                });
-            }
             self.try_resolve_pending(location);
         }
     }
@@ -292,23 +461,19 @@ impl Server {
     /// `Unclaim`, `Retain`, worker exit).
     pub(super) fn on_any_gpu_space_freed(&mut self) {
         let mut gpus: BTreeSet<LocationId> = std::mem::take(&mut self.reclaim.freed_gpus);
-        for &(_, loc, _) in self.reclaim.overruns.keys() {
-            gpus.insert(loc);
+        for ov in self.reclaim.queue.overruns() {
+            gpus.insert(ov.gpu);
         }
         for entry in self.reclaim.pending.values() {
-            let loc = match &entry.kind {
-                PendingKind::Allocate { location, .. }
-                | PendingKind::Quota { location, .. }
-                | PendingKind::RequestReclaim { location, .. } => *location,
-            };
-            gpus.insert(loc);
+            gpus.insert(entry.waiter.location());
         }
         for loc in gpus {
             self.on_gpu_space_freed(loc);
         }
     }
 
-    /// Drains any GPUs recorded by [`Coordinator::note_freed_gpu`] safely outside `DeviceStorage::take`.
+    /// Drains any GPUs recorded by [`Coordinator::note_freed_gpu`] safely outside
+    /// `DeviceStorage::take`.
     pub(super) fn drain_freed_gpus(&mut self) {
         let gpus = std::mem::take(&mut self.reclaim.freed_gpus);
         for loc in gpus {
@@ -396,37 +561,42 @@ impl Server {
         }
     }
 
-    /// Handles [`Request::WindowEnd`]: settles the exact driver-measured `bytes` for `item`
-    /// unconditionally (recording any residual past soft quota or startup room in `overruns`),
-    /// exits the GPU's device window, promotes the next window waiter, and retries pending entries.
+    /// Handles [`Request::WindowEnd`]: settles the exact driver-measured `bytes` for `tag`
+    /// unconditionally (recording any residual past soft quota or startup room via
+    /// [`ReclaimInput::SetOverrun`]), exits the GPU's device window, promotes the next window
+    /// waiter, and retries pending entries.
     pub(super) fn window_end(
         &mut self,
         id: ClientId,
         owner: WindowOwner,
         gpu: [u8; 16],
         total: u64,
-        item: Item,
+        tag: StorageTag,
         bytes: u64,
     ) -> Result<Handling, (ErrorKind, String)> {
         let allowed = match owner {
             WindowOwner::Proc(_) => matches!(
-                item,
-                Item::GraphPool | Item::Process | Item::Staging | Item::Shadow | Item::Private
+                tag,
+                StorageTag::GraphPool
+                    | StorageTag::Process
+                    | StorageTag::Staging
+                    | StorageTag::Sanitizer
+                    | StorageTag::Private
             ),
             WindowOwner::TransferServer => {
-                matches!(item, Item::Staging | Item::TransferContext)
+                matches!(tag, StorageTag::Staging | StorageTag::TransferContext)
             }
         };
         if !allowed {
             return Err(invalid(&format!(
-                "window_end does not accept item {}",
-                item.name()
+                "window_end does not accept tag {}",
+                tag.name()
             )));
         }
-        let Some(iid) = item_id(item) else {
+        let Some(iid) = tag.slot_id() else {
             return Err(invalid(&format!(
-                "item {} is not process-reserved",
-                item.name()
+                "tag {} is not process-reserved",
+                tag.name()
             )));
         };
         let location = self.names.location_id(Location::Device { gpu })?;
@@ -439,15 +609,20 @@ impl Server {
             self.note_ledger_change();
         }
         if overrun > 0 {
-            self.reclaim
-                .overruns
-                .insert((owner_key(owner), location, iid), overrun);
-            // Notify reclaimable engine epochs on `gpu` immediately so the overrun is absorbed.
-            self.trigger_overrun_reclaim(location, gpu, owner, overrun);
+            let caller = match owner {
+                WindowOwner::Proc(proc_id) => self.proc_dep_epoch(proc_id),
+                WindowOwner::TransferServer => None,
+            };
+            let targets = self.reclaim_targets(location, caller, true);
+            self.step_reclaim(ReclaimInput::SetOverrun {
+                owner,
+                gpu: location,
+                item: iid,
+                bytes: overrun,
+                targets,
+            });
         } else {
-            self.reclaim
-                .overruns
-                .remove(&(owner_key(owner), location, iid));
+            self.clear_overrun(owner, location, iid);
         }
 
         // Exit the exclusive window and promote any queued window waiter / retry pending entries.
@@ -475,9 +650,9 @@ impl Server {
         ))
     }
 
-    /// Handles [`Request::Reclaimed`]: records an engine head's progress or exhaustion on `gpu`
-    /// and immediately retries pending entries (or fails any pending entry whose targets are all
-    /// exhausted).
+    /// Handles [`Request::Reclaimed`]: records an engine head's progress or exhaustion on `gpu`,
+    /// absorbs any unabsorbed overruns, and immediately retries pending entries (or fails any
+    /// positive-shortfall pending entry whose targets are all exhausted).
     pub(super) fn reclaimed(
         &mut self,
         proc_id: ClientId,
@@ -513,21 +688,24 @@ impl Server {
             return Ok(Handling::ok(Response::ReclaimSettled { freed: 0 }));
         }
         let baseline = self.device_total_usage(location);
-        self.enqueue_pending(
+        let waiter = Box::new(ReclaimWaiter {
+            location,
+            bytes,
+            baseline,
+            is_transfer: owner == WindowOwner::TransferServer,
+        });
+        match self.enqueue_pending(
             (id, request_id),
             owner,
             caller_dep_epoch,
             location,
             targets,
             bytes,
-            PendingKind::RequestReclaim {
-                gpu,
-                location,
-                bytes,
-                baseline,
-            },
-        );
-        Ok(Handling::Held)
+            waiter,
+        ) {
+            Some(held) => Ok(held),
+            None => Ok(Handling::ok(Response::ReclaimSettled { freed: 0 })),
+        }
     }
 
     /// Handles [`Request::ExpirePending`]: expires every pending entry owned by
@@ -563,10 +741,11 @@ impl Server {
             || self.reclaim.overrun_on(location) > 0
     }
 
-    /// Attempts to enqueue a refused or window-blocked [`PendingKind::Allocate`] or
-    /// [`PendingKind::Quota`] into [`ReclaimQueue`]. Returns `Some(Handling::Held)` if enqueued,
-    /// or `None` if there is neither an active window to wait for nor any reclaimable engine
-    /// epoch holding memory on `location` (so the caller should be refused immediately).
+    /// Attempts to enqueue a refused or window-blocked [`Waiter`] into [`ReclaimQueue`].
+    ///
+    /// Returns `Some(Handling::Held)` if accepted by [`ReclaimQueue`], or `None` if the request
+    /// cannot wait (caller is targeted by a standing demand, or there is neither a transient
+    /// window/queue/overrun to wait behind nor a non-exhausted reclaimable target).
     pub(super) fn try_enqueue_admission(
         &mut self,
         (id, request_id): (ClientId, u64),
@@ -574,18 +753,62 @@ impl Server {
         caller_dep_epoch: Option<(DeploymentId, u64)>,
         location: LocationId,
         (add_bytes, in_quota): (u64, bool),
-        kind: PendingKind,
+        waiter: Box<dyn Waiter>,
     ) -> Option<Handling> {
+        // Prevent circular wait: never enqueue a caller whose own epoch is already targeted by an
+        // active reclaim demand on `location`.
+        if let Some((dep, epoch)) = caller_dep_epoch
+            && self
+                .reclaim
+                .queue
+                .has_demand_targeting(location, dep, epoch)
+        {
+            return None;
+        }
         let window_busy = matches!(
             self.reclaim.queue.window_holder(location),
             Some(holder) if holder != owner
         );
-        let targets = self.reclaim_targets(location, caller_dep_epoch, false);
         let pending_ahead = !self.reclaim.queue.pending_on(location).is_empty();
-        if targets.is_empty() && !window_busy && !pending_ahead {
+        let overrun_ahead = self.reclaim.overrun_on(location) > 0;
+        let shortfall = self.compute_shortfall(caller_dep_epoch, location, add_bytes, in_quota);
+
+        // Zero-shortfall FIFO wait behind an active window, queue, or overrun: lets single-epoch
+        // admissions (e.g. KV cache segment grow during a transient TransferServer measurement
+        // window) wait cleanly without spurious refusal.
+        if shortfall == 0 {
+            if !window_busy && !pending_ahead && !overrun_ahead {
+                return None;
+            }
+            return self.enqueue_pending(
+                (id, request_id),
+                owner,
+                caller_dep_epoch,
+                location,
+                Vec::new(),
+                0,
+                waiter,
+            );
+        }
+
+        let targets = self.reclaim_targets(location, caller_dep_epoch, false);
+        if targets.is_empty() {
+            // If a window, earlier waiter, or overrun is active, queue as a zero-shortfall FIFO
+            // waiter and re-check (or promote/refuse) once it reaches the head.
+            if window_busy || pending_ahead || overrun_ahead {
+                return self.enqueue_pending(
+                    (id, request_id),
+                    owner,
+                    caller_dep_epoch,
+                    location,
+                    Vec::new(),
+                    0,
+                    waiter,
+                );
+            }
             return None;
         }
-        let shortfall = self.compute_shortfall(caller_dep_epoch, location, add_bytes, in_quota);
+
         self.enqueue_pending(
             (id, request_id),
             owner,
@@ -593,11 +816,13 @@ impl Server {
             location,
             targets,
             shortfall,
-            kind,
-        );
-        Some(Handling::Held)
+            waiter,
+        )
     }
 
+    /// Submits `ReclaimInput::Enqueue` and intercepts any synchronous `PendingRefused` for `id` so
+    /// the caller receives `None` (falling through to an immediate refusal) instead of setting
+    /// `client.held = true` after a reply.
     #[allow(clippy::too_many_arguments)]
     fn enqueue_pending(
         &mut self,
@@ -607,22 +832,21 @@ impl Server {
         gpu: LocationId,
         targets: Vec<(DeploymentId, u64)>,
         bytes: u64,
-        kind: PendingKind,
-    ) {
+        waiter: Box<dyn Waiter>,
+    ) -> Option<Handling> {
         let id = self.reclaim.next_req;
         self.reclaim.next_req += 1;
         let deadline = Instant::now() + self.reclaim.pending_deadline;
         self.reclaim.pending.insert(
             id,
-            PendingEntry {
+            PendingPayload {
                 client,
                 request_id,
                 deadline,
-                kind,
+                waiter,
             },
         );
-        self.reclaim.arm_timer();
-        self.step_reclaim(ReclaimInput::Enqueue {
+        self.reclaim.queue.take(ReclaimInput::Enqueue {
             id,
             requester,
             gpu,
@@ -631,12 +855,28 @@ impl Server {
             bytes,
             targets,
         });
+        let mut refused_now = false;
+        let mut other_outputs = Vec::new();
+        while let Some(out) = self.reclaim.queue.next() {
+            match out {
+                ReclaimOutput::PendingRefused { id: rid, .. } if rid == id => {
+                    refused_now = true;
+                }
+                other => other_outputs.push(other),
+            }
+        }
+        if refused_now {
+            self.reclaim.pending.remove(&id);
+        }
+        self.reclaim.arm_timer();
+        self.dispatch_reclaim_outputs(other_outputs);
+        (!refused_now).then_some(Handling::Held)
     }
 
     /// Returns reclaimable `(deployment, epoch)` holders on `location`:
     /// - excludes `caller_dep_epoch` first;
     /// - if `allow_self_fallback` is true and no other epoch holds reclaimable memory (single-epoch
-    ///   OOM recovery), falls back to `caller_dep_epoch` if it is an engine epoch.
+    ///   OOM recovery or overrun absorption), falls back to `caller_dep_epoch` if it is reclaimable.
     fn reclaim_targets(
         &self,
         location: LocationId,
@@ -647,27 +887,28 @@ impl Server {
         let mut targets: Vec<(DeploymentId, u64)> = holders
             .iter()
             .copied()
-            .filter(|pair| {
-                self.reclaim.engine_epochs.contains(pair) && Some(*pair) != caller_dep_epoch
+            .filter(|&(dep, epoch)| {
+                self.reclaim.queue.is_reclaimable_epoch(dep, epoch)
+                    && Some((dep, epoch)) != caller_dep_epoch
             })
             .collect();
         if targets.is_empty() && allow_self_fallback {
-            if let Some(pair) = caller_dep_epoch
-                && self.reclaim.engine_epochs.contains(&pair)
+            if let Some((dep, epoch)) = caller_dep_epoch
+                && self.reclaim.queue.is_reclaimable_epoch(dep, epoch)
             {
-                targets.push(pair);
+                targets.push((dep, epoch));
             } else {
                 targets = holders
                     .into_iter()
-                    .filter(|pair| self.reclaim.engine_epochs.contains(pair))
+                    .filter(|&(dep, epoch)| self.reclaim.queue.is_reclaimable_epoch(dep, epoch))
                     .collect();
             }
         }
         targets
     }
 
-    /// Exact shortfall for a guarded raise on `location` (never estimated: exact deficit against
-    /// calibrated device room and deployment quota limit plus any unabsorbed overrun).
+    /// Exact shortfall for a guarded raise on `location` (exact deficit against calibrated device
+    /// room and deployment quota limit plus any unabsorbed overrun).
     fn compute_shortfall(
         &self,
         caller_dep_epoch: Option<(DeploymentId, u64)>,
@@ -710,7 +951,7 @@ impl Server {
     /// Settles `bytes` for `(owner, location, item)` into [`DeviceStorage`] unconditionally:
     /// returns `Ok(0)` if booked cleanly in full, or `Ok(overrun)` when `bytes` exceeded soft
     /// quota limit or startup device room and only the available headroom could be booked inside
-    /// `DeviceStorage` while `overrun` stays tracked in `self.reclaim.overruns`.
+    /// `DeviceStorage` while `overrun` is recorded in [`ReclaimQueue`].
     fn settle_measured_item(
         &mut self,
         owner: WindowOwner,
@@ -761,35 +1002,40 @@ impl Server {
         }
     }
 
-    /// Absorbs any recorded overruns on `location` back into [`DeviceStorage`] as space frees.
+    /// Absorbs any active overruns on `location` back into [`DeviceStorage`] as space frees,
+    /// updating or clearing them in [`ReclaimQueue`] so overrun-only demands lift automatically.
     fn absorb_overruns(&mut self, location: LocationId) {
-        let keys: Vec<(Option<ClientId>, LocationId, ItemId)> = self
+        let entries: Vec<OverrunEntry> = self
             .reclaim
-            .overruns
-            .keys()
-            .copied()
-            .filter(|&(_, loc, _)| loc == location)
+            .queue
+            .overruns()
+            .iter()
+            .filter(|ov| ov.gpu == location)
+            .cloned()
             .collect();
-        for (okey, loc, item) in keys {
-            let Some(&overrun) = self.reclaim.overruns.get(&(okey, loc, item)) else {
-                continue;
-            };
-            let owner = match okey {
-                Some(pid) => WindowOwner::Proc(pid),
-                None => WindowOwner::TransferServer,
-            };
-            let current = self.current_booked(owner, loc, item);
-            let target = current.saturating_add(overrun);
-            match self.settle_measured_item(owner, loc, item, target) {
-                Ok(0) => {
-                    self.reclaim.overruns.remove(&(okey, loc, item));
+        for ov in entries {
+            let current = self.current_booked(ov.owner, ov.gpu, ov.item);
+            let target = current.saturating_add(ov.bytes);
+            match self.settle_measured_item(ov.owner, ov.gpu, ov.item, target) {
+                Ok(0) | Err(_) => {
+                    self.step_reclaim(ReclaimInput::SetOverrun {
+                        owner: ov.owner,
+                        gpu: ov.gpu,
+                        item: ov.item,
+                        bytes: 0,
+                        targets: Vec::new(),
+                    });
                 }
-                Ok(remaining) => {
-                    self.reclaim.overruns.insert((okey, loc, item), remaining);
+                Ok(remaining) if remaining != ov.bytes => {
+                    self.step_reclaim(ReclaimInput::SetOverrun {
+                        owner: ov.owner,
+                        gpu: ov.gpu,
+                        item: ov.item,
+                        bytes: remaining,
+                        targets: ov.targets,
+                    });
                 }
-                Err(_) => {
-                    self.reclaim.overruns.remove(&(okey, loc, item));
-                }
+                Ok(_) => {}
             }
         }
     }
@@ -821,8 +1067,7 @@ impl Server {
         let mut avail = self.ledger.device(location).room.map_or(u64::MAX, |room| {
             room.saturating_sub(self.ledger.device(location).usage().unwrap_or(u64::MAX))
         });
-        let in_quota = item != 4;
-        if in_quota {
+        if item_quota_class_exec(item).in_quota() {
             match owner {
                 WindowOwner::Proc(proc_id) => {
                     if let Some((_, proc_state)) =
@@ -848,34 +1093,6 @@ impl Server {
             }
         }
         avail
-    }
-
-    /// Sends an immediate [`Event::Reclaim`] to connected engine heads on `gpu` when a driver op
-    /// leaves an overrun above soft quota or calibrated device room.
-    fn trigger_overrun_reclaim(
-        &mut self,
-        location: LocationId,
-        gpu: [u8; 16],
-        owner: WindowOwner,
-        overrun: u64,
-    ) {
-        let caller = match owner {
-            WindowOwner::Proc(proc_id) => self.proc_dep_epoch(proc_id),
-            WindowOwner::TransferServer => None,
-        };
-        let targets = self.reclaim_targets(location, caller, true);
-        for (dep, epoch) in targets {
-            for cid in self.connected_engine_heads(dep, epoch) {
-                self.events.push((
-                    cid,
-                    Event::Reclaim {
-                        gpu,
-                        bytes: overrun,
-                    },
-                    Vec::new(),
-                ));
-            }
-        }
     }
 
     /// Connected engine head client IDs (`Role::Head` with `epoch > 0` and protocol `>= 51`) for
@@ -970,9 +1187,7 @@ impl Server {
                         WindowOwner::TransferServer => self.transfers.client,
                     };
                     if let Some(client_id) = client_id {
-                        if let Some(client) = self.clients.get_mut(&client_id) {
-                            client.held = false;
-                        }
+                        self.clear_client_held(client_id);
                         self.respond(client_id, tag, Response::WindowEntered, &[]);
                         self.serve_queue(client_id);
                     }
@@ -998,7 +1213,7 @@ impl Server {
     }
 
     /// Sends the refusal (or partial reclaim result) for a pending entry removed by
-    /// [`ReclaimQueue`] (`Exhausted`, `Expired`, `NoTarget`, `CallerGone`).
+    /// [`ReclaimQueue`] (`Exhausted`, `Deadline`, `NothingToReclaim`, `RequesterGone`, `Invalid`).
     fn complete_refused_pending(&mut self, req_id: u64, reason: ReclaimRefusal) {
         let Some(entry) = self.reclaim.pending.remove(&req_id) else {
             return;
@@ -1014,216 +1229,93 @@ impl Server {
             ReclaimRefusal::RequesterGone => "requester gone",
             ReclaimRefusal::Invalid => "invalid reclaim request",
         };
-        let client = entry.client;
-        let request_id = entry.request_id;
-        let reply = match &entry.kind {
-            PendingKind::Allocate {
-                location, bytes, ..
-            } => {
-                let what = format!("allocating {bytes} bytes of storage ({reason_str})");
-                let (kind, message) = self.device_refusal(*location, &what);
-                Response::Error { kind, message }
-            }
-            PendingKind::Quota { location, gpu, .. } => {
-                let what = format!(
-                    "reserving on GPU {} ({reason_str})",
-                    ::storage::protocol::gpu_name(gpu)
-                );
-                let (kind, message) = self.device_refusal(*location, &what);
-                Response::Error { kind, message }
-            }
-            PendingKind::RequestReclaim {
-                location, baseline, ..
-            } => {
-                let freed = baseline.saturating_sub(self.device_total_usage(*location));
-                Response::ReclaimSettled { freed }
-            }
+        let reply = entry.waiter.refuse_response(self, reason_str);
+        self.clear_client_held(entry.client);
+        self.respond(entry.client, entry.request_id, reply, &[]);
+        self.serve_queue(entry.client);
+    }
+
+    /// Promotes a zero-shortfall FIFO head entry in place to an active reclaim demand if it now
+    /// has a positive shortfall. Returns `true` if `head_id` was removed (refused synchronously)
+    /// so the caller should advance to the next queued entry.
+    fn promote_head_if_needed(&mut self, location: LocationId, head_id: u64) -> bool {
+        let Some((add_bytes, in_quota, caller)) =
+            self.reclaim.pending.get(&head_id).and_then(|p| {
+                let (add, iq) = p.waiter.promotion_need(self, p.client)?;
+                let caller = p.waiter.caller_dep_epoch(self, p.client);
+                Some((add, iq, caller))
+            })
+        else {
+            return false;
         };
-        if let Some(c) = self.clients.get_mut(&client) {
-            c.held = false;
+        let shortfall = self.compute_shortfall(caller, location, add_bytes, in_quota);
+        if shortfall == 0 {
+            return false;
         }
-        self.respond(client, request_id, reply, &[]);
-        self.serve_queue(client);
+        let targets = self.reclaim_targets(location, caller, false);
+        self.step_reclaim(ReclaimInput::Promote {
+            id: head_id,
+            bytes: shortfall,
+            targets,
+        });
+        !self.reclaim.pending.contains_key(&head_id)
     }
 
     /// Attempts to resolve pending entries on `location` in strict FIFO order while no device
-    /// window is held on `location` and no overrun remains.
+    /// window is held on `location`.
     fn try_resolve_pending(&mut self, location: LocationId) {
         loop {
-            if self.reclaim.queue.window_holder(location).is_some()
-                || self.reclaim.overrun_on(location) > 0
-            {
+            if self.reclaim.queue.window_holder(location).is_some() {
                 return;
             }
             let queued = self.reclaim.queue.pending_on(location);
             let Some(&head_id) = queued.first() else {
                 return;
             };
-            let Some(entry) = self.reclaim.pending.remove(&head_id) else {
+            if self.reclaim.overrun_on(location) > 0 {
+                if self.reclaim.queue.pending_bytes(head_id) == Some(0)
+                    && self.promote_head_if_needed(location, head_id)
+                {
+                    continue;
+                }
+                return;
+            }
+            let Some(mut payload) = self.reclaim.pending.remove(&head_id) else {
                 self.step_reclaim(ReclaimInput::Resolve {
                     id: head_id,
                     granted: true,
                 });
                 continue;
             };
-            match self.try_complete_pending_entry(entry) {
-                PendingAttempt::Done(resolved_client) => {
+            match payload
+                .waiter
+                .try_complete(self, payload.client, payload.request_id)
+            {
+                WaiterOutcome::Replied(cid) => {
                     self.reclaim.arm_timer();
                     self.step_reclaim(ReclaimInput::Resolve {
                         id: head_id,
                         granted: true,
                     });
-                    if let Some(cid) = resolved_client {
-                        self.serve_queue(cid);
-                    }
+                    self.serve_queue(cid);
                 }
-                PendingAttempt::Keep(entry) => {
-                    self.reclaim.pending.insert(head_id, entry);
+                WaiterOutcome::HandedOff => {
                     self.reclaim.arm_timer();
+                    self.step_reclaim(ReclaimInput::Resolve {
+                        id: head_id,
+                        granted: true,
+                    });
+                }
+                WaiterOutcome::RetryLater { quota_refused } => {
+                    let was_zero = self.reclaim.queue.pending_bytes(head_id) == Some(0);
+                    self.reclaim.pending.insert(head_id, payload);
+                    self.reclaim.arm_timer();
+                    if quota_refused && was_zero && self.promote_head_if_needed(location, head_id) {
+                        continue;
+                    }
                     return;
                 }
             }
         }
     }
-
-    /// Tries to complete one pending entry without re-enqueuing it.
-    fn try_complete_pending_entry(&mut self, entry: PendingEntry) -> PendingAttempt {
-        let PendingEntry {
-            client,
-            request_id,
-            deadline,
-            kind,
-        } = entry;
-        match kind {
-            PendingKind::Allocate {
-                location,
-                gpu,
-                bytes,
-                segment,
-            } => {
-                match self.try_allocate_immediate(
-                    (client, request_id),
-                    Location::Device { gpu },
-                    bytes,
-                    segment,
-                ) {
-                    Ok(Handling::Held) => PendingAttempt::Done(None),
-                    Ok(Handling::Response(reply, attachments)) => {
-                        if let Some(c) = self.clients.get_mut(&client) {
-                            c.held = false;
-                        }
-                        self.respond(client, request_id, reply, &attachments);
-                        PendingAttempt::Done(Some(client))
-                    }
-                    Ok(Handling::Wait) => PendingAttempt::Keep(PendingEntry {
-                        client,
-                        request_id,
-                        deadline,
-                        kind: PendingKind::Allocate {
-                            location,
-                            gpu,
-                            bytes,
-                            segment,
-                        },
-                    }),
-                    Err((ErrorKind::Quota, _)) => PendingAttempt::Keep(PendingEntry {
-                        client,
-                        request_id,
-                        deadline,
-                        kind: PendingKind::Allocate {
-                            location,
-                            gpu,
-                            bytes,
-                            segment,
-                        },
-                    }),
-                    Err((kind, message)) => {
-                        if let Some(c) = self.clients.get_mut(&client) {
-                            c.held = false;
-                        }
-                        self.respond(client, request_id, Response::Error { kind, message }, &[]);
-                        PendingAttempt::Done(Some(client))
-                    }
-                    Ok(_) => PendingAttempt::Done(Some(client)),
-                }
-            }
-            PendingKind::Quota {
-                reserver,
-                gpu,
-                location,
-                total,
-                limit,
-                items,
-            } => match self.try_reserve_immediate(
-                client,
-                reserver.clone(),
-                gpu,
-                (total, limit),
-                &items,
-            ) {
-                Ok(Handling::Response(reply, attachments)) => {
-                    if let Some(c) = self.clients.get_mut(&client) {
-                        c.held = false;
-                    }
-                    self.respond(client, request_id, reply, &attachments);
-                    PendingAttempt::Done(Some(client))
-                }
-                Err((ErrorKind::Quota, _)) => PendingAttempt::Keep(PendingEntry {
-                    client,
-                    request_id,
-                    deadline,
-                    kind: PendingKind::Quota {
-                        reserver,
-                        gpu,
-                        location,
-                        total,
-                        limit,
-                        items,
-                    },
-                }),
-                Err((kind, message)) => {
-                    if let Some(c) = self.clients.get_mut(&client) {
-                        c.held = false;
-                    }
-                    self.respond(client, request_id, Response::Error { kind, message }, &[]);
-                    PendingAttempt::Done(Some(client))
-                }
-                Ok(_) => PendingAttempt::Done(Some(client)),
-            },
-            PendingKind::RequestReclaim {
-                gpu,
-                location,
-                bytes,
-                baseline,
-            } => {
-                let current = self.device_total_usage(location);
-                let freed = baseline.saturating_sub(current);
-                if freed >= bytes {
-                    if let Some(c) = self.clients.get_mut(&client) {
-                        c.held = false;
-                    }
-                    self.respond(client, request_id, Response::ReclaimSettled { freed }, &[]);
-                    PendingAttempt::Done(Some(client))
-                } else {
-                    PendingAttempt::Keep(PendingEntry {
-                        client,
-                        request_id,
-                        deadline,
-                        kind: PendingKind::RequestReclaim {
-                            gpu,
-                            location,
-                            bytes,
-                            baseline,
-                        },
-                    })
-                }
-            }
-        }
-    }
-}
-
-/// Outcome of re-evaluating the FIFO head pending entry.
-enum PendingAttempt {
-    Done(Option<ClientId>),
-    Keep(PendingEntry),
 }

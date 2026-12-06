@@ -25,10 +25,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::protocol::{
-    Claim, Claimant, ClientMessage, Event, Extent, Hello, Item, Key, KvProgram, Lent, Link,
-    Listing, Location, Mode, PeerSecret, Priority, ProgramRecord, ProgramStart, Quota, RESPONSE,
-    Refusal, Registration, Request, Response, RetainedWeights, Role, Rounds, Scope, Segment,
-    ServerMessage, Span, StorageRecord, TaskStatus, TensorRecord, Tensors, Throttle, UnitLayout,
+    Claim, Claimant, ClientMessage, Event, Extent, Hello, Key, KvProgram, Lent, Link, Listing,
+    Location, Mode, PeerSecret, Priority, ProgramRecord, ProgramStart, Quota, RESPONSE, Refusal,
+    Registration, Request, Response, RetainedWeights, Role, Rounds, Scope, Segment, ServerMessage,
+    Span, StorageRecord, StorageTag, TaskStatus, TensorRecord, Tensors, Throttle, UnitLayout,
     UnitRun, Usage, VERSIONS, Welcome,
 };
 use crate::queue::QueueDescriptors;
@@ -613,7 +613,7 @@ impl Client {
         gpu: [u8; 16],
         total: u64,
         limit: Option<u64>,
-        reservations: Vec<(Item, u64)>,
+        reservations: Vec<(StorageTag, u64)>,
     ) -> Result<Vec<Quota>> {
         let request = Request::Quota {
             gpu,
@@ -1131,13 +1131,13 @@ impl Client {
         }
     }
 
-    /// See [`Request::WindowEnd`]: exit the per-GPU device measurement window and settle `item`
+    /// See [`Request::WindowEnd`]: exit the per-GPU device measurement window and settle `tag`
     /// to its measured physical `bytes`.
     pub fn window_end(
         &mut self,
         gpu: [u8; 16],
         total: u64,
-        item: Item,
+        tag: StorageTag,
         bytes: u64,
     ) -> Result<Usage> {
         if self.version < 51 {
@@ -1151,7 +1151,7 @@ impl Client {
                 &Request::WindowEnd {
                     gpu,
                     total,
-                    item,
+                    tag,
                     bytes,
                 },
                 &[],

@@ -3,7 +3,7 @@
 
 use std::os::fd::AsFd;
 
-use ::storage::protocol::{ErrorKind, Item};
+use ::storage::protocol::{ErrorKind, StorageTag};
 use ::storage::{Claimant, Client, Error, Mode, Role, Scope, Sharing};
 
 use crate::server::{
@@ -39,7 +39,7 @@ fn two_epochs_share_a_gpus_quota_and_a_commit_transfers_the_segments() {
             GPU,
             1000,
             Some(700),
-            vec![(Item::Process, 100), (Item::GraphPool, 100)],
+            vec![(StorageTag::Process, 100), (StorageTag::GraphPool, 100)],
         )
         .unwrap();
     let storages = [memfd(&[1; 4]), memfd(&[2; 4]), memfd(&[3; 4])];
@@ -62,8 +62,8 @@ fn two_epochs_share_a_gpus_quota_and_a_commit_transfers_the_segments() {
         (quota.limit, quota.total, quota.usage()),
         (Some(700), 1000, 470)
     );
-    assert_eq!(reserved(&quota, Item::CacheSegment, &[1]), 50);
-    assert_eq!(reserved(&quota, Item::Exclusive, &[1]), 20);
+    assert_eq!(reserved(&quota, StorageTag::CacheSegment, &[1]), 50);
+    assert_eq!(reserved(&quota, StorageTag::Exclusive, &[1]), 20);
 
     // Epoch 2 maps the weights and the segment: each is reserved once, held
     // by both epochs, beside the process and graph pool epoch 2 reserves.
@@ -77,13 +77,13 @@ fn two_epochs_share_a_gpus_quota_and_a_commit_transfers_the_segments() {
             GPU,
             1000,
             Some(700),
-            vec![(Item::Process, 100), (Item::GraphPool, 100)],
+            vec![(StorageTag::Process, 100), (StorageTag::GraphPool, 100)],
         )
         .unwrap()
         .remove(0);
     assert_eq!(quota.usage(), 670);
-    assert_eq!(reserved(&quota, Item::Weights, &[1, 2]), 200);
-    assert_eq!(reserved(&quota, Item::CacheSegment, &[1, 2]), 50);
+    assert_eq!(reserved(&quota, StorageTag::Weights, &[1, 2]), 200);
+    assert_eq!(reserved(&quota, StorageTag::CacheSegment, &[1, 2]), 50);
 
     // The successor's own segment takes the quota to its quota; one byte
     // more is refused, naming every entry of the quota.
@@ -127,7 +127,7 @@ fn two_epochs_share_a_gpus_quota_and_a_commit_transfers_the_segments() {
             GPU,
             1000,
             Some(700),
-            vec![(Item::Process, 0), (Item::GraphPool, 0)],
+            vec![(StorageTag::Process, 0), (StorageTag::GraphPool, 0)],
         )
         .unwrap();
     first.close().unwrap();
@@ -136,9 +136,9 @@ fn two_epochs_share_a_gpus_quota_and_a_commit_transfers_the_segments() {
         .unwrap();
     let quota = quota_of(&mut head);
     assert_eq!(quota.usage(), 480);
-    assert_eq!(reserved(&quota, Item::CacheSegment, &[2]), 80);
-    assert_eq!(reserved(&quota, Item::Weights, &[2]), 200);
-    assert_eq!(reserved(&quota, Item::Exclusive, &[1]), 0);
+    assert_eq!(reserved(&quota, StorageTag::CacheSegment, &[2]), 80);
+    assert_eq!(reserved(&quota, StorageTag::Weights, &[2]), 200);
+    assert_eq!(reserved(&quota, StorageTag::Exclusive, &[1]), 0);
     assert_eq!(quota.limit, Some(700));
 }
 
@@ -158,7 +158,7 @@ fn a_epoch_kept_as_its_weights_leaves_its_successor_the_rest() {
     head.publish(vec![1]).unwrap();
     let mut first = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     first
-        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 100)])
+        .reserve(GPU, 1000, Some(700), vec![(StorageTag::Process, 100)])
         .unwrap();
     let storages = [memfd(&[1; 4]), memfd(&[2; 4]), memfd(&[3; 4])];
     publish(
@@ -185,16 +185,16 @@ fn a_epoch_kept_as_its_weights_leaves_its_successor_the_rest() {
     // The previous epoch's processes exit; the head keeps its weights.
     // The kept epoch's processes end in order, withdrawing what they reserved.
     first
-        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 0)])
+        .reserve(GPU, 1000, Some(700), vec![(StorageTag::Process, 0)])
         .unwrap();
     first.close().unwrap();
     assert_eq!(quota_of(&mut head).usage(), 270);
     assert_eq!(head.keep_weights(vec![1], Vec::new()).unwrap(), 1);
     let quota = quota_of(&mut head);
     assert_eq!(quota.usage(), 250);
-    assert_eq!(reserved(&quota, Item::Weights, &[1, 2]), 200);
-    assert_eq!(reserved(&quota, Item::CacheSegment, &[2]), 50);
-    assert_eq!(reserved(&quota, Item::Exclusive, &[1]), 0);
+    assert_eq!(reserved(&quota, StorageTag::Weights, &[1, 2]), 200);
+    assert_eq!(reserved(&quota, StorageTag::CacheSegment, &[2]), 50);
+    assert_eq!(reserved(&quota, StorageTag::Exclusive, &[1]), 0);
     // A worker is no head.
     let (refused, _) = second
         .call(
@@ -245,12 +245,12 @@ fn a_epoch_kept_as_its_weights_keeps_nothing_its_stopped_processes_reserved() {
             GPU,
             1000,
             Some(700),
-            vec![(Item::Process, 300), (Item::GraphPool, 200)],
+            vec![(StorageTag::Process, 300), (StorageTag::GraphPool, 200)],
         )
         .unwrap();
     let mut later = epoch_worker(&server.socket, scope("text", 1), 1, claim);
     later
-        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 100)])
+        .reserve(GPU, 1000, Some(700), vec![(StorageTag::Process, 100)])
         .unwrap();
     head.claim(Claimant::Head, 2, scopes, Vec::new()).unwrap();
 
@@ -269,7 +269,7 @@ fn a_epoch_kept_as_its_weights_keeps_nothing_its_stopped_processes_reserved() {
     // connection end.
     let mut relaunch = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     relaunch
-        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 250)])
+        .reserve(GPU, 1000, Some(700), vec![(StorageTag::Process, 250)])
         .unwrap();
     relaunch.close().unwrap();
     assert_eq!(usage_on_gpu(&mut head), 250);
@@ -292,7 +292,7 @@ fn a_retired_epoch_s_process_keeps_nothing_reserved_when_it_ends() {
             GPU,
             1000,
             Some(700),
-            vec![(Item::Process, 300), (Item::GraphPool, 200)],
+            vec![(StorageTag::Process, 300), (StorageTag::GraphPool, 200)],
         )
         .unwrap();
     head.claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
@@ -320,7 +320,7 @@ fn device_storage_without_a_transfer_server_is_refused_and_leaves_nothing() {
     head.publish(vec![1]).unwrap();
     let mut first = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     first
-        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 100)])
+        .reserve(GPU, 1000, Some(700), vec![(StorageTag::Process, 100)])
         .unwrap();
     let refused = first.allocate(device(200, None).location, 200, None);
     assert_eq!(server_error(refused), ErrorKind::Unavailable);
@@ -359,11 +359,11 @@ fn the_processes_of_one_scope_count_as_their_largest_reservation() {
         .unwrap();
     head.publish(vec![1]).unwrap();
     let mut rank = epoch_worker(&server.socket, scope("text", 0), 1, claim);
-    rank.reserve(GPU, 1000, Some(700), vec![(Item::Process, 300)])
+    rank.reserve(GPU, 1000, Some(700), vec![(StorageTag::Process, 300)])
         .unwrap();
     let mut standby = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     standby
-        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 350)])
+        .reserve(GPU, 1000, Some(700), vec![(StorageTag::Process, 350)])
         .unwrap();
     assert_eq!(quota_of(&mut head).usage(), 350);
     standby.close().unwrap();
@@ -391,7 +391,7 @@ fn a_lost_rank_s_reservation_is_kept_for_its_relaunch() {
         GPU,
         1000,
         Some(700),
-        vec![(Item::Process, 300), (Item::GraphPool, 200)],
+        vec![(StorageTag::Process, 300), (StorageTag::GraphPool, 200)],
     )
     .unwrap();
     rank.close().unwrap();
@@ -399,7 +399,7 @@ fn a_lost_rank_s_reservation_is_kept_for_its_relaunch() {
     // The lost rank's 500 bytes leave 200 of the quota to another scope.
     let mut other = epoch_worker(&server.socket, scope("text", 1), 1, claim);
     assert_eq!(
-        server_error(other.reserve(GPU, 1000, Some(700), vec![(Item::Process, 300)])),
+        server_error(other.reserve(GPU, 1000, Some(700), vec![(StorageTag::Process, 300)])),
         ErrorKind::Quota
     );
     assert_eq!(quota_of(&mut head).usage(), 500);
@@ -408,11 +408,11 @@ fn a_lost_rank_s_reservation_is_kept_for_its_relaunch() {
     // graph pool it has not reserved yet stays reserved.
     let mut relaunch = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     relaunch
-        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 250)])
+        .reserve(GPU, 1000, Some(700), vec![(StorageTag::Process, 250)])
         .unwrap();
     assert_eq!(quota_of(&mut head).usage(), 450);
     relaunch
-        .reserve(GPU, 1000, Some(700), vec![(Item::GraphPool, 150)])
+        .reserve(GPU, 1000, Some(700), vec![(StorageTag::GraphPool, 150)])
         .unwrap();
     assert_eq!(quota_of(&mut head).usage(), 400);
 }
@@ -434,7 +434,7 @@ fn a_new_head_keeps_nothing_the_previous_claim_s_processes_reserved() {
         GPU,
         1000,
         Some(700),
-        vec![(Item::Process, 300), (Item::GraphPool, 200)],
+        vec![(StorageTag::Process, 300), (StorageTag::GraphPool, 200)],
     )
     .unwrap();
     rank.close().unwrap();
@@ -449,7 +449,7 @@ fn a_new_head_keeps_nothing_the_previous_claim_s_processes_reserved() {
     assert_eq!(quota_of(&mut started).usage(), 0);
 
     let mut rank = epoch_worker(&server.socket, scope("text", 0), 1, claim);
-    rank.reserve(GPU, 1000, Some(700), vec![(Item::Process, 600)])
+    rank.reserve(GPU, 1000, Some(700), vec![(StorageTag::Process, 600)])
         .unwrap();
     assert_eq!(quota_of(&mut started).usage(), 600);
 }
@@ -472,16 +472,16 @@ fn reservations_end_with_a_withdrawal_or_the_epoch_s_retirement() {
     head.publish(vec![1]).unwrap();
     let mut closed = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     closed
-        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 300)])
+        .reserve(GPU, 1000, Some(700), vec![(StorageTag::Process, 300)])
         .unwrap();
     closed
-        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 0)])
+        .reserve(GPU, 1000, Some(700), vec![(StorageTag::Process, 0)])
         .unwrap();
     closed.close().unwrap();
     assert_eq!(quota_of(&mut head).usage(), 0);
 
     let mut lost = epoch_worker(&server.socket, scope("text", 1), 1, claim);
-    lost.reserve(GPU, 1000, Some(700), vec![(Item::Process, 300)])
+    lost.reserve(GPU, 1000, Some(700), vec![(StorageTag::Process, 300)])
         .unwrap();
     lost.close().unwrap();
     assert_eq!(quota_of(&mut head).usage(), 300);
@@ -509,9 +509,13 @@ fn a_limit_below_what_its_quota_holds_is_refused() {
     head.publish(vec![1]).unwrap();
     let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     worker
-        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 600)])
+        .reserve(GPU, 1000, Some(700), vec![(StorageTag::Process, 600)])
         .unwrap();
-    for item in [Item::TransferContext, Item::Weights, Item::CacheSegment] {
+    for item in [
+        StorageTag::TransferContext,
+        StorageTag::Weights,
+        StorageTag::CacheSegment,
+    ] {
         assert_eq!(
             server_error(worker.reserve(GPU, 1000, None, vec![(item, 1)])),
             ErrorKind::Invalid
@@ -521,17 +525,17 @@ fn a_limit_below_what_its_quota_holds_is_refused() {
     // A smaller limit over what the quota holds is refused whole: the usage never exceeds the
     // limit, whichever of the two changes.
     assert_eq!(
-        server_error(worker.reserve(GPU, 1000, Some(500), vec![(Item::Process, 550)])),
+        server_error(worker.reserve(GPU, 1000, Some(500), vec![(StorageTag::Process, 550)])),
         ErrorKind::Quota
     );
     assert_eq!(
-        server_error(worker.reserve(GPU, 1000, Some(500), vec![(Item::Process, 600)])),
+        server_error(worker.reserve(GPU, 1000, Some(500), vec![(StorageTag::Process, 600)])),
         ErrorKind::Quota
     );
     let quota = quota_of(&mut worker);
     assert_eq!((quota.limit, quota.usage()), (Some(700), 600));
     worker
-        .reserve(GPU, 1000, Some(500), vec![(Item::Process, 450)])
+        .reserve(GPU, 1000, Some(500), vec![(StorageTag::Process, 450)])
         .unwrap();
     let quota = quota_of(&mut worker);
     assert_eq!((quota.limit, quota.usage()), (Some(500), 450));
@@ -552,7 +556,7 @@ fn a_put_in_place_of_a_tensor_its_caller_does_not_see_is_admitted_against_the_qu
     let mut serving = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     let mut trial = epoch_worker(&server.socket, scope("text", 0), 2, claim);
     serving
-        .reserve(GPU, 1000, Some(300), vec![(Item::Process, 100)])
+        .reserve(GPU, 1000, Some(300), vec![(StorageTag::Process, 100)])
         .unwrap();
     let weights = memfd(&[1; 4]);
     publish(
@@ -609,7 +613,7 @@ fn a_process_of_a_previous_claim_reads_reserves_and_copies_nothing() {
         ErrorKind::Invalid
     );
     assert_eq!(
-        server_error(late.reserve(GPU, 1000, Some(500), vec![(Item::Process, 10)])),
+        server_error(late.reserve(GPU, 1000, Some(500), vec![(StorageTag::Process, 10)])),
         ErrorKind::Invalid
     );
     assert_eq!(
@@ -785,7 +789,7 @@ fn a_quota_counts_the_size_the_creator_made_not_the_size_asked_for() {
         .unwrap();
     let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     worker
-        .reserve(GPU, 1000, Some(100), vec![(Item::Process, 85)])
+        .reserve(GPU, 1000, Some(100), vec![(StorageTag::Process, 85)])
         .unwrap();
 
     // One byte asked for is ten bytes made: the quota and the storage's record state ten.
@@ -942,7 +946,7 @@ fn device_storage_survives_a_head_handover_and_a_server_handover() {
     assert_eq!(got.storages.len(), 1);
     assert_eq!(got.storages[0].bytes, 30);
     reader
-        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 100)])
+        .reserve(GPU, 1000, Some(700), vec![(StorageTag::Process, 100)])
         .unwrap();
     assert_eq!(quota_of(&mut second).usage(), 130);
 
@@ -954,7 +958,7 @@ fn device_storage_survives_a_head_handover_and_a_server_handover() {
     assert_eq!(&bytes[..4], &[7; 4]);
     let quota = quota_of(&mut second);
     assert_eq!((quota.limit, quota.usage()), (Some(700), 130));
-    assert_eq!(reserved(&quota, Item::Weights, &[1]), 30);
+    assert_eq!(reserved(&quota, StorageTag::Weights, &[1]), 30);
 }
 
 /// Non-blocking reclaim queue: a successor epoch's allocation that exceeds GPU room queues without
@@ -986,7 +990,7 @@ fn pending_allocation_triggers_reclaim_survives_predecessor_restart_and_lifts_on
     .unwrap();
     let mut pred_worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     pred_worker
-        .reserve(GPU, 2000, Some(1000), vec![(Item::Private, 800)])
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 800)])
         .unwrap();
 
     // Simulate predecessor head crashing right before target epoch 2 requests 400 bytes (shortfall
@@ -997,7 +1001,7 @@ fn pending_allocation_triggers_reclaim_survives_predecessor_restart_and_lifts_on
     let target_thread = std::thread::spawn(move || {
         let mut target_worker = epoch_worker(&socket, scope("text", 0), 2, claim);
         let usage = target_worker
-            .reserve(GPU, 2000, Some(1000), vec![(Item::Private, 400)])
+            .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 400)])
             .unwrap();
         (target_worker, usage)
     });
@@ -1037,7 +1041,7 @@ fn pending_allocation_triggers_reclaim_survives_predecessor_restart_and_lifts_on
 
     // Predecessor lowers its private reservation from 800 to 600, freeing 200 bytes.
     pred_worker
-        .reserve(GPU, 2000, Some(1000), vec![(Item::Private, 600)])
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 600)])
         .unwrap();
 
     // Target's pending reservation succeeds immediately and `Event::LiftReclaim` is delivered.
@@ -1061,7 +1065,7 @@ fn pending_allocation_triggers_reclaim_survives_predecessor_restart_and_lifts_on
     let socket2 = server.socket.clone();
     let target2 = std::thread::spawn(move || {
         let mut w = epoch_worker(&socket2, scope("text", 0), 2, claim);
-        w.reserve(GPU, 2000, Some(1000), vec![(Item::Private, 500)])
+        w.reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 500)])
     });
     let ev2 = match relaunched_head
         .wait_next_event(None, Some(deadline))
@@ -1092,7 +1096,7 @@ fn pending_allocation_triggers_reclaim_survives_predecessor_restart_and_lifts_on
     let socket3 = server.socket.clone();
     let target3 = std::thread::spawn(move || {
         let mut w = epoch_worker(&socket3, scope("text", 0), 2, claim);
-        w.reserve(GPU, 2000, Some(1000), vec![(Item::Private, 500)])
+        w.reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 500)])
     });
     let _ = relaunched_head
         .wait_next_event(None, Some(deadline))
@@ -1126,7 +1130,7 @@ fn device_measurement_window_serializes_callers_and_accounts_overrun_exact() {
     daemon.publish(vec![1]).unwrap();
 
     let mut w0 = epoch_worker(&server.socket, scope("text", 0), 1, claim);
-    w0.reserve(GPU, 2000, Some(500), vec![(Item::Process, 100)])
+    w0.reserve(GPU, 2000, Some(500), vec![(StorageTag::Process, 100)])
         .unwrap();
 
     // w0 enters the exclusive window on GPU.
@@ -1140,7 +1144,7 @@ fn device_measurement_window_serializes_callers_and_accounts_overrun_exact() {
         let mut w1 = epoch_worker(&socket, scope("text", 1), 1, claim);
         w1.window_begin(GPU).unwrap();
         entered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        let usage = w1.window_end(GPU, 2000, Item::Process, 50).unwrap();
+        let usage = w1.window_end(GPU, 2000, StorageTag::Process, 50).unwrap();
         (w1, usage)
     });
 
@@ -1152,7 +1156,7 @@ fn device_measurement_window_serializes_callers_and_accounts_overrun_exact() {
 
     // w0 exits settling 600 bytes (100 past soft limit 500): unconditionally accepted and reported
     // in `Quota` as 600 bytes (500 booked + 100 exact overrun).
-    let usage0 = w0.window_end(GPU, 2000, Item::Process, 600).unwrap();
+    let usage0 = w0.window_end(GPU, 2000, StorageTag::Process, 600).unwrap();
     assert_eq!(usage0.quotas[0].usage(), 600);
 
     // w1 is promoted immediately after w0 exits.
@@ -1161,7 +1165,7 @@ fn device_measurement_window_serializes_callers_and_accounts_overrun_exact() {
     assert_eq!(usage1.quotas[0].usage(), 650);
 
     // Once w0 shrinks to 200, w1's 50-byte overrun is absorbed cleanly into DeviceStorage.
-    w0.reserve(GPU, 2000, Some(500), vec![(Item::Process, 200)])
+    w0.reserve(GPU, 2000, Some(500), vec![(StorageTag::Process, 200)])
         .unwrap();
     assert_eq!(quota_of(&mut daemon).usage(), 250);
 }
@@ -1218,7 +1222,7 @@ fn quotas_kept_through_changes_equal_a_count_afresh() {
     // not put, which counts under its scope and epoch at the size the stand-in made it.
     let mut first = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     first
-        .reserve(GPU, 1000, Some(900), vec![(Item::Process, 100)])
+        .reserve(GPU, 1000, Some(900), vec![(StorageTag::Process, 100)])
         .unwrap();
     let storages = [memfd(&[1; 4]), memfd(&[2; 4]), memfd(&[3; 4])];
     publish(
@@ -1267,7 +1271,7 @@ fn quotas_kept_through_changes_equal_a_count_afresh() {
     // segment and the weights.
     second.allocate(device(4, None).location, 4, None).unwrap();
     first
-        .reserve(GPU, 1000, Some(900), vec![(Item::Process, 0)])
+        .reserve(GPU, 1000, Some(900), vec![(StorageTag::Process, 0)])
         .unwrap();
     first.close().unwrap();
     head.claim(Claimant::Head, 2, vec![scope("text", 0)], vec![1])
@@ -1281,7 +1285,7 @@ fn quotas_kept_through_changes_equal_a_count_afresh() {
     assert_ne!(ended, committed);
 }
 
-/// `Item::Shadow` lies outside its deployment's quota while counting against the GPU's calibrated
+/// `StorageTag::Sanitizer` lies outside its deployment's quota while counting against the GPU's calibrated
 /// whole-device room, which spans deployments and survives a handover.
 #[test]
 fn calibrated_gpu_room_counts_shadow_outside_quota_and_survives_handover() {
@@ -1291,7 +1295,7 @@ fn calibrated_gpu_room_counts_shadow_outside_quota_and_survives_handover() {
         server.calibrate_gpu(GPU, 200).unwrap();
     });
 
-    // Deployment "serving" fills its 120-byte quota and also holds 60 bytes of `Item::Shadow`
+    // Deployment "serving" fills its 120-byte quota and also holds 60 bytes of `StorageTag::Sanitizer`
     // outside that quota: 120 inside quota, 180 on the calibrated 200-byte GPU.
     let mut head = head(&server.socket);
     let claim = head
@@ -1304,25 +1308,28 @@ fn calibrated_gpu_room_counts_shadow_outside_quota_and_survives_handover() {
             GPU,
             1000,
             Some(120),
-            vec![(Item::Process, 120), (Item::Shadow, 60)],
+            vec![(StorageTag::Process, 120), (StorageTag::Sanitizer, 60)],
         )
         .unwrap();
 
     let quota = quota_of(&mut head);
     assert_eq!(quota.limit, Some(120));
     assert_eq!(quota.usage(), 120);
-    assert_eq!(reserved(&quota, Item::Shadow, &[1]), 60);
+    assert_eq!(reserved(&quota, StorageTag::Sanitizer, &[1]), 60);
 
-    // Raising `Item::Shadow` past the 200-byte GPU room (120 + 90 = 210 > 200) is refused with
+    // Raising `StorageTag::Sanitizer` past the 200-byte GPU room (120 + 90 = 210 > 200) is refused with
     // `ErrorKind::Quota`, leaving the 60-byte reservation intact.
     let refused = worker.reserve(
         GPU,
         1000,
         Some(120),
-        vec![(Item::Process, 120), (Item::Shadow, 90)],
+        vec![(StorageTag::Process, 120), (StorageTag::Sanitizer, 90)],
     );
     assert_eq!(server_error(refused), ErrorKind::Quota);
-    assert_eq!(reserved(&quota_of(&mut head), Item::Shadow, &[1]), 60);
+    assert_eq!(
+        reserved(&quota_of(&mut head), StorageTag::Sanitizer, &[1]),
+        60
+    );
 
     // A second deployment on the same GPU has no quota limit of its own, yet is bounded by the
     // remaining 20 bytes of the GPU's 200-byte room.
@@ -1369,4 +1376,144 @@ fn calibrated_gpu_room_counts_shadow_outside_quota_and_survives_handover() {
     other_worker
         .allocate(device(20, None).location, 20, None)
         .unwrap();
+}
+
+/// Regression for `#334`: a single-epoch `Allocate(CacheSegment)` with zero shortfall arriving
+/// while another process holds a GPU's device measurement window must queue FIFO inside the
+/// unified `ReclaimQueue` (never spuriously refused with `ErrorKind::Quota`) and succeed once
+/// the window exits or the window holder disconnects.
+#[test]
+fn zero_shortfall_single_epoch_allocate_queues_behind_window_and_wakes_on_exit() {
+    let server = with_stand_in();
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(
+            Claimant::Head,
+            1,
+            vec![scope("text", 0), scope("text", 1)],
+            Vec::new(),
+        )
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+
+    // Single epoch 1, generous 1000-byte limit; no other epoch holds memory on GPU.
+    let mut holder = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    holder
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Process, 100)])
+        .unwrap();
+    holder.window_begin(GPU).unwrap();
+
+    // Another worker in the SAME single epoch submits a zero-shortfall `Allocate(CacheSegment)`
+    // while the measurement window is held.
+    let socket = server.socket.clone();
+    let alloc_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_flag = std::sync::Arc::clone(&alloc_done);
+    let alloc_thread = std::thread::spawn(move || {
+        let mut w1 = epoch_worker(&socket, scope("text", 1), 1, claim);
+        let res = w1.allocate(device(64, None).location, 64, segment(1, 0));
+        done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        res
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        !alloc_done.load(std::sync::atomic::Ordering::SeqCst),
+        "zero-shortfall allocate must wait behind active measurement window"
+    );
+
+    // Exiting the measurement window immediately wakes and grants the queued allocation.
+    holder
+        .window_end(GPU, 2000, StorageTag::Process, 120)
+        .unwrap();
+    let (storage_id, record, _fd) = alloc_thread.join().unwrap().unwrap();
+    assert!(storage_id > 0 || record.bytes >= 64);
+    assert_eq!(record.segment, segment(1, 0));
+
+    // Also verify wakeup when the window holder disconnects mid-window.
+    holder.window_begin(GPU).unwrap();
+    let socket2 = server.socket.clone();
+    let alloc_thread2 = std::thread::spawn(move || {
+        let mut w1 = epoch_worker(&socket2, scope("text", 1), 1, claim);
+        w1.allocate(device(64, None).location, 64, segment(1, 1))
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    drop(holder);
+    let (_sid2, record2, _fd2) = alloc_thread2.join().unwrap().unwrap();
+    assert_eq!(record2.segment, segment(1, 1));
+}
+
+/// Physical driver-measured overruns recorded via `WindowEnd` share `ReclaimQueue`'s single
+/// standing demand table: if the target predecessor engine head is disconnected when the overrun
+/// happens, the demand stays in state and is immediately delivered as `Event::Reclaim` when a
+/// relaunched engine head connects, then lifted with `Event::LiftReclaim` once absorbed.
+#[test]
+fn overrun_demand_survives_predecessor_disconnect_and_lifts_on_absorb() {
+    let server = with_stand_in();
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+
+    // Epoch 1 engine head connects (marking epoch 1 reclaimable), its worker reserves 400 bytes,
+    // and then the engine head disconnects (simulating predecessor restart).
+    let head_e1 = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let mut w1 = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    w1.reserve(GPU, 2000, Some(600), vec![(StorageTag::Process, 400)])
+        .unwrap();
+    drop(head_e1);
+
+    // Epoch 2 worker enters a window and settles 350 bytes (total 750 > limit 600 -> 150 overrun).
+    let claim2 = daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 1)], Vec::new())
+        .unwrap();
+    let mut w2 = epoch_worker(&server.socket, scope("text", 1), 2, claim2);
+    w2.window_begin(GPU).unwrap();
+    let settled = w2.window_end(GPU, 2000, StorageTag::Process, 350).unwrap();
+    assert_eq!(settled.quotas[0].usage(), 750);
+
+    // A relaunched engine head for epoch 1 connects: ReclaimQueue must immediately re-deliver the
+    // standing 150-byte overrun reclaim demand.
+    let mut relaunched_e1 = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 2,
+            claim: Some(claim2),
+        },
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let event = match relaunched_e1.wait_next_event(None, Some(deadline)).unwrap() {
+        ::storage::client::Wait::Done((ev, _)) => ev,
+        other => panic!("expected Event::Reclaim on relaunched predecessor head, got {other:?}"),
+    };
+    assert_eq!(
+        event,
+        ::storage::protocol::Event::Reclaim {
+            gpu: GPU,
+            bytes: 150,
+        }
+    );
+
+    // Once epoch 1 frees 200 bytes (400 -> 200), total becomes 550 <= 600: the 150-byte overrun
+    // absorbs cleanly into DeviceStorage and ReclaimQueue emits `Event::LiftReclaim`.
+    w1.reserve(GPU, 2000, Some(600), vec![(StorageTag::Process, 200)])
+        .unwrap();
+    assert_eq!(quota_of(&mut daemon).usage(), 550);
+    let lift = match relaunched_e1.wait_next_event(None, Some(deadline)).unwrap() {
+        ::storage::client::Wait::Done((ev, _)) => ev,
+        other => panic!("expected Event::LiftReclaim after overrun absorbed, got {other:?}"),
+    };
+    assert_eq!(lift, ::storage::protocol::Event::LiftReclaim { gpu: GPU });
 }

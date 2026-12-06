@@ -26,7 +26,7 @@ pub struct StorageRecord {
     /// device storage.
     pub bytes: u64,
     /// The KV cache segment the storage is part of, which its GPU's quota reserves as that segment
-    /// ([`Item::CacheSegment`](crate::quota::Item::CacheSegment)); `None` for any other storage.
+    /// ([`StorageTag::CacheSegment`](crate::quota::StorageTag::CacheSegment)); `None` for any other storage.
     pub segment: Option<Segment>,
     /// The fabric handle the server's Transfer Server exported when it created
     /// the device storage on a GPU of an NVLink fabric (multi-node NVLink):

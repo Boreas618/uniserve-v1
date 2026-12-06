@@ -12,7 +12,7 @@ use engine::memory::client::{StorageClient, quota_limit};
 use engine::memory::graph_pool::GraphPool;
 use engine::runner::RunnerId;
 use platform::{DeviceId, DeviceRange, Stream};
-use storage::{Claimant, Client, Item, Role, Scope};
+use storage::{Claimant, Client, Role, Scope, StorageTag};
 use testkit::StorageServer;
 
 const DEPLOYMENT: &str = "model";
@@ -61,7 +61,7 @@ fn rank(server: &StorageServer) -> (Client, Arc<StorageClient>) {
 /// The bytes the rank's pools reserve in the quota of `device`.
 fn reserved(client: &StorageClient, device: DeviceId) -> u64 {
     let (quota, _) = client.usage(device).unwrap();
-    quota.bytes(|reservation| reservation.item == Item::GraphPool)
+    quota.bytes(|reservation| reservation.tag == StorageTag::GraphPool)
 }
 
 /// The bytes the report of `pool` states for the pool named `name`.

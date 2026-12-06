@@ -550,7 +550,7 @@ fn transfer_deficit_devices_flags_only_peer_host_gpus_with_transfer_headroom_def
                  transfer_context: u64,
                  transfer_staging: u64| {
         let mut reservations = vec![storage::protocol::Reservation {
-            item: storage::Item::CacheSegment,
+            tag: storage::StorageTag::CacheSegment,
             scope: None,
             epochs: vec![1],
             segment: None,
@@ -558,7 +558,7 @@ fn transfer_deficit_devices_flags_only_peer_host_gpus_with_transfer_headroom_def
         }];
         if let Some(bytes) = held_ctx {
             reservations.push(storage::protocol::Reservation {
-                item: storage::Item::TransferContext,
+                tag: storage::StorageTag::TransferContext,
                 scope: None,
                 epochs: Vec::new(),
                 segment: None,
@@ -776,7 +776,7 @@ fn memory_report(
             total: 100 * GIB,
             limit: Some(limit * GIB),
             reservations: vec![storage::protocol::Reservation {
-                item: storage::Item::CacheSegment,
+                tag: storage::StorageTag::CacheSegment,
                 scope: None,
                 epochs: vec![1],
                 segment: None,

@@ -967,7 +967,7 @@ fn reserved_context(client: &mut ::storage::Client, gpu: [u8; 16]) -> Option<u64
     quotas
         .iter()
         .flat_map(|quota| &quota.reservations)
-        .find(|entry| entry.item == ::storage::Item::TransferContext)
+        .find(|entry| entry.tag == ::storage::StorageTag::TransferContext)
         .map(|entry| entry.bytes)
 }
 
@@ -1186,7 +1186,7 @@ fn a_quota_without_room_for_the_context_fails_the_task_that_needs_the_gpu() {
             gpu,
             total,
             Some(quota),
-            vec![(::storage::Item::Process, 4096)],
+            vec![(::storage::StorageTag::Process, 4096)],
         )
         .unwrap();
 
@@ -1216,7 +1216,7 @@ fn a_quota_without_room_for_the_context_fails_the_task_that_needs_the_gpu() {
         stated
             .reservations
             .iter()
-            .all(|reservation| reservation.item != ::storage::Item::TransferContext)
+            .all(|reservation| reservation.tag != ::storage::StorageTag::TransferContext)
     );
     assert!(stated.usage() <= quota);
     assert!(!holds_context(&nvml, first, pid));
@@ -1298,7 +1298,7 @@ fn weights_on(head: &mut ::storage::Client, gpu: [u8; 16]) -> Vec<(Vec<u64>, u64
     let mut weights: Vec<(Vec<u64>, u64)> = quotas
         .iter()
         .flat_map(|quota| &quota.reservations)
-        .filter(|entry| entry.item == ::storage::Item::Weights)
+        .filter(|entry| entry.tag == ::storage::StorageTag::Weights)
         .map(|entry| (entry.epochs.clone(), entry.bytes))
         .collect();
     weights.sort();

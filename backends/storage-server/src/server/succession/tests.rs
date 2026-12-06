@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ::storage::Claimant;
-use ::storage::protocol::{Item, Key, Location, Mode, Role};
+use ::storage::protocol::{Key, Location, Mode, Role, StorageTag};
 use ::storage::runtime::{
     Class, Completion, Group, GroupId, Medium, Open, OwnerId, Region, Request, RequestId,
 };
@@ -233,7 +233,7 @@ fn a_successor_serves_what_the_server_held() {
     // The worker reserves its process storage on a GPU under a quota.
     let gpu = [9; 16];
     worker
-        .reserve(gpu, 1000, Some(700), vec![(Item::Process, 300)])
+        .reserve(gpu, 1000, Some(700), vec![(StorageTag::Process, 300)])
         .unwrap();
     // A committed replica shares its output; a candidate's output is still private when both
     // kinds cross the handover.
@@ -282,7 +282,7 @@ fn a_successor_serves_what_the_server_held() {
     let quotas = worker.usage(vec![gpu]).unwrap().quotas;
     assert_eq!(quotas.len(), 1);
     assert_eq!((quotas[0].limit, quotas[0].usage()), (Some(700), 300));
-    let refused = worker.reserve(gpu, 1000, None, vec![(Item::Staging, 401)]);
+    let refused = worker.reserve(gpu, 1000, None, vec![(StorageTag::Staging, 401)]);
     assert!(
         matches!(
             refused,
@@ -321,7 +321,7 @@ fn a_storage_allocated_during_the_copy_travels_with_the_boundary() {
     publish(&mut worker, Key([1; 32]), "weight");
     let gpu = [7; 16];
     worker
-        .reserve(gpu, 4096, None, vec![(Item::Process, 100)])
+        .reserve(gpu, 4096, None, vec![(StorageTag::Process, 100)])
         .unwrap();
 
     // The device allocation waits for the Transfer Server's answer while the handover begins.

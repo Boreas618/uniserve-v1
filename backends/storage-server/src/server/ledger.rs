@@ -29,11 +29,11 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use ::storage::protocol::{
-    Claimant, ErrorKind, Item, Key, Location, Mode, Scope, Sharing, StorageRecord, TensorRecord,
+    Claimant, ErrorKind, Key, Location, Mode, Scope, Sharing, StorageRecord, TensorRecord,
 };
 use hlse_core::device_storage::{
-    Allocate, ClaimantId, Close, DeploymentId, GetMode, ItemId, Kill, LocationId, Output, ProcId,
-    Refusal, ScopeId, StorageHolder, StorageId, StorageState, TensorAccess,
+    Allocate, ClaimantId, Close, DeploymentId, GetMode, Kill, LocationId, Output, ProcId, Refusal,
+    ScopeId, StorageHolder, StorageId, StorageState, TensorAccess,
 };
 use hlse_core::machine::{self, Machine as _};
 use serde::{Deserialize, Serialize};
@@ -249,33 +249,6 @@ fn intern<T, V: ?Sized>(
 
 fn position<T>(known: &[T], matches: impl Fn(&T) -> bool) -> Option<u32> {
     known.iter().position(matches).map(|id| id as u32)
-}
-
-/// The item number the ledger reserves `item` under: one of the items processes reserve
-/// themselves ([`Item::of_process`]); the server derives the others from its storages.
-pub(super) fn item_id(item: Item) -> Option<ItemId> {
-    match item {
-        Item::GraphPool => Some(0),
-        Item::Process => Some(1),
-        Item::Staging => Some(2),
-        Item::TransferContext => Some(3),
-        Item::Shadow => Some(4),
-        Item::Private => Some(5),
-        Item::Weights | Item::CacheSegment | Item::Exclusive => None,
-    }
-}
-
-/// The item the ledger's item number `id` stands for ([`item_id`]).
-pub(super) fn item_of(id: ItemId) -> Option<Item> {
-    match id {
-        0 => Some(Item::GraphPool),
-        1 => Some(Item::Process),
-        2 => Some(Item::Staging),
-        3 => Some(Item::TransferContext),
-        4 => Some(Item::Shadow),
-        5 => Some(Item::Private),
-        _ => None,
-    }
 }
 
 pub(super) fn access_of(sharing: Sharing) -> TensorAccess {

@@ -6,9 +6,9 @@
 //! A quota's usage has three parts:
 //!
 //! - The storages the deployment owns on the GPU, each once at the size its creator observed
-//!   (the Transfer Server's device allocation): read-only storages as [`Item::Weights`], one a
-//!   worker allocated for a KV cache segment as [`Item::CacheSegment`], any other as
-//!   [`Item::Exclusive`]. An entry names the scopes and epochs that retain its storages, so a
+//!   (the Transfer Server's device allocation): read-only storages as [`StorageTag::Weights`], one
+//!   a worker allocated for a KV cache segment as [`StorageTag::CacheSegment`], any other as
+//!   [`StorageTag::Exclusive`]. An entry names the scopes and epochs that retain its storages, so a
 //!   segment a successor epoch maps read-only appears once, held by both epochs, and becomes the
 //!   successor's alone when the predecessor is retired. An allocation not put yet is its
 //!   worker's scope and epoch's.
@@ -38,21 +38,21 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use ::storage::protocol::{ErrorKind, Item, Quota, Reservation, Scope, Segment};
+use ::storage::protocol::{ErrorKind, Quota, Reservation, Scope, Segment, StorageTag};
 use hlse_core::device_storage::{
     DeploymentId, ItemId, LocationId, ProcId, Refusal, ScopeId, StorageHolder, StorageId,
-    StorageState, TensorAccess,
+    StorageState, TensorAccess, WindowOwner,
 };
 
 use super::Server;
 use super::holders::SegmentIndex;
-use super::ledger::{item_of, refused};
+use super::ledger::refused;
 use crate::ClientId;
 
-/// One entry of a quota's storages: its item, the scope that alone holds it (`None` when several
+/// One entry of a quota's storages: its tag, the scope that alone holds it (`None` when several
 /// do), the epochs that hold it, and the segment of a cache segment. Ordered as a quota states
 /// its entries.
-type Entry = (Item, Option<Scope>, Vec<u64>, Option<Segment>);
+type Entry = (StorageTag, Option<Scope>, Vec<u64>, Option<Segment>);
 
 /// The storages of every quota, by entry, as the ledger's storages stand: what
 /// [`Server::quotas`] states of them without visiting a storage or a tensor.
@@ -191,10 +191,10 @@ fn place_in(
         retainers.insert((process.identity.scope, process.epoch));
         holder = Some(proc_id);
     }
-    let item = match (shared, segment) {
-        (true, _) => Item::Weights,
-        (false, Some(_)) => Item::CacheSegment,
-        (false, None) => Item::Exclusive,
+    let tag = match (shared, segment) {
+        (true, _) => StorageTag::Weights,
+        (false, Some(_)) => StorageTag::CacheSegment,
+        (false, None) => StorageTag::Exclusive,
     };
     let scopes: BTreeSet<ScopeId> = retainers.iter().map(|(scope, _)| *scope).collect();
     let scope = match scopes.iter().collect::<Vec<_>>().as_slice() {
@@ -205,10 +205,10 @@ fn place_in(
     Some(Place {
         quota: (storage.owner, storage.location),
         entry: (
-            item,
+            tag,
             scope,
             epochs.into_iter().collect(),
-            segment.filter(|_| item == Item::CacheSegment),
+            segment.filter(|_| tag == StorageTag::CacheSegment),
         ),
         bytes: storage.size,
         holder,
@@ -333,13 +333,15 @@ impl Server {
             if !selected_deployment(of) || selected_gpu(location).is_none() {
                 continue;
             }
-            let (Some(item), Some(scope)) = (item_of(item), self.names.scope(scope)) else {
+            let (Some(tag), Some(scope)) =
+                (StorageTag::from_slot_id(item), self.names.scope(scope))
+            else {
                 continue;
             };
             *usage
                 .entry((Some(of), location))
                 .or_default()
-                .entry((item, Some(scope.clone()), vec![epoch], None))
+                .entry((tag, Some(scope.clone()), vec![epoch], None))
                 .or_default() += bytes;
         }
 
@@ -373,9 +375,9 @@ impl Server {
                 let entries = usage.entry((holder, location)).or_default();
                 for ((of, item), bytes) in transfer {
                     if *of == location
-                        && let Some(item) = item_of(*item)
+                        && let Some(tag) = StorageTag::from_slot_id(*item)
                     {
-                        *entries.entry((item, None, Vec::new(), None)).or_default() += *bytes;
+                        *entries.entry((tag, None, Vec::new(), None)).or_default() += *bytes;
                     }
                 }
             }
@@ -383,15 +385,15 @@ impl Server {
 
         // Add exact physical driver-measured overrun bytes (when a driver op succeeded past soft
         // quota limit or startup room and awaits reclaim) so the reported ledger matches NVML.
-        for (&(owner, location, item), &bytes) in self.reclaim.overruns() {
-            if bytes == 0 || selected_gpu(location).is_none() {
+        for ov in self.reclaim.overruns() {
+            if ov.bytes == 0 || selected_gpu(ov.gpu).is_none() {
                 continue;
             }
-            let Some(item) = item_of(item) else {
+            let Some(tag) = StorageTag::from_slot_id(ov.item) else {
                 continue;
             };
-            match owner {
-                Some(proc_id) => {
+            match ov.owner {
+                WindowOwner::Proc(proc_id) => {
                     let Some(process) = self.ledger.list_procs().find(|(id, _)| *id == proc_id)
                     else {
                         continue;
@@ -404,15 +406,15 @@ impl Server {
                         continue;
                     };
                     *usage
-                        .entry((Some(identity.deployment), location))
+                        .entry((Some(identity.deployment), ov.gpu))
                         .or_default()
-                        .entry((item, Some(scope.clone()), vec![process.1.epoch], None))
-                        .or_default() += bytes;
+                        .entry((tag, Some(scope.clone()), vec![process.1.epoch], None))
+                        .or_default() += ov.bytes;
                 }
-                None => {
+                WindowOwner::TransferServer => {
                     let mut holders: Vec<Option<DeploymentId>> = usage
                         .keys()
-                        .filter(|(_, of)| *of == location)
+                        .filter(|(_, of)| *of == ov.gpu)
                         .map(|(holder, _)| *holder)
                         .collect();
                     if holders.is_empty() && deployment.is_none() {
@@ -420,10 +422,10 @@ impl Server {
                     }
                     for holder in holders {
                         *usage
-                            .entry((holder, location))
+                            .entry((holder, ov.gpu))
                             .or_default()
-                            .entry((item, None, Vec::new(), None))
-                            .or_default() += bytes;
+                            .entry((tag, None, Vec::new(), None))
+                            .or_default() += ov.bytes;
                     }
                 }
             }
@@ -440,8 +442,8 @@ impl Server {
                     limit: holder.and_then(|id| self.ledger.quota(id, location).limit),
                     reservations: entries
                         .into_iter()
-                        .map(|((item, scope, epochs, segment), bytes)| Reservation {
-                            item,
+                        .map(|((tag, scope, epochs, segment), bytes)| Reservation {
+                            tag,
                             scope,
                             epochs,
                             segment,

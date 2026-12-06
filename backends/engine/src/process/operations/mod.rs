@@ -291,7 +291,7 @@ pub(crate) fn make_room(
 /// allocated for itself) and before it reports the generation prepared. `grown` is each process
 /// on a GPU that measured past its reservation there ([`WeightBinding::process_use`]), which
 /// holds the growth part of the ranks' standing update rooms beside what the process measured
-/// when it last settled: the process's `Item::Process` is raised to what it measured, out of
+/// when it last settled: the process's `StorageTag::Process` is raised to what it measured, out of
 /// what the quota leaves. The KV cache gives nothing back for it. The reservations return to
 /// what the processes measure with the growth part once the update's commit, rollback or
 /// discard released the superseded storages (`WeightBinding::settle_process`).
@@ -318,7 +318,7 @@ pub(crate) fn charge_process(binding: &WeightBinding, grown: &[ProcessUse]) -> R
     })
 }
 
-/// Raises each process's `Item::Process` to what it settles at once a generation update ended
+/// Raises each process's `StorageTag::Process` to what it settles at once a generation update ended
 /// (its commit, rollback or discard released the superseded storages at a batch boundary):
 /// what the process measures with the growth part of its standing update room
 /// ([`ProcessUse::settled`]), on every GPU where that passes what the reservation charges, this

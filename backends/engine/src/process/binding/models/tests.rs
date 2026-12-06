@@ -11,7 +11,7 @@ use platform::Lease;
 
 use nn::{DType, FileIdentity, Layout, RetainedWeights as _, Source, WeightKey};
 use platform::{DeviceId, Stream};
-use storage::{Claimant, Client, Item, Role, Scope};
+use storage::{Claimant, Client, Role, Scope, StorageTag};
 use tensor::{Shape, Tensor};
 use testkit::StorageServer;
 
@@ -155,7 +155,7 @@ fn device_bytes(tensor: &Tensor, device: DeviceId) -> Vec<u8> {
 /// The device bytes of the weights the Storage Server retains on `device`.
 fn retained(client: &StorageClient, device: DeviceId) -> u64 {
     let (quota, _) = client.usage(device).unwrap();
-    quota.bytes(|reservation| reservation.item == Item::Weights)
+    quota.bytes(|reservation| reservation.tag == StorageTag::Weights)
 }
 
 /// One rank's binding over a GPU: the rank's store, which published `shared` and `dropped` for the
