@@ -16,7 +16,7 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context as _, Result};
 use proto::config::EngineArgs;
-use service::shared_memory::ChildSection;
+use service::shm::ChildSection;
 
 use crate::memory::client::StorageLaunch;
 

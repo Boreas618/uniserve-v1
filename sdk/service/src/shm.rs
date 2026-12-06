@@ -1,5 +1,15 @@
-//! The NCCL shared memory a supervised process and its child map, which the process's supervisor
-//! removes once it reaped them.
+//! Host shared memory primitives: physically backed anonymous memory files ([`anonymous`],
+//! [`seal`], [`sealed`]) and supervised-process NCCL `/dev/shm` tracking ([`create`], [`inherit`],
+//! [`take`], [`state`], [`ChildSection`], [`release`]).
+//!
+//! # Anonymous sealed memory files
+//!
+//! [`anonymous`] allocates a physically reserved unnamed `memfd` (`memfd_create` + `fallocate`)
+//! that crosses processes strictly by descriptor (`SCM_RIGHTS`) and is freed by the kernel with
+//! its last descriptor or mapping. [`seal`] freezes its contents against writes and resizing, and
+//! [`sealed`] verifies those seals before mapping.
+//!
+//! # NCCL shared memory reclamation
 //!
 //! NCCL keeps parts of a communicator's host state in files of `/dev/shm` (`nccl-*`). It unlinks
 //! some once every local peer mapped them, but others stay linked for as long as the communicator
@@ -21,8 +31,8 @@
 //! communicator) is that process's to release.
 //!
 //! A supervised process that starts a child of its own forming communicators of its own (an
-//! engine's shadow sandbox, which stays in the engine's session) lends it the file's second
-//! section ([`ChildSection`]): the child takes it as the process took the file, and its
+//! engine's shadow/sanitizer worker, which stays in the engine's session) lends it the file's
+//! second section ([`ChildSection`]): the child takes it as the process took the file, and its
 //! statements fill that section alone. The process releases what the child stated each time it
 //! reaped one ([`ChildSection::release`]), and the daemon's release reads both sections, so the
 //! child's files are removed however the child or the process ends.
@@ -40,11 +50,85 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+
+use rustix::fs::{FallocateFlags, MemfdFlags, SealFlags};
+
+/// The seals of a file whose contents are final: no write, no growth, no shrinking, and no seal
+/// removed or added after them.
+const FINAL_SEALS: SealFlags = SealFlags::WRITE
+    .union(SealFlags::GROW)
+    .union(SealFlags::SHRINK)
+    .union(SealFlags::SEAL);
+
+/// Allocates `size` bytes of physically reserved anonymous shared memory (`memfd_create`) and
+/// returns its writable descriptor.
+///
+/// The memory has no name: it reaches another process only as a descriptor passed beside a
+/// message (`SCM_RIGHTS`), and the kernel frees it once the last descriptor and the last mapping
+/// of it are gone, so nothing outlives a process that crashes. The file admits seals ([`seal`]).
+///
+/// # Errors
+///
+/// Fails when `size` is zero or does not fit a file offset, or when the kernel refuses the file or
+/// its storage.
+pub fn anonymous(size: usize) -> io::Result<File> {
+    if size == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shared memory must not be empty",
+        ));
+    }
+    // A file's length is a signed offset (`off_t`).
+    if i64::try_from(size).is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shared memory is too large",
+        ));
+    }
+
+    let descriptor = rustix::fs::memfd_create(
+        c"hlse-media",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?;
+    let file = File::from(descriptor);
+    reserve(&file, size as u64)?;
+    Ok(file)
+}
+
+/// Seals `file`, an [`anonymous`] file whose contents are final, against writes, size changes and
+/// further seals. A writable shared mapping of it must not exist.
+///
+/// # Errors
+///
+/// When the kernel refuses a seal: the file admits none, or a writable mapping of it exists.
+pub fn seal(file: &File) -> io::Result<()> {
+    rustix::fs::fcntl_add_seals(file, FINAL_SEALS)?;
+    Ok(())
+}
+
+/// Whether the file `descriptor` names is sealed against writes and size changes, as [`seal`]
+/// leaves it.
+///
+/// # Errors
+///
+/// When the kernel cannot read the file's seals.
+pub fn sealed(descriptor: &impl AsFd) -> io::Result<bool> {
+    let seals = rustix::fs::fcntl_get_seals(descriptor)?;
+    Ok(seals.contains(SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK))
+}
+
+/// Reserves `length` bytes of pages for `file` before anyone maps it writable: a sparse
+/// allocation can otherwise raise SIGBUS during a later mapped write. A memory file supports
+/// `fallocate` itself, which is what `posix_fallocate` calls for it.
+fn reserve(file: &File, length: u64) -> io::Result<()> {
+    rustix::fs::fallocate(file, FallocateFlags::empty(), 0, length)?;
+    Ok(())
+}
 
 /// The environment variable that names the descriptor of a process's shared memory file.
 pub const VARIABLE: &str = "HLSE_SHARED_MEMORY_FD";
@@ -378,7 +462,23 @@ fn read_at(file: &File, offset: u64, length: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
     use super::*;
+
+    #[test]
+    fn anonymous_file_seals_against_writes() {
+        assert_eq!(
+            anonymous(0).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let mut file = anonymous(16).unwrap();
+        assert!(!sealed(&file).unwrap());
+        file.write_all(b"0123456789abcdef").unwrap();
+        seal(&file).unwrap();
+        assert!(sealed(&file).unwrap());
+        assert!(file.write_all(b"x").is_err());
+    }
 
     /// A statement names each NCCL file a process maps once, and only those still linked: a file
     /// NCCL unlinked once every peer mapped it is gone already, and other mappings are not NCCL's.

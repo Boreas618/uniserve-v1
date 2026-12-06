@@ -23,6 +23,7 @@ rmp-serde.workspace = true
 # (`os`); `time`: wall-clock timestamps (`span::now`).
 rustix = { workspace = true, features = ["event", "fs", "net", "pipe", "process", "time"] }
 serde.workspace = true
+serde_bytes.workspace = true
 serde_json.workspace = true
 signal-hook-registry.workspace = true
 # Instance directories are created under a name `mkdtemp(3)` picks.

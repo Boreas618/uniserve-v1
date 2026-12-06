@@ -15,7 +15,7 @@
 //! process ([`logging`]) and stops on SIGTERM or SIGINT ([`stop_signals`]), the one stop mechanism every process waits
 //! on. A supervised process states the error it ends with to its supervisor ([`exit_reason`]).
 //! It also states the NCCL shared memory it maps, which its supervisor removes once it reaped the
-//! process ([`shared_memory`]).
+//! process ([`shm`]).
 //! A command that must end on an interrupt however it was started restores the signals' default
 //! action ([`default_stop_signals`]), and a process passes descriptors to a child it starts at
 //! their own numbers ([`inherit`]). A supervised process ends as the POSIX session it leads,
@@ -43,6 +43,7 @@
 //! both speak. A value that another build wrote, such as the handoff of a hot restart, is read
 //! with the fields this build's types no longer name skipped ([`lenient`]).
 
+pub mod checkpoint;
 mod connection;
 mod directories;
 pub mod download;
@@ -60,11 +61,12 @@ pub mod program;
 mod readiness;
 mod runtime;
 pub mod session;
-pub mod shared_memory;
 pub mod shell;
+pub mod shm;
 pub mod span;
 mod versions;
 
+pub use checkpoint::{Checkpointable, FdTable};
 pub use connection::{
     Cancel, Cancellation, Connection, Hangup, Listener, Liveness, Message, Socket, SocketHandoff,
     Wake, Waker, poll_fd, readable_fd, receive_buffer_bytes, wait_ready, wait_until,
@@ -290,7 +292,7 @@ pub fn inherit_owned<T: AsRawFd + Send + Sync + 'static>(command: &mut Command, 
 /// which this process forks itself, or a supervisor shell's ([`shell::Command`]), which the shell
 /// starts as its own child. What a process is told of the files it inherits (an option, a
 /// variable) is stated the same way for either, so the helpers that pass a file
-/// ([`exit_reason::inherit`], [`shared_memory::inherit`]) serve both.
+/// ([`exit_reason::inherit`], [`shm::inherit`]) serve both.
 pub trait ProcessCommand {
     /// Appends an argument.
     fn arg(&mut self, arg: &std::ffi::OsStr) -> &mut Self;

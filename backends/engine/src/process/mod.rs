@@ -737,14 +737,14 @@ pub fn run(launch: EngineArgs) -> Result<()> {
 
 /// States the NCCL files this process's communicators keep linked in `/dev/shm` to its daemon,
 /// which removes them once it reaped the process if the process ended without destroying the
-/// communicators (`service::shared_memory`); a statement that fails leaves them to the host.
+/// communicators (`service::shm`); a statement that fails leaves them to the host.
 ///
 /// The process states them as each group's communicators form (`ranks::load`), so a process
 /// killed or failed at any point of its start leaves none unnamed, again once its start ended
 /// and once admission opened (the communicators packages form), and last as a failed epoch ends
 /// the process.
 pub(crate) fn state_shared_memory() {
-    if let Err(error) = service::shared_memory::state() {
+    if let Err(error) = service::shm::state() {
         tracing::warn!(%error, "the NCCL shared memory of this process could not be stated");
     }
 }

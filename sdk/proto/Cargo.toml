@@ -17,7 +17,7 @@ humantime.workspace = true
 prost.workspace = true
 # The derive of each option's declared effect (`reload::Reload`).
 proto-derive.workspace = true
-# A medium's memory file: its creation, storage and seals (`shared_memory`), and its length.
+# A medium's memory file length (`media::file_length`).
 rustix = { workspace = true, features = ["fs"] }
 serde = { workspace = true, features = ["rc"] }
 serde_bytes.workspace = true

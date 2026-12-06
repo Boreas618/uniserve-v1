@@ -1159,7 +1159,7 @@ fn prepare_video_file(file: &File) -> Result<(u64, Option<OwnedFd>)> {
     if length == 0 {
         return Ok((0, None));
     }
-    if proto::shared_memory::sealed(file).unwrap_or(false) {
+    if service::shm::sealed(file).unwrap_or(false) {
         return Ok((length, None));
     }
     let size = usize::try_from(length)
