@@ -883,7 +883,7 @@ fn publish_relocates_pages_and_handles_full_evicted_priority_and_snapshot() {
     };
     assert_eq!(q_pub1.demands(), &[pub1]);
 
-    // Round-trip `ImageLedger` while `Question::Publish` and `pending_publishes` are live.
+    // Round-trip `LedgerSnapshot` while `Question::Publish` and `pending_publishes` are live.
     arenas.take(Input::Publish {
         demands: vec![pub2],
     });

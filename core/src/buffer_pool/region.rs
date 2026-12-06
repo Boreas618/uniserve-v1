@@ -18,6 +18,7 @@ verus! {
 
 /// A contiguous range of units of one region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Run {
     pub(crate) region: u8,
     pub(crate) first: u32,
@@ -41,16 +42,6 @@ impl Run {
     /// Set of unit indices covered by this run.
     pub(crate) open spec fn unit_set(&self) -> ISet<int> {
         unit_interval(self.first as int, self.count as int)
-    }
-
-    /// Constructs a run directly (for image reconstruction and internal helpers).
-    pub(crate) fn from_raw(region: u8, first: u32, count: u32) -> (res: Self)
-        ensures
-            res.region == region,
-            res.first == first,
-            res.count == count,
-    {
-        Self { region, first, count }
     }
 
     pub(crate) fn region(&self) -> (res: u8)
@@ -1261,6 +1252,8 @@ pub(crate) fn runs_total(s: &Vec<Run>, Ghost(region_id): Ghost<u8>, Ghost(lo): G
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Region {
     /// This region's index in `BufferPool::regions`.
     pub(crate) id: u8,
@@ -1479,7 +1472,7 @@ impl Region {
     /// disjoint and non-adjacent), no free run shares a unit with an outside run, its units and
     /// the outside runs fill the span, and its free units are among its units.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_image(
+    pub(crate) fn from_snapshot(
         id: u8,
         name: String,
         tier: Medium,
@@ -1772,14 +1765,6 @@ impl Region {
             res@ == self.outside@,
     {
         self.outside.as_slice()
-    }
-
-    /// The rows given back and not taken again, last-returned last.
-    pub(crate) fn returned_slice(&self) -> (res: &[u32])
-        ensures
-            res@ == self.returned@,
-    {
-        self.returned.as_slice()
     }
 
     /// Takes a run of `count` units from the free list: the lowest free run that holds it.

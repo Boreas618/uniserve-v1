@@ -108,6 +108,7 @@ pub struct ImportWork {
 
 /// An import a task of the pool runs: what it keeps beside its copies until the task starts.
 #[derive(Clone, Debug)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Import {
     /// The importing owner.
     pub(crate) owner: OwnerId,

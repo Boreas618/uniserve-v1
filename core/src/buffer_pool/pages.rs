@@ -102,6 +102,8 @@ verus! {
 /// shapes, are there once the set is placed (empty before), each a place in the arena or, after
 /// a move to a tier, the tier.
 #[derive(Debug)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct PageTable {
     pub(crate) ledger: QueueId,
     pub(crate) arena: u8,
@@ -111,6 +113,8 @@ pub(crate) struct PageTable {
 
 /// A page set a ledger was asked to place, and what its placement completes. It holds one
 /// reference to each of its blocks until it is placed or short.
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Placing {
     /// The queue pair and the request whose completion waits for it.
     pub(crate) queue: QueueId,
@@ -122,6 +126,8 @@ pub(crate) struct Placing {
 }
 
 /// The continuation of a page set's placement: what its request does once the set is placed.
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum Continuation {
     /// A `Grow` item: the owner's contexts reach position `through`, and its table holds the
     /// set's blocks.

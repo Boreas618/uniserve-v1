@@ -1119,7 +1119,7 @@ impl Deployment {
     ///
     /// # Errors
     ///
-    /// Fails when the pool has no image ([`BufferPool::to_image`]).
+    /// Fails when the pool has no snapshot ([`BufferPool::snapshot`]).
     pub(super) fn snapshot(&mut self, deployment: &str) -> io::Result<Vec<u8>> {
         self.deliver(deployment);
         let image =

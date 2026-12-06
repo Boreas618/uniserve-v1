@@ -6,33 +6,32 @@
 //! the shared [`hlse_core::harness`].
 
 pub(crate) mod serde_image {
-    use hlse_core::buffer_pool::image::PoolImage;
-    use hlse_core::buffer_pool::{BufferPool, Output};
+    use hlse_core::buffer_pool::{BufferPool, Output, Snapshot};
     use serde::de::Error as _;
     use serde::ser::Error as _;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    /// Borrowed wrapper serializing a [`BufferPool`] via its [`PoolImage`].
+    /// Borrowed wrapper serializing a [`BufferPool`] via its [`Snapshot`].
     pub(crate) struct PoolRef<'a>(pub(crate) &'a BufferPool);
 
     impl Serialize for PoolRef<'_> {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             self.0
-                .to_image()
+                .snapshot()
                 .map_err(S::Error::custom)?
                 .serialize(serializer)
         }
     }
 
-    /// Owned wrapper deserializing a [`BufferPool`] via its [`PoolImage`], with the tokens of the
-    /// questions and moves its ledgers have open, which the backend that made the image held
+    /// Owned wrapper deserializing a [`BufferPool`] via its [`Snapshot`], with the tokens of the
+    /// questions and moves its ledgers have open, which the backend that made the snapshot held
     /// ([`BufferPool::resume`]).
     pub(crate) struct PoolOwned(pub(crate) BufferPool, pub(crate) Vec<Output>);
 
     impl<'de> Deserialize<'de> for PoolOwned {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            let image = PoolImage::deserialize(deserializer)?;
-            BufferPool::resume(image)
+            let snapshot = Snapshot::deserialize(deserializer)?;
+            BufferPool::resume(snapshot)
                 .map(|(pool, outstanding)| PoolOwned(pool, outstanding))
                 .map_err(D::Error::custom)
         }

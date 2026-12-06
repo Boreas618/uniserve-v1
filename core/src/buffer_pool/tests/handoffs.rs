@@ -449,7 +449,7 @@ fn an_import_reads_a_running_owner_s_duplicate_committed_block() {
     );
 
     // The Storage Server passes itself on in place: the image states the block committed.
-    let image = fixture.pool.to_image().unwrap();
+    let image = fixture.pool.snapshot().unwrap();
     let (pool, outstanding) = BufferPool::resume(image).unwrap();
     assert!(outstanding.is_empty());
     fixture.pool = pool;
