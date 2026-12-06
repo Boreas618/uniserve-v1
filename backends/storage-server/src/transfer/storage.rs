@@ -38,12 +38,10 @@ use hlse::kv::Transport;
 use platform::{DeviceId, PeerMapping, Protection, ShareableHandle};
 
 use super::devices::Gpus;
-use super::transport::{LocalRegion, PerTransport, RemoteRegistration};
+use super::transport::{RegionHandle, RegisteredRange};
 
 /// A mapping made once, or why it could not be made.
 type Once<T> = OnceLock<Result<T, String>>;
-
-pub(super) use super::transport::nixl_key;
 
 /// The id of the next allocation given, by which sessions keep what they
 /// made for it.
@@ -64,7 +62,7 @@ pub(super) struct Mapping {
     /// A host allocation's per-transport RDMA registrations (NIXL and Mooncake), made at first
     /// transfer or exposure. Declared before `host` so registrations deregister before the host
     /// mapping is unmapped.
-    remote: PerTransport<Once<RemoteRegistration>>,
+    remote: Mutex<HashMap<Transport, Arc<Once<RegisteredRange>>>>,
     host: Once<HostMap>,
     /// The host NUMA node a host allocation's first page lies on, found at
     /// its first use.
@@ -157,7 +155,7 @@ impl Mapping {
             writable,
             device,
             on_drop,
-            remote: PerTransport::default(),
+            remote: Mutex::new(HashMap::new()),
             host: OnceLock::new(),
             node: OnceLock::new(),
             descriptor,
@@ -182,7 +180,7 @@ impl Mapping {
             writable: true,
             device,
             on_drop,
-            remote: PerTransport::default(),
+            remote: Mutex::new(HashMap::new()),
             host: OnceLock::new(),
             node: OnceLock::new(),
             descriptor,
@@ -318,30 +316,34 @@ impl Mapping {
     }
 
     /// Registers this host allocation for `transport` on first use via `register` and returns its
-    /// [`LocalRegion`], the local end of this host's own READs and WRITEs with another host. Host
+    /// [`RegionHandle`], the local end of this host's own READs and WRITEs with another host. Host
     /// registrations take no CUDA context and live as long as the allocation; device allocations
     /// register in their GPU's session instead
     /// ([`Session::device_region`](super::contexts::Session::device_region)).
     ///
     /// `register` receives `(address, len, writable)` where `address..address + len` stays mapped
-    /// (and writable when `writable` is true) until after the returned [`RemoteRegistration`]
+    /// (and writable when `writable` is true) until after the returned [`RegisteredRange`]
     /// drops (`Mapping` declares `remote` before `host`), and no Rust reference to those bytes
     /// exists.
     pub(super) fn host_region(
         &self,
         transport: Transport,
-        register: impl FnOnce(u64, usize, bool) -> Result<RemoteRegistration, String>,
-    ) -> Result<LocalRegion, String> {
+        register: impl FnOnce(u64, usize, bool) -> Result<RegisteredRange, String>,
+    ) -> Result<RegionHandle, String> {
         if self.end != LinkEnd::Host {
             return Err("a device allocation registers in its GPU's session".into());
         }
-        let registration = self.remote.get(transport).get_or_init(|| {
+        let slot = {
+            let mut remote = ::service::lock(&self.remote);
+            Arc::clone(remote.entry(transport).or_default())
+        };
+        let registration = slot.get_or_init(|| {
             let (address, len) = (self.host_address()?, self.length()?);
             register(address, len, self.writable)
         });
         registration
             .as_ref()
-            .map(RemoteRegistration::region)
+            .map(RegisteredRange::region)
             .map_err(Clone::clone)
     }
 

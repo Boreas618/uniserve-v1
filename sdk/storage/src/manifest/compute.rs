@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::time::Instant;
 
 use super::layout::{Encoding, Field, Logical, Piece, Segment};
-use super::region::{Span, atoms, volume};
+use super::region::{IndexRange, atoms, volume};
 use super::sources::{Demand, Load, Pair, Rates};
 use super::{
     Binding, Conversion, ConversionField, Copy, Costs, Endpoint, Error, Fill, Gpu, LinkLoad,
@@ -37,7 +37,7 @@ impl View<'_> {
     }
 
     /// The segment of dimension `dim` holding all of `span`.
-    fn segment(&self, dim: usize, span: &Span) -> Option<&Segment> {
+    fn segment(&self, dim: usize, span: &IndexRange) -> Option<&Segment> {
         self.logical.segments[dim]
             .iter()
             .find(|segment| span.within(&segment.span))
@@ -45,7 +45,7 @@ impl View<'_> {
 
     /// The local position of `span`'s first index along `dim`, and the
     /// local step between its indices; `None` when no one segment holds it.
-    fn locate(&self, dim: usize, span: &Span) -> Option<(u64, u64)> {
+    fn locate(&self, dim: usize, span: &IndexRange) -> Option<(u64, u64)> {
         let segment = self.segment(dim, span)?;
         let position = segment.span.position(span.start)?;
         Some((segment.local + position, span.step / segment.span.step))
@@ -170,7 +170,7 @@ struct Cell {
 #[derive(Clone)]
 enum Block {
     /// The logical box `logical` of the field's tensor.
-    Region(Vec<Span>),
+    Region(Vec<IndexRange>),
     /// The bytes (relative to the field's offset) of an encoded field,
     /// copied as they are from a source of the same encoding and region.
     Bytes(Range<u64>),
@@ -1412,7 +1412,7 @@ impl<'c, 'o, 'r> RankDraft<'c, 'o, 'r> {
         Ok(())
     }
 
-    fn need(&mut self, at: FieldRef, form: Form, logical: Vec<Span>) {
+    fn need(&mut self, at: FieldRef, form: Form, logical: Vec<IndexRange>) {
         let context = self.context;
         let field = context.field(Side::Target, at);
         let Some((dtype, element)) = context.values(Side::Target, at, form) else {
@@ -1448,11 +1448,11 @@ impl<'c, 'o, 'r> RankDraft<'c, 'o, 'r> {
                 (same_type && overlaps(held)).then_some((source, source_form, held))
             })
             .collect();
-        let per_dim: Vec<Vec<Span>> = logical
+        let per_dim: Vec<Vec<IndexRange>> = logical
             .iter()
             .enumerate()
             .map(|(dim, span)| {
-                let spans: Vec<Span> = sources
+                let spans: Vec<IndexRange> = sources
                     .iter()
                     .flat_map(|(_, _, held)| held.segments[dim].iter().map(|segment| segment.span))
                     .collect();
@@ -1464,7 +1464,7 @@ impl<'c, 'o, 'r> RankDraft<'c, 'o, 'r> {
         }
         let mut choice = vec![0_usize; per_dim.len()];
         loop {
-            let cell: Vec<Span> = choice
+            let cell: Vec<IndexRange> = choice
                 .iter()
                 .enumerate()
                 .map(|(dim, index)| per_dim[dim][*index])
@@ -1603,7 +1603,7 @@ impl<'c, 'o, 'r> RankDraft<'c, 'o, 'r> {
             else {
                 continue;
             };
-            let boxes: Vec<Vec<Span>> = product_spans(&canonical.logical);
+            let boxes: Vec<Vec<IndexRange>> = product_spans(&canonical.logical);
             for logical in boxes {
                 self.need(member_at, Form::Canonical, logical);
             }
@@ -2679,7 +2679,7 @@ impl<'c, 'r> Draft<'c, 'r> {
 }
 
 /// Every box of a part: the product of its segments.
-fn product_spans(logical: &Logical) -> Vec<Vec<Span>> {
+fn product_spans(logical: &Logical) -> Vec<Vec<IndexRange>> {
     if logical.segments.iter().all(|segments| segments.len() == 1) {
         return vec![
             logical
@@ -2711,7 +2711,7 @@ const STACK_DIMS: usize = 8;
 /// Visits every strided run moving the logical box `logical` from `from` to `into` without
 /// intermediate heap allocations for tensors of up to [`STACK_DIMS`] dimensions.
 fn for_each_region_run(
-    logical: &[Span],
+    logical: &[IndexRange],
     from: &View<'_>,
     into: &View<'_>,
     emit: impl FnMut(Run) -> Result<()>,

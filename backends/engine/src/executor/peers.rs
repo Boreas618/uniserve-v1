@@ -25,7 +25,7 @@
 //! stamped with the largest stamp among them) or with `Error`, under the number of the frame that
 //! carried the request ([`ToPeer`], [`FromPeer`]). Every response to a group's job states the last
 //! number the peer's ranks of the group have ended, which the scheduler node takes into the
-//! group's [`Sequences`] before it completes the submission, so the group's `completed` is the
+//! group's [`Watermark`] before it completes the submission, so the group's `completed` is the
 //! smallest over all of its ranks. A batch that failed on the peer after copies started with it
 //! returns their `Finish { ok: false }`, which the scheduler node's submission fails with as a
 //! local rank's would ([`Error::Copies`]).
@@ -68,7 +68,7 @@ use super::messages::{
 };
 use storage::runtime::{Open, Opened};
 
-use crate::worker::Sequences;
+use crate::worker::Watermark;
 use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState, Waker};
 use crate::worker::{Error, Result};
 use service::lock;
@@ -331,9 +331,9 @@ pub(crate) fn session(channel: &mut Connection) -> Result<(u64, Open, Opened)> {
 }
 
 /// The submissions a peer has not completed yet, by the number of the frame they were sent in:
-/// each with, for a job of a group, the sequences of its group and the rank the peer reports
+/// each with, for a job of a group, the watermark of its group and the rank the peer reports
 /// there as; none for a generation's switch, commit or rollback, which addresses no group.
-type Pending = Mutex<HashMap<u64, (Arc<SubmissionState>, Option<(Arc<Sequences>, usize)>)>>;
+type Pending = Mutex<HashMap<u64, (Arc<SubmissionState>, Option<(Arc<Watermark>, usize)>)>>;
 
 /// What a peer responds to a request that is no job of a group (the relayed session, a data plane's
 /// operation): its response, or why there is none.
@@ -468,7 +468,7 @@ impl Remote {
     }
 
     /// Sends `request`, a job of the peer's ranks; the submission completes with what they
-    /// return. For a job of a group, `reporting` is the group's sequences and the rank the peer
+    /// return. For a job of a group, `reporting` is the group's watermark and the rank the peer
     /// reports there as, which take the peer's ended sequence before the submission completes;
     /// a generation's switch, commit or rollback addresses no group and states none.
     ///
@@ -478,13 +478,13 @@ impl Remote {
     pub(super) fn send(
         &self,
         request: MainProcessRequest,
-        reporting: Option<(&Arc<Sequences>, usize)>,
+        reporting: Option<(&Arc<Watermark>, usize)>,
     ) -> Result<Submission> {
         self.live()?;
 
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (submission, state) = Submission::pending(SubmissionId(id));
-        let reporting = reporting.map(|(sequences, rank)| (Arc::clone(sequences), rank));
+        let reporting = reporting.map(|(watermark, rank)| (Arc::clone(watermark), rank));
         lock(&self.pending).insert(id, (state, reporting));
 
         self.outbox
@@ -708,8 +708,8 @@ fn settle(rank: u32, pending: &Pending, asked: &Asked, FromPeer { id, response }
         Some((state, reporting)) => {
             // The group's word covers what the peer's ranks ended before anyone reads the job's
             // status.
-            if let (Some((sequences, reporting)), Some(ended)) = (reporting, ended) {
-                sequences.reported(reporting, ended);
+            if let (Some((watermark, reporting)), Some(ended)) = (reporting, ended) {
+                watermark.reported(reporting, ended);
             }
             state.finish(status);
         }

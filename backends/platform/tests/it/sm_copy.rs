@@ -1,17 +1,17 @@
 //! GPU integration tests for [`platform::SmCopier`] and [`platform::SmCopyBatch`], including
-//! publishing into a [`platform::DualMapping`] via [`platform::WriteLease`], cross-stream
-//! `E_ready`/`E_published` event ordering, caller-supplied VMM descriptor rings, and static CUDA
-//! graph capture.
+//! publishing into a [`platform::DualMapping`] via [`platform::Lease<platform::ReadWrite>`],
+//! cross-stream `E_ready`/`E_published` event ordering, caller-supplied VMM descriptor rings, and
+//! static CUDA graph capture.
 
 use std::sync::Arc;
 
 use platform::{
-    Capture, CaptureMode, DeviceAllocation, DeviceId, DualMapping, Event, EventFlags, Graph,
+    Capture, CaptureMode, CudaEvent, DeviceAllocation, DeviceId, DualMapping, EventFlags, Graph,
     SegmentKind, SmCopier, SmCopyBatch, SmCopyDesc, Stream, copy_from_host, copy_to_host,
 };
 
 /// Exercises vectorized 16-byte aligned copies, unaligned byte-fallback copies, cross-stream
-/// `E_ready`/`E_published` ordering, caller-supplied VMM descriptor rings, and `WriteLease`
+/// `E_ready`/`E_published` ordering, caller-supplied VMM descriptor rings, and `Lease<ReadWrite>`
 /// publication into a `DualReadOnly` segment separated from `ReadWrite` storage by a `GuardPage`.
 #[test]
 #[ignore = "requires a CUDA device"]
@@ -43,8 +43,8 @@ fn batched_sm_copy_publishes_into_dual_mapping_and_supports_vmm_ring_and_graph_c
 
     let compute_stream = Stream::new(device).expect("compute stream");
     let publish_stream = Stream::new(device).expect("publish stream");
-    let e_ready = Event::new(EventFlags::default());
-    let e_published = Event::new(EventFlags::default());
+    let e_ready = CudaEvent::new(EventFlags::default());
+    let e_published = CudaEvent::new(EventFlags::default());
 
     // Construct SmCopier using the VMM-backed segment 5 as its device descriptor ring (zero
     // `cuMemAlloc_v2` / DeviceAllocation::linear).
@@ -104,26 +104,26 @@ fn batched_sm_copy_publishes_into_dual_mapping_and_supports_vmm_ring_and_graph_c
     e_ready.record(&compute_stream).expect("record E_ready");
 
     // Build batched SM copy publishing from MutableArena -> ImmutableArena via base-private
-    // WriteLease (including cross-segment span straddling the 2 MiB boundary between seg 0 and 1).
+    // Lease<ReadWrite> (including cross-segment span straddling the 2 MiB boundary between seg 0 and 1).
     let dst_cross = mapping
         .write_lease_at(cross_seg_off, cross_seg_len as u64)
-        .expect("dst_cross WriteLease");
+        .expect("dst_cross Lease<ReadWrite>");
     let dst_aligned = mapping
         .write_lease_at(aligned_off, aligned_len as u64)
-        .expect("dst_aligned WriteLease");
+        .expect("dst_aligned Lease<ReadWrite>");
     let dst_unaligned = mapping
         .write_lease_at(unaligned_off, unaligned_len as u64)
-        .expect("dst_unaligned WriteLease");
+        .expect("dst_unaligned Lease<ReadWrite>");
 
     let mut batch = SmCopyBatch::with_capacity(3);
     batch
-        .push_write(dst_cross, src_cross.clone())
+        .push(dst_cross, src_cross.clone())
         .expect("push cross");
     batch
-        .push_write(dst_aligned, src_aligned.clone())
+        .push(dst_aligned, src_aligned.clone())
         .expect("push aligned");
     batch
-        .push_write(dst_unaligned, src_unaligned.clone())
+        .push(dst_unaligned, src_unaligned.clone())
         .expect("push unaligned");
 
     let issued = copier

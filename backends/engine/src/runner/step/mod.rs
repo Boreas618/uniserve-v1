@@ -183,7 +183,7 @@ use crate::batch::{Batch, BatchOutput, Shape as BatchShape, TimingCounters};
 use hlse::progress::{KeptEntries, KeptEntriesArgs};
 use hlse::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 use nn::TokenBatch;
-use platform::{Done, Stream};
+use platform::{Completed, Event, Stream};
 use service::span::{self, Stage};
 use tensor::{DType, Shape, Tensor};
 
@@ -247,13 +247,13 @@ pub enum PageWork<'a> {
     /// behind them, or leaves `None` when it issued none on a device.
     Moves(
         &'a [(storage::runtime::Page, storage::runtime::Page)],
-        &'a mut Option<platform::Pending<()>>,
+        &'a mut Option<Event<platform::Pending>>,
     ),
     /// The copies of blocks that start with the next batch ([`BlockTables::start_copy`]): each
     /// from its first page to its second. The hook joins the pending work of every copy it
     /// issued (their leases and the points behind them) into the given pending work, also when
     /// it fails after issuing part of them.
-    Copies(&'a [BlockCopy], &'a mut platform::Pending<()>),
+    Copies(&'a [BlockCopy], &'a mut Event<platform::Pending>),
     /// What the forward of the batch reads: its state restores are resolved through the tables,
     /// each a checkpoint's pages and the live pages of the request that continues from it, and
     /// refused where an entry is missing or the live pages are read-only; each checkpoint is
@@ -456,7 +456,7 @@ struct Flight {
 /// takes ([`Runner::execute`]), with the observed end of the step and of the copies that started
 /// with its batch.
 #[derive(Default)]
-struct Landed(Mutex<Option<Result<platform::Done<BatchOutput>>>>);
+struct Landed(Mutex<Option<Result<Event<Completed, BatchOutput>>>>);
 
 /// A step the lander thread lands: its flight, the batch it serves, the readback its outputs
 /// are copied to, where it leaves them and whom it wakes then.
@@ -467,7 +467,7 @@ struct Landing {
     event: platform::Watch,
     /// The pending work of the copies that started with this batch, observed here on the lander
     /// thread rather than on the worker thread, which issues the next steps meanwhile.
-    copies: Option<platform::Pending<()>>,
+    copies: Option<Event<platform::Pending>>,
     readback: Arc<Mutex<Readback>>,
     landed: Arc<Landed>,
     resume: Waker,
@@ -484,7 +484,7 @@ impl Landing {
         let _ = self.event.synchronize();
         let copied = self
             .copies
-            .unwrap_or_else(|| platform::Pending::new((), Vec::new(), Vec::new()))
+            .unwrap_or_else(Event::empty)
             .wait()
             .map_err(Error::from);
         let landed_output = land(&mut lock(&self.readback), &self.batch, self.flight);
@@ -506,7 +506,7 @@ fn land(
     readback: &mut Readback,
     batch: &Batch,
     flight: Flight,
-) -> Result<platform::Done<BatchOutput>> {
+) -> Result<Event<Completed, BatchOutput>> {
     let Flight {
         bucket,
         refused,
@@ -1486,7 +1486,7 @@ impl StepRunner {
         &mut self,
         batch: &Batch,
         started: Instant,
-    ) -> Result<platform::Done<BatchOutput>> {
+    ) -> Result<Event<Completed, BatchOutput>> {
         let member = self.union.as_mut().ok_or_else(|| {
             Error::Invalid(format!(
                 "batch {} asks a runner outside an expert union to join a step",
@@ -1495,9 +1495,7 @@ impl StepRunner {
         })?;
         let Some(agreed) = member.join(batch)? else {
             // The member took part in the step already, and issues nothing for it.
-            return Ok(
-                platform::Pending::new(BatchOutput::default(), Vec::new(), Vec::new()).wait()?,
-            );
+            return Ok(Event::pending(BatchOutput::default(), Vec::new(), Vec::new()).wait()?);
         };
 
         let join_bucket = self

@@ -47,7 +47,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::layout::{Canonical, Encoding, Field, Logical, Segment, StorageLayout};
-use super::region::Span;
+use super::region::IndexRange;
 use super::{Binding, Chunk, Error, Result, Storage};
 use crate::Key;
 
@@ -244,7 +244,7 @@ impl Part {
             let mut units = vec![0];
             units.extend(&field.units);
             let mut segments = vec![vec![Segment {
-                span: Span::range(held.first, held.entries),
+                span: IndexRange::range(held.first, held.entries),
                 local: 0,
             }]];
             segments.extend(field.held.iter().cloned());
@@ -565,11 +565,11 @@ mod tests {
                 units: vec![1, 0],
                 held: vec![
                     vec![Segment {
-                        span: Span::range(0, 2),
+                        span: IndexRange::range(0, 2),
                         local: 0,
                     }],
                     vec![Segment {
-                        span: Span::range(0, 4),
+                        span: IndexRange::range(0, 4),
                         local: 0,
                     }],
                 ],

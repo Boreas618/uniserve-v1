@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use ops::allocator::ALIGNMENT;
-use platform::{Behind, CopyBatch, DeviceId, Done, PinnedBuffer, Stream, Watch};
+use platform::{Completed, CopyBatch, DeviceId, Event, PinnedBuffer, Stream, Watch};
 use tensor::{DType, Tensor};
 
 use crate::error::{Error, Result};
@@ -38,7 +38,7 @@ pub(crate) struct Readback {
 /// observed it.
 struct Turn {
     memory: Option<Arc<PinnedBuffer>>,
-    copies: Option<Behind>,
+    copies: Option<Event<platform::Pending>>,
     /// Whether a step's outputs are in flight to this turn or not yet read from it.
     taken: bool,
 }
@@ -153,7 +153,7 @@ impl Readback {
                 }
             }
         }
-        self.turns[turn].copies = Some(copies.submit(stream)?.behind()?);
+        self.turns[turn].copies = Some(copies.submit(stream)?.record()?);
 
         self.turns[turn].taken = true;
         Ok(Pending {
@@ -172,7 +172,7 @@ impl Readback {
         self.turns[pending.turn]
             .copies
             .as_ref()
-            .and_then(Behind::watch)
+            .and_then(Event::watch)
             .ok_or(Error::State("the step's outputs were already read"))
     }
 
@@ -185,13 +185,10 @@ impl Readback {
         &mut self,
         pending: Pending,
         consume: impl FnOnce(&[HostSlice<'_>]) -> Result<R>,
-    ) -> Result<Done<(std::time::Instant, R)>> {
+    ) -> Result<Event<Completed, (std::time::Instant, R)>> {
         let turn = &mut self.turns[pending.turn];
         // The copy's leases return once its point was observed.
-        let copied = turn.copies.take().map_or_else(
-            || platform::Pending::new((), Vec::new(), Vec::new()),
-            |copies| copies.into_pending(()),
-        );
+        let copied = turn.copies.take().unwrap_or_else(Event::empty);
         let waited = copied.wait();
         let landed = std::time::Instant::now();
         let observed = match waited {

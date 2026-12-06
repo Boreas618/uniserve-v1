@@ -8,12 +8,12 @@ use std::thread;
 
 use platform::nccl::{Communicator, Fill, ReduceOp, Reservation, SymmetricHeap, UniqueId};
 use platform::{
-    Capture, CaptureMode, CaptureStatus, Cluster, CopyBatch, Device, DeviceAllocation,
+    Capture, CaptureMode, CaptureStatus, Cluster, CopyBatch, CudaEvent, Device, DeviceAllocation,
     DeviceAttribute, DeviceId, DeviceRange, Error, Event, EventFlags, FunctionAttribute,
     HandleType, Interleave, L2Promotion, LaunchConfig, Lease, Lender, Library, Nvml, OobFill,
-    PeerMapping, Pending, PhysicalAllocation, PinnedBuffer, Pitched, PitchedBatch, Point,
-    PrimaryContext, Protection, SegmentedMapping, ShareableHandle, Stream, Swizzle, TensorMap,
-    TensorMapSpec, WaitValue, fence, reclaim, resume,
+    PeerMapping, PhysicalAllocation, PinnedBuffer, Pitched, PitchedBatch, Point, PrimaryContext,
+    Protection, SegmentedMapping, ShareableHandle, Stream, Swizzle, TensorMap, TensorMapSpec,
+    WaitValue, fence, reclaim, resume,
 };
 
 use crate::{Kept, at, locked};
@@ -131,7 +131,7 @@ fn operations_need_no_current_context_on_the_calling_thread() {
     let stream = Stream::new(DEVICE).unwrap();
     let device = Arc::new(DeviceAllocation::linear(DEVICE, 256).unwrap());
     let host = Arc::new(PinnedBuffer::new(DEVICE, 256).unwrap());
-    let event = Event::new(EventFlags::default());
+    let event = CudaEvent::new(EventFlags::default());
 
     // A fresh thread has no current CUDA context.
     thread::scope(|scope| {
@@ -408,7 +408,7 @@ fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
     // flag holds values without the named bit until the host has looked: the
     // writer's second write, which has another bit, is complete before the
     // event is queried, and only a later write sets the named bit.
-    let passed = Event::new(EventFlags::default());
+    let passed = CudaEvent::new(EventFlags::default());
     // SAFETY: the flag lies inside `flag`, which outlives this block.
     unsafe { platform::fill_u32(&at(&flag, 0, 4), 0, &writing).map(drop) }.unwrap();
     writing.synchronize().unwrap();
@@ -444,11 +444,11 @@ fn events_order_streams_and_measure_time() {
     let consumer = producer.fork().unwrap();
     let device = DeviceAllocation::linear(DEVICE, 1024).unwrap();
     let host = PinnedBuffer::new(DEVICE, 1024).unwrap();
-    let start = Event::new(EventFlags {
+    let start = CudaEvent::new(EventFlags {
         timing: true,
         ..EventFlags::default()
     });
-    let ready = Event::new(EventFlags {
+    let ready = CudaEvent::new(EventFlags {
         timing: true,
         ..EventFlags::default()
     });
@@ -716,7 +716,7 @@ fn capturing_streams_report_capture_and_reject_storage_operations() {
         Err(Error::Capturing { .. })
     ));
     let mut kept = Kept::default();
-    let mut recording = platform::Recording::new(&stream, &mut kept).unwrap();
+    let mut recording = platform::CopyRecorder::new(&stream, &mut kept).unwrap();
     recording.fill_u8(&whole, 0).unwrap();
     recording.copy(&head, &tail).unwrap();
     assert_eq!(kept.0.len(), 3, "the keeper holds every lease recorded");
@@ -742,7 +742,7 @@ fn graph_executables_launch_on_another_stream() {
     let mut kept = Kept::default();
     // SAFETY: the fill lies inside the allocation, which outlives every launch.
     let filled = unsafe { at(&device, 0, 256) };
-    platform::Recording::new(&source, &mut kept)
+    platform::CopyRecorder::new(&source, &mut kept)
         .unwrap()
         .fill_u8(&filled, 7)
         .unwrap();
@@ -788,7 +788,7 @@ fn an_edge_orders_a_branch_captured_later_before_one_captured_earlier() {
     let mut kept = Kept::default();
 
     let capture = Capture::begin(&stream, CaptureMode::Relaxed).unwrap();
-    let mut recording = platform::Recording::new(&stream, &mut kept).unwrap();
+    let mut recording = platform::CopyRecorder::new(&stream, &mut kept).unwrap();
     recording.fill_u8(&written, 1).unwrap();
     let fork = fence(&stream, &[]).unwrap();
 
@@ -1380,7 +1380,7 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
     let mut kept = Kept::default();
     // SAFETY: the copy borrows allocations that outlive the executable.
     let (into, from) = unsafe { (locked(&host, 0, bytes), at(&active, 0, bytes)) };
-    platform::Recording::new(&stream, &mut kept)
+    platform::CopyRecorder::new(&stream, &mut kept)
         .unwrap()
         .copy(&into, &from)
         .unwrap();
@@ -2895,7 +2895,7 @@ fn a_lease_returned_behind_a_stream_is_held_until_the_stream_passes() {
     let lender = platform::Lender::new();
     // SAFETY: the range is the flag's, which the test keeps for as long as the lease exists.
     let lease = unsafe { lender.lease(DeviceRange::from(&flag)) };
-    let mut issued = platform::Issued::new(&stream);
+    let mut issued = Event::recording(&stream);
     issued.hold(lease);
     drop(issued);
 
@@ -3098,7 +3098,7 @@ fn a_dropped_pending_parks_its_leases_until_its_point_is_passed() {
     // SAFETY: the lender's owner, the test, keeps `flag` mapped until the lender is idle.
     let lease = unsafe { lender.lease(DeviceRange::from(&flag)) };
     let point = Point::record(&held).unwrap();
-    drop(Pending::new((), vec![lease], vec![point]));
+    drop(Event::pending((), vec![lease], vec![point]));
 
     // The device has not passed the point: the lease stays held.
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);

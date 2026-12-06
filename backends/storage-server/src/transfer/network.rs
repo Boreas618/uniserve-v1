@@ -93,10 +93,14 @@ use super::contexts::Hold;
 use super::mooncake;
 use super::nixl;
 use super::staging::{self, Place, Staging, Way};
-use super::storage::{Mapping, nixl_key};
+use super::storage::Mapping;
 use super::transport::{
-    Flight, LocalRegion, MemoryKind, RemoteEndpoint, RemoteRegistration, RowTransfer, nixl_segment,
+    ActiveTransfer, MemoryKind, MooncakeEndpoint, NixlEndpoint, RegionHandle, RegisteredRange,
+    RemoteTarget, RowTransfer, Transport as RdmaTransport, TransportAccess,
 };
+
+/// An exposure id paired with each remote registration and its resolved transport target.
+type ExposedRanges = (u64, Vec<(Registration, RemoteTarget)>);
 
 /// Upper bound on cached peer Storage Server slots retained in [`Network::hosts`].
 /// Disconnected idle slots are pruned immediately on failure, and excess idle slots are evicted
@@ -360,7 +364,7 @@ pub(super) struct Source {
     /// The link end the region is: the host and its GPU or host storage.
     pub(super) end: LinkEnd,
     /// How this process's transfers reach the range: at its first byte.
-    pub(super) reach: RemoteEndpoint,
+    pub(super) reach: RemoteTarget,
     /// The offset of the range's first byte in its region, as the exposure named it.
     pub(super) offset: u64,
     /// The range's bytes, as the other host registered them.
@@ -619,13 +623,36 @@ impl Network {
             .map_err(Clone::clone)
     }
 
-    /// Registers a raw mapped memory range `[address, address + len)` with the agent or engine of
+    /// Registers a raw mapped storage range `[address, address + len)` with transport `T`.
+    ///
+    /// # Safety
+    ///
+    /// `[address, address + len)` must stay mapped (and writable when `writable` is true) until
+    /// after the returned [`RegisteredRange`] drops, with no Rust references aliasing its bytes.
+    unsafe fn register_with<T: RdmaTransport>(
+        &self,
+        kind: MemoryKind,
+        address: u64,
+        len: usize,
+        writable: bool,
+    ) -> Result<RegisteredRange, String>
+    where
+        Self: TransportAccess<T>,
+    {
+        let transport = self.transport()?;
+        // SAFETY: forwarded from caller.
+        unsafe { transport.register(kind, address, len, writable) }
+            .map(RegisteredRange::new::<T>)
+            .map_err(|error| format!("registering storage: {error}"))
+    }
+
+    /// Registers a raw mapped storage range `[address, address + len)` with the agent or engine of
     /// `transport`.
     ///
     /// # Safety
     ///
     /// `[address, address + len)` must stay mapped (and writable when `writable` is true) until
-    /// after the returned [`RemoteRegistration`] drops, with no Rust references aliasing its bytes.
+    /// after the returned [`RegisteredRange`] drops, with no Rust references aliasing its bytes.
     pub(super) unsafe fn register_memory(
         &self,
         transport: Transport,
@@ -633,56 +660,28 @@ impl Network {
         address: u64,
         len: usize,
         writable: bool,
-    ) -> Result<RemoteRegistration, String> {
+    ) -> Result<RegisteredRange, String> {
         match transport {
-            Transport::Nixl => {
-                let agent = self.agent()?;
-                let region = nixl::Region {
-                    segment: nixl_segment(kind),
-                    address,
-                    len,
-                    key: nixl_key(),
-                };
-                // A read-only host allocation registers for reads alone, so no operation writes
-                // through it; device allocations register ReadWrite.
-                let access = if writable {
-                    nixl::Access::ReadWrite
-                } else {
-                    nixl::Access::Read
-                };
-                // SAFETY: forwarded from caller.
-                unsafe { agent.register(region, access) }
-                    .map(RemoteRegistration::Nixl)
-                    .map_err(|error| format!("registering storage with NIXL: {error}"))
-            }
-            Transport::Mooncake => {
-                if !writable {
-                    return Err(
-                        "a read-only allocation crosses hosts over NIXL: the Transfer Engine \
-                         registers storage for remote writes"
-                            .into(),
-                    );
-                }
-                let engine = self.engine()?;
-                // SAFETY: forwarded from caller.
-                unsafe { engine.register(address, len) }
-                    .map(RemoteRegistration::Mooncake)
-                    .map_err(|error| {
-                        format!("registering storage with the Transfer Engine: {error}")
-                    })
-            }
+            // SAFETY: forwarded from caller.
+            Transport::Nixl => unsafe {
+                self.register_with::<nixl::Agent>(kind, address, len, writable)
+            },
+            // SAFETY: forwarded from caller.
+            Transport::Mooncake => unsafe {
+                self.register_with::<mooncake::Engine>(kind, address, len, writable)
+            },
         }
     }
 
     /// Registers `mapped`, an allocation of this host, with the agent or engine of `transport`,
-    /// returning its [`LocalRegion`]: device storage in its GPU's session (held by `hold`), host
+    /// returning its [`RegionHandle`]: device storage in its GPU's session (held by `hold`), host
     /// storage with the allocation. Each registration is made once, at first use.
     pub(super) fn register_local(
         &self,
         transport: Transport,
         mapped: &Mapping,
         hold: Option<&Hold>,
-    ) -> Result<LocalRegion, String> {
+    ) -> Result<RegionHandle, String> {
         match hold {
             Some(hold) => hold.session()?.device_region(transport, mapped, |address, len| {
                 // SAFETY: `Session::device_region` keeps the device mapping until after the
@@ -705,106 +704,25 @@ impl Network {
         match transport {
             Transport::Nixl => self
                 .agent()?
-                .metadata()
+                .export_metadata()
                 .map_err(|error| format!("exporting the NIXL agent's metadata: {error}")),
-            Transport::Mooncake => Ok(self.engine()?.name().as_bytes().to_vec()),
+            Transport::Mooncake => self
+                .engine()?
+                .export_metadata()
+                .map_err(|error| format!("exporting the Transfer Engine's metadata: {error}")),
         }
     }
 
     /// Posts a 2D row-strided READ or WRITE between `local` and `remote`, returning the in-flight
-    /// [`Flight`] handle.
+    /// [`ActiveTransfer`] handle.
     pub(super) fn post(
         &self,
         endpoint: &str,
-        remote: &RemoteEndpoint,
-        local: LocalRegion,
+        remote: &RemoteTarget,
+        local: &RegionHandle,
         transfer: RowTransfer,
-    ) -> Result<Flight, String> {
-        let what = match transfer.direction {
-            Direction::Read => "READ from",
-            Direction::Write => "WRITE into",
-        };
-        match (remote, local) {
-            (
-                RemoteEndpoint::Nixl {
-                    peer,
-                    region: remote_region,
-                },
-                LocalRegion::Nixl(local_region),
-            ) => {
-                let agent = self.agent()?;
-                let len = usize::try_from(transfer.row_bytes)
-                    .map_err(|_| "a chunk exceeds the address space".to_owned())?;
-                let row_region =
-                    |region: nixl::Region, offset: u64, pitch: u64, row: u64| nixl::Region {
-                        address: region.address + offset + row * pitch,
-                        len,
-                        ..region
-                    };
-                let spans: Vec<nixl::Span> = (0..transfer.rows)
-                    .map(|row| {
-                        let local_row = row_region(
-                            local_region,
-                            transfer.local_offset,
-                            transfer.local_pitch,
-                            row,
-                        );
-                        let remote_row = row_region(
-                            *remote_region,
-                            transfer.remote_offset,
-                            transfer.remote_pitch,
-                            row,
-                        );
-                        match transfer.direction {
-                            Direction::Write => nixl::Span {
-                                source: local_row,
-                                destination: remote_row,
-                            },
-                            Direction::Read => nixl::Span {
-                                source: remote_row,
-                                destination: local_row,
-                            },
-                        }
-                    })
-                    .collect();
-                let posted = match transfer.direction {
-                    Direction::Write => agent.write(peer, &spans),
-                    Direction::Read => agent.read(peer, &spans),
-                };
-                posted
-                    .map(Flight::Nixl)
-                    .map_err(|error| format!("posting a {what} {endpoint}: {error}"))
-            }
-            (
-                RemoteEndpoint::Mooncake {
-                    segment,
-                    address: remote_address,
-                },
-                LocalRegion::Mooncake(local_address),
-            ) => {
-                let engine = self.engine()?;
-                let spans: Vec<mooncake::Span> = (0..transfer.rows)
-                    .map(|row| mooncake::Span {
-                        local: local_address + transfer.local_offset + row * transfer.local_pitch,
-                        remote: *remote_address
-                            + transfer.remote_offset
-                            + row * transfer.remote_pitch,
-                        len: transfer.row_bytes,
-                    })
-                    .collect();
-                let posted = match transfer.direction {
-                    Direction::Write => engine.write(*segment, &spans),
-                    Direction::Read => engine.read(*segment, &spans),
-                };
-                posted.map(Flight::Mooncake).map_err(|error| {
-                    format!("posting a Transfer Engine {what} {endpoint}: {error}")
-                })
-            }
-            _ => Err(format!(
-                "transport mismatch posting a {what} {endpoint}: local and remote registrations \
-                 belong to different transports"
-            )),
-        }
+    ) -> Result<ActiveTransfer, String> {
+        remote.post(self, endpoint, local, transfer)
     }
 
     /// The process's NIXL agent, started at the first call; an error says
@@ -895,7 +813,7 @@ impl Network {
                 .collect();
             let write = direction == Direction::Write;
             let bytes = extents.iter().map(|extent| extent.bytes).sum();
-            let (peer, exposure, ranges) = self.expose(
+            let (exposure, ranges) = self.expose(
                 &endpoint,
                 &deployment,
                 (extents.clone(), write, bytes),
@@ -915,23 +833,13 @@ impl Network {
                     extents.len()
                 )));
             }
-            for (extent, range) in extents.into_iter().zip(ranges) {
+            for (extent, (range, reach)) in extents.into_iter().zip(ranges) {
                 if range.bytes != extent.bytes {
                     return Err(copy(format!(
                         "{endpoint} exposed {} bytes of a range of {}",
                         range.bytes, extent.bytes
                     )));
                 }
-                let reach = match &peer {
-                    Peer::Nixl(peer) => RemoteEndpoint::Nixl {
-                        peer: peer.clone(),
-                        region: source_region(&range).map_err(copy)?,
-                    },
-                    Peer::Mooncake(segment) => RemoteEndpoint::Mooncake {
-                        segment: *segment,
-                        address: range.address,
-                    },
-                };
                 let source = Source {
                     end: LinkEnd::Remote {
                         endpoint: endpoint.clone(),
@@ -1084,7 +992,7 @@ impl Network {
         (ranges, write, bytes): (Vec<Extent>, bool, u64),
         transport: Transport,
         cancelled: &AtomicBool,
-    ) -> Result<(Peer, u64, Vec<Registration>), (TaskFailure, String)> {
+    ) -> Result<ExposedRanges, (TaskFailure, String)> {
         if cancelled.load(Ordering::Acquire) {
             return Err(copy(
                 "the task was cancelled before exposing regions".into(),
@@ -1142,7 +1050,17 @@ impl Network {
                     regions = ranges.len(),
                     "another host exposed regions"
                 );
-                return Ok((Peer::Mooncake(segment), exposure, ranges));
+                let resolved = ranges
+                    .into_iter()
+                    .map(|range| {
+                        let target = RemoteTarget::new::<mooncake::Engine>(MooncakeEndpoint {
+                            segment,
+                            address: range.address,
+                        });
+                        (range, target)
+                    })
+                    .collect();
+                return Ok((exposure, resolved));
             }
             let peer = match (&host.peer, &host.peer_metadata) {
                 (Some(peer), Some(cached)) if cached.as_slice() == metadata.as_slice() => {
@@ -1175,7 +1093,16 @@ impl Network {
                 regions = ranges.len(),
                 "another host exposed regions"
             );
-            Ok((Peer::Nixl(peer), exposure, ranges))
+            let mut resolved = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                let region = source_region(&range).map_err(copy)?;
+                let target = RemoteTarget::new::<nixl::Agent>(NixlEndpoint {
+                    peer: peer.clone(),
+                    region,
+                });
+                resolved.push((range, target));
+            }
+            Ok((exposure, resolved))
         })();
 
         // An exposure that was not made holds none of the staging.
@@ -1192,11 +1119,16 @@ impl Network {
     }
 }
 
-/// The agent of another host that registered an exposure's regions, as this process reaches
-/// it: a NIXL agent by its name, a Transfer Engine by its segment.
-enum Peer {
-    Nixl(String),
-    Mooncake(mooncake::SegmentId),
+impl TransportAccess<nixl::Agent> for Network {
+    fn transport(&self) -> Result<&nixl::Agent, String> {
+        self.agent()
+    }
+}
+
+impl TransportAccess<mooncake::Engine> for Network {
+    fn transport(&self) -> Result<&mooncake::Engine, String> {
+        self.engine()
+    }
 }
 
 impl Host {
@@ -1340,10 +1272,10 @@ mod tests {
         let source = Source {
             endpoint: "peer:1".into(),
             end: LinkEnd::Host,
-            reach: RemoteEndpoint::Mooncake {
+            reach: RemoteTarget::new::<mooncake::Engine>(MooncakeEndpoint {
                 segment: 0,
                 address: 0,
-            },
+            }),
             offset: 64,
             len: 136,
             fabric: None,

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use crate::driver::{ContextScope, Handle, driver, in_context};
 use crate::sys::cuda as sys;
 use crate::{
-    DeviceGuard, DeviceId, Error, Issued, Lease, MemoryInfo, PrimaryContext, Result, lock,
+    DeviceGuard, DeviceId, Error, Event, Lease, MemoryInfo, PrimaryContext, Recording, Result, lock,
 };
 
 /// What keeps a stream's (and its events') CUDA context alive.
@@ -646,7 +646,7 @@ impl Stream {
     ///
     /// For an event created with [`crate::EventFlags::external`], a wait issued
     /// during capture becomes an explicit graph node.
-    pub fn wait_event(&self, event: &Event) -> Result<()> {
+    pub fn wait_event(&self, event: &CudaEvent) -> Result<()> {
         let Some(handle) = event.current() else {
             return Ok(());
         };
@@ -689,7 +689,7 @@ impl Stream {
     ///
     /// [`Error::InvalidArgument`] for a lease of other than four aligned bytes;
     /// [`Error::Capturing`] on a capturing stream; the driver's refusal.
-    pub fn write_value32(&self, flag: &Lease, value: u32) -> Result<Issued> {
+    pub fn write_value32(&self, flag: &Lease, value: u32) -> Result<Event<Recording>> {
         let address = flag_address(flag)?;
         self.require_eager("cuStreamWriteValue32")?;
 
@@ -718,7 +718,12 @@ impl Stream {
     ///
     /// [`Error::InvalidArgument`] for a lease of other than four aligned bytes;
     /// [`Error::Capturing`] on a capturing stream; the driver's refusal.
-    pub fn wait_value32(&self, flag: &Lease, value: u32, kind: WaitValue) -> Result<Issued> {
+    pub fn wait_value32(
+        &self,
+        flag: &Lease,
+        value: u32,
+        kind: WaitValue,
+    ) -> Result<Event<Recording>> {
         let address = flag_address(flag)?;
         self.require_eager("cuStreamWaitValue32")?;
         let flags = match kind {
@@ -736,10 +741,10 @@ impl Stream {
     }
 
     /// Work issued on this stream that holds `lease` until the device passed it.
-    fn holding(&self, lease: &Lease) -> Issued {
-        let mut issued = Issued::new(self);
-        issued.hold(lease.clone());
-        issued
+    fn holding(&self, lease: &Lease) -> Event<Recording> {
+        let mut recording = Event::recording(self);
+        recording.hold(lease.clone());
+        recording
     }
 
     /// Runs `action` on a driver thread after all preceding work on the stream
@@ -874,7 +879,7 @@ impl Drop for EventHandle {
 /// outlive the stream that recorded it.
 ///
 /// Queries, waits and drop do not change the calling thread's context.
-pub struct Event {
+pub struct CudaEvent {
     flags: EventFlags,
     current: Mutex<Option<Arc<EventHandle>>>,
     /// The memory trace's number of the most recent record's point (0 for none, and in an
@@ -882,7 +887,7 @@ pub struct Event {
     point: AtomicU64,
 }
 
-impl Event {
+impl CudaEvent {
     pub fn new(flags: EventFlags) -> Self {
         Self {
             flags,
@@ -995,7 +1000,7 @@ impl Event {
     /// Milliseconds between this event's and `end`'s most recent records.
     /// Both must be timing events recorded in the same context; this does not
     /// wait, so it fails with `CUDA_ERROR_NOT_READY` until both completed.
-    pub fn elapsed_ms(&self, end: &Event) -> Result<f32> {
+    pub fn elapsed_ms(&self, end: &CudaEvent) -> Result<f32> {
         let start = self.current().ok_or(Error::NotRecorded)?;
         let end = end.current().ok_or(Error::NotRecorded)?;
         let driver = driver()?;
@@ -1010,7 +1015,7 @@ impl Event {
     }
 }
 
-impl Drop for Event {
+impl Drop for CudaEvent {
     fn drop(&mut self) {
         crate::trace::forget(self.point.load(Ordering::Acquire));
     }
@@ -1034,32 +1039,8 @@ mod tests {
 
     #[test]
     fn an_event_never_recorded_is_complete() -> Result<()> {
-        let event = Event::new(EventFlags::default());
+        let event = CudaEvent::new(EventFlags::default());
         assert!(event.query()?);
-        Ok(())
-    }
-
-    #[test]
-    fn pending_work_with_no_points_returns_its_leases_when_observed_or_joined() -> Result<()> {
-        let lender = crate::Lender::new();
-        let range = crate::DeviceRange::new(crate::DevicePtr::from_address(0x1000), 64);
-        // SAFETY: no GPU work addresses this synthetic range; the test observes the pending work
-        // before dropping the lender.
-        let lease_a = unsafe { lender.lease(range) };
-        // SAFETY: as above.
-        let lease_b = unsafe { lender.lease(range) };
-
-        let mut outer = Pending::new(7u64, vec![lease_a], Vec::new());
-        let inner = Pending::new((), vec![lease_b], Vec::new());
-        outer.join(inner);
-        assert_eq!(lender.leases(), 2);
-
-        let done = match outer.poll()? {
-            Ok(done) => done,
-            Err(_) => panic!("pending work with no points should complete immediately on poll"),
-        };
-        assert_eq!(lender.leases(), 0);
-        assert_eq!(done.map(|v| v + 1).into_value(), 8);
         Ok(())
     }
 }
@@ -1137,14 +1118,14 @@ impl Device {
 /// [`Point::poll`]), which alone make an [`Observed`].
 pub struct Point {
     /// Shared only with [`Watch`]es, which wait for it and never record it again.
-    event: std::sync::Arc<Event>,
+    event: std::sync::Arc<CudaEvent>,
 }
 
 /// A handle that waits for a [`Point`] from another thread or value: it observes the point's
 /// record and can never record the event again, so it names exactly the work the point covers.
 /// Waiting through it makes no [`Observed`]: only the point's owner states an observation.
 #[derive(Clone)]
-pub struct Watch(std::sync::Arc<Event>);
+pub struct Watch(std::sync::Arc<CudaEvent>);
 
 impl std::fmt::Debug for Watch {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1198,7 +1179,7 @@ impl Point {
     /// The driver's refusal to create or record the event, such as on a stream whose context
     /// faulted.
     pub fn record(stream: &Stream) -> Result<Self> {
-        let event = Event::new(EventFlags::default());
+        let event = CudaEvent::new(EventFlags::default());
         event.record(stream)?;
         Ok(Self {
             event: std::sync::Arc::new(event),
@@ -1217,7 +1198,7 @@ impl Point {
     ///
     /// As [`Point::record`].
     pub fn record_blocking(stream: &Stream) -> Result<Self> {
-        let event = Event::new(EventFlags {
+        let event = CudaEvent::new(EventFlags {
             blocking: true,
             ..EventFlags::default()
         });
@@ -1247,179 +1228,5 @@ impl Point {
             true => Ok(Ok(Observed(self))),
             false => Ok(Err(self)),
         }
-    }
-}
-
-/// Device work issued and not yet known to have ended: its `value`, the leases of the memory it
-/// uses, and the points recorded behind it on each stream it was issued on.
-///
-/// The host learns that the work ended only by observing every point ([`Pending::wait`],
-/// [`Pending::poll`]), which alone make a [`Done`] and return the leases. Dropped unfinished, it
-/// parks its leases on the reclaimer behind its points ([`crate::reclaim::park`]): dropping or
-/// leaking pending work can delay a release, never make one early.
-#[must_use = "work whose end is not observed keeps its leases parked until the device passes it"]
-pub struct Pending<T> {
-    /// `None` only once [`Pending::wait`] or [`Pending::poll`] took it into a [`Done`].
-    value: Option<T>,
-    leases: Vec<crate::Lease>,
-    points: Vec<Point>,
-}
-
-impl<T> std::fmt::Debug for Pending<T> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Pending")
-            .field("leases", &self.leases.len())
-            .field("points", &self.points.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl<T> Pending<T> {
-    /// The work of `value`, which uses the memory of `leases` and ends at `points`: one point
-    /// recorded behind its last use on each stream it was issued on. Work issued on no stream has
-    /// no point, and ends when it is made.
-    pub fn new(value: T, leases: Vec<crate::Lease>, points: Vec<Point>) -> Self {
-        Self {
-            value: Some(value),
-            leases,
-            points,
-        }
-    }
-
-    /// What the work is for, to change before it ends: its value is host data, which no point
-    /// covers.
-    pub fn value_mut(&mut self) -> &mut T {
-        // `value` is taken only by `end`, which consumes the pending value.
-        self.value
-            .as_mut()
-            .unwrap_or_else(|| unreachable!("a pending value ends once"))
-    }
-
-    /// Takes over the leases and points of `other`: this work ends only once the device has
-    /// passed every point of both, and returns both sets of leases then.
-    pub fn join<U>(&mut self, mut other: Pending<U>) {
-        self.leases.append(&mut other.leases);
-        self.points.append(&mut other.points);
-    }
-
-    /// Blocks until the device passed every point, and returns the work's end; its leases return
-    /// then.
-    ///
-    /// # Errors
-    ///
-    /// A device fault, which the driver reports for the work a point covers. The work's end is
-    /// unknowable then: its leases, and the points not observed, are quarantined for the
-    /// process's life ([`crate::reclaim::quarantine`]).
-    pub fn wait(mut self) -> Result<Done<T>> {
-        let mut points = std::mem::take(&mut self.points).into_iter();
-        while let Some(point) = points.next() {
-            if let Err(error) = point.wait() {
-                let held = (std::mem::take(&mut self.leases), points.collect::<Vec<_>>());
-                crate::reclaim::quarantine(held);
-                return Err(error);
-            }
-        }
-        Ok(self.end())
-    }
-
-    /// The work's end when the device passed every point, the work again when it has not. The
-    /// points it passed are not asked again.
-    ///
-    /// # Errors
-    ///
-    /// A device fault, as [`Pending::wait`].
-    pub fn poll(mut self) -> Result<std::result::Result<Done<T>, Self>> {
-        let mut unpassed = Vec::new();
-        let mut points = std::mem::take(&mut self.points).into_iter();
-        while let Some(point) = points.next() {
-            match point.poll() {
-                Ok(Ok(_observed)) => {}
-                Ok(Err(point)) => unpassed.push(point),
-                Err(error) => {
-                    unpassed.extend(points);
-                    let held = (std::mem::take(&mut self.leases), unpassed);
-                    crate::reclaim::quarantine(held);
-                    return Err(error);
-                }
-            }
-        }
-        if unpassed.is_empty() {
-            return Ok(Ok(self.end()));
-        }
-        self.points = unpassed;
-        Ok(Err(self))
-    }
-
-    /// The end of work whose every point was observed: its leases return, and its value is the
-    /// end's.
-    fn end(mut self) -> Done<T> {
-        drop(std::mem::take(&mut self.leases));
-        let value = self.value.take();
-        Done {
-            // `value` is taken only here, from a pending value this call consumes.
-            value: value.unwrap_or_else(|| unreachable!("a pending value ends once")),
-        }
-    }
-}
-
-impl<T> Drop for Pending<T> {
-    fn drop(&mut self) {
-        let points = std::mem::take(&mut self.points);
-        let leases = std::mem::take(&mut self.leases);
-        // Work with no point left either ended or was issued on no stream: its leases return.
-        if points.is_empty() {
-            return;
-        }
-        crate::reclaim::park(points, leases);
-    }
-}
-
-/// The observed end of device work: every point of a [`Pending`] was passed, and its leases
-/// returned. Only [`Pending::wait`] and [`Pending::poll`] make one, so code outside this crate
-/// cannot state that work ended without observing it:
-///
-/// ```compile_fail,E0451
-/// let claimed = platform::Done { value: 7_u64 };
-/// ```
-#[derive(Debug)]
-pub struct Done<T> {
-    value: T,
-}
-
-impl<T> Done<T> {
-    /// What the work was for.
-    pub fn value(&self) -> &T {
-        &self.value
-    }
-
-    /// What the work was for, taken out of its end.
-    pub fn into_value(self) -> T {
-        self.value
-    }
-
-    /// The same observed end, its value mapped by `f`: what the host derives from work it knows
-    /// ended.
-    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Done<U> {
-        Done {
-            value: f(self.value),
-        }
-    }
-
-    /// The end of both observed works, with both values: work that ends only once each of two
-    /// observed ends was observed.
-    pub fn join<U>(self, other: Done<U>) -> Done<(T, U)> {
-        Done {
-            value: (self.value, other.value),
-        }
-    }
-}
-
-impl<A, B> Done<(A, B)> {
-    /// The observed end with its first value, and its second value apart: what the host takes out
-    /// of work it knows ended, while the end itself is stated on.
-    pub fn split(self) -> (Done<A>, B) {
-        let (first, second) = self.value;
-        (Done { value: first }, second)
     }
 }

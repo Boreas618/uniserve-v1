@@ -3320,7 +3320,7 @@ struct RankSide<'a> {
 /// synchronization.
 struct StagedReadback {
     pinned: Arc<PinnedBuffer>,
-    issued: platform::Issued,
+    issued: platform::Event<platform::Recording>,
     chosen_len: usize,
     logits: Option<(usize, usize, DType)>,
     state: Option<(usize, usize, usize, usize, usize)>,

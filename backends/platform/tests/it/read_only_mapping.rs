@@ -358,9 +358,9 @@ fn same_process_dual_mapping_read_only_faults_and_keeps_bytes() {
 }
 
 /// Child helper for [`dual_mapping_and_guard_page_enforce_hardware_isolation`]: imports a shared
-/// descriptor into [`DualMapping::import_guarded`], writes via `WriteLease`, verifies readback via
-/// `segment_ro_lease`, and then executes the requested fault case (`ro_write`, `inline_lead_guard`,
-/// `inline_trail_guard`, `standalone_guard_read`, `standalone_guard_write`).
+/// descriptor into [`DualMapping::import_guarded`], writes via `Lease<ReadWrite>`, verifies
+/// readback via `segment_ro_lease`, and then executes the requested fault case (`ro_write`,
+/// `inline_lead_guard`, `inline_trail_guard`, `standalone_guard_read`, `standalone_guard_write`).
 #[test]
 #[ignore = "child helper invoked by dual_mapping_and_guard_page_enforce_hardware_isolation"]
 fn dual_mapping_guard_fault_child() {
@@ -393,14 +393,14 @@ fn dual_mapping_guard_fault_child() {
                 .unwrap();
             let ro = dual.segment_ro_lease(DualMapping::GUARDED_SEGMENT).unwrap();
 
-            // Write 0x3C via base-private WriteLease and verify readback via RO Lease.
-            platform::write_fill_u8(&rw, 0x3C, &stream)
+            // Write 0x3C via base-private Lease<ReadWrite> and verify readback via RO Lease.
+            platform::fill_u8(&rw, 0x3C, &stream)
                 .unwrap()
                 .wait()
                 .unwrap();
             let head_words: [u32; 4] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
             let head_bytes: Vec<u8> = head_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            platform::write_copy_from_host(&rw.slice(0, 16).unwrap(), &head_bytes, &stream)
+            platform::copy_from_host(&rw.slice(0, 16).unwrap(), &head_bytes, &stream)
                 .unwrap()
                 .wait()
                 .unwrap();
@@ -482,10 +482,10 @@ fn dual_mapping_guard_fault_child() {
     std::process::exit(0);
 }
 
-/// End-to-end GPU verification of Layer 2 [`DualMapping`], [`WriteLease`], and [`GuardPage`]:
+/// End-to-end GPU verification of Layer 2 [`DualMapping`], `Lease<ReadWrite>`, and [`GuardPage`]:
 ///
-/// 1. `DualMapping::create_guarded` / `import_guarded`: writes via `WriteLease` are visible via
-///    `segment_ro_lease`, kernel writes to `segment_ro_lease` fault (700) in an isolated child,
+/// 1. `DualMapping::create_guarded` / `import_guarded`: writes via `Lease<ReadWrite>` are visible
+///    via `segment_ro_lease`, kernel writes to `segment_ro_lease` fault (700) in an isolated child,
 ///    and every physical byte in the parent's unpoisoned context stays bit-identical.
 /// 2. Inline guard pages (`ro - 4`, `ro + bytes`) and standalone `GuardPage` (both read and write)
 ///    all independently trigger `CUDA_ERROR_ILLEGAL_ADDRESS` (700).
@@ -601,7 +601,7 @@ fn dual_mapping_and_guard_page_enforce_hardware_isolation() {
     let arena = Arc::new(arena);
     let rw_cross = arena.write_lease_at((g - 4096) as u64, 8192).unwrap();
     let pattern: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
-    platform::write_copy_from_host(&rw_cross, &pattern, &stream)
+    platform::copy_from_host(&rw_cross, &pattern, &stream)
         .unwrap()
         .wait()
         .unwrap();

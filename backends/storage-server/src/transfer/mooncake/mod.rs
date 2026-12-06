@@ -26,7 +26,7 @@ mod library;
 mod topology;
 
 pub(crate) use capi::SegmentId;
-pub(crate) use engine::{Batch, Engine, Registration, Span};
+pub(crate) use engine::{Batch, CopyDesc, Engine, Registration};
 pub(crate) use topology::Topology;
 
 pub(crate) use crate::Error;

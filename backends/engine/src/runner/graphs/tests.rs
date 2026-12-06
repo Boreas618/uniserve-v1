@@ -280,7 +280,7 @@ impl Runner for TinyRunner {
         &mut self,
         _batch: &Batch,
         _tables: &BlockTables,
-    ) -> Result<platform::Done<BatchOutput>> {
+    ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         Err(Error::State("a runner with no device executes nothing"))
     }
 }
@@ -604,7 +604,7 @@ impl Runner for Writes {
         &mut self,
         _batch: &Batch,
         _tables: &BlockTables,
-    ) -> Result<platform::Done<BatchOutput>> {
+    ) -> Result<platform::Event<platform::Completed, BatchOutput>> {
         Err(Error::State("the runner only profiles"))
     }
 }

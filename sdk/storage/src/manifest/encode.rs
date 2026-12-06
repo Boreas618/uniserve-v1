@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use hlse_core::sha256::Sha256;
 
 use super::layout::{Canonical, Encoding, Field, Logical, Segment, StorageLayout};
-use super::region::Span;
+use super::region::IndexRange;
 use super::{
     Binding, Chunk, Conversion, ConversionField, Copy as ManifestCopy, Endpoint, Epoch, Fill, Gpu,
     Manifest, Mapping, Missing, Names, Rank, Reason, Request, Side, Space, Staging, Storage,
@@ -191,8 +191,8 @@ impl<'a> CanonicalHasher<'a> {
         self.put_link_end(destination);
     }
 
-    fn put_span(&mut self, span: &Span) {
-        let Span { start, count, step } = *span;
+    fn put_span(&mut self, span: &IndexRange) {
+        let IndexRange { start, count, step } = *span;
         self.put_varint(start);
         self.put_varint(count);
         self.put_varint(step);
@@ -697,15 +697,15 @@ mod tests {
                 units: vec![1, 64, 64],
                 segments: vec![
                     vec![Segment {
-                        span: Span::range(0, 64),
+                        span: IndexRange::range(0, 64),
                         local: 0,
                     }],
                     vec![Segment {
-                        span: Span::range(0, 512),
+                        span: IndexRange::range(0, 512),
                         local: 0,
                     }],
                     vec![Segment {
-                        span: Span::range(0, 2048),
+                        span: IndexRange::range(0, 2048),
                         local: 0,
                     }],
                 ],
@@ -723,15 +723,15 @@ mod tests {
                         units: vec![1, 64, 64],
                         segments: vec![
                             vec![Segment {
-                                span: Span::range(0, 64),
+                                span: IndexRange::range(0, 64),
                                 local: 0,
                             }],
                             vec![Segment {
-                                span: Span::range(0, 512),
+                                span: IndexRange::range(0, 512),
                                 local: 0,
                             }],
                             vec![Segment {
-                                span: Span::range(0, 2048),
+                                span: IndexRange::range(0, 2048),
                                 local: 0,
                             }],
                         ],

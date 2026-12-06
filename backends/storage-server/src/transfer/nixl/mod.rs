@@ -29,7 +29,7 @@ mod library;
 mod regions;
 
 pub(crate) use agent::{Agent, Backend, Registration, Transfer, agent_name};
-pub(crate) use regions::{Access, Region, Segment, Span};
+pub(crate) use regions::{Access, CopyDesc, Region, Segment};
 
 pub(crate) use crate::Error;
 

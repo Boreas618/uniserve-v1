@@ -17,7 +17,7 @@ mod pitched;
 mod sm;
 
 use crate::driver::driver;
-use crate::memory::lease::{Issued, Keeper, Lease, Memory, WriteLease};
+use crate::memory::lease::{Access, CopyDst, Event, Keeper, Lease, Memory, Recording};
 use crate::sys::cuda as sys;
 use crate::{CaptureStatus, Error, Point, Result, Stream};
 
@@ -48,7 +48,13 @@ fn require_same_length(to: u64, from: u64) -> Result<()> {
 }
 
 /// Records one read end and one write end of a copy on `stream` in the memory trace / live ledger.
-pub(super) fn trace_copy_ends(stream: &Stream, to: &Lease, from: &Lease, fill: bool) -> Result<()> {
+pub(super) fn trace_copy_raw(
+    stream: &Stream,
+    to_addr: u64,
+    to_trace: u64,
+    from: &Lease,
+    fill: bool,
+) -> Result<()> {
     if !crate::trace::wants("issue") {
         return Ok(());
     }
@@ -61,22 +67,32 @@ pub(super) fn trace_copy_ends(stream: &Stream, to: &Lease, from: &Lease, fill: b
     )?;
     crate::trace::try_issue(
         stream.raw(),
-        crate::trace::Range::Address(to.address()),
+        crate::trace::Range::Address(to_addr),
         (true, fill),
         false,
-        to.trace_id(),
+        to_trace,
     )?;
     Ok(())
 }
 
+/// Records one read end and one write end of a copy on `stream` in the memory trace / live ledger.
+pub(super) fn trace_copy_ends<A: Access>(
+    stream: &Stream,
+    to: &Lease<A>,
+    from: &Lease,
+    fill: bool,
+) -> Result<()> {
+    trace_copy_raw(stream, to.raw_address(), to.trace_id(), from, fill)
+}
+
 /// Records one destination write/fill on `stream` in the memory trace / live ledger.
-fn trace_fill(stream: &Stream, to: &Lease, fill: bool) -> Result<()> {
+fn trace_fill<A: Access>(stream: &Stream, to: &Lease<A>, fill: bool) -> Result<()> {
     if !crate::trace::wants("issue") {
         return Ok(());
     }
     crate::trace::try_issue(
         stream.raw(),
-        crate::trace::Range::Address(to.address()),
+        crate::trace::Range::Address(to.raw_address()),
         (true, fill),
         false,
         to.trace_id(),
@@ -97,32 +113,41 @@ fn trace_read(stream: &Stream, from: &Lease) -> Result<()> {
     )
 }
 
-/// Copies the bytes `from` lends into the bytes `to` lends, behind the work `stream` holds
-/// (`cuMemcpyAsync`). Each end is device or page-locked memory; the copy reads and writes them in
-/// stream order, after the call returned.
+/// Copies the bytes `from` lends into the bytes `to` lends (whether kernel-facing [`Lease`] or
+/// base-private [`Lease<crate::ReadWrite>`]), behind the work `stream` holds (`cuMemcpyAsync`).
+/// Each end is device or page-locked memory; the copy reads and writes them in stream order,
+/// after the call returned.
 ///
 /// # Errors
 ///
 /// [`Error::InvalidArgument`] when the leases differ in length; [`Error::Capturing`] on a
-/// capturing stream, whose copies a [`Recording`] records; the driver's refusal.
-pub fn copy(to: &Lease, from: &Lease, stream: &Stream) -> Result<Issued> {
+/// capturing stream, whose copies a [`CopyRecorder`] records; the driver's refusal.
+pub fn copy<A: Access>(to: &Lease<A>, from: &Lease, stream: &Stream) -> Result<Event<Recording>> {
     require_same_length(to.bytes(), from.bytes())?;
     stream.require_eager(ENTRY_CALL)?;
 
-    let mut issued = Issued::new(stream);
+    let mut recording = Event::recording(stream);
     if to.bytes() == 0 {
-        return Ok(issued);
+        return Ok(recording);
     }
     trace_copy_ends(stream, to, from, true)?;
-    // SAFETY: both ranges are leased; `issued` holds the leases until the device passed the copy.
-    unsafe { memcpy_async(to.address(), from.address(), to.bytes() as usize, stream) }?;
-    issued.hold(to.clone());
-    issued.hold(from.clone());
-    Ok(issued)
+    // SAFETY: both ranges are leased; `recording` holds the leases until the device passed the copy.
+    unsafe {
+        memcpy_async(
+            to.raw_address(),
+            from.address(),
+            to.bytes() as usize,
+            stream,
+        )
+    }?;
+    recording.hold(to.clone());
+    recording.hold(from.clone());
+    Ok(recording)
 }
 
-/// Copies the pageable host bytes `from` into the bytes `to` lends, behind the work `stream`
-/// holds (`cuMemcpyAsync`): the driver stages the bytes before the call returns, so `from` may be
+/// Copies the pageable host bytes `from` into the bytes `to` lends (whether kernel-facing
+/// [`Lease`] or base-private [`Lease<crate::ReadWrite>`]), behind the work `stream` holds
+/// (`cuMemcpyAsync`): the driver stages the bytes before the call returns, so `from` may be
 /// reused at once; the device writes `to` in stream order.
 ///
 /// `from` is pageable memory: page-locked memory is reached through its lease, whose owner never
@@ -132,20 +157,24 @@ pub fn copy(to: &Lease, from: &Lease, stream: &Stream) -> Result<Issued> {
 ///
 /// [`Error::InvalidArgument`] when the lengths differ; [`Error::Capturing`] on a capturing stream;
 /// the driver's refusal.
-pub fn copy_from_host(to: &Lease, from: &[u8], stream: &Stream) -> Result<Issued> {
+pub fn copy_from_host<A: Access>(
+    to: &Lease<A>,
+    from: &[u8],
+    stream: &Stream,
+) -> Result<Event<Recording>> {
     require_same_length(to.bytes(), from.len() as u64)?;
     stream.require_eager(ENTRY_CALL)?;
 
-    let mut issued = Issued::new(stream);
+    let mut recording = Event::recording(stream);
     if from.is_empty() {
-        return Ok(issued);
+        return Ok(recording);
     }
     trace_fill(stream, to, true)?;
-    // SAFETY: the destination is leased by `issued`; a pageable source is staged before the call
+    // SAFETY: the destination is leased by `recording`; a pageable source is staged before the call
     // returns, within the borrow of `from`.
-    unsafe { memcpy_async(to.address(), from.as_ptr() as u64, from.len(), stream) }?;
-    issued.hold(to.clone());
-    Ok(issued)
+    unsafe { memcpy_async(to.raw_address(), from.as_ptr() as u64, from.len(), stream) }?;
+    recording.hold(to.clone());
+    Ok(recording)
 }
 
 /// Copies the bytes `from` lends into the pageable host bytes `to`, behind the work `stream`
@@ -169,26 +198,6 @@ pub fn copy_to_host(to: &mut [u8], from: &Lease, stream: &Stream) -> Result<()> 
     unsafe { memcpy_async(to.as_mut_ptr() as u64, from.address(), to.len(), stream) }?;
     Point::record(stream)?.wait()?;
     Ok(())
-}
-
-/// Copies the bytes `from` lends into the base-private writable alias `to` lends, in stream order
-/// (`cuMemcpyAsync`), holding both leases until the device passes the copy.
-///
-/// # Errors
-///
-/// As [`copy`].
-pub fn write_copy(to: &WriteLease, from: &Lease, stream: &Stream) -> Result<Issued> {
-    copy(to.inner(), from, stream)
-}
-
-/// Copies the pageable host bytes `from` into the base-private writable alias `to` lends, in
-/// stream order (`cuMemcpyAsync`), holding `to` until the device passes the copy.
-///
-/// # Errors
-///
-/// As [`copy_from_host`].
-pub fn write_copy_from_host(to: &WriteLease, from: &[u8], stream: &Stream) -> Result<Issued> {
-    copy_from_host(to.inner(), from, stream)
 }
 
 /// Copies `bytes` from `source` to `destination` after preceding work on
@@ -260,13 +269,13 @@ word!(u32, memset_d32, memset_d32_async, "cuMemsetD32Async");
 
 /// Issues a fill of every value `to` lends with `value` on `stream`, eager or capturing: the
 /// caller holds the lease for as long as the fill can run.
-fn issue_fill<V: Word>(to: &Lease, value: V, stream: &Stream) -> Result<()> {
+fn issue_fill<A: Access, V: Word>(to: &Lease<A>, value: V, stream: &Stream) -> Result<()> {
     let width = size_of::<V>() as u64;
-    if !to.bytes().is_multiple_of(width) || !to.address().is_multiple_of(width) {
+    if !to.bytes().is_multiple_of(width) || !to.raw_address().is_multiple_of(width) {
         return Err(Error::invalid(format!(
             "a fill of {width}-byte values over {} bytes at {:#x}",
             to.bytes(),
-            to.address()
+            to.raw_address()
         )));
     }
     if to.bytes() == 0 {
@@ -274,61 +283,49 @@ fn issue_fill<V: Word>(to: &Lease, value: V, stream: &Stream) -> Result<()> {
     }
     // SAFETY: the destination is `to`'s whole range of aligned values, which the caller holds
     // until the fill ran.
-    unsafe { V::fill(to.address(), value, (to.bytes() / width) as usize, stream) }
+    unsafe {
+        V::fill(
+            to.raw_address(),
+            value,
+            (to.bytes() / width) as usize,
+            stream,
+        )
+    }
 }
 
 /// Fills `to` on `stream` as [`fill_u8`] and its kin state.
-fn fill<V: Word>(to: &Lease, value: V, stream: &Stream) -> Result<Issued> {
+fn fill<A: Access, V: Word>(to: &Lease<A>, value: V, stream: &Stream) -> Result<Event<Recording>> {
     stream.require_eager(FILL_CALL)?;
     if to.bytes() > 0 {
         trace_fill(stream, to, true)?;
     }
     issue_fill(to, value, stream)?;
 
-    let mut issued = Issued::new(stream);
-    issued.hold(to.clone());
-    Ok(issued)
+    let mut recording = Event::recording(stream);
+    recording.hold(to.clone());
+    Ok(recording)
 }
 
-/// Sets every byte `to` lends to `value`, behind the work `stream` holds (`cuMemsetD8Async`).
+/// Sets every byte `to` lends (whether kernel-facing [`Lease`] or base-private
+/// [`Lease<crate::ReadWrite>`]) to `value`, behind the work `stream` holds (`cuMemsetD8Async`).
 ///
 /// # Errors
 ///
-/// [`Error::Capturing`] on a capturing stream, whose fills a [`Recording`] records; the driver's
-/// refusal.
-pub fn fill_u8(to: &Lease, value: u8, stream: &Stream) -> Result<Issued> {
+/// [`Error::Capturing`] on a capturing stream, whose fills a [`CopyRecorder`] records; the
+/// driver's refusal.
+pub fn fill_u8<A: Access>(to: &Lease<A>, value: u8, stream: &Stream) -> Result<Event<Recording>> {
     fill(to, value, stream)
 }
 
-/// Sets every 32-bit word `to` lends to `value`, behind the work `stream` holds
-/// (`cuMemsetD32Async`).
+/// Sets every 32-bit word `to` lends (whether kernel-facing [`Lease`] or base-private
+/// [`Lease<crate::ReadWrite>`]) to `value`, behind the work `stream` holds (`cuMemsetD32Async`).
 ///
 /// # Errors
 ///
 /// [`Error::InvalidArgument`] when the lease's bytes are not whole, aligned words;
 /// [`Error::Capturing`] on a capturing stream; the driver's refusal.
-pub fn fill_u32(to: &Lease, value: u32, stream: &Stream) -> Result<Issued> {
+pub fn fill_u32<A: Access>(to: &Lease<A>, value: u32, stream: &Stream) -> Result<Event<Recording>> {
     fill(to, value, stream)
-}
-
-/// Sets every byte of the base-private writable alias `to` to `value` in stream order
-/// (`cuMemsetD8Async`).
-///
-/// # Errors
-///
-/// As [`fill_u8`].
-pub fn write_fill_u8(to: &WriteLease, value: u8, stream: &Stream) -> Result<Issued> {
-    fill(to.inner(), value, stream)
-}
-
-/// Sets every 32-bit word of the base-private writable alias `to` to `value` in stream order
-/// (`cuMemsetD32Async`).
-///
-/// # Errors
-///
-/// As [`fill_u32`].
-pub fn write_fill_u32(to: &WriteLease, value: u32, stream: &Stream) -> Result<Issued> {
-    fill(to.inner(), value, stream)
 }
 
 /// The call a fill's refusal on a capturing stream names.
@@ -336,14 +333,14 @@ const FILL_CALL: &str = "cuMemsetD*Async";
 
 /// Copies and fills recorded on a stream being captured. The graph copies and fills at each of
 /// its replays, so every lease named goes to the keeper, which keeps it for as long as the graph
-/// can replay: nothing recorded returns an [`Issued`], and nothing is held by a value a caller
+/// can replay: nothing recorded returns an [`Event`], and nothing is held by a value a caller
 /// could drop.
-pub struct Recording<'a, K: Keeper> {
+pub struct CopyRecorder<'a, K: Keeper> {
     stream: &'a Stream,
     keeper: &'a mut K,
 }
 
-impl<'a, K: Keeper> Recording<'a, K> {
+impl<'a, K: Keeper> CopyRecorder<'a, K> {
     /// The recording of copies and fills on `stream`, whose leases `keeper` keeps.
     ///
     /// # Errors
@@ -436,7 +433,7 @@ fn fill_rows(
     stream: &Stream,
     call: &'static str,
     fill: impl FnOnce(&crate::driver::Driver) -> sys::CUresult,
-) -> Result<Issued> {
+) -> Result<Event<Recording>> {
     let row = width
         .checked_mul(value_bytes)
         .ok_or_else(|| Error::invalid("a row longer than the address space"))?;
@@ -451,17 +448,17 @@ fn fill_rows(
     }
     stream.require_eager(call)?;
 
-    let mut issued = Issued::new(stream);
+    let mut recording = Event::recording(stream);
     if width == 0 || height == 0 {
-        return Ok(issued);
+        return Ok(recording);
     }
     let full = span == to.bytes() && (height <= 1 || pitch == row);
     trace_fill(stream, to, full)?;
     let _scope = stream.enter()?;
     let driver = driver()?;
     driver.check(fill(driver), call)?;
-    issued.hold(to.clone());
-    Ok(issued)
+    recording.hold(to.clone());
+    Ok(recording)
 }
 
 /// Fills `height` rows of `width` bytes with `value`, `pitch` bytes apart, from the first byte
@@ -477,7 +474,7 @@ pub fn fill_rows_u8(
     height: usize,
     value: u8,
     stream: &Stream,
-) -> Result<Issued> {
+) -> Result<Event<Recording>> {
     let (address, handle) = (to.address(), stream.handle());
     let rows = Rows {
         pitch,
@@ -505,7 +502,7 @@ pub fn fill_rows_u32(
     height: usize,
     value: u32,
     stream: &Stream,
-) -> Result<Issued> {
+) -> Result<Event<Recording>> {
     let (address, handle) = (to.address(), stream.handle());
     let rows = Rows {
         pitch,
@@ -529,9 +526,9 @@ pub fn fill_rows_u32(
 #[derive(Clone, Debug, Default)]
 pub struct CopyBatch {
     /// `(destination, source)` leases of the copies between device memory.
-    device: Vec<(Lease, Lease)>,
+    device: Vec<(CopyDst, Lease)>,
     /// `(destination, source)` leases of the copies with a page-locked end.
-    host: Vec<(Lease, Lease)>,
+    host: Vec<(CopyDst, Lease)>,
 }
 
 impl CopyBatch {
@@ -540,32 +537,25 @@ impl CopyBatch {
         Self::default()
     }
 
-    /// Adds a copy of the bytes `from` lends into the bytes `to` lends. Empty copies are ignored
-    /// (the batched call rejects zero sizes).
+    /// Adds a copy of the bytes `from` lends into the bytes `to` lends (whether kernel-facing
+    /// [`Lease`] or base-private [`Lease<crate::ReadWrite>`]). Empty copies are ignored (the
+    /// batched call rejects zero sizes).
     ///
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] when the leases differ in length.
-    pub fn push(&mut self, to: Lease, from: Lease) -> Result<()> {
+    pub fn push<A: Access>(&mut self, to: Lease<A>, from: Lease) -> Result<()> {
         require_same_length(to.bytes(), from.bytes())?;
         if to.bytes() == 0 {
             return Ok(());
         }
-        match (to.memory(), from.memory()) {
-            (Memory::Device, Memory::Device) => self.device.push((to, from)),
-            _ => self.host.push((to, from)),
+        let dst_mem = to.raw_memory();
+        let dst = to.into_copy_dst();
+        match (dst_mem, from.memory()) {
+            (Memory::Device, Memory::Device) => self.device.push((dst, from)),
+            _ => self.host.push((dst, from)),
         }
         Ok(())
-    }
-
-    /// Adds a copy from `from` into the base-private writable alias `to`. Empty copies are
-    /// ignored.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidArgument`] when the leases differ in length.
-    pub fn push_write(&mut self, to: WriteLease, from: Lease) -> Result<()> {
-        self.push(to.into_inner(), from)
     }
 
     pub fn len(&self) -> usize {
@@ -574,12 +564,6 @@ impl CopyBatch {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// The `(destination, source)` leases of every copy: those between device memory, then
-    /// those with a page-locked end, each in insertion order.
-    pub fn iter(&self) -> impl Iterator<Item = &(Lease, Lease)> + '_ {
-        self.device.iter().chain(&self.host)
     }
 
     /// Submits every copy on `stream`, behind the work the stream holds; an empty batch submits
@@ -592,19 +576,19 @@ impl CopyBatch {
     ///
     /// [`Error::Capturing`] on a capturing stream, [`Error::InvalidArgument`] on the legacy NULL
     /// stream; the driver's refusal, after which the copies submitted before it stay held.
-    pub fn submit(&self, stream: &Stream) -> Result<Issued> {
-        let mut issued = Issued::new(stream);
+    pub fn submit(&self, stream: &Stream) -> Result<Event<Recording>> {
+        let mut recording = Event::recording(stream);
         if self.is_empty() {
-            return Ok(issued);
+            return Ok(recording);
         }
         require_batch_stream(stream, BATCH_CALL)?;
         let _scope = stream.enter()?;
 
         for (to, from) in &self.host {
-            trace_copy_ends(stream, to, from, true)?;
-            issued.hold(to.clone());
-            issued.hold(from.clone());
-            // SAFETY: both ends are leased, and `issued` holds them from here on.
+            trace_copy_raw(stream, to.address(), to.trace_id(), from, true)?;
+            recording.hold_erased(to.clone().into_held());
+            recording.hold(from.clone());
+            // SAFETY: both ends are leased, and `recording` holds them from here on.
             unsafe { memcpy_async(to.address(), from.address(), to.bytes() as usize, stream) }?;
         }
 
@@ -613,14 +597,14 @@ impl CopyBatch {
             let sources: Vec<u64> = chunk.iter().map(|(_, from)| from.address()).collect();
             let sizes: Vec<usize> = chunk.iter().map(|(to, _)| to.bytes() as usize).collect();
             for (to, from) in chunk {
-                trace_copy_ends(stream, to, from, true)?;
-                issued.hold(to.clone());
-                issued.hold(from.clone());
+                trace_copy_raw(stream, to.address(), to.trace_id(), from, true)?;
+                recording.hold_erased(to.clone().into_held());
+                recording.hold(from.clone());
             }
-            // SAFETY: every end of the chunk is device memory held by `issued`.
+            // SAFETY: every end of the chunk is device memory held by `recording`.
             unsafe { submit_batch(&destinations, &sources, &sizes, stream) }?;
         }
-        Ok(issued)
+        Ok(recording)
     }
 }
 

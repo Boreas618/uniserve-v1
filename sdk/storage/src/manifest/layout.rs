@@ -34,14 +34,14 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use super::region::Span;
+use super::region::IndexRange;
 use super::{Error, Result};
 
 /// Logical indices `span` of one dimension, held from local position
 /// `local` on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Segment {
-    pub span: Span,
+    pub span: IndexRange,
     pub local: u64,
 }
 
@@ -170,7 +170,7 @@ pub enum Piece {
     /// lies at local position `local` (one per dimension).
     Data {
         field: usize,
-        logical: Vec<Span>,
+        logical: Vec<IndexRange>,
         local: Vec<u64>,
     },
     /// Local positions `local..local + counts` of field `field` that hold
@@ -335,7 +335,7 @@ impl Field {
                 .collect();
             let start: Vec<u64> = parts.iter().map(|(range, _)| range.start).collect();
             // Every dimension's part held by a segment: logical data.
-            let held: Option<Vec<Span>> = parts
+            let held: Option<Vec<IndexRange>> = parts
                 .iter()
                 .map(|(range, segment)| {
                     segment.map(|segment| {
@@ -791,11 +791,11 @@ mod tests {
                 units: vec![unit, 0],
                 segments: vec![
                     vec![Segment {
-                        span: Span::range(first, rows),
+                        span: IndexRange::range(first, rows),
                         local: 0,
                     }],
                     vec![Segment {
-                        span: Span::range(0, columns),
+                        span: IndexRange::range(0, columns),
                         local: 0,
                     }],
                 ],
@@ -907,21 +907,21 @@ mod tests {
                 units: vec![1, 1, 0],
                 segments: vec![
                     vec![Segment {
-                        span: Span::range(0, 4),
+                        span: IndexRange::range(0, 4),
                         local: 0,
                     }],
                     vec![
                         Segment {
-                            span: Span::range(1, 2),
+                            span: IndexRange::range(1, 2),
                             local: 0,
                         },
                         Segment {
-                            span: Span::range(4, 2),
+                            span: IndexRange::range(4, 2),
                             local: 2,
                         },
                     ],
                     vec![Segment {
-                        span: Span::range(0, 8),
+                        span: IndexRange::range(0, 8),
                         local: 0,
                     }],
                 ],

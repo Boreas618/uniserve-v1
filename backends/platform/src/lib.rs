@@ -24,7 +24,7 @@
 //! | --- | --- | --- |
 //! | Primary context | [`PrimaryContext`], [`DeviceGuard`] | release / pop on drop; destroyed at the process's end by [`PrimaryContext::reset_all`] |
 //! | Stream | [`Stream`] | `cuStreamDestroy` on drop |
-//! | Event | [`Event`] | `cuEventDestroy` on drop |
+//! | Event | [`CudaEvent`] | `cuEventDestroy` on drop |
 //! | Graph executable | [`GraphExec`] (borrowed) | by its owner |
 //! | Library loaded from a cubin or PTX image | [`Library`], [`Function`] | `cuLibraryUnload` on the last owner's drop |
 //! | Native kernel library | [`NativeLibrary`] | `dlclose` on the last owner's drop |
@@ -39,7 +39,7 @@
 //! Device addresses are plain `u64` values (`CUdeviceptr`, unified with host
 //! pointers). Copies and fills name every range they touch by a [`Lease`]
 //! (`memory::copy`), and what they submit holds the leases until the device
-//! passed it ([`Issued`]). What a graph captures is kept alive by the graph
+//! passed it ([`Event<Recording>`]). What a graph captures is kept alive by the graph
 //! itself: the owner of a range lends it as a [`Lease`], which the tensors and
 //! operands of `ops` carry and a capture keeps until its last replay ended
 //! (`memory::lease`). Releasing storage never synchronizes on the dropping
@@ -78,12 +78,13 @@ pub use kernel::tensormap::{Interleave, L2Promotion, OobFill, Swizzle, TensorMap
 pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping, PinnedBuffer};
 pub use memory::allocator::{Allocator, Buffer};
 pub use memory::copy::{
-    CopyBatch, DEFAULT_SM_COPY_RING_BYTES, Pitched, PitchedBatch, Recording, SmCopier, SmCopyBatch,
-    SmCopyDesc, copy, copy_from_host, copy_to_host, fill_rows_u8, fill_rows_u32, fill_u8, fill_u32,
-    write_copy, write_copy_from_host, write_fill_u8, write_fill_u32,
+    CopyBatch, CopyRecorder, DEFAULT_SM_COPY_RING_BYTES, Pitched, PitchedBatch, SmCopier,
+    SmCopyBatch, SmCopyDesc, copy, copy_from_host, copy_to_host, fill_rows_u8, fill_rows_u32,
+    fill_u8, fill_u32,
 };
 pub use memory::lease::{
-    Behind, Drained, Issued, Keeper, Lease, Lender, Memory, WeakLease, WriteLease,
+    Access, Completed, Drained, Event, EventState, Keeper, Lease, Lender, Memory, Pending,
+    ReadOnly, ReadWrite, Recording, WeakLease,
 };
 pub use memory::pool::{Budget, PoolKind, VirtualPool};
 pub use memory::private;
@@ -94,8 +95,8 @@ pub use memory::vmm::{
 pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory, Traffic, UtilizationSample};
 pub use stream::{
-    CaptureStatus, Device, Done, Event, EventFlags, Observed, Pending, Point, Quiet, Stream,
-    WaitValue, Watch, quiesce,
+    CaptureStatus, CudaEvent, Device, EventFlags, Observed, Point, Quiet, Stream, WaitValue, Watch,
+    quiesce,
 };
 
 /// Lock `mutex`.
@@ -127,7 +128,7 @@ mod tests {
         fn movable<T: Send>() {}
 
         shared::<Stream>();
-        shared::<Event>();
+        shared::<CudaEvent>();
         shared::<GraphExec>();
         shared::<Library>();
         shared::<Function>();
@@ -138,7 +139,8 @@ mod tests {
         shared::<HostRegistration>();
         shared::<DualMapping>();
         shared::<GuardPage>();
-        shared::<WriteLease>();
+        shared::<Lease<ReadOnly>>();
+        shared::<Lease<ReadWrite>>();
         shared::<Nvml>();
         movable::<nccl::Communicator>();
     }

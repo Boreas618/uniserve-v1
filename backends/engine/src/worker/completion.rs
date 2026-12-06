@@ -10,9 +10,14 @@
 //! Nothing here waits by polling: a waiter sleeps on a condition variable, and a [`Waker`] is
 //! called once a status lands.
 
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hlse_core::scheduler::Word;
+use platform::{Completed, Event};
+use service::lock;
+use storage::QueuePair;
 use storage::runtime::{GroupId, Request};
 
 use crate::batch::{BatchOutput, CallStatus};
@@ -346,6 +351,121 @@ impl std::fmt::Debug for Submission {
 impl std::fmt::Debug for SubmissionState {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("SubmissionState")
+    }
+}
+
+/// The ended sequences of one worker group's ranks, and the group's `completed` watermark in the
+/// buffer pool's shared-memory registers.
+///
+/// The engine numbers a group's jobs that read or write its device block tables when it hands them
+/// to the group's ranks, and every rank takes them in that order. A rank has ended number `n` once
+/// every numbered job it was passed up to `n` has ended on its device. The group's `completed`
+/// watermark is the smallest ended sequence over its ranks — backed by the Verus-verified
+/// `hlse_core::scheduler::Word` — and written with release ordering into every shared-memory
+/// register pair watching the group.
+pub struct Watermark {
+    group: GroupId,
+    /// The group's verified [`Word`] paired with the shared-memory registers it writes into,
+    /// serialized under one lock so every value is published monotonically in order.
+    registers: Mutex<(Word, Vec<(QueuePair, usize)>)>,
+    /// How many ranks report here (local workers plus peer links).
+    ranks: usize,
+    /// The memory trace's instance number for this watermark's ranks.
+    traced: u32,
+}
+
+impl Watermark {
+    /// Creates a watermark for `group`, whose `ranks` ranks report here and publish `completed`
+    /// into `registers`. Every rank starts at 0.
+    ///
+    /// # Panics
+    ///
+    /// When `ranks == 0`: a group has at least one rank.
+    pub fn new(group: GroupId, ranks: usize, registers: Vec<(QueuePair, usize)>) -> Arc<Self> {
+        assert!(
+            ranks >= 1,
+            "the watermark of group {} counts no rank",
+            group.0
+        );
+        Arc::new(Self {
+            group,
+            registers: Mutex::new((Word::new(ranks), registers)),
+            ranks,
+            traced: platform::trace::instance(),
+        })
+    }
+
+    /// The worker group.
+    pub(crate) fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// The name of `rank` in the memory trace (`platform::trace::batch`).
+    pub(crate) fn trace_rank(&self, rank: usize) -> platform::trace::Rank {
+        platform::trace::Rank {
+            instance: self.traced,
+            group: u32::from(self.group.0),
+            rank: u32::try_from(rank).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// How many ranks report here.
+    pub(crate) fn ranks(&self) -> usize {
+        self.ranks
+    }
+
+    /// The group's `completed` watermark: the smallest ended sequence over its ranks.
+    pub fn completed(&self) -> u64 {
+        lock(&self.registers).0.word()
+    }
+
+    /// Advances `rank`, a rank of this process, to the sequence carried by an observed
+    /// `Event<Completed, u64>`, and publishes the group's `completed` watermark into every
+    /// register when the floor over all ranks rose.
+    ///
+    /// Only an observed [`Event<Completed, u64>`] may advance a local rank, so no bare number can
+    /// raise `completed` without first awaiting the device work:
+    ///
+    /// ```compile_fail,E0308
+    /// let watermark = engine::worker::Watermark::new(storage::runtime::GroupId(0), 1, Vec::new());
+    /// watermark.advance(0, 1_u64);
+    /// ```
+    pub fn advance(&self, rank: usize, completed: Event<Completed, u64>) {
+        self.raise(rank, completed.into_value());
+    }
+
+    /// Advances `reporting`, ranks of the group in another engine process, to `sequence`, as
+    /// reported over the peer link from that process's observed ends ([`Watermark::advance`]).
+    pub(crate) fn reported(&self, reporting: usize, sequence: u64) {
+        self.raise(reporting, sequence);
+    }
+
+    fn raise(&self, rank: usize, sequence: u64) {
+        let mut registers = lock(&self.registers);
+        let (rose, word) = registers.0.report(rank, sequence);
+        if rose {
+            // The memory trace states the report before the word it may raise is stored.
+            platform::trace::report(self.trace_rank(rank), sequence);
+        }
+
+        let Some(completed) = word else {
+            return;
+        };
+        for (pair, index) in &registers.1 {
+            pair.register(*index).store(completed, Ordering::Release);
+            // A buffer pool asleep with requests waiting for this stamp wakes.
+            pair.notify_registers();
+        }
+    }
+}
+
+impl std::fmt::Debug for Watermark {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Watermark")
+            .field("group", &self.group)
+            .field("completed", &self.completed())
+            .finish_non_exhaustive()
     }
 }
 

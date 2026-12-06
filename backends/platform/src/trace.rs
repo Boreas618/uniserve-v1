@@ -1055,17 +1055,17 @@ fn unmapped(range: Range, dropped: bool) {
     }
 }
 
-/// A lease of a directly addressed range's mapping, given back when dropped: what a holder of
-/// work over the range keeps for as long as that work may run.
-pub struct Lease {
+/// A traced lease handle for a directly addressed range's mapping, returned to the trace/ledger
+/// when dropped: what a holder of work over the range keeps for as long as that work may run.
+pub struct TraceId {
     id: u64,
-    /// The stream the holder's work runs on, for a lease given back only once the device passed
-    /// that work ([`Lease::behind`]).
+    /// The stream the holder's work runs on, for a trace lease returned only once the device
+    /// passed that work ([`TraceId::behind`]).
     behind: Option<crate::Stream>,
 }
 
-impl Lease {
-    /// Takes a lease of `range` (none when neither trace nor ledger is active).
+impl TraceId {
+    /// Takes a trace lease of `range` (no-op id 0 when neither trace nor ledger is active).
     pub fn grant(range: Range) -> Self {
         if !wants("grant") {
             return Self {
@@ -1084,7 +1084,7 @@ impl Lease {
         Self { id, behind: None }
     }
 
-    /// This lease given back, when dropped, only once the device passed everything issued on
+    /// Returns this trace lease, when dropped, only once the device passed everything issued on
     /// `stream` by then: a point recorded there at the drop is observed on the reclaimer before
     /// the return is stated, as a captured graph's recording returns the leases of the memory it
     /// addresses only after its last replay.
@@ -1102,7 +1102,7 @@ impl Lease {
     }
 }
 
-impl Drop for Lease {
+impl Drop for TraceId {
     fn drop(&mut self) {
         if self.id == 0 {
             return;
@@ -1120,7 +1120,7 @@ impl Drop for Lease {
         let Some(stream) = self.behind.take() else {
             return give_back();
         };
-        let point = crate::Event::new(crate::EventFlags::default());
+        let point = crate::CudaEvent::new(crate::EventFlags::default());
         if point.record(&stream).is_err() {
             // A stream that takes no record never passes the holder's work: the lease stays out.
             return;

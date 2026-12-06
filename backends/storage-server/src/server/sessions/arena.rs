@@ -559,7 +559,7 @@ impl Located<'_> {
 mod tests {
     use storage::manifest::Segment;
     use storage::manifest::pages::EntryField;
-    use storage::manifest::region::Span as Indices;
+    use storage::manifest::region::IndexRange as Indices;
     use storage::protocol::{
         ArenaPage, Link, LinkBandwidth, LinkEnd, ReadBandwidth, ScalePlane, UnitLayout, UnitRun,
     };

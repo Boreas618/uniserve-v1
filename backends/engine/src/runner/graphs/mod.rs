@@ -116,7 +116,7 @@ use ops::Generation;
 use ops::allocator::ALIGNMENT;
 use ops::breaks::BREAK;
 use ops::{Context, ContextGuard};
-use platform::{Event, EventFlags, Issued, Lease, Stream};
+use platform::{Completed, CudaEvent, Event, EventFlags, Lease, Pending, Recording, Stream};
 use tensor::{DType, Device, Shape, Tensor};
 
 use self::capture::{Executable, kernels_of};
@@ -401,8 +401,8 @@ impl Graphs {
     /// The arena's held extent reaches past its storage ([`Extent::lease`]).
     ///
     /// [`Extent::lease`]: crate::memory::pool::Extent::lease
-    fn launch_leases(&self, cuda: &Cuda) -> Result<Issued> {
-        let mut issued = Issued::new(&cuda.stream);
+    fn launch_leases(&self, cuda: &Cuda) -> Result<Event<Recording>> {
+        let mut issued = Event::recording(&cuda.stream);
         issued.hold(cuda.region.clone());
         if let Some(extent) = self.arena.borrow().as_ref() {
             issued.hold(extent.lease()?);
@@ -994,12 +994,12 @@ impl Graphs {
     /// # Errors
     ///
     /// The driver's refusal to record the point.
-    pub fn behind(&self) -> Result<platform::Pending<()>> {
+    pub fn behind(&self) -> Result<Event<Pending>> {
         let points = match &self.device {
             Some(cuda) => vec![platform::Point::record(&cuda.stream)?],
             None => Vec::new(),
         };
-        Ok(platform::Pending::new((), Vec::new(), points))
+        Ok(Event::pending((), Vec::new(), points))
     }
 
     /// The observed end of everything issued on these graphs' stream so far ([`Graphs::behind`]).
@@ -1007,7 +1007,7 @@ impl Graphs {
     /// # Errors
     ///
     /// The driver's refusal to record the point, or a device fault reported for the work.
-    pub fn observe(&self) -> Result<platform::Done<()>> {
+    pub fn observe(&self) -> Result<Event<Completed>> {
         Ok(self.behind()?.wait()?)
     }
 
@@ -1485,16 +1485,17 @@ impl Graphs {
     fn build_cuda(launching: Context, stream: Stream, replays_on: Stream, region: Lease) -> Cuda {
         // The graphs' recordings give back their leases only after their last replay (`ops`),
         // so the trace's lease of the region returns behind the graphs' stream.
-        let lease =
-            platform::trace::Lease::grant(platform::trace::Range::Address(region.ptr().address()))
-                .behind(stream.clone());
+        let lease = platform::trace::TraceId::grant(platform::trace::Range::Address(
+            region.ptr().address(),
+        ))
+        .behind(stream.clone());
         Cuda {
             launching,
             stream,
             replays_on,
             lease,
             region,
-            done: Event::new(EventFlags::default()),
+            done: CudaEvent::new(EventFlags::default()),
             planning: RefCell::new(None),
             load_plan: RefCell::new(None),
             load: RefCell::new(None),

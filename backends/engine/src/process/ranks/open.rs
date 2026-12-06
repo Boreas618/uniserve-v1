@@ -26,7 +26,7 @@ use crate::runner::graphs::{Graphs, LaunchBarrier};
 use crate::runner::media::{Captures, MediaRunner};
 use crate::runner::step::StepRunner;
 use crate::runner::{Runner, RunnerId};
-use crate::worker::{Sequences, Worker};
+use crate::worker::{Watermark, Worker};
 
 /// Opens every rank of `ranks` over the session `layout` opened and `opened` responded, whose
 /// response states each region's segment table (`Opened::segments`), each rank on a thread of its
@@ -872,13 +872,13 @@ pub(crate) fn spawn(
         placed.push((id, place));
     }
 
-    // One sequences per group: this process's ranks of it and the peer links that hold others,
+    // One watermark per group: this process's ranks of it and the peer links that hold others,
     // writing the group's word in the registers of the scheduler that lists it. A group whose
     // ranks all lie on peers, such as a replica on another host, is routed over its links alone.
     let held_by_peers = remotes.iter().flat_map(|(held, _)| held.iter());
-    let mut sequences: Vec<Arc<Sequences>> = Vec::new();
+    let mut watermarks: Vec<Arc<Watermark>> = Vec::new();
     for id in placed.iter().map(|(id, _)| id).chain(held_by_peers) {
-        if sequences.iter().any(|group| group.group() == *id) {
+        if watermarks.iter().any(|group| group.group() == *id) {
             continue;
         }
         let local = placed.iter().filter(|(group, _)| group == id).count();
@@ -888,7 +888,7 @@ pub(crate) fn spawn(
         } else {
             Vec::new()
         };
-        sequences.push(Sequences::new(*id, local + links, registers));
+        watermarks.push(Watermark::new(*id, local + links, registers));
     }
 
     // One launch barrier per local group with multiple ranks so TP workers enter `cuGraphLaunch`
@@ -933,16 +933,16 @@ pub(crate) fn spawn(
             let tables = BlockTables::new(*id, &mapped, &shapes).with_parts(&parts);
             (tables, runners)
         };
-        let group_sequences = sequences
+        let group_watermark = watermarks
             .iter()
             .find(|group| group.group() == *id)
-            .context("every placed group has sequences")?;
+            .context("every placed group has a watermark")?;
         let worker = Worker::spawn(
             device,
             runners,
             Arc::clone(&rank.kernels),
             tables,
-            Arc::clone(group_sequences),
+            Arc::clone(group_watermark),
             *place,
         )?;
         workers.push(Arc::new(worker));
@@ -959,7 +959,7 @@ pub(crate) fn spawn(
             .map_err(|_| anyhow::anyhow!("the expert union's workers were set already"))?;
     }
 
-    let route = Route::new(sequences, workers.clone(), remotes)?;
+    let route = Route::new(watermarks, workers.clone(), remotes)?;
     Ok((Arc::new(route), workers))
 }
 

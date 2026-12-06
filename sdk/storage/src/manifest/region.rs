@@ -1,7 +1,7 @@
 //! Index regions of logical tensors: arithmetic progressions of one
 //! dimension's indices and their intersections.
 //!
-//! A region is a box of [`Span`]s, one per dimension. Every distribution the
+//! A region is a box of [`IndexRange`]s, one per dimension. Every distribution the
 //! model library describes holds a union of such boxes: an even split is a
 //! contiguous span, a position-mod-N share a span of step N, a compressed
 //! index's share a span whose step follows from its stride and N
@@ -12,13 +12,13 @@ use serde::{Deserialize, Serialize};
 
 /// The indices `start + step * k` for `k` in `0..count` of one dimension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Span {
+pub struct IndexRange {
     pub start: u64,
     pub count: u64,
     pub step: u64,
 }
 
-impl Span {
+impl IndexRange {
     /// The contiguous indices `start..start + count`.
     pub fn range(start: u64, count: u64) -> Self {
         Self {
@@ -173,7 +173,7 @@ fn inverse(a: i128, m: i128) -> Option<i128> {
 /// a step every span's step divides, membership depends on the bounds
 /// alone, so the residues of that step cut at every span's bounds divide
 /// it so.
-pub fn atoms(target: &Span, spans: &[Span]) -> Vec<Span> {
+pub fn atoms(target: &IndexRange, spans: &[IndexRange]) -> Vec<IndexRange> {
     if target.is_empty() {
         return Vec::new();
     }
@@ -186,7 +186,7 @@ pub fn atoms(target: &Span, spans: &[Span]) -> Vec<Span> {
     {
         return vec![*target];
     }
-    let relevant: Vec<Span> = spans
+    let relevant: Vec<IndexRange> = spans
         .iter()
         .filter(|span| span.intersect(target).is_some())
         .copied()
@@ -199,7 +199,7 @@ pub fn atoms(target: &Span, spans: &[Span]) -> Vec<Span> {
     let classes = (period / target.step).max(1);
     let mut atoms = Vec::new();
     for residue in 0..classes.min(target.count) {
-        let class = Span {
+        let class = IndexRange {
             start: target.index(residue),
             count: (target.count - residue).div_ceil(classes),
             step: period,
@@ -224,7 +224,7 @@ pub fn atoms(target: &Span, spans: &[Span]) -> Vec<Span> {
 }
 
 /// The number of elements of a box.
-pub fn volume(spans: &[Span]) -> u64 {
+pub fn volume(spans: &[IndexRange]) -> u64 {
     spans.iter().map(|span| span.count).product()
 }
 
@@ -232,26 +232,26 @@ pub fn volume(spans: &[Span]) -> u64 {
 mod tests {
     use super::*;
 
-    fn indices(span: &Span) -> Vec<u64> {
+    fn indices(span: &IndexRange) -> Vec<u64> {
         (0..span.count).map(|k| span.index(k)).collect()
     }
 
     #[test]
     fn intersections_hold_exactly_the_common_indices() {
         let spans = [
-            Span::range(0, 100),
-            Span::range(37, 20),
-            Span {
+            IndexRange::range(0, 100),
+            IndexRange::range(37, 20),
+            IndexRange {
                 start: 3,
                 count: 30,
                 step: 4,
             },
-            Span {
+            IndexRange {
                 start: 1,
                 count: 25,
                 step: 6,
             },
-            Span {
+            IndexRange {
                 start: 10,
                 count: 0,
                 step: 1,
@@ -274,10 +274,10 @@ mod tests {
 
     #[test]
     fn atoms_partition_the_target_by_membership() {
-        let target = Span::range(0, 64);
+        let target = IndexRange::range(0, 64);
         let spans = [
-            Span::range(10, 20),
-            Span {
+            IndexRange::range(10, 20),
+            IndexRange {
                 start: 1,
                 count: 16,
                 step: 4,

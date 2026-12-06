@@ -902,19 +902,23 @@ pub(crate) mod tests {
         use super::super::*;
         use crate::memory::copy::memset_d32;
         use crate::{
-            Capture, CaptureMode, DeviceAllocation, DeviceId, Event, EventFlags, GraphExec,
+            Capture, CaptureMode, CudaEvent, DeviceAllocation, DeviceId, EventFlags, GraphExec,
         };
 
         const FILL_BYTES: usize = 1 << 30;
 
         /// Queue `count` fills of `storage` on `stream` between two timing
         /// events, and return the events.
-        fn fills(storage: &DeviceAllocation, stream: &Stream, count: usize) -> Result<[Event; 2]> {
+        fn fills(
+            storage: &DeviceAllocation,
+            stream: &Stream,
+            count: usize,
+        ) -> Result<[CudaEvent; 2]> {
             let flags = EventFlags {
                 timing: true,
                 ..EventFlags::default()
             };
-            let events = [Event::new(flags), Event::new(flags)];
+            let events = [CudaEvent::new(flags), CudaEvent::new(flags)];
             events[0].record(stream)?;
             fill(storage, stream, count)?;
             events[1].record(stream)?;
@@ -930,7 +934,7 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn elapsed_us([begin, end]: &[Event; 2]) -> Result<u64> {
+        fn elapsed_us([begin, end]: &[CudaEvent; 2]) -> Result<u64> {
             Ok((f64::from(begin.elapsed_ms(end)?) * 1000.0) as u64)
         }
 
@@ -1004,7 +1008,7 @@ pub(crate) mod tests {
                 timing: true,
                 ..EventFlags::default()
             };
-            let launched = [Event::new(flags), Event::new(flags)];
+            let launched = [CudaEvent::new(flags), CudaEvent::new(flags)];
             launched[0].record(&stream)?;
             graph.launch(&stream)?;
             launched[1].record(&stream)?;

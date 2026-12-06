@@ -911,7 +911,7 @@ impl WeightStore {
                 // The source is the serving weight's read-only mapping and the destination the
                 // writable mapping this publication created; the copies hold both until the
                 // device passed them.
-                let mut copied = platform::Issued::new(stream);
+                let mut copied = platform::Event::recording(stream);
                 for (to, from) in slots.iter().enumerate() {
                     let to = target.slice(to as u64 * slot, slot)?;
                     let from = base.slice(*from as u64 * slot, slot)?;

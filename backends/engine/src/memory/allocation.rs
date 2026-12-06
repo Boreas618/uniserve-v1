@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use platform::private::{self, PrivateAllocation};
 use platform::{
     DeviceAllocation, DeviceId, DeviceRange, DualMapping, HostRegistration, Lease, PeerMapping,
-    Protection, Quiet, SegmentKind, SegmentedMapping, WriteLease,
+    Protection, Quiet, ReadWrite, SegmentKind, SegmentedMapping,
 };
 use tensor::{DType, Shape, Tensor};
 
@@ -57,8 +57,8 @@ enum Kind {
         mapping: Mutex<SegmentedMapping>,
     },
     /// Same-process single-handle VMM dual mapping with inline `Guard` holes and base-private
-    /// `WriteLease` alias for hardware read-only `ImmutableArena` segments (`"always"` mode) and
-    /// in-place `ReadWrite` <-> `ReadOnly` segment protection (`"trial"` mode).
+    /// `Lease<ReadWrite>` alias for hardware read-only `ImmutableArena` segments (`"always"` mode)
+    /// and in-place `ReadWrite` <-> `ReadOnly` segment protection (`"trial"` mode).
     DualSegmented {
         device: DeviceId,
         /// The reserved kernel-facing range (including guard holes), as the mapping stated it at
@@ -472,13 +472,13 @@ impl Storage {
         }
     }
 
-    /// Base-private [`WriteLease`] corresponding to kernel-range span
+    /// Base-private `Lease<ReadWrite>` corresponding to kernel-range span
     /// `[kernel_offset, kernel_offset + bytes)` inside mapped contiguous `DualReadOnly` segments.
     pub(crate) fn write_lease_at(
         self: &Arc<Self>,
         kernel_offset: u64,
         bytes: u64,
-    ) -> Result<WriteLease> {
+    ) -> Result<Lease<ReadWrite>> {
         match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
                 // SAFETY: `Arc<Self>` keeps `DualMapping` and both of its VA reservations alive

@@ -520,7 +520,7 @@ fn a_pool_keeps_addresses_and_contents_across_a_suspension() {
     let mut kept = Kept::default();
     // SAFETY: the range lies inside the block.
     let second_lease = unsafe { at(&second, 0, 256) };
-    platform::Recording::new(&stream, &mut kept)
+    platform::CopyRecorder::new(&stream, &mut kept)
         .unwrap()
         .fill_u8(&second_lease, 9)
         .unwrap();

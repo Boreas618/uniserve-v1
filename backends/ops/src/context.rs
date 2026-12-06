@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use platform::nccl::SymmetricHeap;
 use platform::{
-    Capture, CaptureMode, CaptureStatus, Function, Graph, GraphExec, GraphNodeKind, Issued, Lease,
-    Point, Retarget, Stream,
+    Capture, CaptureMode, CaptureStatus, Event, Function, Graph, GraphExec, GraphNodeKind, Lease,
+    Point, Recording as EventRecording, Retarget, Stream,
 };
 use tensor::Tensor;
 use tensor::backend::Recording;
@@ -120,7 +120,7 @@ pub(crate) struct State {
     pub(crate) input_memory: Option<(u64, u64, Option<Lease>)>,
     /// The leases of the copies this forward issued eagerly from the input buffer, returned
     /// behind a point at the next reset ([`Context::reset`]).
-    pub(crate) input_issued: Option<Issued>,
+    pub(crate) input_issued: Option<Event<EventRecording>>,
     /// The first byte of the input buffer no host-to-device copy of this forward has taken.
     pub(crate) input_cursor: u64,
     /// The furthest `input_cursor` any forward reached.
@@ -1377,7 +1377,7 @@ unsafe fn write_input(at: u64, bytes: &[u8]) {
 }
 
 /// Adds the leases of an eager input copy to those the forward returns at its end.
-fn keep_issued(state: &mut State, issued: Issued) -> Result<()> {
+fn keep_issued(state: &mut State, issued: Event<EventRecording>) -> Result<()> {
     match &mut state.input_issued {
         Some(kept) => Ok(kept.join(issued)?),
         None => {

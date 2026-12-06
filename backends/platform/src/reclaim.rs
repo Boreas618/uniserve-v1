@@ -17,8 +17,8 @@
 //! holds a lease, a share of that owner, until the use was observed ended, so
 //! no use is left when the release is queued. A parked release ([`park`]) is
 //! ordered: the reclaimer observes the points recorded behind the work before it
-//! drops what the work held, which is how unfinished [`crate::Pending`] work
-//! returns its leases. What work whose end can never be observed held is
+//! drops what the work held, which is how unfinished [`crate::Event`] work in
+//! [`crate::Pending`] state returns its leases. What work whose end can never be observed held is
 //! quarantined for the process's life ([`quarantine`]), never released.
 //!
 //! [`flush`] waits for every release queued so far and reports failures; the

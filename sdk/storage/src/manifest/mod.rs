@@ -79,7 +79,7 @@ use serde::{Deserialize, Serialize};
 
 pub use gap::{GapReport, GapRow, MigrationTiming};
 pub use layout::{Canonical, Encoding, Field, Logical, Piece, Segment, StorageLayout};
-pub use region::Span;
+pub use region::IndexRange;
 pub use rounds::schedule_spans;
 pub use tasks::{BoundManifest, Spans};
 
@@ -538,7 +538,7 @@ pub struct Missing {
     pub rank: u32,
     pub storage: u32,
     pub tensor: String,
-    pub logical: Vec<Span>,
+    pub logical: Vec<IndexRange>,
     pub reason: Reason,
 }
 

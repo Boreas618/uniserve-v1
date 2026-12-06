@@ -408,7 +408,7 @@ impl HostLayers {
 
         let stream = platform::Stream::new(device)?;
         // Each slot's range is mapped above and written by nothing else yet.
-        let mut zeroed = platform::Issued::new(&stream);
+        let mut zeroed = platform::Event::recording(&stream);
         for slot in 0..ops::offload::SLOTS {
             let range = slots.lease().slice((slot * extent) as u64, extent as u64)?;
             zeroed.join(platform::fill_u8(&range, 0, &stream)?)?;

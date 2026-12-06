@@ -62,6 +62,42 @@ pub enum Region {
     },
 }
 
+/// A contiguous byte range `[offset, offset + bytes)` within a storage region or buffer.
+///
+/// Unified byte-interval value type shared across transfer spans, exposures, and RDMA regions.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub struct ByteSpan {
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+impl ByteSpan {
+    /// Constructs a contiguous byte range `[offset, offset + bytes)`.
+    pub const fn new(offset: u64, bytes: u64) -> Self {
+        Self { offset, bytes }
+    }
+
+    /// Whether the range contains zero bytes.
+    pub const fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+
+    /// Exclusive end byte offset (`offset + bytes`), returning `None` on overflow.
+    pub const fn checked_end(&self) -> Option<u64> {
+        self.offset.checked_add(self.bytes)
+    }
+
+    /// Whether `other` lies completely inside `self`.
+    pub const fn contains(&self, other: Self) -> bool {
+        match (self.checked_end(), other.checked_end()) {
+            (Some(end), Some(other_end)) => other.offset >= self.offset && other_end <= end,
+            _ => false,
+        }
+    }
+}
+
 /// One copy of a transfer: `rows` rows of `bytes` bytes, row `r` from
 /// `source_offset + r * source_pitch` of `source` to `destination_offset +
 /// r * destination_pitch` of `destination`. One row copies `bytes` bytes
@@ -142,6 +178,32 @@ impl Span {
     /// The bytes the span copies: its rows' bytes.
     pub fn copied(&self) -> u64 {
         self.bytes.saturating_mul(self.rows)
+    }
+
+    /// Contiguous bounding byte span touched on the source region (`None` on overflow).
+    pub fn source_span(&self) -> Option<ByteSpan> {
+        let len = if self.rows == 0 {
+            0
+        } else {
+            self.rows
+                .checked_sub(1)?
+                .checked_mul(self.source_pitch)?
+                .checked_add(self.bytes)?
+        };
+        Some(ByteSpan::new(self.source_offset, len))
+    }
+
+    /// Contiguous bounding byte span touched on the destination region (`None` on overflow).
+    pub fn destination_span(&self) -> Option<ByteSpan> {
+        let len = if self.rows == 0 {
+            0
+        } else {
+            self.rows
+                .checked_sub(1)?
+                .checked_mul(self.destination_pitch)?
+                .checked_add(self.bytes)?
+        };
+        Some(ByteSpan::new(self.destination_offset, len))
     }
 }
 
@@ -578,6 +640,13 @@ pub struct Extent {
     pub bytes: u64,
 }
 
+impl Extent {
+    /// The contiguous byte span `[offset, offset + bytes)` within `region`.
+    pub const fn byte_span(&self) -> ByteSpan {
+        ByteSpan::new(self.offset, self.bytes)
+    }
+}
+
 /// A byte range the server has its Transfer Server register for one exposure
 /// ([`Event::Register`](crate::protocol::Event::Register)): `bytes` from byte `offset` of
 /// `allocation`, an allocation given before.
@@ -586,6 +655,13 @@ pub struct Exposed {
     pub allocation: Allocation,
     pub offset: u64,
     pub bytes: u64,
+}
+
+impl Exposed {
+    /// The contiguous byte span `[offset, offset + bytes)` within `allocation`.
+    pub const fn byte_span(&self) -> ByteSpan {
+        ByteSpan::new(self.offset, self.bytes)
+    }
 }
 
 /// A device allocation's fabric handle, as an exposure names it: the

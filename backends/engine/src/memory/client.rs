@@ -1165,7 +1165,7 @@ impl StorageClient {
     /// Where the `completed` word of `group` lies: the engine's mapping of the queue pair of the
     /// scheduler that lists the group, mapped again from `pairs` (the queue pairs [`Self::open`]
     /// returned, in their order), and the word's index among its registers. What the group's
-    /// workers write their ended sequence into (`crate::worker::sequences::Sequences::new`); the
+    /// workers write their ended sequence into (`crate::worker::Watermark::new`); the
     /// mapping is theirs for as long as they may write it.
     ///
     /// # Errors
