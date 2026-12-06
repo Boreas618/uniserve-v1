@@ -36,6 +36,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::Endpoint;
+use crate::checkpoint::{Checkpointable, FdTable};
 use crate::frame::{self, Segment};
 
 /// How a TCP connection notices a peer whose host stopped responding.
@@ -116,16 +117,27 @@ impl From<TcpStream> for Socket {
     }
 }
 
-/// A connection's socket as it crosses to another process, as a daemon's or a Storage Server's
-/// restart in place hands its connections to its successor: the socket, whether it is a Unix
-/// socket, and the bytes received and not yet taken as frames.
-pub struct SocketHandoff {
-    /// The socket.
-    pub descriptor: OwnedFd,
-    /// Whether the socket is a Unix socket rather than TCP.
+/// Serializable snapshot of a [`Connection`] crossing a process checkpoint/restore boundary:
+/// its [`FdTable`] slot index, socket transport family, and bytes already read from the kernel
+/// socket but not yet parsed into frames.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ConnectionSnapshot {
+    /// Slot index of the socket descriptor inside [`FdTable`].
+    pub fd: usize,
+    /// Whether the socket is a Unix domain socket rather than TCP.
     pub unix: bool,
-    /// The bytes received and not yet taken as frames.
+    /// Bytes received and not yet taken as frames.
+    #[serde(with = "serde_bytes")]
     pub received: Vec<u8>,
+}
+
+/// Serializable snapshot of a [`Listener`] crossing a process checkpoint/restore boundary.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ListenerSnapshot {
+    /// Slot index of the listening socket descriptor inside [`FdTable`].
+    pub fd: usize,
+    /// Endpoint peers connect to.
+    pub endpoint: Endpoint,
 }
 
 /// One end of a connection.
@@ -195,51 +207,10 @@ impl Connection {
         })
     }
 
-    /// Goes on with a connection another process passed on ([`Connection::hand_over`]).
-    ///
-    /// # Errors
-    ///
-    /// As [`Connection::new`].
-    pub fn resume(handoff: SocketHandoff) -> io::Result<Self> {
-        let socket = if handoff.unix {
-            Socket::Unix(UnixStream::from(handoff.descriptor))
-        } else {
-            Socket::Tcp(TcpStream::from(handoff.descriptor))
-        };
-        let mut connection = Self::new(socket)?;
-        connection.inbox = handoff.received;
-        Ok(connection)
-    }
-
-    /// Whether [`Connection::hand_over`] passes the connection on now: no frame waits to be
-    /// written and no received descriptor waits to be taken.
-    pub fn passes_on(&self) -> bool {
+    /// Whether [`Checkpointable::checkpoint`] can capture this connection now: no frame waits to
+    /// be written and no received descriptor waits to be taken.
+    pub fn can_checkpoint(&self) -> bool {
         self.outbox.is_empty() && self.descriptors.is_empty()
-    }
-
-    /// The connection's socket and the bytes it received and did not take, for another process to
-    /// go on with ([`Connection::resume`]).
-    ///
-    /// # Errors
-    ///
-    /// Fails with `WouldBlock` when frames wait to be written or received descriptors wait to be
-    /// taken: neither crosses to the other process, so the connection is not passed on.
-    pub fn hand_over(self) -> io::Result<SocketHandoff> {
-        if !self.passes_on() {
-            return Err(io::Error::new(
-                ErrorKind::WouldBlock,
-                "a connection with frames to write or descriptors to take cannot be passed on",
-            ));
-        }
-        let (descriptor, unix) = match self.socket {
-            Socket::Unix(stream) => (OwnedFd::from(stream), true),
-            Socket::Tcp(stream) => (OwnedFd::from(stream), false),
-        };
-        Ok(SocketHandoff {
-            descriptor,
-            unix,
-            received: self.inbox,
-        })
     }
 
     /// A second end of this connection's socket, for a thread that only sends: this one stays the
@@ -376,7 +347,7 @@ impl Connection {
 
     /// Takes every whole frame that arrived and that `pick` selects, decoded as `M`, in arrival
     /// order, and leaves every frame it does not select received in its place, for
-    /// [`Connection::try_recv`] or for the connection's handoff ([`Connection::hand_over`]).
+    /// [`Connection::try_recv`] or for [`Checkpointable::checkpoint`].
     /// Reads what the socket holds and writes what is queued first. The scan stops at the first
     /// frame that carries descriptors, which stays unread with every frame after it: received
     /// descriptors belong to frames in arrival order.
@@ -733,8 +704,8 @@ impl Connection {
         self.failure = Some((kind, message.clone()));
         // Nothing is written on a failed connection again (every send and flush reports the
         // failure first), so the frames it could not write are dropped with their descriptors: the
-        // connection then passes on ([`Connection::hand_over`]) for the process that goes on with
-        // it to find the failure.
+        // connection can then be checkpointed ([`Checkpointable::checkpoint`]) for the successor
+        // to observe the failure.
         self.outbox.clear();
         io::Error::new(kind, message)
     }
@@ -752,6 +723,43 @@ impl Connection {
                 format!("{message}, with an incomplete frame unread"),
             )),
         }
+    }
+}
+
+impl Checkpointable for Connection {
+    type Snapshot = ConnectionSnapshot;
+    type Context = ();
+    type Error = io::Error;
+
+    fn checkpoint(self, fds: &mut FdTable) -> io::Result<ConnectionSnapshot> {
+        if !self.can_checkpoint() {
+            return Err(io::Error::new(
+                ErrorKind::WouldBlock,
+                "a connection with frames to write or descriptors to take cannot be checkpointed",
+            ));
+        }
+        let (descriptor, unix) = match self.socket {
+            Socket::Unix(stream) => (OwnedFd::from(stream), true),
+            Socket::Tcp(stream) => (OwnedFd::from(stream), false),
+        };
+        let fd = fds.push(descriptor);
+        Ok(ConnectionSnapshot {
+            fd,
+            unix,
+            received: self.inbox,
+        })
+    }
+
+    fn restore(snap: ConnectionSnapshot, fds: &mut FdTable, _ctx: &()) -> io::Result<Self> {
+        let descriptor = fds.take(snap.fd)?;
+        let socket = if snap.unix {
+            Socket::Unix(UnixStream::from(descriptor))
+        } else {
+            Socket::Tcp(TcpStream::from(descriptor))
+        };
+        let mut connection = Self::new(socket)?;
+        connection.inbox = snap.received;
+        Ok(connection)
     }
 }
 
@@ -827,29 +835,12 @@ impl Listener {
         Self::listening(Listening::Tcp(listener))
     }
 
-    /// Goes on with a listening socket another process passed on ([`Listener::hand_over`]),
-    /// bound at `endpoint`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the socket cannot be made non-blocking.
-    pub fn resume(descriptor: OwnedFd, endpoint: &Endpoint) -> io::Result<Self> {
-        let socket = match endpoint {
-            Endpoint::Unix(path) => {
-                Listening::Unix(UnixListener::from(descriptor), UnixPath(Some(path.clone())))
-            }
-            Endpoint::Tcp { .. } => Listening::Tcp(TcpListener::from(descriptor)),
-        };
-        Self::listening(socket)
-    }
-
     /// The endpoint the listener is bound at, with the port it picked.
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
 
-    /// A duplicate of the listening socket, which the next image of an exec goes on with
-    /// ([`Listener::resume`]) while this one listens until the exec.
+    /// A duplicate of the listening socket, which the next image restores while this one listens.
     ///
     /// # Errors
     ///
@@ -858,18 +849,6 @@ impl Listener {
         match &self.socket {
             Listening::Unix(listener, _) => listener.as_fd().try_clone_to_owned(),
             Listening::Tcp(listener) => listener.as_fd().try_clone_to_owned(),
-        }
-    }
-
-    /// The listening socket and its endpoint, for another process to go on with
-    /// ([`Listener::resume`]); the socket's path stays.
-    pub fn hand_over(self) -> (OwnedFd, Endpoint) {
-        match self.socket {
-            Listening::Unix(listener, mut path) => {
-                path.0 = None;
-                (OwnedFd::from(listener), self.endpoint)
-            }
-            Listening::Tcp(listener) => (OwnedFd::from(listener), self.endpoint),
         }
     }
 
@@ -922,6 +901,38 @@ impl Listener {
             }
         };
         Ok(Self { socket, endpoint })
+    }
+}
+
+impl Checkpointable for Listener {
+    type Snapshot = ListenerSnapshot;
+    type Context = ();
+    type Error = io::Error;
+
+    fn checkpoint(self, fds: &mut FdTable) -> io::Result<ListenerSnapshot> {
+        let descriptor = match self.socket {
+            Listening::Unix(listener, mut path) => {
+                path.0 = None;
+                OwnedFd::from(listener)
+            }
+            Listening::Tcp(listener) => OwnedFd::from(listener),
+        };
+        let fd = fds.push(descriptor);
+        Ok(ListenerSnapshot {
+            fd,
+            endpoint: self.endpoint,
+        })
+    }
+
+    fn restore(snap: ListenerSnapshot, fds: &mut FdTable, _ctx: &()) -> io::Result<Self> {
+        let descriptor = fds.take(snap.fd)?;
+        let socket = match &snap.endpoint {
+            Endpoint::Unix(path) => {
+                Listening::Unix(UnixListener::from(descriptor), UnixPath(Some(path.clone())))
+            }
+            Endpoint::Tcp { .. } => Listening::Tcp(TcpListener::from(descriptor)),
+        };
+        Self::listening(socket)
     }
 }
 

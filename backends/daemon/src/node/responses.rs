@@ -3,8 +3,8 @@
 //! observation store's events, and an operation on the job records.
 //!
 //! Every response is registered in [`ActiveStreams`] while it runs, so that a daemon exec's pause
-//! reaches it: it hands itself over at its next clean event boundary ([`StreamHandoff`]), and the
-//! next image (or this one, when the exec does not happen) resumes it.
+//! reaches it: it checkpoints itself at its next clean event boundary ([`StreamSnapshot`]), and
+//! the next image (or this one, when the exec does not happen) resumes it.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -12,23 +12,23 @@ use std::time::Duration;
 
 use tracing::warn;
 
-use super::choices::{ChoiceHandoff, Choices};
-use super::handoff::{StreamHandoff, StreamPauser};
+use super::checkpoint::{StreamPauser, StreamSnapshot};
+use super::choices::{ChoiceSnapshot, Choices};
 use crate::clock;
 use crate::connections::ConnectionManager;
 use crate::leader::Leader;
 use crate::observation::record::{self, Recorder};
 
-type PauseTx = tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<Option<StreamHandoff>>>;
+type PauseTx = tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<Option<StreamSnapshot>>>;
 pub(super) type PauseRx =
-    tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<Option<StreamHandoff>>>;
+    tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<Option<StreamSnapshot>>>;
 
-/// How long an exec waits for each compute response to reach a clean event boundary and hand
-/// itself over; one that does not by then is stopped and ended with an error response.
+/// How long an exec waits for each compute response to reach a clean event boundary and checkpoint
+/// itself; one that does not by then is stopped and ended with an error response.
 const PAUSE_GRACE: Duration = Duration::from_secs(2);
 
-/// Resumes in this image a response an exec that did not happen had handed over.
-pub(crate) type Resume = Arc<dyn Fn(&Arc<ActiveStreams>, StreamHandoff) + Send + Sync>;
+/// Resumes in this image a response an exec that did not happen had checkpointed.
+pub(crate) type Resume = Arc<dyn Fn(&Arc<ActiveStreams>, StreamSnapshot) + Send + Sync>;
 
 /// One in-flight compute response: its connection, whether it streams (its head left with its
 /// request's commit), where an exec's pause reaches it, and its task.
@@ -63,25 +63,25 @@ pub(crate) struct ActiveStreams {
 /// registry takes responses again, and every response handed over goes on in this image.
 pub(crate) struct ActiveStreamsPauseGuard {
     streams: Arc<ActiveStreams>,
-    handed: Vec<StreamHandoff>,
+    snapshots: Vec<StreamSnapshot>,
 }
 
 impl Drop for ActiveStreamsPauseGuard {
     fn drop(&mut self) {
         service::lock(&self.streams.state).paused = false;
         let resume = service::lock(&self.streams.resume).clone();
-        let handed = std::mem::take(&mut self.handed);
+        let snapshots = std::mem::take(&mut self.snapshots);
         match resume {
             Some(resume) => {
-                for stream in handed {
+                for stream in snapshots {
                     resume(&self.streams, stream);
                 }
             }
             None => {
-                if !handed.is_empty() {
+                if !snapshots.is_empty() {
                     warn!(
-                        responses = handed.len(),
-                        "responses handed over to an exec that did not happen have no deployment to go on in"
+                        responses = snapshots.len(),
+                        "responses checkpointed for an exec that did not happen have no deployment to go on in"
                     );
                 }
             }
@@ -148,16 +148,16 @@ impl ActiveStreams {
     }
 
     /// Signals every active compute task to pause at its next clean event boundary, detach its
-    /// engine streams without cancelling them, and return its serializable [`StreamHandoff`].
+    /// engine streams without cancelling them, and return its serializable [`StreamSnapshot`].
     ///
-    /// Every response whose request bytes were committed is accounted for: it is handed over,
+    /// Every response whose request bytes were committed is accounted for: it is checkpointed,
     /// or it ended its own response, or, when it does not reach a boundary within
     /// [`PAUSE_GRACE`], it is stopped before it writes again and ended here with an error
     /// response (or, when its head already left, with the connection's close).
     pub(crate) async fn pause_all(
         self: &Arc<Self>,
         conns: &Arc<ConnectionManager>,
-    ) -> (Vec<StreamHandoff>, ActiveStreamsPauseGuard) {
+    ) -> (Vec<StreamSnapshot>, ActiveStreamsPauseGuard) {
         let pending: Vec<ActiveStream> = {
             let mut state = service::lock(&self.state);
             state.paused = true;
@@ -183,16 +183,16 @@ impl ActiveStreams {
             })
             .await;
             match answered {
-                Ok(Some(handoff)) => handoff,
-                // The task ended its response without handing it over.
+                Ok(Some(snapshot)) => snapshot,
+                // The task ended its response without checkpointing it.
                 Ok(None) if listening || task.is_finished() => None,
                 Ok(None) | Err(_) => {
                     // Past the grace: the task stops at its next await, before it writes again,
-                    // unless it handed itself over meanwhile.
+                    // unless it checkpointed itself meanwhile.
                     task.abort();
                     let ended = (&mut task).await.is_ok();
                     match reply_rx.try_recv() {
-                        Ok(handoff) => handoff,
+                        Ok(snapshot) => snapshot,
                         Err(_) if ended => None,
                         Err(_) => {
                             end_unfinished(conns, conn_id, streamed);
@@ -202,16 +202,16 @@ impl ActiveStreams {
                 }
             }
         });
-        let handed: Vec<StreamHandoff> = futures::future::join_all(paused)
+        let snapshots: Vec<StreamSnapshot> = futures::future::join_all(paused)
             .await
             .into_iter()
             .flatten()
             .collect();
         let guard = ActiveStreamsPauseGuard {
             streams: Arc::clone(self),
-            handed: handed.clone(),
+            snapshots: snapshots.clone(),
         };
-        (handed, guard)
+        (snapshots, guard)
     }
 }
 
@@ -219,7 +219,7 @@ impl StreamPauser for ActiveStreams {
     fn pause<'a>(
         self: Arc<Self>,
         connections: &'a Arc<ConnectionManager>,
-    ) -> futures::future::BoxFuture<'a, (Vec<StreamHandoff>, Box<dyn Send + Sync>)> {
+    ) -> futures::future::BoxFuture<'a, (Vec<StreamSnapshot>, Box<dyn Send + Sync>)> {
         Box::pin(async move {
             let (streams, guard) = self.pause_all(connections).await;
             (streams, Box::new(guard) as Box<dyn Send + Sync>)
@@ -973,7 +973,7 @@ pub(super) async fn refuse_compute(
 /// onto `stream.conn_id`.
 pub(super) async fn resume_compute_request(
     response: Response,
-    stream: StreamHandoff,
+    stream: StreamSnapshot,
     _permit: InFlightGuard,
     request_timeout: Option<Duration>,
 ) {
@@ -990,9 +990,9 @@ pub(super) async fn resume_compute_request(
 
     let arrived = std::time::UNIX_EPOCH + Duration::from_nanos(stream.arrival);
 
-    // A response of one choice states its stream in the handoff's own fields.
-    let handoffs = if stream.choices.is_empty() {
-        vec![ChoiceHandoff {
+    // A response of one choice states its stream in the snapshot's own fields.
+    let snapshots = if stream.choices.is_empty() {
+        vec![ChoiceSnapshot {
             replica: stream.replica,
             engine_request: stream.engine_request,
             consumed: stream.consumed,
@@ -1003,15 +1003,15 @@ pub(super) async fn resume_compute_request(
     } else {
         stream.choices.clone()
     };
-    let mut streams = Vec::with_capacity(handoffs.len());
+    let mut streams = Vec::with_capacity(snapshots.len());
     // The trace id the response's requests carry, as their records state it.
     let mut trace = 0;
-    for handoff in handoffs {
-        if handoff.ended {
-            streams.push((None, handoff.replica, None));
+    for choice in snapshots {
+        if choice.ended {
+            streams.push((None, choice.replica, None));
             continue;
         }
-        let record = handoff.record.as_deref().and_then(|bytes| {
+        let record = choice.record.as_deref().and_then(|bytes| {
             let wire_req: wire::Request = prost::Message::decode(bytes).ok()?;
             EngineRequest::from_wire(wire_req).ok()
         });
@@ -1019,22 +1019,22 @@ pub(super) async fn resume_compute_request(
             trace = record.trace();
         }
         match leader.take_over(
-            handoff.replica,
-            RequestId(handoff.engine_request),
-            handoff.consumed,
+            choice.replica,
+            RequestId(choice.engine_request),
+            choice.consumed,
             record,
-            &handoff.continuity,
+            &choice.continuity,
         ) {
             Ok(events) => {
-                // The previous image handed the request over unrecorded; this one records it.
-                let at = (u32::try_from(handoff.replica).unwrap_or(u32::MAX), None);
+                // The previous image checkpointed the request unrecorded; this one records it.
+                let at = (u32::try_from(choice.replica).unwrap_or(u32::MAX), None);
                 let request = record::Request::new(recorder.clone(), at, arrived, trace);
-                streams.push((Some(events), handoff.replica, Some(request)));
+                streams.push((Some(events), choice.replica, Some(request)));
             }
             Err(error) => {
                 warn!(
                     conn_id,
-                    engine_request = handoff.engine_request,
+                    engine_request = choice.engine_request,
                     %error,
                     "taking over in-flight compute stream after exec failed"
                 );
@@ -1135,21 +1135,21 @@ async fn run_compute_loop(
         event: Some(ev.to_wire(RequestId(0)).0),
         choice,
     };
-    // The handoff of the response at an exec's pause: its choices' streams, its session, and the
-    // events read but not formatted yet. A response of several choices states every choice; one
-    // of one states its stream in the handoff's own fields.
-    let build_handoff = |choices: &mut Choices,
-                         session: Vec<u8>,
-                         pending: Vec<wire::TimedEvent>|
-     -> Option<StreamHandoff> {
-        let mut handoffs = choices.hand_over()?;
+    // The checkpoint of the response at an exec's pause: its choices' streams, its session, and
+    // the events read but not formatted yet. A response of several choices states every choice;
+    // one of one states its stream in the snapshot's own fields.
+    let build_snapshot = |choices: &mut Choices,
+                          session: Vec<u8>,
+                          pending: Vec<wire::TimedEvent>|
+     -> Option<StreamSnapshot> {
+        let mut snapshots = choices.checkpoint()?;
         let buffered_events = pending.iter().map(prost::Message::encode_to_vec).collect();
-        let first = if handoffs.len() == 1 {
-            handoffs.pop().unwrap_or_default()
+        let first = if snapshots.len() == 1 {
+            snapshots.pop().unwrap_or_default()
         } else {
-            ChoiceHandoff::default()
+            ChoiceSnapshot::default()
         };
-        Some(StreamHandoff {
+        Some(StreamSnapshot {
             conn_id,
             arrival: clock::unix_nanos(arrived),
             replica: first.replica,
@@ -1161,7 +1161,7 @@ async fn run_compute_loop(
             streamed,
             return_logprobs,
             buffered_events,
-            choices: handoffs,
+            choices: snapshots,
         })
     };
 
@@ -1190,7 +1190,7 @@ async fn run_compute_loop(
                     .map(|(choice, at_ns, ev)| timed(choice, at_ns, ev))
                     .into_iter()
                     .collect();
-                let _ = reply_tx.send(build_handoff(&mut choices, session, pending));
+                let _ = reply_tx.send(build_snapshot(&mut choices, session, pending));
                 return;
             }
             let (choice, at_ns, ev) = match lookahead.take() {
@@ -1232,7 +1232,7 @@ async fn run_compute_loop(
                         return;
                     }
                     NextEvent::Paused(reply_tx) => {
-                        let _ = reply_tx.send(build_handoff(&mut choices, session, Vec::new()));
+                        let _ = reply_tx.send(build_snapshot(&mut choices, session, Vec::new()));
                         return;
                     }
                     NextEvent::Expired => {
@@ -1305,7 +1305,7 @@ async fn run_compute_loop(
                     return;
                 }
                 NextEvent::Paused(reply_tx) => {
-                    let _ = reply_tx.send(build_handoff(&mut choices, session, collected));
+                    let _ = reply_tx.send(build_snapshot(&mut choices, session, collected));
                     return;
                 }
                 NextEvent::Expired => {
@@ -1365,8 +1365,8 @@ async fn run_compute_loop(
 enum NextEvent {
     /// A choice's next event, or `None` once every choice ended.
     Event(Option<(u32, proto::request::Event)>),
-    /// An exec's pause asks for the response's handoff, which it receives on this sender.
-    Paused(tokio::sync::oneshot::Sender<Option<StreamHandoff>>),
+    /// An exec's pause asks for the response's checkpoint, which it receives on this sender.
+    Paused(tokio::sync::oneshot::Sender<Option<StreamSnapshot>>),
     /// The response head's deadline passed first.
     Expired,
     /// The stream waited its keep-alive without an event.
@@ -1464,9 +1464,9 @@ mod tests {
         assert_eq!(response_head_deadline(now, None), None);
     }
 
-    /// The handoff of a response on `conn_id`.
-    fn handoff(conn_id: hlse_core::connections::ConnId) -> StreamHandoff {
-        StreamHandoff {
+    /// The checkpoint of a response on `conn_id`.
+    fn snapshot(conn_id: hlse_core::connections::ConnId) -> StreamSnapshot {
+        StreamSnapshot {
             conn_id,
             arrival: 0,
             replica: 0,
@@ -1482,14 +1482,14 @@ mod tests {
         }
     }
 
-    /// A response that answers an exec's pause with its handoff.
-    async fn handing_over(
+    /// A response that answers an exec's pause with its snapshot.
+    async fn checkpointing(
         conn_id: hlse_core::connections::ConnId,
         pause: PauseRx,
         _guard: ActiveStreamGuard,
     ) {
         if let Ok(reply) = pause.await {
-            let _ = reply.send(Some(handoff(conn_id)));
+            let _ = reply.send(Some(snapshot(conn_id)));
         }
     }
 
@@ -1527,7 +1527,7 @@ mod tests {
             std::future::pending::<()>().await;
         }));
         assert!(streams.spawn(quick, true, move |pause, guard| {
-            handing_over(quick, pause, guard)
+            checkpointing(quick, pause, guard)
         }));
         let (handed, paused) = streams.pause_all(&conns).await;
 
@@ -1564,12 +1564,14 @@ mod tests {
         let resumed = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&resumed);
         streams.set_resume(Some(Arc::new(
-            move |_streams: &Arc<ActiveStreams>, stream: StreamHandoff| {
+            move |_streams: &Arc<ActiveStreams>, stream: StreamSnapshot| {
                 service::lock(&seen).push(stream.conn_id);
             },
         )));
 
-        assert!(streams.spawn(id, true, move |pause, guard| handing_over(id, pause, guard)));
+        assert!(streams.spawn(id, true, move |pause, guard| checkpointing(
+            id, pause, guard
+        )));
         let (handed, paused) = streams.pause_all(&conns).await;
         assert_eq!(handed.len(), 1);
         assert!(!streams.spawn(id, true, |_pause, _guard| async {}));

@@ -54,7 +54,7 @@ async fn a_node_refuses_invalid_or_mismatched_package_submissions() {
         daemon: None,
         streams: Vec::new(),
         token: shutdown.clone(),
-        next: super::handoff::Next::Serve,
+        next: super::checkpoint::Next::Serve,
         commanded: None,
         previous: None,
     };
@@ -171,7 +171,7 @@ async fn node_accepts_connections_through_shm_manager_and_stops_cleanly() {
         daemon: None,
         streams: Vec::new(),
         token: shutdown.clone(),
-        next: super::handoff::Next::Serve,
+        next: super::checkpoint::Next::Serve,
         commanded: None,
         previous: None,
     };
@@ -243,7 +243,7 @@ async fn serve_node(
         daemon: None,
         streams: Vec::new(),
         token: shutdown.clone(),
-        next: super::handoff::Next::Serve,
+        next: super::checkpoint::Next::Serve,
         commanded: None,
         previous: None,
     };
@@ -825,7 +825,7 @@ async fn a_subscription_streams_each_batch_of_events_and_resumes_after_the_last_
         daemon: None,
         streams: Vec::new(),
         token: shutdown.clone(),
-        next: super::handoff::Next::Serve,
+        next: super::checkpoint::Next::Serve,
         commanded: None,
         previous: None,
     };
@@ -1017,7 +1017,7 @@ async fn video_jobs_are_created_retrieved_downloaded_and_cancelled_over_http() {
         daemon: None,
         streams: Vec::new(),
         token: shutdown.clone(),
-        next: super::handoff::Next::Serve,
+        next: super::checkpoint::Next::Serve,
         commanded: None,
         previous: None,
     };
@@ -1117,7 +1117,7 @@ async fn video_jobs_are_created_retrieved_downloaded_and_cancelled_over_http() {
 #[tokio::test(flavor = "multi_thread")]
 async fn serving_the_committed_package_again_starts_a_replica_that_serves_no_engine() {
     use crate::engine::control::{EngineControl, WorldControls};
-    use crate::node::handover::{ReplicaHandoff, adopt_replicas, build_adopted_leader};
+    use crate::node::switchover::{ReplicaSnapshot, adopt_replicas, build_adopted_leader};
 
     let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
     let checkpoint = tempfile::tempdir().unwrap();
@@ -1148,7 +1148,7 @@ async fn serving_the_committed_package_again_starts_a_replica_that_serves_no_eng
         )
         .unwrap(),
     );
-    let replica = ReplicaHandoff {
+    let replica = ReplicaSnapshot {
         control: None,
         peer_controls: Vec::new(),
         engine: 0,
@@ -1226,7 +1226,7 @@ async fn serving_the_committed_package_again_starts_a_replica_that_serves_no_eng
         daemon: None,
         streams: Vec::new(),
         token: shutdown.clone(),
-        next: super::handoff::Next::Serve,
+        next: super::checkpoint::Next::Serve,
         commanded: None,
         previous: None,
     };

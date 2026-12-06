@@ -23,7 +23,7 @@ use anyhow::Context;
 use service::host::{Bound, SocketLock};
 
 use super::ledger::{Meta, sharing_of};
-use super::succession::Handover;
+use super::succession::Switchover;
 use super::{Control, Server, StorageId, bind_tcp};
 use crate::child::{Children, Program};
 use crate::transfer::storage_name;
@@ -43,19 +43,19 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// Asks the server to hand itself over to the successor process at the other end of
+    /// Asks the server to switch over to the successor process at the other end of
     /// `channel`, serving with `settings` after it, or with its own when unset
     /// (`super::succession`). The server serves on while its state is copied; the receiver is
     /// told `Ok` once the successor serves, after which the server's owner settles it
-    /// ([`Storage::handed`]), and the reason otherwise, after which the server serves on as it
+    /// ([`Storage::switched`]), and the reason otherwise, after which the server serves on as it
     /// was. A server whose thread ended tells nothing: the receiver's sender drops.
-    pub fn hand_to(
+    pub fn switch_to(
         &self,
         channel: std::os::unix::net::UnixStream,
         settings: Option<::storage::Settings>,
     ) -> std::sync::mpsc::Receiver<Result<(), String>> {
         let (outcome, told) = std::sync::mpsc::channel();
-        self.control.hand_to(Handover {
+        self.control.switch_to(Switchover {
             channel,
             settings,
             outcome,
@@ -185,9 +185,9 @@ impl Storage {
                 Ok(true) => {
                     // The successor serves the socket and the record: release the lock and drop
                     // the predecessor's listeners and trace at once, then close the remaining
-                    // descriptor copies off the handover critical path.
-                    drop(lock.hand_over());
-                    server.drop_after_handover();
+                    // descriptor copies off the switchover critical path.
+                    drop(lock.disarm());
+                    server.drop_after_switchover();
                     Ok(true)
                 }
                 Ok(false) => {
@@ -230,29 +230,29 @@ impl Storage {
         }
     }
 
-    /// Settles a handover the server's [`Handle::hand_to`] told succeeded: waits for the
-    /// server's thread, which ends having handed the server over. The successor serves the
+    /// Settles a switchover the server's [`Handle::switch_to`] told succeeded: waits for the
+    /// server's thread, which ends having switched the server over. The successor serves the
     /// socket and the record from then on, and dropping this owner releases nothing more.
     ///
     /// # Errors
     ///
-    /// Fails, without waiting, when the server has not handed itself over: it serves on, or a
-    /// handover is under way. Fails also when the server's thread failed.
-    pub fn handed(&mut self) -> anyhow::Result<()> {
+    /// Fails, without waiting, when the server has not switched over: it serves on, or a
+    /// switchover is under way. Fails also when the server's thread failed.
+    pub fn switched(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.control.handed(),
-            "the storage server serves on: it has not handed itself over"
+            self.control.switched(),
+            "the storage server serves on: it has not switched over"
         );
         let thread = self
             .thread
             .take()
             .context("the storage server's thread ended")?;
-        let handed = thread
+        let switched = thread
             .join()
             .map_err(|_| anyhow::anyhow!("the storage server's thread panicked"))?
-            .context("handing the storage server over")?;
+            .context("switching the storage server over")?;
         anyhow::ensure!(
-            handed,
+            switched,
             "the storage server stopped before its successor served"
         );
         Ok(())

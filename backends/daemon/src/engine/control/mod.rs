@@ -183,29 +183,30 @@ impl EngineControl {
         Self::on(requests, None, processes, host, deployment)
     }
 
-    /// Goes on with the request socket the process's previous image passed on, its listening
-    /// `descriptor` at `address`, for engines as [`EngineControl::new`] states them: the engines
-    /// the previous image told to dial again find it listening.
+    /// Restores the request socket checkpointed by the previous daemon image, for engines as
+    /// [`EngineControl::new`] states them: the engines the previous image told to dial again find
+    /// it listening.
     ///
     /// A request socket is reached as the process socket is ([`EngineControl::new`]). A Unix
-    /// socket passed on beside a TCP process socket is a leader's that began to lead several
-    /// nodes in this image: the engines it adopts dial the passed socket, and the engines it
+    /// socket restored beside a TCP process socket is a leader's that began to lead several
+    /// nodes in this image: the engines it adopts dial the restored socket, and the engines it
     /// starts, on any node, dial a request socket bound on the process socket's interface.
     ///
     /// # Errors
     ///
-    /// Fails when the address or the process socket does not read, or a socket cannot be
-    /// taken or bound.
-    pub fn resume(
-        descriptor: std::os::fd::OwnedFd,
-        address: &str,
+    /// Fails when the snapshot's descriptor or the process socket does not read, or a socket
+    /// cannot be restored or bound.
+    pub fn restore(
+        snap: service::ListenerSnapshot,
+        fds: &mut service::FdTable,
         processes: String,
         host: String,
         deployment: String,
     ) -> anyhow::Result<Self> {
-        let endpoint: service::Endpoint = address.parse()?;
-        let passed = Listener::resume(descriptor, &endpoint)
-            .with_context(|| format!("going on with the request socket {endpoint}"))?;
+        use service::Checkpointable as _;
+        let endpoint = snap.endpoint.clone();
+        let passed = Listener::restore(snap, fds, &())
+            .with_context(|| format!("restoring the request socket {endpoint}"))?;
         let processes: service::Endpoint = processes.parse()?;
         match (&endpoint, &processes) {
             (
@@ -226,14 +227,21 @@ impl EngineControl {
         }
     }
 
-    /// A duplicate of the request socket's listening descriptor, which an exec keeps for the
-    /// next image ([`EngineControl::resume`]).
+    /// Captures a non-destructive [`service::ListenerSnapshot`] of the request socket into `fds`
+    /// for a daemon checkpoint ([`EngineControl::restore`]).
     ///
     /// # Errors
     ///
     /// Fails when the descriptor cannot be duplicated.
-    pub(crate) fn duplicate_requests(&self) -> std::io::Result<std::os::fd::OwnedFd> {
-        self.requests.duplicate()
+    pub(crate) fn checkpoint_requests(
+        &self,
+        fds: &mut service::FdTable,
+    ) -> std::io::Result<service::ListenerSnapshot> {
+        let fd = fds.push(self.requests.duplicate()?);
+        Ok(service::ListenerSnapshot {
+            fd,
+            endpoint: self.requests.endpoint().clone(),
+        })
     }
 
     /// The control over the request socket `requests`, and `attaching`, the one the previous

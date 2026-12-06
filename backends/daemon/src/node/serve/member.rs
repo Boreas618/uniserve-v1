@@ -63,10 +63,10 @@ pub(super) async fn member(
 
 /// Continues serving a member daemon restored from its predecessor's succession.
 pub(crate) async fn run_resumed_member(
-    resumed: handoff::ResumedMember,
+    resumed: checkpoint::ResumedMember,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let handoff::ResumedMember {
+    let checkpoint::ResumedMember {
         config,
         deployment,
         identity,
@@ -112,7 +112,7 @@ async fn member_loop(
     mut command_task: tokio::task::JoinHandle<command::Listener>,
     mut member_command_stop: CancellationToken,
     mut daemon: Daemon,
-    mut previous: Option<handoff::Previous>,
+    mut previous: Option<checkpoint::Previous>,
     shutdown: CancellationToken,
 ) -> Result<()> {
     loop {
@@ -156,7 +156,7 @@ async fn member_loop(
                 let command = command_task
                     .await
                     .context("recovering the command socket for member exec rollback")?;
-                let ctx = handoff::MemberExecContext {
+                let ctx = checkpoint::MemberExecContext {
                     config: config.clone(),
                     deployment: deployment.clone(),
                     identity: identity.clone(),
@@ -169,7 +169,7 @@ async fn member_loop(
                     host = %identity.host,
                     "executing member daemon back to its previous image on leader rollback"
                 );
-                let executed = handoff::exec_member(ctx, id, prev_image, prev_sysroot, None);
+                let executed = checkpoint::exec_member(ctx, id, prev_image, prev_sysroot, None);
                 match executed {
                     Ok(never) => match never {},
                     Err(failure) => {
@@ -289,7 +289,7 @@ async fn member_loop(
                 let command = command_task
                     .await
                     .context("recovering the command socket for member exec")?;
-                let ctx = handoff::MemberExecContext {
+                let ctx = checkpoint::MemberExecContext {
                     config: config.clone(),
                     deployment: deployment.clone(),
                     identity: identity.clone(),
@@ -304,7 +304,7 @@ async fn member_loop(
                     "executing member daemon into target image"
                 );
                 let executed =
-                    handoff::exec_member(ctx, req.id, new_image, target_sysroot, Some(backup));
+                    checkpoint::exec_member(ctx, req.id, new_image, target_sysroot, Some(backup));
                 match executed {
                     Ok(never) => match never {},
                     Err(failure) => {
@@ -321,10 +321,10 @@ async fn member_loop(
                     }
                 }
             }
-            MemberEnded::Handover(mut incoming) => {
+            MemberEnded::Switchover(mut incoming) => {
                 let revision = incoming.revision;
                 let prepared =
-                    prepare_handover(&deployment, &identity, &incoming.state, instance.path())
+                    prepare_switchover(&deployment, &identity, &incoming.state, instance.path())
                         .await;
                 match prepared {
                     Ok(prepared) => {
@@ -366,14 +366,14 @@ async fn member_loop(
                         warn!(
                             revision,
                             reason = %reason_text,
-                            "refusing planned leader handover and continuing as member"
+                            "refusing planned leader switchover and continuing as member"
                         );
                         if let Ok(dir) = crate::package::revision::directory(&deployment)
                             && let Ok(revs) = Revisions::open(dir)
                         {
-                            let _ = revs.write_handover_answer(&HandoverAnswer {
+                            let _ = revs.write_switchover_answer(&SwitchoverAnswer {
                                 revision,
-                                outcome: HandoverOutcome::Refused {
+                                outcome: SwitchoverOutcome::Refused {
                                     reason: reason_text.clone(),
                                 },
                             });
@@ -391,7 +391,7 @@ async fn member_loop(
                             )),
                         });
                         daemon = Daemon::resume_member(*incoming)
-                            .context("resuming member daemon after refusing leader handover")?;
+                            .context("resuming member daemon after refusing leader switchover")?;
                     }
                 }
             }
@@ -402,7 +402,7 @@ async fn member_loop(
 /// Replies to a failed member `exec` or rollback `exec`, restarts the member command listener,
 /// and resumes the member service loop without disturbing running engines.
 fn recover_member_exec_failure(
-    failure: handoff::MemberExecFailure,
+    failure: checkpoint::MemberExecFailure,
     id: u64,
     host: &str,
     config: &Config,
@@ -412,7 +412,7 @@ fn recover_member_exec_failure(
     tokio::task::JoinHandle<command::Listener>,
     Daemon,
 )> {
-    let handoff::MemberExecFailure {
+    let checkpoint::MemberExecFailure {
         state,
         command,
         error,
@@ -432,7 +432,7 @@ fn recover_member_exec_failure(
 
 /// Everything bound and staged on the target member before the single decisive commit write.
 struct PreparedTake {
-    payload: handoff::HandoverPayload,
+    payload: checkpoint::SwitchoverPayload,
     config: Config,
     revisions: Arc<Revisions>,
     listener: Listener,
@@ -460,14 +460,14 @@ struct PromotedLeader {
 /// Pre-commit phase of `Leadership.tla::Take`: validates the payload, stages revisions without
 /// mutating `current`, and binds every leader listener and socket. Any error leaves this node an
 /// untouched member ready to reply `Refused` and resume `serve_member`.
-async fn prepare_handover(
+async fn prepare_switchover(
     deployment: &str,
     identity: &crate::config::Identity,
     state: &[u8],
     instance_path: &std::path::Path,
 ) -> Result<PreparedTake> {
     let (mut payload, config) =
-        handoff::decode_and_validate_handover(state, deployment, &identity.host)?;
+        checkpoint::decode_and_validate_switchover(state, deployment, &identity.host)?;
     let revisions = Arc::new(Revisions::open(crate::package::revision::directory(
         deployment,
     )?)?);
@@ -520,7 +520,7 @@ async fn prepare_handover(
         identity.host.clone(),
         deployment.to_owned(),
     )?);
-    let jobs = handoff::restore_handover_jobs(std::mem::take(&mut payload.jobs))?;
+    let jobs = checkpoint::restore_switchover_jobs(std::mem::take(&mut payload.jobs))?;
     Ok(PreparedTake {
         payload,
         config,
@@ -544,7 +544,7 @@ async fn commit_and_promote(
     deployment: &str,
     identity: &crate::config::Identity,
     prepared: PreparedTake,
-    mut incoming: IncomingHandover,
+    mut incoming: IncomingSwitchover,
     ready: &mut Ready,
     shutdown: CancellationToken,
 ) -> Result<PromotedLeader> {
@@ -653,7 +653,7 @@ async fn commit_and_promote(
     updates.adopt_launches(payload.launches);
     spawn_advancer(Arc::clone(&updates), awake).context("starting the updater's thread")?;
 
-    let adopted = handoff::adopt_handover_replicas(
+    let adopted = checkpoint::adopt_switchover_replicas(
         &control,
         payload.replicas,
         &config,
@@ -661,7 +661,7 @@ async fn commit_and_promote(
         Duration::from_secs(30),
     )
     .await?;
-    let leader = handoff::build_adopted_leader(
+    let leader = checkpoint::build_adopted_leader(
         &config,
         &control,
         adopted,
@@ -762,7 +762,7 @@ pub(super) async fn recover_handing(
                 return Ok(HandingRecovery::Stopped);
             }
             if let Some(ep) = &target_query_ep
-                && let Ok(status) = crate::supervision::query_handover(
+                && let Ok(status) = crate::supervision::query_switchover(
                     ep,
                     &deployment_owned,
                     revision,

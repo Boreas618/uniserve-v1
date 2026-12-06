@@ -221,10 +221,11 @@ impl Retention {
     }
 }
 
-/// What an exec hands the next image of the claims: the GPUs held, and what keeps them. The
-/// file's descriptor travels beside it.
+/// Serializable snapshot of [`Gpus`] crossing a daemon checkpoint/restore boundary, storing the
+/// registration file descriptor slot inside [`service::FdTable`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Handoff {
+pub(crate) struct GpusSnapshot {
+    fd: usize,
     holder: String,
     held: BTreeSet<u32>,
     /// Absent from a previous image that predates releases: the next image then keeps every GPU
@@ -423,39 +424,48 @@ impl Gpus {
         Ok(String::from_utf8_lossy(named).into_owned())
     }
 
-    /// The claims for the next image to go on holding ([`Gpus::adopt`]), with what keeps them,
-    /// and the file's descriptor, whose open file description holds the locks. The claims are the
-    /// next image's from here on: this daemon holds none of them, so its drop leaves them held.
+    /// Checkpoints the claims in place into `fds`, leaving `self` holding none so its drop keeps
+    /// the locks active for the successor that restores the snapshot.
     ///
     /// # Errors
     ///
     /// Fails when the descriptor cannot be duplicated; this daemon keeps its claims then.
-    pub(crate) fn hand_over(&mut self) -> io::Result<(Handoff, OwnedFd)> {
-        let descriptor = OwnedFd::from(self.file.try_clone()?);
-        Ok((
-            Handoff {
-                holder: self.holder.clone(),
-                held: std::mem::take(&mut self.held),
-                retention: Some(std::mem::take(&mut self.retention)),
-            },
-            descriptor,
-        ))
+    pub(crate) fn checkpoint_in_place(
+        &mut self,
+        fds: &mut service::FdTable,
+    ) -> io::Result<GpusSnapshot> {
+        let fd = fds.push(OwnedFd::from(self.file.try_clone()?));
+        Ok(GpusSnapshot {
+            fd,
+            holder: self.holder.clone(),
+            held: std::mem::take(&mut self.held),
+            retention: Some(std::mem::take(&mut self.retention)),
+        })
+    }
+}
+
+impl service::Checkpointable for Gpus {
+    type Snapshot = GpusSnapshot;
+    type Context = ();
+    type Error = io::Error;
+
+    fn checkpoint(mut self, fds: &mut service::FdTable) -> io::Result<GpusSnapshot> {
+        self.checkpoint_in_place(fds)
     }
 
-    /// Goes on with the claims the previous image passed on, held by the open file description of
-    /// `descriptor`, which this daemon's drop releases.
-    pub(crate) fn adopt(handoff: Handoff, descriptor: OwnedFd) -> Self {
-        let retention = handoff.retention.unwrap_or_else(|| Retention {
-            unaccounted: handoff.held.clone(),
+    fn restore(snap: GpusSnapshot, fds: &mut service::FdTable, _ctx: &()) -> io::Result<Self> {
+        let descriptor = fds.take(snap.fd)?;
+        let retention = snap.retention.unwrap_or_else(|| Retention {
+            unaccounted: snap.held.clone(),
             ..Retention::default()
         });
-        Self {
+        Ok(Self {
             file: File::from(descriptor),
-            holder: handoff.holder,
-            held: handoff.held,
+            holder: snap.holder,
+            held: snap.held,
             retention,
             foreign: foreign(&node()),
-        }
+        })
     }
 }
 
@@ -796,13 +806,15 @@ mod tests {
     /// outlive the previous image, and end with the next image.
     #[test]
     fn a_successor_goes_on_with_the_claims() {
+        use service::{Checkpointable as _, FdTable};
+
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
         let mut previous = Gpus::open(&path, "first").unwrap();
         previous.claim(&[0]).unwrap();
-        let (handoff, descriptor) = previous.hand_over().unwrap();
-        drop(previous);
-        let next = Gpus::adopt(handoff, descriptor);
+        let mut fds = FdTable::new();
+        let snap = previous.checkpoint(&mut fds).unwrap();
+        let next = Gpus::restore(snap, &mut fds, &()).unwrap();
         assert_eq!(next.held(), &BTreeSet::from([0]));
 
         let mut other = Gpus::open(&path, "second").unwrap();
@@ -976,14 +988,16 @@ mod tests {
     /// nothing of it, and the next image keeps every GPU it held until it stops.
     #[test]
     fn what_keeps_a_gpu_crosses_the_exec() {
+        use service::{Checkpointable as _, FdTable};
+
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
         let mut previous = Gpus::open(&path, "first").unwrap();
         serve(&mut previous, 1, 1, &[0]);
         serve(&mut previous, 2, 2, &[1]);
-        let (handoff, descriptor) = previous.hand_over().unwrap();
-        drop(previous);
-        let mut next = Gpus::adopt(handoff, descriptor);
+        let mut fds = FdTable::new();
+        let snap = previous.checkpoint(&mut fds).unwrap();
+        let mut next = Gpus::restore(snap, &mut fds, &()).unwrap();
         next.claimed(StorageClaim {
             claimant: storage::Claimant::Head,
             epoch: 2,
@@ -992,14 +1006,14 @@ mod tests {
             release: &[],
         });
         assert_eq!(next.release(&BTreeSet::new()), vec![0]);
-        let (handoff, descriptor) = next.hand_over().unwrap();
-        drop(next);
+        let mut fds = FdTable::new();
+        let snap = next.checkpoint(&mut fds).unwrap();
 
-        // The same handoff as an image that predates releases writes it.
-        let mut stated = serde_json::to_value(&handoff).unwrap();
+        // The same snapshot as an image that predates releases writes it.
+        let mut stated = serde_json::to_value(&snap).unwrap();
         stated.as_object_mut().unwrap().remove("retention");
-        let older: Handoff = serde_json::from_value(stated).unwrap();
-        let mut next = Gpus::adopt(older, descriptor);
+        let older: GpusSnapshot = serde_json::from_value(stated).unwrap();
+        let mut next = Gpus::restore(older, &mut fds, &()).unwrap();
         assert!(next.release(&BTreeSet::new()).is_empty());
         assert_eq!(next.held(), &BTreeSet::from([1]));
     }
@@ -1010,18 +1024,20 @@ mod tests {
     /// Server retains an unaccounted epoch (or cannot be queried), GPUs stay conservatively held.
     #[test]
     fn an_older_images_claims_are_reconstructed_and_released_on_retirement() {
+        use service::{Checkpointable as _, FdTable};
+
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
         let mut previous = Gpus::open(&path, "first").unwrap();
         serve(&mut previous, 1, 1, &[0, 1]);
-        let (handoff, descriptor) = previous.hand_over().unwrap();
-        drop(previous);
+        let mut fds = FdTable::new();
+        let snap = previous.checkpoint(&mut fds).unwrap();
 
         // Strip `retention` to simulate an older daemon image.
-        let mut stated = serde_json::to_value(&handoff).unwrap();
+        let mut stated = serde_json::to_value(&snap).unwrap();
         stated.as_object_mut().unwrap().remove("retention");
-        let older: Handoff = serde_json::from_value(stated).unwrap();
-        let mut next = Gpus::adopt(older.clone(), descriptor);
+        let older: GpusSnapshot = serde_json::from_value(stated).unwrap();
+        let mut next = Gpus::restore(older, &mut fds, &()).unwrap();
         assert!(next.has_unaccounted());
 
         let ranks = vec![(scope("engine", 0), 0), (scope("engine", 1), 1)];

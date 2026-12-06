@@ -49,7 +49,7 @@ pub mod runtime;
 pub mod settings;
 mod transfer;
 
-pub use client::{ClaimClient, ClaimHandoff, Client};
+pub use client::{ClaimClient, ClaimSnapshot, Client};
 pub use error::{Error, Result};
 pub use queue::{Interest, QueueDescriptors, QueuePair, Signals};
 pub use settings::{Readiness, ServerSettings, Settings};

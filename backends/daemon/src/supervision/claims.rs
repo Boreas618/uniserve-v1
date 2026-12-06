@@ -40,12 +40,13 @@
 //! rollback claims, and its workers then map its weights where they were.
 
 use std::io::Read as _;
-use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd as _, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 use anyhow::Context as _;
 use proto::process::{Claim, Claimed, WeightsKept};
+use service::{Checkpointable, FdTable};
 
 /// A start of the deployment's storage server on a thread of its own: the bind of its socket,
 /// the transfer calibration its children take (the record its settings name, or the host's,
@@ -138,17 +139,16 @@ pub(crate) struct ClaimHolder {
     stated: Option<storage::protocol::PeerSecret>,
 }
 
-/// A node's claim as it crosses to the daemon's successor process: the claim's state and the
-/// endpoint its engines were told, whose connection travels beside it as the one descriptor, and
-/// whether a storage server serves the node, which passed itself on to the successor before
-/// ([`ClaimHolder::hand_storage`]).
+/// Serializable snapshot of [`ClaimHolder`] crossing a daemon checkpoint/restore boundary: the
+/// claim client's [`storage::ClaimSnapshot`] (which indexes into [`FdTable`]) and whether a
+/// storage server already switched over to the successor ([`ClaimHolder::switch_storage`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Handoff {
+pub(crate) struct ClaimsSnapshot {
     runtime: service::RuntimeDirectory,
     deployment: String,
     remote_pages: bool,
     settings: storage::Settings,
-    claim: Option<(storage::ClaimHandoff, String)>,
+    claim: Option<(storage::ClaimSnapshot, String)>,
     /// Whether the node's storage server serves: the successor took it over already.
     storage: bool,
     /// The deployment's peer secret, as this node knows it, and as its claim stated it.
@@ -156,6 +156,12 @@ pub(crate) struct Handoff {
     peer_secret: Option<storage::protocol::PeerSecret>,
     #[serde(default)]
     stated: Option<storage::protocol::PeerSecret>,
+}
+
+/// Restoration context for [`ClaimHolder`]'s [`Checkpointable`] implementation.
+pub(crate) struct ClaimRestoreContext {
+    pub(crate) node: String,
+    pub(crate) address: Option<std::net::IpAddr>,
 }
 
 impl ClaimHolder {
@@ -931,34 +937,34 @@ impl ClaimHolder {
             .with_context(|| format!("reading the quotas of deployment {deployment}"))
     }
 
-    /// Has the storage server pass itself on to the daemon's successor process at the other end
+    /// Has the storage server switch over to the daemon's successor process at the other end
     /// of `channel`, serving with [`Self::settings`] after it, while it serves on meanwhile
-    /// (`storage_server::Handle::hand_to`): the receiver is told `Ok` once the successor serves
+    /// (`storage_server::Handle::switch_to`): the receiver is told `Ok` once the successor serves
     /// the node's storage, and why otherwise, the server then serving on here as it was. `None`
-    /// when no server serves the node, which then hands nothing over.
+    /// when no server serves the node, which then switches nothing over.
     ///
     /// # Errors
     ///
     /// Fails while the server starts: the claims that await it are this process's to answer.
-    pub(crate) fn hand_storage(
+    pub(crate) fn switch_storage(
         &mut self,
         channel: UnixStream,
     ) -> anyhow::Result<Option<std::sync::mpsc::Receiver<Result<(), String>>>> {
         anyhow::ensure!(
             self.starting.is_none(),
-            "the storage server of {} starts: the daemon passes it on once it serves",
+            "the storage server of {} starts: the daemon switches it over once it serves",
             self.deployment
         );
         Ok(self.storage.as_ref().map(|storage| {
             storage
                 .handle()
-                .hand_to(channel, Some(self.settings.clone()))
+                .switch_to(channel, Some(self.settings.clone()))
         }))
     }
 
-    /// Goes on with the storage server a successor that did not go on handed back
-    /// (`storage_server::Storage::take`), in place of the one this holder passed on to it
-    /// ([`Self::hand_storage`]).
+    /// Goes on with the storage server a successor that did not go on returned
+    /// (`storage_server::Storage::take`), in place of the one this holder switched to it
+    /// ([`Self::switch_storage`]).
     pub(crate) fn take_storage_back(&mut self, storage: storage_server::Storage) {
         tracing::info!(
             deployment = %self.deployment,
@@ -967,37 +973,35 @@ impl ClaimHolder {
         self.storage = Some(storage);
     }
 
-    /// Passes the claim on to the daemon's successor process ([`ClaimHolder::adopt`]): its state,
-    /// and the claiming connection's descriptor in the second value. The storage server passed
-    /// itself on to the successor before ([`Self::hand_storage`]); this settles that handover.
-    /// This daemon holds neither afterwards.
+    /// Checkpoints the claim into `fds` after settling the storage server switchover
+    /// ([`Self::switch_storage`]). This holder owns no claim afterwards.
     ///
     /// # Errors
     ///
-    /// Fails, changing nothing, while the server starts: the claims that await it are this
-    /// image's to answer. Fails also when the server serves on here, not having passed itself
-    /// on, or when the claiming connection has unread messages.
-    pub(crate) fn handoff(&mut self) -> anyhow::Result<(Handoff, Vec<OwnedFd>)> {
+    /// Fails, changing nothing, while the server starts, when the server has not switched over,
+    /// or when the claiming connection cannot checkpoint.
+    pub(crate) fn checkpoint_in_place(
+        &mut self,
+        fds: &mut FdTable,
+    ) -> anyhow::Result<ClaimsSnapshot> {
         anyhow::ensure!(
             self.starting.is_none(),
-            "the storage server of {} starts: the daemon passes it on once it serves",
+            "the storage server of {} starts: the daemon checkpoints it once it serves",
             self.deployment
         );
         if let Some(storage) = &mut self.storage {
             storage
-                .handed()
-                .context("the storage server has not passed itself on to the successor")?;
+                .switched()
+                .context("the storage server has not switched over to the successor")?;
         }
-        let mut descriptors = Vec::new();
         let claim = match self.claim.take() {
             Some((client, tcp)) => {
-                let (claim, descriptor) = client.handoff()?;
-                descriptors.push(descriptor);
-                Some((claim, tcp))
+                let snap = <storage::ClaimClient as Checkpointable>::checkpoint(client, fds)?;
+                Some((snap, tcp))
             }
             None => None,
         };
-        let handoff = Handoff {
+        Ok(ClaimsSnapshot {
             runtime: self.runtime.clone(),
             deployment: self.deployment.clone(),
             remote_pages: self.remote_pages,
@@ -1006,60 +1010,74 @@ impl ClaimHolder {
             storage: self.storage.is_some(),
             peer_secret: self.peer_secret,
             stated: self.stated,
-        };
-        Ok((handoff, descriptors))
+        })
     }
 
-    /// The storage server this holder settled the handover of ([`Self::handoff`]), which serves
-    /// in the successor: what a holder that goes on from the same handoff after all is given,
-    /// until the successor hands the server back ([`Self::take_storage_back`]).
-    pub(crate) fn take_handed_storage(&mut self) -> Option<storage_server::Storage> {
+    /// The storage server this holder settled the switchover of ([`Self::checkpoint_in_place`]),
+    /// which serves in the successor until the successor returns it ([`Self::take_storage_back`]).
+    pub(crate) fn take_switched_storage(&mut self) -> Option<storage_server::Storage> {
         self.storage.take()
     }
 
-    /// Goes on with the claim the daemon's previous process passed on, with its descriptors, and
-    /// `storage`, the storage server that process passed on before; `node` is this node's name
-    /// in the deployment and `address` the address the other nodes reach it at.
+    /// Restores a [`ClaimHolder`] from `snap` and `fds` together with `storage`, the storage
+    /// server switched over before the boundary.
     ///
     /// # Errors
     ///
-    /// Fails when the descriptors are not the handoff's, the handoff states a storage server
-    /// and none is given or the other way round, or the claim's connection cannot be resumed.
-    pub(crate) fn adopt(
+    /// Fails when `snap.storage` disagrees with `storage.is_some()` or the claim client cannot
+    /// restore.
+    pub(crate) fn restore_with_storage(
+        snap: ClaimsSnapshot,
+        fds: &mut FdTable,
         node: String,
         address: Option<std::net::IpAddr>,
-        handoff: Handoff,
-        descriptors: Vec<OwnedFd>,
         storage: Option<storage_server::Storage>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            handoff.storage == storage.is_some(),
-            "the handoff states {} storage server, and {} was taken over",
-            if handoff.storage { "a" } else { "no" },
+            snap.storage == storage.is_some(),
+            "the checkpoint states {} storage server, and {} was taken over",
+            if snap.storage { "a" } else { "no" },
             if storage.is_some() { "one" } else { "none" }
         );
-        let mut descriptors = descriptors.into_iter();
+        let mut holder = Self::restore(snap, fds, &ClaimRestoreContext { node, address })?;
+        holder.storage = storage;
+        Ok(holder)
+    }
+}
+
+impl Checkpointable for ClaimHolder {
+    type Snapshot = ClaimsSnapshot;
+    type Context = ClaimRestoreContext;
+    type Error = anyhow::Error;
+
+    fn checkpoint(mut self, fds: &mut FdTable) -> anyhow::Result<ClaimsSnapshot> {
+        self.checkpoint_in_place(fds)
+    }
+
+    fn restore(
+        snap: ClaimsSnapshot,
+        fds: &mut FdTable,
+        ctx: &ClaimRestoreContext,
+    ) -> anyhow::Result<Self> {
         let mut holder = Self::new(
-            handoff.runtime,
-            handoff.deployment,
-            node,
-            handoff.remote_pages,
-            address,
-            handoff.settings,
+            snap.runtime,
+            snap.deployment,
+            ctx.node.clone(),
+            snap.remote_pages,
+            ctx.address,
+            snap.settings,
         );
-        let claim = match handoff.claim {
-            Some((claim, tcp)) => {
-                let descriptor = descriptors
-                    .next()
-                    .context("the claim's handoff lacks its connection")?;
-                Some((storage::ClaimClient::resume(claim, descriptor)?, tcp))
+        let claim = match snap.claim {
+            Some((claim_snap, tcp)) => {
+                let client =
+                    <storage::ClaimClient as Checkpointable>::restore(claim_snap, fds, &())?;
+                Some((client, tcp))
             }
             None => None,
         };
-        holder.storage = storage;
         holder.claim = claim;
-        holder.peer_secret = handoff.peer_secret;
-        holder.stated = handoff.stated;
+        holder.peer_secret = snap.peer_secret;
+        holder.stated = snap.stated;
         Ok(holder)
     }
 }

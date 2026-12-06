@@ -124,7 +124,7 @@ impl RuntimeDirectory {
 
 /// A directory a process owns for one instance of a server, inside the runtime directory, with
 /// every socket and file of the instance in it. The owner removes it with everything in it when
-/// the instance ends, unless it passed the instance to a successor ([`Instance::hand_over`]).
+/// the instance ends, unless checkpointed to a successor ([`crate::Checkpointable`]).
 #[derive(Debug)]
 pub struct Instance {
     path: PathBuf,
@@ -151,12 +151,6 @@ impl Instance {
         })
     }
 
-    /// Goes on with the instance at `path` a predecessor passed on, which this process now
-    /// removes when it ends.
-    pub fn resume(path: PathBuf) -> Self {
-        Self { path, owned: true }
-    }
-
     /// The directory's path.
     pub fn path(&self) -> &Path {
         &self.path
@@ -166,12 +160,20 @@ impl Instance {
     pub fn file(&self, name: &str) -> PathBuf {
         self.path.join(name)
     }
+}
 
-    /// The directory's path, for a successor to go on with ([`Instance::resume`]); this process
-    /// no longer removes it.
-    pub fn hand_over(mut self) -> PathBuf {
+impl crate::Checkpointable for Instance {
+    type Snapshot = PathBuf;
+    type Context = ();
+    type Error = std::convert::Infallible;
+
+    fn checkpoint(mut self, _fds: &mut crate::FdTable) -> Result<PathBuf, Self::Error> {
         self.owned = false;
-        self.path.clone()
+        Ok(self.path.clone())
+    }
+
+    fn restore(path: PathBuf, _fds: &mut crate::FdTable, _ctx: &()) -> Result<Self, Self::Error> {
+        Ok(Self { path, owned: true })
     }
 }
 
@@ -379,9 +381,13 @@ mod tests {
         drop(first);
         assert!(!ended.exists());
 
-        let handoff = second.hand_over();
-        assert!(handoff.exists());
-        drop(Instance::resume(handoff.clone()));
-        assert!(!handoff.exists());
+        use crate::Checkpointable as _;
+
+        let mut fds = crate::FdTable::new();
+        let Ok(saved) = second.checkpoint(&mut fds);
+        assert!(saved.exists());
+        let Ok(restored) = Instance::restore(saved.clone(), &mut fds, &());
+        drop(restored);
+        assert!(!saved.exists());
     }
 }

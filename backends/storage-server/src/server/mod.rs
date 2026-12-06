@@ -45,7 +45,7 @@ use kv_storage::{KvStorage, Task};
 use ledger::{Answer, Backing, DeviceStorage, GPUS, Input, Names, PARTS, refused};
 pub use serve::{Handle, Rendering, Storage, list};
 use shoot::ShootDowns;
-pub use succession::{Handover, Succession};
+pub use succession::{Succession, Switchover};
 
 type StorageId = u64;
 
@@ -175,8 +175,8 @@ pub struct Server {
     /// The executable the server runs its children from; `None` for a server that runs
     /// none.
     program: Option<Program>,
-    /// A handover of the server to a successor process under way ([`succession`]).
-    handing: Option<succession::Handing>,
+    /// A switchover of the server to a successor process under way ([`succession`]).
+    switching: Option<succession::Switching>,
     /// The sessions of engine epochs with the deployments' buffer pools,
     /// and the pools' thread.
     sessions: sessions::Sessions,
@@ -235,7 +235,7 @@ impl Server {
             derives: derives::Derives::default(),
             peer_weights: 0,
             events: Vec::new(),
-            handing: None,
+            switching: None,
             sessions: sessions::Sessions::new(&settings.server)?,
             readiness: None,
             directory: directory::Directory::new(node.clone(), &settings)?,
@@ -293,10 +293,10 @@ impl Server {
         self.sessions.watch_pools(trace);
     }
 
-    /// Releases the server's listeners and trace synchronously after a completed handover, then
+    /// Releases the server's listeners and trace synchronously after a completed switchover, then
     /// drops the large storage descriptor table and ledger off the critical path so the caller's
-    /// handover boundary does not block on tens of thousands of `close(2)` calls.
-    pub(super) fn drop_after_handover(self) {
+    /// switchover boundary does not block on tens of thousands of `close(2)` calls.
+    pub(super) fn drop_after_switchover(self) {
         let Self {
             listener,
             tcp,
@@ -315,7 +315,7 @@ impl Server {
             moves,
             derives,
             events,
-            handing,
+            switching,
             sessions,
             directory,
             trace,
@@ -323,7 +323,7 @@ impl Server {
         } = self;
         drop((
             listener, tcp, clients, peers, allocating, totals, reclaim, shootdowns, kv_storage,
-            moves, derives, events, handing, directory, trace,
+            moves, derives, events, switching, directory, trace,
         ));
         let heavy = (storages, ledger, names, tally, sessions, transfers);
         let _ = std::thread::Builder::new()
@@ -386,9 +386,9 @@ impl Server {
     }
 
     /// Serve, holding the listening socket's `lock`, until `control` asks the server to stop,
-    /// returning `false`, or until a handover it asked for left the server to its successor,
+    /// returning `false`, or until a switchover it asked for left the server to its successor,
     /// returning `true`: the server then holds nothing it may act on, and the caller lets it go
-    /// with the lock, without the socket's cleanup ([`SocketLock::hand_over`]).
+    /// with the lock, without the socket's cleanup ([`SocketLock::disarm`]).
     ///
     /// # Errors
     ///
@@ -396,17 +396,17 @@ impl Server {
     /// answer a boundary that left ([`succession`]).
     pub fn run(&mut self, control: &Control, lock: &service::host::SocketLock) -> io::Result<bool> {
         while !control.stopping() {
-            if let Some(handover) = control.handover() {
-                self.begin_handover(handover);
+            if let Some(switchover) = control.switchover() {
+                self.begin_switchover(switchover);
             }
             if let Some(predecessor) = control.rebinding() {
                 self.rebind(predecessor)?;
             }
-            if let Some(outcome) = self.step_handover(lock)? {
+            if let Some(outcome) = self.step_switchover(lock)? {
                 self.retire()?;
                 // The success is told once the server let go of everything: its owner then
-                // knows the thread ends without acting on anything ([`Control::handed`]).
-                control.hand_over_done();
+                // knows the thread ends without acting on anything ([`Control::switched`]).
+                control.switchover_done();
                 let _ = outcome.send(Ok(()));
                 return Ok(true);
             }
@@ -420,9 +420,9 @@ impl Server {
     /// One wait and the work it makes ready.
     fn turn(&mut self, wake: BorrowedFd<'_>) -> io::Result<()> {
         let pause_clients = self
-            .handing
+            .switching
             .as_ref()
-            .is_some_and(succession::Handing::pause_client_intake);
+            .is_some_and(succession::Switching::pause_client_intake);
         let ids: Vec<ClientId> = self.clients.keys().copied().collect();
         let pidfds = self.shootdowns.pending_pidfds();
         // The buffer pool's thread's notices.
@@ -488,14 +488,14 @@ impl Server {
         for descriptor in self.directory.descriptors() {
             fds.push(PollFd::from_borrowed_fd(descriptor, PollFlags::IN));
         }
-        // Replies from a handover's successor wake the main loop without waiting for `STEP`.
-        if let Some(handing) = &self.handing {
-            fds.push(PollFd::from_borrowed_fd(handing.link_fd(), PollFlags::IN));
+        // Replies from a switchover's successor wake the main loop without waiting for `STEP`.
+        if let Some(switching) = &self.switching {
+            fds.push(PollFd::from_borrowed_fd(switching.link_fd(), PollFlags::IN));
         }
-        // Every wait is a descriptor's: the loop sleeps until one is ready, or, while a handover
+        // Every wait is a descriptor's: the loop sleeps until one is ready, or, while a switchover
         // converges, until its next step is due.
-        let step = self.handing.as_ref().map(|handing| {
-            let wait = handing.wait();
+        let step = self.switching.as_ref().map(|switching| {
+            let wait = switching.wait();
             rustix::time::Timespec {
                 tv_sec: 0,
                 tv_nsec: i64::from(wait.subsec_nanos()),

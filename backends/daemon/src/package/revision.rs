@@ -86,20 +86,20 @@ pub struct Handing {
     pub join_port: u16,
 }
 
-/// Decisive outcome recorded by a target node for a handover revision.
+/// Decisive outcome recorded by a target node for a switchover revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum HandoverOutcome {
+pub enum SwitchoverOutcome {
     Taken,
     Refused { reason: String },
 }
 
-/// Durable answer recorded in `handover.toml` on the handover target node.
+/// Durable answer recorded in `handover.toml` on the switchover target node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HandoverAnswer {
+pub struct SwitchoverAnswer {
     pub revision: u64,
     #[serde(flatten)]
-    pub outcome: HandoverOutcome,
+    pub outcome: SwitchoverOutcome,
 }
 
 /// One stored revision serialized for cross-host leader handover.
@@ -758,8 +758,8 @@ impl Revisions {
         }
     }
 
-    /// Reads this node's last recorded handover answer, if any (`Leadership.tla::answer`).
-    pub fn handover_answer(&self) -> anyhow::Result<Option<HandoverAnswer>> {
+    /// Reads this node's last recorded switchover answer, if any (`Leadership.tla::answer`).
+    pub fn switchover_answer(&self) -> anyhow::Result<Option<SwitchoverAnswer>> {
         let path = self.root.join(HANDOVER);
         match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str(&text)
@@ -770,9 +770,9 @@ impl Revisions {
         }
     }
 
-    /// Persists this node's handover answer synced (`Take` or `Refuse`).
-    pub fn write_handover_answer(&self, answer: &HandoverAnswer) -> anyhow::Result<()> {
-        let text = toml::to_string_pretty(answer).context("printing the handover answer")?;
+    /// Persists this node's switchover answer synced (`Take` or `Refuse`).
+    pub fn write_switchover_answer(&self, answer: &SwitchoverAnswer) -> anyhow::Result<()> {
+        let text = toml::to_string_pretty(answer).context("printing the switchover answer")?;
         write_synced(&self.root.join(HANDOVER), text.as_bytes())
     }
 
@@ -833,9 +833,9 @@ impl Revisions {
     /// to point at `revisions/<number>`.
     pub fn take_converged(&self, number: u64, seconds: f64) -> anyhow::Result<Record> {
         let record = self.record_converged(number, seconds, false)?;
-        self.write_handover_answer(&HandoverAnswer {
+        self.write_switchover_answer(&SwitchoverAnswer {
             revision: number,
-            outcome: HandoverOutcome::Taken,
+            outcome: SwitchoverOutcome::Taken,
         })?;
         self.make_current(number)?;
         Ok(record)
@@ -1427,17 +1427,17 @@ mod tests {
         // Staging writes revision files without making `new` leader of record yet.
         new.stage_import(&exported).unwrap();
         assert_eq!(new.current().unwrap(), None);
-        assert_eq!(new.handover_answer().unwrap(), None);
+        assert_eq!(new.switchover_answer().unwrap(), None);
 
         // Decisive take swaps `current` -> r2 and records `Taken`.
         let taken = new.take_converged(r2, 1.5).unwrap();
         assert_eq!(taken.result, Status::Converged);
         assert_eq!(new.current().unwrap(), Some(r2));
         assert_eq!(
-            new.handover_answer().unwrap(),
-            Some(HandoverAnswer {
+            new.switchover_answer().unwrap(),
+            Some(SwitchoverAnswer {
                 revision: r2,
-                outcome: HandoverOutcome::Taken,
+                outcome: SwitchoverOutcome::Taken,
             })
         );
         let (loaded, _) = new.load(r2).unwrap();

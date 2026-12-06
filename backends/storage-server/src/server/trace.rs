@@ -266,7 +266,7 @@ mod recording {
                     "connected": self.transfers.client.is_some(),
                 },
                 "tasks": self.trace_tasks(),
-                "handing": self.handing.is_some(),
+                "handing": self.switching.is_some(),
             })
         }
 

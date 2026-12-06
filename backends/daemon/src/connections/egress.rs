@@ -441,9 +441,10 @@ mod tests {
 
         let accepting = manager.stop_accepting().await;
         let driving = manager.stop_driving_accepts().await;
-        let (handoff, fds, held) = manager.hand_over().await.unwrap();
+        let mut fds = service::FdTable::new();
+        let (snap, held) = manager.checkpoint(&mut fds).await.unwrap();
         assert_eq!(
-            handoff.connections[0].dialed.as_deref(),
+            snap.connections[0].dialed.as_deref(),
             Some(egress[0].as_str())
         );
         socket.write_all(b" after").await.unwrap();
@@ -451,7 +452,7 @@ mod tests {
         let _replaced = std::mem::ManuallyDrop::new((held, driving, accepting));
 
         let next = CancellationToken::new();
-        let resumed = ConnectionManager::resume(handoff, fds, next.clone()).unwrap();
+        let resumed = ConnectionManager::restore(snap, &mut fds, next.clone()).unwrap();
         assert_eq!(received(&resumed, id, 12).await, b"before after");
         assert_eq!(
             resumed.listener_of(id),

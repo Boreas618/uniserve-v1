@@ -57,9 +57,6 @@ pub(crate) const ADMIN_LISTENER: ListenerId = 1;
 /// whose bytes stay unread for the image that goes on.
 const ACCEPT_GRACE: Duration = Duration::from_secs(2);
 
-/// Inherited `(socket_fd, rx_memfd, tx_memfd)` triples passed across daemon `exec`.
-pub(crate) type HandoffFds = Vec<(OwnedFd, OwnedFd, OwnedFd)>;
-
 /// Log targets of the daemon's OS connection layer (`--log-level-connections`).
 pub const LOG_TARGETS: &[&str] = &["daemon::connections"];
 
@@ -149,9 +146,9 @@ impl std::fmt::Debug for ByteDecision {
     }
 }
 
-/// One preserved connection crossing an in-place daemon `exec`: its socket's kind and listener,
-/// and where its unconsumed received bytes (`rx`) and unwritten response bytes (`tx`) lie in the
-/// two memfds that travel with it (`[read_pos, write_pos)` of each).
+/// One preserved connection crossing an in-place daemon `exec`: its socket's kind, listener,
+/// [`service::FdTable`] slot indices for `(socket, rx_memfd, tx_memfd)`, and where its unconsumed
+/// received bytes (`rx`) and unwritten response bytes (`tx`) lie in those two memfds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ConnectionRecord {
     pub(crate) id: ConnId,
@@ -162,15 +159,18 @@ pub(crate) struct ConnectionRecord {
     #[serde(default)]
     pub(crate) dialed: Option<String>,
     pub(crate) unix: bool,
+    pub(crate) socket_fd: usize,
+    pub(crate) rx_fd: usize,
+    pub(crate) tx_fd: usize,
     pub(crate) rx_read_pos: usize,
     pub(crate) rx_write_pos: usize,
     pub(crate) tx_read_pos: usize,
     pub(crate) tx_write_pos: usize,
 }
 
-/// Complete connection-layer snapshot handed across an in-place daemon `exec`.
+/// Complete connection-layer snapshot crossing an in-place daemon checkpoint/restore boundary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ConnectionsHandoff {
+pub(crate) struct ConnectionsSnapshot {
     pub(crate) machine: HandoffSnapshot,
     pub(crate) connections: Vec<ConnectionRecord>,
     /// Next fresh [`ConnId`] to allocate after `exec`, preventing reuse of IDs already closed in
@@ -517,43 +517,44 @@ impl ConnectionManager {
         })
     }
 
-    /// Restores a connection manager across `exec` from `handoff` and its inherited descriptors
-    /// (`[socket_fd, rx_memfd, tx_memfd]` per connection in `handoff.connections` order): reads
-    /// each connection's buffered bytes back from its memfds into the machine it restores
-    /// (so the handoff file carries none of them), starts each connection's reader and writer
-    /// under `shutdown`, and reports the adoption (`DaemonExecFinish`), whose writes hand every
-    /// unwritten byte to the writers once. The connections keep their bytes unread until a
-    /// consumer is set ([`Self::set_consumer`]).
-    pub(crate) fn resume(
-        mut handoff: ConnectionsHandoff,
-        fds: Vec<(OwnedFd, OwnedFd, OwnedFd)>,
+    /// Restores a connection manager across `exec` from `snap` and `fds`: reads each connection's
+    /// buffered bytes back from its memfds into the machine it restores (so the checkpoint carries
+    /// none of them), starts each connection's reader and writer under `shutdown`, and reports the
+    /// adoption (`DaemonExecFinish`), whose writes hand every unwritten byte to the writers once.
+    /// The connections keep their bytes unread until a consumer is set ([`Self::set_consumer`]).
+    pub(crate) fn restore(
+        mut snap: ConnectionsSnapshot,
+        fds: &mut service::FdTable,
         shutdown: CancellationToken,
     ) -> anyhow::Result<Arc<Self>> {
-        let max_live_id = handoff.connections.iter().map(|c| c.id).max().unwrap_or(0);
-        let max_machine_id = handoff
+        let max_live_id = snap.connections.iter().map(|c| c.id).max().unwrap_or(0);
+        let max_machine_id = snap
             .machine
             .connections
             .keys()
             .copied()
-            .chain(handoff.machine.closed.iter().map(|&(_, hi)| hi))
+            .chain(snap.machine.closed.iter().map(|&(_, hi)| hi))
             .max()
             .unwrap_or(0);
-        let next_id = handoff
+        let next_id = snap
             .next_id
             .max(max_live_id.saturating_add(1))
             .max(max_machine_id.saturating_add(1))
             .max(1);
 
-        let mut sockets = Vec::with_capacity(handoff.connections.len());
-        for (record, (socket_fd, rx_fd, tx_fd)) in handoff.connections.into_iter().zip(fds) {
-            if let Some(entry) = handoff.machine.connections.get_mut(&record.id) {
+        let mut sockets = Vec::with_capacity(snap.connections.len());
+        for record in snap.connections {
+            let socket_fd = fds.take(record.socket_fd)?;
+            let rx_fd = fds.take(record.rx_fd)?;
+            let tx_fd = fds.take(record.tx_fd)?;
+            if let Some(entry) = snap.machine.connections.get_mut(&record.id) {
                 entry.rx_buf = shm::take(rx_fd, record.rx_read_pos, record.rx_write_pos)?;
                 entry.tx_buf = shm::take(tx_fd, record.tx_read_pos, record.tx_write_pos)?;
             }
             sockets.push((record, socket_fd));
         }
 
-        let (machine, adopted) = Connections::restore(handoff.machine);
+        let (machine, adopted) = Connections::restore(snap.machine);
         let intake = intake_of(&machine);
         let engine = machine.engine_alive().then(|| machine.engine_gen());
         let default_limit =
@@ -933,29 +934,29 @@ impl ConnectionManager {
         stop
     }
 
-    /// Holds every connection for an in-place daemon `exec`: stops each connection's reader and
-    /// writer between two system calls (each having reported every byte it read or wrote to the
-    /// machine), then starts the machine's handover (`DaemonExecStart`) and returns the
-    /// serializable handoff, the inherited `(socket_fd, rx_memfd, tx_memfd)` triples, and the
-    /// [`Held`] connections, whose drop gives everything back to this image when the exec does not
-    /// happen.
+    /// Checkpoints every live connection for an in-place daemon `exec`: stops each connection's
+    /// reader and writer between two system calls (each having reported every byte it read or
+    /// wrote to the machine), transitions the machine (`DaemonExecStart`), pushes each socket and
+    /// its `(rx_memfd, tx_memfd)` pair into `fds`, and returns the serializable
+    /// [`ConnectionsSnapshot`] together with the [`Held`] rollback guard.
     ///
-    /// Every connection's unconsumed received bytes and unwritten response bytes, as the machine
-    /// states them, travel in its two memfds, so the handoff file carries none of them.
+    /// Every connection's unconsumed received bytes and unwritten response bytes travel in its
+    /// memfds so the checkpoint payload carries none of them.
     ///
     /// # Errors
     ///
     /// Fails when accepts are still driven (the exec stops them first,
-    /// [`Self::stop_driving_accepts`]), when the machine refuses the handover, or when a memfd or
-    /// a descriptor cannot be made; the connections are given back then.
-    pub(crate) async fn hand_over(
+    /// [`Self::stop_driving_accepts`]), when the machine refuses the checkpoint, or when a memfd
+    /// or a descriptor cannot be made; the connections are given back then.
+    pub(crate) async fn checkpoint(
         self: &Arc<Self>,
-    ) -> io::Result<(ConnectionsHandoff, HandoffFds, Held)> {
+        fds: &mut service::FdTable,
+    ) -> io::Result<(ConnectionsSnapshot, Held)> {
         let stopped: Vec<(ConnId, JoinHandle<Vec<Write>>)> = {
             let mut state = service::lock(&self.state);
             if state.accept_open || state.accept_inflight > 0 {
                 return Err(io::Error::other(
-                    "the connections cannot be handed over while handler calls are driven",
+                    "the connections cannot be checkpointed while handler calls are driven",
                 ));
             }
             state
@@ -986,7 +987,7 @@ impl ConnectionManager {
         let handover = started.into_iter().find_map(|output| match output {
             Output::Handover(handover) => Some(handover),
             Output::Fault(fault) => {
-                warn!(%fault, "the connections machine refused the handover");
+                warn!(%fault, "the connections machine refused the checkpoint");
                 None
             }
             _ => None,
@@ -994,30 +995,30 @@ impl ConnectionManager {
         let Some(handover) = handover else {
             drop(state);
             return Err(io::Error::other(
-                "the connections machine refused the handover",
+                "the connections machine refused the checkpoint",
             ));
         };
-        // The machine states every unwritten byte now, and its handover failure or the next
+        // The machine states every unwritten byte now, and its checkpoint rollback or the next
         // image's adoption hands them to writers again: the stopped writers' writes go.
         held.unwritten.clear();
         let mut snapshot = state.machine.snapshot(&handover);
         held.handover = Some(handover);
         let next_id = state.next_id;
         let mut records = Vec::with_capacity(state.live.len());
-        let mut fds = Vec::with_capacity(state.live.len());
         for (&id, conn) in &state.live {
             let unread = state.machine.unread(id);
             let pending = state.machine.pending_write(id);
-            fds.push((
-                conn.fd.try_clone()?,
-                shm::hold(unread)?,
-                shm::hold(pending)?,
-            ));
+            let socket_fd = fds.push(conn.fd.try_clone()?);
+            let rx_fd = fds.push(shm::hold(unread)?);
+            let tx_fd = fds.push(shm::hold(pending)?);
             records.push(ConnectionRecord {
                 id,
                 listener: conn.listener,
                 dialed: conn.dialed.clone(),
                 unix: conn.unix,
+                socket_fd,
+                rx_fd,
+                tx_fd,
                 rx_read_pos: 0,
                 rx_write_pos: unread.len(),
                 tx_read_pos: 0,
@@ -1030,12 +1031,11 @@ impl ConnectionManager {
         }
         drop(state);
         Ok((
-            ConnectionsHandoff {
+            ConnectionsSnapshot {
                 machine: snapshot,
                 connections: records,
                 next_id,
             },
-            fds,
             held,
         ))
     }

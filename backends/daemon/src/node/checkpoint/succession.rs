@@ -181,21 +181,21 @@ impl Successor {
         }
     }
 
-    /// Begins the storage server's handover to the successor: `hand` asks the server to pass
-    /// itself on at the end of a socket pair it is given (`ClaimHolder::hand_storage`), returning
-    /// where its outcome is told, or `None` when no server serves, and the successor is sent the
-    /// other end. The caller waits for the outcome, as its thread can wait, and states it
-    /// ([`Self::storage_handed`]).
+    /// Begins the storage server's switchover to the successor: `switch` asks the server to pass
+    /// itself on at the end of a socket pair it is given (`ClaimHolder::switch_storage`),
+    /// returning where its outcome is told, or `None` when no server serves, and the successor is
+    /// sent the other end. The caller waits for the outcome, as its thread can wait, and states it
+    /// ([`Self::storage_switched`]).
     ///
     /// # Errors
     ///
     /// Fails when the server cannot be asked or the successor's channel failed.
-    pub(super) fn hand_storage(
+    pub(super) fn switch_storage(
         &mut self,
-        hand: impl FnOnce(UnixStream) -> anyhow::Result<Option<Receiver<Result<(), String>>>>,
+        switch: impl FnOnce(UnixStream) -> anyhow::Result<Option<Receiver<Result<(), String>>>>,
     ) -> anyhow::Result<Option<Receiver<Result<(), String>>>> {
         let (ours, theirs) = UnixStream::pair().context("making the storage server's channel")?;
-        let Some(told) = hand(ours)? else {
+        let Some(told) = switch(ours)? else {
             return Ok(None);
         };
         self.channel
@@ -205,14 +205,14 @@ impl Successor {
         Ok(Some(told))
     }
 
-    /// States the outcome of the storage server's handover ([`Self::hand_storage`]), as its
+    /// States the outcome of the storage server's switchover ([`Self::switch_storage`]), as its
     /// receiver told it.
     ///
     /// # Errors
     ///
     /// Fails when the server did not pass itself on, which it then serves on here; the
     /// successor ends then.
-    pub(super) fn storage_handed(
+    pub(super) fn storage_switched(
         &mut self,
         told: Result<Result<(), String>, std::sync::mpsc::RecvError>,
     ) -> anyhow::Result<()> {
@@ -229,7 +229,7 @@ impl Successor {
         }
     }
 
-    /// Sends the boundary, `handoff` with the `descriptors` it names, and waits for the
+    /// Sends the boundary, `checkpoint` with the `descriptors` it names, and waits for the
     /// successor's answer: `Ok` once it serves.
     ///
     /// # Errors
@@ -238,19 +238,19 @@ impl Successor {
     /// `node`'s) when its refusal did; the caller abandons it otherwise ([`Self::abandon`]).
     pub(super) fn cross(
         &mut self,
-        handoff: Vec<u8>,
+        checkpoint: Vec<u8>,
         descriptors: &[BorrowedFd<'_>],
         node: &str,
     ) -> Result<(), Refusal> {
-        // Carry the serialized boundary in a memfd appended after the handoff's descriptors so
+        // Carry the serialized boundary in a memfd appended after the checkpoint's descriptors so
         // multi-megabyte active stream sessions cross in one page-cache pass instead of chunked
         // Unix-socket writes.
         let sent = (|| -> anyhow::Result<()> {
-            let bytes = handoff.len();
-            let fd = rustix::fs::memfd_create("hlse-handoff", rustix::fs::MemfdFlags::CLOEXEC)
+            let bytes = checkpoint.len();
+            let fd = rustix::fs::memfd_create("hlse-checkpoint", rustix::fs::MemfdFlags::CLOEXEC)
                 .context("creating the boundary's memfd")?;
             let mut file = std::fs::File::from(fd);
-            file.write_all(&handoff)
+            file.write_all(&checkpoint)
                 .context("writing the boundary to its memfd")?;
             file.rewind().context("rewinding the boundary's memfd")?;
             let mut all = Vec::with_capacity(descriptors.len() + 1);
@@ -402,10 +402,10 @@ pub(super) struct Predecessor {
 
 /// What the predecessor sent after the proposal.
 pub(super) enum Sent {
-    /// Its boundary: the handoff, and the descriptors it names.
+    /// Its boundary: the serialized checkpoint and its descriptor table.
     Boundary {
-        handoff: Vec<u8>,
-        descriptors: Vec<OwnedFd>,
+        checkpoint: Vec<u8>,
+        fds: service::FdTable,
     },
     /// It goes on serving.
     Abandoned,
@@ -486,12 +486,12 @@ impl Predecessor {
                         .context("the predecessor's boundary lacks its memfd")?;
                     let mut file = std::fs::File::from(fd);
                     file.rewind().context("rewinding the boundary's memfd")?;
-                    let mut handoff = vec![0u8; bytes];
-                    file.read_exact(&mut handoff)
+                    let mut checkpoint = vec![0u8; bytes];
+                    file.read_exact(&mut checkpoint)
                         .context("reading the boundary from its memfd")?;
                     return Ok(Sent::Boundary {
-                        handoff,
-                        descriptors,
+                        checkpoint,
+                        fds: service::FdTable::from_fds(descriptors),
                     });
                 }
                 ToSuccessor::Abandon => return Ok(Sent::Abandoned),
@@ -535,7 +535,7 @@ impl Predecessor {
                 let handed = UnixStream::pair()
                     .context("making the channel the storage server is handed back through")
                     .and_then(|(ours, theirs)| {
-                        let told = storage.hand_to(ours, None);
+                        let told = storage.switch_to(ours, None);
                         self.channel
                             .send_with(&FromSuccessor::Refused { reason }, &[theirs.as_fd()])
                             .and_then(|()| self.channel.flush())

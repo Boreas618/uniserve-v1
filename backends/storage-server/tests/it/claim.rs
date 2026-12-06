@@ -3,7 +3,8 @@
 //! connection.
 
 use ::storage::protocol::ErrorKind;
-use ::storage::{ClaimClient, ClaimHandoff, Claimant, Error, Mode};
+use ::storage::{ClaimClient, ClaimSnapshot, Claimant, Error, Mode};
+use service::{Checkpointable, FdTable};
 
 use crate::server::{Running, epoch_worker, key, scope};
 
@@ -73,13 +74,14 @@ fn a_claim_crosses_to_a_successor_with_its_connection() {
         .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let (handoff, descriptor) = claim.handoff().unwrap();
-    assert_eq!(handoff.claim, Some(token));
+    let mut fds = FdTable::new();
+    let snap = claim.checkpoint(&mut fds).unwrap();
+    assert_eq!(snap.claim, Some(token));
 
-    // The state crosses a process boundary as bytes.
-    let bytes = serde_json::to_vec(&handoff).unwrap();
-    let handoff: ClaimHandoff = serde_json::from_slice(&bytes).unwrap();
-    let mut successor = ClaimClient::resume(handoff, descriptor).unwrap();
+    // The state crosses a process boundary as bytes alongside the fd table.
+    let bytes = serde_json::to_vec(&snap).unwrap();
+    let snap: ClaimSnapshot = serde_json::from_slice(&bytes).unwrap();
+    let mut successor = <ClaimClient as Checkpointable>::restore(snap, &mut fds, &()).unwrap();
     assert_eq!(successor.deployment(), "model");
 
     // The epoch the predecessor claimed is held, and a new one claims under

@@ -1,5 +1,5 @@
-//! Cross-host leader handover codec, validation, and replica/leader adoption shared by
-//! planned leader handover and in-place daemon exec restoration.
+//! Cross-host leader switchover codec, validation, and replica/leader adoption shared by
+//! planned leader switchover and in-place daemon exec restoration.
 
 use std::sync::Arc;
 
@@ -15,19 +15,16 @@ use crate::observation::record::Recorder;
 use crate::updates::Updater;
 use crate::updates::observe::{Observer, span as observe_span};
 
-/// The formats of the handoff this build writes and reads. Format 4 is a daemon under a
-/// supervisor shell (`service::shell`): its processes are the shell's children, and the lifeline
-/// is the shell's, so the processes' descriptors carry no lifeline ends; the storage server's
-/// state is one MessagePack `bin`. A daemon of an earlier format ran with no shell, so its
-/// processes cannot be supervised by this build across an exec: a node enters the shell by a
-/// fresh start.
-pub(crate) const FORMATS: service::Versions = service::Versions::new(4, 4);
+/// The checkpoint/switchover formats this build writes and reads. Format 5 carries CRIU-style
+/// [`service::Checkpointable`] snapshots with explicit [`service::FdTable`] descriptor slot
+/// indices under a supervisor shell (`service::shell`). A daemon of an earlier format cannot cross
+/// directly into this format: a node enters format 5 by a fresh start.
+pub(crate) const FORMATS: service::Versions = service::Versions::new(5, 5);
 
-
-/// Wire payload sent from the old leader to the target member during a planned leader handover
+/// Wire payload sent from the old leader to the target member during a planned leader switchover
 /// (`Leadership.tla`, `Handover.tla`).
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct HandoverPayload {
+pub(crate) struct SwitchoverPayload {
     pub(crate) format: u32,
     pub(crate) deployment: String,
     pub(crate) revision: u64,
@@ -39,11 +36,11 @@ pub(crate) struct HandoverPayload {
     /// Exported revisions directory including the converging `revision`.
     pub(crate) revisions: crate::package::revision::ExportedRevisions,
     /// Serving replicas and their worlds (`(host, engine_id)` pairs).
-    pub(crate) replicas: Vec<HandoverReplica>,
+    pub(crate) replicas: Vec<SwitchoverReplica>,
     pub(crate) adapters: std::collections::BTreeMap<String, Adapter>,
     pub(crate) admissions_paused: bool,
     /// Polled background jobs carried across the host move (`Handover.tla`).
-    pub(crate) jobs: Vec<HandoverJob>,
+    pub(crate) jobs: Vec<SwitchoverJob>,
     /// Deployment Storage Server peer secret, if issued.
     pub(crate) peer_secret: Option<[u8; 32]>,
     /// Engine interface versions spoken by the active engines.
@@ -57,9 +54,9 @@ pub(crate) struct HandoverPayload {
     pub(crate) launches: Vec<crate::supervision::processes::LaunchRecord>,
 }
 
-/// One replica's state inside [`HandoverPayload`].
+/// One replica's state inside [`SwitchoverPayload`].
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct HandoverReplica {
+pub(crate) struct SwitchoverReplica {
     pub(crate) engine: u64,
     pub(crate) next_engine: u64,
     pub(crate) processes: Vec<(String, u64)>,
@@ -71,21 +68,21 @@ pub(crate) struct HandoverReplica {
     pub(crate) unavailable: Vec<proto::admin::Unavailable>,
 }
 
-/// One polled background job carried by value across hosts inside [`HandoverPayload`].
+/// One polled background job carried by value across hosts inside [`SwitchoverPayload`].
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct HandoverJob {
+pub(crate) struct SwitchoverJob {
     pub(crate) record: Vec<u8>,
     pub(crate) media: Option<(String, Vec<u8>)>,
     pub(crate) started_ns: Option<u64>,
     pub(crate) stream: Option<crate::leader::jobs::ResumeToken>,
 }
 
-/// Serializes `jobs` for cross-host leader handover by copying their media bytes.
-pub(crate) fn serialize_handover_jobs(
+/// Serializes `jobs` for cross-host leader switchover by copying their media bytes.
+pub(crate) fn serialize_switchover_jobs(
     kept: Vec<crate::leader::jobs::SavedJob>,
-) -> Vec<HandoverJob> {
+) -> Vec<SwitchoverJob> {
     kept.into_iter()
-        .map(|job| HandoverJob {
+        .map(|job| SwitchoverJob {
             record: prost::Message::encode_to_vec(&job.record),
             media: job
                 .media
@@ -96,15 +93,15 @@ pub(crate) fn serialize_handover_jobs(
         .collect()
 }
 
-/// Rebuilds [`crate::leader::jobs::SavedJob`] records from a cross-host [`HandoverPayload`].
-pub(crate) fn restore_handover_jobs(
-    handed: Vec<HandoverJob>,
+/// Rebuilds [`crate::leader::jobs::SavedJob`] records from a cross-host [`SwitchoverPayload`].
+pub(crate) fn restore_switchover_jobs(
+    jobs: Vec<SwitchoverJob>,
 ) -> anyhow::Result<Vec<crate::leader::jobs::SavedJob>> {
-    handed
-        .into_iter()
+    jobs.into_iter()
         .map(|job| {
             let record: proto::request::wire::JobRecord =
-                prost::Message::decode(&job.record[..]).context("reading a handed job record")?;
+                prost::Message::decode(&job.record[..])
+                    .context("reading a switchover job record")?;
             let media = match job.media {
                 Some((content_type, bytes)) => {
                     let mapped = proto::media::MappedMedia::copy(&bytes)
@@ -126,27 +123,27 @@ pub(crate) fn restore_handover_jobs(
         .collect()
 }
 
-/// Encodes a [`HandoverPayload`] as MessagePack bytes.
-pub(crate) fn encode_handover(payload: &HandoverPayload) -> anyhow::Result<Vec<u8>> {
-    service::msgpack::encode(payload).context("encoding the leader handover payload")
+/// Encodes a [`SwitchoverPayload`] as MessagePack bytes.
+pub(crate) fn encode_switchover(payload: &SwitchoverPayload) -> anyhow::Result<Vec<u8>> {
+    service::msgpack::encode(payload).context("encoding the leader switchover payload")
 }
 
-/// Decodes and validates a [`HandoverPayload`] before staging or binding anything on the target.
-pub(crate) fn decode_and_validate_handover(
+/// Decodes and validates a [`SwitchoverPayload`] before staging or binding anything on the target.
+pub(crate) fn decode_and_validate_switchover(
     bytes: &[u8],
     expected_deployment: &str,
     expected_host: &str,
-) -> anyhow::Result<(HandoverPayload, Config)> {
-    let payload: HandoverPayload =
-        service::msgpack::decode(bytes).context("decoding the leader handover payload")?;
+) -> anyhow::Result<(SwitchoverPayload, Config)> {
+    let payload: SwitchoverPayload =
+        service::msgpack::decode(bytes).context("decoding the leader switchover payload")?;
     anyhow::ensure!(
         FORMATS.speaks(payload.format),
-        "the handover is of format {}; this image reads formats {FORMATS}",
+        "the switchover is of format {}; this image reads formats {FORMATS}",
         payload.format
     );
     anyhow::ensure!(
         payload.deployment == expected_deployment,
-        "handover names deployment {}, not {expected_deployment}",
+        "switchover names deployment {}, not {expected_deployment}",
         payload.deployment
     );
     if let Some(unspoken) = payload
@@ -163,7 +160,7 @@ pub(crate) fn decode_and_validate_handover(
     config.server_config.api_key = payload.api_key.clone();
     anyhow::ensure!(
         crate::config::leader_host(&config) == expected_host,
-        "handover package names leader {}, not this node ({expected_host})",
+        "switchover package names leader {}, not this node ({expected_host})",
         crate::config::leader_host(&config)
     );
     let stated = Stated::from_paths(payload.stated.clone());
@@ -179,12 +176,12 @@ pub(crate) fn decode_and_validate_handover(
     Ok((payload, config))
 }
 
-/// Adopts every replica of a planned leader handover on the new leader, waiting for each engine
+/// Adopts every replica of a planned leader switchover on the new leader, waiting for each engine
 /// world to attach to `control` (bounded by `timeout` so a crashed old leader never wedges the
 /// committed new leader: any engine that did not attach is left `None` for automatic recovery).
-pub(crate) async fn adopt_handover_replicas(
+pub(crate) async fn adopt_switchover_replicas(
     control: &Arc<EngineControl>,
-    replicas: Vec<HandoverReplica>,
+    replicas: Vec<SwitchoverReplica>,
     config: &Config,
     recorder: &Recorder,
     timeout: std::time::Duration,
@@ -238,7 +235,7 @@ pub(crate) async fn adopt_handover_replicas(
                                     warn!(
                                         replica = index,
                                         engine = replica.engine,
-                                        "engine did not attach across leader handover ({error:#}); \
+                                        "engine did not attach across leader switchover ({error:#}); \
                                          replica will recover on this leader"
                                     );
                                     None
@@ -246,7 +243,7 @@ pub(crate) async fn adopt_handover_replicas(
                             }
                         };
                         Ok(Adopted {
-                            handoff: ReplicaHandoff {
+                            snapshot: ReplicaSnapshot {
                                 control: None,
                                 peer_controls: Vec::new(),
                                 engine: replica.engine,
@@ -273,22 +270,22 @@ pub(crate) async fn adopt_handover_replicas(
                 .map(|handle| {
                     handle
                         .join()
-                        .map_err(|_| anyhow::anyhow!("replica handover adopt thread panicked"))?
+                        .map_err(|_| anyhow::anyhow!("replica switchover adopt thread panicked"))?
                 })
                 .collect::<anyhow::Result<Vec<_>>>()
         })
     })
     .await
-    .context("the handover engines' adoption did not complete")?;
+    .context("the switchover engines' adoption did not complete")?;
     timer.abort();
     result
 }
 
 /// Builds a serving [`Leader`] from already-adopted replicas (shared by in-place exec restoration
-/// and planned cross-host leader handover).
+/// and planned cross-host leader switchover).
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared leader assembly across exec restore and cross-host leader handover"
+    reason = "shared leader assembly across exec restore and cross-host leader switchover"
 )]
 pub(crate) fn build_adopted_leader(
     config: &Config,
@@ -305,18 +302,18 @@ pub(crate) fn build_adopted_leader(
 ) -> anyhow::Result<Arc<Leader>> {
     let mut adopted = adopted.into_iter();
     let Adopted {
-        handoff: first_handoff,
+        snapshot: first_snapshot,
         options,
         served,
         observer,
         client,
-    } = adopted.next().context("the handoff names no replicas")?;
+    } = adopted.next().context("the checkpoint names no replicas")?;
     let served_epoch = served.epoch;
     let first_meta = client
         .as_ref()
         .map(|c| (c.interface(), c.build().map(str::to_owned)));
     let first_served = served.engine_config.clone();
-    let mut relaunches = vec![first_handoff.relaunch];
+    let mut relaunches = vec![first_snapshot.relaunch];
     let leader = Arc::new(
         Leader::finish_optional(
             config,
@@ -328,7 +325,7 @@ pub(crate) fn build_adopted_leader(
             Arc::clone(epoch_records),
             recorder.clone(),
         )
-        .context("finishing the deployment the handoff names")?,
+        .context("finishing the deployment the checkpoint names")?,
     );
     leader.jobs().restore(
         jobs,
@@ -340,32 +337,32 @@ pub(crate) fn build_adopted_leader(
             epoch_records,
             recorder,
             served_epoch,
-            (first_handoff.engine, interface, build.as_deref()),
-            adopted_pids.get(&first_handoff.engine).copied(),
+            (first_snapshot.engine, interface, build.as_deref()),
+            adopted_pids.get(&first_snapshot.engine).copied(),
             (&options, &first_served),
         )?;
     }
     if admissions_paused {
         leader.pause_all();
-        info!("admissions stay closed across the handover");
+        info!("admissions stay closed across the switchover");
     }
     leader.adopt_first(
         options,
-        first_handoff.paused,
-        first_handoff.asleep,
-        first_handoff.sleep_paused,
-        first_handoff.unavailable,
+        first_snapshot.paused,
+        first_snapshot.asleep,
+        first_snapshot.sleep_paused,
+        first_snapshot.unavailable,
         start_monitoring,
     );
     for (index, adopted) in adopted.enumerate() {
         let Adopted {
-            handoff,
+            snapshot,
             options,
             served,
             observer,
             client,
         } = adopted;
-        relaunches.push(handoff.relaunch);
+        relaunches.push(snapshot.relaunch);
         if let Some(client) = &client
             && epoch_records.recorded(served.epoch).is_none()
         {
@@ -373,8 +370,8 @@ pub(crate) fn build_adopted_leader(
                 epoch_records,
                 recorder,
                 served.epoch,
-                (handoff.engine, client.interface(), client.build()),
-                adopted_pids.get(&handoff.engine).copied(),
+                (snapshot.engine, client.interface(), client.build()),
+                adopted_pids.get(&snapshot.engine).copied(),
                 (&options, &served.engine_config),
             )?;
         }
@@ -385,16 +382,16 @@ pub(crate) fn build_adopted_leader(
             Arc::clone(control),
             served,
             observer,
-            handoff.paused,
-            handoff.asleep,
-            handoff.sleep_paused,
-            handoff.unavailable,
+            snapshot.paused,
+            snapshot.asleep,
+            snapshot.sleep_paused,
+            snapshot.unavailable,
         );
     }
     leader.restore_adapters(adapters);
     // A replica whose engine was lost after the previous image decided a rollback starts here,
     // from this image and its environment, when this image serves on; an image executed to
-    // converge a change recovers it with that change, as any replica handed over with no engine.
+    // converge a change recovers it with that change, as any replica checkpointed with no engine.
     if start_monitoring {
         for (replica, relaunch) in leader.replicas().iter().zip(relaunches) {
             if relaunch && replica.client().is_none() {
@@ -405,18 +402,15 @@ pub(crate) fn build_adopted_leader(
     Ok(leader)
 }
 
-
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct ReplicaHandoff {
-    /// The scheduler engine's control connection: its descriptor's index, whether it is a Unix
-    /// socket, and the bytes it received and did not read yet.
-    pub(super) control: Option<(usize, bool, Vec<u8>)>,
+pub(super) struct ReplicaSnapshot {
+    /// The scheduler engine's control connection snapshot.
+    pub(super) control: Option<service::ConnectionSnapshot>,
     /// The control connections of the world's other engines, in the order of `processes` after
-    /// the scheduler's, each stated as `control` is. A peer's process lives under its own
-    /// connection (the member that runs it ends it when that connection closes), so an exec hands
-    /// each over with the scheduler's; a peer whose connection was not handed over has none.
+    /// the scheduler's. A peer's process lives under its own connection (the member that runs it
+    /// ends it when that connection closes), so an exec checkpoints each alongside the scheduler's.
     #[serde(default)]
-    pub(super) peer_controls: Vec<Option<(usize, bool, Vec<u8>)>>,
+    pub(super) peer_controls: Vec<Option<service::ConnectionSnapshot>>,
     pub(super) engine: u64,
     pub(super) next_engine: u64,
     #[serde(default)]
@@ -428,12 +422,10 @@ pub(super) struct ReplicaHandoff {
     pub(super) sleep_paused: bool,
     pub(super) unavailable: Vec<proto::admin::Unavailable>,
     /// The replica's engine was lost, its end proven, after the previous image decided a
-    /// rollback, which left its start to this image (`EngineHandoff::relaunch`). An image that
-    /// does not write the field hands over no such replica.
+    /// rollback, which left its start to this image (`EngineSnapshot::relaunch`).
     #[serde(default)]
     pub(super) relaunch: bool,
 }
-
 
 pub(super) fn replica_options(printed: &str, daemon: &Config) -> anyhow::Result<Config> {
     let mut options = read_config(printed)?;
@@ -456,12 +448,11 @@ pub(super) fn read_config(printed: &str) -> anyhow::Result<Config> {
     Ok(options)
 }
 
-
-/// A replica the exec handed over, adopted by this image: its handoff, the options it serves
-/// with, the launch it serves, its observer and its engine's client (none for a replica that
-/// had no engine).
+/// A replica checkpointed across exec and adopted by this image: its snapshot, the options it
+/// serves with, the launch it serves, its observer and its engine's client (none for a replica
+/// that had no engine).
 pub(crate) struct Adopted {
-    handoff: ReplicaHandoff,
+    snapshot: ReplicaSnapshot,
     options: Config,
     served: proto::config::EngineArgs,
     observer: Arc<Observer>,
@@ -503,7 +494,7 @@ pub(super) fn resolved_adopted_processes(
 /// socket again and greet, so the replicas are adopted on threads of their own, at once.
 pub(super) async fn adopt_replicas(
     control: &Arc<EngineControl>,
-    replicas: Vec<(ReplicaHandoff, crate::engine::control::WorldControls)>,
+    replicas: Vec<(ReplicaSnapshot, crate::engine::control::WorldControls)>,
     config: &Config,
     recorder: &Recorder,
 ) -> anyhow::Result<Vec<Adopted>> {
@@ -558,7 +549,7 @@ pub(super) async fn adopt_replicas(
                             served.engine_config.executable = build.to_owned();
                         }
                         Ok(Adopted {
-                            handoff: replica,
+                            snapshot: replica,
                             options,
                             served,
                             observer,
@@ -598,7 +589,6 @@ pub(super) fn record_adopted(
     epochs.adopt_process(process);
     Ok(())
 }
-
 
 pub(super) fn adopted_epoch(
     epoch: u64,

@@ -53,11 +53,11 @@ pub(super) struct DisconnectedTasks {
     pub(super) clients: Vec<(ClientId, u64, usize)>,
 }
 
-/// The connector process and its connection.
-/// The connector's state as a handover passes it to the successor, no task of it running.
+/// Serializable snapshot of the Mooncake connector supervisor crossing a checkpoint/restore
+/// boundary, with no task in flight.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub(super) struct KvHandoff {
-    process: crate::child::ProcessHandoff,
+pub(super) struct KvSnapshot {
+    process: crate::child::ProcessSnapshot,
     client: Option<ClientId>,
     next: u64,
     offered: Vec<u64>,
@@ -99,12 +99,10 @@ impl KvStorage {
         self.process.configure(settings);
     }
 
-    /// The connector as a handover's successor takes it, once no task of it runs
-    /// ([`Self::is_quiescent`]): its supervisor, its connected client and the pools it was
-    /// given, which it keeps mapped, and the releases still due. The connector process goes on.
-    pub(super) fn hand_over(&self, pidfd: impl FnOnce(&Arc<OwnedFd>) -> usize) -> KvHandoff {
-        KvHandoff {
-            process: self.process.hand_over(pidfd),
+    /// Captures a non-destructive [`KvSnapshot`] once quiescent ([`Self::is_quiescent`]).
+    pub(super) fn checkpoint_ref(&self, pidfd: impl FnOnce(&Arc<OwnedFd>) -> usize) -> KvSnapshot {
+        KvSnapshot {
+            process: self.process.checkpoint_ref(pidfd),
             client: self.client,
             next: self.next,
             offered: self.offered.iter().copied().collect(),
@@ -117,24 +115,23 @@ impl KvStorage {
         self.process.let_go();
     }
 
-    /// The connector a predecessor handed over ([`Self::hand_over`]), its supervisor waiting as
-    /// `restart_after` states, the running process's pidfd given by `pidfd` from its index.
+    /// Restores [`KvStorage`] from [`KvSnapshot`], reattaching the running connector's pidfd.
     ///
     /// # Errors
     ///
-    /// Fails as [`Process::take_over`] does.
-    pub(super) fn take_over(
-        handoff: KvHandoff,
+    /// Fails as [`Process::restore`] does.
+    pub(super) fn restore(
+        snap: KvSnapshot,
         restart_after: crate::child::Backoff,
         pidfd: impl FnOnce(usize) -> std::io::Result<Arc<OwnedFd>>,
     ) -> std::io::Result<Self> {
         Ok(Self {
-            process: Process::take_over(handoff.process, restart_after, pidfd)?,
-            client: handoff.client,
+            process: Process::restore(snap.process, restart_after, pidfd)?,
+            client: snap.client,
             tasks: HashMap::new(),
-            next: handoff.next,
-            offered: handoff.offered.into_iter().collect(),
-            releasing: handoff.releasing.into_iter().collect(),
+            next: snap.next,
+            offered: snap.offered.into_iter().collect(),
+            releasing: snap.releasing.into_iter().collect(),
             lost: Vec::new(),
         })
     }

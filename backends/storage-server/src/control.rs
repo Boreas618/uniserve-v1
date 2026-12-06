@@ -12,19 +12,19 @@ use ::storage::protocol::{ErrorKind, Scope};
 use service::{Endpoint, Endpoints, State};
 
 /// What the owner of a server's thread asks of its loop, and the descriptor that wakes it to
-/// read the ask: to stop, to hand the server over to a successor process, or, in a successor,
+/// read the ask: to stop, to switch the server over to a successor process, or, in a successor,
 /// to re-bind its predecessor's clients to its own process.
 pub struct Control {
     /// An eventfd: written when the owner asks, drained by the loop.
     wake: OwnedFd,
     stop: AtomicBool,
-    /// The handover asked for; taken by the loop.
-    handover: Mutex<Option<crate::server::Handover>>,
+    /// The switchover asked for; taken by the loop.
+    switchover: Mutex<Option<crate::server::Switchover>>,
     /// The predecessor whose clients the loop re-binds to this process; taken by the loop.
     rebind: Mutex<Option<i32>>,
-    /// Whether the server handed itself over and let go of everything: set before the handover's
-    /// success is told, so an owner told it finds it set.
-    handed: AtomicBool,
+    /// Whether the server completed switchover and released everything: set before the outcome
+    /// is sent so the owner observes it immediately.
+    switched: AtomicBool,
 }
 
 impl Control {
@@ -41,9 +41,9 @@ impl Control {
         Ok(Self {
             wake,
             stop: AtomicBool::new(false),
-            handover: Mutex::new(None),
+            switchover: Mutex::new(None),
             rebind: Mutex::new(None),
-            handed: AtomicBool::new(false),
+            switched: AtomicBool::new(false),
         })
     }
 
@@ -57,9 +57,9 @@ impl Control {
         self.stop.load(Ordering::Acquire)
     }
 
-    /// The handover the owner asked for since the last call.
-    pub(crate) fn handover(&self) -> Option<crate::server::Handover> {
-        service::lock(&self.handover).take()
+    /// The switchover the owner asked for since the last call.
+    pub(crate) fn switchover(&self) -> Option<crate::server::Switchover> {
+        service::lock(&self.switchover).take()
     }
 
     /// The predecessor whose clients the owner asked to re-bind since the last call.
@@ -67,15 +67,15 @@ impl Control {
         service::lock(&self.rebind).take()
     }
 
-    /// Records that the server handed itself over and let go of everything it held.
-    pub(crate) fn hand_over_done(&self) {
-        self.handed.store(true, Ordering::Release);
+    /// Records that the server completed switchover and released everything it held.
+    pub(crate) fn switchover_done(&self) {
+        self.switched.store(true, Ordering::Release);
     }
 
-    /// Whether the server handed itself over and let go of everything it held: its thread then
+    /// Whether the server completed switchover and released everything it held: its thread then
     /// ends without acting on anything.
-    pub fn handed(&self) -> bool {
-        self.handed.load(Ordering::Acquire)
+    pub fn switched(&self) -> bool {
+        self.switched.load(Ordering::Acquire)
     }
 
     /// Asks the server to stop.
@@ -84,14 +84,14 @@ impl Control {
         self.notify();
     }
 
-    /// Asks the server to hand itself over to the successor process `handover` names
-    /// ([`crate::server::Handover`]).
-    pub fn hand_to(&self, handover: crate::server::Handover) {
-        *service::lock(&self.handover) = Some(handover);
+    /// Asks the server to switch over to the successor process `switchover` names
+    /// ([`crate::server::Switchover`]).
+    pub fn switch_to(&self, switchover: crate::server::Switchover) {
+        *service::lock(&self.switchover) = Some(switchover);
         self.notify();
     }
 
-    /// Asks the server, a handover's successor, to re-bind every client and peer whose process
+    /// Asks the server, a switchover's successor, to re-bind every client and peer whose process
     /// is `predecessor` to this process, once the predecessor ended.
     pub fn rebind(&self, predecessor: i32) {
         *service::lock(&self.rebind) = Some(predecessor);

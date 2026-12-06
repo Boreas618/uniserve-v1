@@ -34,7 +34,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -51,22 +51,20 @@ use proto::process::{
     Upstream, UsageReport, Welcome, downstream, event, from_member, hello, reply, request,
     to_member, upstream,
 };
-use service::{Connection, Listener, SocketHandoff, Waker};
+use service::{Checkpointable as _, Connection, FdTable, Listener, ListenerSnapshot, Waker};
 
 use crate::supervision::claims::{self, ClaimHolder};
 use crate::supervision::lease::Lease;
 use crate::supervision::supervisor::{
-    Asker, Owner, PreviousImage, ProcessesHandoff, Reaped, Supervisor,
+    Asker, LiveProcess, Owner, PreviousImage, Reaped, Supervisor, SupervisorSnapshot,
 };
 use crate::supervision::{Greeting, Start};
 
-mod handoff;
+mod checkpoint;
 mod leader;
 mod renewal;
 
-pub(crate) use handoff::{
-    ConnectionHandoff, Ended, LocalHandoff, Passed, Refused, ServiceHandoff, resume,
-};
+pub(crate) use checkpoint::{Ended, LocalSnapshot, Passed, Refused, ServiceSnapshot, restore};
 use leader::Held;
 pub(crate) use leader::serve_leader;
 
@@ -74,9 +72,9 @@ pub(crate) use leader::serve_leader;
 /// passed the thread work.
 pub(crate) struct Stop {
     pub(crate) requested: Arc<AtomicBool>,
-    /// Set to stop for an exec: the thread hands what it serves over
-    /// instead of ending its processes.
-    pub(crate) handoff: Arc<AtomicBool>,
+    /// Set to stop for an exec: the thread checkpoints what it serves instead of ending its
+    /// processes.
+    pub(crate) checkpoint: Arc<AtomicBool>,
     /// Fired by a stop, a command or request the daemon sends, and a preparation that ended.
     pub(crate) waker: Waker,
 }
@@ -86,8 +84,8 @@ impl Stop {
         self.requested.load(Ordering::Acquire)
     }
 
-    fn handoff(&self) -> bool {
-        self.handoff.load(Ordering::Acquire)
+    fn checkpoint(&self) -> bool {
+        self.checkpoint.load(Ordering::Acquire)
     }
 }
 
@@ -129,46 +127,36 @@ impl Local {
         }
     }
 
-    /// Hands the supervisor's processes and the claims over: their state,
-    /// and their descriptors appended to `descriptors`.
+    /// Checkpoints the supervisor's processes and this node's claims into `fds`.
     ///
     /// # Errors
     ///
     /// Fails when a descriptor cannot be made. The supervisor then keeps every process, and the
-    /// claims are taken back from their handoff, so the service goes on serving them; a claim
-    /// whose own handoff failed is closed, which the error states.
-    fn hand_over(&mut self, descriptors: &mut Vec<OwnedFd>) -> anyhow::Result<LocalHandoff> {
-        let (claims, claim_descriptors) = self.claims.handoff()?;
-        let (processes, process_descriptors) = match self.supervisor.hand_over() {
-            Ok(handed) => handed,
+    /// claims are restored from their snapshot so the service goes on serving them.
+    fn checkpoint_in_place(&mut self, fds: &mut FdTable) -> anyhow::Result<LocalSnapshot> {
+        let claims = self.claims.checkpoint_in_place(fds)?;
+        let processes = match self.supervisor.checkpoint_in_place(fds) {
+            Ok(snap) => snap,
             Err(error) => {
-                // The supervisor changed nothing; the claims go on from their handoff, as the
-                // successor would take them, with the storage server that serves in the
-                // successor until it hands it back.
                 let node = self.supervisor.host().to_owned();
-                let storage = self.claims.take_handed_storage();
-                match ClaimHolder::adopt(node, self.address, claims, claim_descriptors, storage) {
+                let storage = self.claims.take_switched_storage();
+                match ClaimHolder::restore_with_storage(claims, fds, node, self.address, storage) {
                     Ok(claims) => self.claims = claims,
                     Err(again) => {
                         return Err(anyhow::Error::new(error).context(format!(
-                            "handing the processes over; the claims were not taken back: \
+                            "checkpointing the processes; the claims could not be restored: \
                              {again:#}"
                         )));
                     }
                 }
-                return Err(anyhow::Error::new(error).context("handing the processes over"));
+                return Err(anyhow::Error::new(error).context("checkpointing the processes"));
             }
         };
-        let handoff = LocalHandoff {
+        Ok(LocalSnapshot {
             claims,
-            claim_descriptors: claim_descriptors.len(),
             processes,
-            process_descriptors: process_descriptors.len(),
             address: self.address,
-        };
-        descriptors.extend(claim_descriptors);
-        descriptors.extend(process_descriptors);
-        Ok(handoff)
+        })
     }
 
     /// Has the other nodes reach this node at `address` from now on, as a leader that begins to
@@ -179,39 +167,25 @@ impl Local {
         self.claims.reach(address);
     }
 
-    /// Goes on with the handoff of [`Local::hand_over`], taking its
-    /// descriptors from `descriptors`, with `storage`, the storage server the previous process
-    /// passed on before ([`ClaimHolder::hand_storage`]).
-    fn adopt(
+    /// Restores [`Local`] from [`LocalSnapshot`] and `fds`, with `storage`, the storage server
+    /// switched over before the boundary.
+    fn restore_from(
         host: String,
-        handoff: LocalHandoff,
-        descriptors: &mut std::vec::IntoIter<OwnedFd>,
+        snap: LocalSnapshot,
+        fds: &mut FdTable,
         adopted_launches: &[proto::config::EngineArgs],
         storage: Option<storage_server::Storage>,
         previous: Option<PreviousImage>,
     ) -> anyhow::Result<Self> {
-        let claims: Vec<OwnedFd> = descriptors
-            .by_ref()
-            .take(handoff.claim_descriptors)
-            .collect();
-        let processes: Vec<OwnedFd> = descriptors
-            .by_ref()
-            .take(handoff.process_descriptors)
-            .collect();
-        anyhow::ensure!(
-            claims.len() == handoff.claim_descriptors
-                && processes.len() == handoff.process_descriptors,
-            "the service's handoff lacks descriptors"
-        );
         let mut supervisor =
-            Supervisor::adopt(host.clone(), handoff.processes, processes, previous)?;
+            Supervisor::restore(snap.processes, fds, &host)?.with_previous(previous);
         let mut claims =
-            ClaimHolder::adopt(host, handoff.address, handoff.claims, claims, storage)?;
+            ClaimHolder::restore_with_storage(snap.claims, fds, host, snap.address, storage)?;
         if supervisor.has_unaccounted_gpus() {
             let retained = claims.retained_device_epochs();
             supervisor.reconstruct_adopted(adopted_launches, retained.as_ref());
         }
-        Ok(Self::new(supervisor, claims, handoff.address))
+        Ok(Self::new(supervisor, claims, snap.address))
     }
 
     /// Replies to one request for this node, served for `owner` as `asker` asked: a launch's exit
@@ -507,9 +481,9 @@ pub(crate) struct Membership {
     /// ([`super::lease::exec_floor`], `CLOCK_MONOTONIC` in nanoseconds), 0 for none: the member
     /// holds its lease through that exec, so its launches count as ended no earlier.
     pub(crate) held: u64,
-    /// Handover outcome reported in the member's `Join` hello (`(revision, taken, refused)`),
-    /// if the member restarted after answering a handover (`Leadership.tla::Resume`).
-    pub(crate) rejoin_handover: Option<(u64, bool, String)>,
+    /// Switchover outcome reported in the member's `Join` hello (`(revision, taken, refused)`),
+    /// if the member restarted after answering a switchover (`Leadership.tla::Resume`).
+    pub(crate) rejoin_switchover: Option<(u64, bool, String)>,
     /// Whether this member daemon handles `ToMember::MemberExec` in-place upgrades and rollbacks.
     pub(crate) supports_exec: bool,
 }
@@ -634,16 +608,16 @@ impl Joins {
                         .filter(|deployment| *deployment == query.deployment)
                         .and_then(|deployment| crate::package::revision::directory(deployment).ok())
                         .and_then(|dir| crate::package::revision::Revisions::open(dir).ok())
-                        .and_then(|revs| revs.handover_answer().ok().flatten());
+                        .and_then(|revs| revs.switchover_answer().ok().flatten());
                     match answer {
                         Some(answer) if answer.revision == query.revision => match answer.outcome {
-                            crate::package::revision::HandoverOutcome::Taken => HandoverStatus {
+                            crate::package::revision::SwitchoverOutcome::Taken => HandoverStatus {
                                 revision: query.revision,
                                 known: true,
                                 taken: true,
                                 refused: String::new(),
                             },
-                            crate::package::revision::HandoverOutcome::Refused { reason } => {
+                            crate::package::revision::SwitchoverOutcome::Refused { reason } => {
                                 HandoverStatus {
                                     revision: query.revision,
                                     known: true,
@@ -709,7 +683,7 @@ impl Joins {
             };
             let sent = connection.deliver(&welcome).is_ok();
             if let (Ok(version), Some(member), true) = (agreed, member, sent) {
-                let rejoin_handover = (member.handover_revision != 0).then_some((
+                let rejoin_switchover = (member.handover_revision != 0).then_some((
                     member.handover_revision,
                     member.handover_taken,
                     member.handover_refused,
@@ -726,7 +700,7 @@ impl Joins {
                     lease,
                     heard: super::lease::monotonic_ns(),
                     held: 0,
-                    rejoin_handover,
+                    rejoin_switchover,
                     supports_exec: member.supports_exec,
                 });
             }
@@ -744,9 +718,9 @@ impl Joins {
         )
     }
 
-    /// Hands the join listener to the next daemon image across an exec.
-    pub(crate) fn hand_over(self) -> (OwnedFd, ::service::Endpoint) {
-        self.listener.hand_over()
+    /// Checkpoints the join listener into `fds` across an exec.
+    pub(crate) fn checkpoint(self, fds: &mut FdTable) -> std::io::Result<ListenerSnapshot> {
+        self.listener.checkpoint(fds)
     }
 }
 
@@ -928,10 +902,7 @@ fn publish(local: &Local, table: &ProcessTable) {
 
 /// Whether `row` and `process` are the same process: one launch generation of
 /// one worker group's rank.
-fn same_process(
-    row: &proto::admin::ManagedProcess,
-    process: &crate::supervision::supervisor::ProcessHandoff,
-) -> bool {
+fn same_process(row: &proto::admin::ManagedProcess, process: &LiveProcess) -> bool {
     row.group == process.group
         && row.rank == u64::from(process.rank)
         && row.generation == process.generation
@@ -988,20 +959,20 @@ pub(crate) struct Updater {
     /// connections greet and close: the daemon's next image must speak each to go on with
     /// them.
     pub(crate) spoken: SpokenTable,
-    /// Planned leader handover commands sent from the leader node orchestration.
-    pub(crate) handover: Receiver<HandoverOp>,
+    /// Planned leader switchover commands sent from the leader node orchestration.
+    pub(crate) switchover: Receiver<SwitchoverOp>,
 }
 
-/// Information about a joined target member ready for a planned leader handover.
+/// Information about a joined target member ready for a planned leader switchover.
 #[derive(Debug, Clone)]
-pub(crate) struct HandoverTarget {
+pub(crate) struct SwitchoverTarget {
     pub(crate) address: String,
     pub(crate) peer_secret: Option<[u8; 32]>,
 }
 
-/// Decisive outcome received from the target member for a planned leader handover.
+/// Decisive outcome received from the target member for a planned leader switchover.
 #[derive(Debug, Clone)]
-pub(crate) enum HandoverOutcome {
+pub(crate) enum SwitchoverOutcome {
     Taken {
         requests: String,
         process: String,
@@ -1019,18 +990,18 @@ pub(crate) struct MemberExecOutcome {
     pub(crate) errors: Vec<(String, String)>,
 }
 
-/// Commands sent from the leader node into `LeaderService` for planned leader handover and
+/// Commands sent from the leader node into `LeaderService` for planned leader switchover and
 /// multi-node member-daemon exec coordination.
-pub(crate) enum HandoverOp {
+pub(crate) enum SwitchoverOp {
     Check {
         target: String,
-        reply: Sender<anyhow::Result<HandoverTarget>>,
+        reply: Sender<anyhow::Result<SwitchoverTarget>>,
     },
     Send {
         target: String,
         revision: u64,
         state: Vec<u8>,
-        reply: Sender<HandoverOutcome>,
+        reply: Sender<SwitchoverOutcome>,
     },
     Finish {
         target: String,
@@ -1053,19 +1024,19 @@ pub(crate) enum HandoverOp {
     },
     MemberExecCommit,
     MemberExecCancel,
-    /// Pass the node's storage server on to the daemon's successor process at the other end of
-    /// `channel` (`ClaimHolder::hand_storage`), replying with where its outcome is told.
-    HandStorage {
+    /// Switch the node's storage server over to the daemon's successor process at the other end of
+    /// `channel` (`ClaimHolder::switch_storage`), replying with where its outcome is told.
+    SwitchStorage {
         channel: std::os::unix::net::UnixStream,
-        reply: Sender<StorageHandover>,
+        reply: Sender<StorageSwitchover>,
     },
-    /// Go on with the storage server a successor that did not go on handed back
+    /// Go on with the storage server a successor that did not go on returned
     /// (`ClaimHolder::take_storage_back`).
     TakeStorageBack(Box<storage_server::Storage>),
 }
 
-/// Where a storage server handover reports its outcome once begun, or `None` when no server serves.
-pub(super) type StorageHandover = anyhow::Result<Option<Receiver<Result<(), String>>>>;
+/// Where a storage server switchover reports its outcome once begun, or `None` when no server serves.
+pub(super) type StorageSwitchover = anyhow::Result<Option<Receiver<Result<(), String>>>>;
 
 /// In-flight member-daemon exec or rollback round tracked inside `LeaderService`.
 struct ActiveMemberExec {
@@ -1076,8 +1047,8 @@ struct ActiveMemberExec {
     reply: Sender<MemberExecOutcome>,
 }
 
-/// Live runtime state of a member daemon service, handed between `serve_member`, `serve.rs`,
-/// and `MemberHandoff` without disturbing supervised processes, Storage Server, or the leader link.
+/// Live runtime state of a member daemon service, passed between `serve_member`, `serve.rs`,
+/// and `MemberCheckpoint` without disturbing supervised processes, Storage Server, or the leader link.
 pub(crate) struct MemberState {
     pub(crate) local: Local,
     pub(crate) leader: Connection,
@@ -1085,9 +1056,9 @@ pub(crate) struct MemberState {
     pub(crate) lease: Option<Lease>,
 }
 
-/// Failure returned by [`MemberState::hand_over`], carrying `state` intact when nothing was
-/// handed over yet.
-pub(crate) struct MemberHandOverError {
+/// Failure returned by [`MemberState::checkpoint`], carrying `state` intact when nothing was
+/// checkpointed yet.
+pub(crate) struct MemberCheckpointError {
     pub(crate) state: Option<Box<MemberState>>,
     pub(crate) error: anyhow::Error,
 }
@@ -1125,74 +1096,63 @@ impl MemberState {
             .map_err(anyhow::Error::from)
     }
 
-    /// Serializes this member's service state and collects its inherited descriptors for
-    /// succession.
-    /// On a pre-handoff failure returns `state: Some(self)` intact alongside the error; if
-    /// `leader`'s descriptor fails after `local` was already handed over, returns `state: None`.
-    pub(crate) fn hand_over(
+    /// Checkpoints this member's service state into `fds` for succession.
+    /// On a pre-checkpoint failure returns `state: Some(self)` intact alongside the error; if
+    /// `leader`'s checkpoint fails after `local` was already checkpointed, returns `state: None`.
+    pub(crate) fn checkpoint(
         mut self,
-    ) -> Result<(ServiceHandoff, Vec<OwnedFd>), MemberHandOverError> {
-        if !self.leader.passes_on() {
-            return Err(MemberHandOverError {
+        fds: &mut FdTable,
+    ) -> Result<ServiceSnapshot, MemberCheckpointError> {
+        if !self.leader.can_checkpoint() {
+            return Err(MemberCheckpointError {
                 state: Some(Box::new(self)),
                 error: anyhow::anyhow!("the leader connection still has frames to write"),
             });
         }
-        let mut descriptors = Vec::new();
-        let local = match self.local.hand_over(&mut descriptors) {
-            Ok(handed) => handed,
+        let local = match self.local.checkpoint_in_place(fds) {
+            Ok(snap) => snap,
             Err(error) => {
-                return Err(MemberHandOverError {
+                return Err(MemberCheckpointError {
                     state: Some(Box::new(self)),
                     error,
                 });
             }
         };
-        let leader = match self.leader.hand_over() {
-            Ok(handed) => handed,
+        let leader = match self.leader.checkpoint(fds) {
+            Ok(snap) => snap,
             Err(error) => {
-                return Err(MemberHandOverError {
+                return Err(MemberCheckpointError {
                     state: None,
                     error: anyhow::Error::from(error),
                 });
             }
         };
-        let handoff = ServiceHandoff::Member {
+        Ok(ServiceSnapshot::Member {
             local: Box::new(local),
-            leader: ConnectionHandoff::of(&leader),
+            leader,
             version: self.version,
             lease: self.lease,
-        };
-        let mut ordered = vec![leader.descriptor];
-        ordered.extend(descriptors);
-        Ok((handoff, ordered))
+        })
     }
 
-    /// Restores a live [`MemberState`] from a handed-over [`ServiceHandoff::Member`], with
-    /// `storage`, the storage server the previous process passed on before
-    /// ([`ClaimHolder::hand_storage`]).
-    pub(crate) fn adopt(
+    /// Restores a live [`MemberState`] from a checkpointed [`ServiceSnapshot::Member`] and `fds`,
+    /// with `storage`, the storage server switched over before the boundary.
+    pub(crate) fn restore(
         host: String,
-        handoff: ServiceHandoff,
-        descriptors: Vec<OwnedFd>,
+        snap: ServiceSnapshot,
+        fds: &mut FdTable,
         storage: Option<storage_server::Storage>,
         previous: Option<PreviousImage>,
     ) -> anyhow::Result<Self> {
-        let mut descriptors = descriptors.into_iter();
-        let leader_fd = descriptors
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("the member service handoff lacks its leader socket"))?;
-        match handoff {
-            ServiceHandoff::Member {
+        match snap {
+            ServiceSnapshot::Member {
                 leader,
                 version,
                 lease,
                 local,
             } => {
-                let leader = leader.resume(leader_fd)?;
-                let mut rest: std::vec::IntoIter<OwnedFd> =
-                    descriptors.collect::<Vec<_>>().into_iter();
-                let local = Local::adopt(host, *local, &mut rest, &[], storage, previous)?;
+                let leader = Connection::restore(leader, fds, &())?;
+                let local = Local::restore_from(host, *local, fds, &[], storage, previous)?;
                 Ok(Self {
                     local,
                     leader,
@@ -1200,8 +1160,8 @@ impl MemberState {
                     lease,
                 })
             }
-            ServiceHandoff::Leader { .. } => {
-                anyhow::bail!("expected a member service handoff, got a leader handoff")
+            ServiceSnapshot::Leader { .. } => {
+                anyhow::bail!("expected a member service snapshot, got a leader snapshot")
             }
         }
     }
@@ -1213,12 +1173,12 @@ pub(crate) struct IncomingMemberExec {
     pub(crate) state: MemberState,
 }
 
-/// In-flight handover state tracked inside `LeaderService`.
-enum ActiveHandover {
+/// In-flight planned leader switchover state tracked inside `LeaderService`.
+enum ActiveSwitchover {
     AwaitingReply {
         target: String,
         revision: u64,
-        reply: Sender<HandoverOutcome>,
+        reply: Sender<SwitchoverOutcome>,
     },
     Taken {
         target: String,
@@ -1228,9 +1188,9 @@ enum ActiveHandover {
     },
 }
 
-/// A planned leader handover received by a member daemon, returned by [`serve_member`] without
+/// A planned leader switchover received by a member daemon, returned by [`serve_member`] without
 /// terminating this node's supervised processes or Storage Server.
-pub(crate) struct IncomingHandover {
+pub(crate) struct IncomingSwitchover {
     pub(crate) revision: u64,
     pub(crate) state: Vec<u8>,
     pub(crate) local: Local,
@@ -1292,8 +1252,8 @@ pub(crate) struct LeaderService {
     /// exec of the daemon passes.
     directing: Vec<(Owner, Asker, Request)>,
     updater: Updater,
-    /// Active planned leader handover, if one is in progress.
-    handover: Option<ActiveHandover>,
+    /// Active planned leader switchover, if one is in progress.
+    switchover: Option<ActiveSwitchover>,
     /// Monotonic identifier for `ToMember::MemberExec` and `MemberExecRollback` rounds.
     next_member_exec: u64,
     /// Coordinated member-daemon exec or rollback awaiting member replies, if in progress.
@@ -1317,10 +1277,10 @@ pub(crate) fn run_leader(mut service: LeaderService, stop: &mut Stop) -> anyhow:
                 .collect(),
             storage: service.local.claims.version(),
         };
-        // The service hands over between two rounds at which every connection can pass on:
+        // The service checkpoints between two rounds at which every connection can checkpoint:
         // a round writes what a connection still had to write.
-        if stop.handoff() && service.passes_on() {
-            return Ok(match service.hand_over()? {
+        if stop.checkpoint() && service.can_checkpoint() {
+            return Ok(match service.checkpoint()? {
                 Ok(passed) => Ended::Passed(Box::new(passed)),
                 Err((service, error)) => Ended::Refused(Refused {
                     error,
@@ -1333,7 +1293,7 @@ pub(crate) fn run_leader(mut service: LeaderService, stop: &mut Stop) -> anyhow:
             return Ok(Ended::Stopped);
         }
         service.round()?;
-        if let Some(done) = service.take_finished_handover() {
+        if let Some(done) = service.take_finished_switchover() {
             // `Handover.tla::OldStop` strictly before `OldEnd`: drop member links without sending
             // `Released` (target is already leader), reap every local process on the old host
             // first, then drop `service` (which stops the old Storage Server) before acknowledging.
@@ -1349,8 +1309,8 @@ pub(crate) fn run_leader(mut service: LeaderService, stop: &mut Stop) -> anyhow:
 }
 
 /// Runs a member's service until the leader's connection closes, its lease runs out, or
-/// `stop`. Returns what it served when `stop` asks for an exec's handoff, itself when that
-/// handoff failed with nothing passed on, and `Stopped` once it stopped.
+/// `stop`. Returns what it served when `stop` asks for an exec's checkpoint, itself when that
+/// checkpoint failed with nothing passed on, and `Stopped` once it stopped.
 ///
 /// A member that holds a lease (`lease`, [`super::lease`]) sends the leader a heartbeat every
 /// tenth of its term and takes the leader's renewals; once its lease runs out it ends every
@@ -1364,15 +1324,15 @@ pub(crate) fn serve_member(
     mut lease: Option<Lease>,
     stop: &mut Stop,
 ) -> anyhow::Result<Ended> {
-    // Reassembled planned leader handover payload: `(revision, total_bytes, buffer)`.
-    let mut incoming_handover: Option<(u64, usize, Vec<u8>)> = None;
+    // Reassembled planned leader switchover payload: `(revision, total_bytes, buffer)`.
+    let mut incoming_switchover: Option<(u64, usize, Vec<u8>)> = None;
     enum PendingMemberExec {
         Exec(MemberExec),
         Rollback(u64),
     }
     let mut pending_exec: Option<PendingMemberExec> = None;
     loop {
-        if leader.passes_on()
+        if leader.can_checkpoint()
             && let Some(pending) = pending_exec.take()
         {
             let state = MemberState {
@@ -1391,12 +1351,12 @@ pub(crate) fn serve_member(
                 },
             });
         }
-        // The service hands over between two rounds at which the leader's connection can pass
-        // on: a round writes what it still had to write.
-        if stop.handoff() && leader.passes_on() {
-            let mut descriptors = Vec::new();
-            let local = match local.hand_over(&mut descriptors) {
-                Ok(handed) => handed,
+        // The service checkpoints between two rounds at which the leader's connection can
+        // checkpoint: a round writes what it still had to write.
+        if stop.checkpoint() && leader.can_checkpoint() {
+            let mut fds = FdTable::new();
+            let local = match local.checkpoint_in_place(&mut fds) {
+                Ok(snap) => snap,
                 Err(error) => {
                     return Ok(Ended::Refused(Refused {
                         error,
@@ -1406,18 +1366,16 @@ pub(crate) fn serve_member(
                     }));
                 }
             };
-            let leader = leader.hand_over()?;
-            let handoff = ServiceHandoff::Member {
+            let leader = leader.checkpoint(&mut fds)?;
+            let snapshot = ServiceSnapshot::Member {
                 local: Box::new(local),
-                leader: ConnectionHandoff::of(&leader),
+                leader,
                 version,
                 lease,
             };
-            let mut ordered = vec![leader.descriptor];
-            ordered.extend(descriptors);
             return Ok(Ended::Passed(Box::new(Passed {
-                handoff,
-                descriptors: ordered,
+                snapshot,
+                fds,
                 updater: None,
             })));
         }
@@ -1485,9 +1443,9 @@ pub(crate) fn serve_member(
                     kind: Some(to_member::Kind::HandoverPart(part)),
                 })) => {
                     let total = usize::try_from(part.total).unwrap_or(usize::MAX);
-                    let entry = match &mut incoming_handover {
+                    let entry = match &mut incoming_switchover {
                         Some(entry) if entry.0 == part.revision && entry.1 == total => entry,
-                        _ => incoming_handover.insert((
+                        _ => incoming_switchover.insert((
                             part.revision,
                             total,
                             Vec::with_capacity(total.min(16 << 20)),
@@ -1495,15 +1453,15 @@ pub(crate) fn serve_member(
                     };
                     entry.2.extend_from_slice(&part.data);
                     if entry.2.len() >= total {
-                        let Some((revision, _, state)) = incoming_handover.take() else {
-                            unreachable!("incoming_handover was just populated");
+                        let Some((revision, _, state)) = incoming_switchover.take() else {
+                            unreachable!("incoming_switchover was just populated");
                         };
                         tracing::info!(
                             revision,
                             bytes = state.len(),
-                            "received planned leader handover payload from leader"
+                            "received planned leader switchover payload from leader"
                         );
-                        return Ok(Ended::Handover(Box::new(IncomingHandover {
+                        return Ok(Ended::Switchover(Box::new(IncomingSwitchover {
                             revision,
                             state,
                             local,
@@ -1547,7 +1505,7 @@ pub(crate) fn serve_member(
                             leader = new_leader;
                             version = new_version;
                             lease = new_lease;
-                            incoming_handover = None;
+                            incoming_switchover = None;
                             break;
                         }
                         Ok(None) => {
@@ -1564,7 +1522,7 @@ pub(crate) fn serve_member(
                 Ok(Some(ToMember {
                     kind: Some(to_member::Kind::MemberExec(request)),
                 })) => {
-                    if leader.passes_on() {
+                    if leader.can_checkpoint() {
                         return Ok(Ended::MemberExec(Box::new(IncomingMemberExec {
                             request,
                             state: MemberState {
@@ -1591,7 +1549,7 @@ pub(crate) fn serve_member(
                 Ok(Some(ToMember {
                     kind: Some(to_member::Kind::MemberExecRollback(rollback)),
                 })) => {
-                    if leader.passes_on() {
+                    if leader.can_checkpoint() {
                         return Ok(Ended::MemberExecRollback {
                             id: rollback.id,
                             state: Box::new(MemberState {

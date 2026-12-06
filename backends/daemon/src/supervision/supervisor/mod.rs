@@ -1130,82 +1130,87 @@ fn session_lives(leader: u32) -> bool {
 }
 
 impl Supervisor {
-    /// The processes this node supervises now, those ending among them, named as `hand_over`
-    /// names them and without giving any of them up: what the daemon's process table reports to
-    /// the admin API.
-    pub(crate) fn live(&self) -> Vec<ProcessHandoff> {
+    /// Summary of the processes this node currently supervises (including ending ones) for the
+    /// daemon's process table, without transferring ownership.
+    pub(crate) fn live(&self) -> Vec<LiveProcess> {
         self.children
             .iter()
-            .map(|(key, child)| ProcessHandoff::of(key, child))
+            .map(|(key, child)| LiveProcess::of(key, child))
             .chain(
                 self.ending
                     .iter()
-                    .map(|ending| ProcessHandoff::of(&ending.key, &ending.child)),
+                    .map(|ending| LiveProcess::of(&ending.key, &ending.child)),
             )
             .collect()
     }
 
-    /// Hands every process, those ending among them with the stops they end, and every
-    /// reservation to this daemon's next in a exec, which goes on with them
-    /// ([`Supervisor::adopt`]): their keys, and a pidfd for each process followed by each
-    /// reservation's socket, then the exit reason file of each process that has one, in the processes' order, then the shared memory file of each
-    /// process that has one, in the processes' order, and last the GPU registration's, in
-    /// `descriptors`. The next image that predates either kind of file takes the descriptors it
-    /// knows by their places from both ends and drops the ones it does not.
-    /// This daemon supervises nothing afterwards.
+    /// Checkpoints every supervised process (including ending ones and pending stops), every
+    /// socket reservation, and the node's GPU claims into `fds`, leaving this supervisor holding
+    /// nothing afterwards.
     ///
     /// # Errors
     ///
-    /// Fails when a process's pidfd cannot be opened; the supervisor keeps
-    /// every process then.
-    pub(crate) fn hand_over(&mut self) -> std::io::Result<(ProcessesHandoff, Vec<OwnedFd>)> {
+    /// Fails when a descriptor cannot be duplicated; this supervisor keeps all processes and GPU
+    /// claims intact on error.
+    pub(crate) fn checkpoint_in_place(
+        &mut self,
+        fds: &mut ::service::FdTable,
+    ) -> std::io::Result<SupervisorSnapshot> {
         let count = self.children.len() + self.ending.len();
         let mut processes = Vec::with_capacity(count);
-        let mut descriptors = Vec::with_capacity(count + self.reservations.len());
-        let mut reasons = Vec::new();
-        let mut shareds = Vec::new();
+        let mut staged_procs = Vec::with_capacity(count);
         let running = self.children.iter().map(|(key, child)| (key, child, None));
         let ending = self.ending.iter().map(|ending| {
-            let handoff = EndingHandoff {
+            let snap = EndingSnapshot {
                 report: ending.report,
                 reason: ending.reason.clone(),
                 killed: ending.killed,
             };
-            (&ending.key, &ending.child, Some(handoff))
+            (&ending.key, &ending.child, Some(snap))
         });
         for (key, child, ending) in running.chain(ending) {
-            let (pidfd, reason, shared) = child.hand_over_descriptors()?;
-            descriptors.push(pidfd);
-            let mut process = ProcessHandoff::of(key, child);
-            process.ending = ending;
-            if let Some(reason) = reason {
-                reasons.push(reason);
-                process.reason = true;
-            }
-            if let Some(shared) = shared {
-                shareds.push(shared);
-                process.shared_memory = true;
-            }
-            processes.push(process);
+            let (pidfd, reason, shared) = child.checkpoint_descriptors()?;
+            staged_procs.push((key, child, ending, pidfd, reason, shared));
         }
-        let mut reservations = Vec::with_capacity(self.reservations.len());
+        let mut staged_reservations = Vec::with_capacity(self.reservations.len());
         for (&id, reservation) in &self.reservations {
-            reservations.push(ReservationHandoff {
-                id,
-                owner: reservation.owner,
-                group: reservation.group.clone(),
-            });
-            descriptors.push(OwnedFd::from(reservation.listener.try_clone()?));
+            let fd = OwnedFd::from(reservation.listener.try_clone()?);
+            staged_reservations.push((id, reservation.owner, reservation.group.clone(), fd));
         }
-        descriptors.extend(reasons);
-        descriptors.extend(shareds);
-        let (gpus, registration) = self.gpus.hand_over()?;
-        descriptors.push(registration);
+        // Only mutate `self` once every descriptor clone above has succeeded.
+        let gpus = self.gpus.checkpoint_in_place(fds)?;
+        for (key, child, ending, pidfd, reason, shared) in staged_procs {
+            let pidfd = fds.push(pidfd);
+            let reason_fd = reason.map(|fd| fds.push(fd));
+            let shared_fd = shared.map(|fd| fds.push(fd));
+            processes.push(ProcessSnapshot {
+                owner: key.owner,
+                asker: key.asker,
+                group: key.group.clone(),
+                rank: key.rank,
+                generation: key.generation,
+                pid: child.id(),
+                pidfd,
+                reason_fd,
+                shared_fd,
+                ending,
+                gpus: Some(child.gpus.clone()),
+            });
+        }
+        let reservations = staged_reservations
+            .into_iter()
+            .map(|(id, owner, group, fd)| ReservationSnapshot {
+                id,
+                owner,
+                group,
+                fd: fds.push(fd),
+            })
+            .collect();
         self.reservations.clear();
         let stopping = self
             .stopping
             .drain(..)
-            .map(|stopping| StoppingHandoff {
+            .map(|stopping| StoppingSnapshot {
                 asker: stopping.asker,
                 request: stopping.request,
                 keys: stopping.keys,
@@ -1213,85 +1218,59 @@ impl Supervisor {
             })
             .collect();
         // The next image supervises them now, through their pidfds, and has the shell, their
-        // parent, reap them. Replies of stops that ended go with the service's handoff.
+        // parent, reap them. Replies of stops that ended go with the service's checkpoint.
         self.children.clear();
         self.ending.clear();
-        Ok((
-            ProcessesHandoff {
-                gpus,
-                processes,
-                reservations,
-                next_reservation: self.next_reservation,
-                stopping,
-            },
-            descriptors,
-        ))
+        Ok(SupervisorSnapshot {
+            gpus,
+            processes,
+            reservations,
+            next_reservation: self.next_reservation,
+            stopping,
+        })
     }
 
-    /// Goes on with the processes, stops and reservations the previous image passed on
-    /// ([`Supervisor::hand_over`]), with their descriptors in its order. A process that was
-    /// ending goes on ending: its session's grace starts again, or it is sent `SIGKILL` again.
-    ///
-    /// # Errors
-    ///
-    /// Fails when a descriptor is missing.
-    pub(crate) fn adopt(
-        host: String,
-        handoff: ProcessesHandoff,
-        descriptors: Vec<OwnedFd>,
-        previous: Option<PreviousImage>,
+    /// Attaches the retained previous daemon image after restoring from a checkpoint.
+    pub(crate) fn with_previous(mut self, previous: Option<PreviousImage>) -> Self {
+        self.previous = previous;
+        self
+    }
+}
+
+impl ::service::Checkpointable for Supervisor {
+    type Snapshot = SupervisorSnapshot;
+    type Context = String;
+    type Error = std::io::Error;
+
+    fn checkpoint(mut self, fds: &mut ::service::FdTable) -> std::io::Result<SupervisorSnapshot> {
+        self.checkpoint_in_place(fds)
+    }
+
+    fn restore(
+        snap: SupervisorSnapshot,
+        fds: &mut ::service::FdTable,
+        host: &String,
     ) -> std::io::Result<Self> {
-        let mut descriptors = descriptors.into_iter();
-        let registration = descriptors.next_back().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "the handoff lacks the GPU registration's descriptor",
-            )
-        })?;
-        let mut next = || {
-            descriptors.next().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "a process or reservation of the handoff lacks its descriptor",
-                )
-            })
-        };
+        let gpus = super::gpus::Gpus::restore(snap.gpus, fds, &())?;
         // Engines of this daemon's build run its own image; adopted old-epoch engines match
         // `previous` while an uncommitted cross-build update is in flight.
-        let mut supervisor = Self::new(
-            host,
-            super::gpus::Gpus::adopt(handoff.gpus, registration),
-            PathBuf::from(super::RUNNING_IMAGE),
-        );
-        supervisor.previous = previous;
-        let mut adopted = Vec::with_capacity(handoff.processes.len());
-        for process in handoff.processes {
-            let pidfd = next()?;
-            adopted.push((process, pidfd));
-        }
-        for reservation in handoff.reservations {
+        let mut supervisor = Self::new(host.clone(), gpus, PathBuf::from(super::RUNNING_IMAGE));
+        for reservation in snap.reservations {
+            let listener = TcpListener::from(fds.take(reservation.fd)?);
             supervisor.reservations.insert(
                 reservation.id,
                 Reservation {
                     owner: reservation.owner,
                     group: reservation.group,
-                    listener: TcpListener::from(next()?),
+                    listener,
                 },
             );
         }
         let now = Instant::now();
-        // The exit reason files come first, in the processes' order, and the shared memory files
-        // after them.
-        let mut reasons = Vec::with_capacity(adopted.len());
-        for (process, _) in &adopted {
-            reasons.push(if process.reason { Some(next()?) } else { None });
-        }
-        for ((process, pidfd), reason) in adopted.into_iter().zip(reasons) {
-            let shared = if process.shared_memory {
-                Some(next()?)
-            } else {
-                None
-            };
+        for process in snap.processes {
+            let pidfd = fds.take(process.pidfd)?;
+            let reason = process.reason_fd.map(|slot| fds.take(slot)).transpose()?;
+            let shared = process.shared_fd.map(|slot| fds.take(slot)).transpose()?;
             let mut child = Child::adopt(process.pid, pidfd, Records { reason, shared });
             child.gpus = process
                 .gpus
@@ -1327,7 +1306,7 @@ impl Supervisor {
                 }
             }
         }
-        supervisor.stopping = handoff
+        supervisor.stopping = snap
             .stopping
             .into_iter()
             .map(|stopping| Stopping {
@@ -1340,15 +1319,15 @@ impl Supervisor {
             .collect();
         tracing::info!(
             processes = supervisor.children.len() + supervisor.ending.len(),
-            "a supervisor adopted the processes the previous daemon supervised"
+            "a supervisor restored the processes the previous daemon supervised"
         );
-        supervisor.next_reservation = handoff.next_reservation;
+        supervisor.next_reservation = snap.next_reservation;
         Ok(supervisor)
     }
 }
 
 impl Drop for Supervisor {
-    /// A daemon's processes never outlive it, unless it passed them on. Its GPU claims drop
+    /// A daemon's processes never outlive it, unless it checkpointed them. Its GPU claims drop
     /// with its fields after this returns, so they are released only once every process it
     /// supervised ended, or the bound of [`Supervisor::terminate_all`] passed.
     fn drop(&mut self) {
@@ -1356,23 +1335,43 @@ impl Drop for Supervisor {
     }
 }
 
-/// The processes a daemon hands the next image (`Supervisor::hand_over`).
+/// Summary of one currently supervised process for the daemon's live process table.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveProcess {
+    pub(crate) group: String,
+    pub(crate) rank: u32,
+    pub(crate) generation: u64,
+    pub(crate) pid: u32,
+}
+
+impl LiveProcess {
+    fn of(key: &Key, child: &Child) -> Self {
+        Self {
+            group: key.group.clone(),
+            rank: key.rank,
+            generation: key.generation,
+            pid: child.id(),
+        }
+    }
+}
+
+/// Serializable snapshot of [`Supervisor`] crossing a daemon checkpoint/restore boundary.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ProcessesHandoff {
-    /// The deployment's GPU claims, whose registration descriptor is the handoff's last.
-    pub(crate) gpus: super::gpus::Handoff,
-    pub(crate) processes: Vec<ProcessHandoff>,
-    pub(crate) reservations: Vec<ReservationHandoff>,
+pub(crate) struct SupervisorSnapshot {
+    pub(crate) gpus: super::gpus::GpusSnapshot,
+    pub(crate) processes: Vec<ProcessSnapshot>,
+    pub(crate) reservations: Vec<ReservationSnapshot>,
     pub(crate) next_reservation: u64,
     /// The stops not replied to yet, which the next image replies to once their processes are
     /// reaped.
     #[serde(default)]
-    pub(crate) stopping: Vec<StoppingHandoff>,
+    pub(crate) stopping: Vec<StoppingSnapshot>,
 }
 
-/// One process of the handoff: its key and process id.
+/// One checkpointed supervised process, referencing its pidfd and optional record descriptors by
+/// slot index in [`::service::FdTable`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ProcessHandoff {
+pub(crate) struct ProcessSnapshot {
     pub(crate) owner: Owner,
     /// Who asked for its launch, which its exit report goes to.
     pub(crate) asker: Asker,
@@ -1380,63 +1379,44 @@ pub(crate) struct ProcessHandoff {
     pub(crate) rank: u32,
     pub(crate) generation: u64,
     pub(crate) pid: u32,
-    /// Whether its exit reason file is among the handoff's descriptors: absent from a
-    /// previous that predates the files, whose processes state no reason.
+    pub(crate) pidfd: usize,
     #[serde(default)]
-    pub(crate) reason: bool,
-    /// Whether its shared memory file is among the handoff's descriptors: absent from a
-    /// previous that predates the files, whose processes state no shared memory.
+    pub(crate) reason_fd: Option<usize>,
     #[serde(default)]
-    pub(crate) shared_memory: bool,
+    pub(crate) shared_fd: Option<usize>,
     /// How the daemon was ending it, when it was.
     #[serde(default)]
-    pub(crate) ending: Option<EndingHandoff>,
-    /// The GPUs it runs on, by node ordinal: absent from a previous image that predates
-    /// releases, whose processes the next image takes as running on every GPU it holds.
+    pub(crate) ending: Option<EndingSnapshot>,
+    /// The GPUs it runs on, by node ordinal.
     #[serde(default)]
     pub(crate) gpus: Option<BTreeSet<u32>>,
 }
 
-impl ProcessHandoff {
-    fn of(key: &Key, child: &Child) -> Self {
-        Self {
-            owner: key.owner,
-            asker: key.asker,
-            group: key.group.clone(),
-            rank: key.rank,
-            generation: key.generation,
-            pid: child.id(),
-            reason: false,
-            shared_memory: false,
-            ending: None,
-            gpus: Some(child.gpus.clone()),
-        }
-    }
-}
-
-/// How a daemon was ending a process it hands over ([`Ending`]).
+/// How a daemon was ending a process it checkpointed ([`Ending`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct EndingHandoff {
+pub(crate) struct EndingSnapshot {
     report: Asker,
     reason: Option<String>,
     killed: bool,
 }
 
-/// A stop not replied to yet, which a daemon hands over ([`Stopping`]).
+/// A stop not replied to yet, captured in [`SupervisorSnapshot`] ([`Stopping`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct StoppingHandoff {
+pub(crate) struct StoppingSnapshot {
     asker: Asker,
     request: u64,
     keys: Vec<Key>,
     exited: Vec<u64>,
 }
 
-/// One reservation of the handoff.
+/// One checkpointed socket reservation, referencing its TCP listener descriptor in
+/// [`::service::FdTable`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ReservationHandoff {
+pub(crate) struct ReservationSnapshot {
     pub(crate) id: u64,
     pub(crate) owner: Owner,
     pub(crate) group: String,
+    pub(crate) fd: usize,
 }
 
 /// Resolves the installed executable path for `image` via `/proc/self/fd`, used as `argv[0]`
@@ -1560,8 +1540,8 @@ impl Child {
     }
 
     /// Clones this child's pidfd and its optional exit reason and shared memory descriptors for
-    /// handoff across an exec.
-    fn hand_over_descriptors(
+    /// checkpointing across an exec.
+    fn checkpoint_descriptors(
         &self,
     ) -> std::io::Result<(OwnedFd, Option<OwnedFd>, Option<OwnedFd>)> {
         let pidfd = self.pidfd()?;

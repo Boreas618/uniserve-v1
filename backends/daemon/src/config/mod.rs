@@ -1050,16 +1050,16 @@ fn storage_effect(
 pub fn hosts_effect(previous: Option<&Vec<String>>, next: &[String]) -> proto::reload::Effect {
     match previous {
         Some(previous) if previous.len() < 2 && next.len() > 1 => proto::reload::Effect::Daemon,
-        Some(previous) if leader_handover_target(previous, next).is_some() => {
+        Some(previous) if leader_switchover_target(previous, next).is_some() => {
             proto::reload::Effect::Daemon
         }
         _ => proto::reload::Effect::Epoch,
     }
 }
 
-/// Returns the target host (`next[0]`) when changing `hosts` from `previous` to `next` hands
+/// Returns the target host (`next[0]`) when changing `hosts` from `previous` to `next` switches
 /// leadership to a different node; `None` when the leader stays the same or no host is named.
-pub fn leader_handover_target(previous: &[String], next: &[String]) -> Option<String> {
+pub fn leader_switchover_target(previous: &[String], next: &[String]) -> Option<String> {
     let current = previous.first()?;
     let named = next.first()?;
     (current != named).then(|| named.clone())

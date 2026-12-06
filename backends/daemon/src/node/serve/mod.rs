@@ -19,12 +19,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::bridge::{Bridge, service_unavailable};
-use super::handoff::{self, Change, ExecContext, Next, Resumed, StreamHandoff, Submitted};
+use super::checkpoint::{self, Change, ExecContext, Next, Resumed, StreamSnapshot, Submitted};
 use super::responses::{ActiveStreams, InFlightTracker};
 use super::status::{self, NodeState};
 use crate::config::{AdminConfig, Config, ServerConfig, Stated};
 use crate::connections::command::{self, CommandService};
-use crate::connections::listener::{Listener, ListenerHandoff};
+use crate::connections::listener::{Listener, ListenerSnapshot};
 use crate::connections::ready::{Ready, create_instance};
 use crate::connections::{ConnectionManager, Consumer};
 use crate::leader::{DeploymentSpans, Leader};
@@ -33,10 +33,10 @@ use crate::observation::format;
 use crate::observation::record::Recorder;
 use crate::package::Package;
 use crate::package::revision::{
-    Handing, HandoverAnswer, HandoverOutcome, KEPT, Record, Revisions, Status,
+    Handing, KEPT, Record, Revisions, Status, SwitchoverAnswer, SwitchoverOutcome,
 };
 use crate::package::trace::Trace;
-use crate::supervision::{Daemon, IncomingHandover, MemberEnded, Starting};
+use crate::supervision::{Daemon, IncomingSwitchover, MemberEnded, Starting};
 use crate::updates::change::Convergence;
 use crate::updates::controllers::{self, Proposal};
 use crate::updates::observe::tuned_config;
@@ -82,11 +82,11 @@ pub(crate) struct Deployment {
     pub(crate) stated: Stated,
     pub(crate) leader: Arc<Leader>,
     pub(crate) daemon: Option<Daemon>,
-    pub(crate) streams: Vec<StreamHandoff>,
+    pub(crate) streams: Vec<StreamSnapshot>,
     pub(crate) token: CancellationToken,
     pub(crate) next: Next,
     pub(crate) commanded: Option<OwnedFd>,
-    pub(crate) previous: Option<handoff::Previous>,
+    pub(crate) previous: Option<checkpoint::Previous>,
 }
 
 /// What a node serves first.
@@ -121,11 +121,7 @@ struct Node {
     ready: Mutex<Ready>,
     connections: Arc<ConnectionManager>,
     active_streams: Arc<ActiveStreams>,
-    #[expect(
-        clippy::type_complexity,
-        reason = "client, admin, and command listener handoffs beside their descriptors"
-    )]
-    listeners: Mutex<Option<[(ListenerHandoff, Vec<OwnedFd>); 3]>>,
+    listeners: Mutex<Option<([ListenerSnapshot; 3], service::FdTable)>>,
     accepting: CancellationToken,
     shutdown: CancellationToken,
     serving: Mutex<Serving>,
@@ -387,9 +383,9 @@ pub(crate) async fn run(
 /// Runs a node started with `start` on `listener`, `admin`, and `command`, serving `first`.
 pub(crate) async fn run_with_admin(
     start: Start,
-    mut listener: Listener,
-    mut admin: Listener,
-    mut command: command::Listener,
+    listener: Listener,
+    admin: Listener,
+    command: command::Listener,
     first: First,
 ) -> Result<()> {
     let Start {
@@ -402,13 +398,16 @@ pub(crate) async fn run_with_admin(
         connections,
         shutdown,
     } = start;
+    let mut listener_fds = service::FdTable::new();
     let listeners = [
         listener
-            .hand_over()
+            .checkpoint_ref(&mut listener_fds)
             .context("duplicating the client listener")?,
-        admin.hand_over().context("duplicating the admin socket")?,
+        admin
+            .checkpoint_ref(&mut listener_fds)
+            .context("duplicating the admin socket")?,
         command
-            .hand_over()
+            .checkpoint_ref(&mut listener_fds)
             .context("duplicating the command's socket")?,
     ];
     let node = Arc::new(Node {
@@ -421,7 +420,7 @@ pub(crate) async fn run_with_admin(
         ready: Mutex::new(ready),
         connections: Arc::clone(&connections),
         active_streams: Arc::new(ActiveStreams::default()),
-        listeners: Mutex::new(Some(listeners)),
+        listeners: Mutex::new(Some((listeners, listener_fds))),
         accepting: CancellationToken::new(),
         shutdown,
         serving: Mutex::new(Serving::Idle),
@@ -701,13 +700,15 @@ impl Node {
     }
 
     fn exec_context(&self, live: &LiveDeployment) -> anyhow::Result<ExecContext> {
+        let (listeners, fds) = self.listeners()?;
         Ok(ExecContext {
             address: self.address.clone(),
             deployment: self.deployment.clone(),
             instance: self.instance.clone(),
             connections: Arc::clone(&self.connections),
-            active_streams: Arc::clone(&self.active_streams) as Arc<dyn handoff::StreamPauser>,
-            listeners: self.listeners()?,
+            active_streams: Arc::clone(&self.active_streams) as Arc<dyn checkpoint::StreamPauser>,
+            listeners,
+            fds,
             leader: Arc::clone(&live.leader),
             daemon: Arc::clone(&live.daemon),
             stated: live.stated.clone(),
@@ -1606,9 +1607,9 @@ impl Node {
         let leader = &live.leader;
         let serving_config = leader.serving_config();
         if let Some(target) =
-            crate::config::leader_handover_target(&serving_config.hosts, &package.config.hosts)
+            crate::config::leader_switchover_target(&serving_config.hosts, &package.config.hosts)
         {
-            return Box::pin(self.handover_leadership(
+            return Box::pin(self.switchover_leadership(
                 live,
                 (number, began),
                 (package, checkpoints),
@@ -1741,30 +1742,22 @@ impl Node {
         revised(move || revisions.record(number)).await
     }
 
-    fn listeners(&self) -> anyhow::Result<[(ListenerHandoff, Vec<OwnedFd>); 3]> {
+    fn listeners(&self) -> anyhow::Result<([ListenerSnapshot; 3], service::FdTable)> {
         let held = service::lock(&self.listeners);
-        let held = held
+        let (snapshots, fds) = held
             .as_ref()
             .context("the node stopped accepting before the exec")?;
-        let duplicate = |(handoff, fds): &(ListenerHandoff, Vec<OwnedFd>)| {
-            let fds = fds
-                .iter()
-                .map(OwnedFd::try_clone)
-                .collect::<std::io::Result<Vec<_>>>()?;
-            Ok::<_, std::io::Error>((handoff.clone(), fds))
-        };
-        Ok([
-            duplicate(&held[0])?,
-            duplicate(&held[1])?,
-            duplicate(&held[2])?,
-        ])
+        Ok((
+            snapshots.clone(),
+            service::FdTable::from_fds(fds.clone_all()?),
+        ))
     }
 
     async fn resume(
         self: Arc<Self>,
         change: Change,
         commanded: Option<OwnedFd>,
-        previous: Option<handoff::Previous>,
+        previous: Option<checkpoint::Previous>,
     ) {
         let Change {
             revision: number,

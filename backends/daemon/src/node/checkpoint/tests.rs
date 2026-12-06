@@ -82,13 +82,12 @@ async fn a_job_survives_the_daemons_exec() {
     )
     .await;
 
-    // The exec's pause, and the records as the handoff carries them.
-    let mut descriptors = Descriptors::default();
-    let handed = hand_jobs(leader.jobs().save().await, &mut descriptors).unwrap();
-    let encoded = service::msgpack::encode(&handed).unwrap();
+    // The exec's pause, and the records as the checkpoint carries them.
+    let mut fds = FdTable::new();
+    let checkpointed = checkpoint_jobs(leader.jobs().save().await, &mut fds).unwrap();
+    let encoded = service::msgpack::encode(&checkpointed).unwrap();
     drop(leader);
-    let handed: Vec<JobHandoff> = service::msgpack::decode(&encoded).unwrap();
-    let mut taken = descriptors.0;
+    let checkpointed: Vec<JobSnapshot> = service::msgpack::decode(&encoded).unwrap();
 
     // The next image reaches the same engine, which continues the running request.
     let rest = made_video.clone();
@@ -101,7 +100,7 @@ async fn a_job_survives_the_daemons_exec() {
         Arrival::Submitted(_) => Vec::new(),
     });
     let next = Arc::new(leader_over(SERVED_MODEL.to_owned(), vec![Arc::new(client)]));
-    let jobs = taken_jobs(handed, &mut taken).unwrap();
+    let jobs = restore_jobs(checkpointed, &mut fds).unwrap();
     next.jobs().restore(jobs, &limits, unix_now());
     resume(&next);
 
@@ -139,7 +138,7 @@ async fn a_job_survives_the_daemons_exec() {
 }
 
 #[test]
-fn an_update_report_crosses_the_handoff() {
+fn an_update_report_crosses_the_checkpoint() {
     use proto::admin::{ChangeForm, Phase, UpdateReport};
 
     let report = UpdateReport {
@@ -195,14 +194,14 @@ fn an_adopted_epoch_records_the_build_it_serves_and_the_generation_it_runs_at() 
 }
 
 #[test]
-fn inferred_previous_build_finds_adopted_replica_build_when_handoff_predates_previous_build() {
+fn inferred_previous_build_finds_adopted_replica_build_when_checkpoint_predates_previous_build() {
     let options = Config::default();
     let current = "2.0.0+newbuild00000000";
     let old = "2.0.0+oldbuild00000000";
 
     let mut old_engine = crate::config::engine_config(&options).expect("config resolves");
     old_engine.executable = old.to_owned();
-    let old_replica = ReplicaHandoff {
+    let old_replica = ReplicaSnapshot {
         control: None,
         peer_controls: Vec::new(),
         engine: 1,
@@ -223,7 +222,7 @@ fn inferred_previous_build_finds_adopted_replica_build_when_handoff_predates_pre
 
     let mut current_engine = crate::config::engine_config(&options).expect("config resolves");
     current_engine.executable = current.to_owned();
-    let current_replica = ReplicaHandoff {
+    let current_replica = ReplicaSnapshot {
         control: None,
         peer_controls: Vec::new(),
         engine: 2,
@@ -239,15 +238,16 @@ fn inferred_previous_build_finds_adopted_replica_build_when_handoff_predates_pre
     };
     assert_eq!(inferred_previous_build(&[current_replica], current), None);
 }
+
 #[tokio::test]
-async fn connections_handoff_msgpack_does_not_duplicate_buffered_socket_bytes() {
+async fn connections_snapshot_msgpack_does_not_duplicate_buffered_socket_bytes() {
     use tokio::io::AsyncWriteExt as _;
     use tokio::net::UnixStream;
     use tokio_util::either::Either;
 
     let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
     let shutdown = CancellationToken::new();
-    // No consumer is set, so the payload stays unread for the handover.
+    // No consumer is set, so the payload stays unread for the checkpoint.
     let manager = ConnectionManager::new(128 * 1024);
     manager
         .accept_stream_on(
@@ -261,25 +261,26 @@ async fn connections_handoff_msgpack_does_not_duplicate_buffered_socket_bytes() 
     client_sock.write_all(&payload).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
-    // An exec stops the listeners' intake and the handler calls before its handover.
+    // An exec stops the listeners' intake and the handler calls before its checkpoint.
     let stopped = manager.stop_accepting().await;
     let driving = manager.stop_driving_accepts().await;
-    let (connections_handoff, fds, held) = manager.hand_over().await.unwrap();
+    let mut fds = FdTable::new();
+    let (connections_snapshot, held) = manager.checkpoint(&mut fds).await.unwrap();
     shutdown.cancel();
     // The exec replaces this image: nothing it held is given back.
     let _replaced = std::mem::ManuallyDrop::new((held, driving, stopped));
 
-    let encoded =
-        service::msgpack::encode(&connections_handoff).expect("ConnectionsHandoff encodes cleanly");
+    let encoded = service::msgpack::encode(&connections_snapshot)
+        .expect("ConnectionsSnapshot encodes cleanly");
     assert!(
         encoded.len() < payload.len(),
-        "encoded ConnectionsHandoff ({} B) must not duplicate {} B of rx_memfd payload",
+        "encoded ConnectionsSnapshot ({} B) must not duplicate {} B of rx_memfd payload",
         encoded.len(),
         payload.len()
     );
-    let decoded: ConnectionsHandoff = service::msgpack::decode(&encoded).unwrap();
+    let decoded: ConnectionsSnapshot = service::msgpack::decode(&encoded).unwrap();
     let next_shutdown = CancellationToken::new();
-    let resumed = ConnectionManager::resume(decoded, fds, next_shutdown.clone()).unwrap();
+    let resumed = ConnectionManager::restore(decoded, &mut fds, next_shutdown.clone()).unwrap();
     assert_eq!(resumed.open_count(), 1);
     next_shutdown.cancel();
 }
@@ -356,16 +357,16 @@ fn adopted_processes_preserves_and_self_heals_member_hosted_replicas() {
     );
 }
 
-/// Planned cross-host handover carries the monotonic `highest_epoch` watermark while
+/// Planned cross-host switchover carries the monotonic `highest_epoch` watermark while
 /// accepting pre-fix payloads that omitted the field (defaulting to `0`).
 #[test]
-fn handover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() {
+fn switchover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() {
     let config = Config {
         model: Some("org/model".to_owned()),
         hosts: vec!["10.0.0.2".to_owned()],
         ..Config::default()
     };
-    let payload = HandoverPayload {
+    let payload = SwitchoverPayload {
         format: FORMATS.newest(),
         deployment: "model".to_owned(),
         revision: 9,
@@ -386,13 +387,13 @@ fn handover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() {
         highest_epoch: 7,
         launches: Vec::new(),
     };
-    let encoded = encode_handover(&payload).unwrap();
-    let (decoded, _) = decode_and_validate_handover(&encoded, "model", "10.0.0.2").unwrap();
+    let encoded = encode_switchover(&payload).unwrap();
+    let (decoded, _) = decode_and_validate_switchover(&encoded, "model", "10.0.0.2").unwrap();
     assert_eq!(decoded.highest_epoch, 7);
 
     // Encode a payload without `highest_epoch` to simulate a pre-fix leader image.
     #[derive(Serialize)]
-    struct PreFixHandoverPayload {
+    struct PreFixSwitchoverPayload {
         format: u32,
         deployment: String,
         revision: u64,
@@ -401,14 +402,14 @@ fn handover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() {
         stated: Vec<String>,
         api_key: Option<String>,
         revisions: crate::package::revision::ExportedRevisions,
-        replicas: Vec<HandoverReplica>,
+        replicas: Vec<SwitchoverReplica>,
         adapters: std::collections::BTreeMap<String, Adapter>,
         admissions_paused: bool,
-        jobs: Vec<HandoverJob>,
+        jobs: Vec<SwitchoverJob>,
         peer_secret: Option<[u8; 32]>,
         spoken: Vec<u32>,
     }
-    let pre_fix = service::msgpack::encode(&PreFixHandoverPayload {
+    let pre_fix = service::msgpack::encode(&PreFixSwitchoverPayload {
         format: payload.format,
         deployment: payload.deployment,
         revision: payload.revision,
@@ -425,7 +426,7 @@ fn handover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() {
         spoken: payload.spoken,
     })
     .unwrap();
-    let (decoded_old, _) = decode_and_validate_handover(&pre_fix, "model", "10.0.0.2").unwrap();
+    let (decoded_old, _) = decode_and_validate_switchover(&pre_fix, "model", "10.0.0.2").unwrap();
     assert_eq!(decoded_old.highest_epoch, 0);
 }
 
@@ -449,10 +450,10 @@ fn add_field(value: &mut serde_json::Value, name: &str, added: serde_json::Value
 /// it hands over, and so does the configuration that image printed with an option this image no
 /// longer has. A package's options, which a user states, are still read strictly.
 #[test]
-fn a_handoff_with_configuration_this_image_lacks_reads_as_what_it_hands_over() {
+fn a_checkpoint_with_configuration_this_image_lacks_reads_as_what_it_captured() {
     let served =
         proto::config::EngineArgs::new(crate::config::engine_config(&Config::default()).unwrap());
-    let replica = ReplicaHandoff {
+    let replica = ReplicaSnapshot {
         control: None,
         peer_controls: Vec::new(),
         engine: 3,
@@ -475,8 +476,8 @@ fn a_handoff_with_configuration_this_image_lacks_reads_as_what_it_hands_over() {
     add_field(engine, "latent_page_bytes", serde_json::json!(1_u64 << 20));
     let written = service::msgpack::encode(&written).unwrap();
 
-    assert!(service::msgpack::decode::<ReplicaHandoff>(&written).is_err());
-    let read: ReplicaHandoff = service::msgpack::decode_lenient(&written).unwrap();
+    assert!(service::msgpack::decode::<ReplicaSnapshot>(&written).is_err());
+    let read: ReplicaSnapshot = service::msgpack::decode_lenient(&written).unwrap();
     assert_eq!(read.served, served);
     assert_eq!((read.engine, read.next_engine, read.asleep), (3, 4, true));
 
@@ -488,11 +489,11 @@ fn a_handoff_with_configuration_this_image_lacks_reads_as_what_it_hands_over() {
 }
 
 /// An exec whose replica runs no engine (its epoch failed before the exec) still continues the
-/// previous image's launch numbers: the next launch takes the number the handoff states next,
+/// previous image's launch numbers: the next launch takes the number the checkpoint states next,
 /// never one the previous image gave out, whose sessions and regions the Storage Server still
 /// keeps.
 #[tokio::test]
-async fn a_launch_after_an_exec_with_no_engine_takes_no_handed_over_number() {
+async fn a_launch_after_an_exec_with_no_engine_takes_no_checkpointed_number() {
     let directory = tempfile::tempdir().unwrap();
     let control = Arc::new(
         EngineControl::new(
@@ -507,7 +508,7 @@ async fn a_launch_after_an_exec_with_no_engine_takes_no_handed_over_number() {
         proto::config::EngineArgs::new(crate::config::engine_config(&Config::default()).unwrap());
     // The previous image launched engines 1 to 5; the epoch of the last one failed, so no engine
     // serves at the exec.
-    let replica = ReplicaHandoff {
+    let replica = ReplicaSnapshot {
         control: None,
         peer_controls: Vec::new(),
         engine: 0,
@@ -535,9 +536,9 @@ async fn a_launch_after_an_exec_with_no_engine_takes_no_handed_over_number() {
     assert_eq!(control.launch_number(), 6);
 }
 
-/// A replica handed over with no engine and its relaunch stated (its engine was lost, its end
+/// A replica checkpointed with no engine and its relaunch stated (its engine was lost, its end
 /// proven, after the previous image decided a rollback) starts its engine once this image
-/// serves, at the launch number the handoff states next.
+/// serves, at the launch number the checkpoint states next.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replica_whose_engine_was_lost_after_a_rollback_starts_in_the_image_that_serves() {
     let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
@@ -556,7 +557,7 @@ async fn a_replica_whose_engine_was_lost_after_a_rollback_starts_in_the_image_th
         .unwrap(),
     );
     let served = proto::config::EngineArgs::new(crate::config::engine_config(&config).unwrap());
-    let replica = ReplicaHandoff {
+    let replica = ReplicaSnapshot {
         control: None,
         peer_controls: Vec::new(),
         engine: 0,

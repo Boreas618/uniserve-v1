@@ -19,7 +19,7 @@ use tokio::time::error::Elapsed;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use super::handoff::StreamHandoff;
+use super::checkpoint::StreamSnapshot;
 use super::responses::{
     ActiveStreams, InFlightTracker, Response, Resume, drive_compute_request, drive_subscription,
     end_unfinished, http_error_response, refuse_compute, response_head_deadline,
@@ -129,35 +129,37 @@ impl Bridge {
         let recorder = self.recorder.clone();
         let connections = Weak::clone(&self.connections);
         let in_flight = Arc::clone(&self.in_flight);
-        Arc::new(move |streams: &Arc<ActiveStreams>, stream: StreamHandoff| {
-            // The node's connections outlive every deployment it serves, and this resumption is
-            // installed only while one serves.
-            let Some(conns) = connections.upgrade() else {
-                return;
-            };
-            let (conn_id, streamed) = (stream.conn_id, stream.streamed);
-            let response_conns = Arc::clone(&conns);
-            let leader = Arc::clone(&leader);
-            let unfinished = recorder.clone();
-            let recorder = recorder.clone();
-            let permit = in_flight.acquire_unbounded();
-            let request_timeout = leader.server_config().request_timeout;
-            let started = streams.spawn(conn_id, streamed, |pause, registration| {
-                let response = Response {
-                    conn_id,
-                    leader,
-                    recorder,
-                    conns: response_conns,
-                    pause,
-                    registration,
+        Arc::new(
+            move |streams: &Arc<ActiveStreams>, stream: StreamSnapshot| {
+                // The node's connections outlive every deployment it serves, and this resumption is
+                // installed only while one serves.
+                let Some(conns) = connections.upgrade() else {
+                    return;
                 };
-                resume_compute_request(response, stream, permit, request_timeout)
-            });
-            if !started {
-                end_unfinished(&conns, conn_id, streamed);
-                unfinished.requests().ended(true);
-            }
-        })
+                let (conn_id, streamed) = (stream.conn_id, stream.streamed);
+                let response_conns = Arc::clone(&conns);
+                let leader = Arc::clone(&leader);
+                let unfinished = recorder.clone();
+                let recorder = recorder.clone();
+                let permit = in_flight.acquire_unbounded();
+                let request_timeout = leader.server_config().request_timeout;
+                let started = streams.spawn(conn_id, streamed, |pause, registration| {
+                    let response = Response {
+                        conn_id,
+                        leader,
+                        recorder,
+                        conns: response_conns,
+                        pause,
+                        registration,
+                    };
+                    resume_compute_request(response, stream, permit, request_timeout)
+                });
+                if !started {
+                    end_unfinished(&conns, conn_id, streamed);
+                    unfinished.requests().ended(true);
+                }
+            },
+        )
     }
 
     /// Follows the engines that serve the deployment until `stop`, and moves the connections

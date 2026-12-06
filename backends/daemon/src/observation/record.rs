@@ -961,7 +961,7 @@ impl Request {
     }
 
     /// The request goes on in the daemon's next image, which records it.
-    pub(crate) fn hand_over(&mut self) {
+    pub(crate) fn checkpoint(&mut self) {
         self.recorded = true;
     }
 

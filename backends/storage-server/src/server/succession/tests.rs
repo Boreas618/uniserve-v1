@@ -21,12 +21,12 @@ use super::*;
 /// The predecessor's thread, as [`running`] runs it.
 type Running = JoinHandle<(bool, SocketLock)>;
 
-/// Asks the server `control` runs to hand itself over on a fresh socket pair: the successor's
+/// Asks the server `control` runs to switch over on a fresh socket pair: the successor's
 /// end of the pair, and where the outcome is told.
-fn hand_over(control: &Control) -> (UnixStream, mpsc::Receiver<Result<(), String>>) {
+fn switch_over(control: &Control) -> (UnixStream, mpsc::Receiver<Result<(), String>>) {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let (outcome, told) = mpsc::channel();
-    control.hand_to(Handover {
+    control.switch_to(Switchover {
         channel: ours,
         settings: None,
         outcome,
@@ -50,8 +50,8 @@ fn served(
 ) -> (Running, Arc<Control>, Vec<(String, u64)>) {
     assert_eq!(told.recv().unwrap(), Ok(()));
     let (handed, lock) = predecessor.join().unwrap();
-    assert!(handed, "the predecessor ended without handing over");
-    drop(lock.hand_over());
+    assert!(handed, "the predecessor ended without switching over");
+    drop(lock.disarm());
     let Succession {
         server,
         lock,
@@ -67,7 +67,7 @@ fn served(
 
 /// Hands the server `control` runs on `predecessor` over to a successor of this process.
 fn handed(predecessor: Running, control: &Control) -> (Running, Arc<Control>, Vec<(String, u64)>) {
-    let (theirs, told) = hand_over(control);
+    let (theirs, told) = switch_over(control);
     served(predecessor, &told, succeeding(theirs))
 }
 
@@ -339,7 +339,7 @@ fn a_storage_allocated_during_the_copy_travels_with_the_boundary() {
     else {
         panic!("expected Event::Allocate, got {event:?}");
     };
-    let (theirs, told) = hand_over(&control);
+    let (theirs, told) = switch_over(&control);
     let successor = succeeding(theirs);
     // No boundary while the allocation's answer is out.
     assert!(matches!(
@@ -571,7 +571,7 @@ fn a_successor_refusing_the_versions_leaves_the_server_serving() {
     publish(&mut worker, Key([1; 32]), "weight");
 
     // A successor of another build reads the versions and refuses them.
-    let (theirs, told) = hand_over(&control);
+    let (theirs, told) = switch_over(&control);
     let mut successor = Link::new(theirs);
     let (message, _) = successor.receive::<Message>().unwrap().unwrap();
     assert!(matches!(message, Message::Versions { .. }));
@@ -627,7 +627,7 @@ fn a_successor_refusing_the_boundary_leaves_the_server_serving() {
     );
 
     // A successor accepts the versions, reads the pre-copy and refuses the boundary.
-    let (theirs, told) = hand_over(&control);
+    let (theirs, told) = switch_over(&control);
     let mut successor = Link::new(theirs);
     let mut boundary = false;
     while !boundary {
@@ -717,7 +717,7 @@ fn a_ledger_change_during_precopy_resyncs_before_the_boundary() {
     // mutate the ledger while `SyncingLedger` is waiting, then let a real successor take over.
     let (ours, theirs) = UnixStream::pair().unwrap();
     let (outcome, told) = mpsc::channel();
-    control.hand_to(Handover {
+    control.switch_to(Switchover {
         channel: ours,
         settings: None,
         outcome,

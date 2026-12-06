@@ -29,15 +29,15 @@ pub(crate) use supervisor::PreviousImage;
 pub use supervisor::Reaped;
 
 pub(crate) use service::{
-    HandoverOutcome, HandoverTarget, IncomingHandover, IncomingMemberExec, MemberExecOutcome,
-    MemberState, ServiceHandoff, Spoken,
+    IncomingMemberExec, IncomingSwitchover, MemberExecOutcome, MemberState, ServiceSnapshot,
+    Spoken, SwitchoverOutcome, SwitchoverTarget,
 };
 
-/// How a member daemon's service ended: stopped cleanly, received a planned leader handover,
+/// How a member daemon's service ended: stopped cleanly, received a planned leader switchover,
 /// or received a coordinated member-daemon exec / commit / rollback command.
 pub(crate) enum MemberEnded {
     Stopped,
-    Handover(Box<IncomingHandover>),
+    Switchover(Box<IncomingSwitchover>),
     Exec(Box<IncomingMemberExec>),
     ExecCommit(Box<MemberState>),
     ExecRollback { id: u64, state: Box<MemberState> },
@@ -141,7 +141,6 @@ pub(crate) const RUNNING_IMAGE: &str = "/proc/self/exe";
 pub(crate) use crate::engine::{Within, engine_window};
 
 use std::net::IpAddr;
-use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -331,21 +330,21 @@ pub struct Daemon {
     /// One token per thing the updater has to read, so the thread that
     /// advances the update waits instead of polling.
     awake: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-    /// Planned leader handover commands to the leader's service; `None` on a member.
-    handover: Option<ToService<service::HandoverOp>>,
+    /// Planned leader switchover commands to the leader's service; `None` on a member.
+    switchover: Option<ToService<service::SwitchoverOp>>,
     /// The process socket engines connect to, on the leader. Its listener, which the service
     /// owns, removes a Unix socket's file when it closes.
     address: Option<String>,
     requested: Arc<AtomicBool>,
-    handoff: Arc<AtomicBool>,
+    checkpoint: Arc<AtomicBool>,
     /// The service's waker, fired with a stop.
     wake: Wake,
     /// The service thread, which ends stopped (`None`), or stopped for an exec with what it
     /// served, beside the stop it read, which goes on with the service if the exec does not
     /// happen.
     thread: Option<JoinHandle<Served>>,
-    /// The updater's ends and the stop of a service handed over for an exec
-    /// ([`Daemon::hand_over`]), for the service to go on with should the exec not replace the
+    /// The updater's ends and the stop of a service checkpointed for an exec
+    /// ([`Daemon::checkpoint`]), for the service to go on with should the exec not replace the
     /// image ([`Daemon::take_back`]).
     passed: Option<(Option<service::Updater>, Stop)>,
 }
@@ -360,7 +359,7 @@ struct RunningEnds {
     awake: std::sync::mpsc::Receiver<()>,
     table: service::ProcessTable,
     spoken: service::SpokenTable,
-    handover: ToService<service::HandoverOp>,
+    switchover: ToService<service::SwitchoverOp>,
 }
 
 /// The ends of the leader's service: the service's own ([`service::Updater`]) and the
@@ -383,7 +382,7 @@ impl LeaderEnds {
         let (exits, exits_rx) = std::sync::mpsc::channel();
         let (started, started_rx) = std::sync::mpsc::channel();
         let (activity, awake) = std::sync::mpsc::channel();
-        let (handover_tx, handover_rx) = std::sync::mpsc::channel();
+        let (switchover_tx, switchover_rx) = std::sync::mpsc::channel();
         let table: service::ProcessTable = Default::default();
         Self {
             service: service::Updater {
@@ -397,7 +396,7 @@ impl LeaderEnds {
                 wake: activity,
                 processes: Arc::clone(&table),
                 spoken: Arc::clone(&spoken),
-                handover: handover_rx,
+                switchover: switchover_rx,
             },
             running: RunningEnds {
                 egress: EgressLink {
@@ -417,7 +416,7 @@ impl LeaderEnds {
                 awake,
                 table,
                 spoken,
-                handover: ToService::new(handover_tx, wake.clone()),
+                switchover: ToService::new(switchover_tx, wake.clone()),
             },
         }
     }
@@ -464,7 +463,7 @@ impl Starting {
             join,
             stop: Stop {
                 requested: Arc::new(AtomicBool::new(false)),
-                handoff: Arc::new(AtomicBool::new(false)),
+                checkpoint: Arc::new(AtomicBool::new(false)),
                 waker,
             },
             wake,
@@ -497,7 +496,7 @@ impl Starting {
             wake,
         } = self;
         let requested = Arc::clone(&stop.requested);
-        let handoff = Arc::clone(&stop.handoff);
+        let checkpoint = Arc::clone(&stop.checkpoint);
 
         let (address, thread, ends) = if options.node_rank == 0 {
             let Some((joins, members)) = join_members(&options, join, &mut stop)? else {
@@ -546,7 +545,7 @@ impl Starting {
             (None, thread, None)
         };
         Ok(Some(Daemon::running(
-            address, requested, handoff, wake, thread, ends,
+            address, requested, checkpoint, wake, thread, ends,
         )))
     }
 }
@@ -578,12 +577,12 @@ fn bind_join_listener(
     ))
 }
 
-/// The service state handed across a daemon's succession, with the descriptors it names, the
-/// storage server passed on before it, and the retained previous image when an uncommitted
+/// The service checkpoint restored across a daemon's succession, with its [`::service::FdTable`],
+/// the storage server switched over before it, and the retained previous image when an uncommitted
 /// update may still restart adopted engines of that build.
 pub(crate) struct AdoptedService {
-    pub(crate) state: ServiceHandoff,
-    pub(crate) descriptors: Vec<OwnedFd>,
+    pub(crate) snapshot: ServiceSnapshot,
+    pub(crate) fds: ::service::FdTable,
     pub(crate) storage: Option<storage_server::Storage>,
     pub(crate) previous: Option<PreviousImage>,
 }
@@ -619,26 +618,26 @@ impl Daemon {
     fn running(
         address: Option<String>,
         requested: Arc<AtomicBool>,
-        handoff: Arc<AtomicBool>,
+        checkpoint: Arc<AtomicBool>,
         wake: Wake,
         thread: JoinHandle<Served>,
         ends: Option<RunningEnds>,
     ) -> Self {
-        let (link, egress, awake, table, spoken, handover) = match ends {
+        let (link, egress, awake, table, spoken, switchover) = match ends {
             Some(RunningEnds {
                 link,
                 egress,
                 awake,
                 table,
                 spoken,
-                handover,
+                switchover,
             }) => (
                 Some(link),
                 Some(egress),
                 Some(awake),
                 Some(table),
                 Some(spoken),
-                Some(handover),
+                Some(switchover),
             ),
             None => (None, None, None, None, None, None),
         };
@@ -648,29 +647,29 @@ impl Daemon {
             link: std::sync::Mutex::new(link),
             egress: std::sync::Mutex::new(egress),
             awake: std::sync::Mutex::new(awake),
-            handover,
+            switchover,
             address,
             requested,
-            handoff,
+            checkpoint,
             wake,
             thread: Some(thread),
             passed: None,
         }
     }
 
-    /// Goes on with the service the previous process passed on to this one
-    /// ([`Daemon::hand_over`]), with `storage`, the storage server it passed on before
-    /// ([`Daemon::hand_storage`]), on host `host`, the name the configuration this image serves
-    /// with gives the node; `address` is the leader's process socket, `None` on a member. A leader
-    /// grants the nodes that join from now on the lease `node_lease`, this image's
-    /// `admin_config.node_lease`; each node that joined before keeps the lease it was granted.
-    /// `network` is the sockets a leader that accepted no other node binds as this image makes
-    /// it the leader of several ([`Network`]); `address` is then its process socket.
+    /// Restores the service checkpointed by the previous process ([`Daemon::checkpoint`]), with
+    /// `storage`, the storage server switched over before ([`Daemon::switch_storage`]), on host
+    /// `host`, the name the configuration this image serves with gives the node; `address` is the
+    /// leader's process socket, `None` on a member. A leader grants the nodes that join from now
+    /// on the lease `node_lease`, this image's `admin_config.node_lease`; each node that joined
+    /// before keeps the lease it was granted. `network` is the sockets a leader that accepted no
+    /// other node binds as this image makes it the leader of several ([`Network`]); `address` is
+    /// then its process socket.
     ///
     /// # Errors
     ///
     /// Fails when the service thread cannot start.
-    pub(crate) fn resume(
+    pub(crate) fn restore(
         host: String,
         address: Option<String>,
         mut adopted: AdoptedService,
@@ -678,23 +677,23 @@ impl Daemon {
         network: Option<Network>,
         adopted_launches: Vec<proto::config::EngineArgs>,
     ) -> anyhow::Result<Self> {
-        if let ServiceHandoff::Leader {
+        if let ServiceSnapshot::Leader {
             node_lease: granted,
             ..
-        } = &mut adopted.state
+        } = &mut adopted.snapshot
         {
             *granted = node_lease;
         }
         let waker = Waker::new().context("creating the daemon's waker")?;
         let wake = waker.wake();
         let requested = Arc::new(AtomicBool::new(false));
-        let handoff = Arc::new(AtomicBool::new(false));
+        let checkpoint = Arc::new(AtomicBool::new(false));
         let mut stop = Stop {
             requested: Arc::clone(&requested),
-            handoff: Arc::clone(&handoff),
+            checkpoint: Arc::clone(&checkpoint),
             waker,
         };
-        let leader = matches!(adopted.state, ServiceHandoff::Leader { .. });
+        let leader = matches!(adopted.snapshot, ServiceSnapshot::Leader { .. });
         let LeaderEnds {
             service: ends,
             running,
@@ -703,32 +702,32 @@ impl Daemon {
             .name("daemon".into())
             .spawn(move || {
                 let served =
-                    service::resume(host, adopted, ends, network, adopted_launches, &mut stop);
+                    service::restore(host, adopted, ends, network, adopted_launches, &mut stop);
                 (served, stop)
             })
             .context("starting the daemon's service")?;
         Ok(Self::running(
             address,
             requested,
-            handoff,
+            checkpoint,
             wake,
             thread,
             leader.then_some(running),
         ))
     }
 
-    /// Stops the service between two rounds and returns everything it
-    /// serves, for the next image to go on with ([`Daemon::resume`]): its
-    /// processes and connections outlive this daemon, and the process
+    /// Stops the service between two rounds and checkpoints everything it serves into a
+    /// [`ServiceSnapshot`] and [`::service::FdTable`], for the next image to restore
+    /// ([`Daemon::restore`]): its processes and connections outlive this daemon, and the process
     /// socket's file stays for the next image.
     ///
     /// # Errors
     ///
-    /// Fails when the service ended or failed before it passed on, and when its handoff failed
-    /// with nothing passed on: the service then goes on serving every process and connection it
-    /// held, in a thread of its own again, and the error says why it did not pass on.
-    pub(crate) fn hand_over(&mut self) -> anyhow::Result<(ServiceHandoff, Vec<OwnedFd>)> {
-        self.handoff.store(true, Ordering::Release);
+    /// Fails when the service ended or failed before it checkpointed, and when its checkpoint
+    /// failed with nothing passed on: the service then goes on serving every process and
+    /// connection it held, in a thread of its own again, and the error says why.
+    pub(crate) fn checkpoint(&mut self) -> anyhow::Result<(ServiceSnapshot, ::service::FdTable)> {
+        self.checkpoint.store(true, Ordering::Release);
         self.wake.wake();
         let thread = self
             .thread
@@ -741,63 +740,60 @@ impl Daemon {
             service::Ended::Passed(passed) => {
                 let passed = *passed;
                 self.passed = Some((passed.updater, stop));
-                Ok((passed.handoff, passed.descriptors))
+                Ok((passed.snapshot, passed.fds))
             }
             service::Ended::Stopped
-            | service::Ended::Handover(_)
+            | service::Ended::Switchover(_)
             | service::Ended::MemberExec(_)
             | service::Ended::MemberExecCommit(_)
             | service::Ended::MemberExecRollback { .. } => {
-                anyhow::bail!("the daemon's service stopped before it passed on")
+                anyhow::bail!("the daemon's service stopped before it checkpointed")
             }
             service::Ended::Refused(service::Refused { error, serving }) => {
-                stop.handoff.store(false, Ordering::Release);
+                stop.checkpoint.store(false, Ordering::Release);
                 let thread = std::thread::Builder::new()
                     .name("daemon".into())
                     .spawn(move || {
                         let served = serving(&mut stop);
                         (served, stop)
                     })
-                    .context("starting the daemon's service again after its handoff failed")?;
+                    .context("starting the daemon's service again after its checkpoint failed")?;
                 self.thread = Some(thread);
-                Err(error.context("the daemon's service did not pass on and goes on serving"))
+                Err(error.context("the daemon's service did not checkpoint and goes on serving"))
             }
         }
     }
 
-    /// Goes on with the service this daemon handed over ([`Daemon::hand_over`]) when the
-    /// successor it was handed over to did not go on: the service thread starts again from its
-    /// own handoff and descriptors, as the successor would, with `storage`, the storage server
-    /// the successor handed back, and with the updater's ends and the stop it had, so every
-    /// process stays supervised (its pidfd, its lifeline, its connections) and the updater's link
-    /// to the service holds.
+    /// Restores the service this daemon checkpointed ([`Daemon::checkpoint`]) when the successor
+    /// did not go on: the service thread starts again from its own snapshot and [`::service::FdTable`],
+    /// with `storage`, the storage server the successor returned, and with the updater's ends and
+    /// stop it had.
     ///
     /// # Errors
     ///
-    /// Fails when no service was handed over or its thread cannot start; the handoff's
-    /// descriptors close then.
+    /// Fails when no service was checkpointed or its thread cannot start.
     pub(crate) fn take_back(
         &mut self,
         host: String,
-        handoff: ServiceHandoff,
-        descriptors: Vec<OwnedFd>,
+        snapshot: ServiceSnapshot,
+        fds: ::service::FdTable,
         storage: Option<storage_server::Storage>,
     ) -> anyhow::Result<()> {
         let (updater, mut stop) = self
             .passed
             .take()
-            .context("the daemon's service was not handed over")?;
-        stop.handoff.store(false, Ordering::Release);
-        // A member's service has no updater's ends: it resumes with ends nothing reads.
+            .context("the daemon's service was not checkpointed")?;
+        stop.checkpoint.store(false, Ordering::Release);
+        // A member's service has no updater's ends: it restores with ends nothing reads.
         let updater = updater.unwrap_or_else(|| LeaderEnds::new(&self.wake).service);
         let thread = std::thread::Builder::new()
             .name("daemon".into())
             .spawn(move || {
-                let served = service::resume(
+                let served = service::restore(
                     host,
                     AdoptedService {
-                        state: handoff,
-                        descriptors,
+                        snapshot,
+                        fds,
                         storage,
                         previous: None,
                     },
@@ -866,14 +862,14 @@ impl Daemon {
     }
 
     /// Checks that `target` is currently joined and speaks `proto::HANDOVER`.
-    pub(crate) fn handover_check(&self, target: &str) -> anyhow::Result<HandoverTarget> {
-        let handover = self
-            .handover
+    pub(crate) fn switchover_check(&self, target: &str) -> anyhow::Result<SwitchoverTarget> {
+        let switchover = self
+            .switchover
             .as_ref()
             .context("this daemon is not leading a deployment")?;
         let (tx, rx) = std::sync::mpsc::channel();
-        handover
-            .send(service::HandoverOp::Check {
+        switchover
+            .send(service::SwitchoverOp::Check {
                 target: target.to_owned(),
                 reply: tx,
             })
@@ -882,21 +878,21 @@ impl Daemon {
             .map_err(|_| anyhow::anyhow!("the daemon's service stopped before answering"))?
     }
 
-    /// Streams a planned leader handover payload to `target` and waits for its decisive reply
+    /// Streams a planned leader switchover payload to `target` and waits for its decisive reply
     /// (or for `target` to restart as a member without taking `revision`). Never resumes on silence.
-    pub(crate) fn handover_send(
+    pub(crate) fn switchover_send(
         &self,
         target: &str,
         revision: u64,
         state: Vec<u8>,
-    ) -> anyhow::Result<HandoverOutcome> {
-        let handover = self
-            .handover
+    ) -> anyhow::Result<SwitchoverOutcome> {
+        let switchover = self
+            .switchover
             .as_ref()
             .context("this daemon is not leading a deployment")?;
         let (tx, rx) = std::sync::mpsc::channel();
-        handover
-            .send(service::HandoverOp::Send {
+        switchover
+            .send(service::SwitchoverOp::Send {
                 target: target.to_owned(),
                 revision,
                 state,
@@ -904,27 +900,27 @@ impl Daemon {
             })
             .map_err(|_| anyhow::anyhow!("the daemon's service stopped"))?;
         rx.recv().map_err(|_| {
-            anyhow::anyhow!("the daemon's service stopped while awaiting handover reply")
+            anyhow::anyhow!("the daemon's service stopped while awaiting switchover reply")
         })
     }
 
-    /// Completes a taken leader handover: redirects remaining members to `new_join`, waits for
+    /// Completes a taken leader switchover: redirects remaining members to `new_join`, waits for
     /// `target`'s `HandoverDone` (after engines attached), reaps any processes left on this host
     /// (`OldStop`), then stops the local Storage Server (`OldEnd`).
-    pub(crate) fn handover_finish(
+    pub(crate) fn switchover_finish(
         &self,
         target: &str,
         revision: u64,
         new_join: Option<String>,
         new_hosts: Vec<String>,
     ) -> anyhow::Result<()> {
-        let handover = self
-            .handover
+        let switchover = self
+            .switchover
             .as_ref()
             .context("this daemon is not leading a deployment")?;
         let (tx, rx) = std::sync::mpsc::channel();
-        handover
-            .send(service::HandoverOp::Finish {
+        switchover
+            .send(service::SwitchoverOp::Finish {
                 target: target.to_owned(),
                 revision,
                 new_join,
@@ -933,17 +929,17 @@ impl Daemon {
             })
             .map_err(|_| anyhow::anyhow!("the daemon's service stopped"))?;
         rx.recv()
-            .map_err(|_| anyhow::anyhow!("the daemon's service stopped during handover finish"))?
+            .map_err(|_| anyhow::anyhow!("the daemon's service stopped during switchover finish"))?
     }
 
-    /// Cancels a pending handover wait in the leader's service.
-    pub(crate) fn handover_cancel(&self) {
-        if let Some(handover) = &self.handover {
-            let _ = handover.send(service::HandoverOp::Cancel);
+    /// Cancels a pending switchover wait in the leader's service.
+    pub(crate) fn switchover_cancel(&self) {
+        if let Some(switchover) = &self.switchover {
+            let _ = switchover.send(service::SwitchoverOp::Cancel);
         }
     }
 
-    /// Asks every connected member daemon to hand over to a successor running `image` (verified
+    /// Asks every connected member daemon to switch to a successor running `image` (verified
     /// against `digest` when non-empty) with the stated `HLSE_SYSROOT` (`None` keeps the member's
     /// environment, `Some(None)` unsets it, `Some(Some(path))` sets it), returning once every
     /// member has replied or disconnected.
@@ -953,8 +949,8 @@ impl Daemon {
         digest: String,
         sysroot: Option<Option<String>>,
     ) -> anyhow::Result<MemberExecOutcome> {
-        let handover = self
-            .handover
+        let switchover = self
+            .switchover
             .as_ref()
             .context("this daemon is not leading a deployment")?;
         let (has_sysroot, sysroot) = match sysroot {
@@ -963,8 +959,8 @@ impl Daemon {
             Some(Some(path)) => (true, path),
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        handover
-            .send(service::HandoverOp::MemberExec {
+        switchover
+            .send(service::SwitchoverOp::MemberExec {
                 image,
                 digest,
                 has_sysroot,
@@ -983,13 +979,13 @@ impl Daemon {
         &self,
         hosts: Option<Vec<String>>,
     ) -> anyhow::Result<MemberExecOutcome> {
-        let handover = self
-            .handover
+        let switchover = self
+            .switchover
             .as_ref()
             .context("this daemon is not leading a deployment")?;
         let (tx, rx) = std::sync::mpsc::channel();
-        handover
-            .send(service::HandoverOp::MemberExecRollback { hosts, reply: tx })
+        switchover
+            .send(service::SwitchoverOp::MemberExecRollback { hosts, reply: tx })
             .map_err(|_| anyhow::anyhow!("the daemon's service stopped"))?;
         rx.recv().map_err(|_| {
             anyhow::anyhow!(
@@ -998,48 +994,48 @@ impl Daemon {
         })
     }
 
-    /// Has the node's storage server pass itself on to the daemon's successor process at the
-    /// other end of `channel` while the service serves on (`ClaimHolder::hand_storage`): the
+    /// Has the node's storage server switch over to the daemon's successor process at the
+    /// other end of `channel` while the service serves on (`ClaimHolder::switch_storage`): the
     /// receiver is told `Ok` once the successor serves the node's storage, and why otherwise.
     /// `None` when no storage server serves the node.
     ///
     /// # Errors
     ///
     /// Fails when this daemon leads no deployment, its service stopped, or the server starts.
-    pub(crate) fn hand_storage(
+    pub(crate) fn switch_storage(
         &self,
         channel: std::os::unix::net::UnixStream,
     ) -> anyhow::Result<Option<std::sync::mpsc::Receiver<Result<(), String>>>> {
-        let handover = self
-            .handover
+        let switchover = self
+            .switchover
             .as_ref()
             .context("this daemon is not leading a deployment")?;
         let (tx, rx) = std::sync::mpsc::channel();
-        handover
-            .send(service::HandoverOp::HandStorage { channel, reply: tx })
+        switchover
+            .send(service::SwitchoverOp::SwitchStorage { channel, reply: tx })
             .map_err(|_| anyhow::anyhow!("the daemon's service stopped"))?;
         rx.recv().map_err(|_| {
-            anyhow::anyhow!("the daemon's service stopped before it passed on its storage")
+            anyhow::anyhow!("the daemon's service stopped before it switched over its storage")
         })?
     }
 
     /// Has the service go on with `storage`, the storage server a successor that did not go on
-    /// handed back, in place of the one it passed on ([`Daemon::hand_storage`]). A service that
+    /// returned, in place of the one it switched over ([`Daemon::switch_storage`]). A service that
     /// stopped drops it, which stops the server.
     pub(crate) fn take_storage_back(&self, storage: storage_server::Storage) {
-        match &self.handover {
-            Some(handover) => {
-                if handover
-                    .send(service::HandoverOp::TakeStorageBack(Box::new(storage)))
+        match &self.switchover {
+            Some(switchover) => {
+                if switchover
+                    .send(service::SwitchoverOp::TakeStorageBack(Box::new(storage)))
                     .is_err()
                 {
                     tracing::warn!(
-                        "the daemon's service stopped: the storage server it handed back stops"
+                        "the daemon's service stopped: the storage server it returned stops"
                     );
                 }
             }
             None => tracing::warn!(
-                "this daemon leads no deployment: the storage server handed back to it stops"
+                "this daemon leads no deployment: the storage server returned to it stops"
             ),
         }
     }
@@ -1047,15 +1043,15 @@ impl Daemon {
     /// Notifies connected member daemons that the update committed so they may drop their held
     /// previous-image rollback descriptors.
     pub(crate) fn member_exec_commit(&self) {
-        if let Some(handover) = &self.handover {
-            let _ = handover.send(service::HandoverOp::MemberExecCommit);
+        if let Some(switchover) = &self.switchover {
+            let _ = switchover.send(service::SwitchoverOp::MemberExecCommit);
         }
     }
 
     /// Cancels an active member-exec wait in the leader's service.
     pub(crate) fn member_exec_cancel(&self) {
-        if let Some(handover) = &self.handover {
-            let _ = handover.send(service::HandoverOp::MemberExecCancel);
+        if let Some(switchover) = &self.switchover {
+            let _ = switchover.send(service::SwitchoverOp::MemberExecCancel);
         }
     }
 
@@ -1068,7 +1064,7 @@ impl Daemon {
             .join()
             .map_err(|_| anyhow::anyhow!("the daemon's service panicked"))?;
         match served? {
-            service::Ended::Handover(incoming) => Ok(MemberEnded::Handover(incoming)),
+            service::Ended::Switchover(incoming) => Ok(MemberEnded::Switchover(incoming)),
             service::Ended::MemberExec(incoming) => Ok(MemberEnded::Exec(incoming)),
             service::Ended::MemberExecCommit(state) => Ok(MemberEnded::ExecCommit(state)),
             service::Ended::MemberExecRollback { id, state } => {
@@ -1086,10 +1082,10 @@ impl Daemon {
         let waker = Waker::new().context("creating the daemon's waker")?;
         let wake = waker.wake();
         let requested = Arc::new(AtomicBool::new(false));
-        let handoff = Arc::new(AtomicBool::new(false));
+        let checkpoint = Arc::new(AtomicBool::new(false));
         let mut stop = Stop {
             requested: Arc::clone(&requested),
-            handoff: Arc::clone(&handoff),
+            checkpoint: Arc::clone(&checkpoint),
             waker,
         };
         let thread = std::thread::Builder::new()
@@ -1105,12 +1101,14 @@ impl Daemon {
                 (served, stop)
             })
             .context("resuming member daemon service")?;
-        Ok(Self::running(None, requested, handoff, wake, thread, None))
+        Ok(Self::running(
+            None, requested, checkpoint, wake, thread, None,
+        ))
     }
 
-    /// Resumes serving as a member after a handover was refused, preserving `incoming`'s live
+    /// Resumes serving as a member after a switchover was refused, preserving `incoming`'s live
     /// supervisor, Storage Server, and leader connection.
-    pub(crate) fn resume_member(incoming: IncomingHandover) -> anyhow::Result<Self> {
+    pub(crate) fn resume_member(incoming: IncomingSwitchover) -> anyhow::Result<Self> {
         Self::resume_member_state(MemberState {
             local: incoming.local,
             leader: incoming.leader,
@@ -1135,10 +1133,10 @@ impl Daemon {
         let waker = Waker::new().context("creating the daemon's waker")?;
         let wake = waker.wake();
         let requested = Arc::new(AtomicBool::new(false));
-        let handoff = Arc::new(AtomicBool::new(false));
+        let checkpoint = Arc::new(AtomicBool::new(false));
         let mut stop = Stop {
             requested: Arc::clone(&requested),
-            handoff: Arc::clone(&handoff),
+            checkpoint: Arc::clone(&checkpoint),
             waker,
         };
         let LeaderEnds { service, running } = LeaderEnds::new(&wake);
@@ -1162,7 +1160,7 @@ impl Daemon {
         Ok(Self::running(
             Some(address),
             requested,
-            handoff,
+            checkpoint,
             wake,
             thread,
             Some(running),
@@ -1444,18 +1442,18 @@ pub(super) fn join_endpoint(
     let mut connection =
         Connection::connect(address).with_context(|| format!("joining the leader at {address}"))?;
     let window = engine_window();
-    // Report any recorded handover outcome so a leader waiting on `handing` learns immediately if
-    // this node restarted without taking the handed revision (`Leadership.tla::Resume`).
+    // Report any recorded switchover outcome so a leader waiting on `handing` learns immediately if
+    // this node restarted without taking the revision (`Leadership.tla::Resume`).
     let answer = crate::package::revision::directory(deployment)
         .ok()
         .and_then(|dir| crate::package::revision::Revisions::open(dir).ok())
-        .and_then(|revs| revs.handover_answer().ok().flatten());
+        .and_then(|revs| revs.switchover_answer().ok().flatten());
     let (handover_revision, handover_taken, handover_refused) = match answer {
         Some(answer) => match answer.outcome {
-            crate::package::revision::HandoverOutcome::Taken => {
+            crate::package::revision::SwitchoverOutcome::Taken => {
                 (answer.revision, true, String::new())
             }
-            crate::package::revision::HandoverOutcome::Refused { reason } => {
+            crate::package::revision::SwitchoverOutcome::Refused { reason } => {
                 (answer.revision, false, reason)
             }
         },
@@ -1507,9 +1505,9 @@ pub(super) fn join_endpoint(
     Ok(Some((connection, version, lease)))
 }
 
-/// Queries a target node's join listener for whether it took handover `revision` of `deployment`
-/// (`Leadership.tla::RestartNode` recovery when a handing node restarts).
-pub(crate) fn query_handover(
+/// Queries a target node's join listener for whether it took switchover `revision` of `deployment`
+/// (`Leadership.tla::RestartNode` recovery when a switching node restarts).
+pub(crate) fn query_switchover(
     address: &::service::Endpoint,
     deployment: &str,
     revision: u64,

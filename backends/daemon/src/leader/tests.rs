@@ -528,13 +528,13 @@ async fn an_engine_lost_after_a_rollback_was_decided_starts_only_in_the_image_th
         "the lost engine's relaunch handed to the next image",
         || {
             replica
-                .engine_handoff()
-                .is_ok_and(|handoff| handoff.relaunch)
+                .engine_snapshot()
+                .is_ok_and(|snapshot| snapshot.relaunch)
         },
     )
     .await;
-    let handoff = replica.engine_handoff().unwrap();
-    assert_eq!(handoff.engine, 0, "the exec hands over no engine");
+    let snapshot = replica.engine_snapshot().unwrap();
+    assert_eq!(snapshot.engine, 0, "the exec checkpoints no engine");
     assert!(
         supervision.spawns().is_empty(),
         "this image started an engine after the rollback was decided: {:?}",
@@ -547,7 +547,7 @@ async fn an_engine_lost_after_a_rollback_was_decided_starts_only_in_the_image_th
     })
     .await;
     assert!(
-        !replica.engine_handoff().unwrap().relaunch,
+        !replica.engine_snapshot().unwrap().relaunch,
         "the relaunch was taken here"
     );
 }

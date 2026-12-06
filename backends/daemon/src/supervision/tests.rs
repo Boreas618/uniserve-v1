@@ -214,7 +214,7 @@ fn a_leader_of_one_node_leads_several_after_its_exec() {
     let (mut served, nodes) = greeted(&unix);
     assert_eq!(nodes, [(0, "machine".to_owned(), String::new())]);
 
-    let (handoff, descriptors) = alone.hand_over().unwrap();
+    let (snapshot, fds) = alone.checkpoint().unwrap();
     drop(alone);
     let (network, join) = Network::bind(
         std::net::Ipv4Addr::LOCALHOST.into(),
@@ -222,12 +222,12 @@ fn a_leader_of_one_node_leads_several_after_its_exec() {
     )
     .unwrap();
     let processes = network.processes.endpoint().to_string();
-    let mut leader = Daemon::resume(
+    let mut leader = Daemon::restore(
         "leader".to_owned(),
         Some(processes.clone()),
         AdoptedService {
-            state: handoff,
-            descriptors,
+            snapshot,
+            fds,
             storage: None,
             previous: None,
         },
@@ -463,22 +463,22 @@ fn resumed_service(network: bool, resumption: Resumption) {
     };
 
     if let Resumption::Refused = resumption {
-        let refused = without_descriptors(|| daemon.hand_over());
-        assert!(refused.is_err(), "the handoff made its descriptors");
+        let refused = without_descriptors(|| daemon.checkpoint());
+        assert!(refused.is_err(), "the checkpoint made its descriptors");
     }
     let mut next = match resumption {
         Resumption::Refused => daemon,
         Resumption::NextImage => {
-            let (handoff, descriptors) = daemon.hand_over().unwrap();
+            let (snapshot, fds) = daemon.checkpoint().unwrap();
             // The daemon that passed on ends nothing and leaves its socket.
             drop(daemon);
             assert_eq!(socket.exists(), !network);
-            Daemon::resume(
+            Daemon::restore(
                 "localhost".to_owned(),
                 Some(address),
                 AdoptedService {
-                    state: handoff,
-                    descriptors,
+                    snapshot,
+                    fds,
                     storage: None,
                     previous: None,
                 },
@@ -489,9 +489,9 @@ fn resumed_service(network: bool, resumption: Resumption) {
             .unwrap()
         }
         Resumption::TakenBack => {
-            let (handoff, descriptors) = daemon.hand_over().unwrap();
+            let (snapshot, fds) = daemon.checkpoint().unwrap();
             daemon
-                .take_back("localhost".to_owned(), handoff, descriptors, None)
+                .take_back("localhost".to_owned(), snapshot, fds, None)
                 .unwrap();
             daemon
         }
@@ -664,13 +664,13 @@ fn a_planned_handover_promotes_the_member_and_keeps_its_supervised_process_runni
     assert!(pid_alive(old_spawned.pid));
     assert!(pid_alive(new_spawned.pid));
 
-    let target = leader.handover_check("new").unwrap();
+    let target = leader.switchover_check("new").unwrap();
     assert_eq!(target.address, "127.0.0.2");
 
     let member_dir = dir.path().to_owned();
     let member_thread = std::thread::spawn(move || {
-        let MemberEnded::Handover(mut incoming) = member.wait_member().unwrap() else {
-            panic!("expected MemberEnded::Handover");
+        let MemberEnded::Switchover(mut incoming) = member.wait_member().unwrap() else {
+            panic!("expected MemberEnded::Switchover");
         };
         assert_eq!(incoming.revision, 5);
         assert_eq!(incoming.state, b"handover-state");
@@ -717,13 +717,13 @@ fn a_planned_handover_promotes_the_member_and_keeps_its_supervised_process_runni
     });
 
     let outcome = leader
-        .handover_send("new", 5, b"handover-state".to_vec())
+        .switchover_send("new", 5, b"handover-state".to_vec())
         .unwrap();
-    let HandoverOutcome::Taken { process, .. } = outcome else {
+    let SwitchoverOutcome::Taken { process, .. } = outcome else {
         panic!("expected Taken, got {outcome:?}");
     };
     leader
-        .handover_finish("new", 5, None, vec!["new".to_owned()])
+        .switchover_finish("new", 5, None, vec!["new".to_owned()])
         .unwrap();
     leader.stop().unwrap();
     let mut promoted = member_thread.join().unwrap();
@@ -810,8 +810,8 @@ fn a_refused_handover_resumes_the_member_and_keeps_the_old_leader_serving() {
     };
 
     let member_thread = std::thread::spawn(move || {
-        let MemberEnded::Handover(mut incoming) = member.wait_member().unwrap() else {
-            panic!("expected MemberEnded::Handover");
+        let MemberEnded::Switchover(mut incoming) = member.wait_member().unwrap() else {
+            panic!("expected MemberEnded::Switchover");
         };
         incoming
             .leader
@@ -831,9 +831,11 @@ fn a_refused_handover_resumes_the_member_and_keeps_the_old_leader_serving() {
         Daemon::resume_member(*incoming).unwrap()
     });
 
-    let outcome = leader.handover_send("new", 3, b"payload".to_vec()).unwrap();
+    let outcome = leader
+        .switchover_send("new", 3, b"payload".to_vec())
+        .unwrap();
     match outcome {
-        HandoverOutcome::Refused(reason) => assert!(reason.contains("api port in use")),
+        SwitchoverOutcome::Refused(reason) => assert!(reason.contains("api port in use")),
         other => panic!("expected Refused, got {other:?}"),
     }
     let mut resumed_member = member_thread.join().unwrap();
@@ -891,21 +893,21 @@ fn a_handing_leader_waits_across_disconnect_until_target_rejoins() {
 
     let (tx, rx) = std::sync::mpsc::channel();
     let send_thread = std::thread::spawn(move || {
-        let outcome = leader.handover_send("new", 7, b"state".to_vec()).unwrap();
+        let outcome = leader.switchover_send("new", 7, b"state".to_vec()).unwrap();
         let _ = tx.send(outcome);
         leader
     });
 
     // Target receives payload then crashes (drops connection without replying).
-    let MemberEnded::Handover(incoming) = member.wait_member().unwrap() else {
-        panic!("expected handover");
+    let MemberEnded::Switchover(incoming) = member.wait_member().unwrap() else {
+        panic!("expected switchover");
     };
     drop(incoming);
 
     // Must NOT resume on silence (`ResumeUnasked` forbidden).
     assert!(
         rx.recv_timeout(Duration::from_millis(250)).is_err(),
-        "handing leader must not resume on disconnect/silence alone"
+        "switching leader must not resume on disconnect/silence alone"
     );
 
     // Target restarts as member and rejoins without taking rev 7 -> leader resumes.
@@ -914,7 +916,7 @@ fn a_handing_leader_waits_across_disconnect_until_target_rejoins() {
         .recv_timeout(Duration::from_secs(5))
         .expect("leader should resume once target rejoined as member");
     assert!(
-        matches!(outcome, HandoverOutcome::Refused(_)),
+        matches!(outcome, SwitchoverOutcome::Refused(_)),
         "{outcome:?}"
     );
 
@@ -981,8 +983,8 @@ fn a_third_node_redirects_to_the_new_leader_without_stopping_its_processes() {
     let new_join_str = new_join_ep.to_string();
     let new_dir = dir.path().to_owned();
     let new_thread = std::thread::spawn(move || {
-        let MemberEnded::Handover(mut incoming) = new_member.wait_member().unwrap() else {
-            panic!("expected handover on new");
+        let MemberEnded::Switchover(mut incoming) = new_member.wait_member().unwrap() else {
+            panic!("expected switchover on new");
         };
         let proc_listener = Daemon::bind_process_socket(
             &new_dir.join("new-proc.sock"),
@@ -1025,12 +1027,12 @@ fn a_third_node_redirects_to_the_new_leader_without_stopping_its_processes() {
         promoted
     });
 
-    let outcome = leader.handover_send("new", 9, b"three".to_vec()).unwrap();
-    let HandoverOutcome::Taken { process, join, .. } = outcome else {
+    let outcome = leader.switchover_send("new", 9, b"three".to_vec()).unwrap();
+    let SwitchoverOutcome::Taken { process, join, .. } = outcome else {
         panic!("expected Taken, got {outcome:?}");
     };
     leader
-        .handover_finish("new", 9, join, vec!["new".to_owned(), "third".to_owned()])
+        .switchover_finish("new", 9, join, vec!["new".to_owned(), "third".to_owned()])
         .unwrap();
     leader.stop().unwrap();
     let mut promoted = new_thread.join().unwrap();
@@ -1130,14 +1132,15 @@ fn member_exec_handoff_preserves_running_process_and_commits() {
         assert!(incoming.request.has_sysroot);
         assert_eq!(incoming.request.sysroot, "/opt/hlse/sysroot");
         let id = incoming.request.id;
-        // Exercise the full ServiceHandoff::Member serialize -> adopt round trip.
-        let (handoff, fds) = incoming
+        // Exercise the full ServiceSnapshot::Member checkpoint -> restore round trip.
+        let mut fds = ::service::FdTable::new();
+        let snap = incoming
             .state
-            .hand_over()
+            .checkpoint(&mut fds)
             .map_err(|failure| failure.error)
             .unwrap();
         let mut adopted =
-            MemberState::adopt("member".to_owned(), handoff, fds, None, None).unwrap();
+            MemberState::restore("member".to_owned(), snap, &mut fds, None, None).unwrap();
         adopted.reply_member_exec(id, true, String::new()).unwrap();
         let member = Daemon::resume_member_state(adopted).unwrap();
 

@@ -95,10 +95,10 @@ pub(crate) struct Standby {
     program: Program,
 }
 
-/// A replica's engine as an exec hands it over (`Leader::engine_handoff`).
+/// A replica's engine state captured for a checkpoint or switchover (`Leader::engine_snapshot`).
 /// `client` is `None` (`engine == 0`) when the replica's engine was lost and closed before exec,
 /// so an exec to a fixed binary can still proceed and recover the replica in place.
-pub(crate) struct EngineHandoff {
+pub(crate) struct EngineSnapshot {
     pub(crate) client: Option<Arc<EngineClient>>,
     pub(crate) engine: u64,
     pub(crate) next_engine: u64,
@@ -1352,10 +1352,10 @@ impl Replica {
         }
     }
 
-    /// What an exec hands the next image of this replica's engine. When the replica has no
-    /// serving engine (e.g. closed after repeated crashes), hands over `client: None` (`engine: 0`)
-    /// so `hlse serve` can still exec to a fixed binary and recover the deployment in place.
-    pub(crate) fn engine_handoff(&self) -> anyhow::Result<EngineHandoff> {
+    /// Captures this replica's engine state for a daemon checkpoint or leader switchover. When the
+    /// replica has no serving engine (e.g. closed after repeated crashes), yields `client: None`
+    /// (`engine: 0`) so `hlse serve` can still exec to a fixed binary and recover in place.
+    pub(crate) fn engine_snapshot(&self) -> anyhow::Result<EngineSnapshot> {
         let client = self.hold.client();
         let engine = match &client {
             Some(client) => client
@@ -1380,7 +1380,7 @@ impl Replica {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(EngineHandoff {
+        Ok(EngineSnapshot {
             next_engine: control.next_engine(),
             client,
             engine,

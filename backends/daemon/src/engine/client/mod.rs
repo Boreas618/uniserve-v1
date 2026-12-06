@@ -1647,10 +1647,10 @@ impl EventStream {
         self.consumed
     }
 
-    /// Gives the request's event stream up without cancelling the request:
+    /// Detaches the request's event stream without cancelling the request:
     /// the engine's next consumer takes it over from the position this one
     /// reached.
-    pub fn hand_over(&mut self) {
+    pub fn detach(&mut self) {
         self.open = false;
     }
 
